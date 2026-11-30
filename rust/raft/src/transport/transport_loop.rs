@@ -264,6 +264,17 @@ struct AppendsToPeer {
 }
 
 impl AppendsToPeer {
+    /// A commit-only append can overtake its predecessor on a separate RPC
+    /// stream. Queue it while a data call is carrying that log index.
+    fn can_pipeline(&self, payload: &Payload) -> bool {
+        self.pipelined
+            && (payload.carries_entries()
+                || !self
+                    .in_flight
+                    .keys()
+                    .any(|data| data.index < payload.index && payload.index <= data.last))
+    }
+
     /// Whether a call carrying `payload` is in flight or queued.
     fn holds(&self, payload: &Payload) -> bool {
         self.in_flight.contains_key(payload)
@@ -1011,7 +1022,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
         if appends.holds(&payload) {
             return;
         }
-        if appends.pipelined {
+        if appends.can_pipeline(&payload) {
             appends.in_flight.insert(payload, now + deadline);
             self.spawn_send(addr, message, payload, deadline);
             return;
@@ -2529,6 +2540,31 @@ mod tests {
         transport.send_messages_fire_and_forget(vec![heartbeat.clone(), heartbeat]);
         assert_eq!(in_flight(&transport).len(), 2);
         assert!(queued(&transport).is_empty(), "a healthy peer has no queue");
+    }
+
+    #[tokio::test]
+    async fn an_empty_append_waits_for_its_in_flight_predecessor() {
+        let (_directory, _handle, mut transport, _silent) = leader_with_a_silent_peer().await;
+        transport.appends.entry(2).or_default().pipelined = true;
+        let last = transport.driver.last_log_index();
+        let data = append_after(last, 2);
+        let commit = append_after(last + 2, 0);
+
+        transport.send_messages_fire_and_forget(vec![data.clone(), commit.clone()]);
+        assert_eq!(in_flight(&transport), [Payload::of(&data)]);
+        assert_eq!(queued(&transport), [Payload::of(&commit)]);
+
+        let earlier = append_after(last, 0);
+        transport.send_messages_fire_and_forget(vec![earlier.clone()]);
+        assert_eq!(
+            in_flight(&transport),
+            [Payload::of(&earlier), Payload::of(&data)]
+        );
+        transport.apply_send_report(reported(&earlier, Ok(())), Instant::now());
+
+        transport.apply_send_report(reported(&data, Ok(())), Instant::now());
+        assert_eq!(in_flight(&transport), [Payload::of(&commit)]);
+        assert!(queued(&transport).is_empty());
     }
 
     /// A peer the loop has not yet seen caught up is fed one append at a
