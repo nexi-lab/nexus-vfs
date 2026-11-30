@@ -116,6 +116,54 @@ impl ObjectStore for RefusingBackend {
 }
 
 #[test]
+fn mixed_offsets_read_the_version_written_by_the_preceding_item() {
+    let kernel = Kernel::new();
+    let ctx = common::admin_ctx();
+    kernel.mount("/", MountOptions::new(&ctx, "mem")).unwrap();
+    kernel
+        .mount(
+            "/files",
+            MountOptions::new(&ctx, "mem").with_backend(Arc::new(common::MemBackend::default())),
+        )
+        .unwrap();
+    let file = "/files/image";
+    kernel.write(file, &ctx, b"abcd", 0).unwrap();
+
+    let requests = [
+        (file, &b"X"[..], 2),
+        ("/files/absent", &b"?"[..], 3),
+        ("/files/other", &b"saved"[..], 0),
+        (file, &b"Y"[..], 6),
+    ]
+    .map(|(path, content, offset)| WriteRequest {
+        path: path.into(),
+        content: content.into(),
+        offset,
+    });
+    let results = kernel.sys_write(&requests, &ctx);
+    assert_eq!(results.len(), requests.len());
+    assert!(matches!(&results[0], Ok(r) if r.hit && r.size == 4));
+    assert!(matches!(
+        &results[1],
+        Err(kernel::kernel::KernelError::FileNotFound(_))
+    ));
+    assert!(matches!(&results[2], Ok(r) if r.hit));
+    assert!(matches!(&results[3], Ok(r) if r.hit && r.size == 7));
+    assert_eq!(
+        kernel.read(file, &ctx, 0, 0).unwrap().data.unwrap(),
+        b"abXd\0\0Y"
+    );
+    assert_eq!(
+        kernel
+            .read("/files/other", &ctx, 0, 0)
+            .unwrap()
+            .data
+            .unwrap(),
+        b"saved"
+    );
+}
+
+#[test]
 fn a_backend_failure_is_an_error_while_its_sibling_commits() {
     let kernel = Kernel::new();
     let ctx = common::admin_ctx();
