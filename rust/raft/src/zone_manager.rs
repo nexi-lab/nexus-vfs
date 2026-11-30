@@ -7,7 +7,7 @@
 #![cfg(all(feature = "grpc", has_protos))]
 
 mod static_mounts;
-use static_mounts::StaticMounts;
+use static_mounts::{Publication, StagedMount, StaticMounts};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -1379,23 +1379,42 @@ impl ZoneManager {
         if !self.ensure_root_entry(root_zone_id)? {
             return Ok(false);
         }
-        self.static_mounts.reconcile(|global_path, mount| {
-            let parent = mount.parent.as_deref().unwrap_or(root_zone_id);
-            let target = &mount.decl.zone;
-            let subtree = &mount.decl.subtree;
-            if let Err(error) = self.write_mount_entry(parent, &mount.key, target, subtree) {
+        self.static_mounts.reconcile(
+            |global_path, mount| self.inspect_static_mount(global_path, root_zone_id, mount),
+            |global_path, mount, publication| {
+                self.apply_static_mount(global_path, root_zone_id, mount, publication)
+            },
+        )
+    }
+
+    fn apply_static_mount(
+        &self,
+        global_path: &str,
+        root_zone_id: &str,
+        mount: &StagedMount,
+        publication: Publication,
+    ) -> Result<bool> {
+        let parent = mount.parent.as_deref().unwrap_or(root_zone_id);
+        let target = &mount.decl.zone;
+        let subtree = &mount.decl.subtree;
+        if publication == Publication::Required {
+            let Some(node) = self.registry.get_node(parent) else {
+                return Ok(false);
+            };
+            let bytes = encode_mount_metadata(&mount.key, parent, target, subtree);
+            if let Err(error) = propose_set_metadata(self.rt().handle(), &node, &mount.key, bytes) {
                 tracing::debug!(global_path, parent, target, subtree, %error, "DT_MOUNT write deferred");
                 return Ok(false);
             }
-            if subtree != contracts::VFS_ROOT && !self.ensure_dir_entry(target, subtree)? {
-                return Ok(false);
-            }
-            if let Err(error) = self.ensure_links_count(target, mount.expected_links) {
-                tracing::debug!(global_path, target, %error, "link-count update deferred");
-                return Ok(false);
-            }
-            Ok(true)
-        })
+        }
+        if subtree != contracts::VFS_ROOT && !self.ensure_dir_entry(target, subtree)? {
+            return Ok(false);
+        }
+        if let Err(error) = self.ensure_links_count(target, mount.expected_links) {
+            tracing::debug!(global_path, target, %error, "link-count update deferred");
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Ensure the root `/` DT_DIR exists in `root_zone_id`. Returns
@@ -1451,50 +1470,24 @@ impl ZoneManager {
         }
     }
 
-    /// Write a DT_MOUNT entry at `local_path` in `parent_zone`. No-op
-    /// if a DT_MOUNT to the same `target_zone` is already present.
-    /// Also auto-creates a DT_DIR placeholder if `local_path` is
-    /// missing (mkdir -p semantics, matches `mount()` behavior).
-    fn write_mount_entry(
+    fn inspect_static_mount(
         &self,
-        parent_zone: &str,
-        local_path: &str,
-        target_zone: &str,
-        target_subtree: &str,
-    ) -> Result<()> {
-        let parent_node = self.registry.get_node(parent_zone).ok_or_else(|| {
-            RaftError::InvalidState(format!("Parent zone '{}' not found", parent_zone))
-        })?;
+        global_path: &str,
+        root_zone_id: &str,
+        mount: &StagedMount,
+    ) -> Result<Option<Publication>> {
+        let parent_zone = mount.parent.as_deref().unwrap_or(root_zone_id);
+        let Some(node) = self.registry.get_node(parent_zone) else {
+            return Ok(None);
+        };
         let handle = self.rt().handle().clone();
-
-        let existing = bridge_block_on(
-            &handle,
-            parent_node.with_state_machine(|sm: &FullStateMachine| sm.get_metadata(local_path)),
-        )
-        .map_err(|e| RaftError::Raft(format!("get_metadata: {}", e)))?
-        .map(|bytes| decode_file_metadata(&bytes))
-        .transpose()
-        .map_err(|e| RaftError::Raft(format!("decode existing: {}", e)))?;
-
-        if let Some(ref meta) = existing {
-            // The subtree is part of what this record SAYS, so a declaration
-            // that changed it is not already applied. Comparing only the target
-            // zone would silently keep an old whole-zone mount in place and the
-            // aliasing with it.
-            if meta.entry_type == DT_MOUNT
-                && meta.target_zone_id == target_zone
-                && meta.target_subtree == target_subtree
-            {
-                return Ok(());
-            }
+        let inspect = |sm: &FullStateMachine| mount.publication(sm, global_path, parent_zone);
+        let decision = if mount.parent.is_some() {
+            bridge_block_on(&handle, node.read_linearizable(inspect))??
         } else {
-            let dir_bytes = encode_file_metadata(local_path, DT_DIR, parent_zone, "");
-            propose_set_metadata(&handle, &parent_node, local_path, dir_bytes)?;
-        }
-
-        let mount_bytes =
-            encode_mount_metadata(local_path, parent_zone, target_zone, target_subtree);
-        propose_set_metadata(&handle, &parent_node, local_path, mount_bytes)
+            bridge_block_on(&handle, node.with_state_machine(inspect))?
+        };
+        Ok(Some(decision))
     }
 
     /// Bump `target_zone`'s `i_links_count` if it is below `expected`.
