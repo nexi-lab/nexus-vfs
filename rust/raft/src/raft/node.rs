@@ -2275,10 +2275,13 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// incoming/outgoing voters, learners and learners awaiting joint exit.
     /// The address book supplies routes; it cannot add replication members.
     #[cfg(all(feature = "grpc", has_protos))]
-    #[inline]
-    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn is_replication_member(&self, node_id: u64) -> bool {
-        self.raw_node.raft.prs().get(node_id).is_some()
+        self.peer_progress(node_id).is_some()
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn peer_progress(&self, node_id: u64) -> Option<&raft::Progress> {
+        self.raw_node.raft.prs().get(node_id)
     }
 
     /// Whether this node is the leader of its zone — a cheap `RawNode` state

@@ -163,7 +163,7 @@ impl Payload {
         self.msg_type == MessageType::MsgAppend && self.last != 0
     }
 
-    /// The log index a peer holds once it has accepted this append.
+    #[cfg(test)]
     fn reaches(&self) -> u64 {
         self.last.max(self.index)
     }
@@ -242,10 +242,9 @@ struct QueuedAppend {
 ///   its turn comes.
 /// * A failed append empties the queue: raft-rs is told of the failure and
 ///   generates again from what the peer has acknowledged.
-/// * A delivered append that reaches the leader's last log index with
-///   nothing queued behind it shows the peer holds everything, and the peer
-///   is pipelined from then on. The state lasts while the peer is a member
-///   and this node leads.
+/// * The leader opens the pipeline when Raft has matched the peer through
+///   the log tip and the local queue is empty. Probing or snapshotting
+///   returns the peer to serial delivery.
 ///
 /// Heartbeats are never held.
 #[derive(Default)]
@@ -877,6 +876,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             // 2. Advance raft state + apply entries + get outgoing messages
             match self.driver.advance().await {
                 Ok(messages) => {
+                    self.refresh_append_progress();
                     if !messages.is_empty() {
                         self.send_messages_fire_and_forget(messages);
                     }
@@ -887,7 +887,6 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
                 }
             }
             self.end_unawaited_snapshot_transfers();
-            self.drop_appends_of_past_leadership_and_members();
 
             // 3. EC Phase C: fire-and-forget replication to peers.  Each
             //    peer's send runs as a detached task; completion lands
@@ -924,23 +923,36 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             .retain_awaited(|peer_id, index| driver.awaits_snapshot(peer_id, index));
     }
 
-    /// Drop the append state nobody is served by. What is known about a
-    /// peer is known to this leader in its current term: once the node stops
-    /// leading, nobody generates what would follow the queued appends, and a
-    /// peer seen caught up then may be far behind when the node next leads.
-    /// A peer that left the zone is sent nothing more, and its id starts
-    /// afresh if it joins again.
-    fn drop_appends_of_past_leadership_and_members(&mut self) {
+    /// Reconcile send admission with the leader's view after Raft processes
+    /// inbound acknowledgements or changes its role or membership.
+    fn refresh_append_progress(&mut self) {
         if self.appends.is_empty() {
             return;
         }
-        if self.driver.is_leader() {
-            let driver = &self.driver;
-            self.appends
-                .retain(|peer_id, _| driver.is_replication_member(*peer_id));
-        } else {
+        let driver = &self.driver;
+        if !driver.is_leader() {
             self.appends.clear();
+            return;
         }
+        self.appends.retain(|peer_id, appends| {
+            let Some(progress) = driver.peer_progress(*peer_id) else {
+                return false;
+            };
+            if progress.state != raft::ProgressState::Replicate {
+                appends.pipelined = false;
+                // Raft may rewind its optimistic next index after a rejection.
+                // Only the probe for that predecessor is still useful. A
+                // snapshot supersedes every queued append.
+                appends.queue.retain(|queued| {
+                    progress.state == raft::ProgressState::Probe
+                        && queued.payload.index == progress.next_idx.saturating_sub(1)
+                });
+                appends.turned_away = false;
+            } else if !appends.pipelined && appends.queue.is_empty() && !appends.turned_away {
+                appends.pipelined = progress.matched == driver.last_log_index();
+            }
+            true
+        });
     }
 
     /// Apply the reports of finished snapshot transfers. A report is for the
@@ -1076,23 +1088,13 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             outcome,
         } = report;
         if payload.msg_type == MessageType::MsgAppend {
-            let last_log_index = self.driver.last_log_index();
-            let appends = self.appends.entry(peer_id).or_default();
-            appends.in_flight.remove(&payload);
-            match &outcome {
-                Some(Err(_)) => {
+            if let Some(appends) = self.appends.get_mut(&peer_id) {
+                appends.in_flight.remove(&payload);
+                if matches!(outcome, Some(Err(_))) {
                     appends.pipelined &= !payload.carries_entries();
                     appends.queue.clear();
                     appends.turned_away = false;
                 }
-                Some(Ok(()))
-                    if appends.queue.is_empty()
-                        && !appends.turned_away
-                        && payload.reaches() == last_log_index =>
-                {
-                    appends.pipelined = true;
-                }
-                _ => {}
             }
             self.feed_next_append(peer_id, now);
         }
@@ -1985,6 +1987,7 @@ mod tests {
     async fn drive(transport: &mut TransportLoop<FullStateMachine>) -> Vec<Message> {
         transport.driver.process_messages();
         let messages = transport.driver.advance().await.unwrap();
+        transport.refresh_append_progress();
         transport.send_messages_fire_and_forget(messages.clone());
         tokio::task::yield_now().await;
         messages
@@ -2407,6 +2410,16 @@ mod tests {
         (directory, handle, transport, silent)
     }
 
+    fn from_peer(msg_type: MessageType, index: u64, term: u64) -> Message {
+        let mut message = Message::default();
+        message.set_msg_type(msg_type);
+        message.from = 2;
+        message.to = 1;
+        message.term = term;
+        message.index = index;
+        message
+    }
+
     /// An append to peer 2 after `index`, carrying `entries` entries.
     fn append_after(index: u64, entries: u64) -> Message {
         let mut message = Message::default();
@@ -2520,10 +2533,10 @@ mod tests {
 
     /// A peer the loop has not yet seen caught up is fed one append at a
     /// time, whatever raft-rs generates for it, and is pipelined from the
-    /// first delivered append that reaches the leader's last log index.
+    /// first Raft acknowledgement that matches the leader's last log index.
     #[tokio::test]
     async fn a_peer_not_yet_seen_caught_up_is_fed_one_append_at_a_time() {
-        let (_directory, _handle, mut transport, _silent) = leader_with_a_silent_peer().await;
+        let (_directory, handle, mut transport, _silent) = leader_with_a_silent_peer().await;
         let last = transport.driver.last_log_index();
         let backlog = [
             append_after(last - 1, 1),
@@ -2548,13 +2561,31 @@ mod tests {
             "what is known of a member is kept while nothing is in flight"
         );
 
-        // One delivered append that reaches the last index is enough.
         transport.send_messages_fire_and_forget(backlog[..1].to_vec());
         transport.apply_send_report(reported(&backlog[0], Ok(())), Instant::now());
-        assert!(pipelined(&transport));
+        transport.refresh_append_progress();
+        assert!(
+            !pipelined(&transport),
+            "an RPC can deliver an append that the peer rejects"
+        );
+
+        handle
+            .step(from_peer(
+                MessageType::MsgAppendResponse,
+                last,
+                handle.term(),
+            ))
+            .await
+            .unwrap();
+        for message in drive(&mut transport).await {
+            if message.to == 2 && message.get_msg_type() == MessageType::MsgAppend {
+                transport.apply_send_report(reported(&message, Ok(())), Instant::now());
+            }
+        }
+        assert!(pipelined(&transport), "Raft observed the matching index");
         transport.send_messages_fire_and_forget(backlog.to_vec());
         assert_eq!(in_flight(&transport).len(), 3, "now pipelined");
-        transport.drop_appends_of_past_leadership_and_members();
+        transport.refresh_append_progress();
         assert!(pipelined(&transport), "and stays so while it is a member");
     }
 
@@ -2562,8 +2593,7 @@ mod tests {
     /// them. Once an append with entries fails, the peer is fed
     /// one append at a time: the others wait in order, each delivery sends
     /// the next, a failure empties the queue, and the peer is pipelined
-    /// again after a delivered append that reaches the leader's last log
-    /// index with nothing queued behind it.
+    /// again once Raft acknowledges the log tip with nothing queued.
     #[tokio::test]
     async fn a_peer_that_missed_an_append_is_fed_its_backlog_one_append_at_a_time() {
         let (_directory, handle, mut transport, _silent) = leader_with_a_silent_peer().await;
@@ -2671,8 +2701,12 @@ mod tests {
         // and a departed member's state with its membership...
         transport.send_messages_fire_and_forget(slices.to_vec());
         transport.appends.entry(7).or_default();
-        transport.drop_appends_of_past_leadership_and_members();
-        assert_eq!(queued(&transport).len(), 2, "kept while leading");
+        transport.refresh_append_progress();
+        assert!(transport.appends.contains_key(&2), "still a member");
+        assert!(
+            queued(&transport).is_empty(),
+            "probing supersedes those slices"
+        );
         assert!(
             !transport.appends.contains_key(&7),
             "a peer outside the zone has no append state"
@@ -2686,19 +2720,70 @@ mod tests {
         transport.driver.process_messages();
         transport.driver.advance().await.unwrap();
         assert!(!transport.driver.is_leader());
-        transport.drop_appends_of_past_leadership_and_members();
+        transport.refresh_append_progress();
         assert!(queued(&transport).is_empty());
         transport.apply_send_report(reported(&slices[0], Ok(())), now());
 
-        // ...and with nothing waiting, reaching the last index ends it: the
-        // peer holds the whole log and is pipelined again.
-        let last = transport.driver.last_log_index();
-        let reaches_last = append_after(last, 0);
-        transport.send_messages_fire_and_forget(vec![reaches_last.clone()]);
-        transport.apply_send_report(reported(&reaches_last, Ok(())), now());
-        assert!(pipelined(&transport));
-        transport.send_messages_fire_and_forget(slices.to_vec());
-        assert_eq!(in_flight(&transport), payloads);
+        assert!(
+            !transport.appends.contains_key(&2),
+            "a late RPC completion cannot recreate the previous leader's send state"
+        );
+    }
+
+    /// A rejection rewinds Raft to a probe of the missing predecessor. Appends
+    /// generated for the old optimistic position cannot repair that gap.
+    #[tokio::test]
+    async fn a_probe_supersedes_queued_speculative_appends() {
+        let (_directory, handle, mut transport, _silent) = leader_with_a_silent_peer().await;
+        let matched = transport.driver.last_log_index();
+        handle
+            .step(from_peer(
+                MessageType::MsgAppendResponse,
+                matched,
+                handle.term(),
+            ))
+            .await
+            .unwrap();
+        drive(&mut transport).await;
+        assert_eq!(transport.driver.peer_progress(2).unwrap().matched, matched);
+
+        // Build a real Raft backlog for a peer currently served serially.
+        for i in 0..8 {
+            handle
+                .propose_ec(crate::raft::Command::SetMetadata {
+                    key: format!("/rewind/{i}"),
+                    value: vec![1; 32 * 1024],
+                })
+                .await
+                .unwrap();
+            drive(&mut transport).await;
+        }
+        let pending = queued(&transport);
+        assert!(
+            pending.len() >= 2,
+            "speculative appends waiting for the wire: {pending:?}"
+        );
+
+        let mut rejection = from_peer(
+            MessageType::MsgAppendResponse,
+            pending.last().unwrap().index,
+            handle.term(),
+        );
+        rejection.reject = true;
+        rejection.reject_hint = matched;
+        handle.step(rejection).await.unwrap();
+        let generated = drive(&mut transport).await;
+        assert!(generated
+            .iter()
+            .any(|message| message.get_msg_type() == MessageType::MsgAppend
+                && message.index == matched));
+        assert!(
+            queued(&transport)
+                .iter()
+                .all(|payload| payload.index == matched),
+            "Raft's replacement probe must precede superseded appends: {:?}",
+            queued(&transport)
+        );
     }
 
     /// raft-rs generates a backlog once for a peer fed one append at a time:
@@ -2710,15 +2795,6 @@ mod tests {
         const ENTRIES: usize = 60;
 
         let (_directory, handle, mut transport, _silent) = leader_with_a_silent_peer().await;
-        let from_peer = |msg_type: MessageType, index: u64, term: u64| {
-            let mut message = Message::default();
-            message.set_msg_type(msg_type);
-            message.from = 2;
-            message.to = 1;
-            message.term = term;
-            message.index = index;
-            message
-        };
         let appends_to_peer = |messages: &[Message]| {
             messages
                 .iter()
