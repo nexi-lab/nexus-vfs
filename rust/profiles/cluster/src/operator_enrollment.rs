@@ -5,6 +5,8 @@
 //! or retries an RPC automatically. The local attempt is a client recovery receipt, not an
 //! additional identity registry: the existing replicated name claim governs.
 
+mod handoff;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +30,9 @@ struct Args {
     /// Reconcile the original reservation and conditionally issue its still-unclaimed name.
     #[arg(long, conflicts_with = "initialize")]
     recover_unissued: bool,
+    /// Read an existing, matching issuance receipt without opening a channel.
+    #[arg(long, conflicts_with_all = ["initialize", "recover_unissued"])]
+    receipt_only: bool,
     #[arg(long, requires = "initialize")]
     data_dir: Option<PathBuf>,
     #[arg(long, requires = "initialize")]
@@ -54,7 +59,7 @@ pub fn main() -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(run(&args.grant, args.recover_unissued))
+        .block_on(run(&args.grant, args.recover_unissued, args.receipt_only))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -217,7 +222,7 @@ fn node_identity(tls: &TlsConfig) -> Result<String> {
 }
 
 #[inline]
-fn read_json<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T> {
+fn read_record(file: &Path) -> Result<Vec<u8>> {
     ensure!(
         std::fs::symlink_metadata(file)?.file_type().is_file(),
         "operator records must be regular files: {}",
@@ -228,7 +233,11 @@ fn read_json<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T> {
         .take(16385)
         .read_to_end(&mut raw)?;
     ensure!(raw.len() <= 16384, "operator record exceeds 16 KiB");
-    Ok(serde_json::from_slice(&raw)?)
+    Ok(raw)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T> {
+    Ok(serde_json::from_slice(&read_record(file)?)?)
 }
 
 fn prepare(grant_file: &Path, claim: Claim) -> Result<(Grant, Attempt, TlsConfig)> {
@@ -319,9 +328,10 @@ async fn issue(
     let actor = &attempt.claim.actor;
     let attempt_file = grant.state_directory.join(format!("{actor}.attempt.json"));
     let result_file = grant.state_directory.join(format!("{actor}.result.json"));
-    let certificate = tls.cert_pem.clone();
+    let leaf = tls.cert_pem.clone();
+    let ca = tls.ca_pem.clone();
     if recover_unissued {
-        verify_reservation(&attempt, &attempt_file, &certificate).map_err(Failure::Unknown)?;
+        verify_reservation(&attempt, &attempt_file, &leaf, &ca).map_err(Failure::Unknown)?;
         return reconcile(&grant, &attempt, tls, &result_file)
             .await
             .map_err(Failure::Unknown);
@@ -331,7 +341,7 @@ async fn issue(
     std::fs::create_dir_all(&grant.state_directory)
         .map_err(|error| Failure::NotSubmitted(error.into()))?;
     let replay = || {
-        verify_reservation(&attempt, &attempt_file, &certificate).map_err(Failure::Unknown)?;
+        verify_reservation(&attempt, &attempt_file, &leaf, &ca).map_err(Failure::Unknown)?;
         replay_receipt(&grant, &attempt, &result_file).map_err(Failure::Unknown)
     };
     // A reserved operation only replays its local receipt; it opens no channel.
@@ -360,27 +370,48 @@ async fn issue(
         .map_err(Failure::Unknown)
 }
 
-fn verify_reservation(attempt: &Attempt, attempt_file: &Path, certificate: &[u8]) -> Result<()> {
-    let previous = match read_json::<StoredAttempt>(attempt_file)
-        .context("could not read the original enrollment reservation")?
-    {
-        StoredAttempt::Current(record) => record,
-        StoredAttempt::LeafBound(record) => {
-            ensure!(super::certificate_sha256_hex(certificate)? == record.owner_certificate_sha256,
-                "original reservation pins a different Node certificate; operator recovery required");
-            Attempt {
-                claim: record.claim,
-                canonical_workspace: record.canonical_workspace,
-                endpoint: record.endpoint,
-                owner_node_identity: attempt.owner_node_identity.clone(),
-                ca_certificate_sha256: record.ca_certificate_sha256,
-            }
+fn verify_reservation(
+    attempt: &Attempt,
+    attempt_file: &Path,
+    leaf: &[u8],
+    ca_pem: &[u8],
+) -> Result<()> {
+    let raw =
+        read_record(attempt_file).context("could not read the original enrollment reservation")?;
+    let (claim, path, endpoint, ca, same_owner) = match serde_json::from_slice(&raw)? {
+        StoredAttempt::Current(r) => {
+            let same = r.owner_node_identity == attempt.owner_node_identity;
+            (
+                r.claim,
+                r.canonical_workspace,
+                r.endpoint,
+                r.ca_certificate_sha256,
+                same,
+            )
+        }
+        StoredAttempt::LeafBound(r) => {
+            let same = super::certificate_sha256_hex(leaf)? == r.owner_certificate_sha256;
+            (
+                r.claim,
+                r.canonical_workspace,
+                r.endpoint,
+                r.ca_certificate_sha256,
+                same,
+            )
         }
     };
     ensure!(
-        previous == *attempt,
+        claim == attempt.claim
+            && path == attempt.canonical_workspace
+            && endpoint == attempt.endpoint
+            && ca == attempt.ca_certificate_sha256,
         "actor is reserved by another operation or target; operator recovery required"
     );
+    if !same_owner {
+        let proof = attempt_file.with_file_name(format!("{}.handoff.sig", attempt.claim.actor));
+        handoff::verify(ca_pem, &raw, &attempt.owner_node_identity, &proof)
+            .context("original reservation pins a different Node certificate or identity")?;
+    }
     Ok(())
 }
 
@@ -482,7 +513,7 @@ async fn submit(
 }
 
 /// Bounded public JSON stdin/stdout; private key bytes never enter stdout.
-pub(super) async fn run(grant: &Path, recover_unissued: bool) -> Result<()> {
+pub(super) async fn run(grant: &Path, recover_unissued: bool, receipt_only: bool) -> Result<()> {
     let mut input = Vec::new();
     std::io::stdin().take(8193).read_to_end(&mut input)?;
     let prepared = (|| {
@@ -492,8 +523,16 @@ pub(super) async fn run(grant: &Path, recover_unissued: bool) -> Result<()> {
         prepare(grant, serde_json::from_slice(&input)?)
     })();
     let outcome = match prepared {
+        Ok((grant, attempt, tls)) if receipt_only => {
+            let actor = &attempt.claim.actor;
+            let reservation = grant.state_directory.join(format!("{actor}.attempt.json"));
+            let result = grant.state_directory.join(format!("{actor}.result.json"));
+            verify_reservation(&attempt, &reservation, &tls.cert_pem, &tls.ca_pem)
+                .and_then(|()| replay_receipt(&grant, &attempt, &result))
+                .map_err(Failure::Unknown)
+        }
         Ok((grant, attempt, tls)) => issue(grant, attempt, tls, recover_unissued).await,
-        Err(error) if recover_unissued => Err(Failure::Unknown(error)),
+        Err(error) if recover_unissued || receipt_only => Err(Failure::Unknown(error)),
         Err(error) => Err(Failure::NotSubmitted(error)),
     };
     let result = match outcome {

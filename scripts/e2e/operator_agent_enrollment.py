@@ -151,10 +151,12 @@ class Journey:
         self.proof["sourceCommit"] = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=repository, text=True).strip()
 
-    def request(self, label, claim, grant=None, *, recover=False):
+    def request(self, label, claim, grant=None, *, recover=False, receipt_only=False):
         args = [str(self.operator), "--grant", str(grant or self.grant)]
         if recover:
             args.append("--recover-unissued")
+        if receipt_only:
+            args.append("--receipt-only")
         result = subprocess.run(
             args,
             input=json.dumps(claim).encode(), capture_output=True, env=self.node.env, timeout=30,
@@ -185,6 +187,7 @@ class Journey:
         claim = self.claim("9", "9")
         pending = state / (claim["actor"] + ".attempt.json")
         assert self.request("no-original-reservation", claim, recover=True)["outcome"] == "unknown"
+        assert self.request("absent-receipt-only", claim, receipt_only=True)["outcome"] == "unknown"
         assert not pending.exists()
         first_file = state / (first["actor"] + ".attempt.json")
         template = json.loads(first_file.read_text(encoding="utf-8"))
@@ -223,6 +226,7 @@ class Journey:
         assert all(x == selected or x.get("outcome") == "unknown" for x in responses)
         key = digest(bundle / "agent-key.pem")
         assert self.request("settled-explicit-replay", claim, recover=True) == selected
+        assert self.request("settled-receipt-only", claim, receipt_only=True) == selected
         assert digest(bundle / "agent-key.pem") == key and pending.read_bytes() == original
         self.proof.update(legacyReceiptOffline=True, concurrentExplicitRecovery=True)
 

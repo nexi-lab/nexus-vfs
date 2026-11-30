@@ -104,6 +104,21 @@ recovery after success returns the same receipt. A lost reply after commit
 with no recoverable local bundle leaves the name occupied and requires
 separate operator handling. The original reservation stays in place throughout.
 
+### Proposed issuer-authorized handoff
+
+An interrupted local operation can outlive its owning Node credential. For example, a software upgrade can correct the Node ID in a certificate while retaining the original data directory. Identity continuity requires an explicit decision by the original cluster issuer when the saved Node identity or legacy certificate fingerprint changes.
+
+The receiving operator checks its normal grant, current Node certificate, cluster CA, endpoint, native workspace and original claim. For an owner change it also verifies an issuer decision in the existing private operation directory, alongside the original attempt, using the filename `<actor>.handoff.sig`. The decision contains one DER-encoded P-256 ECDSA/SHA-256 signature. Its signed input consists of these byte strings in order.
+
+1. ASCII `nexus/operator-enrollment/handoff/v1` and one NUL byte.
+2. The 32-byte SHA-256 digest of the issuer CA's DER certificate pinned by the grant.
+3. The 32-byte SHA-256 digest of the exact original attempt file.
+4. The UTF-8 encoding of the destination Node identity URI obtained from the validated current certificate.
+
+The reservation digest covers the original subject, operation, native thread, workspace, original owner binding and issuer. The issuer must authenticate the recovery administrator and validate the proposed transfer against independently established operator records. A query that finds an available name helps identify conflicts. Atomic name creation decides a race with an earlier request. Administration of a live issuer requires a protected, purpose-specific interface. The production signer and its admission check are outside this draft. The draft adds a verifier to the operator and a test issuer to the isolated acceptance. An ordinary Node, agent, public certificate or local backup supplies no issuer signature.
+
+Explicit recovery continues through the existing conditional mint. An occupied name and an ambiguous response without a usable local receipt retain the original operation for reconciliation. A verified handoff stays scoped to that one operation across destination certificate renewals. Normal enrollment remains on the existing path. A frontend completing an already-issued operation can select `--receipt-only` on the fixed operator command. This mode validates the reservation, decision when required, saved receipt and credential through the existing replay path. It opens no network channel and creates no operation record. The frontend must still validate its own original enrollment intent before creating or loading the ACP session.
+
 On success stdout contains only a bounded public receipt:
 
 ```json
