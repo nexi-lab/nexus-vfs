@@ -9,6 +9,7 @@ from pathlib import Path
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from types import SimpleNamespace
@@ -110,7 +111,7 @@ def issuer():
         node.stop()
 
 
-def use_desktop():
+def use_desktop(scratch):
     assert not ctypes.windll.shell32.IsUserAnAdmin(), "ordinary account required"
     invitation = json.loads(receive(published / "invitation.json"))
     for name in ("ca-key.pem", "node-key.pem"):
@@ -119,16 +120,16 @@ def use_desktop():
                 raise AssertionError("desktop opened the issuer's " + name)
         except PermissionError:
             pass
-    data = desktop / "data"
-    replacement = desktop / "next"
-    retired = desktop / "retired"
+    data = scratch / "data"
+    replacement = scratch / "next"
+    retired = scratch / "retired"
     for path, node_id in ((data, old_id), (replacement, new_id)):
         path.mkdir()
         (path / ".node_id").write_bytes(node_id.to_bytes(8, "big"))
         cli([daemon, "enroll", invitation["endpoint"], invitation["token"]],
             env=os.environ | {"NEXUS_DATA_DIR": str(path),
-                              "NEXUS_IDENTITY_DIR": str(desktop / (path.name + "-identity"))})
-    original = desktop / "operator" / "original.json"
+                              "NEXUS_IDENTITY_DIR": str(scratch / (path.name + "-identity"))})
+    original = scratch / "operator" / "original.json"
     active = original.with_name("active.json")
 
     def initialize(grant):
@@ -167,14 +168,18 @@ def use_desktop():
 
 
 if __name__ == "__main__":
-    home = (private if role == "issuer" else desktop) / "home"
-    home.mkdir()
     for key in list(os.environ):
         if key.startswith("NEXUS_"):
             del os.environ[key]
-    os.environ.update(HOME=str(home), USERPROFILE=str(home), NO_COLOR="1")
     try:
-        {"issuer": issuer, "desktop": use_desktop}[role]()
+        with tempfile.TemporaryDirectory(dir={"issuer": private, "desktop": desktop}[role]) as work:
+            home = Path(work) / "home"
+            home.mkdir()
+            os.environ.update(HOME=str(home), USERPROFILE=str(home), NO_COLOR="1")
+            if role == "issuer":
+                issuer()
+            else:
+                use_desktop(Path(work))
     except Exception as error:
         # Readiness and subprocess diagnostics may contain fixture invite data.
         frames = traceback.extract_tb(error.__traceback__)
