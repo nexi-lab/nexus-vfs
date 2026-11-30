@@ -104,7 +104,7 @@ recovery after success returns the same receipt. A lost reply after commit
 with no recoverable local bundle leaves the name occupied and requires
 separate operator handling. The original reservation stays in place throughout.
 
-### Proposed issuer-authorized handoff
+### Issuer-authorized handoff
 
 An interrupted local operation can outlive its owning Node credential. For example, a software upgrade can correct the Node ID in a certificate while retaining the original data directory. Identity continuity requires an explicit decision by the original cluster issuer when the saved Node identity or legacy certificate fingerprint changes.
 
@@ -115,7 +115,18 @@ The receiving operator checks its normal grant, current Node certificate, cluste
 3. The 32-byte SHA-256 digest of the exact original attempt file.
 4. The UTF-8 encoding of the destination Node identity URI obtained from the validated current certificate.
 
-The reservation digest covers the original subject, operation, native thread, workspace, original owner binding and issuer. The issuer must authenticate the recovery administrator and validate the proposed transfer against independently established operator records. A query that finds an available name helps identify conflicts. Atomic name creation decides a race with an earlier request. Administration of a live issuer requires a protected, purpose-specific interface. The production signer and its admission check are outside this draft. The draft adds a verifier to the operator and a test issuer to the isolated acceptance. An ordinary Node, agent, public certificate or local backup supplies no issuer signature.
+The issuer administrator obtains the digest from an independently retained copy of the original reservation, after checking its actor, native thread, operation, workspace, original owner and cluster. The administrator separately confirms the full destination Node identity. Both approved values are inputs to a local command run under the issuer account. The command reads the destination's public Node certificate from stdin, validates it against the issuer CA, and checks that it names the approved destination. It uses the existing CA in the selected data directory. The issuer can be stopped throughout.
+
+```sh
+nexusd-cluster --data-dir "$ISSUER_DATA" endorse-enrollment-handoff \
+  --approved-reservation-sha256 "$APPROVED_DIGEST" \
+  --approved-destination "$APPROVED_NODE_URI" \
+  --output "$EXPORT_DIR/decision.sig" < destination-node.pem
+```
+
+Use an issuer account whose signing key, executable, configuration and parent directories are controlled independently of desktop operators. The authenticated administrator supplies the two approved values. The destination certificate can arrive with the transfer request. A requester who can dictate the approved values to a privileged launcher can authorize transfers. Keep the command local to the administrator.
+
+The export directory must already exist. The command publishes a complete signature at a new path. Repeating a matching decision verifies the existing signature. A conflicting or malformed output blocks publication. Install the exported bytes in the receiving operator's private operation directory as `<actor>.handoff.sig`. The operator hashes its actual reservation and validates the signature against that hash and its own Node identity. The original reservation and grant remain authoritative. The issuer's atomic name creation still decides conflicts with an earlier or concurrent request.
 
 Explicit recovery continues through the existing conditional mint. An occupied name and an ambiguous response without a usable local receipt retain the original operation for reconciliation. A verified handoff stays scoped to that one operation across destination certificate renewals. Normal enrollment remains on the existing path. A frontend completing an already-issued operation can select `--receipt-only` on the fixed operator command. This mode validates the reservation, decision when required, saved receipt and credential through the existing replay path. It opens no network channel and creates no operation record. The frontend must still validate its own original enrollment intent before creating or loading the ACP session.
 

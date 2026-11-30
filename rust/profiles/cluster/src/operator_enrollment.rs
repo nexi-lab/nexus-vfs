@@ -5,7 +5,7 @@
 //! or retries an RPC automatically. The local attempt is a client recovery receipt, not an
 //! additional identity registry: the existing replicated name claim governs.
 
-mod handoff;
+use crate::enrollment_handoff::Handoff;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -409,8 +409,13 @@ fn verify_reservation(
     );
     if !same_owner {
         let proof = attempt_file.with_file_name(format!("{}.handoff.sig", attempt.claim.actor));
-        handoff::verify(ca_pem, &raw, &attempt.owner_node_identity, &proof)
-            .context("original reservation pins a different Node certificate or identity")?;
+        Handoff::new(
+            ca_pem,
+            ring::digest::digest(&ring::digest::SHA256, &raw).as_ref(),
+            &attempt.owner_node_identity,
+        )?
+        .verify_file(&proof)
+        .context("original reservation pins a different Node certificate or identity")?;
     }
     Ok(())
 }
