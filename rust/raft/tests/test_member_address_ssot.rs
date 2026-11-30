@@ -21,6 +21,7 @@ mod common;
 #[path = "common/zone_cluster.rs"]
 mod zone_cluster;
 
+use std::ops::Range;
 use std::time::Duration;
 
 use nexus_raft::ZoneManager;
@@ -28,11 +29,20 @@ use raft::eraftpb::ConfChangeType;
 use zone_cluster::*;
 
 /// Small enough that a few dozen writes compact past the membership entries.
-const SNAPSHOT_THRESHOLD: &str = "16";
-const WRITES_PAST_THRESHOLD: usize = 48;
+const SNAPSHOT_THRESHOLD: usize = 16;
+const WRITES_PAST_THRESHOLD: usize = 3 * SNAPSHOT_THRESHOLD;
 
 fn configure_compaction() {
-    std::env::set_var("NEXUS_SC_SNAPSHOT_THRESHOLD", SNAPSHOT_THRESHOLD);
+    std::env::set_var(
+        "NEXUS_SC_SNAPSHOT_THRESHOLD",
+        SNAPSHOT_THRESHOLD.to_string(),
+    );
+}
+
+async fn write_batch(founder: &ZoneManager, indices: Range<usize>) {
+    for index in indices {
+        write(founder, &format!("/before/{index}")).await;
+    }
 }
 
 /// The production failure, end to end: compaction drops the learner's
@@ -58,11 +68,25 @@ async fn a_restarted_founder_reaches_its_learner_after_compaction() {
     // finished: from here on it only answers its leader, never sends first.
     wait_for_records(&learner_zm, &both, "the learner's records").await;
 
-    for i in 0..WRITES_PAST_THRESHOLD {
-        write(&founder_zm, &format!("/before/{i}")).await;
-    }
+    // The leader retains a threshold behind the learner's acknowledged index.
+    // Give it one full snapshot interval after it observes the learner's advance.
+    let checkpoint = WRITES_PAST_THRESHOLD - SNAPSHOT_THRESHOLD;
+    write_batch(&founder_zm, 0..checkpoint).await;
+    let required = consensus(&founder_zm).applied_index();
+    eventually(
+        "the founder to observe the learner's first batch",
+        || async {
+            consensus(&founder_zm)
+                .replication()
+                .peers
+                .iter()
+                .any(|peer| peer.node_id == learner.id && peer.matched >= required)
+        },
+    )
+    .await;
+    write_batch(&founder_zm, checkpoint..WRITES_PAST_THRESHOLD).await;
     let last = format!("/before/{}", WRITES_PAST_THRESHOLD - 1);
-    eventually("the learner to replicate the first batch", || {
+    eventually("the learner to apply the last pre-restart write", || {
         has_key(&learner_zm, &last)
     })
     .await;
@@ -145,9 +169,7 @@ async fn a_member_without_a_record_registers_through_a_seed_after_restart() {
         "the founder's own record only",
     )
     .await;
-    for i in 0..WRITES_PAST_THRESHOLD {
-        write(&founder_zm, &format!("/before/{i}")).await;
-    }
+    write_batch(&founder_zm, 0..WRITES_PAST_THRESHOLD).await;
     assert!(
         !founder_zm
             .registry()
@@ -318,9 +340,7 @@ async fn witness_without_a_record(
     })
     .await;
     // Every write of the two-voter zone commits with the witness's ack.
-    for i in 0..WRITES_PAST_THRESHOLD {
-        write(founder_zm, &format!("/before/{i}")).await;
-    }
+    write_batch(founder_zm, 0..WRITES_PAST_THRESHOLD).await;
     assert_eq!(
         records(founder_zm).await,
         vec![(founder.id, founder.bind.clone())],
