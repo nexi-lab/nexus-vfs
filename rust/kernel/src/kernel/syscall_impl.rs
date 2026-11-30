@@ -24,6 +24,18 @@ use super::{
     SysReadResult, SysRenameResult, SysRmdirResult, SysUnlinkResult, SysWriteResult,
 };
 
+fn read_metadata(
+    route: &crate::vfs_router::RouteResult,
+    path: &str,
+) -> Result<Option<FileMetadata>, KernelError> {
+    let Some(store) = route.metastore.as_ref() else {
+        return Ok(None);
+    };
+    store
+        .get(path)
+        .map_err(|error| KernelError::from_metastore(&error, error.to_string()))
+}
+
 fn backend_read_or_miss(
     result: Option<Result<Vec<u8>, crate::abc::object_store::StorageError>>,
 ) -> Result<Option<Vec<u8>>, KernelError> {
@@ -389,80 +401,77 @@ impl Kernel {
         // `ZoneMetaStore.cache`), so this is the same hot-path cost as
         // the legacy `dcache.get_entry` lookup — relocated inside
         // `MetaStore::get` instead of a kernel-global side cache.
-        let entry: FileMetadata =
-            match Self::with_captured_metastore_route(route, |ms| ms.get(path).ok().flatten())
-                .flatten()
-            {
-                Some(meta) => meta,
-                None => {
-                    // A CAS file's content address comes from its metadata. The
-                    // path alone supplies no object identity, even when it looks
-                    // like a known hash. Path-addressed backends can discover a
-                    // file directly in their own namespace.
-                    if route.is_cas {
-                        return Err(not_found());
-                    }
-                    if let Some(data) = backend_read_or_miss(
-                        route
-                            .backend
-                            .as_ref()
-                            .map(|b| b.read_content(&route.backend_path, ctx)),
-                    )? {
-                        let size = data.len() as u64;
-                        // Lazy metadata materialization — single duality gate
-                        // inside the helper.  For a local-user ctx
-                        // (`propagates_cross_node = false`) this is a near-
-                        // zero-cost early return.  For a peer-served ctx (set
-                        // at the BlobFetcher entry) this proposes metadata
-                        // so the next cross-node read takes the fast
-                        // `try_remote_fetch` path with `last_writer_address`
-                        // pointing here.
-                        // Stamp `content_id = Some(backend_path)` so subsequent
-                        // metastore-hit reads (writer's own read, or peer-served
-                        // `try_remote_fetch` reads that route to this node)
-                        // successfully round-trip through `backend.read_content`
-                        // instead of dead-ending in the `content_id_opt.is_none()`
-                        // → try_remote_fetch → self → FileNotFound loop.  This is
-                        // the same content_id semantics `sys_read`'s
-                        // metastore-miss branch already uses at line ~231
-                        // (`b.read_content(&route.backend_path, ctx)`); stamping
-                        // it into metastore makes the warm path (metastore hit →
-                        // backend read via content_id) SSOT-symmetric with the
-                        // cold path (metastore miss → backend read via
-                        // backend_path).
-                        if ctx.propagates_cross_node() {
-                            Self::with_captured_metastore_route(route, |store| {
-                                self.observe_backend_content_in_store(
-                                    path,
-                                    size,
-                                    Some(route.backend_path.clone()),
-                                    &route.zone_id,
-                                    ctx,
-                                    store,
-                                );
-                            });
-                        }
-                        return Ok(SysReadResult {
-                            data: Some(data),
-                            post_hook_needed: self.read_hook_count.load(Ordering::Relaxed) > 0,
-                            content_id: None,
-                            gen: 0,
-                            entry_type: DT_REG,
-                            stream_next_offset: None,
-                        });
-                    }
-                    // Local backend miss on a metastore-miss path → the entry
-                    // does not exist here.  No peer fan-out: under the
-                    // ObserverBackend contract the metastore is authoritative
-                    // for cross-node existence (each backed node eagerly
-                    // syncs its own contents into it), so a genuine miss is a
-                    // genuine miss.  Deterministic routing to a known writer
-                    // still happens on the metastore-HIT path via
-                    // `try_remote_fetch(last_writer_address)` — this branch is
-                    // only reached when no row exists at all.
+        let entry: FileMetadata = match read_metadata(route, path)? {
+            Some(meta) => meta,
+            None => {
+                // A CAS file's content address comes from its metadata. The
+                // path alone supplies no object identity, even when it looks
+                // like a known hash. Path-addressed backends can discover a
+                // file directly in their own namespace.
+                if route.is_cas {
                     return Err(not_found());
                 }
-            };
+                if let Some(data) = backend_read_or_miss(
+                    route
+                        .backend
+                        .as_ref()
+                        .map(|b| b.read_content(&route.backend_path, ctx)),
+                )? {
+                    let size = data.len() as u64;
+                    // Lazy metadata materialization — single duality gate
+                    // inside the helper.  For a local-user ctx
+                    // (`propagates_cross_node = false`) this is a near-
+                    // zero-cost early return.  For a peer-served ctx (set
+                    // at the BlobFetcher entry) this proposes metadata
+                    // so the next cross-node read takes the fast
+                    // `try_remote_fetch` path with `last_writer_address`
+                    // pointing here.
+                    // Stamp `content_id = Some(backend_path)` so subsequent
+                    // metastore-hit reads (writer's own read, or peer-served
+                    // `try_remote_fetch` reads that route to this node)
+                    // successfully round-trip through `backend.read_content`
+                    // instead of dead-ending in the `content_id_opt.is_none()`
+                    // → try_remote_fetch → self → FileNotFound loop.  This is
+                    // the same content_id semantics `sys_read`'s
+                    // metastore-miss branch already uses at line ~231
+                    // (`b.read_content(&route.backend_path, ctx)`); stamping
+                    // it into metastore makes the warm path (metastore hit →
+                    // backend read via content_id) SSOT-symmetric with the
+                    // cold path (metastore miss → backend read via
+                    // backend_path).
+                    if ctx.propagates_cross_node() {
+                        Self::with_captured_metastore_route(route, |store| {
+                            self.observe_backend_content_in_store(
+                                path,
+                                size,
+                                Some(route.backend_path.clone()),
+                                &route.zone_id,
+                                ctx,
+                                store,
+                            );
+                        });
+                    }
+                    return Ok(SysReadResult {
+                        data: Some(data),
+                        post_hook_needed: self.read_hook_count.load(Ordering::Relaxed) > 0,
+                        content_id: None,
+                        gen: 0,
+                        entry_type: DT_REG,
+                        stream_next_offset: None,
+                    });
+                }
+                // Local backend miss on a metastore-miss path → the entry
+                // does not exist here.  No peer fan-out: under the
+                // ObserverBackend contract the metastore is authoritative
+                // for cross-node existence (each backed node eagerly
+                // syncs its own contents into it), so a genuine miss is a
+                // genuine miss.  Deterministic routing to a known writer
+                // still happens on the metastore-HIT path via
+                // `try_remote_fetch(last_writer_address)` — this branch is
+                // only reached when no row exists at all.
+                return Err(not_found());
+            }
+        };
 
         // 3a. DT_LINK transparent follow
         // (KERNEL-ARCHITECTURE.html "DT_LINK — Path-Internal Symlink").
@@ -3283,25 +3292,6 @@ impl Kernel {
             // Capture the global fallback too: later mount/global changes
             // cannot pair another store's policy or metadata with this backend.
             let route = self.capture_metastore_route(route);
-            // 4. Metadata lookup (best-effort; None means cold-cache /
-            //    backend-only file — Phase B uses this captured backend's
-            //    path fallback without resolving a newly installed store).
-            let entry =
-                Self::with_captured_metastore_route(&route, |ms| ms.get(&req.path).ok().flatten())
-                    .flatten();
-            // Reject pipe/stream — they have blocking IPC semantics that
-            // don't belong in batch reads.
-            if let Some(m) = entry.as_ref() {
-                if m.entry_type == crate::meta_store::DT_PIPE
-                    || m.entry_type == crate::meta_store::DT_STREAM
-                {
-                    results[i] = Some(Err(KernelError::IOError(format!(
-                        "batch read does not support pipes/streams: {}",
-                        req.path
-                    ))));
-                    continue;
-                }
-            }
             // Native INTERCEPT PRE hooks (§11 native hooks) — must fire
             // PER PATH before coalescing so ReBAC permission_hook and
             // audit hooks see every request's identity, not just the
@@ -3321,15 +3311,28 @@ impl Kernel {
                 results[i] = Some(Err(e));
                 continue;
             }
-            // Zero-length range short-circuit — narrowed to require a
-            // concrete metastore entry whose type is a readable regular
-            // file. Phase A has already run §13 permission + §11 native
-            // PRE-read hook for this path, so returning empty bytes for
-            // a proven-existing DT_REG file is authoritative.
             if let Err(error) = self.check_unscoped_content_io(&req.path, &route) {
                 results[i] = Some(Err(error));
                 continue;
             }
+            let entry = match read_metadata(&route, &req.path) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    results[i] = Some(Err(error));
+                    continue;
+                }
+            };
+            if entry
+                .as_ref()
+                .is_some_and(|m| matches!(m.entry_type, DT_PIPE | DT_STREAM))
+            {
+                results[i] = Some(Err(KernelError::IOError(format!(
+                    "batch read does not support pipes/streams: {}",
+                    req.path
+                ))));
+                continue;
+            }
+            // An empty range still needs a successful lookup and access checks.
             if req.len == Some(0) {
                 if let Some(m) = entry.as_ref() {
                     if m.entry_type != crate::meta_store::DT_LINK {
@@ -3486,11 +3489,18 @@ impl Kernel {
                                     local.push((i, Err(error)));
                                     continue;
                                 }
-                                let fresh_meta =
-                                    Self::with_captured_metastore_route(consumer_route, |ms| {
-                                        ms.get(&reqs[i].path).ok().flatten()
-                                    })
-                                    .flatten();
+                                if i == lead {
+                                    local.push((i, clone_read_result(&shared, req, None)));
+                                    continue;
+                                }
+                                let fresh_meta = match read_metadata(consumer_route, &reqs[i].path)
+                                {
+                                    Ok(entry) => entry,
+                                    Err(error) => {
+                                        local.push((i, Err(error)));
+                                        continue;
+                                    }
+                                };
                                 let consumer_cid =
                                     fresh_meta.as_ref().and_then(|m| m.content_id.as_deref());
                                 let bytes_match = match (&lead_cid, consumer_cid) {
