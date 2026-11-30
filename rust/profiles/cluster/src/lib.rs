@@ -6419,6 +6419,14 @@ async fn mint_agent_via_founder(
         }
     })
     .await?;
+    nexus_raft::transport::AgentCredential::verify_issued_material(
+        subject_id,
+        &tls.ca_pem,
+        &result.ca_pem,
+        &result.agent_cert_pem,
+        &result.agent_key_pem,
+    )
+    .map_err(CaHolderError::Refused)?;
     let out_dir = write_agent_bundle(
         &common.data_dir,
         subject_id,

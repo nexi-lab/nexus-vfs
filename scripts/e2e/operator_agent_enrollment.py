@@ -286,10 +286,20 @@ class Journey:
         assert receipt["actor"] == actor and receipt["operationId"] == claim["operationId"]
         assert Path(receipt["credentialDirectory"]).samefile(member / "agents" / actor)
         self.node.stop()
+        key = Path(receipt["credentialDirectory"]) / "agent-key.pem"
+        saved = key.with_suffix(".saved")
+        key.rename(saved)
+        try:
+            shutil.copyfile(self.data / "agents" / ("codex-" + "b" * 32) / "agent-key.pem", key)
+            mismatched = self.request("mismatched-restored-key", claim, grant, receipt_only=True)
+            assert mismatched["outcome"] == "unknown" and "certificate and key differ" in mismatched["detail"]
+        finally:
+            os.replace(saved, key)
         assert self.request("approved-offline-replay", claim, grant, receipt_only=True) == receipt
         assert digest(reservation) == approved_digest and output.read_bytes() == decision
         self.node.start()
         self.proof.update(issuerApprovedOriginalForNewNode=True, concurrentOfflineEndorsement=True,
+                          mismatchedRestoredKeyRefusedOffline=True,
                           foreignCertificateAndOrdinaryNodeRefused=True)
 
     def run(self):

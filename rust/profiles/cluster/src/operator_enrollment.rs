@@ -342,7 +342,7 @@ async fn issue(
         .map_err(|error| Failure::NotSubmitted(error.into()))?;
     let replay = || {
         verify_reservation(&attempt, &attempt_file, &leaf, &ca).map_err(Failure::Unknown)?;
-        replay_receipt(&grant, &attempt, &result_file).map_err(Failure::Unknown)
+        replay_receipt(&grant, &attempt, &result_file, &ca).map_err(Failure::Unknown)
     };
     // A reserved operation only replays its local receipt; it opens no channel.
     if !matches!(
@@ -365,7 +365,7 @@ async fn issue(
     // Persisted BEFORE the request leaves. Every error from here is Unknown,
     // including a crash, a refusal whose server semantics may differ, and loss
     // of the public reply after the credential was written. Never resubmit.
-    submit(&grant, &attempt, channel, &result_file)
+    submit(&grant, &attempt, channel, &result_file, &ca)
         .await
         .map_err(Failure::Unknown)
 }
@@ -439,13 +439,14 @@ async fn reconcile(
     result_file: &Path,
 ) -> Result<Receipt> {
     if !absent(result_file)? {
-        return replay_receipt(grant, attempt, result_file);
+        return replay_receipt(grant, attempt, result_file, &tls.ca_pem);
     }
     let actor = &attempt.claim.actor;
     ensure!(
         absent(&grant.node_data_directory.join("agents").join(actor))?,
         "local credential path exists without an issuance receipt; inspect the original bundle"
     );
+    let ca = tls.ca_pem.clone();
     let mut channel = MintAgentChannel::connect(&grant.endpoint, Some(tls), 10).await?;
     let key = auth::agent_store_key(actor);
     let records = channel.list_keys().await?.map_err(anyhow::Error::msg)?;
@@ -453,10 +454,15 @@ async fn reconcile(
         !records.iter().any(|(id, _)| id == &key),
         "issuer already records the original actor; no replacement credential requested"
     );
-    submit(grant, attempt, channel, result_file).await
+    submit(grant, attempt, channel, result_file, &ca).await
 }
 
-fn replay_receipt(grant: &Grant, attempt: &Attempt, result_file: &Path) -> Result<Receipt> {
+fn replay_receipt(
+    grant: &Grant,
+    attempt: &Attempt,
+    result_file: &Path,
+    trusted_ca: &[u8],
+) -> Result<Receipt> {
     let actor = &attempt.claim.actor;
     let receipt: Receipt = read_json(result_file).context(
         "original issuance may have committed; no RPC retry; operator recovery required",
@@ -471,6 +477,14 @@ fn replay_receipt(grant: &Grant, attempt: &Attempt, result_file: &Path) -> Resul
     let loaded = nexus_raft::transport::AgentCredential::load(&receipt.credential_directory)
         .map_err(anyhow::Error::msg)?;
     ensure!(loaded.agent == *actor, "persisted credential actor changed");
+    nexus_raft::transport::AgentCredential::verify_issued_material(
+        actor,
+        trusted_ca,
+        &loaded.ca_pem,
+        &loaded.cert_pem,
+        &loaded.key_pem,
+    )
+    .map_err(anyhow::Error::msg)?;
     Ok(receipt)
 }
 
@@ -480,6 +494,7 @@ async fn submit(
     attempt: &Attempt,
     channel: MintAgentChannel,
     result_file: &Path,
+    trusted_ca: &[u8],
 ) -> Result<Receipt> {
     let actor = &attempt.claim.actor;
     ensure!(
@@ -492,14 +507,14 @@ async fn submit(
         "MintAgent returned a refusal: {}",
         response.error.as_deref().unwrap_or("unspecified")
     );
-    ensure!(
-        super::certificate_sha256_hex(&response.ca_pem)? == grant.ca_certificate_sha256,
-        "MintAgent returned another CA"
-    );
-    ensure!(
-        !response.agent_cert_pem.is_empty() && !response.agent_key_pem.is_empty(),
-        "MintAgent returned an incomplete credential"
-    );
+    nexus_raft::transport::AgentCredential::verify_issued_material(
+        actor,
+        trusted_ca,
+        &response.ca_pem,
+        &response.agent_cert_pem,
+        &response.agent_key_pem,
+    )
+    .map_err(anyhow::Error::msg)?;
     let directory = super::write_agent_bundle(
         &grant.node_data_directory,
         actor,
@@ -533,7 +548,7 @@ pub(super) async fn run(grant: &Path, recover_unissued: bool, receipt_only: bool
             let reservation = grant.state_directory.join(format!("{actor}.attempt.json"));
             let result = grant.state_directory.join(format!("{actor}.result.json"));
             verify_reservation(&attempt, &reservation, &tls.cert_pem, &tls.ca_pem)
-                .and_then(|()| replay_receipt(&grant, &attempt, &result))
+                .and_then(|()| replay_receipt(&grant, &attempt, &result, &tls.ca_pem))
                 .map_err(Failure::Unknown)
         }
         Ok((grant, attempt, tls)) => issue(grant, attempt, tls, recover_unissued).await,
@@ -556,7 +571,34 @@ pub(super) async fn run(grant: &Path, recover_unissued: bool, receipt_only: bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexus_raft::transport::{generate_node_cert, generate_zone_ca};
+    use nexus_raft::transport::{
+        generate_agent_cert, generate_node_cert, generate_zone_ca, AgentCredential,
+    };
+
+    #[test]
+    fn issued_material_binds_the_agent_key_and_cluster() {
+        let (ca, issuer) = generate_zone_ca("root").unwrap();
+        let (foreign, foreign_issuer) = generate_zone_ca("other").unwrap();
+        let (leaf, key) = generate_agent_cert("first", &ca, &issuer).unwrap();
+        let (_, other_key) = generate_agent_cert("second", &ca, &issuer).unwrap();
+        let (foreign_leaf, foreign_key) =
+            generate_agent_cert("first", &foreign, &foreign_issuer).unwrap();
+        let verify = |name, roots: &[u8], cert: &[u8], key: &[u8]| {
+            AgentCredential::verify_issued_material(name, &ca, roots, cert, key)
+        };
+        verify("first", &ca, &leaf, &key).unwrap();
+        assert!(verify("second", &ca, &leaf, &key).is_err());
+        assert!(verify("first", &ca, &leaf, &other_key).is_err());
+        assert!(verify("first", &ca, &foreign_leaf, &foreign_key).is_err());
+        assert!(verify("first", &foreign, &foreign_leaf, &foreign_key).is_err());
+        assert!(verify(
+            "first",
+            &[ca.as_slice(), foreign.as_slice()].concat(),
+            &leaf,
+            &key
+        )
+        .is_err());
+    }
 
     /// Write the TLS bundle a Node data directory presents for `node_id`. The
     /// display CN names the host when given (founder bootstrap) and the Node
