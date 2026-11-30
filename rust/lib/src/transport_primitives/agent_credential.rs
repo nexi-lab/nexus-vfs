@@ -74,6 +74,47 @@ pub struct LoadedCredential {
 }
 
 impl AgentCredential {
+    /// Verify issued TLS material against the expected Agent and this Node's
+    /// trust roots. Connection-time admission still owns expiry and revocation.
+    pub fn verify_issued_material(
+        agent: &str,
+        trusted_ca_pem: &[u8],
+        bundle_ca_pem: &[u8],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+    ) -> Result<(), String> {
+        use rustls::pki_types::{pem::PemObject, PrivateKeyDer};
+        use x509_parser::prelude::{FromDer, X509Certificate};
+
+        let trusted = super::foreign_ca::certificate_ders(trusted_ca_pem, "Node CA")?;
+        let supplied = super::foreign_ca::certificate_ders(bundle_ca_pem, "Agent CA")?;
+        let issuer = trusted.first().ok_or("Node CA certificate is missing")?;
+        if supplied.first() != Some(issuer) || supplied.iter().any(|ca| !trusted.contains(ca)) {
+            return Err("Agent credential has another trust root".into());
+        }
+        let leaf_der = super::first_certificate_der(cert_pem, "Agent certificate")?;
+        let (remaining, leaf) =
+            X509Certificate::from_der(&leaf_der).map_err(|_| "invalid Agent certificate")?;
+        let (trailing, ca) =
+            X509Certificate::from_der(issuer).map_err(|_| "invalid issuer certificate")?;
+        if !remaining.is_empty()
+            || !trailing.is_empty()
+            || !super::authorship::cert_signed_by(&leaf, &ca)
+            || super::authorship::agent_name_from_x509(&leaf).as_deref() != Some(agent)
+        {
+            return Err("issuer and Agent do not match the issued certificate".into());
+        }
+        let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|_| "invalid Agent key PEM")?;
+        let signer = rustls::crypto::ring::default_provider()
+            .key_provider
+            .load_private_key(key)
+            .map_err(|_| "invalid Agent TLS key")?;
+        if signer.public_key().as_deref() != Some(leaf.public_key().raw) {
+            return Err("Agent certificate and key differ".into());
+        }
+        Ok(())
+    }
+
     /// The manifest for an agent whose bundle uses the mint's standard filenames.
     ///
     /// The single definition of that layout: a mint calls this rather than writing

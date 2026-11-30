@@ -93,7 +93,11 @@ Node. A legacy reservation pins the exact Node leaf by SHA-256. It can replay
 under the current grant when that same validated leaf is still installed.
 A changed legacy leaf requires separate ownership evidence.
 
-A valid local receipt replays offline. When both the receipt and bundle path
+A valid local receipt replays offline. Mint responses and restored credentials
+must name the expected Agent in their signed certificate, match its private
+key and use the Node's pinned issuing CA. The issued trust bundle may carry
+only roots the Node already trusts. A mismatch leaves the operation pending
+for reconciliation. When both the receipt and bundle path
 are absent, the client asks the selected issuer for its applied name records
 using `ListKeys`. A reported name, a refused listing or partial local
 material leaves the operation Unknown. Following an empty observation, the
