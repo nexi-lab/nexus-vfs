@@ -201,6 +201,13 @@ jobs:
         shell: bash
         run: python scripts/e2e/operator_agent_enrollment.py --daemon target/release/${{ matrix.binary }} --operator target/release/${{ matrix.operator_binary }} --output "$RUNNER_TEMP/operator-enrollment"
 
+      - name: Qualify issuer and desktop under separate Windows accounts
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        env:
+          NEXUS_QUALIFICATION_RUNNER: ${{ runner.environment }}
+        run: ./scripts/e2e/windows_enrollment_accounts.ps1 -Daemon target/release/${{ matrix.binary }} -Operator target/release/${{ matrix.operator_binary }}
+
       - name: Retain Windows operator journey evidence
         if: always() && runner.os == 'Windows'
         uses: actions/upload-artifact@v4
