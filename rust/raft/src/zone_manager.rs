@@ -6,6 +6,9 @@
 
 #![cfg(all(feature = "grpc", has_protos))]
 
+mod static_mounts;
+use static_mounts::StaticMounts;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -345,11 +348,7 @@ pub struct ZoneManager {
     /// every installed replacement.
     node_identity_holders: parking_lot::Mutex<Vec<NodeIdentityHolder>>,
     local_node_renewer_slot: crate::ca_issuer::LocalNodeRenewerSlot,
-    /// Static topology mounts staged by `bootstrap_static`, drained
-    /// incrementally by `apply_topology` as parent + target zones'
-    /// leaders settle. BTreeMap so parent paths process before children.
-    /// Empty when no static topology is configured.
-    pending_mounts: parking_lot::Mutex<BTreeMap<String, MountDecl>>,
+    static_mounts: StaticMounts,
     local_zone_operation: parking_lot::Mutex<()>,
 }
 
@@ -709,7 +708,7 @@ impl PreparedZoneManager {
             foreign_ca_verifier,
             node_identity_holders: parking_lot::Mutex::new(Vec::new()),
             local_node_renewer_slot,
-            pending_mounts: parking_lot::Mutex::new(BTreeMap::new()),
+            static_mounts: StaticMounts::default(),
             local_zone_operation: parking_lot::Mutex::new(()),
         }))
     }
@@ -1333,8 +1332,7 @@ impl ZoneManager {
             }
             self.create_zone(zone_id)?;
         }
-        let mut pending = self.pending_mounts.lock();
-        pending.clear();
+        let mut declared = BTreeMap::new();
         for (path, decl) in mounts {
             if deprovisioned.contains(&decl.zone) {
                 tracing::warn!(
@@ -1363,156 +1361,41 @@ impl ZoneManager {
                 );
                 continue;
             }
-            pending.insert(path.clone(), decl.clone());
+            declared.insert(path.clone(), decl.clone());
         }
+        self.static_mounts.replace(declared);
         Ok(())
     }
 
     /// Snapshot of mounts staged by `bootstrap_static` that have not
     /// yet been applied. Empty when topology has converged.
     pub fn pending_mounts(&self) -> BTreeMap<String, MountDecl> {
-        self.pending_mounts.lock().clone()
+        self.static_mounts.pending()
     }
 
-    /// Drive Day-1 topology toward convergence. Idempotent and
-    /// crash-safe — every node calls this on a health-check tick;
-    /// each writes only the zones for which it can reach the leader.
-    /// Mirrors Python `ZoneManager._apply_topology` (the trickiest
-    /// piece of the federation orchestrator).
-    ///
-    /// Steps:
-    ///   1. Create the root "/" entry in `root_zone_id` if missing
-    ///      (needs root-zone leader).
-    ///   2. Walk pending mounts in path-depth order (parents first).
-    ///      For each:
-    ///        * Resolve the actual parent zone via longest-prefix
-    ///          match against already-applied mounts (nested mount
-    ///          handling: e.g. `/corp/eng` is owned by `corp`, not
-    ///          root).
-    ///        * Step 1 — DT_MOUNT write: write DT_DIR + DT_MOUNT in
-    ///          the parent zone. Skipped if a DT_MOUNT to the same
-    ///          target is already present (idempotency).
-    ///        * Step 2 — link bump: bump the target zone's
-    ///          `i_links_count` to reflect every pending mount
-    ///          referencing it.
-    ///   3. Per-mount errors leave that mount in `pending_mounts` for
-    ///      the next call. Only `Ok(true)` indicates full convergence.
+    /// Reconcile the declared routes and their target directories and link counts.
+    /// An unavailable zone leaves its mount pending for the next pass.
     pub fn apply_topology(&self, root_zone_id: &str) -> Result<bool> {
-        // Root "/" entry must exist before any mount path resolution.
         if !self.ensure_root_entry(root_zone_id)? {
             return Ok(false);
         }
-
-        let snapshot = self.pending_mounts.lock().clone();
-        if snapshot.is_empty() {
-            return Ok(true);
-        }
-
-        // Sort by path depth so a parent mount lands before its children
-        // (longest-prefix nested mount resolution depends on it).
-        let mut sorted: Vec<(String, MountDecl)> = snapshot.into_iter().collect();
-        sorted.sort_by_key(|(path, _)| path.matches('/').count());
-
-        // Per-target expected link counts: every pending mount pointing
-        // at the same zone increments its i_links_count once.
-        let mut expected: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-        for (_, decl) in &sorted {
-            *expected.entry(decl.zone.clone()).or_insert(0) += 1;
-        }
-
-        // `active` maps an applied mount path to the ZONE it mounts, which is
-        // what longest-prefix parent resolution needs; `remaining` keeps the
-        // whole declaration, because a retry must re-apply the same subtree.
-        let mut active: BTreeMap<String, String> = BTreeMap::new();
-        let mut remaining: BTreeMap<String, MountDecl> = BTreeMap::new();
-
-        for (global_path, decl) in &sorted {
-            let target_zone = decl.zone.as_str();
-            // Resolve the parent zone via longest-prefix match against
-            // already-applied mounts. Falls back to root.
-            let mut parent_zone = root_zone_id.to_string();
-            let mut local_path = global_path.clone();
-            for (mp, mz) in active.iter().rev() {
-                if global_path.len() > mp.len()
-                    && global_path.starts_with(mp.as_str())
-                    && global_path.as_bytes()[mp.len()] == b'/'
-                {
-                    parent_zone = mz.clone();
-                    local_path = global_path[mp.len()..].to_string();
-                    break;
-                }
+        self.static_mounts.reconcile(|global_path, mount| {
+            let parent = mount.parent.as_deref().unwrap_or(root_zone_id);
+            let target = &mount.decl.zone;
+            let subtree = &mount.decl.subtree;
+            if let Err(error) = self.write_mount_entry(parent, &mount.key, target, subtree) {
+                tracing::debug!(global_path, parent, target, subtree, %error, "DT_MOUNT write deferred");
+                return Ok(false);
             }
-
-            // Step 1: DT_MOUNT in parent zone, carrying the DECLARED subtree.
-            // This is what keeps several mounts of one zone from aliasing.
-            if let Err(err) =
-                self.write_mount_entry(&parent_zone, &local_path, target_zone, &decl.subtree)
-            {
-                tracing::debug!(
-                    "DT_MOUNT write deferred for {} (parent={} target={} subtree={}): {}",
-                    global_path,
-                    parent_zone,
-                    target_zone,
-                    decl.subtree,
-                    err
-                );
-                remaining.insert(global_path.clone(), decl.clone());
-                // Still treat as active so deeper mounts route correctly
-                // once the DT_MOUNT write lands on a later tick.
-                active.insert(global_path.clone(), target_zone.to_string());
-                continue;
+            if subtree != contracts::VFS_ROOT && !self.ensure_dir_entry(target, subtree)? {
+                return Ok(false);
             }
-
-            // Step 2: the subtree this mount exposes must exist as a directory
-            // inside the target zone, or `readdir` of a mount with nothing
-            // under it yet answers "not found" instead of "empty" — which
-            // would make `agent_list` on a fresh cluster an error. The zone's
-            // own `/` gets this from `ensure_root_entry`; before subtrees a
-            // mount's listing landed there, so the guarantee held by accident.
-            if decl.subtree != contracts::VFS_ROOT
-                && !self.ensure_dir_entry(target_zone, &decl.subtree)?
-            {
-                remaining.insert(global_path.clone(), decl.clone());
-                active.insert(global_path.clone(), target_zone.to_string());
-                continue;
+            if let Err(error) = self.ensure_links_count(target, mount.expected_links) {
+                tracing::debug!(global_path, target, %error, "link-count update deferred");
+                return Ok(false);
             }
-
-            // Step 3: ensure target zone's i_links_count >= expected.
-            let want = expected.get(target_zone).copied().unwrap_or(0);
-            if let Err(err) = self.ensure_links_count(target_zone, want) {
-                tracing::debug!(
-                    "link-count bump deferred for {} (target={}): {}",
-                    global_path,
-                    target_zone,
-                    err
-                );
-                remaining.insert(global_path.clone(), decl.clone());
-                active.insert(global_path.clone(), target_zone.to_string());
-                continue;
-            }
-
-            active.insert(global_path.clone(), target_zone.to_string());
-        }
-
-        let total = sorted.len();
-        let pending_after = remaining.len();
-        *self.pending_mounts.lock() = remaining;
-
-        if pending_after == 0 {
-            tracing::info!(
-                "Static topology applied: {} mounts via raft consensus",
-                total
-            );
             Ok(true)
-        } else {
-            tracing::info!(
-                "Topology progress: {}/{} mounts applied, {} pending",
-                total - pending_after,
-                total,
-                pending_after,
-            );
-            Ok(false)
-        }
+        })
     }
 
     /// Ensure the root `/` DT_DIR exists in `root_zone_id`. Returns

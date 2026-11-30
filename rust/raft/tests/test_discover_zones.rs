@@ -221,3 +221,57 @@ async fn discover_zones_picks_up_dt_mount_entries_added_at_runtime() {
         "runtime-added DT_MOUNT must be visible without any cache-invalidation call"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deferred_nested_mount_keeps_its_original_parent() {
+    let directory = TempDir::new().unwrap();
+    let (manager, bind) = make_node(mint_random_id(), directory.path()).await;
+    for zone in ["root", "org"] {
+        let handle = manager.create_zone(zone).unwrap();
+        assert!(handle.wait_for_leader(Duration::from_secs(10)));
+    }
+    let mounts = BTreeMap::from([
+        ("/org".into(), MountDecl::whole_zone("org")),
+        ("/org/leaf".into(), MountDecl::whole_zone("leaf")),
+    ]);
+    manager
+        .bootstrap_static_async(vec!["org".into()], mounts)
+        .await
+        .unwrap();
+    assert!(!manager.apply_topology_async("root").await.unwrap());
+    assert_eq!(
+        manager.pending_mounts().keys().collect::<Vec<_>>(),
+        ["/org/leaf"]
+    );
+    let leaf = manager.create_zone("leaf").unwrap();
+    assert!(leaf.wait_for_leader(Duration::from_secs(10)));
+    drive_apply_topology_to_convergence(&manager, "root").await;
+
+    // DiscoverZones enumerates the private root's mount rows. A retried nested
+    // mount still belongs inside org and must not become a second root export.
+    let exports = call_discover_zones_rpc(&format!("http://{bind}"), None, 5)
+        .await
+        .unwrap();
+    let paths: Vec<_> = exports.into_iter().map(|m| m.mount_path).collect();
+    assert_eq!(paths, ["/org"]);
+    let row = manager
+        .get_zone("org")
+        .unwrap()
+        .consensus_node()
+        .read_linearizable(|sm| sm.get_metadata("/leaf"))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let stored =
+        <nexus_raft::transport::proto::nexus::core::FileMetadata as prost::Message>::decode(
+            &row[..],
+        )
+        .unwrap();
+    assert_eq!(stored.target_zone_id, "leaf");
+    assert_eq!(
+        manager.get_links_count_linearizable("leaf").unwrap(),
+        Some(1)
+    );
+    manager.shutdown();
+}
