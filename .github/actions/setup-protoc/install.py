@@ -19,14 +19,19 @@ else:
     target = {'Darwin': 'osx', 'Linux': 'linux'}[system] + '-' + architecture
     executable = 'protoc'
 url = f'https://github.com/protocolbuffers/protobuf/releases/download/v{VERSION}/protoc-{VERSION}-{target}.zip'
+download_url = url
 for attempt in range(4):
     try:
-        with urllib.request.urlopen(url, timeout=120) as response:
+        with urllib.request.urlopen(download_url, timeout=120) as response:
             data = response.read(32 * 1024 * 1024 + 1)
         break
     except urllib.error.HTTPError as error:
-        if attempt == 3 or error.code not in (429, 500, 502, 503, 504):
+        expired_redirect = error.code == 618 and str(error.reason).lower() == 'jwt:expired'
+        if attempt == 3 or not (expired_redirect or error.code in (429, 500, 502, 503, 504)):
             raise
+        if expired_redirect:
+            # A cached release redirect can outlive its signed asset URL.
+            download_url = f'{url}?refresh={time.time_ns()}'
         time.sleep(2 ** attempt)
     except (urllib.error.URLError, TimeoutError):
         if attempt == 3:
