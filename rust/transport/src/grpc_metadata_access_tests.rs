@@ -171,6 +171,7 @@ async fn stat_and_batch_stat_require_current_file_grants() {
 struct DelayedMetadata {
     ready: std::sync::atomic::AtomicBool,
     barriers: std::sync::atomic::AtomicUsize,
+    shared_consumer_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl kernel::meta_store::MetaStore for DelayedMetadata {
@@ -178,7 +179,12 @@ impl kernel::meta_store::MetaStore for DelayedMetadata {
         &self,
         path: &str,
     ) -> Result<Option<kernel::meta_store::FileMetadata>, kernel::meta_store::MetaStoreError> {
-        if path == "/shared/blocked" {
+        let refused_on_recheck = path == "/shared/consumer"
+            && self
+                .shared_consumer_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                == 1;
+        if path == "/shared/blocked" || refused_on_recheck {
             use kernel::meta_store::{MetaStoreError, MetadataVisibility, VisibilityError};
             return Err(MetaStoreError::Visibility(VisibilityError {
                 reason: MetadataVisibility::ReplicaBehind {
@@ -186,6 +192,14 @@ impl kernel::meta_store::MetaStore for DelayedMetadata {
                     applied: 9,
                 },
                 message: "local read is behind".into(),
+            }));
+        }
+        if matches!(path, "/shared/lead" | "/shared/consumer") {
+            return Ok(Some(kernel::meta_store::FileMetadata {
+                path: path.into(),
+                size: 6,
+                content_id: Some("native".into()),
+                ..Default::default()
             }));
         }
         Ok(
@@ -245,6 +259,102 @@ impl kernel::meta_store::MetaStore for DelayedMetadata {
     fn delete(&self, _: &str) -> Result<bool, kernel::meta_store::MetaStoreError> {
         unreachable!()
     }
+}
+
+#[tokio::test]
+async fn file_reads_preserve_the_metadata_refusal_with_local_bytes_present() {
+    use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+    use kernel::kernel::vfs_proto::{BatchReadItemRequest, BatchReadRequest, ReadRequest};
+    use serde_json::{json, Value};
+
+    let kernel = Arc::new(kernel_with_mem_backend());
+    let ctx = OperationContext::new("setup", "root", true, None, true);
+    let backend = kernel
+        .vfs_router_arc()
+        .route("/", "root")
+        .unwrap()
+        .backend
+        .unwrap();
+    for (key, bytes) in [
+        ("blocked", b"old bytes".as_slice()),
+        ("native", b"native".as_slice()),
+    ] {
+        backend.write_content(bytes, key, &ctx, 0).unwrap();
+    }
+    let store = Arc::new(DelayedMetadata::default());
+    kernel
+        .mount(
+            "/shared",
+            MountOptions::new(&ctx, "memory")
+                .with_backend(backend)
+                .with_metastore(store.clone()),
+        )
+        .unwrap();
+    let mut service = VfsServiceImpl::for_test(kernel);
+    service.auth = Arc::new(AgentAuth);
+    let (mut client, stop, server) = serve(service).await;
+    let refused = client
+        .read(ReadRequest {
+            path: "/shared/blocked".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(refused.is_error && refused.content.is_empty());
+    let batch = |paths: &[&str]| BatchReadRequest {
+        items: paths
+            .iter()
+            .map(|path| BatchReadItemRequest {
+                path: (*path).into(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let rows = client
+        .batch_read(batch(&[
+            "/shared/blocked",
+            "/shared/native",
+            "/shared/lead",
+            "/shared/consumer",
+        ]))
+        .await
+        .unwrap()
+        .into_inner()
+        .results;
+    assert!(rows[0].is_error && rows[0].content.is_empty());
+    assert!(rows[3].is_error && rows[3].content.is_empty());
+    store
+        .shared_consumer_reads
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let reversed = client
+        .batch_read(batch(&["/shared/consumer", "/shared/lead"]))
+        .await
+        .unwrap()
+        .into_inner()
+        .results;
+    assert!(reversed[0].is_error && reversed[0].content.is_empty());
+    assert!(!reversed[1].is_error);
+    assert_eq!(reversed[1].content, b"native");
+    for payload in [
+        &refused.error_payload,
+        &rows[0].error_payload,
+        &rows[3].error_payload,
+        &reversed[0].error_payload,
+    ] {
+        let error: Value = serde_json::from_slice(payload).unwrap();
+        assert_eq!(
+            error["data"],
+            json!({"reason": "ReplicaBehind", "required_index": u64::MAX.to_string(), "applied_index": "9"})
+        );
+    }
+    assert!(!rows[1].is_error);
+    assert_eq!(rows[1].content, b"native");
+    assert!(!rows[2].is_error);
+    assert_eq!(rows[2].content, b"native");
+    stop.send(()).unwrap();
+    server.await.unwrap();
 }
 
 #[tokio::test]
