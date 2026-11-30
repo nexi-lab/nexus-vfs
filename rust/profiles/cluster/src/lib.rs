@@ -3780,6 +3780,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                     break;
                 }
                 Ok(_) => tokio::time::sleep(TOPOLOGY_TICK).await,
+                Err(err @ nexus_raft::raft::RaftError::Config(_)) => return Err(err.into()),
                 Err(err) => {
                     tracing::warn!(%err, "apply_topology error during driver-mount drain; retrying");
                     tokio::time::sleep(TOPOLOGY_TICK).await;
@@ -3933,7 +3934,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // tells them apart by SAN type — so there is no separate agent bind.
     let zm_for_loop = zm.clone();
     let ready_for_loop = Arc::clone(&data_plane_ready);
-    let topology_handle = tokio::spawn(async move {
+    let mut topology_handle = tokio::spawn(async move {
         loop {
             match zm_for_loop
                 .apply_topology_async(contracts::ROOT_ZONE_ID)
@@ -4020,6 +4021,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                     tokio::time::sleep(TOPOLOGY_TICK * 6).await;
                 }
                 Ok(false) => tokio::time::sleep(TOPOLOGY_TICK).await,
+                Err(err @ nexus_raft::raft::RaftError::Config(_)) => return err,
                 Err(err) => {
                     tracing::warn!(%err, "apply_topology error; will retry");
                     tokio::time::sleep(TOPOLOGY_TICK).await;
@@ -4058,7 +4060,13 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         }
     });
 
-    wait_for_shutdown().await;
+    let shutdown_result = tokio::select! {
+        () = wait_for_shutdown() => Ok(()),
+        outcome = &mut topology_handle => match outcome {
+            Ok(error) => Err(anyhow::Error::from(error)),
+            Err(error) => Err(anyhow::Error::from(error).context("topology task terminated")),
+        },
+    };
     tracing::info!("nexusd-cluster shutting down");
 
     // Stop the convergence loop first — it's a best-effort reconciler,
@@ -4093,7 +4101,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     rename_drain??;
     zone_drain.context("timed out draining zone tasks during shutdown")?;
     tracing::info!("ZoneManager drain complete");
-    Ok(())
+    shutdown_result
 }
 
 async fn run_share(
