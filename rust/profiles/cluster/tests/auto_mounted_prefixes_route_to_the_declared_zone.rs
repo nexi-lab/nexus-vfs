@@ -230,29 +230,34 @@ async fn an_undeclared_prefix_still_falls_back_to_root() {
     );
 }
 
+fn spawn_directory_and_team(tmp: &std::path::Path, port: u16, mounts: &str) -> Daemon {
+    let address = format!("127.0.0.1:{port}");
+    let data = tmp.join("data");
+    let identity = tmp.join("id");
+    Daemon::spawn(
+        &["--bind-addr", &address],
+        &[
+            ("NEXUS_DATA_DIR", data.to_str().unwrap()),
+            ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
+            ("NEXUS_ADVERTISE_ADDR", &address),
+            ("NEXUS_NO_TLS", "true"),
+            ("NEXUS_INSECURE_NO_AUTH", "true"),
+            ("NEXUS_CLUSTER_INIT", "directory,team"),
+            ("NEXUS_CLUSTER_INIT_MOUNTS", mounts),
+            ("RUST_LOG", LOG_FILTER),
+        ],
+    )
+}
+
+const NESTED_MOUNTS: &str = "/agents=directory,/agents/team=team";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nested_mount_in_a_replicated_subtree_routes_to_its_declared_zone_after_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let port = free_port();
-    let address = format!("127.0.0.1:{port}");
-    let data = tmp.path().join("data");
-    let identity = tmp.path().join("id");
-    let env = [
-        ("NEXUS_DATA_DIR", data.to_str().unwrap()),
-        ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
-        ("NEXUS_ADVERTISE_ADDR", address.as_str()),
-        ("NEXUS_NO_TLS", "true"),
-        ("NEXUS_INSECURE_NO_AUTH", "true"),
-        ("NEXUS_CLUSTER_INIT", "directory,team"),
-        (
-            "NEXUS_CLUSTER_INIT_MOUNTS",
-            "/agents=directory,/agents/team=team",
-        ),
-        ("RUST_LOG", LOG_FILTER),
-    ];
     let marker = "/agents/team/member";
     for first_boot in [true, false] {
-        let mut daemon = Daemon::spawn(&["--bind-addr", &address], &env);
+        let mut daemon = spawn_directory_and_team(tmp.path(), port, NESTED_MOUNTS);
         daemon.wait_ready(BUDGET).await.unwrap();
         let mut vfs = Vfs::dial_ready(port, BUDGET).await;
         if first_boot {
@@ -260,5 +265,44 @@ async fn nested_mount_in_a_replicated_subtree_routes_to_its_declared_zone_after_
         }
         assert_eq!(vfs.stat_zone(marker, "").await.as_deref(), Some("team"));
         assert_eq!(vfs.read_file(marker, "").await.unwrap(), b"member");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mounting_over_populated_subtree_exits_and_both_original_files_remain_readable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let existing = "/agents=directory,/other=team";
+    let files = [
+        ("/agents/team/member", b"source".as_slice(), "directory"),
+        ("/other/member", b"independent target".as_slice(), "team"),
+    ];
+    {
+        let mut daemon = spawn_directory_and_team(tmp.path(), port, existing);
+        daemon.wait_ready(BUDGET).await.unwrap();
+        let mut vfs = Vfs::dial_ready(port, BUDGET).await;
+        for (path, content, zone) in files {
+            vfs.write_file(path, content, "").await.unwrap();
+            assert_eq!(vfs.stat_zone(path, "").await.as_deref(), Some(zone));
+        }
+    }
+    let mut refused =
+        spawn_directory_and_team(tmp.path(), port, &format!("/aaa=directory,{NESTED_MOUNTS}"));
+    let log = refused
+        .wait_exit(BUDGET)
+        .await
+        .expect("occupied mount must exit");
+    assert!(
+        log.contains("static mount /agents/team would hide existing entries"),
+        "{log}"
+    );
+    assert!(!log.contains("VFS data plane ready"));
+    let mut original = spawn_directory_and_team(tmp.path(), port, existing);
+    original.wait_ready(BUDGET).await.unwrap();
+    let mut vfs = Vfs::dial_ready(port, BUDGET).await;
+    assert_eq!(vfs.stat_zone("/aaa/agents/team/member", "").await, None);
+    for (path, content, zone) in files {
+        assert_eq!(vfs.stat_zone(path, "").await.as_deref(), Some(zone));
+        assert_eq!(vfs.read_file(path, "").await.unwrap(), content);
     }
 }
