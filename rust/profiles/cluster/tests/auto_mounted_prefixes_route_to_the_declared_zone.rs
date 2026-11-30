@@ -229,3 +229,36 @@ async fn an_undeclared_prefix_still_falls_back_to_root() {
          test above vacuous"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nested_mount_in_a_replicated_subtree_routes_to_its_declared_zone_after_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let address = format!("127.0.0.1:{port}");
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("id");
+    let env = [
+        ("NEXUS_DATA_DIR", data.to_str().unwrap()),
+        ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
+        ("NEXUS_ADVERTISE_ADDR", address.as_str()),
+        ("NEXUS_NO_TLS", "true"),
+        ("NEXUS_INSECURE_NO_AUTH", "true"),
+        ("NEXUS_CLUSTER_INIT", "directory,team"),
+        (
+            "NEXUS_CLUSTER_INIT_MOUNTS",
+            "/agents=directory,/agents/team=team",
+        ),
+        ("RUST_LOG", LOG_FILTER),
+    ];
+    let marker = "/agents/team/member";
+    for first_boot in [true, false] {
+        let mut daemon = Daemon::spawn(&["--bind-addr", &address], &env);
+        daemon.wait_ready(BUDGET).await.unwrap();
+        let mut vfs = Vfs::dial_ready(port, BUDGET).await;
+        if first_boot {
+            vfs.write_file(marker, b"member", "").await.unwrap();
+        }
+        assert_eq!(vfs.stat_zone(marker, "").await.as_deref(), Some("team"));
+        assert_eq!(vfs.read_file(marker, "").await.unwrap(), b"member");
+    }
+}
