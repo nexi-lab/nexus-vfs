@@ -20,6 +20,8 @@ mod replica_transport;
 mod revocation;
 #[path = "node_rpc_boundaries/storage_transport.rs"]
 mod storage_transport;
+#[path = "common/throttled_link.rs"]
+mod throttled_link;
 
 use lib::transport_primitives::{FederatedClientCertVerifier, ForeignCaAnchor};
 use nexus_raft::transport::proto::{
