@@ -230,6 +230,68 @@ class Journey:
         assert digest(bundle / "agent-key.pem") == key and pending.read_bytes() == original
         self.proof.update(legacyReceiptOffline=True, concurrentExplicitRecovery=True)
 
+    def issuer_handoff(self, state, member, foreign_leaf):
+        """Recover a real pre-submission reservation on a different enrolled Node."""
+        claim = self.claim("7", "8")
+        actor = claim["actor"]
+        # A pre-existing local bundle stops submit after reservation, before MintAgent.
+        obstruction = self.data / "agents" / actor
+        obstruction.mkdir()
+        refused = self.request("original-write-stopped-before-mint", claim)
+        assert refused["outcome"] == "unknown" and "credential path already exists" in refused["detail"]
+        obstruction.rmdir()
+        reservation = state / (actor + ".attempt.json")
+        approved_digest = digest(reservation)
+        grant = self.root / "replacement-grant.json"
+        subprocess.run([str(self.operator), "--initialize", "--grant", str(grant),
+                        "--data-dir", str(member), "--endpoint", f"https://{self.node.address}",
+                        "--workspace-root", str(self.workspace)], env=self.node.env, check=True,
+                       capture_output=True, timeout=30)
+        destination = json.loads(grant.read_bytes())["ownerNodeIdentity"]
+        assert self.request("handoff-required", claim, grant, recover=True)["outcome"] == "unknown"
+        cert = (member / "tls/node.pem").read_bytes()
+        output = self.root / "admin-decision.sig"
+
+        def endorse(leaf, target=destination, approved=approved_digest, signer=None, export=output):
+            return subprocess.run([str(self.daemon), "endorse-enrollment-handoff",
+                "--approved-reservation-sha256", approved, "--approved-destination", target,
+                "--output", str(export)], env=self.node.env | {"NEXUS_DATA_DIR": str(signer or self.data)},
+                input=leaf, capture_output=True, timeout=20)
+
+        self.node.stop()
+        agent_leaf = (self.data / "agents" / ("codex-" + "b" * 32) / "agent.pem").read_bytes()
+        for result in (endorse(cert, target="nexus://zone/root/node/0"), endorse(foreign_leaf), endorse(agent_leaf),
+                       endorse(cert, approved="invalid"), endorse(cert, signer=member)):
+            assert result.returncode != 0 and not output.exists()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(endorse, [cert, cert]))
+        assert all(p.returncode == 0 for p in results), [p.stderr for p in results]
+        decision = output.read_bytes()
+        assert 0 < len(decision) <= 72
+        assert endorse(cert, approved="0" * 64).returncode != 0
+        assert endorse(cert).returncode == 0 and decision == output.read_bytes()
+        other = state / (self.claim("b", "2")["actor"] + ".attempt.json")
+        other_decision = self.root / "other-decision.sig"
+        assert endorse(cert, approved=digest(other), export=other_decision).returncode == 0
+        installed = state / (actor + ".handoff.sig")
+        shutil.copyfile(other_decision, installed)
+        self.node.start()
+        assert self.request("valid-signature-for-another-reservation", claim, grant, recover=True)["outcome"] == "unknown"
+        assert not (state / (actor + ".result.json")).exists()
+        shutil.copyfile(output, installed)
+        assert self.request("approved-handoff-different-operation", self.claim("7", "6"),
+                            grant, recover=True)["outcome"] == "unknown"
+        assert not (state / (actor + ".result.json")).exists()
+        receipt = self.request("approved-recovery-on-replacement-node", claim, grant, recover=True)
+        assert receipt["actor"] == actor and receipt["operationId"] == claim["operationId"]
+        assert Path(receipt["credentialDirectory"]).samefile(member / "agents" / actor)
+        self.node.stop()
+        assert self.request("approved-offline-replay", claim, grant, receipt_only=True) == receipt
+        assert digest(reservation) == approved_digest and output.read_bytes() == decision
+        self.node.start()
+        self.proof.update(issuerApprovedOriginalForNewNode=True, concurrentOfflineEndorsement=True,
+                          foreignCertificateAndOrdinaryNodeRefused=True)
+
     def run(self):
         self.node.start()
         identity = f"nexus://zone/root/node/{node_id(self.data)}"
@@ -368,6 +430,9 @@ class Journey:
         other_ca = self.variant("other-ca", policy, nodeDataDirectory=str(foreign.data))
         self.refused("other-ca", self.claim("f", "6"), other_ca, "operator cluster CA changed")
         assert not (state / (self.claim("f", "6")["actor"] + ".attempt.json")).exists()
+
+        self.proof["stage"] = "issuer-approved enrollment transfer"
+        self.issuer_handoff(state, member, (foreign.data / "tls/node.pem").read_bytes())
 
         self.proof["stage"] = "doctor diagnoses a certificate naming another Node"
         (member / ".node_id").write_bytes(secrets.token_bytes(8))

@@ -38,6 +38,7 @@ pub use authorization::CurrentResourceGrants;
 #[cfg(feature = "experimental-managed-agent-csr")]
 mod csr_cli;
 mod doctor;
+mod enrollment_handoff;
 #[cfg(feature = "experimental-managed-agent-csr")]
 mod managed_csr;
 #[cfg(feature = "experimental-managed-agent-csr")]
@@ -1079,6 +1080,8 @@ enum Cmd {
     /// fingerprint, records its hash where `--accept-enrollments` reads it, and
     /// prints the token to stdout. k3s/kubeadm model.
     EnrollToken {},
+    /// Approve one historical Agent enrollment for a certified destination Node.
+    EndorseEnrollmentHandoff(enrollment_handoff::issuer::Approval),
     /// PRE-provision this node's mTLS cert from a founder using a join token.
     ///
     /// Usually unnecessary: passing `--token` (+ `--peers`) to the daemon
@@ -1428,6 +1431,9 @@ where
                     target,
                 }) => run_remove_voter(&peer_addr, &zone_id, target).await,
                 Some(Cmd::EnrollToken {}) => run_enroll_token(&args.common),
+                Some(Cmd::EndorseEnrollmentHandoff(approval)) => {
+                    approval.run(&args.common.data_dir, std::io::stdin().lock())
+                }
                 Some(Cmd::RenewCertificate {}) => run_renew_certificate(&args.common).await,
                 Some(Cmd::Enroll { peer_addr, token }) => {
                     // `join_cluster_and_provision_tls` spins its own runtime and
