@@ -862,8 +862,13 @@ fn create_founder_zone(
 /// holds nothing; one a leader reached may already be a member's, and stays.
 /// Returns whether no replica of the zone remains.
 fn discard_unadmitted_replica(zm: &ZoneManager, zone_id: &str) -> bool {
-    let Some(zone) = zm.get_zone(zone_id) else {
-        return true;
+    let zone = match zm.try_get_zone(zone_id) {
+        Ok(Some(zone)) => zone,
+        Ok(None) => return true,
+        Err(error) => {
+            tracing::warn!(zone = %zone_id, %error, "Cannot establish whether the unadmitted replica is empty");
+            return false;
+        }
     };
     let node = zone.consensus_node();
     let reached = node.last_index() > 0
@@ -1025,7 +1030,11 @@ fn attempt_join_zone_round(
 ) -> Result<(), JoinRoundFailure> {
     // Register locally with skip_bootstrap FIRST so this node's gRPC server
     // can serve append-entries from the leader once AddNode commits.
-    if zm.get_zone(zone_id).is_none() {
+    if zm
+        .try_get_zone(zone_id)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
         zm.join_zone(zone_id, as_learner)
             .map_err(|e| format!("local join_zone setup failed: {e}"))?;
     }
@@ -1051,12 +1060,15 @@ fn attempt_join_zone_round(
             // entry or snapshot applies on this node, so the join ends with
             // the authoritative ConfState persisted and naming this node —
             // see `wait_for_membership`.
-            let zh = zm.get_zone(zone_id).ok_or_else(|| {
-                format!(
-                    "zone '{zone_id}' missing from registry after successful JoinZone — \
+            let zh = zm
+                .try_get_zone(zone_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| {
+                    format!(
+                        "zone '{zone_id}' missing from registry after successful JoinZone — \
                      internal invariant broken",
-                )
-            })?;
+                    )
+                })?;
             wait_for_membership(&zh, zone_id, node_id, as_learner, JOIN_ZONE_APPLY_WAIT)?;
             Ok(())
         }
@@ -1286,7 +1298,7 @@ pub fn bootstrap_or_join_zone(
     // (e.g. ConfState set by a crashed `nexusd-cluster join` whose log
     // entries weren't fsynced).  See `check_zone_resumable` for the
     // invariant set.
-    if let Some(zh) = zm.get_zone(zone_id) {
+    if let Some(zh) = zm.try_get_zone(zone_id).map_err(|e| e.to_string())? {
         match check_zone_resumable(zh.as_ref()) {
             Ok(()) => {
                 tracing::info!(
@@ -1468,7 +1480,10 @@ pub fn join_zone_via_peers(
         max_attempts = ?max_attempts,
         "requesting zone membership through JoinZone",
     );
-    let created = zm.get_zone(zone_id).is_none();
+    let created = zm
+        .try_get_zone(zone_id)
+        .map_err(JoinZoneError::Local)?
+        .is_none();
     if created {
         zm.join_zone(zone_id, as_learner)
             .map_err(JoinZoneError::Local)?;
@@ -1573,8 +1588,8 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
     ) -> CoordinatorResult<Arc<dyn MetaStore>> {
         let zm = self.zm().ok_or("federation not active")?;
         let consensus = zm
-            .registry()
-            .get_node(zone_id)
+            .try_get_node(zone_id)
+            .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("zone {zone_id} not loaded"))?;
         let runtime = self.runtime.get().cloned().ok_or("runtime missing")?;
         // Mount point: root zone shows under "/", named zones under "/<id>".
@@ -1598,8 +1613,8 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
             .get()
             .ok_or("federation runtime not initialised")?;
         let consensus = zm
-            .registry()
-            .get_node(zone_id)
+            .try_get_node(zone_id)
+            .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("zone '{zone_id}' not loaded locally"))?;
         let backend = crate::federation::DistributedLocks::new(consensus, runtime.clone());
         Ok(Arc::new(backend))
@@ -1662,7 +1677,11 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
     #[allow(clippy::result_large_err)]
     fn create_zone(&self, kernel: &Kernel, zone_id: &str) -> CoordinatorResult<()> {
         let zm = self.zm().ok_or("federation not active")?;
-        if zm.get_zone(zone_id).is_some() {
+        if zm
+            .try_get_zone(zone_id)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
             self.install_apply_cb_for_zone(kernel, zone_id);
             return Ok(());
         }
@@ -1691,9 +1710,13 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
         let self_address = registry.self_address();
 
         // Root-leader path: founder creates 1-voter cluster locally.
-        let am_root_leader = zm.get_zone("root").map(|h| h.is_leader()).unwrap_or(false);
+        let am_root_leader = zm
+            .try_get_zone("root")
+            .map_err(|e| e.to_string())?
+            .is_some_and(|h| h.is_leader());
         if am_root_leader {
-            zm.create_zone(zone_id)
+            let zone_handle = zm
+                .create_zone(zone_id)
                 .map_err(|e| format!("create_zone({zone_id}): {e}"))?;
             self.install_apply_cb_for_zone(kernel, zone_id);
 
@@ -1702,9 +1725,6 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
             // explicit campaign, raft-rs waits a full election_tick
             // (~100 ms) before self-voting, and any propose_conf_change
             // in that window returns NotLeader.
-            let zone_handle = zm
-                .get_zone(zone_id)
-                .ok_or_else(|| format!("create_zone({zone_id}): just-created zone not visible"))?;
             let consensus = zone_handle.consensus_node();
             let campaign_fut = consensus.campaign();
             let campaign_result = if tokio::runtime::Handle::try_current().is_ok() {
@@ -2674,7 +2694,7 @@ fn wire_mount_impl(
     // empty, the new zone's voter set has no quorum, and `cluster_info`
     // never reports a leader_id — the symptom that broke
     // `_wait_zone_ready` in the federation E2E suite.
-    if registry.get_node(target_zone_id).is_none() && !zm.seed_peers().is_empty() {
+    if !zm.seed_peers().is_empty() && !registry.hosts(target_zone_id) {
         tracing::info!(
             target_zone_id = %target_zone_id,
             "wire_mount: target zone not loaded locally — auto-creating raft replica"
