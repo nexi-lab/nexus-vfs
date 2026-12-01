@@ -1,6 +1,8 @@
 //! Authenticate cluster Nodes and owner replicas at the replication boundary.
 //! Replicas access admitted data zones; control operations retain Node authority.
 
+use super::current_local_node_certificate;
+use lib::transport_primitives::node_credential::{current_local_leaf, locally_signed_leaf};
 use std::{
     sync::Arc,
     task::{Context, Poll},
@@ -12,24 +14,6 @@ use tonic::{
     transport::server::{TcpConnectInfo, TlsConnectInfo},
     Status,
 };
-use x509_parser::{certificate::X509Certificate, prelude::FromDer};
-
-/// Signed identity/time/role information, not proof of key possession. Network
-/// callers must supply the actual TLS leaf; a public certificate is not auth.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalNodeCertificate {
-    pub node_id: u64,
-    pub zone_id: String,
-    pub serial: Vec<u8>,
-}
-
-impl LocalNodeCertificate {
-    /// The canonical identity URI the certificate's SAN carries. It names the
-    /// Node, not one credential: renewal keeps it while serial and key change.
-    pub fn identity_uri(&self) -> String {
-        lib::transport_primitives::node_identity_uri(&self.zone_id, self.node_id)
-    }
-}
 
 /// Identity taken from the authenticated TLS connection.
 #[derive(Clone, Copy)]
@@ -166,17 +150,6 @@ pub(super) fn authorize_raft_sender(
     Ok(peer)
 }
 
-/// Verify against the configured LOCAL cluster anchor, never the union of
-/// client-auth anchors or an issuer DN. Foreign-CA registration cannot confer
-/// Node authority. This primitive does not add CRL distribution/consensus.
-pub fn current_local_node_certificate(
-    der: &[u8],
-    local_ca_der: &[u8],
-) -> Result<LocalNodeCertificate, String> {
-    let leaf = current_local_leaf(der, local_ca_der)?;
-    node_certificate_identity(&leaf)
-}
-
 /// Validate a local-root replica's signed bootstrap identity. An expired leaf
 /// can wait for renewal; request and handshake admission still require validity.
 pub(crate) fn prepared_local_replication_id(
@@ -203,56 +176,8 @@ fn current_local_peer_certificate(
     if let Some(id) = lib::transport_primitives::replica_node_id_from_x509(&certificate)? {
         return Ok(AuthenticatedPeer::Replica(id));
     }
-    node_certificate_identity(&certificate).map(|node| AuthenticatedPeer::Node(node.node_id))
-}
-
-/// The Node a data directory's PEM TLS bundle names, under exactly the checks
-/// above: its first certificate is current, signed by the bundle's own CA and
-/// carries one canonical Node identity. Boot, operator grants and `doctor`
-/// all read a local Node identity through this one function.
-pub fn local_node_identity(cert_pem: &[u8], ca_pem: &[u8]) -> Result<LocalNodeCertificate, String> {
-    let leaf = lib::transport_primitives::first_certificate_der(cert_pem, "Node")?;
-    let ca = lib::transport_primitives::first_certificate_der(ca_pem, "cluster CA")?;
-    current_local_node_certificate(&leaf, &ca)
-}
-
-fn current_local_leaf<'a>(
-    der: &'a [u8],
-    local_ca_der: &[u8],
-) -> Result<X509Certificate<'a>, String> {
-    let leaf = locally_signed_leaf(der, local_ca_der)?;
-    if !leaf.validity().is_valid() {
-        return Err("Node certificate is malformed or outside its validity window".into());
-    }
-    Ok(leaf)
-}
-
-fn locally_signed_leaf<'a>(
-    der: &'a [u8],
-    local_ca_der: &[u8],
-) -> Result<X509Certificate<'a>, String> {
-    let (rest, leaf) = X509Certificate::from_der(der).map_err(|_| "invalid Node certificate")?;
-    if !rest.is_empty() {
-        return Err("Node certificate is malformed or outside its validity window".into());
-    }
-    let (rest, ca) =
-        X509Certificate::from_der(local_ca_der).map_err(|_| "invalid local cluster CA")?;
-    if !rest.is_empty()
-        || !ca.validity().is_valid()
-        || !lib::transport_primitives::authorship::cert_signed_by(&leaf, &ca)
-    {
-        return Err("Node certificate is not signed by the local cluster CA".into());
-    }
-    Ok(leaf)
-}
-
-fn node_certificate_identity(leaf: &X509Certificate<'_>) -> Result<LocalNodeCertificate, String> {
-    let (zone_id, node_id) = lib::transport_primitives::node_identity_from_x509(leaf)?;
-    Ok(LocalNodeCertificate {
-        node_id,
-        zone_id,
-        serial: leaf.raw_serial().to_vec(),
-    })
+    lib::transport_primitives::node_identity_from_x509(&certificate)
+        .map(|(_, id)| AuthenticatedPeer::Node(id))
 }
 
 #[derive(Clone)]
@@ -445,6 +370,7 @@ pub(super) const AGENT_CREDENTIAL_METHODS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::local_node_identity;
     use crate::transport::{generate_agent_cert, generate_node_cert, generate_zone_ca};
     fn der(p: &[u8]) -> Vec<u8> {
         ::pem::parse(p).unwrap().into_contents()
