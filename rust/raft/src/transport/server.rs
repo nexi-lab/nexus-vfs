@@ -1812,6 +1812,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
             .registry
             .published_federation_mounts()
             .await
+            .map_err(|error| Status::unavailable(error.to_string()))?
             .into_iter()
             .map(|(path, decl)| FederationZoneInfo {
                 zone_id: decl.zone,
