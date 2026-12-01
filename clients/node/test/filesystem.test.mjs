@@ -85,11 +85,16 @@ test('directory deletion opts into the existing recursive RPC and preserves auth
 test('metadata visibility survives both VFS error channels with lossless indices', async () => {
   const read = { reason: 'ReplicaBehind', required_index: '18446744073709551615', applied_index: '9' }
   const write = { reason: 'CommittedNotVisible', applied_index: '9' }
+  const deadline = { reason: 'ReadBarrierTimeout' }
   const { client, close } = await fixture({
     stat(call, reply) {
       const metadata = new grpc.Metadata()
       if (call.request.path === '/lag') metadata.set('nexus-visibility-bin', Buffer.from(JSON.stringify(read)))
+      if (call.request.path === '/deadline') metadata.set('nexus-visibility-bin', Buffer.from(JSON.stringify(deadline)))
       reply({ code: grpc.status.UNAVAILABLE, details: 'ReplicaBehind', metadata })
+    },
+    read(_call, reply) {
+      reply(null, { is_error: true, error_payload: Buffer.from(JSON.stringify({ code: -32603, message: 'read expired', data: deadline })) })
     },
     mkdir(call, reply) {
       const data = call.request.path === '/commit' ? write : { ...write, applied_index: 9 }
@@ -103,6 +108,13 @@ test('metadata visibility survives both VFS error channels with lossless indices
       assert.deepEqual(e.visibility, read)
       return true
     })
+    for (const request of [() => client.stat('/deadline', ''), () => client.read('/deadline', '')]) {
+      await assert.rejects(request, e => {
+        assert.ok(e instanceof NexusVfsError)
+        assert.deepEqual(e.visibility, deadline)
+        return true
+      })
+    }
     await assert.rejects(client.mkdir('/commit', ''), e => {
       assert.ok(e instanceof NexusVfsError)
       assert.deepEqual(e.visibility, write)

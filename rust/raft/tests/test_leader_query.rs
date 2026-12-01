@@ -88,6 +88,23 @@ async fn leader_query_requires_quorum_and_releases_after_recovery() {
     .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Unavailable);
 
+    let store = nexus_raft::zone_meta_store::ZoneMetaStore::new(
+        founder.registry().get_node(ZONE).unwrap(),
+        tokio::runtime::Handle::current(),
+        "/".into(),
+    );
+    let miss = tokio::task::spawn_blocking(move || {
+        use kernel::meta_store::MetaStore;
+        store.resolve_stat_misses(&["/absent"])
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        miss,
+        Err(kernel::meta_store::MetaStoreError::Visibility(detail))
+            if detail.reason == kernel::meta_store::MetadataVisibility::ReadBarrierTimeout
+    ));
+
     let peer = restart_member(&b, vec![a.bind.clone()]).await;
     eventually("the two voters elect a leader", || async {
         cluster_info(&a.endpoint()).await.is_leader || cluster_info(&b.endpoint()).await.is_leader

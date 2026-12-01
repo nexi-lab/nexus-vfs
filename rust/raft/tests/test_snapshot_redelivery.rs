@@ -168,7 +168,9 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
 
     use kernel::kernel::convenience::{KernelConvenience, MountOptions};
     use kernel::kernel::{Kernel, KernelError, OperationContext};
-    use kernel::meta_store::{FileMetadata, MetaStore, DT_REG};
+    use kernel::meta_store::{
+        FileMetadata, MetaStore, MetaStoreError, MetadataVisibility, VisibilityError, DT_REG,
+    };
     use nexus_raft::zone_meta_store::ZoneMetaStore;
     let runtime = tokio::runtime::Handle::current();
     let fs = Kernel::new();
@@ -198,7 +200,10 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     // A writer on a different node set no read-your-writes floor here.
     assert!(matches!(
         fs.try_stat(marker, "root"),
-        Err(KernelError::WouldBlock(_))
+        Err(KernelError::MetadataVisibility(VisibilityError {
+            reason: MetadataVisibility::ReadBarrierTimeout,
+            ..
+        }))
     ));
     for i in 0..STARVED_WRITES {
         write(&leader, &format!("/during/{i}")).await;
@@ -235,7 +240,6 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     );
     assert_eq!(learner.applied_index(), behind);
 
-    use kernel::meta_store::{MetaStoreError, MetadataVisibility, VisibilityError};
     let via_learner = "/shared/forwarded";
     let before = learner.replication();
     let receipt = view.put(
@@ -375,7 +379,10 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     let started = std::time::Instant::now();
     assert!(matches!(
         fs.try_stat("/shared/never-published", "root"),
-        Err(KernelError::WouldBlock(_))
+        Err(KernelError::MetadataVisibility(VisibilityError {
+            reason: MetadataVisibility::ReadBarrierTimeout,
+            ..
+        }))
     ));
     assert!(started.elapsed() < std::time::Duration::from_secs(8));
     drop(fs);
