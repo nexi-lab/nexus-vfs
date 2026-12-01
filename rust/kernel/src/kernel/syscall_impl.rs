@@ -25,10 +25,10 @@ use super::{
 };
 
 fn read_metadata(
-    route: &crate::vfs_router::RouteResult,
+    store: Option<&dyn crate::meta_store::MetaStore>,
     path: &str,
 ) -> Result<Option<FileMetadata>, KernelError> {
-    let Some(store) = route.metastore.as_ref() else {
+    let Some(store) = store else {
         return Ok(None);
     };
     store
@@ -401,7 +401,7 @@ impl Kernel {
         // `ZoneMetaStore.cache`), so this is the same hot-path cost as
         // the legacy `dcache.get_entry` lookup — relocated inside
         // `MetaStore::get` instead of a kernel-global side cache.
-        let entry: FileMetadata = match read_metadata(route, path)? {
+        let entry: FileMetadata = match read_metadata(route.metastore.as_deref(), path)? {
             Some(meta) => meta,
             None => {
                 // A CAS file's content address comes from its metadata. The
@@ -852,11 +852,8 @@ impl Kernel {
         //    entries normally only land in dcache via the IPC registry
         //    setattr path) but is harmless on the rare cross-call cold
         //    path.
-        let entry = self
-            .with_metastore_route(&route, |store| store.get(path))
-            .transpose()
-            .map_err(|error| KernelError::from_metastore(&error, error.to_string()))?
-            .flatten();
+        let route = self.capture_metastore_route(route);
+        let entry = read_metadata(route.metastore.as_deref(), path)?;
 
         // 3a. DT_LINK transparent follow
         // (KERNEL-ARCHITECTURE.html "DT_LINK — Path-Internal Symlink").
@@ -1049,13 +1046,6 @@ impl Kernel {
         result
     }
 
-    fn commit_old_metadata(&self, input: &WriteCommitInput<'_>) -> Option<FileMetadata> {
-        {
-            self.with_metastore_route(input.route, |ms| ms.get(input.path).ok().flatten())
-                .flatten()
-        }
-    }
-
     pub(super) fn replacement_file_metadata(
         &self,
         path: &str,
@@ -1167,6 +1157,7 @@ impl Kernel {
         //    content_id is ignored, but for offset>0 we need the OLD
         //    content hash so CASEngine::write_partial can splice against
         //    it. Look up old entry (dcache → metastore fallback).
+        let store = input.route.metastore.as_deref();
         let effective_content_id = if input.offset == 0 {
             input.route.backend_path.clone()
         } else {
@@ -1174,7 +1165,7 @@ impl Kernel {
             // PathLocalBackend ignores content_id when offset>0 (uses the
             // on-disk file instead), so this value is only consulted by
             // CasLocalBackend.
-            let old_entry = self.commit_old_metadata(&input);
+            let old_entry = read_metadata(store, input.path)?;
             match old_entry {
                 Some(e) => e.content_id.unwrap_or_default(),
                 None => {
@@ -1219,13 +1210,15 @@ impl Kernel {
         };
         let write_result = match resolved_backend {
             Some(backend) => {
+                let store =
+                    store.ok_or_else(|| KernelError::IOError("no metastore wired".into()))?;
                 match backend.write_content(
                     input.content,
                     &effective_content_id,
                     input.ctx,
                     input.offset,
                 ) {
-                    Ok(wr) => Some(wr),
+                    Ok(wr) => Some((store, wr)),
                     Err(storage_err) => {
                         // Storage/backend-level failure (connector wrapper raised a
                         // BackendError, disk full, permission denied, etc.). Surface
@@ -1245,23 +1238,13 @@ impl Kernel {
 
         // 6. After write -> build metadata + metastore.put + dcache update
         let result = match write_result {
-            Some(wr) => {
-                // FDT: register pre-opened fd for PAS backends (fast-path reads).
-                if let Some(phys) = input
-                    .route
-                    .backend
-                    .as_ref()
-                    .and_then(|b| b.resolve_physical_path(&wr.content_id))
-                {
-                    let _ = self.fdt.register(input.path, &phys);
-                }
-
+            Some((store, wr)) => {
                 // Snapshot old state for OBSERVE event payload + Python
                 // post-hook dispatch (is_new, old_content_id, old_size, etc.).
                 // DCache → metastore fallback ensures accuracy even on cold
                 // dcache (matches the authority that Python metadata.get()
                 // had before this crossing elimination).
-                let old_entry = self.commit_old_metadata(&input);
+                let old_entry = read_metadata(Some(store), input.path)?;
                 let meta = self.replacement_file_metadata(
                     input.path,
                     &input.route.zone_id,
@@ -1272,19 +1255,20 @@ impl Kernel {
                 // Atomic commit — metastore (raft) write. Hot path: bypass
                 // the routing wrapper and dispatch through the trait via
                 // route.metastore (already resolved above).
-                let put_res = self
-                    .with_metastore_route(input.route, |ms| ms.put(input.path, meta))
-                    .ok_or_else(|| KernelError::IOError("no metastore wired".into()))
-                    .and_then(|r| {
-                        r.map_err(|e| {
-                            KernelError::from_metastore(
-                                &e,
-                                format!("metastore_put({}): {e}", input.path),
-                            )
-                        })
-                    });
-                put_res?;
+                store.put(input.path, meta).map_err(|error| {
+                    KernelError::from_metastore(
+                        &error,
+                        format!("metastore_put({}): {error}", input.path),
+                    )
+                })?;
 
+                if let Some(physical_path) = result
+                    .content_id
+                    .as_deref()
+                    .and_then(|id| input.route.backend.as_ref()?.resolve_physical_path(id))
+                {
+                    let _ = self.fdt.register(input.path, &physical_path);
+                }
                 self.notify_file_write(input.path, input.ctx, &result);
                 Ok(result)
             }
@@ -3076,6 +3060,7 @@ impl Kernel {
         }
 
         // 2. Route all paths (single lock acquisition on mount table via read lock)
+        let global_store = self.metastore.read().clone();
         let mut routes = Vec::with_capacity(n);
         for req in reqs {
             let route = self.vfs_router.route(&req.path, &ctx.zone_id);
@@ -3131,6 +3116,11 @@ impl Kernel {
             // semantics: a failure only taints that item's result, not the
             // whole batch.
             let effective_content = replacements[i].as_deref().unwrap_or(&req.content);
+            let store = route.metastore.as_deref().or(global_store.as_deref());
+            if route.backend.is_some() && store.is_none() {
+                results.push(Err(KernelError::IOError("no metastore wired".into())));
+                continue;
+            }
             let write_result = match route
                 .backend
                 .as_ref()
@@ -3148,9 +3138,13 @@ impl Kernel {
 
             match write_result {
                 Some(wr) => {
-                    let batch_old_entry: Option<FileMetadata> = self
-                        .with_metastore_route(route, |ms| ms.get(&req.path).ok().flatten())
-                        .flatten();
+                    let batch_old_entry = match read_metadata(store, &req.path) {
+                        Ok(entry) => entry,
+                        Err(error) => {
+                            results.push(Err(error));
+                            continue;
+                        }
+                    };
                     let old_version = batch_old_entry.as_ref().map(|e| e.version).unwrap_or(0);
                     let old_gen = batch_old_entry.as_ref().map(|e| e.gen).unwrap_or(0);
                     let new_version = old_version + 1;
@@ -3196,13 +3190,10 @@ impl Kernel {
             let mut global_idx: Vec<usize> = Vec::new();
             for (idx, route, meta) in batch_meta {
                 let path = &reqs[idx].path;
-                if route.metastore.is_some() {
-                    let put_res = self
-                        .with_metastore_route(route, |ms| ms.put(path, meta))
-                        .ok_or_else(|| KernelError::IOError("no metastore wired".into()))
-                        .and_then(|r| {
-                            r.map_err(|e| KernelError::from_metastore(&e, format!("{e:?}")))
-                        });
+                if let Some(store) = route.metastore.as_deref() {
+                    let put_res = store
+                        .put(path, meta)
+                        .map_err(|e| KernelError::from_metastore(&e, e.to_string()));
                     if let Err(error) = put_res {
                         results[idx] = Err(error);
                     }
@@ -3212,9 +3203,7 @@ impl Kernel {
                 }
             }
             if !global_items.is_empty() {
-                let put_result = self
-                    .metastore
-                    .read()
+                let put_result = global_store
                     .as_ref()
                     .ok_or_else(|| KernelError::IOError("no metastore wired".into()))
                     .and_then(|ms| {
@@ -3315,7 +3304,7 @@ impl Kernel {
                 results[i] = Some(Err(error));
                 continue;
             }
-            let entry = match read_metadata(&route, &req.path) {
+            let entry = match read_metadata(route.metastore.as_deref(), &req.path) {
                 Ok(entry) => entry,
                 Err(error) => {
                     results[i] = Some(Err(error));
@@ -3493,8 +3482,10 @@ impl Kernel {
                                     local.push((i, clone_read_result(&shared, req, None)));
                                     continue;
                                 }
-                                let fresh_meta = match read_metadata(consumer_route, &reqs[i].path)
-                                {
+                                let fresh_meta = match read_metadata(
+                                    consumer_route.metastore.as_deref(),
+                                    &reqs[i].path,
+                                ) {
                                     Ok(entry) => entry,
                                     Err(error) => {
                                         local.push((i, Err(error)));
