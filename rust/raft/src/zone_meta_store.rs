@@ -322,11 +322,18 @@ impl ZoneMetaStore {
                 resolved,
             } => {
                 if resolved.get().is_none() {
-                    let node = registry.get_node(zone_id).ok_or_else(|| {
-                        MetaStoreError::IOError(format!(
-                            "ZoneMetaStore: zone '{zone_id}' is not available on this node"
-                        ))
-                    })?;
+                    let node = registry
+                        .try_get_node(zone_id)
+                        .map_err(|_| {
+                            MetaStoreError::Unavailable(format!(
+                                "zone '{zone_id}' is unavailable on this node"
+                            ))
+                        })?
+                        .ok_or_else(|| {
+                            MetaStoreError::IOError(format!(
+                                "ZoneMetaStore: zone '{zone_id}' is not available on this node"
+                            ))
+                        })?;
                     let _ = resolved.set(node);
                 }
                 let node = resolved.get().ok_or_else(|| {
