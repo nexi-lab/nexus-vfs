@@ -82,6 +82,7 @@ async fn replication_survives_restart(
     let fadv = format!("127.0.0.1:{fport}");
     let jadv = format!("127.0.0.1:{jport}");
     let mounts = format!("{MOUNT}={ZONE}");
+    common::declare_voter(&jid, ZONE);
     let peers = fadv.clone();
 
     let mut founder = Daemon::spawn(
@@ -399,9 +400,11 @@ async fn interrupted_discovery_remembers_all_selected_zones_before_joining() {
     let intent = nexus_raft::identity::load(std::path::Path::new(&jid)).unwrap();
     drop(joiner);
     for name in ["alpha", "beta"] {
-        assert!(intent.zones.iter().any(
-            |z| z.zone_id == name && z.as_role == nexus_raft::identity::IdentityZoneRole::Voter
-        ));
+        assert!(intent
+            .zones
+            .iter()
+            .any(|z| z.zone_id == name
+                && z.as_role == nexus_raft::identity::IdentityZoneRole::Learner));
     }
     let mut resumed = Daemon::spawn(&["--bind-addr", &jadv], &env);
     resumed
@@ -413,5 +416,100 @@ async fn interrupted_discovery_remembers_all_selected_zones_before_joining() {
         let file = format!("/{zone}/probe");
         assert_eq!(jv.stat_zone(&file, "").await.as_deref(), Some(zone));
         assert_eq!(jv.read_file(&file, "").await.unwrap(), zone.as_bytes());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_keeps_the_voting_quorum_and_respects_a_recorded_voter() {
+    use nexus_raft::transport::proto::{
+        zone_api_service_client::ZoneApiServiceClient, GetClusterInfoRequest,
+    };
+
+    for explicit_voter in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name).display().to_string();
+        let (fdata, fid, jdata, jid) = (path("fd"), path("fi"), path("jd"), path("ji"));
+        let fport = free_port();
+        let jport = free_port();
+        let fadv = format!("127.0.0.1:{fport}");
+        let jadv = format!("127.0.0.1:{jport}");
+        let mut founder = Daemon::spawn(
+            &["--bind-addr", &fadv],
+            &founder_env(&fdata, &fid, &fadv, ZONE, "/agents=sharedzone"),
+        );
+        founder
+            .wait_for_log("VFS data plane ready", BUDGET)
+            .await
+            .unwrap();
+        if explicit_voter {
+            // A pre-role identity with a named zone denotes a voter.
+            std::fs::create_dir_all(&jid).unwrap();
+            std::fs::write(
+                std::path::Path::new(&jid).join("identity.json"),
+                serde_json::to_vec(&serde_json::json!({"schema_version":1, "peers":[fadv],
+                    "zones":[{"zone_id":ZONE}]}))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let env = joiner_env(&jdata, &jid, &jadv, &fadv);
+        let mut authority = ZoneApiServiceClient::connect(format!("http://{fadv}"))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let mut member = Daemon::spawn(&["--bind-addr", &jadv], &env);
+            member
+                .wait_for_log("VFS data plane ready", BUDGET)
+                .await
+                .unwrap();
+            let request = GetClusterInfoRequest {
+                zone_id: ZONE.into(),
+            };
+            let local = ZoneApiServiceClient::connect(format!("http://{jadv}"))
+                .await
+                .unwrap()
+                .get_cluster_info(request.clone())
+                .await
+                .unwrap()
+                .into_inner();
+            let current = authority
+                .get_cluster_info(request)
+                .await
+                .unwrap()
+                .into_inner();
+            for config in [local.config.unwrap(), current.config.unwrap()] {
+                let mut voters = config.voters.into_iter().map(|m| m.id).collect::<Vec<_>>();
+                voters.sort_unstable();
+                let mut expected = vec![current.node_id];
+                if explicit_voter {
+                    expected.push(local.node_id);
+                }
+                expected.sort_unstable();
+                assert_eq!(voters, expected);
+                let learners = config
+                    .learners
+                    .into_iter()
+                    .map(|m| m.id)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    learners,
+                    if explicit_voter {
+                        vec![]
+                    } else {
+                        vec![local.node_id]
+                    }
+                );
+            }
+        }
+        if !explicit_voter {
+            let mut fs = Vfs::dial_ready(fport, BUDGET).await;
+            fs.write_file("/agents/after", b"confirmed", "")
+                .await
+                .unwrap();
+            assert_eq!(
+                fs.read_file("/agents/after", "").await.unwrap(),
+                b"confirmed"
+            );
+        }
     }
 }

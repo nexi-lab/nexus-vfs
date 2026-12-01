@@ -182,6 +182,7 @@ async fn boot_federation(tmp: &std::path::Path) -> (Daemon, Daemon, Vfs, Vfs, u1
         .expect("founder must apply federation topology (zone discoverable)");
     let fc = Vfs::dial_ready(fport, BUDGET).await;
 
+    common::declare_voter(&*jid, ZONE);
     let mut joiner = Daemon::spawn(
         &["--bind-addr", &jbind],
         &joiner_env(&jdata, &jid, &jadv, &peers),

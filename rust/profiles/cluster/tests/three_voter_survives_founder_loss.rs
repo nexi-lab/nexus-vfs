@@ -8,8 +8,7 @@
 //! than re-founding SOLO.
 //!
 //! Topology: a static FOUNDER owns `sharedzone` mounted at `/agents`; two
-//! JOINERS reach it purely via boot-time DiscoverZones (`--peers`), each
-//! joining as a VOTER (the DiscoverZones join path is all-voter). After all
+//! JOINERS declare the voting role and discover the shared mount at boot. After all
 //! three replicate a health byte and a mailbox inode, the founder (the initial
 //! leader) is KILLED. With 2 of 3 voters left there is still a majority, so a
 //! surviving voter's wal-stream write must SUCCEED — proving a new leader was
@@ -161,6 +160,9 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
         .await
         .expect("founder installs its VFS routes before client writes");
 
+    for dir in [&j1id, &j2id] {
+        common::declare_voter(dir, ZONE);
+    }
     let mut j1 = Daemon::spawn(
         &["--bind-addr", &j1bind],
         &joiner_env(&j1data, &j1id, &j1adv, &peers),

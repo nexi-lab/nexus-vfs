@@ -297,6 +297,7 @@ async fn joiner_installs_snapshot_after_compaction_then_cold_reads() {
     let jport = free_port();
     let jdata = tmp.path().join("pj-data");
     let jid = tmp.path().join("pj-id");
+    common::declare_voter(&jid, ZONE);
     let jadv = format!("127.0.0.1:{jport}");
     let peers = format!("127.0.0.1:{fport}");
     let jbind = format!("127.0.0.1:{jport}");
