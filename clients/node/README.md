@@ -129,7 +129,9 @@ has `applied_index` and, when reported by the authority, `committed_index`.
 That step committed. Reconcile the enclosing operation before replaying it.
 For a mailbox send, use the original message ID to check delivery.
 
-Both reasons use decimal strings for all indices. On the wire the object is
+A `ReadBarrierTimeout` means the server did not establish a current view
+within the read deadline. A pure read can be issued again. This receipt
+carries the reason alone. Indices in the other receipts are decimal strings. On the wire the object is
 the JSON error envelope's `data` field (including `InspectTarget` and
 `Mkdir`), or JSON bytes in the `nexus-visibility-bin` gRPC trailer on
 `UNAVAILABLE` from `Stat` or `BatchStat`. Older servers and unrelated

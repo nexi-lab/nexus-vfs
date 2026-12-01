@@ -118,6 +118,8 @@ pub enum StatLookup {
 /// Why a metadata operation could not observe the required revision locally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetadataVisibility {
+    /// The read deadline expired before the authority could supply a current view.
+    ReadBarrierTimeout,
     ReplicaBehind {
         required: u64,
         applied: u64,
