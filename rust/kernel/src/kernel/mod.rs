@@ -1090,7 +1090,9 @@ impl Kernel {
         &self,
         mut route: crate::vfs_router::RouteResult,
     ) -> crate::vfs_router::RouteResult {
-        route.metastore = route.resolve_metastore(self.metastore.read().as_ref());
+        if route.metastore.is_none() {
+            route.metastore = self.metastore.read().clone();
+        }
         route
     }
 
