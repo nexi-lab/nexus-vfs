@@ -66,6 +66,8 @@ use super::storage_protocol::StorageProtocol;
 use super::PROPOSAL_TIMEOUT_SECS;
 use super::{Command, CommandResult, RaftError, Result};
 
+#[cfg(test)]
+mod election_availability_tests;
 #[cfg(all(feature = "grpc", has_protos))]
 mod member_registration;
 #[cfg(all(feature = "grpc", has_protos))]
@@ -230,6 +232,9 @@ impl RaftConfig {
             heartbeat_tick: self.heartbeat_tick,
             max_size_per_msg: self.max_size_per_msg,
             max_inflight_msgs: self.max_inflight_msgs,
+            // An election timeout starts a pre-vote. A member unable to hear
+            // a quorum can keep trying without advancing the cluster's term.
+            pre_vote: true,
             priority: if self.is_witness { -1 } else { 0 },
             ..Default::default()
         }
