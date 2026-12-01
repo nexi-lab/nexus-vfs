@@ -230,7 +230,7 @@ impl KernelSyscall for crate::kernel::Kernel {
         timeout_ms: u64,
         offset: u64,
     ) -> Result<SysReadResult, KernelError> {
-        self.sys_read_single(path, ctx, 1, timeout_ms, offset)
+        self.read_one(path, ctx, timeout_ms, offset, None)
     }
 
     fn sys_write(

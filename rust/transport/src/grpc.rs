@@ -3368,6 +3368,39 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn read_regular_file_returns_suffix_and_original_version() {
+        let kernel = Arc::new(kernel_with_mem_backend());
+        let ctx = OperationContext::new("test", "root", true, None, true);
+        let receipt = KernelSyscall::sys_write(&*kernel, "/file", &ctx, b"hello", 0).unwrap();
+        let service = VfsServiceImpl::for_test(kernel);
+        for (offset, expected) in [
+            (0, &b"hello"[..]),
+            (2, b"llo"),
+            (5, b""),
+            (6, b""),
+            (u64::MAX, b""),
+        ] {
+            let read = service
+                .read(Request::new(ReadRequest {
+                    path: "/file".into(),
+                    offset,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!read.is_error, "{read:?}");
+            assert_eq!(read.content, expected, "offset {offset}");
+            assert_eq!(read.size, expected.len() as i64);
+            assert_eq!(read.gen, receipt.gen);
+            assert_eq!(
+                Some(read.content_id.as_str()),
+                receipt.content_id.as_deref()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn batch_read_returns_per_item_results_in_order() {
         let kernel = std::sync::Arc::new(kernel_with_mem_backend());
         let ctx = OperationContext::new("test", "root", true, None, true);
