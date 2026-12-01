@@ -2,6 +2,7 @@
 
 use super::reader_preparation::{node_tls, pool, reopened};
 use super::*;
+use nexus_raft::prelude::{FullStateMachine, ZoneConsensus};
 use nexus_raft::transport::{NodeAddress, TransportError};
 
 #[path = "replica_transport/wire_observation.rs"]
@@ -238,6 +239,9 @@ async fn original_transport_loop_uses_required_wire_for_new_learner_and_replicat
     let (ca, key) = generate_zone_ca("root").unwrap();
     let first = RunningNode::start(1, node_tls(&ca, &key, 1)).await;
     let second = RunningNode::start(2, node_tls(&ca, &key, 2)).await;
+    let link = crate::throttled_link::ThrottledLink::start(&second.address, 0).await;
+    let advertised = link.address().to_string();
+    second.registry.set_self_address(advertised.clone());
     let zone = "required-wire";
     let leader = first
         .registry
@@ -251,7 +255,7 @@ async fn original_transport_loop_uses_required_wire_for_new_learner_and_replicat
         .propose_conf_change(raft::eraftpb::ConfChangeType::AddLearnerNode, 2, Vec::new())
         .await
         .unwrap();
-    assert!(first.registry.learn_peer_address(zone, 2, &second.address));
+    assert!(first.registry.learn_peer_address(zone, 2, &advertised));
     let value = b"replicated through required transport".to_vec();
     leader
         .propose(Command::SetMetadata {
@@ -304,6 +308,7 @@ async fn original_transport_loop_uses_required_wire_for_new_learner_and_replicat
         )
         .await
         .is_none());
+    assert_reconnected_learner_reads_backlog(&leader, &learner, &link).await;
     drop(legacy);
     drop(clients);
     drop(learner);
@@ -321,4 +326,51 @@ async fn original_transport_loop_uses_required_wire_for_new_learner_and_replicat
             .learners
             .contains(&2));
     }
+}
+
+async fn assert_reconnected_learner_reads_backlog(
+    leader: &ZoneConsensus<FullStateMachine>,
+    learner: &ZoneConsensus<FullStateMachine>,
+    link: &crate::throttled_link::ThrottledLink,
+) {
+    const RECORDS: u8 = 16;
+    const RECORD_BYTES: usize = 64 * 1024;
+    link.set_rate(256 * 1024);
+    link.set_down(true);
+    let before = link.bytes_toward_target();
+    for i in 0..RECORDS {
+        if i == RECORDS / 2 {
+            assert!(learner
+                .with_state_machine(|state| state.get_metadata("/backlog/0"))
+                .await
+                .unwrap()
+                .is_none());
+            link.set_down(false);
+        }
+        leader
+            .propose(Command::SetMetadata {
+                key: format!("/backlog/{i}"),
+                value: vec![i; RECORD_BYTES],
+            })
+            .await
+            .unwrap();
+    }
+    let committed = leader.commit_index();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while learner.applied_index() < committed {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the prepared learner catches up after its connection returns");
+    let all_records = learner
+        .read_linearizable(|state| {
+            (0..RECORDS).all(|i| {
+                state.get_metadata(&format!("/backlog/{i}")).unwrap() == Some(vec![i; RECORD_BYTES])
+            })
+        })
+        .await
+        .unwrap();
+    assert!(all_records, "the learner serves every committed record");
+    assert!(link.bytes_toward_target() - before >= u64::from(RECORDS) * RECORD_BYTES as u64);
 }
