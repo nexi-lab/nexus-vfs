@@ -17,6 +17,9 @@ jobs:
     name: Native functional suites / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
