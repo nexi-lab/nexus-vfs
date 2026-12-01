@@ -3009,9 +3009,9 @@ impl Kernel {
             }
         }
 
-        // Links need the single-path recursion: it gates both spellings and
-        // commits metadata at the target. The batch fast path writes directly
-        // to its pre-routed backend and cannot preserve that contract.
+        // A partial write needs the current content ID under the file's write
+        // lock. Process the batch in order so a later patch sees an earlier
+        // item's committed version. Links also require ordinary path resolution.
         let paths: Vec<_> = reqs.iter().map(|req| req.path.clone()).collect();
         let stats = self.try_stat_batch(&paths, &ctx.zone_id);
         let requires_individual_write = match &stats {
@@ -3020,10 +3020,11 @@ impl Kernel {
                     .flatten()
                     .any(|entry| entry.entry_type == crate::meta_store::DT_LINK)
                     || reqs.iter().any(|req| {
-                        !matches!(
-                            self.directory_link_target(&req.path, &ctx.zone_id),
-                            Ok(None)
-                        )
+                        req.offset != 0
+                            || !matches!(
+                                self.directory_link_target(&req.path, &ctx.zone_id),
+                                Ok(None)
+                            )
                     })
             }
             Err(_) => true,
