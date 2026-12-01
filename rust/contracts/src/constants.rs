@@ -5,7 +5,7 @@
 //! sparingly — the bar is "used by two or more crates/tiers".
 
 /// JSON RPC error code for a file that the serving authority confirmed absent.
-pub const RPC_FILE_NOT_FOUND: i32 = -32007;
+pub const RPC_FILE_NOT_FOUND: i32 = crate::RpcErrorCode::FileNotFound as i32;
 
 /// Canonical root zone identifier.
 ///
