@@ -118,6 +118,15 @@ fn a_live_process_namespace_survives_service_reinstall_but_not_kernel_reopen() {
 
     let reopened = boot(&metadata, &files);
     assert!(reopened.agent_registry().get(pid).is_none());
+    let directory = reopened
+        .try_stat("/agents/process-lifetime", "root")
+        .unwrap()
+        .expect("agent directory survives the host");
+    assert_eq!(directory.entry_type, DT_DIR);
+    assert!(reopened
+        .try_stat("/agents/process-lifetime/state", "root")
+        .unwrap()
+        .is_none());
     assert!(
         KernelSyscall::sys_stat(&*reopened, &process_path, "root").is_none(),
         "a process inode must not outlive its kernel-owned PCB"
