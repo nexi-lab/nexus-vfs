@@ -26,6 +26,7 @@ use tokio::sync::oneshot;
 use tonic::{transport::Server, Request, Response, Status};
 
 use crate::TlsConfig;
+pub use contracts::RpcErrorCode;
 use kernel::hal::object_store_provider::{get_provider, ObjectStoreProviderArgs};
 use kernel::kernel::convenience::KernelConvenience;
 use kernel::kernel::syscall::KernelSyscall;
@@ -1940,30 +1941,6 @@ pub(crate) fn stat_status(error: KernelError) -> Status {
         KernelError::InvalidPath(msg) => Status::invalid_argument(msg),
         other => Status::internal(other.to_string()),
     }
-}
-
-/// Wire error codes returned in typed VFS RPC error payloads.
-#[derive(Copy, Clone)]
-pub enum RpcErrorCode {
-    InvalidPath = -32004,
-    PermissionError = -32003,
-    AccessDenied = -32018,
-    FileNotFound = contracts::constants::RPC_FILE_NOT_FOUND as isize,
-    ValidationError = -32005,
-    Conflict = -32006,
-    /// Stream read below the retention floor (Kafka OffsetOutOfRange): the
-    /// requested offset was trimmed. Distinct from `InternalError` so a reader
-    /// can catch it and reset to the stream's `earliest_offset`.
-    OffsetOutOfRange = -32019,
-    /// A replicated write was sent and no answer came back: it may have
-    /// committed. A client that must not duplicate it reads the state back
-    /// instead of retrying.
-    OutcomeUnknown = -32020,
-    /// A replicated append was refused: nothing was appended, so a retry is
-    /// safe. Distinct from `OutcomeUnknown` so a client can tell the two apart
-    /// without parsing the message.
-    NotCommitted = -32021,
-    InternalError = -32603,
 }
 
 /// The wire code for a kernel error. The text always comes from the error's
