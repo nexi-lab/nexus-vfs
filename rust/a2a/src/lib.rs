@@ -53,10 +53,10 @@ pub use mailbox_stamping_hook::MailboxStampingHook;
 // to them. Keep it that way — moving a symbol between these two lists is free,
 // dropping one from the root is a breaking change for the other repo.
 pub use addresses::{
-    agent_conversation_link_path, agent_state_path, conversation_id, conversation_reader_path,
+    agent_conversation_link_path, conversation_id, conversation_reader_path,
     conversation_transcript_path, is_conversation_reader_path, is_conversation_transcript_path,
-    A2A_INBOX_BASE, AGENT_CONVERSATIONS_SEGMENT, AGENT_STATE_SUFFIX, CONVERSATIONS_BASE,
-    MAILBOX_IO_PROFILE, MAILBOX_STREAM_CAPACITY, REPLICATED_PREFIXES, TRANSCRIPT_LEAF,
+    A2A_INBOX_BASE, AGENT_CONVERSATIONS_SEGMENT, CONVERSATIONS_BASE, MAILBOX_IO_PROFILE,
+    MAILBOX_STREAM_CAPACITY, REPLICATED_PREFIXES, TRANSCRIPT_LEAF,
 };
 // The envelope and the claimed suffixes ARE the public contract, not
 // internals: a consumer deciding whether a path is an A2A log, or what an
@@ -71,18 +71,17 @@ use kernel::kernel::{Kernel, OperationContext};
 
 use kernel::meta_store::{DT_DIR, DT_LINK, DT_REG, DT_STREAM};
 
-/// Provision `agent_name`'s attention-state stream as a DT_STREAM, idempotently
-/// — the sibling of its inbox under the same replicated `/agents/{name}`
-/// presence (see [`agent_state_path`]). Same host rule as the inbox: a node only
-/// provisions the state streams of the agents IT hosts. Best-effort at the call
-/// site — a std / non-stream deployment simply has no reader, and the agent runs
-/// unaffected.
-pub fn ensure_agent_state_stream<K: KernelSyscall>(
+/// Make agent identities discoverable in the shared directory.
+pub fn ensure_agent_directories<K: KernelSyscall>(
     kernel: &K,
     ctx: &OperationContext,
-    agent_name: &str,
+    names: &[&str],
 ) -> Result<(), String> {
-    ensure_mailbox_stream(kernel, ctx, &agent_state_path(agent_name))
+    ensure_dir(kernel, ctx, A2A_INBOX_BASE)?;
+    for name in names {
+        ensure_dir(kernel, ctx, &format!("{A2A_INBOX_BASE}/{name}"))?;
+    }
+    Ok(())
 }
 
 /// Provision the 1:1 conversation between `agent_name` and `peer_name`,
@@ -154,7 +153,7 @@ pub fn ensure_conversation<K: KernelSyscall>(
     // ordering `managed_agent::proc_entry` uses when it stamps `/proc`.
     ensure_dir(kernel, ctx, CONVERSATIONS_BASE)?;
     ensure_dir(kernel, ctx, &conversation_root)?;
-    ensure_dir(kernel, ctx, A2A_INBOX_BASE)?;
+    ensure_agent_directories(kernel, ctx, &[agent_name, peer_name])?;
 
     // Both participants get a chat-list entry. A conversation is not owned by
     // whoever provisioned it, so indexing only the local agent would leave the
@@ -165,7 +164,6 @@ pub fn ensure_conversation<K: KernelSyscall>(
     // "my conversation with myself" and a receiver listing the directory would
     // derive the wrong transcript.
     for (name, peer) in [(agent_name, peer_name), (peer_name, agent_name)] {
-        ensure_dir(kernel, ctx, &format!("{A2A_INBOX_BASE}/{name}"))?;
         ensure_dir(
             kernel,
             ctx,

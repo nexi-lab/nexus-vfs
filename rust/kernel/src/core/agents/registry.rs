@@ -153,9 +153,7 @@ pub enum AgentKind {
 ///   requested (permission / question / plan approval). Reachable only from
 ///   `Busy`; resumes to `Busy` when answered, or `Ready` if the turn is
 ///   abandoned. The agent RUNTIME reports this first-hand (it knows why + which
-///   turn); the kernel only records and exposes it, so any node — and, via the
-///   replicated `/agents/{name}/state` projection, any machine — can answer
-///   "which agents are waiting on me?".
+///   turn); the registry holds that report for this instance.
 ///
 /// DESIGN NOTE (removed `Suspended`): the former `Suspended` (`SIGSTOP` →
 /// `SUSPENDED`) is gone — no product feature ever paused an agent, and
