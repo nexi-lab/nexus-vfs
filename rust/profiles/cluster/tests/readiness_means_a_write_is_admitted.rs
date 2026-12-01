@@ -86,6 +86,7 @@ async fn a_zone_that_cannot_elect_keeps_the_data_plane_shut() {
         .expect("founder forms the zone");
 
     // ── joiner enrolls: the zone is now TWO voters ────────────────────────────
+    common::declare_voter(&jid, ZONE);
     let joiner_env = vec![
         ("NEXUS_DATA_DIR", jdata.as_str()),
         ("NEXUS_IDENTITY_DIR", jid.as_str()),

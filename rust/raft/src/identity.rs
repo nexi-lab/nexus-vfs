@@ -266,8 +266,8 @@ pub fn persist_zone_intent(
     })
 }
 
-/// Remember a first-time discovery as a single enrollment decision before any
-/// JoinZone RPC. A restart can then finish enrollment after any individual zone.
+/// Enroll newly discovered zones as learners. Store the entire selection
+/// before the first join so a restart retains every intended role.
 pub fn remember_discovered_zones(
     identity_dir: &Path,
     zone_ids: &[String],
@@ -277,7 +277,7 @@ pub fn remember_discovered_zones(
             if !identity.zones.iter().any(|zone| zone.zone_id == *id) {
                 identity.zones.push(IdentityZone {
                     zone_id: id.clone(),
-                    as_role: IdentityZoneRole::Voter,
+                    as_role: IdentityZoneRole::Learner,
                 });
             }
         }
@@ -484,7 +484,7 @@ mod tests {
         std::thread::scope(|threads| {
             threads.spawn(|| persist_peers(path, &previous, &["seed:1234".into()]).unwrap());
             threads.spawn(|| {
-                persist_zone_intent(path, &previous, "private", IdentityZoneRole::Learner).unwrap()
+                persist_zone_intent(path, &previous, "private", IdentityZoneRole::Voter).unwrap()
             });
             threads.spawn(|| {
                 remember_discovered_zones(path, &["alpha".into(), "beta".into()]).unwrap()
@@ -497,9 +497,9 @@ mod tests {
         assert_eq!(all.zones.len(), 3);
         for zone in all.zones {
             let expected = if zone.zone_id == "private" {
-                IdentityZoneRole::Learner
-            } else {
                 IdentityZoneRole::Voter
+            } else {
+                IdentityZoneRole::Learner
             };
             assert_eq!(zone.as_role, expected);
         }
