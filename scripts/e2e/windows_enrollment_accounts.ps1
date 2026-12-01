@@ -1,0 +1,63 @@
+param([string]$Daemon, [string]$Operator)
+
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:NEXUS_QUALIFICATION_RUNNER -ne 'github-hosted') {
+    throw 'Separate-account enrollment requires a disposable GitHub-hosted Windows runner.'
+}
+
+function Set-FixtureAccess([string[]]$Arguments) {
+    & icacls.exe @Arguments | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not apply the fixture permissions.' }
+}
+
+$id = [guid]::NewGuid().ToString('N')
+$name = 'nx-' + $id.Substring(0, 14)
+$root = Join-Path $env:ProgramFiles "Nexus-qualification-$id"
+$python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
+$bin = Join-Path $root 'bin'
+$issuer = Join-Path $root 'issuer'
+$desktop = Join-Path $root 'desktop'
+$published = Join-Path $root 'published'
+$inbox = Join-Path $root 'inbox'
+$worker = $null
+$authority = $null
+$account = $null
+try {
+    $password = ConvertTo-SecureString ("aA1!" + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+    $account = New-LocalUser -Name $name -Password $password -Description 'Disposable enrollment test'
+    $who = '*' + $account.SID.Value
+    $operatorSid = '*' + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $admins = '*S-1-5-32-544:(OI)(CI)(F)'
+    $system = '*S-1-5-18:(OI)(CI)(F)'
+    New-Item -ItemType Directory -Path $root | Out-Null
+    Set-FixtureAccess @($root, '/inheritance:r', '/grant:r', $admins, $system,
+        "${operatorSid}:(OI)(CI)(F)", "${who}:(OI)(CI)(RX)")
+    New-Item -ItemType Directory -Path $bin,$issuer,$desktop,$published,$inbox | Out-Null
+    Set-FixtureAccess @($issuer, '/inheritance:r', '/grant:r', $admins, $system, "${operatorSid}:(OI)(CI)(F)")
+    Set-FixtureAccess @($desktop, '/grant:r', "${who}:(OI)(CI)(M)")
+    foreach ($slot in 'attempt.json','destination.pem','ready','done') {
+        $path = Join-Path $inbox $slot
+        New-Item -ItemType File -Path $path | Out-Null
+        Set-FixtureAccess @($path, '/grant', "${who}:(WD)")
+    }
+    Copy-Item -LiteralPath $Daemon -Destination (Join-Path $bin 'nexusd-cluster.exe')
+    Copy-Item -LiteralPath $Operator -Destination (Join-Path $bin 'nexus-agent-enroll.exe')
+    foreach ($source in 'operator_agent_enrollment.py','windows_enrollment_accounts.py') {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $source) -Destination $bin
+    }
+    $entry = Join-Path $bin 'windows_enrollment_accounts.py'
+    $credential = [pscredential]::new("$env:COMPUTERNAME\$name",$password)
+    $authority = Start-Process -PassThru -NoNewWindow -FilePath $python -WorkingDirectory $bin -ArgumentList "-E -s -B `"$entry`" issuer"
+    $worker = Start-Process -PassThru -NoNewWindow -FilePath $python -WorkingDirectory $bin -Credential $credential -LoadUserProfile -ArgumentList "-E -s -B `"$entry`" desktop"
+    if (-not $worker.WaitForExit(180000) -or $worker.ExitCode -ne 0) { throw 'Desktop enrollment qualification failed.' }
+    if (-not $authority.WaitForExit(60000) -or $authority.ExitCode -ne 0) { throw 'Issuer qualification failed.' }
+    Write-Output 'Verified original enrollment, scoped handoff and new enrollment under distinct Windows accounts.'
+} finally {
+    if ($authority -and -not $authority.HasExited) {
+        New-Item -ItemType File -Path (Join-Path $published 'abort') -Force | Out-Null
+        if (-not $authority.WaitForExit(30000)) { $authority.Kill() }
+    }
+    if ($worker -and -not $worker.HasExited) { $worker.Kill(); $worker.WaitForExit() }
+    if ($account) { Remove-LocalUser -SID $account.SID }
+    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+}
