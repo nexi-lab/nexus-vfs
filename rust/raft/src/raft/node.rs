@@ -45,7 +45,7 @@
 //! that bypass the channel. Violating this invariant causes the
 //! `"not leader but has new msg after advance"` panic under concurrent load.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -408,15 +408,8 @@ pub enum RaftMsg {
     Campaign { tx: oneshot::Sender<Result<()>> },
     /// Linearizable read request (ReadIndex).
     ///
-    /// The driver calls `RawNode::read_index` with a unique opaque
-    /// request context, stores the oneshot sender in
-    /// `pending_reads_by_ctx`, and the caller awaits. When raft-rs
-    /// emits a `ReadState` (after the leader confirms via heartbeat
-    /// quorum), the driver matches the request context back to the
-    /// tx and either resolves immediately (if the local state
-    /// machine's `last_applied` already covers `ReadState.index`)
-    /// or parks it in `applied_waiters` until a later
-    /// `apply_entries` catches up.
+    /// Wait for a quorum round issued after admission and for the local
+    /// state machine to apply through its confirmed index.
     ReadIndex { tx: oneshot::Sender<Result<()>> },
     /// ReadIndex without the apply wait: resolve `tx` with the leader's
     /// commit index once raft-rs confirms it.
@@ -613,10 +606,8 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     config: RaftConfig,
     receipts: ProposalReceipts,
     last_waiter_cleanup: Instant,
-    /// Pending linearizable reads waiting for raft-rs to emit a
-    /// `ReadState`, keyed by the opaque request context we passed to
-    /// `RawNode::read_index`.
-    pending_reads_by_ctx: HashMap<ReadContext, PendingRead>,
+    /// Linearizable reads in admission order within this driver incarnation.
+    pending_reads_by_ctx: BTreeMap<ReadContext, PendingRead>,
     /// Callers waiting for the local state machine to apply through an
     /// index: ReadIndex reads once their `ReadState` names it, and
     /// [`RaftMsg::AwaitApplied`]. Released after every apply and every
@@ -988,7 +979,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             config,
             receipts: ProposalReceipts::default(),
             last_waiter_cleanup: Instant::now(),
-            pending_reads_by_ctx: HashMap::new(),
+            pending_reads_by_ctx: BTreeMap::new(),
             applied_waiters: Vec::new(),
             applied_index_atom,
             read_request_ids,
@@ -1421,12 +1412,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// Execute a read-only closure against the state machine with
     /// **linearizable consistency** (ReadIndex).
     ///
-    /// Implements the standard Raft ReadIndex protocol (§8 of the
-    /// Raft paper, etcd / TiKV / CockroachDB / Consul all use this
-    /// same pattern):
-    ///
-    /// 1. Driver calls `RawNode::read_index(ctx)` with a unique
-    ///    request context.
+    /// 1. The driver issues `RawNode::read_index(ctx)` for the newest
+    ///    admitted read. Concurrent callers already waiting can share
+    ///    its quorum round.
     /// 2. raft-rs sends `MsgReadIndex` to the leader (or, if we
     ///    are the leader, broadcasts a heartbeat quorum to confirm
     ///    we are still leader).
@@ -1440,9 +1428,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     ///    closure.
     ///
     /// The resulting read observes every write that was committed
-    /// cluster-wide before this call was issued. Cost: one leader
-    /// heartbeat round-trip (no log write, no disk fsync) — about
-    /// 5–10× cheaper than a `propose`-based read fallback.
+    /// cluster-wide before this call was issued. The ordinary path
+    /// needs one quorum round and writes no log entry.
     ///
     /// Used by `ZoneMetaStore::get_lock` / `list_locks` so that
     /// `Kernel::lock_get` matches the industry-standard etcd
@@ -2554,25 +2541,6 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         }
     }
 
-    /// Keep a ReadIndex request until Raft can accept it. A newly elected
-    /// leader drops ReadIndex until it commits its first entry.
-    fn queue_read(&mut self, reply: ReadReply) {
-        let Some(id) = self.read_request_ids.allocate() else {
-            let exhausted = || RaftError::Config("ReadIndex request sequence exhausted".into());
-            match reply {
-                ReadReply::Applied(tx) => {
-                    let _ = tx.send(Err(exhausted()));
-                }
-                ReadReply::Index(tx) => {
-                    let _ = tx.send(Err(exhausted()));
-                }
-            }
-            return;
-        };
-        self.pending_reads_by_ctx
-            .insert(id, PendingRead::new(reply));
-    }
-
     fn step_message(&mut self, msg: Message, protocol: RaftMessageProtocol) -> Result<()> {
         self.admit_raft_protocol(protocol)?;
         tracing::trace!(from = msg.from, to = msg.to, msg_type = ?msg.get_msg_type(),
@@ -2722,13 +2690,14 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             self.raw_node.tick();
             if self.last_waiter_cleanup.elapsed() >= Duration::from_secs(PROPOSAL_TIMEOUT_SECS) {
                 self.receipts.discard_closed();
+                self.discard_closed_reads();
                 self.applied_waiters.retain(|(_, reply)| !reply.is_closed());
                 self.last_waiter_cleanup = Instant::now();
             }
             self.last_tick = Instant::now();
         }
 
-        self.submit_ready_reads();
+        self.submit_ready_reads(self.last_tick);
         self.submit_commit_probe();
 
         // Process ready state
@@ -2860,7 +2829,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
 
         // Successful persistence and apply can commit the leader's first
         // entry. Submit reads before the transport loop decides to park.
-        self.submit_ready_reads();
+        self.submit_ready_reads(self.last_tick);
 
         // Update cached status for handle reads
         self.update_cached_status();
@@ -3250,52 +3219,6 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         }
 
         Ok(())
-    }
-
-    /// Process freshly-emitted `ReadState`s.
-    ///
-    /// For each state, match the 8-byte `request_ctx` back to a
-    /// `pending_reads_by_ctx` entry. If the local state machine's
-    /// `last_applied` is already at or beyond the confirmed
-    /// `read_index`, resolve the caller's oneshot immediately;
-    /// otherwise park it in `applied_waiters` and let the
-    /// next `apply_entries` / `release_applied_waiters` cycle release
-    /// it. The answer to this node's commit probe is recorded as the
-    /// leader's commit index instead.
-    async fn promote_read_states(&mut self, states: Vec<raft::ReadState>) {
-        if states.is_empty() {
-            return;
-        }
-        let applied = self.state_machine.read().await.last_applied_index();
-        for state in states {
-            let Ok(id) = ReadContext::try_from(state.request_ctx.as_slice()) else {
-                tracing::warn!(
-                    ctx_len = state.request_ctx.len(),
-                    "raft.read_index: unexpected request_ctx length, dropping"
-                );
-                continue;
-            };
-            if self.commit_probe.answers(&id) {
-                self.replication
-                    .write()
-                    .record_leader_commit(state.index, Instant::now());
-                continue;
-            }
-            let Some(request) = self.pending_reads_by_ctx.remove(&id) else {
-                // Unknown context — likely a ReadIndex issued by a
-                // previous driver instance or a stale ctx; drop.
-                continue;
-            };
-            match request.reply {
-                ReadReply::Index(tx) => {
-                    let _ = tx.send(Ok(state.index));
-                }
-                ReadReply::Applied(tx) if applied >= state.index => {
-                    let _ = tx.send(Ok(()));
-                }
-                ReadReply::Applied(tx) => self.applied_waiters.push((state.index, tx)),
-            }
-        }
     }
 
     /// Release every waiter whose index the state machine's
