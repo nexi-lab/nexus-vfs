@@ -2,6 +2,8 @@
 #![cfg(all(feature = "grpc", has_protos))]
 
 mod common;
+#[path = "common/lossy_link.rs"]
+mod lossy_link;
 #[path = "common/zone_cluster.rs"]
 mod zone_cluster;
 
@@ -98,6 +100,51 @@ async fn leader_query_requires_quorum_and_releases_after_recovery() {
     };
     let mut current = ZoneApiServiceClient::connect(current).await.unwrap();
     assert_marker(current.query(request(true)).await.unwrap().into_inner());
+    stop(peer).await;
+    stop(founder).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_finishes_the_original_read_after_its_first_quorum_reply_is_lost() {
+    use std::sync::atomic::Ordering;
+    use zone_cluster::{consensus, has_key, write};
+
+    let a = Node::new();
+    let b = Node::new();
+    let founder = found(&a, vec![]).await;
+    let address = common::node_bind_socket_addr();
+    let link = lossy_link::LossyLink::start(address, &b.bind).await;
+    let peer = nexus_raft::ZoneManager::with_node_id(
+        "reader",
+        b.id,
+        b.dir.path().to_str().unwrap(),
+        vec![],
+        &b.bind,
+        None,
+        Some(address.to_string()),
+        None,
+    )
+    .unwrap();
+    join_as_learner(&peer, &b, &a, &format!("http://{address}")).await;
+    write(&founder, KEY).await;
+    eventually("the follower has applied the marker", || {
+        has_key(&peer, KEY)
+    })
+    .await;
+    let reader = consensus(&peer);
+    let term = reader.term();
+    link.set(lossy_link::LOSE_FIRST_READ_REPLY);
+    let value = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        reader.read_linearizable(|state| state.get_metadata(KEY).unwrap()),
+    )
+    .await
+    .expect("one caller recovers without a new election or a second application read")
+    .unwrap();
+    assert_eq!(value.as_deref(), Some(KEY.as_bytes()));
+    assert_eq!(reader.term(), term);
+    assert!(link.repeated_read_replies.load(Ordering::SeqCst) >= 1);
+    drop(reader);
     stop(peer).await;
     stop(founder).await;
 }
