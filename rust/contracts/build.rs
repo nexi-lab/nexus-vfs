@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    generate_rpc_error_codes(&out_dir);
     generate_zone_id(&out_dir);
     generate_zone_path(&out_dir);
     generate_zone_wire_path(&out_dir);
@@ -70,6 +71,37 @@ fn require_text(value: &Value, pointer: &str, expected: &str, label: &str) {
         actual, expected,
         "{label} {pointer}={actual:?} is unsupported; expected {expected:?}"
     );
+}
+
+fn generate_rpc_error_codes(out_dir: &Path) {
+    use std::fmt::Write;
+
+    let path = contract_path("contracts/rpc-error-codes/spec.json");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let spec = read_json(&path, "RPC error codes");
+    let mut variants = String::new();
+    let mut decode = String::new();
+    for (name, entry) in spec.as_object().expect("RPC error code registry") {
+        let code = entry["code"].as_i64().expect("integer RPC error code");
+        let code = i32::try_from(code).expect("RPC error code fits signed 32 bits");
+        let description = entry["description"]
+            .as_str()
+            .expect("RPC error description");
+        writeln!(variants, "#[doc = {description:?}] {name} = {code},").unwrap();
+        writeln!(decode, "{code} => Some(Self::{name}),").unwrap();
+    }
+    let source = format!(
+        "/// Wire codes in VFS error envelopes.
+         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+         pub enum RpcErrorCode {{ {variants} }}
+         impl RpcErrorCode {{
+             /// Recognize an error code from the signed integer in a response envelope.
+             pub fn from_wire(value: i64) -> Option<Self> {{
+                 match value {{ {decode} _ => None }}
+             }}
+         }}"
+    );
+    std::fs::write(out_dir.join("rpc_error_code.rs"), source).expect("write RPC error codes");
 }
 
 fn generate_zone_id(out_dir: &Path) {
