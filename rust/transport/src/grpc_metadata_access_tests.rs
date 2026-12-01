@@ -358,6 +358,72 @@ async fn file_reads_preserve_the_metadata_refusal_with_local_bytes_present() {
 }
 
 #[tokio::test]
+async fn file_writes_over_tcp_return_the_refused_revision_lookup() {
+    use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+    use kernel::kernel::vfs_proto::{BatchWriteItemRequest, BatchWriteRequest, WriteRequest};
+    use serde_json::{json, Value};
+    use std::sync::atomic::Ordering;
+
+    let kernel = Arc::new(kernel_with_mem_backend());
+    let backend = kernel
+        .vfs_router_arc()
+        .route("/", "root")
+        .unwrap()
+        .backend
+        .unwrap();
+    let ctx = OperationContext::new("setup", "root", true, None, true);
+    let store = Arc::new(DelayedMetadata::default());
+    kernel
+        .mount(
+            "/shared",
+            MountOptions::new(&ctx, "memory")
+                .with_backend(backend)
+                .with_metastore(store.clone()),
+        )
+        .unwrap();
+    let mut service = VfsServiceImpl::for_test(kernel);
+    service.auth = Arc::new(AgentAuth);
+    let (mut client, stop, server) = serve(service).await;
+    let path = "/shared/consumer";
+    let single = client
+        .write(WriteRequest {
+            path: path.into(),
+            content: b"new".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(single.is_error && single.size == 0);
+    store.shared_consumer_reads.store(0, Ordering::Relaxed);
+    let batch = client
+        .batch_write(BatchWriteRequest {
+            items: [path, "/sibling"]
+                .map(|p| BatchWriteItemRequest {
+                    path: p.into(),
+                    content: b"new".to_vec(),
+                })
+                .to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(batch.results.len(), 2);
+    assert!(batch.results[0].is_error && batch.results[0].size == 0);
+    assert!(!batch.results[1].is_error && batch.results[1].size == 3);
+    for payload in [&single.error_payload, &batch.results[0].error_payload] {
+        let error: Value = serde_json::from_slice(payload).unwrap();
+        assert_eq!(
+            error["data"],
+            json!({"reason":"ReplicaBehind","required_index":u64::MAX.to_string(),"applied_index":"9"})
+        );
+    }
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn stat_over_tcp_distinguishes_lag_and_absence_and_groups_batch_barriers() {
     use kernel::kernel::convenience::{KernelConvenience, MountOptions};
     use std::sync::atomic::Ordering;
