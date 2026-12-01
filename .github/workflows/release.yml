@@ -92,6 +92,7 @@ jobs:
         run: python3 scripts/e2e/cluster_binary_enrollment.py prepare --output "$RUNNER_TEMP/release-enrollment"
 
       - name: Build release binary
+        shell: bash
         env:
           # Stamp the tag being released into `--version` and the `Ping` RPC.
           # Without it both report the version of the crate that owns the clap
