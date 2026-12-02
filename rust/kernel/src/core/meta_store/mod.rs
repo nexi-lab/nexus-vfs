@@ -145,6 +145,7 @@ impl LocalMetaStore {
         only_if_absent: bool,
     ) -> Result<Option<u8>, MetaStoreError> {
         let _coherence = self.cache_coherence.write();
+        let data = serialize_metadata(&metadata);
         let txn = self
             .db
             .begin_write()
@@ -161,7 +162,6 @@ impl LocalMetaStore {
                     return Ok(Some(deserialize_metadata(row.value())?.entry_type));
                 }
             }
-            let data = serialize_metadata(&metadata);
             table
                 .insert(path, data.as_slice())
                 .map_err(|e| MetaStoreError::IOError(format!("redb insert: {e}")))?;
