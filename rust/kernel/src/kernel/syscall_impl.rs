@@ -1422,7 +1422,9 @@ impl Kernel {
         // Mirrors the ``sys_stat`` synthesis above.
         let (parent_zone, _user_mp) =
             crate::vfs_router::extract_zone_from_canonical(&route.mount_point);
-        let entry = if route.backend_path.is_empty() && parent_zone != route.zone_id {
+        let entry = if route.backend_path.is_empty()
+            && (parent_zone != route.zone_id || route.driver_zone_path.is_some())
+        {
             FileMetadata {
                 path: path.to_string(),
                 size: 0,
