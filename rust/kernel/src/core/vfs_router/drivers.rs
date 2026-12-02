@@ -57,6 +57,36 @@ impl ZoneDrivers {
     }
 }
 
+/// The keys on this disk that have no intervening durable mount.
+pub(crate) struct NativeMountScope {
+    image: Weak<MountDeclarations>,
+    root: String,
+}
+
+impl NativeMountScope {
+    pub(crate) fn contains(&self, zone: &str, relative: &str) -> bool {
+        let Some(image) = self.image.upgrade() else {
+            return false;
+        };
+        let guard = image.rows.read();
+        let Some(rows) = guard.as_ref() else {
+            return false;
+        };
+        if rows.get(&self.root).is_none_or(|decl| decl.zone != zone) {
+            return false;
+        }
+        let mut key = self.root.trim_end_matches('/').to_owned();
+        for component in relative.split('/').filter(|c| !c.is_empty()) {
+            key.push('/');
+            key.push_str(component);
+            if rows.contains_key(&key) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 pub(crate) struct DriverSite {
     pub(super) image: Arc<MountDeclarations>,
     pub(super) zone: String,
@@ -88,9 +118,13 @@ impl DriverSite {
     pub(crate) fn bind(
         &self,
         namespace: &MountNamespace,
-        entry: MountEntry,
+        mut entry: MountEntry,
     ) -> Result<(), MetaStoreError> {
         let rows = self.check_row()?;
+        entry.observer = super::MountObserver::within(NativeMountScope {
+            image: Arc::downgrade(&self.image),
+            root: self.key.clone(),
+        });
         let mut zones = namespace.host.0.lock();
         zones.retain(|zone| zone.strong_count() > 0);
         let zone = Arc::downgrade(&self.image);

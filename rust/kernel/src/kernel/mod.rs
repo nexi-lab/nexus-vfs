@@ -1254,14 +1254,16 @@ impl Kernel {
         // row was actually proposed, so search-index / audit hooks see
         // the materialization the same way they see an explicit
         // sys_write — and don't double-fire on an idempotent re-observe.
-        if self.observe_backend_entry_in_store(
-            path,
-            crate::meta_store::DT_REG,
-            zone_id,
-            size,
-            content_id,
-            store,
-        ) {
+        if let Some(crate::core::metadata_sync::ObservedEntry::Created) = self
+            .observe_backend_entry_in_store(
+                path,
+                crate::meta_store::DT_REG,
+                zone_id,
+                size,
+                content_id,
+                store,
+            )
+        {
             self.dispatch_mutation(
                 crate::core::dispatch::FileEventType::FileWrite,
                 path,
@@ -1282,10 +1284,12 @@ impl Kernel {
         size: u64,
         content_id: Option<String>,
         store: &dyn crate::meta_store::MetaStore,
-    ) -> bool {
-        // A failed lookup gives no evidence of absence.
-        if !matches!(store.get(path), Ok(None)) {
-            return false;
+    ) -> Option<crate::core::metadata_sync::ObservedEntry> {
+        use crate::core::metadata_sync::ObservedEntry;
+        match store.get(path) {
+            Ok(Some(row)) => return Some(ObservedEntry::Existing(row.entry_type)),
+            Ok(None) => {}
+            Err(_) => return None,
         }
 
         let now_ms = std::time::SystemTime::now()
@@ -1314,18 +1318,18 @@ impl Kernel {
                 target: "kernel::observe",
                 path = %path,
                 error = ?e,
-                "observe_backend_entry: metastore_put failed; entry not materialized this round",
+                "native metadata observation did not receive a successful write receipt",
             );
-            return false;
+            return None;
         }
         tracing::debug!(
             target: "kernel::observe",
             path = %path,
             entry_type,
             size,
-            "observe_backend_entry: metadata row proposed (backend content materialized to metastore)",
+            "native metadata observation received a successful write receipt",
         );
-        true
+        Some(ObservedEntry::Created)
     }
 
     // ── MetaStore proxy methods (for Python RustMetastoreProxy) ────────

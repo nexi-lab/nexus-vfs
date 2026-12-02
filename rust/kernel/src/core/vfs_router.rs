@@ -17,6 +17,7 @@
 //! invisible in practice.
 
 mod drivers;
+pub(super) use drivers::NativeMountScope;
 mod namespace;
 mod projection;
 mod scopes;

@@ -1208,3 +1208,68 @@ fn native_metadata_observation_follows_the_driver_after_an_alias_is_removed() {
     }
     manager.shutdown();
 }
+
+#[test]
+fn hidden_declarations_are_neither_armed_nor_acknowledged_as_visible_mounts() {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+    let data = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(data.path());
+    let ctx = kernel::kernel::OperationContext::new("librarian", "root", true, None, true);
+    let disk = tempfile::tempdir().unwrap();
+    std::fs::create_dir(disk.path().join("annex")).unwrap();
+    std::fs::write(disk.path().join("annex/ledger"), b"outer disk").unwrap();
+    let view = kernel
+        .vfs_router_arc()
+        .route("/old", "root")
+        .unwrap()
+        .metastore
+        .unwrap();
+    kernel
+        .mount(
+            "/old/shelf",
+            MountOptions::new(&ctx, "path-local")
+                .with_zone("library")
+                .with_metastore(view)
+                .with_backend(Arc::new(PathLocalBackend::new(disk.path(), false).unwrap())),
+        )
+        .unwrap();
+
+    let backing = store(&manager, "library");
+    let hidden = "/old/shelf/annex";
+    let inner = tempfile::tempdir().unwrap();
+    let inner_backend = Arc::new(PathLocalBackend::new(inner.path(), false).unwrap());
+    for target in ["library", "books"] {
+        let attempted = kernel.mount(
+            hidden,
+            MountOptions::new(&ctx, "path-local")
+                .with_zone(target)
+                .with_backend(inner_backend.clone()),
+        );
+        assert!(matches!(
+            attempted,
+            Err(kernel::kernel::KernelError::InvalidPath(_))
+        ));
+        assert!(backing.get("/shelf/annex").unwrap().is_none());
+    }
+
+    // A durable row can predate the overlay. Its metadata is still in the
+    // parent zone and must be preserved if the overlay is later removed.
+    manager
+        .mount("library", "/shelf/annex", "books", true)
+        .unwrap();
+    let declaration = backing.get("/shelf/annex").unwrap().unwrap();
+    kernel.arm_metadata_sync("/old/shelf", "library");
+    manager.mount("root", "/current", "library", true).unwrap();
+    manager.unmount("root", "/old").unwrap();
+    kernel.arm_metadata_sync("/current/shelf/annex", "library");
+    std::fs::create_dir(disk.path().join("annex/branch")).unwrap();
+    std::fs::write(disk.path().join("annex/branch/note"), b"outer note").unwrap();
+    let _ = kernel.readdir("/current/shelf/annex/branch", "root", true);
+    assert!(backing.get("/shelf/annex/branch/note").unwrap().is_none());
+    assert_eq!(backing.get("/shelf/annex").unwrap(), Some(declaration));
+    assert!(backing.get("/shelf/annex/ledger").unwrap().is_none());
+    assert!(!kernel.has_mount("/current/shelf/annex", "root"));
+    assert!(store(&manager, "books").get("/ledger").unwrap().is_none());
+    manager.shutdown();
+}

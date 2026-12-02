@@ -101,6 +101,14 @@ impl DriverLifecycleCoordinator {
             )));
         }
         if let Some(parent_route) = route {
+            // The applied namespace stops at a native driver. Its physical
+            // subtree cannot host a visible child declaration in this format.
+            if parent_route.driver_zone_path.is_some() {
+                return Err(KernelError::InvalidPath(format!(
+                    "mount {mount_point}: the parent is inside a native filesystem"
+                )));
+            }
+
             let router = kernel.vfs_router_arc();
             let site = match router.mount_namespace.get() {
                 Some(ns) => ns

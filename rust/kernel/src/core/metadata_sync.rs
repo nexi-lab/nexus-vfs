@@ -12,6 +12,12 @@ use crate::meta_store::{MetaStore, DT_DIR, DT_REG};
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 
+/// The resolved row controls whether a scan can descend into this directory.
+pub(crate) enum ObservedEntry {
+    Created,
+    Existing(u8),
+}
+
 struct Registration {
     kernel: Weak<Kernel>,
     store: Arc<dyn MetaStore>,
@@ -21,15 +27,28 @@ struct Registration {
     _lifetime: mpsc::Sender<()>,
 }
 
+#[derive(Default)]
+struct ObserverSlot {
+    registration: OnceLock<Arc<Registration>>,
+    scope: Option<super::vfs_router::NativeMountScope>,
+}
+
 /// Owned by a single installation of a native filesystem.
 #[derive(Default)]
-pub(super) struct MountObserver(Arc<OnceLock<Arc<Registration>>>);
+pub(super) struct MountObserver(Arc<ObserverSlot>);
 
 /// A routed operation can observe this installation without keeping it mounted.
 #[derive(Clone, Default)]
-pub struct MountObserverRef(Weak<OnceLock<Arc<Registration>>>);
+pub struct MountObserverRef(Weak<ObserverSlot>);
 
 impl MountObserver {
+    pub(super) fn within(scope: super::vfs_router::NativeMountScope) -> Self {
+        Self(Arc::new(ObserverSlot {
+            scope: Some(scope),
+            registration: Default::default(),
+        }))
+    }
+
     pub(super) fn reference(&self) -> MountObserverRef {
         MountObserverRef(Arc::downgrade(&self.0))
     }
@@ -59,7 +78,7 @@ pub(crate) fn arm(kernel: &Arc<Kernel>, route: crate::vfs_router::RouteResult, m
         backend_root: root.clone(),
         _lifetime: lifetime,
     };
-    if slot.set(Arc::new(registration)).is_err() {
+    if slot.registration.set(Arc::new(registration)).is_err() {
         return;
     }
     drop(slot);
@@ -81,7 +100,9 @@ pub(crate) fn arm(kernel: &Arc<Kernel>, route: crate::vfs_router::RouteResult, m
 
 impl MountObserverRef {
     pub(crate) fn is_armed(&self) -> bool {
-        self.0.upgrade().is_some_and(|slot| slot.get().is_some())
+        self.0
+            .upgrade()
+            .is_some_and(|slot| slot.registration.get().is_some())
     }
 
     fn scan(&self, backend: &dyn ObjectStore, directory: &str) {
@@ -102,48 +123,60 @@ impl MountObserverRef {
                 format!("{directory}/{child}")
             };
             let is_dir = name.ends_with('/');
-            self.observe(backend, &rel, is_dir);
-            if is_dir {
+            let observed = self.observe(backend, &rel, is_dir);
+            if is_dir
+                && matches!(
+                    observed,
+                    Some(ObservedEntry::Created | ObservedEntry::Existing(DT_DIR))
+                )
+            {
                 self.scan(backend, &rel);
             }
         }
     }
 
-    pub(crate) fn observe(&self, backend: &dyn ObjectStore, rel: &str, directory: bool) {
+    pub(crate) fn observe(
+        &self,
+        backend: &dyn ObjectStore,
+        rel: &str,
+        directory: bool,
+    ) -> Option<ObservedEntry> {
         let (entry_type, size, content_id) = if directory {
             (DT_DIR, 0, None)
         } else {
-            let Ok(stat) = backend.stat(rel) else { return };
+            let stat = backend.stat(rel).ok()?;
             if stat.is_dir {
-                return;
+                return None;
             }
             (DT_REG, stat.size, Some(rel.to_owned()))
         };
         // Check after disk I/O. A replacement gets its own registration even
         // when both the visible name and the storage backend are reused.
-        let Some(reg) = self.0.upgrade().and_then(|slot| slot.get().cloned()) else {
-            return;
-        };
-        if let Some(kernel) = reg.kernel.upgrade() {
-            let suffix = if reg.backend_root.is_empty() {
-                rel
-            } else if let Some(suffix) = rel
-                .strip_prefix(&reg.backend_root)
-                .and_then(|rest| rest.strip_prefix('/'))
-            {
-                suffix
-            } else {
-                return;
-            };
-            let path = format!("{}/{}", reg.surface.trim_end_matches('/'), suffix);
-            kernel.observe_backend_entry_in_store(
-                &path,
-                entry_type,
-                &reg.zone,
-                size,
-                content_id,
-                reg.store.as_ref(),
-            );
+        let slot = self.0.upgrade()?;
+        let reg = slot.registration.get()?;
+        if slot
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.contains(&reg.zone, rel))
+        {
+            return None;
         }
+        let reg = Arc::clone(reg);
+        drop(slot);
+        let kernel = reg.kernel.upgrade()?;
+        let suffix = if reg.backend_root.is_empty() {
+            rel
+        } else {
+            rel.strip_prefix(&reg.backend_root)?.strip_prefix('/')?
+        };
+        let path = format!("{}/{}", reg.surface.trim_end_matches('/'), suffix);
+        kernel.observe_backend_entry_in_store(
+            &path,
+            entry_type,
+            &reg.zone,
+            size,
+            content_id,
+            reg.store.as_ref(),
+        )
     }
 }

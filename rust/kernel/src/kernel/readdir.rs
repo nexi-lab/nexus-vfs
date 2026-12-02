@@ -230,7 +230,7 @@ impl Kernel {
                     } else {
                         format!("{}/{}", route.backend_path.trim_end_matches('/'), clean)
                     };
-                    route.observer.observe(backend, &backend_rel, is_dir);
+                    let _ = route.observer.observe(backend, &backend_rel, is_dir);
                 }
             }
         } else if let Some(entries) = route.via_federation_readdir(self, scan_root) {
