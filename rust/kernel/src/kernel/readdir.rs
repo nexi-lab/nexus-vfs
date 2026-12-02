@@ -205,32 +205,12 @@ impl Kernel {
             }
         }
 
-        // Backend list_dir merge (all backend types uniformly).
-        // CAS/S3/GCS return Err(NotSupported) → ignored.  Path-local
-        // returns disk entries, external connectors return API results.
-        // No ABC leak: kernel treats every backend the same.
-        //
-        // The union pulls backend entries INTO the readdir result (`seen`)
-        // so a node lists its own out-of-band content immediately, before
-        // the metastore carries a row for it (list-your-writes, no gap).
-        //
-        // For an ARMED mount (a backend that receives content out-of-band,
-        // e.g. a LocalConnector — see `crate::core::metadata_sync`), this is
-        // also the sync's on-access trigger: a child present in the backend
-        // listing but absent from the metastore is freshly-arrived
-        // out-of-band content, so we propose its authoritative row
-        // synchronously here via the same idempotent `observe_backend_entry`
-        // atom the initial walk and the periodic reconcile use. That stamps
-        // `last_writer` and lets a peer see the entry through raft-replicated
-        // `metastore.list` at once, without waiting for the next reconcile
-        // tick. Gated + cheap: entries the metastore pass already carried
-        // cost only the `contains_key` check; a non-armed mount runs none of
-        // this (no `is_sync_armed` follow-through, no stat, no propose).
-        if let Some(Ok(backend_entries)) = route
+        // List external names immediately and seed missing rows on opted-in mounts.
+        if let Some((backend, backend_entries)) = route
             .namespace_backend()
-            .map(|b| b.list_dir(&route.backend_path))
+            .and_then(|backend| Some((backend, backend.list_dir(&route.backend_path).ok()?)))
         {
-            let armed = self.dlc.is_sync_armed(&route.mount_point);
+            let armed = route.observer.is_armed();
             for name in backend_entries {
                 let is_dir = name.ends_with('/');
                 let clean = name.trim_end_matches('/');
@@ -245,36 +225,12 @@ impl Kernel {
                 seen.entry(child_path.clone())
                     .or_insert((etype, Some(route.zone_id.clone())));
                 if armed && !already_in_metastore {
-                    // Freshly-discovered out-of-band entry: seed it now,
-                    // keyed on the global path, carrying the backend-relative
-                    // path as `content_id` (what `read_content` resolves) and
-                    // the real byte size for DT_REG (POSIX `read()`
-                    // short-circuits on `st_size == 0`). Identical row shape
-                    // to what the reconcile walk would propose, so the two
-                    // triggers converge idempotently on the same row.
                     let backend_rel = if route.backend_path.is_empty() {
                         clean.to_string()
                     } else {
                         format!("{}/{}", route.backend_path.trim_end_matches('/'), clean)
                     };
-                    let (size, content_id) = if is_dir {
-                        (0, None)
-                    } else {
-                        let size = route
-                            .backend
-                            .as_ref()
-                            .and_then(|b| b.stat(&backend_rel).ok())
-                            .map(|s| s.size)
-                            .unwrap_or(0);
-                        (size, Some(backend_rel))
-                    };
-                    self.observe_backend_entry(
-                        &child_path,
-                        etype,
-                        &route.zone_id,
-                        size,
-                        content_id,
-                    );
+                    route.observer.observe(backend, &backend_rel, is_dir);
                 }
             }
         } else if let Some(entries) = route.via_federation_readdir(self, scan_root) {

@@ -104,6 +104,7 @@ mod tests {
         // Simulate the syscall body having already routed the path
         // to `knowledge-zone`.
         let route = RouteResult {
+            observer: Default::default(),
             driver_zone_path: None,
             backend_role: kernel::vfs_router::BackendRole::MountedFilesystem,
             mount_point: "/knowledge/doc".into(),
@@ -139,6 +140,7 @@ mod tests {
             ],
         );
         let route = RouteResult {
+            observer: Default::default(),
             driver_zone_path: None,
             backend_role: kernel::vfs_router::BackendRole::MountedFilesystem,
             mount_point: "/knowledge/doc".into(),
@@ -168,6 +170,7 @@ mod tests {
             ],
         );
         let route = RouteResult {
+            observer: Default::default(),
             driver_zone_path: None,
             backend_role: kernel::vfs_router::BackendRole::MountedFilesystem,
             mount_point: "/eng/src".into(),
@@ -203,6 +206,7 @@ mod tests {
         let provider = ZonePermsProvider::new();
         let ctx = ctx_with("agent-1", "alice", vec![("eng".into(), "rw".into())]);
         let route = RouteResult {
+            observer: Default::default(),
             driver_zone_path: None,
             backend_role: kernel::vfs_router::BackendRole::MountedFilesystem,
             mount_point: "/eng/x".into(),

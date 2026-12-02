@@ -60,6 +60,7 @@ fn grant(zone: &str) -> (String, Vec<u8>) {
 
 fn route(zone: &str) -> RouteResult {
     RouteResult {
+        observer: Default::default(),
         driver_zone_path: None,
         backend_role: kernel::vfs_router::BackendRole::MountedFilesystem,
         mount_point: format!("/{zone}"),
