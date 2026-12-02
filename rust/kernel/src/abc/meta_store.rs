@@ -180,6 +180,13 @@ impl std::fmt::Display for MetaStoreError {
 
 impl std::error::Error for MetaStoreError {}
 
+/// Receipt for a create-only metadata write. An occupied path keeps its full row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetadataInsert {
+    Created,
+    Occupied(u8),
+}
+
 /// Result of a `put_if_version` optimistic-concurrency check.
 ///
 /// Naming note: "CAS" in the kernel already means **Content-Addressed
@@ -255,6 +262,14 @@ pub trait MetaStore: Send + Sync {
     /// Put metadata at a path (insert or update).
     fn put(&self, path: &str, metadata: FileMetadata) -> Result<(), MetaStoreError>;
 
+    /// Insert at the row's path only if it is absent at commit. An occupied
+    /// receipt carries the entry type seen by the same transaction.
+    fn insert_if_absent(&self, _metadata: FileMetadata) -> Result<MetadataInsert, MetaStoreError> {
+        Err(MetaStoreError::Unavailable(
+            "this metastore cannot atomically insert an absent row".into(),
+        ))
+    }
+
     /// Delete metadata at a path. Returns true if it existed.
     fn delete(&self, path: &str) -> Result<bool, MetaStoreError>;
 
@@ -322,8 +337,8 @@ pub trait MetaStore: Send + Sync {
     /// writers may interleave causing lost updates. Implementations SHOULD
     /// override this with a single transaction:
     /// - `LocalMetaStore`: overrides with a redb write txn (atomic).
-    /// - `ZoneMetaStore`: overrides with a raft propose (linearizable).
-    /// - `RemoteMetaStore`: falls through to this default — **racy**.
+    /// - `ZoneMetaStore` and `RemoteMetaStore` use this default.
+    /// A present version-zero row compares equal to an absent row here.
     fn put_if_version(
         &self,
         metadata: FileMetadata,

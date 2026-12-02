@@ -9,6 +9,59 @@ use super::{Kernel, OperationContext};
 const UNAVAILABLE: &str = "zone content is unavailable";
 
 impl Kernel {
+    /// Resolve a global peer request against one local mount. A metadata
+    /// failure is returned to the peer before trying another content source.
+    pub fn read_local_path_content(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(route) = self.vfs_router.route(path, contracts::ROOT_ZONE_ID) else {
+            return Ok(None);
+        };
+        let route = self.capture_metastore_route(route);
+        self.check_unscoped_content_io(path, &route)
+            .map_err(|error| error.to_string())?;
+        let store = route.metastore.as_deref();
+        let row = store
+            .map(|store| store.get(path))
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .flatten();
+
+        let (backend, object) = if let Some(backend) = route.backend.as_ref() {
+            let object = row
+                .as_ref()
+                .and_then(|row| row.content_id.as_deref())
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&route.backend_path);
+            (backend.clone(), object)
+        } else if route.target_zone_id.is_some() {
+            let Some(cache) = self.federation_cache_arc() else {
+                return Ok(None);
+            };
+            (cache, path)
+        } else {
+            return Ok(None);
+        };
+        let Ok(bytes) = backend.read_content(object, ctx) else {
+            return Ok(None);
+        };
+        if row.is_none() && ctx.propagates_cross_node() {
+            if let Some(store) = store {
+                self.observe_backend_content_in_store(
+                    path,
+                    bytes.len() as u64,
+                    Some(object.to_owned()),
+                    &route.zone_id,
+                    ctx,
+                    store,
+                );
+            }
+        }
+        Ok(Some(bytes))
+    }
+
     /// Serve one zone's logical file or indexed cold segment from a captured
     /// metadata/backend pair. This never fans out, follows a link, contacts a
     /// peer, or discovers an object by a cluster-wide hash. Transport admission

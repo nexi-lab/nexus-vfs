@@ -27,9 +27,10 @@ pub use crate::extensions::guarded_records::GuardedRecords;
 pub use crate::extensions::record_protection::{RecordProtection, RecordProtectionResult};
 
 pub use crate::abc::meta_store::{
-    pas_update_content_id, FileMetadata, MetaStore, MetaStoreError, MetadataVisibility,
-    PaginatedList, PathEtag, PathValueStr, PutIfVersionResult, StatLookup, StreamSegment,
-    VisibilityError, DT_DIR, DT_EXTERNAL_STORAGE, DT_LINK, DT_MOUNT, DT_PIPE, DT_REG, DT_STREAM,
+    pas_update_content_id, FileMetadata, MetaStore, MetaStoreError, MetadataInsert,
+    MetadataVisibility, PaginatedList, PathEtag, PathValueStr, PutIfVersionResult, StatLookup,
+    StreamSegment, VisibilityError, DT_DIR, DT_EXTERNAL_STORAGE, DT_LINK, DT_MOUNT, DT_PIPE,
+    DT_REG, DT_STREAM,
 };
 
 use dashmap::DashMap;
@@ -133,6 +134,44 @@ impl LocalMetaStore {
         let db = lib::redb_storage::create_in_memory()
             .map_err(|e| MetaStoreError::IOError(format!("redb in-memory open: {e}")))?;
         Self::from_database(db, Path::new("in-memory"))
+    }
+
+    /// A successful write updates the cache under the same lock as the commit.
+    /// An occupied insert leaves both the durable row and its cache untouched.
+    fn store_row(
+        &self,
+        path: &str,
+        metadata: FileMetadata,
+        only_if_absent: bool,
+    ) -> Result<Option<u8>, MetaStoreError> {
+        let _coherence = self.cache_coherence.write();
+        let txn = self
+            .db
+            .begin_write()
+            .map_err(|e| MetaStoreError::IOError(format!("redb write txn: {e}")))?;
+        {
+            let mut table = txn
+                .open_table(METADATA_TABLE)
+                .map_err(|e| MetaStoreError::IOError(format!("redb open_table: {e}")))?;
+            if only_if_absent {
+                if let Some(row) = table
+                    .get(path)
+                    .map_err(|e| MetaStoreError::IOError(format!("redb get: {e}")))?
+                {
+                    return Ok(Some(deserialize_metadata(row.value())?.entry_type));
+                }
+            }
+            let data = serialize_metadata(&metadata);
+            table
+                .insert(path, data.as_slice())
+                .map_err(|e| MetaStoreError::IOError(format!("redb insert: {e}")))?;
+        }
+        txn.commit()
+            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
+        // Write-through cache update — store commit succeeded, refresh
+        // the cache row so subsequent get() observes the new value.
+        self.cache.insert(path.to_string(), metadata);
+        Ok(None)
     }
 
     fn from_database(db: Database, path: &Path) -> Result<Self, MetaStoreError> {
@@ -435,26 +474,15 @@ impl MetaStore for LocalMetaStore {
     }
 
     fn put(&self, path: &str, metadata: FileMetadata) -> Result<(), MetaStoreError> {
-        let _coherence = self.cache_coherence.write();
-        let data = serialize_metadata(&metadata);
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|e| MetaStoreError::IOError(format!("redb write txn: {e}")))?;
-        {
-            let mut table = txn
-                .open_table(METADATA_TABLE)
-                .map_err(|e| MetaStoreError::IOError(format!("redb open_table: {e}")))?;
-            table
-                .insert(path, data.as_slice())
-                .map_err(|e| MetaStoreError::IOError(format!("redb insert: {e}")))?;
+        self.store_row(path, metadata, false).map(|_| ())
+    }
+
+    fn insert_if_absent(&self, metadata: FileMetadata) -> Result<MetadataInsert, MetaStoreError> {
+        let path = metadata.path.clone();
+        match self.store_row(&path, metadata, true)? {
+            Some(kind) => Ok(MetadataInsert::Occupied(kind)),
+            None => Ok(MetadataInsert::Created),
         }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
-        // Write-through cache update — store commit succeeded, refresh
-        // the cache row so subsequent get() observes the new value.
-        self.cache.insert(path.to_string(), metadata);
-        Ok(())
     }
 
     fn delete(&self, path: &str) -> Result<bool, MetaStoreError> {

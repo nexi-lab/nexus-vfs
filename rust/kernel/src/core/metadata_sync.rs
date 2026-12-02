@@ -8,15 +8,9 @@ use std::time::Duration;
 
 use crate::abc::object_store::ObjectStore;
 use crate::kernel::Kernel;
-use crate::meta_store::{MetaStore, DT_DIR, DT_REG};
+use crate::meta_store::{MetaStore, MetadataInsert, DT_DIR, DT_REG};
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
-
-/// The resolved row controls whether a scan can descend into this directory.
-pub(crate) enum ObservedEntry {
-    Created,
-    Existing(u8),
-}
 
 struct Registration {
     kernel: Weak<Kernel>,
@@ -127,7 +121,7 @@ impl MountObserverRef {
             if is_dir
                 && matches!(
                     observed,
-                    Some(ObservedEntry::Created | ObservedEntry::Existing(DT_DIR))
+                    Some(MetadataInsert::Created | MetadataInsert::Occupied(DT_DIR))
                 )
             {
                 self.scan(backend, &rel);
@@ -140,7 +134,7 @@ impl MountObserverRef {
         backend: &dyn ObjectStore,
         rel: &str,
         directory: bool,
-    ) -> Option<ObservedEntry> {
+    ) -> Option<MetadataInsert> {
         let (entry_type, size, content_id) = if directory {
             (DT_DIR, 0, None)
         } else {
@@ -170,7 +164,12 @@ impl MountObserverRef {
             rel.strip_prefix(&reg.backend_root)?.strip_prefix('/')?
         };
         let path = format!("{}/{}", reg.surface.trim_end_matches('/'), suffix);
-        kernel.observe_backend_entry_in_store(
+        match reg.store.get(&path) {
+            Ok(Some(row)) => return Some(MetadataInsert::Occupied(row.entry_type)),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        kernel.insert_backend_entry(
             &path,
             entry_type,
             &reg.zone,
