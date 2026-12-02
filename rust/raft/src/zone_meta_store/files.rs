@@ -99,11 +99,14 @@ impl FileReadView for PublishedView {
 }
 
 impl FilePublisher for ReplicatedFiles {
+    fn selected(&self) -> Result<bool, MetaStoreError> {
+        self.0.selects_file_publication(self.0.node()?.as_ref())
+    }
     fn namespace(&self) -> &dyn MetaStore {
         self.0.as_ref()
     }
 
-    fn read_view(&self) -> Result<Arc<dyn FileReadView>, MetaStoreError> {
+    fn read_view(&self) -> Result<Option<Arc<dyn FileReadView>>, MetaStoreError> {
         let node = self.0.node()?;
         let view = bridge_block_on(&self.0.runtime, async {
             tokio::time::timeout(
@@ -116,11 +119,12 @@ impl FilePublisher for ReplicatedFiles {
         .map_err(|error| {
             MetaStoreError::Unavailable(format!("file namespace read barrier: {error}"))
         })?
-        .map_err(err)?
-        .ok_or_else(publication_unavailable)?;
-        Ok(Arc::new(PublishedView {
-            mount: self.0.clone(),
-            view,
+        .map_err(err)?;
+        Ok(view.map(|view| {
+            Arc::new(PublishedView {
+                mount: self.0.clone(),
+                view,
+            }) as Arc<dyn FileReadView>
         }))
     }
 

@@ -366,10 +366,8 @@ fn ordinary_offset_and_batch_write_preserve_versions_across_mount_aliases() {
         ))
     };
     let files = Arc::new(ReplicatedFiles(bind("/files")));
-    assert!(matches!(
-        files.read_view(),
-        Err(kernel::meta_store::MetaStoreError::Unavailable(_))
-    ));
+    assert!(files.read_view().unwrap().is_none());
+    assert!(files.bytes("unpublished").is_err());
     assert!(files.stage(b"premature").is_err());
     manager
         .runtime_handle()
@@ -405,7 +403,10 @@ fn ordinary_offset_and_batch_write_preserve_versions_across_mount_aliases() {
     let alias = "/alias/image";
     let first = KernelSyscall::sys_write(&kernel, file, &ctx, &original, 0).unwrap();
     assert!(first.hit);
-    let before = files.read_view().unwrap();
+    let before = files
+        .read_view()
+        .unwrap()
+        .expect("zone selected a file publisher");
     let first_meta = before.metadata(file).unwrap().unwrap();
     assert_eq!(first_meta.content_id, first.content_id);
     let mut expected = original.clone();
@@ -416,7 +417,10 @@ fn ordinary_offset_and_batch_write_preserve_versions_across_mount_aliases() {
     assert_eq!(modified.size, original.len() as u64);
     expected[pos..pos + patch.len()].copy_from_slice(patch);
     assert_eq!(read(file), expected);
-    let after = files.read_view().unwrap();
+    let after = files
+        .read_view()
+        .unwrap()
+        .expect("zone selected a file publisher");
     assert_eq!(before.metadata(file).unwrap().unwrap(), first_meta);
     assert_eq!(
         before
@@ -496,7 +500,10 @@ fn ordinary_offset_and_batch_write_preserve_versions_across_mount_aliases() {
     assert!(child_write.hit);
     assert_ne!(child_write.content_id, current.content_id);
     assert_eq!(read("/alias/implicit/nested"), b"child");
-    let latest = files.read_view().unwrap();
+    let latest = files
+        .read_view()
+        .unwrap()
+        .expect("zone selected a file publisher");
     assert!(latest.metadata("/files/implicit").unwrap().is_none());
     assert!(latest.is_implicit_directory("/files/implicit").unwrap());
     assert!(!before.is_implicit_directory("/files/implicit").unwrap());

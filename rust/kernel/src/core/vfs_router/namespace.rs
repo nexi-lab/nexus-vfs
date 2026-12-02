@@ -10,8 +10,13 @@ use std::sync::{
 
 type Declarations = BTreeMap<String, MountDecl>;
 pub(super) type MountRows<'a> = parking_lot::RwLockReadGuard<'a, Option<Declarations>>;
-type OpenStore =
-    dyn Fn(&str, &str, &str) -> Result<Arc<dyn MetaStore>, MetaStoreError> + Send + Sync;
+/// The metadata and optional file publisher bound to the same mounted zone view.
+pub struct MountedStorage {
+    pub metadata: Arc<dyn MetaStore>,
+    pub publisher: Option<Arc<dyn crate::abc::object_store::FilePublisher>>,
+}
+
+type OpenStorage = dyn Fn(&str, &str, &str) -> Result<MountedStorage, MetaStoreError> + Send + Sync;
 
 pub enum ZoneImage {
     Ready(Arc<MountDeclarations>),
@@ -105,7 +110,7 @@ pub struct MountNamespace {
     pub(super) host: Arc<DriverHost>,
     pub(super) open_zone: Box<OpenZone>,
     pub(super) projection: Arc<super::MountProjection>,
-    pub(super) open_store: Box<OpenStore>,
+    pub(super) open_storage: Box<OpenStorage>,
 }
 
 pub(super) enum Resolution {
@@ -118,13 +123,13 @@ impl MountNamespace {
     pub fn new(
         projection: Arc<super::MountProjection>,
         open_zone: Box<OpenZone>,
-        open_store: Box<OpenStore>,
+        open_storage: Box<OpenStorage>,
     ) -> Self {
         Self {
             projection,
             host: Default::default(),
             open_zone,
-            open_store,
+            open_storage,
         }
     }
 

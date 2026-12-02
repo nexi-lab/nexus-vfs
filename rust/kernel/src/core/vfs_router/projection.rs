@@ -333,7 +333,12 @@ mod tests {
                 }
                 Ok(ZoneImage::Ready(image.clone()))
             }),
-            Box::new(move |_, _, _| Ok(store.clone())),
+            Box::new(move |_, _, _| {
+                Ok(super::super::MountedStorage {
+                    metadata: store.clone(),
+                    publisher: None,
+                })
+            }),
         );
         let router = VFSRouter::new();
         assert!(router.mount_namespace.set(Arc::new(ns)).is_ok());

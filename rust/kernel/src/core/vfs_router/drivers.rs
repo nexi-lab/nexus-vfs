@@ -182,7 +182,8 @@ impl DriverSite {
         let metadata = match binding.as_ref().and_then(|entry| entry.metastore.clone()) {
             Some(store) => store,
             None => {
-                let store = (namespace.open_store)(&self.zone, &self.surface, &self.key)?;
+                let store =
+                    (namespace.open_storage)(&self.zone, &self.surface, &self.key)?.metadata;
                 if self.image.store_identity.is_some()
                     && store.coherence_key() != self.image.store_identity
                 {
@@ -196,6 +197,7 @@ impl DriverSite {
                 .as_ref()
                 .map(|entry| entry.observer.reference())
                 .unwrap_or_default(),
+            file_publication: None,
             driver_zone_path: Some(format!(
                 "/{}",
                 zone_relative_path(path, &self.surface, Some(&self.key))

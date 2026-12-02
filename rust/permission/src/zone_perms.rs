@@ -105,6 +105,7 @@ mod tests {
         // to `knowledge-zone`.
         let route = RouteResult {
             observer: Default::default(),
+            file_publication: None,
             driver_zone_path: None,
             backend_role: kernel::vfs_router::BackendRole::MountedFilesystem,
             mount_point: "/knowledge/doc".into(),
@@ -141,6 +142,7 @@ mod tests {
         );
         let route = RouteResult {
             observer: Default::default(),
+            file_publication: None,
             driver_zone_path: None,
             backend_role: kernel::vfs_router::BackendRole::MountedFilesystem,
             mount_point: "/knowledge/doc".into(),
@@ -171,6 +173,7 @@ mod tests {
         );
         let route = RouteResult {
             observer: Default::default(),
+            file_publication: None,
             driver_zone_path: None,
             backend_role: kernel::vfs_router::BackendRole::MountedFilesystem,
             mount_point: "/eng/src".into(),
@@ -207,6 +210,7 @@ mod tests {
         let ctx = ctx_with("agent-1", "alice", vec![("eng".into(), "rw".into())]);
         let route = RouteResult {
             observer: Default::default(),
+            file_publication: None,
             driver_zone_path: None,
             backend_role: kernel::vfs_router::BackendRole::MountedFilesystem,
             mount_point: "/eng/x".into(),

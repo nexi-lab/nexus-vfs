@@ -4,13 +4,13 @@ use crate::vfs_router::RouteResult;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub(super) fn file_publisher(
-    route: &RouteResult,
-) -> Result<Option<&dyn FilePublisher>, KernelError> {
-    let publisher = route
-        .backend
-        .as_ref()
-        .and_then(|backend| backend.file_publisher());
+fn paired_publisher(route: &RouteResult) -> Result<Option<&dyn FilePublisher>, KernelError> {
+    let publisher = route.file_publication.as_deref().or_else(|| {
+        route
+            .backend
+            .as_ref()
+            .and_then(|backend| backend.file_publisher())
+    });
     if let Some(files) = publisher {
         if !route
             .metastore
@@ -23,7 +23,19 @@ pub(super) fn file_publisher(
     Ok(publisher)
 }
 
-fn read_view(publisher: &dyn FilePublisher) -> Result<Arc<dyn FileReadView>, KernelError> {
+pub(super) fn file_publisher(
+    route: &RouteResult,
+) -> Result<Option<&dyn FilePublisher>, KernelError> {
+    match paired_publisher(route)? {
+        Some(files) => files
+            .selected()
+            .map(|active| active.then_some(files))
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string())),
+        None => Ok(None),
+    }
+}
+
+fn read_view(publisher: &dyn FilePublisher) -> Result<Option<Arc<dyn FileReadView>>, KernelError> {
     publisher
         .read_view()
         .map_err(|error| KernelError::from_metastore(&error, error.to_string()))
@@ -32,10 +44,16 @@ fn read_view(publisher: &dyn FilePublisher) -> Result<Arc<dyn FileReadView>, Ker
 pub(super) fn open_read_view(
     route: &RouteResult,
 ) -> Result<Option<Arc<dyn FileReadView>>, KernelError> {
-    file_publisher(route)?.map(read_view).transpose()
+    match paired_publisher(route)? {
+        Some(files) => read_view(files),
+        None => Ok(None),
+    }
 }
 
-type HeldView = (RouteResult, Result<Arc<dyn FileReadView>, KernelError>);
+type HeldView = (
+    RouteResult,
+    Result<Option<Arc<dyn FileReadView>>, KernelError>,
+);
 
 #[derive(Default)]
 pub(super) struct BatchFileViews {
@@ -47,7 +65,7 @@ impl BatchFileViews {
         &mut self,
         route: &RouteResult,
     ) -> Result<Option<Arc<dyn FileReadView>>, KernelError> {
-        let Some(publisher) = file_publisher(route)? else {
+        let Some(publisher) = paired_publisher(route)? else {
             return Ok(None);
         };
         let key = (
@@ -59,6 +77,6 @@ impl BatchFileViews {
             .views
             .entry(key)
             .or_insert_with(|| (route.clone(), read_view(publisher)));
-        view.clone().map(Some)
+        view.clone()
     }
 }

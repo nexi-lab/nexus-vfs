@@ -273,7 +273,7 @@ impl RaftDistributedCoordinator {
                     })
                 }),
                 Box::new(move |zone, surface, subtree| {
-                    crate::zone_meta_store::resident_view(
+                    crate::zone_meta_store::resident_storage(
                         &registry, &handle, zone, surface, subtree,
                     )
                 }),
@@ -2503,16 +2503,9 @@ fn wire_mount_core(
             target_subtree.to_string(),
         );
         let root_canonical = canonicalize("/", contracts::ROOT_ZONE_ID);
-        let root_backend: Option<Arc<dyn kernel::abc::object_store::ObjectStore>> =
-            if matches!(target_zone_id, "alpha" | "beta") && std::env::var_os("G4_LEGACY_DISPATCH").is_none() {
-                Some(Arc::new(crate::zone_meta_store::files::ReplicatedFiles(
-                    metastore.clone(),
-                )))
-            } else {
-                vfs_router
-                    .get_canonical(&root_canonical)
-                    .and_then(|e| e.backend.clone())
-            };
+        let root_backend = vfs_router
+            .get_canonical(&root_canonical)
+            .and_then(|e| e.backend.clone());
         let metastore: Arc<dyn MetaStore> = metastore;
 
         // 4. Install into VFSRouter under the root zone.
@@ -3756,4 +3749,6 @@ mod tests {
             "self_addr peer 'a' must not be invoked"
         );
     }
+
+    mod file_publication;
 }
