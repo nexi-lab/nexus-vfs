@@ -348,6 +348,24 @@ impl RedbTree {
         }
     }
 
+    /// Read a positional group from one table snapshot.
+    pub(crate) fn get_many<'a>(
+        &self,
+        keys: impl ExactSizeIterator<Item = &'a [u8]>,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        if keys.len() == 0 {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(self.table_def()) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(vec![None; keys.len()]),
+            Err(e) => return Err(e.into()),
+        };
+        keys.map(|key| Ok(table.get(key)?.map(|v| v.value().to_vec())))
+            .collect()
+    }
+
     /// Get a value and deserialize it from JSON.
     pub fn get_json<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>> {
         match self.get(key)? {
