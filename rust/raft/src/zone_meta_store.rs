@@ -140,6 +140,7 @@ pub struct ZoneMetaStore {
     /// subscription follows the metastore's runtime lifetime.
     cache: Arc<MetadataCache>,
     cache_subscription: std::sync::OnceLock<Option<crate::raft::ApplySubscription>>,
+    metadata_image: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// Register the apply-side cache invalidator for one zone metastore.
@@ -270,6 +271,7 @@ impl ZoneMetaStore {
             target_subtree,
             cache,
             cache_subscription: std::sync::OnceLock::from(subscription),
+            metadata_image: Default::default(),
         }
     }
 
@@ -303,6 +305,7 @@ impl ZoneMetaStore {
             target_subtree,
             cache: Arc::new(MetadataCache::default()),
             cache_subscription: std::sync::OnceLock::new(),
+            metadata_image: Default::default(),
         })
     }
 
@@ -402,18 +405,24 @@ impl ZoneMetaStore {
     /// Read-your-writes for a metadata read on this replica: every write this
     /// node submitted must be applied here first, or the read reports the
     /// replica's lag. Two atomic loads when it already is.
-    fn own_writes_visible(&self, operation: &str, path: &str) -> Result<(), MetaStoreError> {
+    fn own_writes_visible(
+        &self,
+        operation: &str,
+        path: &str,
+    ) -> Result<&ZoneConsensus<FullStateMachine>, MetaStoreError> {
         let node = self.node()?;
         if node.own_writes_applied() {
-            return Ok(());
+            return Ok(node);
         }
-        bridge_block_on(&self.runtime, node.own_writes_visible()).map_err(|e| {
-            metadata_error(
-                &e,
-                format!("ZoneMetaStore.{operation}({path}): {e}"),
-                MetaStoreError::Unavailable,
-            )
-        })
+        bridge_block_on(&self.runtime, node.own_writes_visible())
+            .map(|()| node)
+            .map_err(|e| {
+                metadata_error(
+                    &e,
+                    format!("ZoneMetaStore.{operation}({path}): {e}"),
+                    MetaStoreError::Unavailable,
+                )
+            })
     }
 }
 
@@ -605,8 +614,14 @@ impl MetaStore for ZoneMetaStore {
     fn get(&self, path: &str) -> Result<Option<KernelFileMetadata>, MetaStoreError> {
         // Before the cache: a row cached before this node's own write may
         // still be there until the replica applies the write and evicts it.
-        self.own_writes_visible("get", path)?;
-        self.cache.get_or_load(path, || {
+        let node = self.own_writes_visible("get", path)?;
+        let image = self.metadata_image.get_or_init(|| {
+            bridge_block_on(
+                &self.runtime,
+                node.with_state_machine(FullStateMachine::metadata_image_clock),
+            )
+        });
+        self.cache.get_or_load(path, image, || {
             self.read_metadata_image(path)?
                 .as_deref()
                 .map(|bytes| self.decode_metadata(bytes))
