@@ -121,10 +121,13 @@ pub trait FileReadView: Send + Sync {
 }
 
 pub trait FilePublisher: Send + Sync {
+    /// Whether writes on this mount must publish a replicated version.
+    fn selected(&self) -> Result<bool, crate::meta_store::MetaStoreError>;
     fn namespace(&self) -> &dyn crate::meta_store::MetaStore;
+    /// The confirmed file view, or None while the native backend serves this mount.
     fn read_view(
         &self,
-    ) -> Result<std::sync::Arc<dyn FileReadView>, crate::meta_store::MetaStoreError>;
+    ) -> Result<Option<std::sync::Arc<dyn FileReadView>>, crate::meta_store::MetaStoreError>;
 
     fn replace(
         &self,

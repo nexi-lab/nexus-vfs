@@ -23,7 +23,7 @@ mod projection;
 mod scopes;
 use crate::core::metadata_sync::MountObserver;
 pub use crate::core::metadata_sync::MountObserverRef;
-pub use namespace::{MountDeclarations, MountNamespace, ZoneImage};
+pub use namespace::{MountDeclarations, MountNamespace, MountedStorage, ZoneImage};
 pub use projection::MountProjection;
 pub(crate) use scopes::MountScan;
 
@@ -201,6 +201,7 @@ pub struct RouteResult {
     pub observer: MountObserverRef,
     /// Zone-relative key when a native filesystem has a distinct disk-relative path.
     pub driver_zone_path: Option<String>,
+    pub file_publication: Option<Arc<dyn crate::abc::object_store::FilePublisher>>,
     pub backend_role: BackendRole,
     /// Zone-canonical key (`/{zone_id}{user_mount_point}`).
     pub mount_point: String,
@@ -1013,13 +1014,15 @@ impl VFSRouter {
                 {
                     return Ok(local);
                 }
+                let storage = (ns.open_storage)(&target.zone, &surface, &target.subtree)?;
                 let backend = self
                     .get("/", contracts::ROOT_ZONE_ID)
                     .and_then(|root| root.backend.clone());
                 let backend_path = zone_relative_path(path, &surface, Some(&target.subtree));
-                let metastore = (ns.open_store)(&target.zone, &surface, &target.subtree)?;
+                let metastore = storage.metadata;
                 Ok(Some(RouteResult {
                     observer: Default::default(),
+                    file_publication: storage.publisher,
                     driver_zone_path: None,
                     backend_role: BackendRole::ContentStorage,
                     mount_point,
@@ -1131,6 +1134,7 @@ impl VFSRouter {
 
                 return Some(RouteResult {
                     observer,
+                    file_publication: None,
                     driver_zone_path: None,
                     backend_role,
                     mount_point,
@@ -1903,6 +1907,7 @@ mod tests {
         // never wired federation.  Both predicates fail.
         RouteResult {
             observer: Default::default(),
+            file_publication: None,
             driver_zone_path: None,
             backend_role: BackendRole::MountedFilesystem,
             mount_point: "/root".to_string(),
@@ -1921,6 +1926,7 @@ mod tests {
         // shape installed by `wire_mount_core` on non-SSOT voters.
         RouteResult {
             observer: Default::default(),
+            file_publication: None,
             driver_zone_path: None,
             backend_role: BackendRole::MountedFilesystem,
             mount_point: "/sharedzone".to_string(),

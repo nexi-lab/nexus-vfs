@@ -74,7 +74,7 @@ use prost::Message;
 
 mod cache;
 mod views;
-pub(crate) use views::resident_view;
+pub(crate) use views::resident_storage;
 mod conditional;
 pub(crate) mod files;
 mod protected;
@@ -233,6 +233,36 @@ enum ZoneBinding {
 }
 
 impl ZoneMetaStore {
+    fn selects_file_publication(
+        &self,
+        node: &ZoneConsensus<FullStateMachine>,
+    ) -> Result<bool, MetaStoreError> {
+        if !node.file_reader_prepared() {
+            return Ok(false);
+        }
+        let active = bridge_block_on(
+            &self.runtime,
+            node.with_state_machine(|sm| sm.raft_publication_active()),
+        )
+        .map_err(|e| MetaStoreError::Unavailable(e.to_string()))?;
+        if !active {
+            let observed = bridge_block_on(&self.runtime, async {
+                tokio::time::timeout(
+                    crate::raft::REPLICA_READ_BUDGET,
+                    node.read_linearizable(|sm| sm.raft_publication_active()),
+                )
+                .await
+            })
+            .map_err(|_| read_barrier_timeout("file publication read barrier timed out"))?
+            .map_err(|e| MetaStoreError::Unavailable(e.to_string()))?
+            .map_err(|e| MetaStoreError::IOError(e.to_string()))?;
+            if !observed {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Construct from a running ``ZoneConsensus`` + its tokio runtime
     /// + the VFS mount point this zone surfaces under.
     ///
@@ -677,30 +707,8 @@ impl MetaStore for ZoneMetaStore {
         update: &kernel::abc::meta_store::FileAttributeUpdate,
     ) -> Result<Option<u8>, MetaStoreError> {
         let node = self.node()?;
-        if !node.file_reader_prepared() {
+        if !self.selects_file_publication(&node)? {
             return update.apply_to_store(self, defaults);
-        }
-        let active = bridge_block_on(
-            &self.runtime,
-            node.with_state_machine(|sm| sm.raft_publication_active()),
-        )
-        .map_err(|e| MetaStoreError::Unavailable(e.to_string()))?;
-        if !active {
-            let observed = bridge_block_on(&self.runtime, async {
-                tokio::time::timeout(
-                    crate::raft::REPLICA_READ_BUDGET,
-                    node.read_linearizable(|sm| sm.raft_publication_active()),
-                )
-                .await
-            })
-            .map_err(|_| {
-                read_barrier_timeout("file publication read barrier timed out")
-            })?
-            .map_err(|e| MetaStoreError::Unavailable(e.to_string()))?
-            .map_err(|e| MetaStoreError::IOError(e.to_string()))?;
-            if !observed {
-                return update.apply_to_store(self, defaults);
-            }
         }
         let key = self.to_zone_key(&defaults.path);
         defaults.path = key.clone();

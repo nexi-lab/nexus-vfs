@@ -1,0 +1,408 @@
+use super::FakeFederationGrpcOps;
+use crate::distributed_coordinator::{bootstrap_or_join_zone, RaftDistributedCoordinator};
+use crate::raft::{
+    file_versions::{ImportManifest, Operation},
+    Command, CommandResult,
+};
+use crate::transport::{call_join_zone_rpc, generate_node_cert, generate_zone_ca, NodeAddress};
+use crate::zone_manager::TlsFiles;
+use crate::zone_meta_store::ZoneMetaStore;
+use crate::ZoneManager;
+use backends::storage::path_local::PathLocalBackend;
+use kernel::abc::object_store::ObjectStore;
+use kernel::kernel::{convenience::KernelConvenience, Kernel, OperationContext};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const DEADLINE: Duration = Duration::from_secs(30);
+
+fn start(id: u64, data: &Path, addr: &str, tls: Option<TlsFiles>) -> Arc<ZoneManager> {
+    let public = tls.as_ref().map(|_| format!("https://{addr}"));
+    let manager = ZoneManager::with_node_id(
+        "file-publication",
+        id,
+        data.to_str().unwrap(),
+        vec![],
+        addr,
+        tls,
+        public,
+        None,
+    )
+    .unwrap();
+    manager.create_zone("root").unwrap();
+    manager
+        .runtime_handle()
+        .block_on(
+            manager
+                .get_zone("root")
+                .unwrap()
+                .consensus_node()
+                .campaign(),
+        )
+        .unwrap();
+    manager
+}
+
+fn mount_kernel(manager: &Arc<ZoneManager>, address: &str, native: Option<&Path>) -> Arc<Kernel> {
+    let kernel = Arc::new(Kernel::new());
+    let router = kernel.vfs_router_arc();
+    let backend = native
+        .map(|path| Arc::new(PathLocalBackend::new(path, true).unwrap()) as Arc<dyn ObjectStore>);
+    router.add_mount("/", "root", backend, false);
+    let root = manager.get_zone("root").unwrap();
+    router.install_metastore(
+        &Kernel::canonical_mount_key("/", "root"),
+        Arc::new(ZoneMetaStore::new(
+            root.consensus_node(),
+            manager.runtime_handle(),
+            "/".into(),
+        )),
+    );
+    Arc::new(RaftDistributedCoordinator::new()).install_with_kernel(
+        manager.clone(),
+        manager.runtime_handle(),
+        address,
+        &kernel,
+        Arc::new(FakeFederationGrpcOps::default()),
+    );
+    kernel
+}
+
+fn select_empty_zone(manager: &ZoneManager, name: &str) {
+    let zone = manager.get_zone(name).unwrap();
+    manager.runtime_handle().block_on(async {
+        let consensus = zone.consensus_node();
+        consensus.enable_file_format().await.unwrap();
+        let receipt = consensus
+            .propose(Command::FileVersion(Operation::ActivatePublication(
+                ImportManifest::default().digest(),
+            )))
+            .await
+            .unwrap();
+        assert!(
+            matches!(receipt, CommandResult::Success | CommandResult::Value(_)),
+            "{receipt:?}"
+        );
+    });
+}
+
+#[test]
+fn ordinary_mounts_open_the_selected_file_publisher_and_share_batch_views() {
+    let data = tempfile::tempdir().unwrap();
+    let address = "127.0.0.1:0";
+    let manager = start(27, data.path(), address, None);
+    for name in ["archive", "volumes"] {
+        assert!(manager.create_zone(name).unwrap().wait_for_leader(DEADLINE));
+        select_empty_zone(&manager, name);
+        manager
+            .mount_subtree("root", &format!("/{name}"), name, "/first", false)
+            .unwrap();
+    }
+    let kernel = mount_kernel(&manager, address, None);
+    let ctx = OperationContext::new("reader", "root", true, None, true);
+    for name in ["archive", "volumes"] {
+        let path = format!("/{name}/message");
+        let data = b"selected body";
+        let written = kernel.write(&path, &ctx, data, 0).unwrap();
+        assert!(written.hit);
+        assert_eq!(written.size, data.len() as u64);
+        assert_eq!(
+            kernel.read(&path, &ctx, 0, 0).unwrap().data.as_deref(),
+            Some(data.as_slice())
+        );
+        let router = kernel.vfs_router_arc();
+        let publisher = || {
+            router
+                .try_route(&path, "root")
+                .unwrap()
+                .unwrap()
+                .file_publication
+                .unwrap()
+        };
+        assert!(Arc::ptr_eq(&publisher(), &publisher()));
+        let results = kernel.try_stat_batch(&vec![path; 64], "root").unwrap();
+        assert_eq!(results.len(), 64);
+        assert!(results
+            .iter()
+            .all(|s| s.as_ref().is_some_and(|s| s.size == data.len() as u64)));
+    }
+    manager.shutdown();
+}
+
+#[test]
+fn preparing_members_preserves_native_reads_until_publication() {
+    let data = tempfile::tempdir().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let address = "127.0.0.1:0";
+    let manager = start(42, data.path(), address, None);
+    let group = manager.create_zone("volumes").unwrap();
+    assert!(group.wait_for_leader(DEADLINE));
+    manager
+        .mount_subtree("root", "/shared", "volumes", "/first", false)
+        .unwrap();
+    let original = mount_kernel(&manager, address, Some(disk.path()));
+    let ctx = OperationContext::new("reader", "root", true, None, true);
+    let file = "/shared/ledger";
+    let data = b"existing native contents";
+    assert!(original.write(file, &ctx, data, 0).unwrap().hit);
+    let check = |k: &Kernel| {
+        assert_eq!(
+            k.read(file, &ctx, 0, 0).unwrap().data.as_deref(),
+            Some(data.as_slice())
+        )
+    };
+    check(&original);
+    let node = group.consensus_node();
+    manager
+        .runtime_handle()
+        .block_on(node.enable_file_format())
+        .unwrap();
+    assert!(!manager
+        .runtime_handle()
+        .block_on(node.with_state_machine(|sm| sm.raft_publication_active()))
+        .unwrap());
+    check(&original);
+    check(&mount_kernel(&manager, address, Some(disk.path())));
+    manager.shutdown();
+}
+
+#[test]
+fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
+    let listeners: Vec<_> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addresses: Vec<_> = listeners
+        .iter()
+        .map(|l| l.local_addr().unwrap().to_string())
+        .collect();
+    drop(listeners);
+    let disks: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let name = "shared-storage";
+    let (ca, signer) = generate_zone_ca(name).unwrap();
+    let nodes: Vec<_> = disks
+        .iter()
+        .enumerate()
+        .map(|(i, disk)| {
+            let id = 41 + i as u64;
+            let (cert, key) =
+                generate_node_cert(id, name, &ca, &signer, &[], Some("member")).unwrap();
+            let tls = TlsFiles {
+                cert_path: disk.path().join("member.pem"),
+                key_path: disk.path().join("member.key"),
+                ca_path: disk.path().join("ca.pem"),
+                ca_key_path: None,
+                join_token_hash: None,
+            };
+            std::fs::write(&tls.cert_path, cert).unwrap();
+            std::fs::write(&tls.key_path, key).unwrap();
+            std::fs::write(&tls.ca_path, &ca).unwrap();
+            start(id, disk.path(), &addresses[i], Some(tls))
+        })
+        .collect();
+    let founder = &nodes[0];
+    let storage = founder.create_zone(name).unwrap();
+    founder
+        .runtime_handle()
+        .block_on(storage.consensus_node().campaign())
+        .unwrap();
+    let endpoint = |i: usize| format!("https://{}", addresses[i]);
+    for i in 1..3 {
+        let id = 41 + i as u64;
+        let seed = NodeAddress::parse(&format!("41@{}", addresses[0]), true).unwrap();
+        bootstrap_or_join_zone(
+            &nodes[i],
+            name,
+            id,
+            &addresses[i],
+            &[seed],
+            false,
+            Some(3),
+            true,
+        )
+        .unwrap();
+        let started = Instant::now();
+        loop {
+            let joined = founder.runtime_handle().block_on(call_join_zone_rpc(
+                &endpoint(0),
+                name,
+                id,
+                &endpoint(i),
+                false,
+                nodes[i].registry().tls_config().unwrap(),
+                4,
+            ));
+            if joined.is_ok_and(|result| result.success)
+                && storage.consensus_node().voters().contains(&id)
+            {
+                break;
+            }
+            assert!(started.elapsed() < DEADLINE, "voter {id} did not join");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let mut voters = storage.consensus_node().voters();
+    voters.sort_unstable();
+    assert_eq!(voters, [41, 42, 43]);
+    select_empty_zone(founder, name);
+    for manager in &nodes {
+        manager
+            .mount_subtree("root", "/left", name, "/volumes/first", false)
+            .unwrap();
+        manager
+            .mount_subtree("root", "/right", name, "/volumes/second", false)
+            .unwrap();
+    }
+    let ctx = OperationContext::new("reader", "root", true, None, true);
+    let writer = mount_kernel(founder, &addresses[0], None);
+    let left = "/left/ledger";
+    let right = "/right/ledger";
+    let first: Vec<_> = (0..310_107).map(|i| (i % 237) as u8).collect();
+    assert!(writer.write(left, &ctx, &first, 0).unwrap().hit);
+    assert!(writer.write(right, &ctx, b"second volume", 0).unwrap().hit);
+    founder.shutdown();
+    assert!(
+        TcpStream::connect_timeout(&addresses[0].parse().unwrap(), Duration::from_millis(200))
+            .is_err()
+    );
+    let started = Instant::now();
+    let leader = loop {
+        if let Some(i) = (1..3).find(|&i| nodes[i].get_zone(name).unwrap().is_leader()) {
+            break i;
+        }
+        assert!(
+            started.elapsed() < DEADLINE,
+            "surviving pair did not elect a leader"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let survivor = mount_kernel(&nodes[leader], &addresses[leader], None);
+    let read = |kernel: &Kernel, path| kernel.read(path, &ctx, 0, 0).unwrap().data.unwrap();
+    assert_eq!(read(&survivor, left), first);
+    assert_eq!(read(&survivor, right), b"second volume");
+    assert!(
+        survivor
+            .write(right, &ctx, b"majority rewrite", 0)
+            .unwrap()
+            .hit
+    );
+    let peer = 3 - leader;
+    let fresh = mount_kernel(&nodes[peer], &addresses[peer], None);
+    assert_eq!(read(&fresh, left), first);
+    assert_eq!(read(&fresh, right), b"majority rewrite");
+    nodes[peer].shutdown();
+    assert!(TcpStream::connect_timeout(
+        &addresses[peer].parse().unwrap(),
+        Duration::from_millis(200)
+    )
+    .is_err());
+    let minority = mount_kernel(&nodes[leader], &addresses[leader], None);
+    let failed_read = minority
+        .read(left, &ctx, 0, 0)
+        .err()
+        .expect("a linearizable read needs quorum");
+    assert!(
+        matches!(
+            failed_read,
+            kernel::kernel::KernelError::MetadataVisibility(_)
+                | kernel::kernel::KernelError::WouldBlock(_)
+        ),
+        "{failed_read:?}"
+    );
+    assert!(minority
+        .write("/right/minority-only", &ctx, b"unconfirmed", 0)
+        .is_err());
+    nodes[leader].shutdown();
+}
+
+#[test]
+fn running_native_mount_switches_only_after_its_manifest_commits() {
+    use crate::raft::file_versions::ImportPage;
+    use sha2::{Digest, Sha256};
+
+    let raft = tempfile::tempdir().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let addr = "127.0.0.1:0";
+    let manager = start(41, raft.path(), addr, None);
+    let zone = manager.create_zone("library").unwrap();
+    assert!(zone.wait_for_leader(DEADLINE));
+    let node = zone.consensus_node();
+    manager
+        .mount_subtree("root", "/shared", "library", "/first", false)
+        .unwrap();
+    let host = mount_kernel(&manager, addr, Some(disk.path()));
+    let ctx = OperationContext::new("owner", "root", true, None, true);
+    let public = "/shared/ledger";
+    let key = "/first/ledger";
+    let original = b"confirmed native file";
+    let next = b"confirmed replicated rewrite";
+    let retired = b"later physical modification";
+    assert!(host.write(public, &ctx, original, 0).unwrap().hit);
+    let route = host
+        .vfs_router_arc()
+        .try_route(public, "root")
+        .unwrap()
+        .unwrap();
+    let physical = disk.path().join(route.backend_path.trim_start_matches('/'));
+    assert_eq!(std::fs::read(&physical).unwrap(), original);
+    let runtime = manager.runtime_handle();
+    runtime.block_on(node.enable_file_format()).unwrap();
+    let raw = runtime
+        .block_on(node.read_linearizable(|sm| sm.get_metadata(key)))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut hash = Sha256::new();
+    hash.update(b"nexus.file-import.page.v1");
+    hash.update(0_u64.to_be_bytes());
+    hash.update([0_u8; 32]);
+    hash.update(original);
+    let source_root: [u8; 32] = hash.finalize().into();
+    let source = ImportPage {
+        key: key.into(),
+        attributes: raw.clone(),
+        created_at_ms: None,
+        modified_at_ms: None,
+        source_root,
+        next_page_hash: [0; 32],
+        offset: 0,
+        bytes: original.to_vec(),
+    };
+    let propose = |op| {
+        runtime
+            .block_on(node.propose(Command::FileVersion(op)))
+            .unwrap()
+    };
+    assert!(matches!(
+        propose(Operation::ImportPage(source)),
+        CommandResult::Success
+    ));
+    assert_eq!(
+        host.read(public, &ctx, 0, 0).unwrap().data.as_deref(),
+        Some(original.as_slice())
+    );
+    let mut manifest = ImportManifest::default();
+    manifest.add(key.as_bytes(), &raw, &source_root);
+    assert!(matches!(
+        propose(Operation::ActivatePublication(manifest.digest())),
+        CommandResult::Success
+    ));
+    std::fs::write(&physical, retired).unwrap();
+    let read = |k: &Kernel| k.read(public, &ctx, 0, 0).unwrap().data.unwrap();
+    assert_eq!(read(&host), original);
+    let fresh = mount_kernel(&manager, addr, Some(disk.path()));
+    assert_eq!(read(&fresh), original);
+    assert!(host.write(public, &ctx, next, 0).unwrap().hit);
+    assert_eq!(read(&fresh), next);
+    assert_eq!(std::fs::read(&physical).unwrap(), retired);
+
+    use crate::blob_fetcher::BlobFetcher;
+    let peer = crate::blob_fetcher_handler::KernelBlobFetcher::new(fresh);
+    assert_eq!(runtime.block_on(peer.read(public)).unwrap(), next);
+    assert_eq!(
+        runtime.block_on(peer.read_in_zone("library", key)).unwrap(),
+        next
+    );
+    manager.shutdown();
+}

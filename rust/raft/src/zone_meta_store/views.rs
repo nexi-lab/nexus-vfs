@@ -1,6 +1,4 @@
-use super::{
-    FullStateMachine, MetaStore, MetaStoreError, ZoneBinding, ZoneConsensus, ZoneMetaStore,
-};
+use super::{FullStateMachine, MetaStoreError, ZoneBinding, ZoneConsensus, ZoneMetaStore};
 use crate::raft::ZoneRaftRegistry;
 use lru::LruCache;
 use parking_lot::Mutex;
@@ -8,7 +6,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::runtime::Handle;
 
-type Views = LruCache<(String, String), Arc<dyn MetaStore>>;
+type Views = LruCache<(String, String), Arc<super::files::ReplicatedFiles>>;
 
 pub(super) struct MountedViews {
     pub(super) node: Arc<ZoneConsensus<FullStateMachine>>,
@@ -25,33 +23,48 @@ impl MountedViews {
     }
 }
 
-pub(crate) fn resident_view(
+pub(crate) fn resident_storage(
     registry: &ZoneRaftRegistry,
     runtime: &Handle,
     zone: &str,
     surface: &str,
     subtree: &str,
-) -> Result<Arc<dyn MetaStore>, MetaStoreError> {
+) -> Result<kernel::vfs_router::MountedStorage, MetaStoreError> {
     let views = registry
         .resident_resource(zone, MountedViews::new)
         .ok_or_else(|| MetaStoreError::Unavailable(format!("zone {zone} is unavailable")))?;
-    Ok(views.get(runtime, surface, subtree))
+    let files = views.get(runtime, surface, subtree);
+    let metadata = files.0.clone();
+    let publisher = views
+        .node
+        .file_reader_prepared()
+        .then(|| files as Arc<dyn kernel::abc::object_store::FilePublisher>);
+    Ok(kernel::vfs_router::MountedStorage {
+        metadata,
+        publisher,
+    })
 }
 
 impl MountedViews {
-    fn get(self: &Arc<Self>, runtime: &Handle, surface: &str, subtree: &str) -> Arc<dyn MetaStore> {
+    fn get(
+        self: &Arc<Self>,
+        runtime: &Handle,
+        surface: &str,
+        subtree: &str,
+    ) -> Arc<super::files::ReplicatedFiles> {
         let key = (surface.to_owned(), subtree.to_owned());
         let mut views = self.views.lock();
         if let Some(view) = views.get(&key) {
             return view.clone();
         }
-        let view: Arc<dyn MetaStore> = Arc::new(ZoneMetaStore::bound(
+        let view = Arc::new(ZoneMetaStore::bound(
             &self.node,
             ZoneBinding::Resident(Arc::downgrade(self)),
             runtime.clone(),
             key.0.clone(),
             key.1.clone(),
         ));
+        let view = Arc::new(super::files::ReplicatedFiles(view));
         let evicted = views.push(key, view.clone());
         drop(views);
         drop(evicted);
@@ -62,6 +75,16 @@ impl MountedViews {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kernel::meta_store::MetaStore;
+    fn resident_view(
+        registry: &ZoneRaftRegistry,
+        runtime: &Handle,
+        zone: &str,
+        surface: &str,
+        subtree: &str,
+    ) -> Result<Arc<dyn MetaStore>, MetaStoreError> {
+        resident_storage(registry, runtime, zone, surface, subtree).map(|s| s.metadata)
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn views_share_only_a_live_group_and_release_on_retirement() {
