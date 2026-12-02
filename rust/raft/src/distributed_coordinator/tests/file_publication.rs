@@ -291,6 +291,37 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     let fresh = mount_kernel(&nodes[peer], &addresses[peer], None);
     assert_eq!(read(&fresh, left), first);
     assert_eq!(read(&fresh, right), b"majority rewrite");
+    nodes[peer].runtime_handle().block_on(async {
+        use crate::transport::proto::{ReadBlobRequest, ReadZoneBlobRequest};
+        use lib::transport_primitives::{create_channel, ClientConfig};
+
+        let config = ClientConfig {
+            tls: nodes[peer].registry().tls_config().unwrap(),
+            ..Default::default()
+        };
+        let channel = create_channel(&endpoint(leader), &config).await.unwrap();
+        let mut rpc = crate::transport::zone_api_client(channel);
+        let large = rpc
+            .read_zone_blob(ReadZoneBlobRequest {
+                zone_id: name.into(),
+                content_id: "/volumes/first/ledger".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(large.error.is_empty(), "{}", large.error);
+        assert_eq!(large.content, first);
+        let sibling = rpc
+            .read_blob(ReadBlobRequest {
+                content_id: right.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(sibling.error.is_empty(), "{}", sibling.error);
+        assert_eq!(sibling.content.as_slice(), b"majority rewrite");
+    });
+
     nodes[peer].shutdown();
     assert!(TcpStream::connect_timeout(
         &addresses[peer].parse().unwrap(),
