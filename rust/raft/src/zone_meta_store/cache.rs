@@ -92,15 +92,14 @@ impl MetadataCache {
         Ok(value)
     }
 
-    pub(super) fn get_batch_or_load(
+    pub(super) fn get_batch_or_load<'a>(
         &self,
-        paths: &[String],
+        keys: impl ExactSizeIterator<Item = &'a str> + Clone,
         image_clock: &AtomicU64,
         load: impl FnOnce() -> Result<Vec<Option<KernelFileMetadata>>, MetaStoreError>,
     ) -> Result<Vec<Option<KernelFileMetadata>>, MetaStoreError> {
         let stamp = match self.probe(image_clock, |entries| {
-            paths
-                .iter()
+            keys.clone()
                 .map(|path| entries.get(path).map(|row| Some(row.clone())))
                 .collect()
         }) {
@@ -108,15 +107,13 @@ impl MetadataCache {
             CacheRead::Load(stamp) => stamp,
         };
         let rows = load()?;
-        if rows.len() != paths.len() {
+        if rows.len() != keys.len() {
             return Err(MetaStoreError::IOError("incomplete metadata batch".into()));
         }
         self.fill(
             stamp,
-            paths
-                .iter()
-                .zip(&rows)
-                .filter_map(|(path, row)| row.as_ref().map(|row| (path.as_str(), row))),
+            keys.zip(&rows)
+                .filter_map(|(key, row)| row.as_ref().map(|row| (key, row))),
         );
         Ok(rows)
     }
@@ -158,6 +155,60 @@ mod tests {
     use super::*;
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
+
+    #[test]
+    fn applied_changes_evict_every_spelling_of_the_mounted_root() {
+        use super::super::{MetaStore, ZoneMetaStore};
+        let directory = tempfile::tempdir().unwrap();
+        let manager = crate::ZoneManager::isolated(directory.path().to_str().unwrap()).unwrap();
+        let zone = manager.create_zone("root").unwrap();
+        manager
+            .runtime_handle()
+            .block_on(zone.consensus_node().campaign())
+            .unwrap();
+        let reader = ZoneMetaStore::new_with_subtree(
+            zone.consensus_node().clone(),
+            manager.runtime_handle(),
+            "/library".into(),
+            "/shelf".into(),
+        );
+        let writer = ZoneMetaStore::new_with_subtree(
+            zone.consensus_node().clone(),
+            manager.runtime_handle(),
+            "/current".into(),
+            "/shelf".into(),
+        );
+        let save = |version| {
+            writer
+                .put(
+                    "/current",
+                    KernelFileMetadata {
+                        path: "/current".into(),
+                        entry_type: kernel::meta_store::DT_DIR,
+                        version,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        save(1);
+        let spellings = ["/library/".to_owned(), "/library".to_owned()];
+        let revisions = || {
+            reader
+                .get_batch(&spellings)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.map(|meta| meta.version))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(revisions(), vec![Some(1), Some(1)]);
+        save(2);
+        assert_eq!(reader.get("/library/").unwrap().unwrap().version, 2);
+        assert_eq!(revisions(), vec![Some(2), Some(2)]);
+        writer.delete("/current").unwrap();
+        assert_eq!(revisions(), vec![None, None]);
+        manager.shutdown();
+    }
 
     #[test]
     fn dropped_mount_releases_its_cache_while_the_zone_actor_stays_live() {
@@ -223,7 +274,7 @@ mod tests {
     fn delayed_batch_cannot_fill_a_newer_image_or_cache_a_missing_path() {
         let cache = Arc::new(MetadataCache::default());
         let clock = Arc::new(AtomicU64::new(0));
-        let paths = vec!["/a".into(), "/b".into(), "/a".into()];
+        let keys = ["/a", "/b", "/a"];
         let old_rows = vec![
             Some(KernelFileMetadata {
                 size: 11,
@@ -248,7 +299,7 @@ mod tests {
         std::thread::scope(|scope| {
             let old = scope.spawn(|| {
                 cache
-                    .get_batch_or_load(&paths, &clock, move || {
+                    .get_batch_or_load(keys.into_iter(), &clock, move || {
                         started.send(()).unwrap();
                         paused.recv_timeout(Duration::from_secs(5)).unwrap();
                         Ok(old_rows)
@@ -258,13 +309,15 @@ mod tests {
             ready.recv_timeout(Duration::from_secs(5)).unwrap();
             clock.store(1, Ordering::Release);
             cache
-                .get_batch_or_load(&paths, &clock, || Ok(new_rows.clone()))
+                .get_batch_or_load(keys.into_iter(), &clock, || Ok(new_rows.clone()))
                 .unwrap();
             resume.send(()).unwrap();
             assert!(old.join().unwrap()[1].is_none());
         });
         let result = cache
-            .get_batch_or_load(&paths, &clock, || panic!("new image should be cached"))
+            .get_batch_or_load(keys.into_iter(), &clock, || {
+                panic!("new image should be cached")
+            })
             .unwrap();
         assert_eq!(
             result
@@ -277,12 +330,12 @@ mod tests {
         let mut missing = new_rows.clone();
         missing[1] = None;
         assert!(cache
-            .get_batch_or_load(&paths, &clock, || Ok(missing))
+            .get_batch_or_load(keys.into_iter(), &clock, || Ok(missing))
             .unwrap()[1]
             .is_none());
         assert_eq!(
             cache
-                .get_batch_or_load(&paths, &clock, || Ok(new_rows))
+                .get_batch_or_load(keys.into_iter(), &clock, || Ok(new_rows))
                 .unwrap()[1]
                 .as_ref()
                 .unwrap()
