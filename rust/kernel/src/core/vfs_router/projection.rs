@@ -389,9 +389,7 @@ mod tests {
         assert_eq!(paths("/2026/title"), ["/new/ch/title"]);
     }
 
-    #[test]
-    fn first_addressed_read_walks_one_branch_of_a_million_path_diamond() {
-        let depth = 20;
+    fn diamond(depth: usize) -> (Fixture, String) {
         let mut rows = BTreeMap::new();
         let mut owner = "root".to_owned();
         for level in 0..depth {
@@ -406,7 +404,13 @@ mod tests {
             owner = child;
         }
         rows.insert(owner.clone(), BTreeMap::new());
-        let f = fixture(rows, BTreeSet::new());
+        (fixture(rows, BTreeSet::new()), owner)
+    }
+
+    #[test]
+    fn first_addressed_read_walks_one_branch_of_a_million_path_diamond() {
+        let depth = 20;
+        let (f, owner) = diamond(depth);
         let start = Instant::now();
         let hit = f
             .router
@@ -430,6 +434,19 @@ mod tests {
             1 << depth,
             start.elapsed().as_micros()
         );
+    }
+
+    #[test]
+    fn an_empty_mount_scan_reuses_equivalent_subtrees() {
+        let depth = 14;
+        let (f, _) = diamond(depth);
+        let mut scopes = 0;
+        f.router.visit_matching_mounts("", |_, _| {
+            scopes += 1;
+            super::super::MountScan::Empty
+        });
+        println!("empty_mount_scan depth={depth} scopes={scopes}");
+        assert!(scopes <= 2 * depth + 1);
     }
 
     #[test]

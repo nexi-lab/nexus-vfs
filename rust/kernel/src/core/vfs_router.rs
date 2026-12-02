@@ -18,8 +18,10 @@
 
 mod namespace;
 mod projection;
+mod scopes;
 pub use namespace::{MountDeclarations, MountNamespace, ZoneImage};
 pub use projection::MountProjection;
+pub(crate) use scopes::MountScan;
 
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
