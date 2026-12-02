@@ -158,11 +158,7 @@ fn default_fetcher_resolves_scoped_files_and_indexed_segments_for_cas_and_pas() 
             )
             .unwrap();
         assert_eq!(store.stream_floor(&prefix).unwrap(), 2);
-        let fetcher = KernelBlobFetcher::new(
-            kernel.clone(),
-            kernel.vfs_router_arc(),
-            kernel.content_id_lookup_fn("root"),
-        );
+        let fetcher = KernelBlobFetcher::new(kernel.clone());
         let read = |zone: &str, key: &str| {
             manager
                 .runtime_handle()
@@ -362,11 +358,7 @@ fn cold_peer_read_refuses_a_replacement_store_with_the_same_zone_path_and_base()
     );
     assert_ne!(original.content_id, replacement.content_id);
     let kernel = Arc::new(Kernel::new());
-    let fetcher = KernelBlobFetcher::new(
-        kernel.clone(),
-        kernel.vfs_router_arc(),
-        kernel.content_id_lookup_fn("root"),
-    );
+    let fetcher = KernelBlobFetcher::new(kernel.clone());
     let address = ColdSegmentAddress {
         stream_path: "/history",
         base: 0,
