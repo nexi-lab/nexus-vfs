@@ -88,7 +88,17 @@ async fn local_mount_uses_requested_directory_and_survives_process_restart() {
                 .await
                 .unwrap();
             let replacement = temporary.path().join("replacement");
+            std::fs::create_dir(&replacement).unwrap();
+            std::fs::write(replacement.join("shared.bin"), b"replacement copy").unwrap();
+            client
+                .write_file("/workspace/shared.bin", b"original copy", "")
+                .await
+                .unwrap();
             mount_workspace(&mut client, &replacement).await;
+            assert_eq!(
+                client.read_file("/workspace/shared.bin", "").await.unwrap(),
+                b"replacement copy"
+            );
             assert!(client.read_file("/workspace/二进制.bin", "").await.is_err());
             client
                 .write_file("/workspace/二进制.bin", b"second disk", "")
@@ -100,6 +110,10 @@ async fn local_mount_uses_requested_directory_and_survives_process_restart() {
             );
             mount_workspace(&mut client, &backing).await;
         }
+        assert_eq!(
+            client.read_file("/workspace/shared.bin", "").await.unwrap(),
+            b"original copy"
+        );
         assert_eq!(
             client.read_file("/workspace/二进制.bin", "").await.unwrap(),
             expected
