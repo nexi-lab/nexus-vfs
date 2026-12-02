@@ -694,7 +694,13 @@ impl MetaStore for ZoneMetaStore {
         bridge_block_on(&self.runtime, async {
             tokio::time::timeout(crate::raft::REPLICA_READ_BUDGET, read).await
         })
-        .map_err(|_| MetaStoreError::Unavailable("zone Stat read barrier timed out".into()))?
+        .map_err(|_| {
+            use kernel::meta_store::{MetadataVisibility, VisibilityError};
+            MetaStoreError::Visibility(VisibilityError {
+                reason: MetadataVisibility::ReadBarrierTimeout,
+                message: "zone Stat read barrier timed out".into(),
+            })
+        })?
         .map_err(|e| MetaStoreError::Unavailable(format!("zone Stat read barrier: {e}")))?
     }
 

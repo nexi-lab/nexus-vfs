@@ -1974,6 +1974,7 @@ fn visibility_data(reason: kernel::meta_store::MetadataVisibility) -> serde_json
     use kernel::meta_store::MetadataVisibility;
     use serde_json::json;
     match reason {
+        MetadataVisibility::ReadBarrierTimeout => json!({"reason": "ReadBarrierTimeout"}),
         MetadataVisibility::ReplicaBehind { required, applied } => json!({
             "reason": "ReplicaBehind", "required_index": required.to_string(), "applied_index": applied.to_string(),
         }),
