@@ -1200,14 +1200,15 @@ pub fn zone_to_global(mount_point: &str, zone_path: &str) -> String {
 /// mode degrades to the whole path instead of panicking: `path.get` rather than
 /// `path[..]` keeps a precondition violation from taking the kernel down on a
 /// non-UTF-8 boundary.
-fn under_mount<'a>(path: &'a str, mount_point: &str) -> &'a str {
+#[must_use]
+pub fn mount_relative_path<'a>(path: &'a str, mount_point: &str) -> &'a str {
     debug_assert!(
         path == mount_point
             || mount_point == "/"
             || path
                 .strip_prefix(mount_point)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
-        "under_mount called with non-LPM mount_point: path={path:?} \
+        "mount_relative_path called with non-LPM mount_point: path={path:?} \
          mount_point={mount_point:?}",
     );
     if path == mount_point {
@@ -1238,10 +1239,10 @@ fn under_mount<'a>(path: &'a str, mount_point: &str) -> &'a str {
 ///
 /// One allocation on either branch. `route` calls this for every syscall, and
 /// stripping to an owned mount-relative path before joining the subtree onto it
-/// would allocate twice — hence [`under_mount`] borrows.
+/// would allocate twice — hence [`mount_relative_path`] borrows.
 #[must_use]
 pub fn zone_relative_path(path: &str, mount_point: &str, target_subtree: Option<&str>) -> String {
-    let rest = under_mount(path, mount_point);
+    let rest = mount_relative_path(path, mount_point);
     let Some(subtree) = target_subtree
         .map(|s| s.trim_start_matches('/'))
         .filter(|s| !s.is_empty())
