@@ -45,6 +45,10 @@ service ZoneTransportService {
   rpc PrepareReplicaControlReaderV1(PrepareReplicaControlReaderRequest)
       returns (PrepareReplicaControlReaderResponse);
 
+  // Durably prepare the hosted zone store to open replicated-file bodies.
+  // The acknowledged node must still qualify for its assigned membership role.
+  rpc PrepareFileReaderV1(PrepareFileReaderRequest) returns (PrepareFileReaderResponse);
+
   // ReplicateEntries sends EC (eventually consistent) entries to a peer.
   // This is NOT Raft consensus — EC writes bypass Raft and use async replication.
   // Used by the background replication loop (Phase C) for peer data sync.
@@ -294,6 +298,13 @@ service ZoneApiService {
   rpc ListForeignCas(ListForeignCasRequest) returns (ListForeignCasResponse);
 }
 
+message PrepareFileReaderRequest {
+  string zone_id = 1;
+}
+message PrepareFileReaderResponse {
+  bool prepared = 1;
+}
+
 message PrepareReplicaControlReaderRequest {
   string zone_id = 1;
 }
@@ -462,6 +473,10 @@ message ProposeResponse {
   // visible. Absent means unknown (a refusal, or a node that predates the
   // field) — never index 0.
   optional uint64 applied_index = 5;
+  // True only when the responding node refused this request before proposing it.
+  // On a refusal, error carries the reason and no result, leader or index is set.
+  // Absence supplies no evidence about submission.
+  bool rejected_before_submission = 6;
 }
 
 // QueryRequest reads from the local state machine.

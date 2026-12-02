@@ -223,6 +223,8 @@ pub mod bootstrap;
 // `MetaStore::{append_stream_entry, get_stream_entry}` methods are
 // the abstraction.
 #[cfg(all(feature = "grpc", has_protos))]
+mod metadata_time;
+#[cfg(all(feature = "grpc", has_protos))]
 pub mod zone_meta_store;
 
 // Stub module when grpc feature is disabled

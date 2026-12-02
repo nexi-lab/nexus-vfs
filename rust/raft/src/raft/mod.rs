@@ -65,6 +65,7 @@ mod zone_registry;
 pub use apply_observer::ApplySubscription;
 pub use error::{RaftError, Result};
 pub use replication_log::ReplicationLog;
+pub(crate) use state_machine::file_versions;
 #[cfg(feature = "grpc")]
 pub use state_machine::MountApplyEvent;
 pub use state_machine::MountDecl;

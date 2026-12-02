@@ -84,23 +84,18 @@ impl Service<http::Request<Body>> for ReaderOnly {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn empty_durable_reader_reply_cannot_qualify_transport_on_the_same_node_channel() {
-    let (ca, key) = generate_zone_ca("root").unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let registry = Arc::new(ZoneRaftRegistry::new(directory.path().to_path_buf(), 7));
-    let node = registry
-        .create_zone("root", &tokio::runtime::Handle::current())
-        .unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let service = ReaderOnly {
-        node: node.clone(),
-        calls: calls.clone(),
-    };
+async fn serve_reader_only(
+    service: ReaderOnly,
+    tls: &TlsConfig,
+) -> (
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
     let address = common::node_bind_addr();
     let incoming = lib::transport_primitives::federated_mtls_incoming(
         address.parse().unwrap(),
-        common::cluster_server_identity(&node_tls(&ca, &key, 7)),
+        common::cluster_server_identity(tls),
     )
     .await
     .unwrap();
@@ -115,6 +110,23 @@ async fn empty_durable_reader_reply_cannot_qualify_transport_on_the_same_node_ch
             .unwrap();
     });
     listener_ready(&address).await;
+    (address, stop, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_durable_reader_reply_cannot_qualify_transport_on_the_same_node_channel() {
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let registry = Arc::new(ZoneRaftRegistry::new(directory.path().to_path_buf(), 7));
+    let node = registry
+        .create_zone("root", &tokio::runtime::Handle::current())
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = ReaderOnly {
+        node: node.clone(),
+        calls: calls.clone(),
+    };
+    let (address, stop, task) = serve_reader_only(service, &node_tls(&ca, &key, 7)).await;
     let clients = pool(node_tls(&ca, &key, 2));
     let peer = NodeAddress::new(7, format!("http://{address}"));
     for attempt in 1..=2 {
@@ -163,24 +175,7 @@ async fn all_member_preparation_refuses_an_old_member_even_when_the_quorum_is_cu
         node: old_node.clone(),
         calls: calls.clone(),
     };
-    let address = common::node_bind_addr();
-    let incoming = lib::transport_primitives::federated_mtls_incoming(
-        address.parse().unwrap(),
-        common::cluster_server_identity(&node_tls(&ca, &key, 7)),
-    )
-    .await
-    .unwrap();
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(service)
-            .serve_with_incoming_shutdown(incoming, async {
-                let _ = stopped.await;
-            })
-            .await
-            .unwrap();
-    });
-    listener_ready(&address).await;
+    let (address, stop, task) = serve_reader_only(service, &node_tls(&ca, &key, 7)).await;
     let mut leader = first.registry.get_node("root").unwrap();
     leader
         .propose_conf_change(raft::eraftpb::ConfChangeType::AddLearnerNode, 7, Vec::new())
@@ -220,4 +215,103 @@ async fn all_member_preparation_refuses_an_old_member_even_when_the_quorum_is_cu
     assert!(reopened(directory.path())
         .replica_control_reader_required()
         .unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_membership_refuses_old_node_and_prepares_new_voter_on_its_own_disk() {
+    use super::replica_transport::RunningNode;
+    use nexus_raft::transport::{call_join_zone_rpc, NodeAddress};
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let first = RunningNode::start(1, node_tls(&ca, &key, 1)).await;
+    let second = RunningNode::start(2, node_tls(&ca, &key, 2)).await;
+    let zone = "file-membership";
+    let leader = first
+        .registry
+        .create_zone(zone, &tokio::runtime::Handle::current())
+        .unwrap();
+    leader.campaign().await.unwrap();
+    let clients = pool(node_tls(&ca, &key, 2));
+    let mut control = clients
+        .get_node(&NodeAddress::new(1, format!("https://{}", first.address)))
+        .await
+        .unwrap();
+    control.prepare_file_reader(zone).await.unwrap();
+    let service = ReaderOnly {
+        node: first.registry.get_node("root").unwrap(),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let (old_address, stop, task) = serve_reader_only(service, &node_tls(&ca, &key, 7)).await;
+    let leader_address = format!("https://{}", first.address);
+    let before = leader.membership().await.unwrap();
+    let index = leader.last_index();
+    for as_learner in [true, false] {
+        let refused = call_join_zone_rpc(
+            &leader_address,
+            zone,
+            7,
+            &old_address,
+            as_learner,
+            Some(node_tls(&ca, &key, 7)),
+            3,
+        )
+        .await
+        .unwrap();
+        assert!(!refused.success && !refused.catching_up, "{refused:?}");
+        assert!(refused.error.unwrap().contains("reader-only method table"));
+        let roster = leader.membership().await.unwrap();
+        assert_eq!(roster.voters, before.voters);
+        assert_eq!(roster.learners, before.learners);
+        assert_eq!(leader.last_index(), index);
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap();
+
+    let learner = second
+        .registry
+        .join_zone(zone, true, &tokio::runtime::Handle::current())
+        .unwrap();
+    let tls = node_tls(&ca, &key, 2);
+    let joined = call_join_zone_rpc(
+        &leader_address,
+        zone,
+        2,
+        &second.address,
+        true,
+        Some(tls.clone()),
+        4,
+    )
+    .await
+    .unwrap();
+    assert!(joined.success, "{joined:?}");
+    assert!(leader.membership().await.unwrap().is_learner(2));
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let response = call_join_zone_rpc(
+                &leader_address,
+                zone,
+                2,
+                &second.address,
+                false,
+                Some(tls.clone()),
+                4,
+            )
+            .await
+            .unwrap();
+            if response.success {
+                break;
+            }
+            assert!(response.catching_up, "{response:?}");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(leader.membership().await.unwrap().is_voter(2));
+    drop((control, clients, learner, leader));
+    for dir in [first.stop().await, second.stop().await] {
+        let store =
+            nexus_raft::raft::RaftStorage::open(dir.path().join(zone).join("raft")).unwrap();
+        assert!(store.file_reader_required().unwrap());
+        assert!(!store.replica_control_reader_required().unwrap());
+    }
 }

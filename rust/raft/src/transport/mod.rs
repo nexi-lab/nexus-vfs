@@ -318,11 +318,34 @@ async fn connect_api_client(
 pub(super) const NOT_LEADER_ERROR: &str = "Not the leader";
 
 #[cfg(all(feature = "grpc", has_protos))]
+fn proposal_refusal(reason: String) -> proto::nexus::raft::ProposeResponse {
+    proto::nexus::raft::ProposeResponse {
+        error: Some(reason),
+        rejected_before_submission: true,
+        ..Default::default()
+    }
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
 fn decode_propose_response(
     response: proto::nexus::raft::ProposeResponse,
 ) -> crate::raft::Result<crate::raft::proposal::Committed> {
     use crate::raft::RaftError;
 
+    if response.rejected_before_submission {
+        if !response.success
+            && response.result.is_none()
+            && response.applied_index.is_none()
+            && response.leader_address.is_none()
+        {
+            if let Some(reason) = response.error.filter(|text| !text.is_empty()) {
+                return Err(RaftError::ProposalRejected(reason));
+            }
+        }
+        return Err(RaftError::ProposalOutcomeUnknown(
+            "inconsistent proposal refusal".into(),
+        ));
+    }
     if response.success {
         return Ok(crate::raft::proposal::Committed {
             result: proto_result_to_command_result(response.result),
@@ -934,6 +957,7 @@ mod decode_tests {
         use prost::Message as _;
 
         let success = |applied_index| ProposeResponse {
+            rejected_before_submission: false,
             success: true,
             error: None,
             leader_address: None,
@@ -962,12 +986,62 @@ mod decode_tests {
     }
 
     #[test]
+    fn only_an_explicit_consistent_refusal_proves_non_submission() {
+        use super::decode_propose_response;
+        use super::proto::nexus::raft::ProposeResponse;
+        use crate::raft::RaftError;
+        use prost::Message;
+        let refused = ProposeResponse {
+            error: Some("reader qualification is incomplete".into()),
+            rejected_before_submission: true,
+            ..Default::default()
+        };
+        let wire = refused.encode_to_vec();
+        let live = ProposeResponse::decode(wire.as_slice()).unwrap();
+        assert!(matches!(
+            decode_propose_response(live),
+            Err(RaftError::ProposalRejected(_))
+        ));
+        for reply in [
+            ProposeResponse {
+                rejected_before_submission: false,
+                ..refused.clone()
+            },
+            ProposeResponse {
+                success: true,
+                ..refused.clone()
+            },
+            ProposeResponse {
+                applied_index: Some(0),
+                ..refused.clone()
+            },
+            ProposeResponse {
+                result: Some(Default::default()),
+                ..refused.clone()
+            },
+            ProposeResponse {
+                leader_address: Some("peer".into()),
+                ..refused.clone()
+            },
+            ProposeResponse {
+                error: None,
+                ..refused
+            },
+        ] {
+            assert!(decode_propose_response(reply)
+                .unwrap_err()
+                .proposal_outcome_unknown());
+        }
+    }
+
+    #[test]
     fn only_a_definite_pre_submission_refusal_can_redirect_a_write() {
         use super::proto::nexus::raft::ProposeResponse;
         use super::{decode_propose_response, NOT_LEADER_ERROR};
         use crate::raft::RaftError;
 
         let refused = ProposeResponse {
+            rejected_before_submission: false,
             success: false,
             error: Some(NOT_LEADER_ERROR.into()),
             leader_address: Some("127.0.0.1:9000".into()),

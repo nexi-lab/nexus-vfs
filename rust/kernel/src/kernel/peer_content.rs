@@ -74,7 +74,14 @@ impl Kernel {
                     Some(_) => return Err(UNAVAILABLE.into()),
                     // PAS discovery uses only this captured backend. CAS never
                     // interprets a file path as permission to read a raw hash.
-                    None if !route.is_cas => route.backend_path.clone(),
+                    None if !route.is_cas
+                        && route
+                            .backend
+                            .as_ref()
+                            .is_none_or(|b| b.file_publisher().is_none()) =>
+                    {
+                        route.backend_path.clone()
+                    }
                     None => return Err(UNAVAILABLE.into()),
                 }
             };

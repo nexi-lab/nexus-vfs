@@ -137,3 +137,113 @@ async fn completion_rechecks_epoch_and_original_incarnation_after_remote_awaits(
         .unwrap();
     assert_eq!(fresh.member_ids(), vec![1]);
 }
+
+#[tokio::test]
+async fn file_format_qualification_precedes_the_first_file_entry() {
+    use crate::raft::file_versions::{ImportManifest, Operation};
+    let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
+    drive(&mut driver, handle.campaign()).await.unwrap();
+    drive(&mut driver, handle.prepare_file_reader())
+        .await
+        .unwrap();
+    let first = handle.last_index();
+    let publish = Command::FileVersion(Operation::ActivatePublication(
+        ImportManifest::default().digest(),
+    ));
+    assert!(handle
+        .submit_to_channel(&Command::EnableFileFormat)
+        .is_err());
+    assert!(drive(&mut driver, handle.propose(publish.clone()))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("file format is not enabled"));
+    assert_eq!(handle.last_index(), first);
+    drive(&mut driver, handle.enable_file_format())
+        .await
+        .unwrap();
+    assert!(handle
+        .state_machine
+        .read()
+        .await
+        .file_format_enabled()
+        .unwrap());
+    assert_eq!(handle.last_index(), first + 1);
+    assert!(matches!(
+        drive(&mut driver, handle.propose(publish)).await.unwrap(),
+        CommandResult::Success
+    ));
+    let op = Command::FileVersion(Operation::Start(b"durable page".to_vec()));
+    assert!(matches!(
+        drive(&mut driver, handle.propose(op)).await.unwrap(),
+        CommandResult::Value(_)
+    ));
+    let last = handle.last_index();
+    drive(&mut driver, handle.enable_file_format())
+        .await
+        .unwrap();
+    assert_eq!(handle.last_index(), last);
+}
+
+#[tokio::test]
+async fn file_format_rechecks_original_membership_after_reader_preparation() {
+    let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
+    drive(&mut driver, handle.campaign()).await.unwrap();
+    let original = drive(&mut driver, handle.storage_activation_view())
+        .await
+        .unwrap();
+    for change in [ConfChangeType::AddLearnerNode, ConfChangeType::RemoveNode] {
+        drive(&mut driver, handle.propose_conf_change(change, 2, vec![]))
+            .await
+            .unwrap();
+    }
+    drive(&mut driver, handle.prepare_file_reader())
+        .await
+        .unwrap();
+    let last = handle.last_index();
+    let (tx, rx) = oneshot::channel();
+    handle
+        .msg_tx
+        .try_send(RaftMsg::ProposeStorage {
+            submission: StorageSubmission {
+                command: Command::EnableFileFormat,
+                protocol: StorageProtocol::Files,
+                configuration: Some(original),
+            },
+            tx,
+        })
+        .unwrap();
+    assert!(drive(&mut driver, rx)
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("configuration changed"));
+    assert_eq!(handle.last_index(), last);
+    assert!(!handle
+        .state_machine
+        .read()
+        .await
+        .file_format_enabled()
+        .unwrap());
+}
+
+#[tokio::test]
+async fn prepared_file_disk_rejects_reopening_as_a_witness() {
+    let (handle, mut driver, directory) = node(MembershipPolicy::Managed);
+    drive(&mut driver, handle.campaign()).await.unwrap();
+    drive(&mut driver, handle.prepare_file_reader())
+        .await
+        .unwrap();
+    let mut config = handle.config().clone();
+    config.is_witness = true;
+    drop(driver);
+    drop(handle);
+    let storage = RaftStorage::open(directory.path()).unwrap();
+    let store = RedbStore::open(directory.path().join("state")).unwrap();
+    let state = FullStateMachine::new(&store).unwrap();
+    let Err(error) = ZoneConsensus::new(config, storage, state, None) else {
+        panic!("prepared full storage should refuse witness boot");
+    };
+    assert!(error.to_string().contains("full managed member"));
+}

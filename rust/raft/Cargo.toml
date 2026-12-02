@@ -72,7 +72,7 @@ tonic-prost = { workspace = true, optional = true }
 # Utilities
 bytes = { version = "1", optional = true }
 dashmap = { version = "6", optional = true }
-time = { version = "0.3", features = ["parsing"], optional = true }
+time = { version = "0.3", features = ["parsing", "formatting"], optional = true }
 sha2 = { version = "0.11", optional = true }  # SHA-256 for JoinCluster token verification
 rcgen = { version = "0.14", features = ["pem", "x509-parser"], optional = true }  # Server-side node cert generation for JoinCluster
 x509-parser = { version = "0.18", features = ["verify"], optional = true }  # Read a cert serial + verify a CA-signed CRL (crl::verify_signature); `verify` declared explicitly, not via feature unification

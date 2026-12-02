@@ -1066,6 +1066,22 @@ impl ZoneRaftRegistry {
             .recovery_snapshot()
             .map_err(|e| TransportError::Connection(format!("Stored snapshot admission: {e}")))?
         {
+            let prepared = raft_storage
+                .file_reader_required()
+                .map_err(|e| TransportError::Connection(format!("File reader admission: {e}")))?;
+            let enabled = state_machine
+                .file_format_enabled()
+                .map_err(|e| TransportError::Connection(format!("File format admission: {e}")))?;
+            config
+                .membership_policy
+                .validate_file_storage(
+                    config.is_witness,
+                    prepared,
+                    enabled || super::state_machine::file_snapshot_image(&snapshot.data),
+                )
+                .map_err(|e| {
+                    TransportError::Connection(format!("Stored snapshot admission: {e}"))
+                })?;
             state_machine
                 .restore_stored_snapshot(&snapshot, config.membership_policy, replica_reader)
                 .map_err(|e| {
@@ -1229,18 +1245,23 @@ impl ZoneRaftRegistry {
     /// federate — so this is never an error here, only a fact a caller may report.
     pub async fn published_federation_mounts(
         &self,
-    ) -> Vec<(String, crate::raft::state_machine::MountDecl)> {
+    ) -> super::Result<Vec<(String, crate::raft::state_machine::MountDecl)>> {
         let Some(root) = self.get_node(contracts::ROOT_ZONE_ID) else {
-            return Vec::new();
+            if self.closed.load(Ordering::Acquire) || self.hosted.contains(contracts::ROOT_ZONE_ID)
+            {
+                return Err(super::RaftError::InvalidState(
+                    "cannot open local root for federation discovery".into(),
+                ));
+            }
+            return Ok(Vec::new());
         };
         let mut mounts = root
             .with_state_machine(|sm: &FullStateMachine| sm.iter_dt_mount_entries())
-            .await
-            .unwrap_or_default();
+            .await?;
         // By path, which is the order a joiner needs: a parent mount has to be
         // applied before anything nested under it.
         mounts.sort_by(|a, b| a.0.cmp(&b.0));
-        mounts
+        Ok(mounts)
     }
 
     /// Slow path of [`Self::get_node`]: open a hosted-but-not-resident zone.

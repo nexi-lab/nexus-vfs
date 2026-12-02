@@ -105,6 +105,35 @@ impl From<std::fs::Metadata> for ReferenceMetadata {
     }
 }
 
+pub struct FilePublication {
+    pub previous: Option<crate::meta_store::FileMetadata>,
+    pub selected: crate::meta_store::FileMetadata,
+}
+
+/// A committed namespace observation and its referenced bytes stay valid together.
+pub trait FileReadView: Send + Sync {
+    fn metadata(
+        &self,
+        path: &str,
+    ) -> Result<Option<crate::meta_store::FileMetadata>, crate::meta_store::MetaStoreError>;
+    fn is_implicit_directory(&self, path: &str) -> Result<bool, crate::meta_store::MetaStoreError>;
+    fn content(&self, id: &str) -> Result<Vec<u8>, StorageError>;
+}
+
+pub trait FilePublisher: Send + Sync {
+    fn namespace(&self) -> &dyn crate::meta_store::MetaStore;
+    fn read_view(
+        &self,
+    ) -> Result<std::sync::Arc<dyn FileReadView>, crate::meta_store::MetaStoreError>;
+
+    fn replace(
+        &self,
+        attributes: crate::meta_store::FileMetadata,
+        data: &[u8],
+        offset: u64,
+    ) -> Result<FilePublication, crate::meta_store::MetaStoreError>;
+}
+
 /// ObjectStore pillar — kernel `file_operations` contract.
 ///
 /// Rust equivalent of Python `ObjectStoreABC` (one of the Four Storage Pillars).
@@ -120,6 +149,10 @@ impl From<std::fs::Metadata> for ReferenceMetadata {
 /// hot path and can be added later as the call sites materialize.
 #[allow(dead_code)]
 pub trait ObjectStore: Send + Sync {
+    fn file_publisher(&self) -> Option<&dyn FilePublisher> {
+        None
+    }
+
     /// Backend identifier (e.g. "local", "gcs", "s3").
     fn name(&self) -> &str;
 

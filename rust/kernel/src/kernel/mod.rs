@@ -103,6 +103,7 @@ mod ipc;
 mod stream_address;
 pub use stream_address::IoTarget;
 pub(crate) use stream_address::StreamAddress;
+mod file_mount;
 mod locks;
 mod mount;
 mod observability;
@@ -1090,7 +1091,9 @@ impl Kernel {
         &self,
         mut route: crate::vfs_router::RouteResult,
     ) -> crate::vfs_router::RouteResult {
-        route.metastore = route.resolve_metastore(self.metastore.read().as_ref());
+        if route.metastore.is_none() {
+            route.metastore = self.metastore.read().clone();
+        }
         route
     }
 
@@ -2573,135 +2576,50 @@ impl Kernel {
             );
         }
 
-        let existing: Option<crate::meta_store::FileMetadata> = if let Some(ref r) = route {
-            self.with_metastore_route(r, |ms| ms.get(path).ok().flatten())
-                .flatten()
-        } else {
-            self.metastore_get(path)?
+        let update = crate::abc::meta_store::FileAttributeUpdate {
+            mime_type: mime_type.map(str::to_owned),
+            modified_at_ms,
+            content_id: content_id.map(str::to_owned),
+            size,
+            version,
+            created_at_ms,
         };
-
-        // ── CREATE: path does not exist — build new DT_REG ──────────
-        let Some(meta) = existing else {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-
-            let effective_zone = route
-                .as_ref()
-                .map(|r| r.zone_id.as_str())
-                .unwrap_or(zone_id);
-            let new_meta = self.build_metadata(
-                path,
-                effective_zone,
-                crate::meta_store::DT_REG,
-                size.unwrap_or(0),
-                content_id.map(|s| s.to_string()),
-                0, // gen — setattr create, gen will be set on first write
-                version.unwrap_or(1),
-                mime_type.map(|s| s.to_string()),
-                Some(created_at_ms.unwrap_or(now_ms)),
-                Some(modified_at_ms.unwrap_or(now_ms)),
-            );
-            if let Some(ref r) = route {
-                self.with_metastore_route(r, |ms| ms.put(path, new_meta))
-                    .ok_or_else(|| KernelError::IOError("no metastore wired".into()))
-                    .and_then(|r| {
-                        r.map_err(|e| {
-                            KernelError::from_metastore(
-                                &e,
-                                format!("setattr_update put({path}): {e:?}"),
-                            )
-                        })
-                    })?;
-            } else {
-                self.metastore_put(path, new_meta)?;
-            }
-
-            return Ok(SysSetAttrResult {
-                path: path.to_string(),
-                created: true,
-                entry_type: crate::meta_store::DT_REG as i32,
-                backend_name: None,
-                capacity: None,
-                updated: Vec::new(),
-                shm_path: None,
-                data_rd_fd: None,
-                space_rd_fd: None,
-            });
-        };
-
-        // No fields to update → idempotent open (no-op)
-        if mime_type.is_none()
-            && modified_at_ms.is_none()
-            && content_id.is_none()
-            && size.is_none()
-            && version.is_none()
-            && created_at_ms.is_none()
-        {
-            return Ok(SysSetAttrResult {
-                path: path.to_string(),
-                created: false,
-                entry_type: meta.entry_type as i32,
-                backend_name: None,
-                capacity: None,
-                updated: Vec::new(),
-                shm_path: None,
-                data_rd_fd: None,
-                space_rd_fd: None,
-            });
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let target_zone = route.as_ref().map_or(zone_id, |r| r.zone_id.as_str());
+        let defaults = self.build_metadata(
+            path,
+            target_zone,
+            crate::meta_store::DT_REG,
+            0,
+            None,
+            0,
+            1,
+            None,
+            Some(now),
+            Some(now),
+        );
+        let apply =
+            |store: &dyn crate::meta_store::MetaStore| store.set_file_attributes(defaults, &update);
+        let outcome = match &route {
+            Some(r) => self.with_metastore_route(r, apply),
+            None => self.with_metastore(&self.resolve_mount_point(path, target_zone), apply),
         }
-
-        // Update mutable fields
-        let mut updated_fields = Vec::new();
-        let mut new_meta = meta;
-        if let Some(mt) = mime_type {
-            new_meta.mime_type = Some(mt.to_string());
-            updated_fields.push("mime_type".to_string());
-        }
-        if let Some(ms) = modified_at_ms {
-            new_meta.modified_at_ms = Some(ms);
-            updated_fields.push("modified_at_ms".to_string());
-        }
-        if let Some(cid) = content_id {
-            new_meta.content_id = Some(cid.to_string());
-            updated_fields.push("content_id".to_string());
-        }
-        if let Some(s) = size {
-            new_meta.size = s;
-            updated_fields.push("size".to_string());
-        }
-        if let Some(v) = version {
-            new_meta.version = v;
-            updated_fields.push("version".to_string());
-        }
-        if let Some(ca) = created_at_ms {
-            new_meta.created_at_ms = Some(ca);
-            updated_fields.push("created_at_ms".to_string());
-        }
-
-        if let Some(ref r) = route {
-            self.with_metastore_route(r, |ms| ms.put(path, new_meta))
-                .ok_or_else(|| KernelError::IOError("no metastore wired".into()))
-                .and_then(|r| {
-                    r.map_err(|e| {
-                        KernelError::from_metastore(
-                            &e,
-                            format!("setattr_update put({path}): {e:?}"),
-                        )
-                    })
-                })?;
-        } else {
-            self.metastore_put(path, new_meta)?;
-        }
-
+        .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?
+        .map_err(|e| KernelError::from_metastore(&e, format!("setattr({path}): {e}")))?;
         Ok(SysSetAttrResult {
-            path: path.to_string(),
-            created: false,
-            entry_type: 0,
+            path: path.into(),
+            created: outcome.is_none(),
+            entry_type: outcome.unwrap_or(crate::meta_store::DT_REG) as i32,
             backend_name: None,
             capacity: None,
-            updated: updated_fields,
+            updated: if outcome.is_some() {
+                update.fields()
+            } else {
+                Vec::new()
+            },
             shm_path: None,
             data_rd_fd: None,
             space_rd_fd: None,

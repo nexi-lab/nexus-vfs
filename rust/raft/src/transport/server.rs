@@ -638,6 +638,17 @@ async fn prepare_replica_control_reader<S: crate::raft::StateMachine + Send + Sy
     }))
 }
 
+async fn prepare_file_reader<S: crate::raft::StateMachine + Send + Sync + 'static>(
+    node: ZoneConsensus<S>,
+) -> std::result::Result<Response<super::proto::PrepareFileReaderResponse>, Status> {
+    node.prepare_file_reader().await.map_err(|error| {
+        Status::failed_precondition(format!("file reader preparation failed: {error}"))
+    })?;
+    Ok(Response::new(super::proto::PrepareFileReaderResponse {
+        prepared: true,
+    }))
+}
+
 /// Zone-routed implementation of the ZoneTransportService gRPC trait.
 ///
 /// All raft-rs message types (~15 types including votes, heartbeats, appends)
@@ -772,6 +783,15 @@ impl ZoneTransportServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for ZoneTransportServiceImpl {
+    async fn prepare_file_reader_v1(
+        &self,
+        request: Request<super::proto::PrepareFileReaderRequest>,
+    ) -> std::result::Result<Response<super::proto::PrepareFileReaderResponse>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        let node = get_zone_node(&self.registry, &request.get_ref().zone_id)?;
+        prepare_file_reader(node).await
+    }
+
     async fn prepare_replica_control_reader_v1(
         &self,
         request: Request<PrepareReplicaControlReaderRequest>,
@@ -1202,39 +1222,28 @@ impl ZoneApiService for ZoneApiServiceImpl {
             match bincode::deserialize::<Command>(&req.raw_command) {
                 Ok(c) => c,
                 Err(e) => {
-                    return Ok(Response::new(ProposeResponse {
-                        success: false,
-                        error: Some(format!("Failed to deserialize raw command: {}", e)),
-                        leader_address: None,
-                        result: None,
-                        applied_index: None,
-                    }));
+                    return Ok(Response::new(super::proposal_refusal(format!(
+                        "Failed to deserialize raw command: {}",
+                        e
+                    ))));
                 }
             }
         } else {
             let proto_cmd = match req.command {
                 Some(cmd) => cmd,
                 None => {
-                    return Ok(Response::new(ProposeResponse {
-                        success: false,
-                        error: Some("No command provided".to_string()),
-                        leader_address: None,
-                        result: None,
-                        applied_index: None,
-                    }));
+                    return Ok(Response::new(super::proposal_refusal(
+                        "No command provided".to_string(),
+                    )));
                 }
             };
 
             match proto_command_to_internal(proto_cmd) {
                 Some(c) => c,
                 None => {
-                    return Ok(Response::new(ProposeResponse {
-                        success: false,
-                        error: Some("Unsupported command type".to_string()),
-                        leader_address: None,
-                        result: None,
-                        applied_index: None,
-                    }));
+                    return Ok(Response::new(super::proposal_refusal(
+                        "Unsupported command type".to_string(),
+                    )));
                 }
             }
         };
@@ -1242,7 +1251,13 @@ impl ZoneApiService for ZoneApiServiceImpl {
         // raw_command is also reachable over the generic public Propose RPC.
         // A missing dedicated file RPC does not isolate an enum variant. Return
         // a definite refusal before either direct or forwarded submission.
-        if cmd.storage_protocol().is_some() {
+        if matches!(cmd, Command::FileVersion(_)) {
+            if !req.forwarded || !caller.is_some_and(|id| node.is_replication_member(id)) {
+                return Err(Status::permission_denied(
+                    "file proposals must be forwarded by a zone member",
+                ));
+            }
+        } else if cmd.storage_protocol().is_some() {
             return Err(Status::unimplemented(
                 "conditional metadata proposals are not activated",
             ));
@@ -1300,6 +1315,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
             Ok((result, applied_index)) => {
                 let proto_result = command_result_to_proto(&result);
                 Ok(Response::new(ProposeResponse {
+                    rejected_before_submission: false,
                     success: true,
                     error: None,
                     leader_address: None,
@@ -1312,6 +1328,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
                 // string of the known leader (or None); no peer_map
                 // lookup needed.  See RaftError::NotLeader docstring.
                 Ok(Response::new(ProposeResponse {
+                    rejected_before_submission: false,
                     success: false,
                     error: Some(super::NOT_LEADER_ERROR.to_string()),
                     leader_address: leader_hint,
@@ -1319,7 +1336,11 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     applied_index: None,
                 }))
             }
+            Err(RaftError::ProposalRejected(reason)) => {
+                Ok(Response::new(super::proposal_refusal(reason)))
+            }
             Err(e) => Ok(Response::new(ProposeResponse {
+                rejected_before_submission: false,
                 success: false,
                 error: Some(format!("Proposal failed: {}", e)),
                 leader_address: None,
@@ -1812,6 +1833,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
             .registry
             .published_federation_mounts()
             .await
+            .map_err(|error| Status::unavailable(error.to_string()))?
             .into_iter()
             .map(|(path, decl)| FederationZoneInfo {
                 zone_id: decl.zone,
@@ -3237,6 +3259,18 @@ impl WitnessServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for WitnessServiceImpl {
+    async fn prepare_file_reader_v1(
+        &self,
+        request: Request<super::proto::PrepareFileReaderRequest>,
+    ) -> std::result::Result<Response<super::proto::PrepareFileReaderResponse>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        let node = self
+            .registry
+            .get_node(&request.get_ref().zone_id)
+            .ok_or_else(|| Status::not_found("zone is not hosted on this witness"))?;
+        prepare_file_reader(node).await
+    }
+
     async fn prepare_replica_control_reader_v1(
         &self,
         request: Request<PrepareReplicaControlReaderRequest>,

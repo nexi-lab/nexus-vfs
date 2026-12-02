@@ -3,6 +3,37 @@
 use super::*;
 use raft::eraftpb::{ConfChangeSingle, ConfChangeTransition};
 
+#[tokio::test]
+async fn membership_queued_before_file_preparation_is_checked_before_proposal() {
+    let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
+    apply_local(&mut driver, handle.campaign()).await.unwrap();
+    let mut earlier = Box::pin(handle.propose_conf_change(
+        ConfChangeType::AddLearnerNode,
+        2,
+        b"127.0.0.1:2126".to_vec(),
+    ));
+    assert!(poll(&mut earlier).is_pending());
+    let last = driver.raw_node.raft.raft_log.last_index();
+    driver.prepare_file_reader().unwrap();
+    driver.process_messages();
+    assert!(matches!(earlier.await, Err(RaftError::Config(_))));
+    assert_eq!(driver.raw_node.raft.raft_log.last_index(), last);
+    assert_eq!(driver.voter_ids(), vec![1]);
+    let mut forwarded = Message::default();
+    forwarded.set_msg_type(raft::eraftpb::MessageType::MsgPropose);
+    forwarded.from = 2;
+    for entry_type in [EntryType::EntryConfChange, EntryType::EntryConfChangeV2] {
+        let mut entry = Entry::default();
+        entry.set_entry_type(entry_type);
+        forwarded.entries = vec![entry].into();
+        assert!(matches!(
+            driver.step_message(forwarded.clone(), RaftMessageProtocol::Legacy),
+            Err(RaftError::UnsupportedOperation(_))
+        ));
+        assert_eq!(driver.raw_node.raft.raft_log.last_index(), last);
+    }
+}
+
 async fn apply_local<F: Future>(
     driver: &mut ZoneConsensusDriver<FullStateMachine>,
     future: F,

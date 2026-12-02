@@ -1,12 +1,14 @@
 //! Admission of linearizable reads into the driver's Raft ReadIndex protocol.
 
-use super::{Result, StateMachine, ZoneConsensusDriver};
+use super::{RaftError, Result, StateMachine, ZoneConsensusDriver, REPLICA_READ_BUDGET};
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 pub(super) type ReadContext = [u8; 32];
 
 /// Raft echoes an opaque context across nodes and retains it until quorum.
-/// Keep each driver's request space separate across nodes and restarts.
+/// The prefix separates nodes and restarts. Within it, contexts sort in
+/// admission order by their big-endian sequence.
 pub(super) struct ReadRequestIds {
     prefix: [u8; 24],
     next: Option<u64>,
@@ -22,6 +24,8 @@ impl ReadRequestIds {
             next: Some(0),
         }
     }
+
+    pub(super) fn trace_scope(&self) -> u64 { u64::from_be_bytes(self.prefix[8..16].try_into().unwrap()) }
 
     pub(super) fn allocate(&mut self) -> Option<ReadContext> {
         let next = self.next?;
@@ -53,40 +57,114 @@ impl ReadReply {
 }
 
 pub(super) struct PendingRead {
-    pub(super) reply: ReadReply,
-    submitted_term: Option<u64>,
+    reply: ReadReply,
+    submitted: Option<(u64, Instant)>,
 }
 
-impl PendingRead {
-    pub(super) fn new(reply: ReadReply) -> Self {
-        Self {
-            reply,
-            submitted_term: None,
-        }
-    }
-}
+// Leave a second quorum round within the VFS replica read budget. All callers
+// pending at the time of a retry share one request, even during a partition.
+const READ_RETRY_INTERVAL: Duration = REPLICA_READ_BUDGET.checked_div(2).unwrap();
 
 impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
-    pub(super) fn submit_ready_reads(&mut self) {
+    /// Keep a ReadIndex request until Raft can accept it. A newly elected
+    /// leader drops ReadIndex until it commits its first entry.
+    pub(super) fn queue_read(&mut self, reply: ReadReply) {
+        let Some(id) = self.read_request_ids.allocate() else {
+            let exhausted = || RaftError::Config("ReadIndex request sequence exhausted".into());
+            match reply {
+                ReadReply::Applied(tx) => {
+                    let _ = tx.send(Err(exhausted()));
+                }
+                ReadReply::Index(tx) => {
+                    let _ = tx.send(Err(exhausted()));
+                }
+            }
+            return;
+        };
+        self.pending_reads_by_ctx.insert(
+            id,
+            PendingRead {
+                reply,
+                submitted: None,
+            },
+        );
+    }
+
+    pub(super) fn discard_closed_reads(&mut self) {
         self.pending_reads_by_ctx
-            .retain(|_, request| !request.reply.is_closed());
-        if self.pending_reads_by_ctx.is_empty()
-            || self.raw_node.raft.leader_id == 0
-            || !self.raw_node.raft.commit_to_current_term()
-        {
+            .retain(|_, read| !read.reply.is_closed());
+    }
+
+    pub(super) fn submit_ready_reads(&mut self, now: Instant) {
+        let mut newest = loop {
+            let Some(entry) = self.pending_reads_by_ctx.last_entry() else {
+                return;
+            };
+            if !entry.get().reply.is_closed() {
+                break entry;
+            }
+            entry.remove();
+        };
+        if self.raw_node.raft.leader_id == 0 || !self.raw_node.raft.commit_to_current_term() {
             return;
         }
 
-        // raft-rs 0.7 drops reads before the leader commits a current-term
-        // entry. A follower's current-term commit also proves that its leader
-        // passed this gate. Raft remains responsible for the quorum check;
-        // the caller still waits for ReadState and local apply in node.rs.
         let term = self.raw_node.raft.term;
-        for (&id, request) in &mut self.pending_reads_by_ctx {
-            if request.submitted_term != Some(term) {
-                tracing::trace!(read_request_id = ?id, term, "raft.driver.read_index");
-                self.raw_node.read_index(id.to_vec());
-                request.submitted_term = Some(term);
+        if let Some((sent_term, sent_at)) = newest.get().submitted {
+            if term == sent_term && now.saturating_duration_since(sent_at) < READ_RETRY_INTERVAL {
+                return;
+            }
+        }
+        let id = *newest.key();
+        tracing::trace!(read_request_id = ?id, term, "raft.driver.read_index");
+        tracing::trace!(target: "g4_read_timing", seq = u64::from_be_bytes(id[24..].try_into().unwrap()), term, "g4_read.submit");
+        self.raw_node.read_index(id.to_vec());
+        newest.get_mut().submitted = Some((term, now));
+    }
+
+    pub(super) async fn promote_read_states(&mut self, states: Vec<raft::ReadState>) {
+        if states.is_empty() {
+            return;
+        }
+        let applied = self.state_machine.read().await.last_applied_index();
+        for state in states {
+            let Ok(id) = ReadContext::try_from(state.request_ctx.as_slice()) else {
+                tracing::warn!(
+                    ctx_len = state.request_ctx.len(),
+                    "raft.read_index: unexpected request_ctx length, dropping"
+                );
+                continue;
+            };
+            if self.commit_probe.answers(&id) {
+                self.replication
+                    .write()
+                    .record_leader_commit(state.index, Instant::now());
+                continue;
+            }
+            if !self
+                .pending_reads_by_ctx
+                .get(&id)
+                .is_some_and(|read| read.submitted.is_some())
+            {
+                continue;
+            }
+            // A quorum round started after every caller through this context arrived.
+            // A delayed reply can complete that prefix only.
+            tracing::trace!(target: "g4_read_timing", scope = self.read_request_ids.trace_scope(), seq = u64::from_be_bytes(id[24..].try_into().unwrap()), required = state.index, applied, last_log = self.raw_node.raft.raft_log.last_index(), persisted = self.raw_node.raft.raft_log.persisted, committed = self.raw_node.raft.raft_log.committed, "g4_read.proof");
+            while let Some(entry) = self.pending_reads_by_ctx.first_entry() {
+                if entry.key() > &id {
+                    break;
+                }
+                let request = entry.remove();
+                match request.reply {
+                    ReadReply::Index(tx) => {
+                        let _ = tx.send(Ok(state.index));
+                    }
+                    ReadReply::Applied(tx) if applied >= state.index => {
+                        let _ = tx.send(Ok(()));
+                    }
+                    ReadReply::Applied(tx) => self.applied_waiters.push((state.index, tx)),
+                }
             }
         }
     }
@@ -253,6 +331,172 @@ mod tests {
         assert!(cluster.drivers[2].raw_node.raft.term > term);
         assert!(resubmitted);
         assert!(matches!(poll(&mut read), Poll::Ready(Ok(()))));
+    }
+
+    fn carries_read(message: &Message, kind: MessageType, id: &ReadContext) -> bool {
+        message.get_msg_type() == kind
+            && message
+                .entries
+                .first()
+                .is_some_and(|e| e.data[..] == id[..])
+    }
+
+    async fn recover_single_read(loss: MessageType) {
+        let mut cluster = Cluster::new();
+        cluster.elect(0).await;
+        let follower = cluster.handles[2].clone();
+        let term = cluster.drivers[2].raw_node.raft.term;
+        let mut read = Box::pin(follower.read_linearizable(StateMachine::last_applied_index));
+        assert!(poll(&mut read).is_pending());
+        cluster.drivers[2].process_messages();
+        let id = *cluster.drivers[2]
+            .pending_reads_by_ctx
+            .keys()
+            .next()
+            .unwrap();
+        let mut dropped = 0;
+        let mut sent = 0;
+        for _ in 0..8 {
+            cluster
+                .round(|m| {
+                    sent += usize::from(carries_read(m, MessageType::MsgReadIndex, &id));
+                    if dropped == 0 && carries_read(m, loss, &id) {
+                        dropped += 1;
+                        return false;
+                    }
+                    true
+                })
+                .await;
+        }
+        assert_eq!(dropped, 1);
+        assert_eq!(sent, 1);
+        // Advance the same tick clock used by advance_ready. The cluster
+        // fixture schedules elections explicitly, so its clock stays fixed.
+        let tick_before_retry = READ_RETRY_INTERVAL - Duration::from_nanos(1);
+        cluster.drivers[2].last_tick += tick_before_retry;
+        cluster
+            .round(|m| {
+                assert!(!carries_read(m, MessageType::MsgReadIndex, &id));
+                true
+            })
+            .await;
+        assert!(poll(&mut read).is_pending());
+        cluster.drivers[2].last_tick += Duration::from_nanos(1);
+        for _ in 0..8 {
+            cluster
+                .round(|m| {
+                    sent += usize::from(carries_read(m, MessageType::MsgReadIndex, &id));
+                    true
+                })
+                .await;
+        }
+        assert_eq!(sent, 2, "one retry of the original request");
+        assert_eq!(cluster.drivers[2].raw_node.raft.term, term);
+        assert!(matches!(poll(&mut read), Poll::Ready(Ok(index)) if index >= 1));
+    }
+
+    #[tokio::test]
+    async fn lone_follower_read_recovers_from_one_lost_request() {
+        recover_single_read(MessageType::MsgReadIndex).await;
+    }
+
+    #[tokio::test]
+    async fn lone_follower_read_recovers_from_one_lost_reply() {
+        recover_single_read(MessageType::MsgReadIndexResp).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_share_one_round_per_retry_and_still_require_quorum() {
+        let mut cluster = Cluster::new();
+        cluster.elect(0).await;
+        let follower = cluster.handles[2].clone();
+        let mut reads: Vec<_> = (0..64)
+            .map(|_| Box::pin(follower.leader_commit_index()))
+            .collect();
+        for read in &mut reads {
+            assert!(poll(read).is_pending());
+        }
+        cluster.drivers[2].process_messages();
+        let ids: Vec<_> = cluster.drivers[2]
+            .pending_reads_by_ctx
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(ids.len(), 64);
+        let mut sent = Vec::new();
+        for _ in 0..3 {
+            for _ in 0..5 {
+                cluster
+                    .round(|m| {
+                        if m.get_msg_type() == MessageType::MsgReadIndex {
+                            if let Some(id) = ids.iter().find(|id| m.entries[0].data[..] == id[..])
+                            {
+                                sent.push(*id);
+                            }
+                        }
+                        m.from != 1 || m.get_msg_type() != MessageType::MsgHeartbeat
+                    })
+                    .await;
+            }
+            assert!(reads.iter_mut().all(|read| poll(read).is_pending()));
+            cluster.drivers[2].last_tick += READ_RETRY_INTERVAL;
+        }
+        assert_eq!(sent, vec![*ids.last().unwrap(); 3]);
+        for _ in 0..8 {
+            cluster.round(|_| true).await;
+        }
+        for read in &mut reads {
+            assert!(matches!(poll(read), Poll::Ready(Ok(index)) if index >= 1));
+        }
+        assert!(cluster.drivers[2].pending_reads_by_ctx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn late_or_duplicate_response_cannot_release_a_later_caller() {
+        let mut cluster = Cluster::new();
+        cluster.elect(0).await;
+        let follower = cluster.handles[2].clone();
+        let mut first = Box::pin(follower.leader_commit_index());
+        assert!(poll(&mut first).is_pending());
+        cluster.drivers[2].process_messages();
+        let id = *cluster.drivers[2]
+            .pending_reads_by_ctx
+            .keys()
+            .next()
+            .unwrap();
+        let mut response = None;
+        for _ in 0..8 {
+            cluster
+                .round(|m| {
+                    if carries_read(m, MessageType::MsgReadIndexResp, &id) {
+                        response = Some(m.clone());
+                        return false;
+                    }
+                    true
+                })
+                .await;
+        }
+        let response = response.expect("response from the first quorum");
+        let mut second = Box::pin(follower.read_linearizable(|_| ()));
+        assert!(poll(&mut second).is_pending());
+        for _ in 0..2 {
+            follower
+                .msg_tx
+                .try_send(RaftMsg::Step {
+                    msg: response.clone(),
+                })
+                .unwrap();
+            cluster
+                .round(|m| m.get_msg_type() != MessageType::MsgReadIndex)
+                .await;
+            assert!(poll(&mut second).is_pending());
+        }
+        assert!(matches!(poll(&mut first), Poll::Ready(Ok(_))));
+        cluster.drivers[2].last_tick += READ_RETRY_INTERVAL;
+        for _ in 0..8 {
+            cluster.round(|_| true).await;
+        }
+        assert!(matches!(poll(&mut second), Poll::Ready(Ok(()))));
     }
 
     #[tokio::test]

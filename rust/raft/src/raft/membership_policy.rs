@@ -34,17 +34,46 @@ impl MembershipPolicy {
         self,
         entry: &Entry,
         replica_reader: bool,
+        file_reader: bool,
     ) -> Result<()> {
         if entry.get_entry_type() == EntryType::EntryNormal && !entry.data.is_empty() {
             let (_, command) = Command::from_log_data(&entry.data)?;
             let protocol = command.storage_protocol();
             let qualified_replica = replica_reader
                 && protocol == Some(super::storage_protocol::StorageProtocol::ReplicaControl);
+            if protocol == Some(super::storage_protocol::StorageProtocol::Files) {
+                return if self == Self::Managed && file_reader {
+                    Ok(())
+                } else {
+                    Err(RaftError::Config(
+                        "file log requires prepared managed storage".into(),
+                    ))
+                };
+            }
             if self == Self::Managed && protocol.is_some() && !qualified_replica {
                 return Err(RaftError::Config(
                     "conditional metadata log requires qualified fixed-local storage".into(),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_file_storage(
+        self,
+        witness: bool,
+        prepared: bool,
+        enabled: bool,
+    ) -> Result<()> {
+        if prepared && (witness || self != Self::Managed) {
+            return Err(RaftError::Config(
+                "prepared file storage requires a full managed member".into(),
+            ));
+        }
+        if enabled && !prepared {
+            return Err(RaftError::Config(
+                "committed file format requires prepared managed storage".into(),
+            ));
         }
         Ok(())
     }
@@ -56,6 +85,11 @@ impl MembershipPolicy {
         state_machine: &dyn StateMachine,
     ) -> Result<()> {
         let replica_reader = storage.replica_control_reader_required()?;
+        self.validate_file_storage(
+            config.is_witness,
+            storage.file_reader_required()?,
+            state_machine.file_format_enabled()?,
+        )?;
         state_machine.validate_storage_reader(self, replica_reader)?;
         if self == Self::Managed {
             let first = storage.first_index_impl()?;
@@ -101,6 +135,7 @@ impl MembershipPolicy {
         local_id: Option<u64>,
     ) -> Result<()> {
         let replica_reader = storage.replica_control_reader_required()?;
+        let file_reader = storage.file_reader_required()?;
         let end = last
             .checked_add(1)
             .ok_or_else(|| invalid("stored log index is exhausted"))?;
@@ -117,7 +152,7 @@ impl MembershipPolicy {
                 return Err(invalid("stored log is incomplete"));
             }
             for entry in entries {
-                self.validate_entry_for_reader(&entry, replica_reader)?;
+                self.validate_entry_for_reader(&entry, replica_reader, file_reader)?;
                 match entry.get_entry_type() {
                     EntryType::EntryNormal => {}
                     EntryType::EntryConfChange if local_id.is_some() => {

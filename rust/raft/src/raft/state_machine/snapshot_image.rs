@@ -1,0 +1,157 @@
+use super::Snapshot;
+use crate::raft::{RaftError, Result};
+use bincode::Options;
+use std::collections::BTreeMap;
+
+pub(super) type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+
+// The legacy header would declare one metadata key containing one invalid UTF-8
+// byte. Every legacy reader rejects it before it can install a partial image.
+const SENTINEL: &[u8] = b"\x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\xff";
+const FILE_VERSION: u8 = 1;
+
+pub(super) fn storage_error(error: impl std::fmt::Display) -> RaftError {
+    RaftError::Storage(format!("file snapshot: {error}"))
+}
+
+pub(crate) fn file_snapshot_image(image: &[u8]) -> bool {
+    image.starts_with(SENTINEL)
+}
+
+impl Snapshot {
+    pub(super) fn encode(&self) -> Result<Vec<u8>> {
+        if self.file_versions.is_empty() {
+            return Ok(bincode::serialize(self)?);
+        }
+        let mut image = SENTINEL.to_vec();
+        image.push(FILE_VERSION);
+        bincode::serialize_into(&mut image, &(self, &self.file_versions))?;
+        Ok(image)
+    }
+
+    pub(super) fn decode(image: &[u8]) -> Result<Self> {
+        let Some(versioned) = image.strip_prefix(SENTINEL) else {
+            return Ok(bincode::deserialize(image)?);
+        };
+        let Some((&FILE_VERSION, contents)) = versioned.split_first() else {
+            return Err(storage_error("unsupported file snapshot version"));
+        };
+        let (mut snapshot, rows): (Snapshot, Rows) = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(contents.len() as u64)
+            .reject_trailing_bytes()
+            .deserialize(contents)?;
+        if rows
+            .get(super::file_versions::FILE_FORMAT)
+            .map(Vec::as_slice)
+            != Some([1u8].as_slice())
+        {
+            return Err(storage_error(
+                "file snapshot has no supported format declaration",
+            ));
+        }
+        snapshot.file_versions = rows;
+        Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft::state_machine::{
+        file_versions::Operation, Command, CommandResult, FullStateMachine, StateMachine,
+    };
+    use crate::storage::RedbStore;
+
+    #[test]
+    #[cfg(all(feature = "grpc", has_protos))]
+    fn original_and_versioned_images_replace_state_atomically() {
+        let db = RedbStore::open_temporary().unwrap();
+        let mut state = FullStateMachine::new(&db).unwrap();
+        let legacy = state.snapshot().unwrap();
+        assert!(bincode::deserialize::<Snapshot>(&legacy).is_ok());
+        {
+            let txn = db.raw().begin_write().unwrap();
+            state.enable_file_format(&txn).unwrap();
+            txn.commit().unwrap();
+        }
+        let digest = crate::raft::file_versions::ImportManifest::default().digest();
+        assert!(matches!(
+            state
+                .apply(
+                    1,
+                    &Command::FileVersion(Operation::ActivatePublication(digest))
+                )
+                .unwrap(),
+            CommandResult::Success
+        ));
+        assert!(matches!(
+            state
+                .apply(2, &Command::FileVersion(Operation::Start(vec![42])))
+                .unwrap(),
+            CommandResult::Value(_)
+        ));
+        let image = state.snapshot().unwrap();
+        assert!(bincode::deserialize::<Snapshot>(&image).is_err());
+        let expected = Snapshot::decode(&image).unwrap().file_versions;
+        assert_eq!(expected.len(), 4);
+        let truncated = &image[..image.len() - 1];
+        assert!(state.restore_snapshot(truncated).is_err());
+        let mut unsupported = image.clone();
+        unsupported[SENTINEL.len()] += 1;
+        assert!(state.restore_snapshot(&unsupported).is_err());
+        assert_eq!(
+            Snapshot::decode(&state.snapshot().unwrap())
+                .unwrap()
+                .file_versions,
+            expected
+        );
+        assert_eq!(state.last_applied_index(), 2);
+        state.restore_snapshot(&legacy).unwrap();
+        assert!(Snapshot::decode(&state.snapshot().unwrap())
+            .unwrap()
+            .file_versions
+            .is_empty());
+        assert_eq!(state.last_applied_index(), 0);
+        state.restore_snapshot(&image).unwrap();
+        assert_eq!(
+            Snapshot::decode(&state.snapshot().unwrap())
+                .unwrap()
+                .file_versions,
+            expected
+        );
+        assert_eq!(state.last_applied_index(), 2);
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    #[test]
+    fn stored_snapshot_cannot_remove_the_format_at_the_current_or_a_later_index() {
+        use crate::raft::MembershipPolicy;
+        let db = RedbStore::open_temporary().unwrap();
+        let mut state = FullStateMachine::new(&db).unwrap();
+        state.apply(1, &Command::EnableFileFormat).unwrap();
+        let original = state.snapshot().unwrap();
+        let legacy_db = RedbStore::open_temporary().unwrap();
+        let mut legacy = FullStateMachine::new(&legacy_db).unwrap();
+        for index in [1, 2] {
+            legacy.apply(index, &Command::Noop).unwrap();
+            let mut incoming = raft::eraftpb::Snapshot::default();
+            incoming.mut_metadata().index = index;
+            incoming.data = legacy.snapshot().unwrap().into();
+            let error = state
+                .restore_stored_snapshot(&incoming, MembershipPolicy::Managed, false)
+                .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("drops the committed file format"));
+            assert_eq!(state.snapshot().unwrap(), original);
+        }
+        let mut versioned = raft::eraftpb::Snapshot::default();
+        versioned.mut_metadata().index = 1;
+        versioned.data = original.clone().into();
+        state
+            .restore_stored_snapshot(&versioned, MembershipPolicy::Managed, false)
+            .unwrap();
+        assert_eq!(state.snapshot().unwrap(), original);
+    }
+}

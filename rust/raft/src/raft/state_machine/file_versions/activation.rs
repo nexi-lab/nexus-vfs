@@ -1,0 +1,130 @@
+use super::{
+    failed, object, refuse, CommandResult, FullStateMachine, Object, Result, ZONE_PUBLICATION,
+};
+use crate::transport::proto::nexus::core::FileMetadata;
+use prost::Message;
+use redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
+use sha2::{Digest, Sha256};
+
+/// Fingerprint of the sorted regular-file heads and the complete content selected for each.
+pub struct ImportManifest(Sha256);
+
+impl Default for ImportManifest {
+    fn default() -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"nexus.zone.file-import.v1");
+        Self(hash)
+    }
+}
+
+impl ImportManifest {
+    pub fn add(&mut self, path: &[u8], attributes: &[u8], source_root: &[u8; 32]) {
+        for part in [path, attributes] {
+            self.0.update((part.len() as u64).to_be_bytes());
+            self.0.update(part);
+        }
+        self.0.update(source_root);
+    }
+
+    pub fn digest(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+}
+
+impl FullStateMachine {
+    pub(super) fn activate_files(
+        &self,
+        txn: &WriteTransaction,
+        objects: &mut Table<'_, &[u8], &[u8]>,
+        expected: &[u8; 32],
+    ) -> Result<CommandResult> {
+        if let Some(previous) = objects.get(ZONE_PUBLICATION).map_err(failed)? {
+            return Ok(if previous.value() == expected {
+                CommandResult::Success
+            } else {
+                refuse("publication already selects another manifest")
+            });
+        }
+        let namespace = txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
+            .map_err(failed)?;
+        match inspect_manifest(&namespace, objects)? {
+            ManifestInspection::Complete(actual) if &actual == expected => {}
+            ManifestInspection::Complete(_) => return Ok(refuse("regular file inventory changed")),
+            ManifestInspection::Incomplete(reason) => return Ok(refuse(reason)),
+        }
+        objects
+            .insert(ZONE_PUBLICATION, expected.as_slice())
+            .map_err(failed)?;
+        Ok(CommandResult::Success)
+    }
+}
+
+pub(crate) enum ManifestInspection {
+    Complete([u8; 32]),
+    Incomplete(&'static str),
+}
+
+fn inspect_manifest(
+    namespace: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    objects: &impl ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<ManifestInspection> {
+    let mut actual = ImportManifest::default();
+    for row in namespace
+        .range(b"/".as_slice()..b"0".as_slice())
+        .map_err(failed)?
+    {
+        let (key, value) = row.map_err(failed)?;
+        let Ok(file) = FileMetadata::decode(value.value()) else {
+            return Ok(ManifestInspection::Incomplete(
+                "unrecognized namespace record during file activation",
+            ));
+        };
+        if file.entry_type != kernel::meta_store::DT_REG as i32 {
+            continue;
+        }
+        if file.path.as_bytes() != key.value() || file.content_id.is_empty() {
+            return Ok(ManifestInspection::Incomplete(
+                "unrecognized regular file during activation",
+            ));
+        }
+        let address = object(&file.content_id);
+        let body = objects.get(address.as_slice()).map_err(failed)?;
+        let prepared = body.map(|v| Object::decode(v.value())).transpose()?;
+        let Some(Object::Published {
+            size,
+            source_root: Some(root),
+            ..
+        }) = prepared
+        else {
+            return Ok(ManifestInspection::Incomplete(
+                "regular file has no complete verified import",
+            ));
+        };
+        if Some(size) != u64::try_from(file.size).ok() {
+            return Ok(ManifestInspection::Incomplete(
+                "imported file size differs from current head",
+            ));
+        }
+        actual.add(key.value(), value.value(), &root);
+    }
+    Ok(ManifestInspection::Complete(actual.digest()))
+}
+
+impl super::FileView {
+    /// Inspect the heads and their imported object descriptors in one immutable snapshot.
+    pub(crate) fn inspect_manifest(&self) -> Result<ManifestInspection> {
+        let namespace = self
+            .txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(&self.metadata))
+            .map_err(failed)?;
+        let objects = self
+            .txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(&self.table_name))
+            .map_err(failed)?;
+        inspect_manifest(&namespace, &objects)
+    }
+}
+
+#[cfg(test)]
+mod qualification;
