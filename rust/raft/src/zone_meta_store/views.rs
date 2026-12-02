@@ -38,7 +38,7 @@ pub(crate) fn resident_storage(
     let publisher = views
         .node
         .file_reader_prepared()
-        .then(|| files as Arc<dyn kernel::abc::object_store::FilePublisher>);
+        .then_some(files as Arc<dyn kernel::abc::object_store::FilePublisher>);
     Ok(kernel::vfs_router::MountedStorage {
         metadata,
         publisher,
