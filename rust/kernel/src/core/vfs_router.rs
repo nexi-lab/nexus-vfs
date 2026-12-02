@@ -16,12 +16,31 @@
 //! remove are rare (mount-lifecycle events) so the per-shard write lock is
 //! invisible in practice.
 
+mod drivers;
+pub(super) use drivers::NativeMountScope;
+mod namespace;
+mod projection;
+mod scopes;
+use crate::core::metadata_sync::MountObserver;
+pub use crate::core::metadata_sync::MountObserverRef;
+pub use namespace::{MountDeclarations, MountNamespace, ZoneImage};
+pub use projection::MountProjection;
+pub(crate) use scopes::MountScan;
+
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use smallvec::SmallVec;
 use std::sync::Arc;
 
 use crate::abc::object_store::ObjectStore;
+
+/// Whether this binding exposes the backing store's own filesystem names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendRole {
+    MountedFilesystem,
+    ContentStorage,
+}
+
 use crate::meta_store::MetaStore;
 
 // Stack-resident canonical-key buffer for the routing hot path.
@@ -63,6 +82,8 @@ fn canonicalize_into(buf: &mut CanonKey, path: &str, zone_id: &str) {
 /// `install_metastore`, and that crate keeps its own `Arc` reference to
 /// the underlying state machine. Shared ownership is required.
 pub struct MountEntry {
+    observer: MountObserver,
+    pub backend_role: BackendRole,
     /// Storage backend (CAS local, S3, OpenAI, gRPC remote, …).
     /// `None` means "no Rust backend available" — sys_read/sys_write fall
     /// back to caller-side handling (e.g. Python connector).
@@ -112,11 +133,23 @@ pub struct MountEntry {
 }
 
 impl MountEntry {
+    /// A routed observer belongs to one physical and metadata storage pair.
+    pub(crate) fn retire_observer(&mut self) {
+        self.observer = MountObserver::default();
+    }
+
+    fn is_local_binding(&self) -> bool {
+        self.backend_role == BackendRole::MountedFilesystem
+            && (self.target_zone_id.is_none() || self.backend.is_some())
+    }
+
     /// Construct a backend entry. Bootstrap may attach its metastore separately;
     /// a caller supplying both storage pillars publishes them together.
     pub fn new(backend: Option<Arc<dyn ObjectStore>>) -> Self {
         let is_cas = backend.as_ref().is_some_and(|b| b.as_cas().is_some());
         Self {
+            observer: MountObserver::default(),
+            backend_role: BackendRole::MountedFilesystem,
             backend,
             metastore: None,
             is_external: false,
@@ -164,6 +197,11 @@ impl MountEntry {
 /// re-canonicalizing.
 #[derive(Clone)]
 pub struct RouteResult {
+    /// Local observation authority for this filesystem installation.
+    pub observer: MountObserverRef,
+    /// Zone-relative key when a native filesystem has a distinct disk-relative path.
+    pub driver_zone_path: Option<String>,
+    pub backend_role: BackendRole,
     /// Zone-canonical key (`/{zone_id}{user_mount_point}`).
     pub mount_point: String,
     /// Path relative to the mount root (no leading slash).
@@ -211,6 +249,25 @@ pub struct RouteResult {
 }
 
 impl RouteResult {
+    /// Zone-local metadata key for this visible spelling.
+    pub(crate) fn logical_path<'a>(&'a self, visible: &'a str) -> std::borrow::Cow<'a, str> {
+        if let Some(path) = &self.driver_zone_path {
+            path.as_str().into()
+        } else if self.target_zone_id.is_some() {
+            format!("/{}", self.backend_path.trim_start_matches('/')).into()
+        } else {
+            visible.into()
+        }
+    }
+
+    /// The filesystem whose native names are exposed by this route.
+    pub(crate) fn namespace_backend(&self) -> Option<&dyn ObjectStore> {
+        match self.backend_role {
+            BackendRole::MountedFilesystem => self.backend.as_deref(),
+            BackendRole::ContentStorage => None,
+        }
+    }
+
     /// Resolve the metastore for this mount, falling back to a
     /// kernel-supplied global metastore when the mount has no per-mount
     /// override. Returns `None` only when both are absent.
@@ -442,7 +499,9 @@ impl std::fmt::Debug for RouteResult {
 // ---------------------------------------------------------------------------
 
 pub struct VFSRouter {
+    pub mount_namespace: std::sync::OnceLock<Arc<MountNamespace>>,
     entries: DashMap<String, MountEntry>,
+    binding_revision: std::sync::atomic::AtomicU64,
 }
 
 impl Default for VFSRouter {
@@ -455,7 +514,18 @@ impl VFSRouter {
     pub fn new() -> Self {
         Self {
             entries: DashMap::new(),
+            binding_revision: Default::default(),
+            mount_namespace: Default::default(),
         }
+    }
+
+    fn registered(&self, entry: &MountEntry) -> bool {
+        self.mount_namespace.get().is_none() || entry.is_local_binding()
+    }
+
+    fn binding_changed(&self) {
+        self.binding_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     // ── Write ops (called by DLC.mount/unmount) ────────────────────────
@@ -496,9 +566,15 @@ impl VFSRouter {
                 if entry.metastore.is_none() {
                     entry.metastore = occ.get().metastore.clone();
                 }
+                if self.registered(occ.get()) != self.registered(&entry) {
+                    self.binding_changed();
+                }
                 *occ.get_mut() = entry;
             }
             Entry::Vacant(vac) => {
+                if self.registered(&entry) {
+                    self.binding_changed();
+                }
                 vac.insert(entry);
             }
         }
@@ -567,7 +643,15 @@ impl VFSRouter {
     /// Remove a mount. Returns `true` if it existed.
     pub fn remove(&self, mount_point: &str, zone_id: &str) -> bool {
         let canonical = canonicalize_mount_path(mount_point, zone_id);
-        self.entries.remove(&canonical).is_some()
+        if let Entry::Occupied(entry) = self.entries.entry(canonical) {
+            if self.registered(entry.get()) {
+                self.binding_changed();
+            }
+            entry.remove();
+            true
+        } else {
+            false
+        }
     }
 
     /// Replace (or set) the per-mount metastore on an entry.
@@ -586,11 +670,20 @@ impl VFSRouter {
     pub fn install_metastore(&self, canonical_key: &str, metastore: Arc<dyn MetaStore>) {
         match self.entries.entry(canonical_key.to_string()) {
             Entry::Occupied(mut occ) => {
-                occ.get_mut().metastore = Some(metastore);
+                let entry = occ.get_mut();
+                if !entry
+                    .metastore
+                    .as_ref()
+                    .is_some_and(|store| Arc::ptr_eq(store, &metastore))
+                {
+                    entry.retire_observer();
+                }
+                entry.metastore = Some(metastore);
             }
             Entry::Vacant(vac) => {
                 let mut entry = MountEntry::new(None);
                 entry.metastore = Some(metastore);
+                self.binding_changed();
                 vac.insert(entry);
             }
         }
@@ -635,19 +728,50 @@ impl VFSRouter {
         self.entries.iter_mut()
     }
 
-    /// All registered canonical keys (sorted). Cheap copy — mounts are rare.
+    /// Sorted zone-canonical mount keys. Fallible consumers can use `visit_mount_keys`
+    /// to distinguish an incomplete namespace from an empty registry.
     pub fn canonical_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self.entries.iter().map(|e| e.key().clone()).collect();
-        keys.sort();
-        keys
+        let mut keys = std::collections::BTreeSet::new();
+        if let Err(error) = self.visit_mount_keys(|key| {
+            keys.insert(key);
+            std::ops::ControlFlow::Continue(())
+        }) {
+            tracing::warn!(%error, "mount registry enumeration incomplete");
+        }
+        keys.into_iter().collect()
     }
 
-    /// Visible spellings of one backing path, paired with their lookup zone.
-    /// Used on cold resolution; it inspects routing metadata, never storage.
+    /// Currently resolvable mount spellings of a zone-local path.
     pub fn project_zone_path(&self, zone: &str, path: &str) -> Vec<(String, String)> {
+        let mut result: Vec<_> = self
+            .zone_routes(zone, path)
+            .filter_map(|result| match result {
+                Ok(projection) => Some((projection.lookup_zone, projection.visible)),
+                Err(error) => {
+                    tracing::warn!(%zone, %error, "mount path enumeration incomplete");
+                    None
+                }
+            })
+            .collect();
+        result.sort();
+        result
+    }
+
+    pub(crate) fn zone_routes<'a>(
+        &'a self,
+        zone: &'a str,
+        path: &'a str,
+    ) -> projection::ZoneRoutes<'a> {
+        projection::ZoneRoutes::new(self, zone, path)
+    }
+
+    fn driver_paths(&self, zone: &str, path: &str) -> std::collections::BTreeSet<(String, String)> {
         self.entries
             .iter()
             .filter_map(|entry| {
+                if !self.registered(&entry) {
+                    return None;
+                }
                 let (lookup_zone, mount) = extract_zone_from_canonical(entry.key());
                 let target = entry.target_zone_id.as_deref().unwrap_or(&lookup_zone);
                 if target != zone {
@@ -693,15 +817,6 @@ impl VFSRouter {
     /// policy (predicate) that decides which entries should receive
     /// the new backend.
     ///
-    /// Typical caller use: fix a boot-order bug where
-    /// `RaftDistributedCoordinator::replay_mounts_for_zone` replays
-    /// federation DT_MOUNT entries before Python installs the root
-    /// mount that carries this node's CAS backend, leaving those
-    /// entries with `backend=None`. The caller predicate
-    /// `|e| e.backend.is_none() && e.metastore.is_some()` selects
-    /// exactly the stranded-federation mounts; plain backend-only
-    /// local mounts (`metastore=None`) and Python-connector mounts
-    /// (`metastore=None`) are left alone.
     pub fn rebind_missing_backends(
         &self,
         new_backend: &Arc<dyn ObjectStore>,
@@ -711,7 +826,18 @@ impl VFSRouter {
         let mut rebound = 0;
         for mut entry in self.entries.iter_mut() {
             if should_rebind(entry.value()) {
+                let registered = self.registered(&entry);
+                if !entry
+                    .backend
+                    .as_ref()
+                    .is_some_and(|old| Arc::ptr_eq(old, new_backend))
+                {
+                    entry.retire_observer();
+                }
                 entry.backend = Some(Arc::clone(new_backend));
+                if self.registered(&entry) != registered {
+                    self.binding_changed();
+                }
                 entry.is_cas = new_is_cas;
                 rebound += 1;
             }
@@ -722,9 +848,9 @@ impl VFSRouter {
     /// All user-facing mount points (zone prefix stripped, sorted).
     pub fn mount_points(&self) -> Vec<String> {
         let mut points: Vec<String> = self
-            .entries
-            .iter()
-            .map(|e| extract_zone_from_canonical(e.key()).1)
+            .canonical_keys()
+            .into_iter()
+            .map(|key| extract_zone_from_canonical(&key).1)
             .collect();
         points.sort();
         points
@@ -751,6 +877,9 @@ impl VFSRouter {
             .entries
             .iter()
             .filter_map(|e| {
+                if e.backend_role == BackendRole::ContentStorage {
+                    return None;
+                }
                 let (mz, mp) = extract_zone_from_canonical(e.key());
                 if mz != zone_id && mz != contracts::ROOT_ZONE_ID {
                     return None;
@@ -831,6 +960,84 @@ impl VFSRouter {
     /// wrapper paid for every miss, including `.ok()` callers that
     /// discarded it.
     pub fn route(&self, path: &str, zone_id: &str) -> Option<RouteResult> {
+        self.try_route(path, zone_id).ok().flatten()
+    }
+
+    pub fn try_route(
+        &self,
+        path: &str,
+        zone_id: &str,
+    ) -> Result<Option<RouteResult>, crate::meta_store::MetaStoreError> {
+        self.route_with_open(path, zone_id, true)
+    }
+
+    /// Apply-time lookup. A state machine publishing its image cannot open another group.
+    pub fn route_resident(&self, path: &str, zone_id: &str) -> Option<RouteResult> {
+        self.route_with_open(path, zone_id, false).ok().flatten()
+    }
+
+    fn route_with_open(
+        &self,
+        path: &str,
+        zone_id: &str,
+        allow_open: bool,
+    ) -> Result<Option<RouteResult>, crate::meta_store::MetaStoreError> {
+        let Some(ns) = self.mount_namespace.get() else {
+            return Ok(self.host_route(path, zone_id));
+        };
+        if zone_id != contracts::ROOT_ZONE_ID {
+            let local = self.host_route(path, zone_id);
+            if let Some(route) = &local {
+                if route.zone_id == zone_id && route.target_zone_id.is_none() {
+                    return Ok(local);
+                }
+            }
+            // A zone-scoped caller can use a globally projected spelling of
+            // its native mount. Other spellings retain the zone's own lookup.
+            return match ns.resolve(path, allow_open) {
+                Ok(namespace::Resolution::Driver(site)) if site.zone == zone_id => {
+                    site.route(self, ns, path).map(Some)
+                }
+                _ => Ok(local),
+            };
+        }
+        match ns.resolve(path, allow_open)? {
+            namespace::Resolution::Driver(site) => site.route(self, ns, path).map(Some),
+            namespace::Resolution::Local => Ok(self.route_matching(path, zone_id, true)),
+            namespace::Resolution::Federation { surface, target } => {
+                let local = self.route_matching(path, zone_id, true);
+                let mount_point = canonicalize_mount_path(&surface, zone_id);
+                if local
+                    .as_ref()
+                    .is_some_and(|route| route.mount_point.len() > mount_point.len())
+                {
+                    return Ok(local);
+                }
+                let backend = self
+                    .get("/", contracts::ROOT_ZONE_ID)
+                    .and_then(|root| root.backend.clone());
+                let backend_path = zone_relative_path(path, &surface, Some(&target.subtree));
+                let metastore = (ns.open_store)(&target.zone, &surface, &target.subtree)?;
+                Ok(Some(RouteResult {
+                    observer: Default::default(),
+                    driver_zone_path: None,
+                    backend_role: BackendRole::ContentStorage,
+                    mount_point,
+                    backend_path,
+                    zone_id: target.zone.clone(),
+                    is_external: false,
+                    is_cas: backend
+                        .as_ref()
+                        .is_some_and(|store| store.as_cas().is_some()),
+                    backend,
+                    target_zone_id: Some(target.zone),
+                    metastore: Some(metastore),
+                }))
+            }
+        }
+    }
+
+    fn host_route(&self, path: &str, zone_id: &str) -> Option<RouteResult> {
         let initial = self.route_in_zone(path, zone_id).or_else(|| {
             (zone_id != contracts::ROOT_ZONE_ID)
                 .then(|| self.route_in_zone(path, contracts::ROOT_ZONE_ID))
@@ -873,6 +1080,10 @@ impl VFSRouter {
     }
 
     fn route_in_zone(&self, path: &str, zone_id: &str) -> Option<RouteResult> {
+        self.route_matching(path, zone_id, false)
+    }
+
+    fn route_matching(&self, path: &str, zone_id: &str, local_only: bool) -> Option<RouteResult> {
         // Stack-buffered canonical key — zero-alloc for typical paths
         // (<192 chars after `/{zone_id}/{path}` expansion). The buffer
         // lives for the function body so `canonical` borrows can outlast
@@ -888,7 +1099,11 @@ impl VFSRouter {
         let mut current = canonical;
 
         loop {
-            if let Some(entry) = self.entries.get(current) {
+            if let Some(entry) = self
+                .entries
+                .get(current)
+                .filter(|entry| !local_only || entry.is_local_binding())
+            {
                 let mount_point = current.to_string();
                 // Subtree-anchored, so the content address and the metadata key
                 // agree for every mount of a shared zone.
@@ -905,9 +1120,19 @@ impl VFSRouter {
                 let metastore = entry.metastore.as_ref().map(Arc::clone);
                 let backend = entry.backend.as_ref().map(Arc::clone);
                 let target_zone_id = entry.target_zone_id.clone();
+                let backend_role = entry.backend_role;
+                let observer =
+                    if backend_role == BackendRole::MountedFilesystem && backend.is_some() {
+                        entry.observer.reference()
+                    } else {
+                        MountObserverRef::default()
+                    };
                 drop(entry);
 
                 return Some(RouteResult {
+                    observer,
+                    driver_zone_path: None,
+                    backend_role,
                     mount_point,
                     backend_path,
                     zone_id: resolved_zone,
@@ -1010,14 +1235,15 @@ pub fn zone_to_global(mount_point: &str, zone_path: &str) -> String {
 /// mode degrades to the whole path instead of panicking: `path.get` rather than
 /// `path[..]` keeps a precondition violation from taking the kernel down on a
 /// non-UTF-8 boundary.
-fn under_mount<'a>(path: &'a str, mount_point: &str) -> &'a str {
+#[must_use]
+pub fn mount_relative_path<'a>(path: &'a str, mount_point: &str) -> &'a str {
     debug_assert!(
         path == mount_point
             || mount_point == "/"
             || path
                 .strip_prefix(mount_point)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
-        "under_mount called with non-LPM mount_point: path={path:?} \
+        "mount_relative_path called with non-LPM mount_point: path={path:?} \
          mount_point={mount_point:?}",
     );
     if path == mount_point {
@@ -1048,10 +1274,10 @@ fn under_mount<'a>(path: &'a str, mount_point: &str) -> &'a str {
 ///
 /// One allocation on either branch. `route` calls this for every syscall, and
 /// stripping to an owned mount-relative path before joining the subtree onto it
-/// would allocate twice — hence [`under_mount`] borrows.
+/// would allocate twice — hence [`mount_relative_path`] borrows.
 #[must_use]
 pub fn zone_relative_path(path: &str, mount_point: &str, target_subtree: Option<&str>) -> String {
-    let rest = under_mount(path, mount_point);
+    let rest = mount_relative_path(path, mount_point);
     let Some(subtree) = target_subtree
         .map(|s| s.trim_start_matches('/'))
         .filter(|s| !s.is_empty())
@@ -1676,6 +1902,9 @@ mod tests {
         // No backend + no target_zone_id — plain local mount that
         // never wired federation.  Both predicates fail.
         RouteResult {
+            observer: Default::default(),
+            driver_zone_path: None,
+            backend_role: BackendRole::MountedFilesystem,
             mount_point: "/root".to_string(),
             backend_path: "x".to_string(),
             zone_id: "root".to_string(),
@@ -1691,6 +1920,9 @@ mod tests {
         // No backend + target_zone_id Some — placeholder MountEntry
         // shape installed by `wire_mount_core` on non-SSOT voters.
         RouteResult {
+            observer: Default::default(),
+            driver_zone_path: None,
+            backend_role: BackendRole::MountedFilesystem,
             mount_point: "/sharedzone".to_string(),
             backend_path: "x".to_string(),
             zone_id: "sharedzone".to_string(),

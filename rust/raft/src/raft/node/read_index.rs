@@ -25,8 +25,6 @@ impl ReadRequestIds {
         }
     }
 
-    pub(super) fn trace_scope(&self) -> u64 { u64::from_be_bytes(self.prefix[8..16].try_into().unwrap()) }
-
     pub(super) fn allocate(&mut self) -> Option<ReadContext> {
         let next = self.next?;
         self.next = next.checked_add(1);
@@ -117,7 +115,6 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         }
         let id = *newest.key();
         tracing::trace!(read_request_id = ?id, term, "raft.driver.read_index");
-        tracing::trace!(target: "g4_read_timing", seq = u64::from_be_bytes(id[24..].try_into().unwrap()), term, "g4_read.submit");
         self.raw_node.read_index(id.to_vec());
         newest.get_mut().submitted = Some((term, now));
     }
@@ -150,7 +147,6 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             }
             // A quorum round started after every caller through this context arrived.
             // A delayed reply can complete that prefix only.
-            tracing::trace!(target: "g4_read_timing", scope = self.read_request_ids.trace_scope(), seq = u64::from_be_bytes(id[24..].try_into().unwrap()), required = state.index, applied, last_log = self.raw_node.raft.raft_log.last_index(), persisted = self.raw_node.raft.raft_log.persisted, committed = self.raw_node.raft.raft_log.committed, "g4_read.proof");
             while let Some(entry) = self.pending_reads_by_ctx.first_entry() {
                 if entry.key() > &id {
                     break;
@@ -602,6 +598,33 @@ mod tests {
             }
         }
         panic!("the leader commits with node 2");
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    #[tokio::test]
+    async fn shared_quorum_proof_does_not_skip_the_older_readers_apply_fence() {
+        let mut cluster = Cluster::new();
+        cluster.elect(0).await;
+        commit_unseen_by_node_3(&mut cluster).await;
+        let committed = cluster.handles[0].applied_index();
+        let follower = cluster.handles[2].clone();
+        let mut applied = Box::pin(follower.read_linearizable(StateMachine::last_applied_index));
+        let mut index = Box::pin(follower.leader_commit_index());
+        assert!(poll(&mut applied).is_pending());
+        assert!(poll(&mut index).is_pending());
+        for _ in 0..8 {
+            cluster
+                .round(|m| m.to != 3 || m.get_msg_type() == MessageType::MsgReadIndexResp)
+                .await;
+        }
+        assert!(matches!(poll(&mut index), Poll::Ready(Ok(i)) if i >= committed));
+        assert!(follower.applied_index() < committed);
+        assert!(poll(&mut applied).is_pending());
+        cluster.drivers[0].raw_node.ping();
+        for _ in 0..12 {
+            cluster.round(|_| true).await;
+        }
+        assert!(matches!(poll(&mut applied), Poll::Ready(Ok(i)) if i >= committed));
     }
 
     /// Drive the cluster, a heartbeat per round standing in for the ticks the

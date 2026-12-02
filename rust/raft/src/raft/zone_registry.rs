@@ -170,6 +170,11 @@ struct Materialization {
 
 /// A single zone entry in the registry.
 struct ZoneEntry {
+    /// Application resources scoped to this resident instance. The registry releases
+    /// them before destroying the group's files, including when the name is reused.
+    resources: parking_lot::Mutex<
+        std::collections::HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>,
+    >,
     /// ZoneConsensus handle (Clone + Send + Sync).
     node: ZoneConsensus<FullStateMachine>,
     /// Route book for this zone, derived by its driver from the applied
@@ -1179,6 +1184,7 @@ impl ZoneRaftRegistry {
         self.zones.insert(
             zone_id.to_string(),
             ZoneEntry {
+                resources: Default::default(),
                 node: handle.clone(),
                 peers: shared_peers,
                 node_id,
@@ -1204,25 +1210,25 @@ impl ZoneRaftRegistry {
         Ok(handle)
     }
 
-    /// The ZoneConsensus handle for a zone this node hosts, materializing it
-    /// first if this is its first access since boot.
-    ///
-    /// This is the ONE place a zone id becomes a runtime, which is what lets
-    /// every caller — the VFS data path, the raft server's `step_message`
-    /// dispatch, federation bookkeeping — stay written as "do I host this
-    /// zone?" without any of them knowing about residency. `None` still means
-    /// exactly what it always meant: not this node's zone.
-    ///
-    /// Hot path unchanged: a resident zone is one `DashMap` hit. The slow path
-    /// runs once per zone per process and does the same synchronous open the
-    /// old boot loop did (two redb opens and a few fsyncs, single-digit ms on
-    /// an SSD), so a caller on an async worker blocks for that first touch.
+    /// Best-effort lookup for observations that can omit an unavailable runtime.
     pub fn get_node(&self, zone_id: &str) -> Option<ZoneConsensus<FullStateMachine>> {
+        self.try_get_node(zone_id).ok().flatten()
+    }
+
+    /// Resolve a local zone. A failed storage open must reach callers that
+    /// decide whether to admit a request, found a zone or join a Raft group.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn try_get_node(
+        &self,
+        zone_id: &str,
+    ) -> Result<Option<ZoneConsensus<FullStateMachine>>, TransportError> {
         if self.closed.load(Ordering::Acquire) {
-            return None;
+            return Err(TransportError::Connection(
+                "zone registry is shut down".into(),
+            ));
         }
         if let Some(entry) = self.zones.get(zone_id) {
-            return Some(entry.node.clone());
+            return Ok(Some(entry.node.clone()));
         }
         self.materialize(zone_id)
     }
@@ -1265,9 +1271,13 @@ impl ZoneRaftRegistry {
     }
 
     /// Slow path of [`Self::get_node`]: open a hosted-but-not-resident zone.
-    fn materialize(&self, zone_id: &str) -> Option<ZoneConsensus<FullStateMachine>> {
+    #[allow(clippy::result_large_err)]
+    fn materialize(
+        &self,
+        zone_id: &str,
+    ) -> Result<Option<ZoneConsensus<FullStateMachine>>, TransportError> {
         if !self.hosted.contains(zone_id) {
-            return None;
+            return Ok(None);
         }
         // R12 runtime guard: a catalogued dir whose recorded deletion
         // outranks its creation epoch must NEVER come alive on first access
@@ -1279,38 +1289,29 @@ impl ZoneRaftRegistry {
                 "refusing to materialize a deprovisioned zone (deletion epoch outranks \
                  this replica's creation epoch); the sweep will destroy the stale dir",
             );
-            return None;
+            return Ok(None);
         }
         let runtime = {
             let guard = self.materialization.read().unwrap();
-            let m = guard.as_ref()?;
+            let Some(m) = guard.as_ref() else {
+                return Ok(None);
+            };
             if !m.policy.may_materialize(zone_id) {
                 tracing::debug!(
                     zone = %zone_id,
                     "zone is hosted but this process may not materialize it (load policy)",
                 );
-                return None;
+                return Ok(None);
             }
             m.runtime.clone()
         };
-        match self.open_persisted_zone(zone_id, &runtime) {
-            Ok(node) => {
-                tracing::info!(zone = %zone_id, "Zone materialized on first access");
-                Some(node)
-            }
-            Err(e) => {
-                // Loud: a hosted zone that cannot be opened is a broken data
-                // dir, and the caller can only report it as absent. Boot used
-                // to fail hard on this; keep it visible now that it surfaces
-                // at first touch instead.
-                tracing::error!(
-                    zone = %zone_id,
-                    error = %e,
-                    "Failed to materialize a hosted zone — it will read as absent",
-                );
-                None
-            }
-        }
+        let node = self
+            .open_persisted_zone(zone_id, &runtime)
+            .inspect_err(|error| {
+                tracing::error!(zone = %zone_id, %error, "Cannot open hosted Raft zone");
+            })?;
+        tracing::info!(zone = %zone_id, "Zone materialized on first access");
+        Ok(Some(node))
     }
 
     /// Get the base path for zone storage directories.
@@ -1426,6 +1427,7 @@ impl ZoneRaftRegistry {
         let _removal_lifetime = removal_lifetime;
 
         let ZoneEntry {
+            resources,
             node,
             peers,
             node_id,
@@ -1475,6 +1477,7 @@ impl ZoneRaftRegistry {
                 self.zones.insert(
                     zone_id.to_string(),
                     ZoneEntry {
+                        resources,
                         node,
                         peers,
                         node_id,
@@ -1494,6 +1497,7 @@ impl ZoneRaftRegistry {
         // Stop and join the zone's tasks, then drop the last handle: no redb
         // handle may survive into the rmdir (Windows refuses to remove an open
         // file).
+        drop(resources);
         tasks.stop().released().await;
         drop(node);
 
@@ -1527,6 +1531,25 @@ impl ZoneRaftRegistry {
     /// shutdown and diagnostics only.
     pub fn resident_zones(&self) -> Vec<String> {
         self.zones.iter().map(|e| e.key().clone()).collect()
+    }
+
+    /// Capture a resource and the consensus handle for the same live residency.
+    /// Resource initialization runs under the registry guard and must be local.
+    pub(crate) fn resident_resource<T: Send + Sync + 'static>(
+        &self,
+        zone_id: &str,
+        init: impl FnOnce(&ZoneConsensus<FullStateMachine>) -> T,
+    ) -> Option<Arc<T>> {
+        let zone = self.zones.get(zone_id)?;
+        let resource = zone
+            .resources
+            .lock()
+            .entry(std::any::TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(init(&zone.node)))
+            .clone()
+            .downcast::<T>()
+            .expect("resource keyed by its concrete type");
+        Some(resource)
     }
 
     /// Whether `zone_id`'s runtime is resident now. Never materializes.

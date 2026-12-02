@@ -55,10 +55,10 @@ macro_rules! bounded {
 }
 
 mod node_authority;
-pub(crate) use node_authority::prepared_local_replication_id;
-pub use node_authority::{
+pub use lib::transport_primitives::{
     current_local_node_certificate, local_node_identity, LocalNodeCertificate,
 };
+pub(crate) use node_authority::prepared_local_replication_id;
 
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) mod certgen;

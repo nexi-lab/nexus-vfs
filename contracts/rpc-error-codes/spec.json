@@ -1,0 +1,42 @@
+{
+  "AccessDenied": {
+    "code": -32018,
+    "description": "Authentication or access was denied."
+  },
+  "Conflict": {
+    "code": -32006,
+    "description": "The operation conflicts with the current state."
+  },
+  "FileNotFound": {
+    "code": -32007,
+    "description": "The serving authority confirmed the file is absent."
+  },
+  "InternalError": {
+    "code": -32603,
+    "description": "The server could not complete the request."
+  },
+  "InvalidPath": {
+    "code": -32004,
+    "description": "The supplied path is invalid."
+  },
+  "NotCommitted": {
+    "code": -32021,
+    "description": "The replicated mutation did not commit."
+  },
+  "OffsetOutOfRange": {
+    "code": -32019,
+    "description": "The stream cursor is below the retention floor."
+  },
+  "OutcomeUnknown": {
+    "code": -32020,
+    "description": "The replicated mutation may have committed. Reconcile before retrying."
+  },
+  "PermissionError": {
+    "code": -32003,
+    "description": "Permission for the requested operation was denied."
+  },
+  "ValidationError": {
+    "code": -32005,
+    "description": "The request failed validation."
+  }
+}

@@ -157,21 +157,6 @@ impl FilePublisher for ReplicatedFiles {
         let path = attributes.path.clone();
         let key = self.0.to_zone_key(&path);
         attributes.path = key.clone();
-        // The disposable schedule probe only runs in an explicitly armed test directory.
-        if (path == "/agents/publish-race" || path == "/agents/partial-race")
-            && std::path::Path::new("hold-revision").is_file()
-        {
-            let gen = self.0.get(&path)?.map_or(0, |m| m.gen);
-            std::fs::write("observed-revision", gen.to_string()).map_err(err)?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
-            while std::path::Path::new("hold-revision").is_file() {
-                if std::time::Instant::now() >= deadline {
-                    return Err(err("test publication gate expired"));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        }
-        super::import_fixture::pause_attribute_race(&path, "body")?;
         let CommandResult::Value(raw) = self.submit(Operation::Publish {
             key,
             stage,
@@ -198,18 +183,7 @@ impl FilePublisher for ReplicatedFiles {
                 .decode_metadata(&receipt.selected)
                 .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?,
         };
-        if path == "/agents/publish-race" && std::path::Path::new("hold-receipt").is_file() {
-            std::fs::write("committed-receipt", published.selected.gen.to_string()).map_err(err)?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while std::path::Path::new("hold-receipt").is_file() {
-                if std::time::Instant::now() >= deadline {
-                    return Err(MetaStoreError::OutcomeUnknown(
-                        "test receipt gate expired".into(),
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        }
+
         Ok(published)
     }
 }

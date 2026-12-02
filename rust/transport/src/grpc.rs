@@ -26,6 +26,7 @@ use tokio::sync::oneshot;
 use tonic::{transport::Server, Request, Response, Status};
 
 use crate::TlsConfig;
+pub use contracts::RpcErrorCode;
 use kernel::hal::object_store_provider::{get_provider, ObjectStoreProviderArgs};
 use kernel::kernel::convenience::KernelConvenience;
 use kernel::kernel::syscall::KernelSyscall;
@@ -107,6 +108,7 @@ pub type ForeignCaVerifierSlot =
 
 #[derive(Clone)]
 pub(crate) struct VfsServiceImpl {
+    max_message_bytes: usize,
     pub(crate) kernel: Arc<Kernel>,
     pub(crate) auth: Arc<dyn AuthProvider>,
     runtime_scope: Option<Arc<RuntimeScope>>,
@@ -613,16 +615,15 @@ impl VfsServiceImpl {
     /// Test-only: a service whose data-plane gate is still CLOSED.
     #[cfg(test)]
     pub(crate) fn for_test_gated(kernel: Arc<Kernel>, ready: Arc<DataPlaneReady>) -> Self {
-        Self {
+        build_vfs_service(
             kernel,
-            auth: Arc::new(crate::auth::NoAuth),
-            runtime_scope: None,
-            foreign_ca_verifier: Arc::new(std::sync::OnceLock::new()),
+            Arc::new(crate::auth::NoAuth),
+            Default::default(),
             ready,
-            server_started_at: Instant::now(),
-            server_version: Arc::from("test"),
-            started_secs: Arc::new(AtomicU64::new(0)),
-        }
+            "test",
+            contracts::MAX_GRPC_MESSAGE_BYTES,
+            None,
+        )
     }
 }
 
@@ -1741,8 +1742,11 @@ impl NexusVfsService for VfsServiceImpl {
         // `authenticate` above now holds EVERY request until the data plane is
         // open, and a gate is only opened by a boot that has already enlisted
         // its services — so by the time dispatch runs, "not found" means it.
-        run_blocking(move || crate::call_dispatch::dispatch(&kernel, &ctx, &method, &payload))
-            .await?
+        let limit = self.max_message_bytes;
+        run_blocking(move || {
+            crate::call_dispatch::dispatch_with_limit(&kernel, &ctx, &method, &payload, limit)
+        })
+        .await?
     }
 }
 
@@ -1837,6 +1841,7 @@ pub fn build_vfs_routes(
             foreign_ca_verifier,
             ready,
             server_version,
+            max_message_bytes,
             None,
         ),
         max_message_bytes,
@@ -1860,6 +1865,7 @@ pub fn build_user_runtime_routes(
             foreign_ca_verifier,
             ready,
             server_version,
+            max_message_bytes,
             Some(Arc::new(scope)),
         ),
         max_message_bytes,
@@ -1882,6 +1888,7 @@ pub fn build_runtime_gateway_routes(
         foreign_ca_verifier,
         ready,
         server_version,
+        max_message_bytes,
         None,
     );
     vfs_routes(
@@ -1900,9 +1907,11 @@ pub(crate) fn build_vfs_service(
     foreign_ca_verifier: ForeignCaVerifierSlot,
     ready: Arc<DataPlaneReady>,
     server_version: &str,
+    max_message_bytes: usize,
     runtime_scope: Option<Arc<RuntimeScope>>,
 ) -> VfsServiceImpl {
     VfsServiceImpl {
+        max_message_bytes,
         kernel,
         auth,
         runtime_scope,
@@ -1940,30 +1949,6 @@ pub(crate) fn stat_status(error: KernelError) -> Status {
         KernelError::InvalidPath(msg) => Status::invalid_argument(msg),
         other => Status::internal(other.to_string()),
     }
-}
-
-/// Wire error codes returned in typed VFS RPC error payloads.
-#[derive(Copy, Clone)]
-pub enum RpcErrorCode {
-    InvalidPath = -32004,
-    PermissionError = -32003,
-    AccessDenied = -32018,
-    FileNotFound = contracts::constants::RPC_FILE_NOT_FOUND as isize,
-    ValidationError = -32005,
-    Conflict = -32006,
-    /// Stream read below the retention floor (Kafka OffsetOutOfRange): the
-    /// requested offset was trimmed. Distinct from `InternalError` so a reader
-    /// can catch it and reset to the stream's `earliest_offset`.
-    OffsetOutOfRange = -32019,
-    /// A replicated write was sent and no answer came back: it may have
-    /// committed. A client that must not duplicate it reads the state back
-    /// instead of retrying.
-    OutcomeUnknown = -32020,
-    /// A replicated append was refused: nothing was appended, so a retry is
-    /// safe. Distinct from `OutcomeUnknown` so a client can tell the two apart
-    /// without parsing the message.
-    NotCommitted = -32021,
-    InternalError = -32603,
 }
 
 /// The wire code for a kernel error. The text always comes from the error's

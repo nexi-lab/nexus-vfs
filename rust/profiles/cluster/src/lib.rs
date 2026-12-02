@@ -39,6 +39,7 @@ pub use authorization::CurrentResourceGrants;
 mod csr_cli;
 mod doctor;
 mod federation_mounts;
+mod enrollment_handoff;
 #[cfg(feature = "experimental-managed-agent-csr")]
 mod managed_csr;
 #[cfg(feature = "experimental-managed-agent-csr")]
@@ -1080,6 +1081,8 @@ enum Cmd {
     /// fingerprint, records its hash where `--accept-enrollments` reads it, and
     /// prints the token to stdout. k3s/kubeadm model.
     EnrollToken {},
+    /// Approve one historical Agent enrollment for a certified destination Node.
+    EndorseEnrollmentHandoff(enrollment_handoff::issuer::Approval),
     /// PRE-provision this node's mTLS cert from a founder using a join token.
     ///
     /// Usually unnecessary: passing `--token` (+ `--peers`) to the daemon
@@ -1429,6 +1432,9 @@ where
                     target,
                 }) => run_remove_voter(&peer_addr, &zone_id, target).await,
                 Some(Cmd::EnrollToken {}) => run_enroll_token(&args.common),
+                Some(Cmd::EndorseEnrollmentHandoff(approval)) => {
+                    approval.run(&args.common.data_dir, std::io::stdin().lock())
+                }
                 Some(Cmd::RenewCertificate {}) => run_renew_certificate(&args.common).await,
                 Some(Cmd::Enroll { peer_addr, token }) => {
                     // `join_cluster_and_provision_tls` spins its own runtime and
@@ -3965,7 +3971,6 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                             continue;
                         }
                         ready_for_loop.mark_ready();
-                        nexus_raft::zone_meta_store::import_fixture::start(zm_for_loop.clone());
                         tracing::info!(
                             "VFS data plane ready — kernel wired and declared topology applied, \
                              serving client requests"
@@ -6347,6 +6352,14 @@ async fn mint_agent_via_founder(
         }
     })
     .await?;
+    nexus_raft::transport::AgentCredential::verify_issued_material(
+        subject_id,
+        &tls.ca_pem,
+        &result.ca_pem,
+        &result.agent_cert_pem,
+        &result.agent_key_pem,
+    )
+    .map_err(CaHolderError::Refused)?;
     let out_dir = write_agent_bundle(
         &common.data_dir,
         subject_id,

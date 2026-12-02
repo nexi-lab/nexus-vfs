@@ -17,6 +17,9 @@ jobs:
     name: Native functional suites / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -259,10 +262,9 @@ jobs:
   test:
     name: cargo test
     runs-on: ubuntu-22.04
-    # A core change can require a ~12-minute cold build before the real
-    # multi-daemon journeys run. Keep their own deadlines and allow the full
-    # suite to finish instead of canceling passing tests at the job boundary.
-    timeout-minutes: 35
+    # A cold workspace build can take 15 minutes before the native tests
+    # and doctests run. Allow time for both stages and runner cleanup.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1

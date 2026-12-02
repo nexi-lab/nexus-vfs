@@ -69,6 +69,8 @@ pub(crate) use state_machine::file_versions;
 #[cfg(feature = "grpc")]
 pub use state_machine::MountApplyEvent;
 pub use state_machine::MountDecl;
+#[cfg(feature = "grpc")]
+pub(crate) use state_machine::MountUpdate;
 pub use state_machine::{
     AppliedEntry, ApplyObserver, Command, CommandResult, FullStateMachine, GuardedRecordMutation,
     HolderInfo, LockAcquireResult, LockEntry, LockInfo, LockState, ReplicaControlActivation,

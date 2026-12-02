@@ -1830,7 +1830,7 @@ fn ec_compact_floor(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::raft::{FullStateMachine, RaftConfig, RaftStorage, ReplicationLog, ZoneConsensus};
     use crate::storage::RedbStore;
@@ -1872,6 +1872,55 @@ mod tests {
             RaftClientPool::new(),
         );
         (directory, handle, transport)
+    }
+
+    /// Drive the sender's ordinary dispatcher and require both control RPCs
+    /// to complete before allowing any more snapshot bytes onto the wire.
+    pub(in crate::transport) async fn send_controls_while_snapshot_is_held(
+        zone: &str,
+        peer: NodeAddress,
+        snapshot: Message,
+        controls: [Message; 2],
+        held: tokio::sync::oneshot::Receiver<()>,
+        resume: tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (_directory, _handle, mut transport) = membership_fixture(ConfState {
+            voters: vec![1],
+            learners: vec![peer.id],
+            ..Default::default()
+        });
+        transport.zone_id = zone.to_owned();
+        transport.peers.write().unwrap().observe(peer.id, peer);
+        transport.send_messages_fire_and_forget(vec![snapshot]);
+        let budget = Duration::from_secs(10);
+        tokio::time::timeout(budget, held)
+            .await
+            .expect("snapshot bytes reach the link")
+            .unwrap();
+        for message in controls {
+            let expected = Payload::of(&message);
+            transport.send_messages_fire_and_forget(vec![message]);
+            let report = tokio::time::timeout(budget, transport.report_rx.recv())
+                .await
+                .expect("control RPC completed while the snapshot socket was held")
+                .expect("transport report");
+            assert_eq!(report.payload, expected);
+            assert!(
+                matches!(report.outcome, Some(Ok(()))),
+                "{:?}",
+                report.outcome
+            );
+        }
+        assert!(transport.snapshot_transfers.next_outcome().is_none());
+        resume.send(()).expect("snapshot connection still held");
+        let report =
+            crate::transport::snapshot_transfer::tests::outcome(&mut transport.snapshot_transfers)
+                .await;
+        assert!(
+            matches!(report.outcome, Some(Ok(()))),
+            "{:?}",
+            report.outcome
+        );
     }
 
     fn recipients(transport: &TransportLoop<FullStateMachine>) -> Vec<u64> {
