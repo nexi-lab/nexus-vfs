@@ -961,52 +961,27 @@ impl NexusVfsService for VfsServiceImpl {
             return Ok(Response::new(error_readdir(status)));
         }
         let zone_id = ctx.zone_id.as_str();
-        // `is_admin` comes from the auth-resolved context, never the
-        // request — clients can't spoof admin reads of `/__sys__/zones/`.
-        //
-        // `from_peer`: when set, this request is a fan-out from a peer
-        // whose local `sys_readdir` came up empty.  Route to
-        // `sys_readdir_peer_dispatch` (allow_fanout=false) so we run
-        // only our local scan and do NOT re-dispatch — prevents
-        // ping-pong loops in 3+ node topologies where every hop's
-        // local search misses.
-        let entries = if req.from_peer {
-            // Peer fan-out probe: a pure local scan. An empty result means "I
-            // don't have it" — a valid answer that lets the fanning-out peer
-            // move on — NOT NotFound, so this arm never errors. Single-level
-            // by construction: `recursive`/`limit` are a direct-client feature
-            // (a recursive peer result would be mis-rebased one level per hop),
-            // so they are intentionally NOT forwarded here.
+        let scan = if req.from_peer {
+            // A peer probes this node's local namespace one level at a time.
             self.kernel
                 .sys_readdir_peer_dispatch(&req.path, zone_id, ctx.is_admin)
         } else {
-            // Direct client: existence-aware. `sys_readdir_checked` distinguishes
-            // an empty directory (Ok) from a path that does not exist
-            // (Err(FileNotFound)) / is not a directory (Err(InvalidPath)) via
-            // `sys_stat`, so readdir stops silently reporting "" for a missing
-            // path (the RPC now matches the C-ABI's documented NotFound contract).
-            //
-            // `recursive` / `limit`: a remote client gets the same one-call
-            // whole-subtree scan an in-process co-hosted agent gets via
-            // `KernelSyscall::sys_readdir` — the round-trip collapse that keeps
-            // a client's glob/grep off tree-walking. `limit == 0` is unbounded.
             let opts = kernel::kernel::syscall::ReaddirOpts {
                 recursive: req.recursive,
                 // Apply the cap after authorization so hidden names cannot fill a page.
                 limit: None,
             };
-            match self
-                .kernel
+            self.kernel
                 .sys_readdir_checked(&req.path, zone_id, ctx.is_admin, opts)
-            {
-                Ok(e) => e,
-                Err(err) => {
-                    return Ok(Response::new(ReaddirResponse {
-                        entries: Vec::new(),
-                        is_error: true,
-                        error_payload: encode_kernel_error(&err),
-                    }));
-                }
+        };
+        let entries = match scan {
+            Ok(entries) => entries,
+            Err(err) => {
+                return Ok(Response::new(ReaddirResponse {
+                    entries: Vec::new(),
+                    is_error: true,
+                    error_payload: encode_kernel_error(&err),
+                }))
             }
         };
         let mut mapped = Vec::new();
@@ -3750,6 +3725,48 @@ pub(crate) mod tests {
             .expect("rpc ok")
             .into_inner();
         assert!(notdir.is_error, "readdir of a file must error");
+    }
+
+    #[tokio::test]
+    async fn directory_probes_preserve_local_misses_and_authority_errors() {
+        use kernel::meta_store::MetaStoreError;
+        use kernel::vfs_router::MountNamespace;
+
+        let kernel = Arc::new(kernel_with_mem_backend());
+        let svc = VfsServiceImpl::for_test(kernel.clone());
+        let request = |from_peer| {
+            tonic::Request::new(ReaddirRequest {
+                path: "/new-directory".into(),
+                auth_token: "test-key".into(),
+                from_peer,
+                ..Default::default()
+            })
+        };
+        let miss = svc.readdir(request(true)).await.unwrap().into_inner();
+        assert!(miss.entries.is_empty() && !miss.is_error);
+        let namespace = MountNamespace::new(
+            Default::default(),
+            Box::new(|_, _| {
+                Err(MetaStoreError::Unavailable(
+                    "directory authority offline".into(),
+                ))
+            }),
+            Box::new(|_, _, _| unreachable!()),
+        );
+        assert!(kernel
+            .vfs_router_arc()
+            .mount_namespace
+            .set(Arc::new(namespace))
+            .is_ok());
+        for from_peer in [false, true] {
+            let response = svc.readdir(request(from_peer)).await.unwrap().into_inner();
+            assert!(response.is_error && response.entries.is_empty());
+            let error: serde_json::Value = serde_json::from_slice(&response.error_payload).unwrap();
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("directory authority offline"));
+        }
     }
 
     #[tokio::test]

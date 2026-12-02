@@ -531,6 +531,10 @@ impl FileView {
         super::has_metadata_children_in(&self.txn, &self.metadata, path)
     }
 
+    pub(crate) fn list_metadata(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        FullStateMachine::list_metadata_in(&self.txn, &self.metadata, prefix)
+    }
+
     pub(crate) fn metadata(&self, path: &str) -> Result<Option<Vec<u8>>> {
         let rows = self
             .txn

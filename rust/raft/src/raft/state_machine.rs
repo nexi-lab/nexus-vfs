@@ -1639,16 +1639,28 @@ impl FullStateMachine {
 
     /// List all metadata with prefix.
     pub fn list_metadata(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        let txn = self
+            .metadata
+            .raw_db()
+            .begin_read()
+            .map_err(|e| super::RaftError::Storage(e.to_string()))?;
+        Self::list_metadata_in(&txn, self.metadata.name(), prefix)
+    }
+
+    fn list_metadata_in(
+        txn: &redb::ReadTransaction,
+        table: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
         let mut result = Vec::new();
-        for item in self.metadata.scan_prefix(prefix.as_bytes()) {
-            let (key, value) = item?;
-            if let Ok(path) = String::from_utf8(key) {
-                // Skip internal keys
+        RedbTree::for_each_prefix_in(txn, table, prefix.as_bytes(), |key, value| {
+            if let Ok(path) = std::str::from_utf8(key) {
                 if !path.starts_with("__") {
-                    result.push((path, value));
+                    result.push((path.to_owned(), value.to_vec()));
                 }
             }
-        }
+            Ok(true)
+        })?;
         Ok(result)
     }
 

@@ -85,6 +85,14 @@ impl FileReadView for PublishedView {
             .transpose()
     }
 
+    fn list(&self, prefix: &str) -> Result<Vec<FileMetadata>, MetaStoreError> {
+        let rows = self
+            .view
+            .list_metadata(&self.mount.to_zone_key(prefix))
+            .map_err(err)?;
+        self.mount.decode_listing(rows)
+    }
+
     fn is_implicit_directory(&self, path: &str) -> Result<bool, MetaStoreError> {
         self.view
             .has_children(&self.mount.to_zone_key(path))
