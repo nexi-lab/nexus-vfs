@@ -67,6 +67,11 @@ A second visible alias of the same installation uses the same observer.
 Retiring the installation stops its worker. An external file whose stat fails
 can be rediscovered on a later scan. A successful stat can report an empty file.
 
+The applied namespace stops at a native driver. A declaration hidden beneath
+that disk can remain in the zone's stored metadata. The disk walk skips its
+subtree. A request to install another visible mount inside this native
+filesystem receives an error before writing a hidden declaration.
+
 ### 3.2 Triggers
 
 **Trigger 1: Initial walk (correctness on mount)**
