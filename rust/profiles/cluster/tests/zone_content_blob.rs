@@ -103,11 +103,7 @@ async fn scoped_blob_rpc_cannot_use_a_known_hash_or_forged_pointer_to_read_other
         .write_content(global_bytes, "", &boot, 0)
         .unwrap()
         .content_id;
-    let legacy = Arc::new(KernelBlobFetcher::new(
-        kernel.clone(),
-        kernel.vfs_router_arc(),
-        kernel.content_id_lookup_fn("root"),
-    ));
+    let legacy = Arc::new(KernelBlobFetcher::new(kernel.clone()));
     let fetcher = Arc::new(ZoneContentBlobFetcher::new(legacy));
     let stores = ZoneCasLocalStores::open(&root.path().join("zone-content")).unwrap();
     let mut namespaces = Vec::new();
