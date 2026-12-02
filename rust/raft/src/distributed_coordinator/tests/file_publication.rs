@@ -287,6 +287,20 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
             .unwrap()
             .hit
     );
+    let list = survivor
+        .sys_readdir_checked("/left", "root", true, Default::default())
+        .unwrap();
+    assert_eq!(list, vec![(left.to_owned(), kernel::meta_store::DT_REG)]);
+    assert_eq!(
+        survivor
+            .sys_readdir_peer_dispatch("/left", "root", true)
+            .unwrap(),
+        list
+    );
+    assert!(survivor
+        .sys_readdir_peer_dispatch("/left/absent", "root", true)
+        .unwrap()
+        .is_empty());
     let peer = 3 - leader;
     let fresh = mount_kernel(&nodes[peer], &addresses[peer], None);
     assert_eq!(read(&fresh, left), first);
@@ -329,6 +343,16 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     )
     .is_err());
     let minority = mount_kernel(&nodes[leader], &addresses[leader], None);
+    assert!(matches!(
+        minority.sys_readdir_checked("/left", "root", true, Default::default()),
+        Err(kernel::kernel::KernelError::MetadataVisibility(_)
+            | kernel::kernel::KernelError::WouldBlock(_))
+    ));
+    assert!(matches!(
+        minority.sys_readdir_peer_dispatch("/left", "root", true),
+        Err(kernel::kernel::KernelError::MetadataVisibility(_)
+            | kernel::kernel::KernelError::WouldBlock(_))
+    ));
     let failed_read = minority
         .read(left, &ctx, 0, 0)
         .err()

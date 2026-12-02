@@ -660,12 +660,23 @@ impl RedbTree {
     /// entries in-place without copying key/value bytes. Use for performance-
     /// sensitive operations like compaction where results don't need to outlive
     /// the transaction.
-    pub fn for_each_prefix<F>(&self, prefix: &[u8], mut f: F) -> Result<()>
+    pub fn for_each_prefix<F>(&self, prefix: &[u8], f: F) -> Result<()>
     where
         F: FnMut(&[u8], &[u8]) -> Result<bool>,
     {
-        let read_txn = self.db.begin_read()?;
-        let table = match read_txn.open_table(self.table_def()) {
+        Self::for_each_prefix_in(&self.db.begin_read()?, self.name(), prefix, f)
+    }
+
+    pub(crate) fn for_each_prefix_in<F>(
+        txn: &redb::ReadTransaction,
+        name: &str,
+        prefix: &[u8],
+        mut f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], &[u8]) -> Result<bool>,
+    {
+        let table = match txn.open_table(TableDefinition::<&[u8], &[u8]>::new(name)) {
             Ok(t) => t,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
             Err(e) => return Err(e.into()),

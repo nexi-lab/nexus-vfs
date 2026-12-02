@@ -465,6 +465,16 @@ impl ZoneMetaStore {
         .map_err(|error| MetaStoreError::IOError(format!("ZoneMetaStore.get({path}): {error}")))
     }
 
+    fn decode_listing(
+        &self,
+        entries: Vec<(String, Vec<u8>)>,
+    ) -> Result<Vec<KernelFileMetadata>, MetaStoreError> {
+        entries
+            .into_iter()
+            .map(|(_, bytes)| self.decode_metadata(&bytes))
+            .collect()
+    }
+
     fn decode_metadata(&self, bytes: &[u8]) -> Result<KernelFileMetadata, MetaStoreError> {
         let mut metadata = proto_to_kernel(bytes)?;
         metadata.path = self.to_global_path(&metadata.path);
@@ -851,20 +861,12 @@ impl MetaStore for ZoneMetaStore {
 
     fn list(&self, prefix: &str) -> Result<Vec<KernelFileMetadata>, MetaStoreError> {
         self.own_writes_visible("list", prefix)?;
-        let zone_prefix = self.to_zone_key(prefix);
-        let key = zone_prefix.clone();
+        let key = self.to_zone_key(prefix);
         let node = self.node()?;
         let fut = node.with_state_machine(move |sm: &FullStateMachine| sm.list_metadata(&key));
         let entries = bridge_block_on(&self.runtime, fut)
             .map_err(|e| MetaStoreError::IOError(format!("ZoneMetaStore.list({prefix}): {e}")))?;
-        let mut out: Vec<KernelFileMetadata> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let (_k, bytes): (String, Vec<u8>) = entry;
-            let mut kmeta = proto_to_kernel(&bytes)?;
-            kmeta.path = self.to_global_path(&kmeta.path);
-            out.push(kmeta);
-        }
-        Ok(out)
+        self.decode_listing(entries)
     }
 
     fn exists(&self, path: &str) -> Result<bool, MetaStoreError> {

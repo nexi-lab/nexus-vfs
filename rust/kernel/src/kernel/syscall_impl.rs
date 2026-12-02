@@ -37,6 +37,7 @@ fn read_metadata(
 }
 
 use super::file_mount::{file_publisher, open_read_view, BatchFileViews};
+use super::readdir::DirectoryScan;
 use crate::abc::object_store::FileReadView;
 use crate::core::vfs_router::RouteResult;
 
@@ -3634,47 +3635,15 @@ impl Kernel {
         results.into_iter().map(|o| o.unwrap()).collect()
     }
 
-    /// List immediate children of a directory path via the routed metastore.
-    ///
-    /// When `is_admin` is false and `zone_id` is not ROOT_ZONE_ID, entries
-    /// are filtered to only include those belonging to the caller's zone or
-    /// the root zone (global namespace).
-    ///
-    /// Returns Vec of (child_path, entry_type) tuples.
-    /// Peer-dispatch entry for the `NexusVFSService.Readdir` handler when
-    /// `ReaddirRequest.from_peer` is set (a federation dispatch from
-    /// another node — see `via_federation_readdir` / `peer_list_dir`).
-    ///
-    /// Behaviourally identical to [`Self::sys_readdir`]. It was a
-    /// distinct variant only to disable the `peer_list_dir` readdir
-    /// fan-out and break ping-pong; that fan-out was removed with the
-    /// metadata-sync cutover (metastore is now authoritative for
-    /// cross-node existence, so a backed node never needs to probe
-    /// peers on readdir), leaving this as a named alias the gRPC handler
-    /// keeps calling to document "this readdir is serving a peer".
-    /// Serving a peer's readdir still runs the on-access seed in
-    /// `sys_readdir`, so a peer that lists us discovers-and-materialises
-    /// our out-of-band content into the replicated metastore in one hop.
-    ///
-    /// Single-level by construction: a federation fan-out (`from_peer`)
-    /// rebases exactly one directory level per hop in
-    /// `via_federation_readdir`, so recursive/limit — a direct-client
-    /// `ReaddirOpts` feature — has no valid meaning on this path and is
-    /// deliberately not plumbed through (a recursive peer result would be
-    /// mis-rebased). Cross-mount recursive descent is a separate axis (see
-    /// [`crate::kernel::syscall::ReaddirOpts`]).
+    /// Serve a peer's one-level lookup from this node. A completed local scan
+    /// may return no entries. An unavailable directory authority returns its error.
     pub fn sys_readdir_peer_dispatch(
         &self,
         parent_path: &str,
         zone_id: &str,
         is_admin: bool,
-    ) -> Vec<(String, u8)> {
-        self.sys_readdir(
-            parent_path,
-            zone_id,
-            is_admin,
-            crate::kernel::syscall::ReaddirOpts::default(),
-        )
+    ) -> Result<Vec<(String, u8)>, KernelError> {
+        self.try_directory_entries(parent_path, zone_id, is_admin, DirectoryScan::Peer)
     }
 
     pub fn sys_readdir(
@@ -3684,7 +3653,7 @@ impl Kernel {
         is_admin: bool,
         opts: crate::kernel::syscall::ReaddirOpts,
     ) -> Vec<(String, u8)> {
-        self.directory_entries(path, zone, is_admin, opts, &mut None)
+        self.directory_entries(path, zone, is_admin, DirectoryScan::Client(opts), &mut None)
     }
 
     /// Existence-aware directory listing — the POSIX-correct composition of
@@ -3720,11 +3689,12 @@ impl Kernel {
         is_admin: bool,
         opts: crate::kernel::syscall::ReaddirOpts,
     ) -> Result<Vec<(String, u8)>, KernelError> {
-        let mut error = None;
-        let entries = self.directory_entries(parent_path, zone_id, is_admin, opts, &mut error);
-        if let Some(error) = error {
-            return Err(error);
-        }
+        let entries = self.try_directory_entries(
+            parent_path,
+            zone_id,
+            is_admin,
+            DirectoryScan::Client(opts),
+        )?;
         if entries.is_empty() {
             // Empty enumeration is ambiguous — resolve existence via the one
             // authority. Only reached on an empty result, so the common

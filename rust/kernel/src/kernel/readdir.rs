@@ -27,6 +27,21 @@ fn record_error(slot: &mut Option<KernelError>, error: KernelError) {
     slot.get_or_insert(error);
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DirectoryScan {
+    Client(ReaddirOpts),
+    Peer,
+}
+
+impl DirectoryScan {
+    fn options(self) -> ReaddirOpts {
+        match self {
+            Self::Client(opts) => opts,
+            Self::Peer => ReaddirOpts::default(),
+        }
+    }
+}
+
 type Source = (bool, String, String);
 enum Step {
     Scan(String),
@@ -82,11 +97,12 @@ impl Kernel {
         &self,
         route: &crate::vfs_router::RouteResult,
         scan_root: &str,
-        recursive: bool,
+        scan: DirectoryScan,
         seen: &mut Entries,
         native: &BTreeSet<String>,
         error: &mut Option<KernelError>,
     ) -> BTreeSet<String> {
+        let recursive = scan.options().recursive;
         let global_prefix = if scan_root == contracts::VFS_ROOT {
             contracts::VFS_ROOT.to_string()
         } else {
@@ -107,7 +123,18 @@ impl Kernel {
                     .cloned(),
             );
         }
-        let rows = self.with_metastore_route(route, |ms| ms.list(&global_prefix));
+        let view = match super::file_mount::open_read_view(route) {
+            Ok(view) => view,
+            Err(e) => {
+                record_error(error, e);
+                return BTreeSet::new();
+            }
+        };
+        let native_route = view.is_none().then_some(route);
+        let rows = match &view {
+            Some(view) => Some(view.list(&global_prefix)),
+            None => self.with_metastore_route(route, |ms| ms.list(&global_prefix)),
+        };
         let rows = match rows {
             Some(Err(e)) => {
                 record_error(
@@ -134,8 +161,8 @@ impl Kernel {
             }
             let parent_depth = global_prefix.matches('/').count();
             let local_address = self.self_address.read().clone();
-            let has_local_references = route
-                .namespace_backend()
+            let has_local_references = native_route
+                .and_then(|r| r.namespace_backend())
                 .and_then(|backend| backend.resolve_physical_path(""))
                 .is_some();
             // Directories that exist because something below them does — see
@@ -206,8 +233,8 @@ impl Kernel {
         }
 
         // List external names immediately and seed missing rows on opted-in mounts.
-        if let Some((backend, backend_entries)) = route
-            .namespace_backend()
+        if let Some((backend, backend_entries)) = native_route
+            .and_then(|r| r.namespace_backend())
             .and_then(|backend| Some((backend, backend.list_dir(&route.backend_path).ok()?)))
         {
             let armed = route.observer.is_armed();
@@ -233,7 +260,10 @@ impl Kernel {
                     let _ = route.observer.observe(backend, &backend_rel, is_dir);
                 }
             }
-        } else if let Some(entries) = route.via_federation_readdir(self, scan_root) {
+        } else if let Some(entries) = native_route
+            .filter(|_| matches!(scan, DirectoryScan::Client(_)))
+            .and_then(|r| r.via_federation_readdir(self, scan_root))
+        {
             // Federation peer dispatch: no local backend for this
             // mount, but the routing entry's `target_zone_id` says the
             // SSOT lives on a peer.  `via_federation_readdir` returns
@@ -275,14 +305,27 @@ impl Kernel {
         nearest
     }
 
+    pub(super) fn try_directory_entries(
+        &self,
+        path: &str,
+        zone: &str,
+        is_admin: bool,
+        scan: DirectoryScan,
+    ) -> Result<Vec<(String, u8)>, KernelError> {
+        let mut error = None;
+        let entries = self.directory_entries(path, zone, is_admin, scan, &mut error);
+        error.map_or(Ok(entries), Err)
+    }
+
     pub(super) fn directory_entries(
         &self,
         path: &str,
         zone: &str,
         is_admin: bool,
-        opts: ReaddirOpts,
+        scan: DirectoryScan,
         error: &mut Option<KernelError>,
     ) -> Vec<(String, u8)> {
+        let opts = scan.options();
         if let Err(e) = validate_path_fast(path) {
             record_error(error, e);
             return Vec::new();
@@ -340,14 +383,8 @@ impl Kernel {
                 }
                 pending.push(Step::Leave(id));
             }
-            let children = self.scan_mount_into(
-                &route,
-                &surface,
-                opts.recursive,
-                &mut result,
-                &native,
-                error,
-            );
+            let children =
+                self.scan_mount_into(&route, &surface, scan, &mut result, &native, error);
             pending.extend(children.into_iter().rev().map(Step::Scan));
         }
         result
