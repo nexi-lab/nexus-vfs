@@ -361,6 +361,9 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
                 "/shared/implicit".into(),
                 "/shared/missing".into(),
                 marker.into(),
+                resized.into(),
+                removed.into(),
+                resized.into(),
             ],
             "root",
         )
@@ -368,6 +371,9 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     assert!(rows[0].as_ref().unwrap().is_directory);
     assert!(rows[1].is_none());
     assert_eq!(rows[2].as_ref().unwrap().size, 41);
+    assert_eq!(rows[3].as_ref().unwrap().size, 27);
+    assert!(rows[4].is_none());
+    assert_eq!(rows[5].as_ref().unwrap().size, 27);
     let healed = learner.replication();
     assert_eq!(
         healed.replica_behind_total,

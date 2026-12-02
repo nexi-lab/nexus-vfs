@@ -386,6 +386,15 @@ impl ZoneMetaStore {
             .unwrap_or_else(|| zone_key.to_string())
     }
 
+    fn image_clock(&self, node: &ZoneConsensus<FullStateMachine>) -> &std::sync::atomic::AtomicU64 {
+        self.metadata_image.get_or_init(|| {
+            bridge_block_on(
+                &self.runtime,
+                node.with_state_machine(FullStateMachine::metadata_image_clock),
+            )
+        })
+    }
+
     fn read_metadata_image(&self, path: &str) -> Result<Option<Vec<u8>>, MetaStoreError> {
         let key = self.to_zone_key(path);
         bridge_block_on(
@@ -615,18 +624,44 @@ impl MetaStore for ZoneMetaStore {
         // Before the cache: a row cached before this node's own write may
         // still be there until the replica applies the write and evicts it.
         let node = self.own_writes_visible("get", path)?;
-        let image = self.metadata_image.get_or_init(|| {
-            bridge_block_on(
-                &self.runtime,
-                node.with_state_machine(FullStateMachine::metadata_image_clock),
-            )
-        });
+        let image = self.image_clock(node);
         self.cache.get_or_load(path, image, || {
             self.read_metadata_image(path)?
                 .as_deref()
                 .map(|bytes| self.decode_metadata(bytes))
                 .transpose()
         })
+    }
+
+    fn get_batch(
+        &self,
+        paths: &[String],
+    ) -> Result<Vec<Option<KernelFileMetadata>>, MetaStoreError> {
+        match paths {
+            [] => return Ok(Vec::new()),
+            [path] => return self.get(path).map(|row| vec![row]),
+            _ => {}
+        }
+        let node = self.own_writes_visible("get_batch", &paths[0])?;
+        self.cache
+            .get_batch_or_load(paths, self.image_clock(node), || {
+                let keys = paths
+                    .iter()
+                    .map(|path| self.to_zone_key(path))
+                    .collect::<Vec<_>>();
+                let rows = bridge_block_on(
+                    &self.runtime,
+                    node.with_state_machine(|state| state.metadata_values(&keys)),
+                )
+                .map_err(|e| MetaStoreError::IOError(format!("ZoneMetaStore.get_batch: {e}")))?;
+                rows.iter()
+                    .map(|row| {
+                        row.as_deref()
+                            .map(|bytes| self.decode_metadata(bytes))
+                            .transpose()
+                    })
+                    .collect()
+            })
     }
 
     fn put(&self, path: &str, mut metadata: KernelFileMetadata) -> Result<(), MetaStoreError> {
