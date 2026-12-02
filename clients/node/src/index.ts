@@ -440,6 +440,7 @@ function zoneApiConstructor(): grpc.ServiceClientConstructor {
 
 /** Local visibility of a metadata step. Indices are decimal u64 strings. */
 export type MetadataVisibility =
+  | { reason: 'ReadBarrierTimeout' }
   | { reason: 'ReplicaBehind'; required_index: string; applied_index: string }
   | { reason: 'CommittedNotVisible'; committed_index?: string; applied_index: string }
 
@@ -460,6 +461,7 @@ function visibilityFrom(value: unknown): MetadataVisibility | undefined {
   const { reason, applied_index, required_index, committed_index } = value as Record<string, unknown>
   const isIndex = (n: unknown): n is string => typeof n === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(n)
     && (n.length < 20 || n <= '18446744073709551615')
+  if (reason === 'ReadBarrierTimeout') return { reason }
   if (!isIndex(applied_index)) return undefined
   if (reason === 'ReplicaBehind' && isIndex(required_index)) return { reason, required_index, applied_index }
   if (reason === 'CommittedNotVisible') {
