@@ -20,6 +20,8 @@ mod drivers;
 mod namespace;
 mod projection;
 mod scopes;
+use crate::core::metadata_sync::MountObserver;
+pub use crate::core::metadata_sync::MountObserverRef;
 pub use namespace::{MountDeclarations, MountNamespace, ZoneImage};
 pub use projection::MountProjection;
 pub(crate) use scopes::MountScan;
@@ -79,6 +81,7 @@ fn canonicalize_into(buf: &mut CanonKey, path: &str, zone_id: &str) {
 /// `install_metastore`, and that crate keeps its own `Arc` reference to
 /// the underlying state machine. Shared ownership is required.
 pub struct MountEntry {
+    observer: MountObserver,
     pub backend_role: BackendRole,
     /// Storage backend (CAS local, S3, OpenAI, gRPC remote, …).
     /// `None` means "no Rust backend available" — sys_read/sys_write fall
@@ -129,6 +132,11 @@ pub struct MountEntry {
 }
 
 impl MountEntry {
+    /// A routed observer belongs to one physical and metadata storage pair.
+    pub(crate) fn retire_observer(&mut self) {
+        self.observer = MountObserver::default();
+    }
+
     fn is_local_binding(&self) -> bool {
         self.backend_role == BackendRole::MountedFilesystem
             && (self.target_zone_id.is_none() || self.backend.is_some())
@@ -139,6 +147,7 @@ impl MountEntry {
     pub fn new(backend: Option<Arc<dyn ObjectStore>>) -> Self {
         let is_cas = backend.as_ref().is_some_and(|b| b.as_cas().is_some());
         Self {
+            observer: MountObserver::default(),
             backend_role: BackendRole::MountedFilesystem,
             backend,
             metastore: None,
@@ -187,6 +196,8 @@ impl MountEntry {
 /// re-canonicalizing.
 #[derive(Clone)]
 pub struct RouteResult {
+    /// Local observation authority for this filesystem installation.
+    pub observer: MountObserverRef,
     /// Zone-relative key when a native filesystem has a distinct disk-relative path.
     pub driver_zone_path: Option<String>,
     pub backend_role: BackendRole,
@@ -658,7 +669,15 @@ impl VFSRouter {
     pub fn install_metastore(&self, canonical_key: &str, metastore: Arc<dyn MetaStore>) {
         match self.entries.entry(canonical_key.to_string()) {
             Entry::Occupied(mut occ) => {
-                occ.get_mut().metastore = Some(metastore);
+                let entry = occ.get_mut();
+                if !entry
+                    .metastore
+                    .as_ref()
+                    .is_some_and(|store| Arc::ptr_eq(store, &metastore))
+                {
+                    entry.retire_observer();
+                }
+                entry.metastore = Some(metastore);
             }
             Entry::Vacant(vac) => {
                 let mut entry = MountEntry::new(None);
@@ -807,6 +826,13 @@ impl VFSRouter {
         for mut entry in self.entries.iter_mut() {
             if should_rebind(entry.value()) {
                 let registered = self.registered(&entry);
+                if !entry
+                    .backend
+                    .as_ref()
+                    .is_some_and(|old| Arc::ptr_eq(old, new_backend))
+                {
+                    entry.retire_observer();
+                }
                 entry.backend = Some(Arc::clone(new_backend));
                 if self.registered(&entry) != registered {
                     self.binding_changed();
@@ -992,6 +1018,7 @@ impl VFSRouter {
                 let backend_path = zone_relative_path(path, &surface, Some(&target.subtree));
                 let metastore = (ns.open_store)(&target.zone, &surface, &target.subtree)?;
                 Ok(Some(RouteResult {
+                    observer: Default::default(),
                     driver_zone_path: None,
                     backend_role: BackendRole::ContentStorage,
                     mount_point,
@@ -1093,9 +1120,16 @@ impl VFSRouter {
                 let backend = entry.backend.as_ref().map(Arc::clone);
                 let target_zone_id = entry.target_zone_id.clone();
                 let backend_role = entry.backend_role;
+                let observer =
+                    if backend_role == BackendRole::MountedFilesystem && backend.is_some() {
+                        entry.observer.reference()
+                    } else {
+                        MountObserverRef::default()
+                    };
                 drop(entry);
 
                 return Some(RouteResult {
+                    observer,
                     driver_zone_path: None,
                     backend_role,
                     mount_point,
@@ -1867,6 +1901,7 @@ mod tests {
         // No backend + no target_zone_id — plain local mount that
         // never wired federation.  Both predicates fail.
         RouteResult {
+            observer: Default::default(),
             driver_zone_path: None,
             backend_role: BackendRole::MountedFilesystem,
             mount_point: "/root".to_string(),
@@ -1884,6 +1919,7 @@ mod tests {
         // No backend + target_zone_id Some — placeholder MountEntry
         // shape installed by `wire_mount_core` on non-SSOT voters.
         RouteResult {
+            observer: Default::default(),
             driver_zone_path: None,
             backend_role: BackendRole::MountedFilesystem,
             mount_point: "/sharedzone".to_string(),

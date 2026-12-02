@@ -158,6 +158,10 @@ impl DriverSite {
             }
         };
         Ok(RouteResult {
+            observer: binding
+                .as_ref()
+                .map(|entry| entry.observer.reference())
+                .unwrap_or_default(),
             driver_zone_path: Some(format!(
                 "/{}",
                 zone_relative_path(path, &self.surface, Some(&self.key))

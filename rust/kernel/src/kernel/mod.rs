@@ -838,7 +838,7 @@ impl Kernel {
         let boot_metastore = crate::core::meta_store::LocalMetaStore::in_memory()
             .expect("failed to initialize kernel boot metadata");
         let k = Self {
-            dlc: crate::dlc::DriverLifecycleCoordinator::new(),
+            dlc: crate::dlc::DriverLifecycleCoordinator,
             vfs_router: Arc::new(VFSRouter::new()),
             trie: Trie::new(),
             lock_manager: Arc::new(LockManager::new()),
@@ -974,19 +974,7 @@ impl Kernel {
         self.self_address.read().clone()
     }
 
-    /// Arm kernel-side metadata sync for a mount whose backend receives
-    /// content out-of-band (see [`crate::core::metadata_sync`]). Looks up
-    /// the mount's backend, spawns the reconcile (synchronous initial
-    /// walk + periodic backstop), and hands the handle to the DLC so it
-    /// drops on unmount. Idempotent — re-arming replaces the prior handle.
-    ///
-    /// Called post-mount by the boot path for the mounts that opt in
-    /// (e.g. a `local-connector` over a host directory). No-op if the
-    /// mount has no local backend (nothing to walk).
-    ///
-    /// Takes `self: &Arc<Kernel>` so the reconcile thread gets a weak
-    /// self-reference (`Arc::downgrade`) to call back through — no ambient
-    /// self-weak slot needed.
+    /// Observe external disk entries through the installed mount's own metadata view.
     pub fn arm_metadata_sync(self: &Arc<Kernel>, mount_point: &str, zone_id: &str) {
         let Some(route) = self.vfs_router.route(mount_point, zone_id) else {
             tracing::warn!(
@@ -996,27 +984,8 @@ impl Kernel {
             );
             return;
         };
-        let Some(backend) = route.backend else {
-            tracing::debug!(
-                target: "kernel::metadata_sync",
-                mount = mount_point,
-                "arm_metadata_sync: mount has no local backend; nothing to sync",
-            );
-            return;
-        };
-        let sink = crate::core::metadata_sync::MetadataSink::new(
-            Arc::downgrade(self),
-            zone_id.to_string(),
-            mount_point.to_string(),
-        );
-        let handle = crate::core::metadata_sync::arm(backend, sink);
-        self.dlc.store_sync_handle(mount_point, zone_id, handle);
-        tracing::info!(
-            target: "kernel::metadata_sync",
-            mount = mount_point,
-            zone = zone_id,
-            "metadata sync armed — metastore kept authoritative for this mount's contents",
-        );
+        let route = self.capture_metastore_route(route);
+        crate::core::metadata_sync::arm(self, route, mount_point);
     }
 
     // ── MetaStore wiring ──────────────────────────────────────────────
@@ -1026,7 +995,13 @@ impl Kernel {
     pub fn set_metastore_path(&self, path: &str) -> Result<(), KernelError> {
         let ms = LocalMetaStore::open(std::path::Path::new(path))
             .map_err(|e| KernelError::IOError(format!("LocalMetaStore: {e:?}")))?;
-        *self.metastore.write() = Some(Arc::new(ms));
+        let mut global = self.metastore.write();
+        for mut entry in self.vfs_router.entries_iter_mut() {
+            if entry.metastore.is_none() {
+                entry.retire_observer();
+            }
+        }
+        *global = Some(Arc::new(ms));
         Ok(())
     }
 
@@ -1034,10 +1009,12 @@ impl Kernel {
     /// Captured I/O retains its store until completion. After consumers drain,
     /// the underlying redb handles close and another kernel can reopen the path.
     pub fn release_metastores(&self) {
-        *self.metastore.write() = None;
+        let mut global = self.metastore.write();
+        *global = None;
         // Drop per-mount metastores by clearing their slot on each
         // MountEntry. We iterate via `iter_mut` to avoid a full rebuild.
         for mut entry in self.vfs_router.entries_iter_mut() {
+            entry.retire_observer();
             entry.metastore = None;
         }
     }
@@ -1296,58 +1273,8 @@ impl Kernel {
         }
     }
 
-    /// Idempotent metadata-row proposal — the SSOT primitive behind
-    /// backend observation.  Both the read-path materialization
-    /// ([`Self::observe_backend_content`], after its cross-node gate) and
-    /// the [`crate::extensions::observer_backend::ObserverBackend`] eager
-    /// sync (via `ObservationSink::propose`) route through here so the
-    /// "build a row for a backend entry" mechanics live in one place.
-    ///
-    /// Returns `true` iff a NEW row was proposed (the caller may then
-    /// fire a mutation event); `false` on an idempotent skip or a
-    /// best-effort raft failure.
-    ///
-    /// # Not gated on `self_address`
-    ///
-    /// The old readdir-time helper skipped the propose on single-node
-    /// deployments (no federation ⇒ no cross-peer seeding, and the read
-    /// path's backend fallback covered local reads).  Under the
-    /// ObserverBackend contract the metastore is authoritative for
-    /// cross-node existence, so a node MUST propose regardless of
-    /// federation state.  `last_writer_address` is auto-filled from
-    /// `self_address` by `build_metadata` (None on a single node ⇒ local
-    /// reads hit the row + backend directly; no remote routing needed).
-    ///
-    /// # Idempotency
-    ///
-    /// A row already covering `path` is left untouched — the existing
-    /// row is SSOT for `last_writer_address` routing, and re-proposing
-    /// would reset it.  Concurrent proposers race only on the small
-    /// get→put window; raft serialises the double-propose and the second
-    /// apply is a last-writer-wins no-op against a same-shape row.
-    ///
-    /// # `size` / `content_id`
-    ///
-    /// `size` MUST be the real byte size for DT_REG rows (POSIX `read()`
-    /// short-circuits on `st_size == 0`); `0` is correct for DT_DIR.
-    /// `content_id` is `Some(backend_relative_path)` for DT_REG (what
-    /// `read_content` resolves) and `None` for DT_DIR.
-    pub(crate) fn observe_backend_entry(
-        &self,
-        path: &str,
-        entry_type: u8,
-        zone_id: &str,
-        size: u64,
-        content_id: Option<String>,
-    ) -> bool {
-        let mount_point = self.resolve_mount_point(path, contracts::ROOT_ZONE_ID);
-        self.with_metastore(&mount_point, |store| {
-            self.observe_backend_entry_in_store(path, entry_type, zone_id, size, content_id, store)
-        })
-        .unwrap_or(false)
-    }
-
-    fn observe_backend_entry_in_store(
+    /// Populate metadata for a physical entry in the captured mount view.
+    pub(crate) fn observe_backend_entry_in_store(
         &self,
         path: &str,
         entry_type: u8,
@@ -1356,8 +1283,8 @@ impl Kernel {
         content_id: Option<String>,
         store: &dyn crate::meta_store::MetaStore,
     ) -> bool {
-        // Idempotency: never clobber an existing row.
-        if matches!(store.get(path), Ok(Some(_))) {
+        // A failed lookup gives no evidence of absence.
+        if !matches!(store.get(path), Ok(None)) {
             return false;
         }
 

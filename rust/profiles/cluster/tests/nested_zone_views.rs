@@ -1150,3 +1150,61 @@ fn public_discovery_can_exclude_private_zones_but_subtree_mounts_cannot_filter_r
     }
     source.shutdown();
 }
+
+#[test]
+fn native_metadata_observation_follows_the_driver_after_an_alias_is_removed() {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(dir.path());
+    let disk = tempfile::tempdir().unwrap();
+    let backend = Arc::new(PathLocalBackend::new(disk.path(), false).unwrap());
+    let ctx = kernel::kernel::OperationContext::new("librarian", "root", true, None, true);
+    let parent = kernel.vfs_router_arc().route("/old", "root").unwrap();
+    kernel
+        .mount(
+            "/old/shelf",
+            MountOptions::new(&ctx, "path-local")
+                .with_zone("library")
+                .with_backend(backend)
+                .with_metastore(parent.metastore.unwrap()),
+        )
+        .unwrap();
+    std::fs::write(disk.path().join("inventory"), b"initial").unwrap();
+    kernel.arm_metadata_sync("/old/shelf", "library");
+    let books = store(&manager, "library");
+    let initial = books
+        .get("/shelf/inventory")
+        .unwrap()
+        .expect("initial disk enumeration");
+    assert_eq!(initial.size, 7);
+    manager.mount("root", "/current", "library", true).unwrap();
+    manager.unmount("root", "/old").unwrap();
+    std::fs::write(disk.path().join("yearbook"), b"after unmount").unwrap();
+    let listed = kernel.readdir("/current/shelf", "root", true);
+    assert!(listed.iter().any(|(path, _)| path.ends_with("/yearbook")));
+    let root = store(&manager, "root");
+    assert_eq!(books.get("/shelf/yearbook").unwrap().unwrap().size, 13);
+    std::fs::write(disk.path().join("periodical"), b"on disk").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    loop {
+        if let Some(row) = books.get("/shelf/periodical").unwrap() {
+            assert_eq!(row.size, 7);
+            assert_eq!(row.content_id.as_deref(), Some("periodical"));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "periodic scan missed the new file"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for name in ["inventory", "yearbook", "periodical"] {
+        assert!(root.get(&format!("/old/shelf/{name}")).unwrap().is_none());
+        assert!(root
+            .get(&format!("/current/shelf/{name}"))
+            .unwrap()
+            .is_none());
+    }
+    manager.shutdown();
+}
