@@ -30,11 +30,7 @@ impl StreamAddress {
         match route {
             Some(route) => Self {
                 zone: route.zone_id.clone(),
-                path: if route.target_zone_id.is_some() {
-                    format!("/{}", route.backend_path.trim_start_matches('/'))
-                } else {
-                    path.to_owned()
-                },
+                path: route.logical_path(path).into_owned(),
             },
             None => Self {
                 zone: zone.to_owned(),
@@ -188,16 +184,10 @@ impl Kernel {
         key: &str,
     ) -> Result<Option<std::sync::Arc<dyn crate::stream::StreamBackend>>, String> {
         let address = StreamAddress::from_key(key);
-        for (zone, path) in self
-            .vfs_router
-            .project_zone_path(&address.zone, &address.path)
-        {
-            let Some(route) = self.vfs_router.route(&path, &zone) else {
-                continue;
-            };
-            if StreamAddress::from_route(&path, &zone, Some(&route)).key() != key {
-                continue;
-            }
+        for candidate in self.vfs_router.zone_routes(&address.zone, &address.path) {
+            let candidate = candidate.map_err(|e| e.to_string())?;
+            let path = candidate.visible;
+            let route = candidate.route;
             // Admission belongs to the mounted inode's captured store. The
             // coordinator can resolve another store for the same zone/key.
             // Capture the fallback too, before inspecting either policy or inode.

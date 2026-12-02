@@ -302,6 +302,7 @@ fn addr_in_use(e: &(dyn std::error::Error + 'static)) -> bool {
 
 /// Multi-zone raft registry owner (pure Rust, kernel-internal).
 pub struct ZoneManager {
+    pub(crate) mount_projection: Arc<kernel::vfs_router::MountProjection>,
     registry: Arc<ZoneRaftRegistry>,
     /// The runtime every zone's `transport_loop` and the gRPC server run on.
     ///
@@ -695,6 +696,7 @@ impl PreparedZoneManager {
         );
 
         Ok(Arc::new(ZoneManager {
+            mount_projection: Arc::default(),
             registry,
             runtime,
             shutdown_tx: tokio::sync::Mutex::new(Some(shutdown_tx)),

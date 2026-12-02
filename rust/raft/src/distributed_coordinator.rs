@@ -245,6 +245,40 @@ impl RaftDistributedCoordinator {
         // `last_writer_address`, the origin pointer that powers
         // `Kernel::try_remote_fetch` on peers.
         kernel.set_self_address(self_address);
+        let registry = zm.registry();
+        let handle = self.runtime.get().expect("coordinator runtime").clone();
+        let zone_registry = registry.clone();
+        let _ = kernel.vfs_router_arc().mount_namespace.get_or_init(|| {
+            let projection = zm.mount_projection.clone();
+            Arc::new(kernel::vfs_router::MountNamespace::new(
+                projection.clone(),
+                Box::new(move |zone, allow_open| {
+                    use kernel::vfs_router::ZoneImage;
+                    let lookup = || {
+                        zone_registry.resident_resource(zone, |node| {
+                            ResidentMountDeclarations::new(node, &projection)
+                        })
+                    };
+                    let mut rows = lookup();
+                    if rows.is_none() && allow_open {
+                        zone_registry.try_get_node(zone).map_err(|e| {
+                            kernel::abc::meta_store::MetaStoreError::Unavailable(e.to_string())
+                        })?;
+                        rows = lookup();
+                    }
+                    Ok(match rows {
+                        Some(rows) => ZoneImage::Ready(rows.image.clone()),
+                        None if zone_registry.hosts(zone) => ZoneImage::Cold,
+                        None => ZoneImage::Unhosted,
+                    })
+                }),
+                Box::new(move |zone, surface, subtree| {
+                    crate::zone_meta_store::resident_view(
+                        &registry, &handle, zone, surface, subtree,
+                    )
+                }),
+            ))
+        });
 
         // Hand the raft gRPC server's `BlobFetcherSlot` up to the
         // kernel; `blob_fetcher_handler::install` below drains it and
@@ -370,6 +404,7 @@ impl RaftDistributedCoordinator {
         let vfs_router = kernel.vfs_router_arc();
         let lock_manager = kernel.lock_manager_arc();
         install_mount_apply_cb_impl(
+            &zm.mount_projection,
             &vfs_router,
             &lock_manager,
             &zm.registry(),
@@ -2433,7 +2468,7 @@ fn wire_mount_core(
                 .map(|(p, _)| if p.is_empty() { "/" } else { p })
                 .unwrap_or("/");
             if let Some(parent_metastore) = vfs_router
-                .route(parent_path_for_metastore, contracts::ROOT_ZONE_ID)
+                .route_resident(parent_path_for_metastore, contracts::ROOT_ZONE_ID)
                 .and_then(|r| r.metastore)
             {
                 let canonical_key = canonicalize(&global_path, parent_zone_id);
@@ -2476,14 +2511,11 @@ fn wire_mount_core(
         // One declaration, two consumers: the router composes `backend_path`
         // from this subtree and the per-mount metastore keys metadata with the
         // same value, so the content address and the metadata key cannot drift.
-        vfs_router.add_federation_mount(
-            &global_path,
-            contracts::ROOT_ZONE_ID,
-            root_backend,
-            target_zone_id,
-            target_subtree,
-            false,
-        );
+        let mut entry = kernel::vfs_router::MountEntry::new(root_backend)
+            .with_target_zone(target_zone_id)
+            .with_target_subtree(target_subtree);
+        entry.backend_role = kernel::vfs_router::BackendRole::ContentStorage;
+        vfs_router.add(&global_path, contracts::ROOT_ZONE_ID, entry);
         let canonical = canonicalize(&global_path, contracts::ROOT_ZONE_ID);
         vfs_router.install_metastore(&canonical, metastore);
 
@@ -2571,6 +2603,32 @@ fn unwire_mount_core(
     }
 }
 
+/// Shared by the routers attached to the same live registry entry.
+struct ResidentMountDeclarations {
+    instance: usize,
+    image: Arc<kernel::vfs_router::MountDeclarations>,
+}
+
+impl ResidentMountDeclarations {
+    fn new(
+        node: &ZoneConsensus<FullStateMachine>,
+        projection: &Arc<kernel::vfs_router::MountProjection>,
+    ) -> Self {
+        Self {
+            instance: node.coherence_id(),
+            image: Arc::new(kernel::vfs_router::MountDeclarations::new(
+                projection.clone(),
+            )),
+        }
+    }
+}
+
+impl Drop for ResidentMountDeclarations {
+    fn drop(&mut self) {
+        self.image.retired();
+    }
+}
+
 /// Install the apply-side DT_MOUNT callback on `consensus` so every
 /// raft-replicated DT_MOUNT commit drives `wire_mount_core` /
 /// `unwire_mount_core` — the mechanism that keeps cross-zone routing
@@ -2578,6 +2636,7 @@ fn unwire_mount_core(
 /// the original `sys_setattr`).
 #[allow(clippy::too_many_arguments)]
 fn install_mount_apply_cb_impl(
+    projection: &Arc<kernel::vfs_router::MountProjection>,
     vfs_router: &Arc<kernel::core::vfs_router::VFSRouter>,
     lock_manager: &Arc<kernel::core::lock::LockManager>,
     registry: &Arc<crate::raft::ZoneRaftRegistry>,
@@ -2586,40 +2645,40 @@ fn install_mount_apply_cb_impl(
     parent_zone_id: &str,
     consensus: &crate::raft::ZoneConsensus<crate::raft::FullStateMachine>,
 ) {
-    if consensus.apply_observers_slot().is_none() {
-        tracing::warn!(parent_zone_id = %parent_zone_id, "install_mount_apply_cb: no observer slot (witness?)");
-        return;
-    }
     let vfs_router = Arc::clone(vfs_router);
     let lock_manager = Arc::clone(lock_manager);
     let registry = Arc::clone(registry);
+    let install_runtime = runtime.clone();
     let runtime = runtime.clone();
     let cross_zone_mounts = Arc::clone(cross_zone_mounts);
     let parent_zone_owned = parent_zone_id.to_string();
 
-    use crate::raft::{AppliedEntry, FullStateMachine, MountApplyEvent};
-    // Mount observer: translate the applied command into a
-    // MountApplyEvent (matching only DT_MOUNT set/remove; the pre-image
-    // arrives via entry.removed_mount_key) and wire / unwire. Every other
-    // command variant yields None and is ignored — behavior-preserving
-    // vs. the pre-unification dedicated DT_MOUNT slot.
-    //
-    // Registered under the "federation_mount" dedup key so the 7+
-    // re-installs per zone (boot resume / join / mount / rewire) REPLACE
-    // rather than accumulate — matching the old single-Option slot's
-    // "idempotent replace on same coherence_id" contract.
-    let cb: Arc<dyn Fn(&AppliedEntry) + Send + Sync> = Arc::new(move |entry: &AppliedEntry| {
-        let Some(event) =
-            FullStateMachine::mount_apply_event_from(entry.command, entry.removed_mount_key)
-        else {
+    use crate::raft::MountUpdate;
+    let Some(resident) = registry.resident_resource(parent_zone_id, |node| {
+        ResidentMountDeclarations::new(node, projection)
+    }) else {
+        return;
+    };
+    if resident.instance != consensus.coherence_id() {
+        return;
+    }
+    let declarations = Arc::downgrade(&resident);
+    let cb = Arc::new(move |update: MountUpdate| {
+        let Some(resident) = declarations.upgrade() else {
             return;
         };
-        match event {
-            MountApplyEvent::Set {
-                key,
-                target_zone_id,
-                target_subtree,
-            } => {
+        let (key, target) = match update {
+            MountUpdate::Image(rows) => {
+                resident.image.replace(rows);
+                return;
+            }
+            MountUpdate::Row { path, target } => (path, target),
+        };
+        if !resident.image.update(key, target.as_ref()) {
+            return;
+        }
+        match target {
+            Some(decl) => {
                 if let Err(e) = wire_mount_core(
                     &vfs_router,
                     &lock_manager,
@@ -2628,9 +2687,9 @@ fn install_mount_apply_cb_impl(
                     &cross_zone_mounts,
                     &parent_zone_owned,
                     // Raft apply: the metastore stripped the parent prefix.
-                    MountPath::ZoneRelative(&key),
-                    &target_zone_id,
-                    &target_subtree,
+                    MountPath::ZoneRelative(key),
+                    &decl.zone,
+                    &decl.subtree,
                 ) {
                     // The DT_MOUNT is COMMITTED — replicated state says this
                     // path is mounted — and the router on this node does not
@@ -2644,19 +2703,24 @@ fn install_mount_apply_cb_impl(
                     tracing::error!(
                         parent_zone_id = %parent_zone_owned,
                         mount_key = %key,
-                        target_zone_id = %target_zone_id,
+                        target_zone_id = %decl.zone,
                         error = ?e,
                         "DT_MOUNT applied but NOT wired into the router — paths under \
                          this mount will resolve to the parent zone on this node",
                     );
                 }
             }
-            MountApplyEvent::Delete { key } => {
-                unwire_mount_core(&vfs_router, &cross_zone_mounts, &parent_zone_owned, &key);
+            None => {
+                unwire_mount_core(&vfs_router, &cross_zone_mounts, &parent_zone_owned, key);
             }
         }
     });
-    consensus.register_keyed_apply_observer("federation_mount", cb);
+    if let Err(error) = lib::rt::block_on_via(
+        &install_runtime,
+        consensus.with_state_machine(|sm| sm.install_mount_sink(cb)),
+    ) {
+        tracing::error!(zone=parent_zone_id, %error, "cannot install mount image");
+    }
     tracing::info!(parent_zone_id = %parent_zone_id, "install_mount_apply_cb: observer registered");
 }
 
@@ -2734,6 +2798,32 @@ fn wire_mount_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retirement_detaches_mount_publishers_while_a_request_holds_the_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = crate::raft::ZoneRaftRegistry::new(tmp.path().to_owned(), 1);
+        let runtime = tokio::runtime::Handle::current();
+        let projection = Arc::default();
+        let create = |node: &ZoneConsensus<FullStateMachine>| {
+            ResidentMountDeclarations::new(node, &projection)
+        };
+        let name = "editions";
+        registry.create_zone(name, &runtime).unwrap();
+        let old = registry.resident_resource(name, create).unwrap();
+        let delayed_publisher = Arc::downgrade(&old);
+        let request_image = old.image.clone();
+        drop(old);
+        registry.remove_zone(name).await.unwrap();
+        assert!(delayed_publisher.upgrade().is_none());
+        assert!(registry.resident_resource(name, create).is_none());
+        registry.create_zone(name, &runtime).unwrap();
+        let current = registry.resident_resource(name, create).unwrap();
+        assert!(!Arc::ptr_eq(&request_image, &current.image));
+        assert!(delayed_publisher.upgrade().is_none());
+        registry.shutdown().released().await;
+    }
+
     use tempfile::TempDir;
 
     /// A zone mounted at more than one path is reachable at all of them, so a

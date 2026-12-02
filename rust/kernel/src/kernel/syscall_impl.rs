@@ -76,8 +76,7 @@ pub(super) fn reference_file_metadata(
         return None;
     }
     route
-        .backend
-        .as_ref()?
+        .namespace_backend()?
         .reference_metadata(&route.backend_path)
 }
 
@@ -87,7 +86,7 @@ fn materialize_reference_directory(
     exist_ok: bool,
 ) -> Result<(), KernelError> {
     use crate::abc::object_store::StorageError;
-    let Some(backend) = route.backend.as_ref() else {
+    let Some(backend) = route.namespace_backend() else {
         return Ok(());
     };
     if backend.resolve_physical_path(&route.backend_path).is_none() {
@@ -413,8 +412,7 @@ impl Kernel {
                 }
                 if let Some(data) = backend_read_or_miss(
                     route
-                        .backend
-                        .as_ref()
+                        .namespace_backend()
                         .map(|b| b.read_content(&route.backend_path, ctx)),
                 )? {
                     let size = data.len() as u64;
@@ -1506,7 +1504,7 @@ impl Kernel {
                     // an orphan.  Symmetric with sys_stat / sys_readdir
                     // which already merge backend results when the
                     // metastore has nothing.
-                    if let Some(backend) = route.backend.as_ref() {
+                    if let Some(backend) = route.namespace_backend() {
                         // A DIRECTORY reaches this branch too, and `delete_file` is the
                         // wrong tool for it. `path_local` creates parent directories
                         // physically on write, so a directory that was never mkdir'd has
@@ -2619,7 +2617,7 @@ impl Kernel {
         // parent path (caught by tests/unit/core/test_mount_directory_creation).
         if route.backend_path.is_empty() {
             if parents {
-                self.ensure_parent_directories(path, ctx, &route)?;
+                self.ensure_parent_directories(path, ctx)?;
             }
             return Ok(SysMkdirResult {
                 hit: true,
@@ -2655,7 +2653,7 @@ impl Kernel {
             if explicit_exists {
                 materialize_reference_directory(&route, parents, true)?;
                 if parents {
-                    self.ensure_parent_directories(path, ctx, &route)?;
+                    self.ensure_parent_directories(path, ctx)?;
                 }
                 return Ok(SysMkdirResult {
                     hit: true,
@@ -2667,8 +2665,7 @@ impl Kernel {
         // 4. A local reference must exist before publishing its inode. Other
         // backends retain their metadata-only directory semantics.
         if route
-            .backend
-            .as_ref()
+            .namespace_backend()
             .and_then(|backend| backend.resolve_physical_path(&route.backend_path))
             .is_some()
         {
@@ -2682,7 +2679,7 @@ impl Kernel {
 
         // 5. Ensure parent directories
         if parents {
-            self.ensure_parent_directories(path, ctx, &route)?;
+            self.ensure_parent_directories(path, ctx)?;
         }
 
         // 6. Create directory metadata in metastore (per-mount or global) — full path
@@ -2718,49 +2715,49 @@ impl Kernel {
         })
     }
 
-    /// Walk up `path` creating missing parent directory metadata.
-    ///
-    /// Metastore is keyed by full paths, so we walk the global path
-    /// directly — no separate zone_path traversal needed.
+    /// Create missing ancestor records in the metastore that owns each path.
     fn ensure_parent_directories(
         &self,
         path: &str,
         ctx: &OperationContext,
-        route: &crate::vfs_router::RouteResult,
     ) -> Result<(), KernelError> {
-        // Walk up path from parent to root, collecting missing dirs.
-        let mut cur = path;
-        let mut to_create: Vec<String> = Vec::new();
-        loop {
-            match cur.rfind('/') {
-                Some(0) | None => break,
-                Some(pos) => {
-                    cur = &path[..pos];
-                    if cur.is_empty() || cur == contracts::VFS_ROOT {
-                        break;
-                    }
-                    let exists = self
-                        .with_metastore_route(route, |ms| ms.exists(cur))
-                        .transpose()
-                        .map_err(|e| {
-                            KernelError::from_metastore(&e, format!("mkdir parent({cur}): {e}"))
-                        })?
-                        .unwrap_or(true);
-                    if !exists {
-                        to_create.push(cur.to_string());
-                    } else {
-                        break; // Existing parent found, stop
-                    }
+        let mut current = path;
+        let mut missing = Vec::new();
+        while let Some((parent, _)) = current.rsplit_once('/') {
+            if parent.is_empty() {
+                break;
+            }
+            let route = self
+                .vfs_router
+                .try_route(parent, &ctx.zone_id)
+                .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+            if let Some(route) = &route {
+                let (_, surface) =
+                    crate::vfs_router::extract_zone_from_canonical(&route.mount_point);
+                if surface == parent {
+                    break;
                 }
             }
+            let store = route
+                .as_ref()
+                .and_then(|r| r.metastore.clone())
+                .or_else(|| self.metastore.read().clone());
+            let Some(store) = store else { break };
+            if store.exists(parent).map_err(|e| {
+                KernelError::from_metastore(&e, format!("mkdir parent({parent}): {e}"))
+            })? {
+                break;
+            }
+            let zone = route
+                .map(|r| r.zone_id)
+                .unwrap_or_else(|| ctx.zone_id.clone());
+            missing.push((parent, zone, store));
+            current = parent;
         }
-
-        // Create from shallowest to deepest
-        for dir in to_create.into_iter().rev() {
-            let dir_ref = dir.as_str();
+        for (parent, zone, store) in missing.into_iter().rev() {
             let meta = self.build_metadata(
-                dir_ref,
-                &ctx.zone_id,
+                parent,
+                &zone,
                 DT_DIR,
                 0,
                 None,
@@ -2770,11 +2767,9 @@ impl Kernel {
                 None,
                 None,
             );
-            self.with_metastore_route(route, |ms| ms.put(dir_ref, meta))
-                .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?
-                .map_err(|e| {
-                    KernelError::from_metastore(&e, format!("metastore_put({dir_ref}): {e}"))
-                })?;
+            store.put(parent, meta).map_err(|e| {
+                KernelError::from_metastore(&e, format!("mkdir parent({parent}): {e}"))
+            })?;
         }
         Ok(())
     }
@@ -2881,7 +2876,7 @@ impl Kernel {
         //
         // Order is the fix as much as the check: the metastore is the SSOT, so if the
         // backend still has the directory, the row must stay and say so.
-        if let Some(backend) = route.backend.as_ref() {
+        if let Some(backend) = route.namespace_backend() {
             match backend.rmdir(&route.backend_path, recursive) {
                 Ok(()) => {}
                 // Never had it, or a backend with no directory concept at all
@@ -3579,365 +3574,14 @@ impl Kernel {
         )
     }
 
-    /// The directories a row at `path` implies, as segments relative to a listing
-    /// rooted at `global_prefix`: under `/agents/`, a row at
-    /// `/agents/deep/conversations/x` implies `deep`, and recursively also
-    /// `deep/conversations`.
-    ///
-    /// # Why a listing derives these instead of reading them
-    ///
-    /// A write plants the LEAF's row only, so `/a/b/c` leaves `b` with no row of its
-    /// own — while `b` still STATS as a directory, because `sys_stat` resolves a
-    /// path rather than consulting its parent's listing. Filtering the prefix scan
-    /// to rows at exactly one level therefore answered "is this a directory" and "is
-    /// it listed in its parent" differently, and nothing could reconcile the second:
-    /// `sys_setattr(DT_DIR)` on an entry that already resolves is a no-op, so the
-    /// caller that noticed had no move. Live, that made an agent whose subtree was
-    /// first touched deep — a peer writing `/agents/<name>/conversations/<peer>` —
-    /// permanently absent from `readdir /agents` on that node while `stat` found it
-    /// from either machine, so two nodes listed two different sets.
-    ///
-    /// Derived rather than planted on write, deliberately: membership becomes a
-    /// FUNCTION of the rows that exist instead of a second stored fact that can
-    /// disagree with them, the write path stays one row per write, nothing has to be
-    /// backfilled for the rows already on disk, and a read path adds no raft
-    /// traffic. The rows are in hand — the caller's scan returned them — so the cost
-    /// is a segment walk over rows deeper than the listing.
-    ///
-    /// Segments are BORROWED from `path` so a caller can compare before it
-    /// allocates. A recursive listing wants every level, because it reports a
-    /// subtree and a subtree with holes is the same defect one level down; a
-    /// single-level listing wants only the first, which is the only one that is a
-    /// child of that listing.
-    fn implied_relative_dirs<'p>(
-        global_prefix: &str,
-        path: &'p str,
-        recursive: bool,
-    ) -> impl Iterator<Item = &'p str> {
-        // `get`, not a slice: a caller that asks about a path shorter than the
-        // prefix gets an empty iterator rather than a panic on a char boundary.
-        let rest = path.get(global_prefix.len()..).unwrap_or_default();
-        let levels = if recursive { usize::MAX } else { 1 };
-        rest.match_indices('/')
-            .map(move |(off, _)| &rest[..off])
-            .take(levels)
-    }
-
-    /// Merge ONE mount's listing into `seen` — the metastore prefix scan plus
-    /// the backend `list_dir` / federation `via_federation_readdir` union.
-    /// Factored out of [`Self::sys_readdir`] so a recursive scan can call it
-    /// once per mount it descends into (the covering mount, then each nested
-    /// local mount — see `child_mounts_under`).
-    ///
-    /// `scan_root` is the global path being enumerated (the readdir root, or a
-    /// nested mount point). `recursive` keeps the whole subtree from the ONE
-    /// metastore prefix scan instead of just direct children.
-    fn scan_mount_into(
-        &self,
-        route: &crate::vfs_router::RouteResult,
-        scan_root: &str,
-        recursive: bool,
-        seen: &mut std::collections::BTreeMap<String, (u8, Option<String>)>,
-    ) {
-        let global_prefix = if scan_root == contracts::VFS_ROOT {
-            contracts::VFS_ROOT.to_string()
-        } else {
-            format!("{}/", scan_root)
-        };
-        let parent_for_join = if scan_root == contracts::VFS_ROOT {
-            ""
-        } else {
-            scan_root.trim_end_matches('/')
-        };
-
-        // A store that cannot be read is reported, not silently folded into "this
-        // directory is empty".
-        //
-        // # Why this WARNs instead of returning an error (#345)
-        //
-        // `sys_readdir` returns a `Vec`, and making it a `Result` is not a local
-        // change: 35 call sites, the async mirror, the gRPC handler — and the plugin
-        // ABI, which is a C dispatch seam. Widening an infra ABI to carry an error
-        // most callers cannot act on is the wrong trade, so the syscall keeps its
-        // shape and the failure becomes VISIBLE here, naming the prefix and the
-        // error, where before it produced an empty listing and no trace at all.
-        //
-        // That leaves one thing this cannot fix: a REMOTE caller still cannot tell
-        // "empty" from "unreadable", because the distinction has to cross the wire to
-        // reach it. That is a `ReaddirResponse` field, not a syscall return type —
-        // decided rather than left open, so the next person does not re-derive it.
-        //
-        // Also note the merge semantics this respects: one mount failing does not
-        // invalidate the others, so the listing continues with what the remaining
-        // mounts hold rather than collapsing to nothing.
-        let listing = self.with_metastore_route(route, |ms| match ms.list(&global_prefix) {
-            Ok(rows) => Some(rows),
-            Err(e) => {
-                tracing::warn!(
-                    prefix = %global_prefix,
-                    error = %e,
-                    "metastore listing failed — this directory's entries from that store \
-                     are MISSING from the result, not absent from the namespace"
-                );
-                None
-            }
-        });
-        if let Some(ms_children) = listing {
-            let parent_depth = global_prefix.matches('/').count();
-            let local_address = self.self_address.read().clone();
-            let has_local_references = route
-                .backend
-                .as_ref()
-                .and_then(|backend| backend.resolve_physical_path(""))
-                .is_some();
-            // Directories that exist because something below them does — see
-            // [`implied_relative_dirs`] for why a listing derives them instead of
-            // reading rows that a write never planted.
-            let mut implied: Vec<(String, Option<String>)> = Vec::new();
-            let mut last_implied = String::new();
-            for meta in ms_children.into_iter().flatten() {
-                if !meta.path.starts_with(&global_prefix) {
-                    continue;
-                }
-                // A stored generation describes the last Nexus write; it
-                // does not prove that its reference still exists on disk.
-                // Do not delete the row (or propose a Raft mutation) merely
-                // because a shell removed the file. Revalidate the read view.
-                let child_route = (has_local_references && meta.entry_type == DT_REG)
-                    .then(|| self.vfs_router.route(&meta.path, &route.zone_id))
-                    .flatten();
-                let entry_type = if let Some(child_route) = child_route {
-                    match reference_file_metadata(&child_route, &meta, local_address.as_deref()) {
-                        Some(Ok(metadata)) => {
-                            if metadata.is_dir {
-                                DT_DIR
-                            } else {
-                                DT_REG
-                            }
-                        }
-                        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                            continue;
-                        }
-                        _ => meta.entry_type,
-                    }
-                } else {
-                    meta.entry_type
-                };
-                let depth = meta.path.matches('/').count();
-                if depth > parent_depth {
-                    for rel in Self::implied_relative_dirs(&global_prefix, &meta.path, recursive) {
-                        // `list` hands back sorted paths, so every row under one
-                        // subtree arrives contiguously, and comparing the BORROWED
-                        // segment first makes a whole subtree cost one allocation
-                        // instead of one per row. Purely a saving: out-of-order rows
-                        // yield duplicates, which the `or_insert` below absorbs.
-                        if rel == last_implied {
-                            continue;
-                        }
-                        last_implied.clear();
-                        last_implied.push_str(rel);
-                        implied.push((format!("{global_prefix}{rel}"), meta.zone_id.clone()));
-                    }
-                }
-                // Single-level keeps direct children only (same depth as the
-                // prefix + 1 segment); recursive keeps the whole subtree the
-                // one prefix scan already returned — that is the round-trip
-                // collapse (one server-side scan vs O(dirs) client calls).
-                if !recursive && depth != parent_depth {
-                    continue;
-                }
-                seen.entry(meta.path).or_insert((entry_type, meta.zone_id));
-            }
-            // After the stored rows, never before: a real entry is authoritative
-            // about its own type, and a derived one must not mask it just because
-            // a deeper row happened to be scanned first.
-            for (path, zone_id) in implied {
-                seen.entry(path).or_insert((DT_DIR, zone_id));
-            }
-        }
-
-        // Backend list_dir merge (all backend types uniformly).
-        // CAS/S3/GCS return Err(NotSupported) → ignored.  Path-local
-        // returns disk entries, external connectors return API results.
-        // No ABC leak: kernel treats every backend the same.
-        //
-        // The union pulls backend entries INTO the readdir result (`seen`)
-        // so a node lists its own out-of-band content immediately, before
-        // the metastore carries a row for it (list-your-writes, no gap).
-        //
-        // For an ARMED mount (a backend that receives content out-of-band,
-        // e.g. a LocalConnector — see `crate::core::metadata_sync`), this is
-        // also the sync's on-access trigger: a child present in the backend
-        // listing but absent from the metastore is freshly-arrived
-        // out-of-band content, so we propose its authoritative row
-        // synchronously here via the same idempotent `observe_backend_entry`
-        // atom the initial walk and the periodic reconcile use. That stamps
-        // `last_writer` and lets a peer see the entry through raft-replicated
-        // `metastore.list` at once, without waiting for the next reconcile
-        // tick. Gated + cheap: entries the metastore pass already carried
-        // cost only the `contains_key` check; a non-armed mount runs none of
-        // this (no `is_sync_armed` follow-through, no stat, no propose).
-        if let Some(Ok(backend_entries)) = route
-            .backend
-            .as_ref()
-            .map(|b| b.list_dir(&route.backend_path))
-        {
-            let armed = self.dlc.is_sync_armed(&route.mount_point);
-            for name in backend_entries {
-                let is_dir = name.ends_with('/');
-                let clean = name.trim_end_matches('/');
-                if clean.is_empty() {
-                    continue;
-                }
-                let etype = if is_dir { DT_DIR } else { DT_REG };
-                let child_path = format!("{}/{}", parent_for_join, clean);
-                // Was this child already carried by the metastore pass? If
-                // so it is seeded — skip the seed entirely (no stat/propose).
-                let already_in_metastore = seen.contains_key(&child_path);
-                seen.entry(child_path.clone())
-                    .or_insert((etype, Some(route.zone_id.clone())));
-                if armed && !already_in_metastore {
-                    // Freshly-discovered out-of-band entry: seed it now,
-                    // keyed on the global path, carrying the backend-relative
-                    // path as `content_id` (what `read_content` resolves) and
-                    // the real byte size for DT_REG (POSIX `read()`
-                    // short-circuits on `st_size == 0`). Identical row shape
-                    // to what the reconcile walk would propose, so the two
-                    // triggers converge idempotently on the same row.
-                    let backend_rel = if route.backend_path.is_empty() {
-                        clean.to_string()
-                    } else {
-                        format!("{}/{}", route.backend_path.trim_end_matches('/'), clean)
-                    };
-                    let (size, content_id) = if is_dir {
-                        (0, None)
-                    } else {
-                        let size = route
-                            .backend
-                            .as_ref()
-                            .and_then(|b| b.stat(&backend_rel).ok())
-                            .map(|s| s.size)
-                            .unwrap_or(0);
-                        (size, Some(backend_rel))
-                    };
-                    self.observe_backend_entry(
-                        &child_path,
-                        etype,
-                        &route.zone_id,
-                        size,
-                        content_id,
-                    );
-                }
-            }
-        } else if let Some(entries) = route.via_federation_readdir(self, scan_root) {
-            // Federation peer dispatch: no local backend for this
-            // mount, but the routing entry's `target_zone_id` says the
-            // SSOT lives on a peer.  `via_federation_readdir` returns
-            // `Some(entries)` (possibly empty for a real empty dir on
-            // the peer) when this route is a federation-peer-mount,
-            // `None` otherwise — the `else if let` collapses the
-            // is-peer-mount predicate and the dispatch into a single
-            // step.  Same dispatch helper sys_stat / sys_unlink use:
-            // iterate non-self voters, break on first hit.
-            //
-            // Single-level: the peer probe (`from_peer`) is single-level by
-            // construction, so a recursive readdir descends into a federation
-            // mount only to its own top level here (a recursive peer result
-            // would be mis-rebased one directory level per hop). No
-            // readdir-time peer fan-out otherwise — a backed node's own
-            // metastore is authoritative for its content (on-access seed +
-            // periodic reconcile in `crate::core::metadata_sync`), so its
-            // raft-replicated `metastore.list` already carries every entry it
-            // can route to.
-            for (peer_path, etype) in entries {
-                // Peer returns absolute peer paths; rebase to the
-                // local global namespace by stripping the peer's
-                // mount root and re-prepending `parent_for_join`.
-                let basename = peer_path.rsplit('/').next().unwrap_or(&peer_path);
-                if basename.is_empty() {
-                    continue;
-                }
-                let child_path = format!("{}/{}", parent_for_join, basename);
-                seen.entry(child_path)
-                    .or_insert((etype, Some(route.zone_id.clone())));
-            }
-        }
-    }
-
     pub fn sys_readdir(
         &self,
-        parent_path: &str,
-        zone_id: &str,
+        path: &str,
+        zone: &str,
         is_admin: bool,
         opts: crate::kernel::syscall::ReaddirOpts,
     ) -> Vec<(String, u8)> {
-        if validate_path_fast(parent_path).is_err() {
-            return Vec::new();
-        }
-        // Callers pass either "/local" or "/local/" — normalize the trailing
-        // slash off before routing so prefix comparisons don't produce double
-        // slashes (which silently return no children).
-        let normalized = if parent_path != "/" && parent_path.ends_with('/') {
-            parent_path.trim_end_matches('/')
-        } else {
-            parent_path
-        };
-        let route = match self.vfs_router.route(normalized, zone_id) {
-            Some(r) => r,
-            None => return Vec::new(),
-        };
-
-        let needs_zone_filter = !is_admin && zone_id != contracts::ROOT_ZONE_ID;
-
-        // Track (entry_type, zone_id) so we can zone-filter at the end.
-        let mut seen: std::collections::BTreeMap<String, (u8, Option<String>)> =
-            std::collections::BTreeMap::new();
-
-        // 1. The mount covering `parent_path`.
-        self.scan_mount_into(&route, normalized, opts.recursive, &mut seen);
-
-        // 2. Recursive cross-mount descent. A mount's metastore holds only its
-        //    OWN entries, so the covering scan stops at a nested mount's root;
-        //    the nested subtree is reached by scanning each LOCAL child mount
-        //    too (visible in this zone), exactly once, with recursive=true —
-        //    one scan per mount, so no double-count. `child_mounts_under` only
-        //    returns strict descendants, and each nested mount's own nested
-        //    mounts appear in this same flat list, so a single pass covers
-        //    arbitrary nesting without re-entrancy.
-        //
-        //    Boundary (follow-up): recursive descent INTO a federation PEER
-        //    mount stays single-level (see `scan_mount_into`'s federation
-        //    branch); the peer mount's own top level is still surfaced.
-        if opts.recursive {
-            for child in self.vfs_router.child_mounts_under(normalized, zone_id) {
-                if let Some(child_route) = self.vfs_router.route(&child, zone_id) {
-                    self.scan_mount_into(&child_route, &child, true, &mut seen);
-                }
-            }
-        }
-
-        let mut entries: Vec<(String, u8)> = if needs_zone_filter {
-            seen.into_iter()
-                .filter(|(_, (_, entry_zone))| {
-                    let ez = entry_zone.as_deref().unwrap_or(contracts::ROOT_ZONE_ID);
-                    ez == contracts::ROOT_ZONE_ID || ez == zone_id
-                })
-                .map(|(path, (etype, _))| (path, etype))
-                .collect()
-        } else {
-            seen.into_iter()
-                .map(|(path, (etype, _))| (path, etype))
-                .collect()
-        };
-        // `seen` is a BTreeMap, so entries are path-sorted; a limit takes the
-        // lexicographically-first N deterministically. (True streaming/cursor
-        // pagination that also bounds the underlying scan — including the
-        // cross-mount descent — is a follow-up; today each scanned mount
-        // materialises its subtree either way.)
-        if let Some(limit) = opts.limit {
-            entries.truncate(limit);
-        }
-        entries
+        self.directory_entries(path, zone, is_admin, opts, &mut None)
     }
 
     /// Existence-aware directory listing — the POSIX-correct composition of
@@ -3973,7 +3617,11 @@ impl Kernel {
         is_admin: bool,
         opts: crate::kernel::syscall::ReaddirOpts,
     ) -> Result<Vec<(String, u8)>, KernelError> {
-        let entries = self.sys_readdir(parent_path, zone_id, is_admin, opts);
+        let mut error = None;
+        let entries = self.directory_entries(parent_path, zone_id, is_admin, opts, &mut error);
+        if let Some(error) = error {
+            return Err(error);
+        }
         if entries.is_empty() {
             // Empty enumeration is ambiguous — resolve existence via the one
             // authority. Only reached on an empty result, so the common
