@@ -122,46 +122,36 @@ pub struct ZoneMetaStore {
     /// keys when two nodes mount it at different local paths, which `join
     /// <peer>:/<zone> <local-path>` lets an operator do.
     target_subtree: String,
-    /// Internal cache projection — same shape as `LocalMetaStore` /
-    /// `RemoteMetaStore`.  Each zone metastore caches its own hot
-    /// entries (keyed by the caller-facing GLOBAL path, mirroring the
-    /// `to_global_path` rewrite done on read so callers see consistent
-    /// keys). `get` consults the cache first and fills it from the state
-    /// machine; `delete` invalidates pre-propose.
-    ///
-    /// Apply-side coherence on follower nodes (and on crosslink
-    /// surfaces of the same zone on the leader): every ZoneMetaStore
-    /// constructed against a consensus self-registers an apply-side
-    /// observer on the consensus's apply_observers_slot. When the
-    /// state machine commits a metadata replacement or deletion,
-    /// the slot fires every registered observer — each
-    /// one evicts its own cache row for the corresponding global path.
-    /// The callback observes this cache through a weak reference. Its
-    /// subscription follows the metastore's runtime lifetime.
+    /// Within this fixed subtree the mount-relative suffix uniquely identifies
+    /// a stored key. Cache hits can borrow it directly from the caller's path.
     cache: Arc<MetadataCache>,
     cache_subscription: std::sync::OnceLock<Option<crate::raft::ApplySubscription>>,
     metadata_image: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
 }
 
+/// Both paths are relative to the zone root or to the same cached subtree.
+fn subtree_suffix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    if root.is_empty() {
+        Some(path)
+    } else if path == root {
+        Some("")
+    } else {
+        path.strip_prefix(root)?.strip_prefix('/')
+    }
+}
+
 /// Register the apply-side cache invalidator for one zone metastore.
 ///
-/// Ordinary and conditional metadata replacements and deletions evict the
-/// affected row. The zone-relative key is
-/// translated back to the caller-facing global path (the form this metastore
-/// caches under) before evicting. The mount owns its subscription and the
-/// callback holds a weak cache reference for in-flight notifications.
-///
-/// Called at construction for an already-bound zone, and at resolve time for a
-/// deferred one, so both bindings get the same coherence guarantee.
+/// The reader and the apply callback address the same subtree-relative row.
+/// The callback holds a weak reference so an in-flight apply can finish when
+/// the mount's subscription drops.
 fn register_cache_invalidator(
     node: &ZoneConsensus<FullStateMachine>,
     cache: &Arc<MetadataCache>,
-    mount_point: &str,
     target_subtree: &str,
 ) -> Option<crate::raft::ApplySubscription> {
     let cache_for_cb = Arc::downgrade(cache);
-    let mount_point_for_cb = mount_point.to_string();
-    let subtree_for_cb = target_subtree.to_string();
+    let subtree = target_subtree.trim_start_matches('/').to_owned();
     node.subscribe_apply_observer(move |entry: &AppliedEntry| {
         let Some(cache_for_cb) = cache_for_cb.upgrade() else {
             return;
@@ -170,15 +160,21 @@ fn register_cache_invalidator(
             old_key, new_key, ..
         } = entry.command
         {
-            let old_prefix = format!("{}/", old_key.trim_end_matches('/'));
-            let new_prefix = format!("{}/", new_key.trim_end_matches('/'));
-            cache_for_cb.invalidate_where(|path| {
-                let key = compose_zone_key(&mount_point_for_cb, &subtree_for_cb, path);
-                key == *old_key
-                    || key == *new_key
-                    || key.starts_with(&old_prefix)
-                    || key.starts_with(&new_prefix)
+            // Moving an ancestor changes every row in the view. Moving a
+            // descendant changes only that suffix and its children.
+            let ranges = [old_key, new_key].map(|key| {
+                let changed = key.trim_start_matches('/');
+                subtree_suffix(changed, &subtree)
+                    .or_else(|| subtree_suffix(&subtree, changed).map(|_| ""))
             });
+            if ranges.iter().any(Option::is_some) {
+                cache_for_cb.invalidate_where(|key| {
+                    ranges
+                        .iter()
+                        .flatten()
+                        .any(|root| subtree_suffix(key, root).is_some())
+                });
+            }
             return;
         }
         let zone_key = match entry.command {
@@ -195,14 +191,9 @@ fn register_cache_invalidator(
             } => key.as_str(),
             _ => return,
         };
-        // Every mount on this zone observes every key it commits, so a key
-        // outside MY subtree belongs to a sibling mount. Translating it here
-        // would evict a path this cache never held and leave the real entry
-        // stale — a silent read-your-writes failure.
-        let Some(global) = project_zone_key(&mount_point_for_cb, &subtree_for_cb, zone_key) else {
-            return;
-        };
-        cache_for_cb.invalidate(&global);
+        if let Some(key) = subtree_suffix(zone_key.trim_start_matches('/'), &subtree) {
+            cache_for_cb.invalidate(key);
+        }
     })
 }
 
@@ -261,9 +252,7 @@ impl ZoneMetaStore {
         target_subtree: String,
     ) -> Self {
         let cache = Arc::new(MetadataCache::default());
-        // Each mount projects the committed zone key into its own global
-        // namespace before evicting the derived cache entry.
-        let subscription = register_cache_invalidator(&node, &cache, &mount_point, &target_subtree);
+        let subscription = register_cache_invalidator(&node, &cache, &target_subtree);
         Self {
             binding: ZoneBinding::Ready(node),
             runtime,
@@ -345,12 +334,7 @@ impl ZoneMetaStore {
                     ))
                 })?;
                 self.cache_subscription.get_or_init(|| {
-                    register_cache_invalidator(
-                        node,
-                        &self.cache,
-                        &self.mount_point,
-                        &self.target_subtree,
-                    )
+                    register_cache_invalidator(node, &self.cache, &self.target_subtree)
                 });
                 Ok(node)
             }
@@ -473,7 +457,7 @@ pub(crate) fn subtree_or_whole_zone(raw: &str) -> String {
 /// subtree is exactly the three replicated A2A prefixes — the hot path.
 ///
 /// A path that does not sit under `mount_point` is a caller bug, caught by the
-/// `debug_assert!` in `under_mount`; release mode degrades rather than panics.
+/// `debug_assert!` in `mount_relative_path`; release mode degrades rather than panics.
 pub(crate) fn compose_zone_key(mount_point: &str, target_subtree: &str, full_path: &str) -> String {
     // Delegates, rather than implementing. The kernel router derives a mount's
     // CONTENT address from the same rule, and the two have to agree — they did
@@ -493,6 +477,7 @@ pub(crate) fn compose_zone_key(mount_point: &str, target_subtree: &str, full_pat
     }
 }
 
+use kernel::core::vfs_router::mount_relative_path;
 pub(crate) use kernel::core::vfs_router::project_zone_key;
 
 pub(crate) fn proto_to_kernel(bytes: &[u8]) -> Result<KernelFileMetadata, MetaStoreError> {
@@ -625,7 +610,8 @@ impl MetaStore for ZoneMetaStore {
         // still be there until the replica applies the write and evicts it.
         let node = self.own_writes_visible("get", path)?;
         let image = self.image_clock(node);
-        self.cache.get_or_load(path, image, || {
+        let suffix = mount_relative_path(path, &self.mount_point);
+        self.cache.get_or_load(suffix, image, || {
             self.read_metadata_image(path)?
                 .as_deref()
                 .map(|bytes| self.decode_metadata(bytes))
@@ -643,8 +629,11 @@ impl MetaStore for ZoneMetaStore {
             _ => {}
         }
         let node = self.own_writes_visible("get_batch", &paths[0])?;
+        let suffixes = paths
+            .iter()
+            .map(|path| mount_relative_path(path, &self.mount_point));
         self.cache
-            .get_batch_or_load(paths, self.image_clock(node), || {
+            .get_batch_or_load(suffixes, self.image_clock(node), || {
                 let keys = paths
                     .iter()
                     .map(|path| self.to_zone_key(path))
@@ -683,8 +672,9 @@ impl MetaStore for ZoneMetaStore {
 
     fn delete(&self, path: &str) -> Result<bool, MetaStoreError> {
         // Invalidate cache pre-propose (race-safe).
-        self.cache.invalidate(path);
         let zone_key = self.to_zone_key(path);
+        self.cache
+            .invalidate(mount_relative_path(path, &self.mount_point));
         let cmd = Command::DeleteMetadata { key: zone_key };
         let result = bridge_block_on(&self.runtime, self.node()?.propose(cmd))
             .map_err(|e| proposal_error(format_args!("ZoneMetaStore.delete({path})"), &e))?;
