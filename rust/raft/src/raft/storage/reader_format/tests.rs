@@ -166,3 +166,40 @@ fn unknown_reader_format_cannot_be_reopened_or_replaced_by_snapshot() {
         before
     );
 }
+
+#[test]
+fn file_floor_is_independent_and_survives_compaction_snapshot_and_reopen() {
+    for control_first in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = RaftStorage::open(directory.path()).unwrap();
+        storage.append(&entries(1, 7)).unwrap();
+        if control_first {
+            storage.prepare_replica_control_reader().unwrap();
+        }
+        storage.prepare_file_reader().unwrap();
+        assert_eq!(
+            storage.replica_control_reader_required().unwrap(),
+            control_first
+        );
+        let assert_floor = |storage: &RaftStorage, expected| {
+            let raw = storage.state.get(KEY_FIRST_INDEX).unwrap().unwrap();
+            assert_eq!(
+                LogBoundary::decode(Some(&raw)).unwrap().requirements,
+                expected
+            );
+        };
+        if !control_first {
+            assert_floor(&storage, FILE_BODIES);
+            storage.prepare_replica_control_reader().unwrap();
+        }
+        storage.prepare_file_reader().unwrap();
+        assert_floor(&storage, BOTH);
+        storage.compact(3).unwrap();
+        assert_floor(&storage, BOTH);
+        storage.apply_snapshot(&snapshot(8)).unwrap();
+        assert_floor(&storage, BOTH);
+        drop(storage);
+        let reopened = RaftStorage::open(directory.path()).unwrap();
+        assert_floor(&reopened, BOTH);
+    }
+}

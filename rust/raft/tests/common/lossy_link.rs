@@ -15,9 +15,10 @@ use nexus_raft::raft::message_bound::MAX_RAFT_MESSAGE_BYTES;
 use nexus_raft::transport::proto::nexus::raft::{
     zone_transport_service_client::ZoneTransportServiceClient,
     zone_transport_service_server::{ZoneTransportService, ZoneTransportServiceServer},
-    PrepareReplicaControlReaderRequest, PrepareReplicaControlReaderResponse,
-    ReplicateEntriesRequest, ReplicateEntriesResponse, SnapshotChunkRequest, SnapshotChunkResponse,
-    SnapshotEcStateRequest, SnapshotEcStateResponse, StepMessageRequest, StepMessageResponse,
+    PrepareFileReaderRequest, PrepareFileReaderResponse, PrepareReplicaControlReaderRequest,
+    PrepareReplicaControlReaderResponse, ReplicateEntriesRequest, ReplicateEntriesResponse,
+    SnapshotChunkRequest, SnapshotChunkResponse, SnapshotEcStateRequest, SnapshotEcStateResponse,
+    StepMessageRequest, StepMessageResponse,
 };
 use protobuf::Message as _;
 use raft::eraftpb::MessageType;
@@ -158,6 +159,16 @@ impl ZoneTransportService for LossyLink {
         self.target
             .clone()
             .step_replica_control_v1(request.into_inner())
+            .await
+    }
+
+    async fn prepare_file_reader_v1(
+        &self,
+        request: Request<PrepareFileReaderRequest>,
+    ) -> Result<Response<PrepareFileReaderResponse>, Status> {
+        self.target
+            .clone()
+            .prepare_file_reader_v1(request.into_inner())
             .await
     }
 

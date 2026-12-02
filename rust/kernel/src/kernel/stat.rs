@@ -1,4 +1,5 @@
 //! Metadata observation for point and grouped Stat calls.
+use super::file_mount::{open_read_view, BatchFileViews};
 use super::syscall_impl::{has_local_content_origin, reference_file_metadata};
 use super::{validate_path_fast, Kernel, KernelError, StatResult};
 use crate::abc::meta_store::{
@@ -81,6 +82,9 @@ impl Kernel {
             StatTarget::Observed(result) => return Ok(result),
             StatTarget::Mount(route) => route,
         };
+        if let Some(view) = open_read_view(&route)? {
+            return self.stat_in_file_view(path, zone, route, view.as_ref());
+        }
         let lookup = if let Some(store) = route.metastore.as_ref() {
             if let Some(entry) = store.get(path).map_err(store_error)? {
                 return self.stat_from_metadata(path, zone, route, entry);
@@ -101,10 +105,16 @@ impl Kernel {
         use std::collections::BTreeMap;
         let mut results: Vec<_> = (0..paths.len()).map(|_| None).collect();
         let mut groups = BTreeMap::new();
+        let mut views = BatchFileViews::default();
         for (index, path) in paths.iter().enumerate() {
             match self.stat_target(path, zone)? {
                 StatTarget::Observed(result) => results[index] = result,
                 StatTarget::Mount(route) => {
+                    if let Some(view) = views.get(&route)? {
+                        results[index] =
+                            self.stat_in_file_view(path, zone, route, view.as_ref())?;
+                        continue;
+                    }
                     let Some(store) = route.metastore.clone() else {
                         results[index] =
                             self.finish_stat(path, zone, route, StatLookup::Missing, true)?;
@@ -149,6 +159,20 @@ impl Kernel {
             }
         }
         Ok(results)
+    }
+
+    fn stat_in_file_view(
+        &self,
+        path: &str,
+        zone: &str,
+        route: RouteResult,
+        view: &dyn crate::abc::object_store::FileReadView,
+    ) -> Result<Option<StatResult>, KernelError> {
+        if let Some(entry) = view.metadata(path).map_err(store_error)? {
+            return self.stat_from_metadata(path, zone, route, entry);
+        }
+        let has_children = view.is_implicit_directory(path).map_err(store_error)?;
+        Ok(has_children.then(|| directory(path, &route, DT_DIR)))
     }
 
     fn unmounted_stat(&self, path: &str) -> Result<Option<StatResult>, KernelError> {

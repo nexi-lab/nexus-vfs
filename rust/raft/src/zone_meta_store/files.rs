@@ -1,0 +1,242 @@
+use super::{bridge_block_on, kernel_to_proto, proposal_error, ZoneMetaStore};
+use crate::raft::{
+    file_versions::{Operation, Receipt, PAGE},
+    Command, CommandResult,
+};
+use kernel::abc::object_store::{
+    FilePublication, FilePublisher, FileReadView, ObjectStore, StorageError, WriteResult,
+};
+use kernel::kernel::OperationContext;
+use kernel::meta_store::{FileMetadata, MetaStore, MetaStoreError};
+use std::sync::Arc;
+
+pub(crate) struct ReplicatedFiles(pub Arc<ZoneMetaStore>);
+
+fn err(message: impl std::fmt::Display) -> MetaStoreError {
+    MetaStoreError::IOError(message.to_string())
+}
+
+fn publication_unavailable() -> MetaStoreError {
+    MetaStoreError::Unavailable("replicated file publication is not active".into())
+}
+
+impl ReplicatedFiles {
+    fn submit(&self, op: Operation) -> Result<CommandResult, MetaStoreError> {
+        let result = bridge_block_on(
+            &self.0.runtime,
+            self.0.node()?.propose(Command::FileVersion(op)),
+        )
+        .map_err(|e| proposal_error("file publication", &e))?;
+        match result {
+            CommandResult::Error(reason) => Err(err(reason)),
+            other => Ok(other),
+        }
+    }
+
+    fn bytes(&self, id: &str) -> Result<Vec<u8>, MetaStoreError> {
+        let view = bridge_block_on(
+            &self.0.runtime,
+            self.0
+                .node()?
+                .with_state_machine(|sm| sm.selected_file_view()),
+        )
+        .map_err(err)?
+        .ok_or_else(publication_unavailable)?;
+        view.file_body(id, 0, None).map_err(err)
+    }
+
+    fn stage(&self, data: &[u8]) -> Result<u64, MetaStoreError> {
+        let mut pages = data.chunks(PAGE);
+        let first = pages.next().unwrap_or_default();
+        let CommandResult::Value(raw) = self.submit(Operation::Start(first.to_vec()))? else {
+            return Err(err("stage receipt missing"));
+        };
+        let stage = u64::from_be_bytes(raw.try_into().map_err(|_| err("invalid stage receipt"))?);
+        let mut offset = first.len() as u64;
+        for bytes in pages {
+            if !matches!(
+                self.submit(Operation::Extend {
+                    stage,
+                    offset,
+                    bytes: bytes.to_vec()
+                })?,
+                CommandResult::Success
+            ) {
+                return Err(err("missing extent acknowledgement"));
+            }
+            offset += bytes.len() as u64;
+        }
+        Ok(stage)
+    }
+}
+
+struct PublishedView {
+    mount: Arc<ZoneMetaStore>,
+    view: crate::raft::file_versions::FileView,
+}
+
+impl FileReadView for PublishedView {
+    fn metadata(&self, path: &str) -> Result<Option<FileMetadata>, MetaStoreError> {
+        self.view
+            .metadata(&self.mount.to_zone_key(path))
+            .map_err(err)?
+            .as_deref()
+            .map(|bytes| self.mount.decode_metadata(bytes))
+            .transpose()
+    }
+
+    fn is_implicit_directory(&self, path: &str) -> Result<bool, MetaStoreError> {
+        self.view
+            .has_children(&self.mount.to_zone_key(path))
+            .map_err(err)
+    }
+
+    fn content(&self, id: &str) -> Result<Vec<u8>, StorageError> {
+        self.view
+            .file_body(id, 0, None)
+            .map_err(|error| StorageError::IOError(std::io::Error::other(error)))
+    }
+}
+
+impl FilePublisher for ReplicatedFiles {
+    fn namespace(&self) -> &dyn MetaStore {
+        self.0.as_ref()
+    }
+
+    fn read_view(&self) -> Result<Arc<dyn FileReadView>, MetaStoreError> {
+        let node = self.0.node()?;
+        let view = bridge_block_on(&self.0.runtime, async {
+            tokio::time::timeout(
+                crate::raft::REPLICA_READ_BUDGET,
+                node.read_linearizable(|state| state.selected_file_view()),
+            )
+            .await
+        })
+        .map_err(|_| super::read_barrier_timeout("file namespace read barrier timed out"))?
+        .map_err(|error| {
+            MetaStoreError::Unavailable(format!("file namespace read barrier: {error}"))
+        })?
+        .map_err(err)?
+        .ok_or_else(publication_unavailable)?;
+        Ok(Arc::new(PublishedView {
+            mount: self.0.clone(),
+            view,
+        }))
+    }
+
+    fn replace(
+        &self,
+        mut attributes: FileMetadata,
+        input: &[u8],
+        offset: u64,
+    ) -> Result<FilePublication, MetaStoreError> {
+        let mut merged;
+        let mut expected = None;
+        let bytes = if offset == 0 {
+            input
+        } else {
+            let old = self
+                .0
+                .get(&attributes.path)?
+                .and_then(|m| m.content_id)
+                .ok_or_else(|| err("partial write requires a published file"))?;
+            merged = self.bytes(&old)?;
+            let start = usize::try_from(offset).map_err(err)?;
+            let end = start
+                .checked_add(input.len())
+                .ok_or_else(|| err("file exceeds addressable range"))?;
+            merged
+                .try_reserve(end.saturating_sub(merged.len()))
+                .map_err(err)?;
+            merged.resize(merged.len().max(end), 0);
+            merged[start..end].copy_from_slice(input);
+            expected = Some(old);
+            merged.as_slice()
+        };
+        let stage = self.stage(bytes)?;
+        let path = attributes.path.clone();
+        let key = self.0.to_zone_key(&path);
+        attributes.path = key.clone();
+        // The disposable schedule probe only runs in an explicitly armed test directory.
+        if (path == "/agents/publish-race" || path == "/agents/partial-race")
+            && std::path::Path::new("hold-revision").is_file()
+        {
+            let gen = self.0.get(&path)?.map_or(0, |m| m.gen);
+            std::fs::write("observed-revision", gen.to_string()).map_err(err)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
+            while std::path::Path::new("hold-revision").is_file() {
+                if std::time::Instant::now() >= deadline {
+                    return Err(err("test publication gate expired"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        super::import_fixture::pause_attribute_race(&path, "body")?;
+        let CommandResult::Value(raw) = self.submit(Operation::Publish {
+            key,
+            stage,
+            size: bytes.len() as u64,
+            attributes: kernel_to_proto(&attributes)?,
+            expected,
+        })?
+        else {
+            return Err(MetaStoreError::OutcomeUnknown(
+                "publication result missing".into(),
+            ));
+        };
+        let receipt: Receipt = bincode::deserialize(&raw)
+            .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?;
+        let published = FilePublication {
+            previous: receipt
+                .previous
+                .as_deref()
+                .map(|b| self.0.decode_metadata(b))
+                .transpose()
+                .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?,
+            selected: self
+                .0
+                .decode_metadata(&receipt.selected)
+                .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?,
+        };
+        if path == "/agents/publish-race" && std::path::Path::new("hold-receipt").is_file() {
+            std::fs::write("committed-receipt", published.selected.gen.to_string()).map_err(err)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while std::path::Path::new("hold-receipt").is_file() {
+                if std::time::Instant::now() >= deadline {
+                    return Err(MetaStoreError::OutcomeUnknown(
+                        "test receipt gate expired".into(),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        Ok(published)
+    }
+}
+
+impl ObjectStore for ReplicatedFiles {
+    fn name(&self) -> &str {
+        "replicated-files"
+    }
+    fn file_publisher(&self) -> Option<&dyn FilePublisher> {
+        Some(self)
+    }
+    fn write_content(
+        &self,
+        _data: &[u8],
+        _id: &str,
+        _ctx: &OperationContext,
+        _offset: u64,
+    ) -> Result<WriteResult, StorageError> {
+        Err(StorageError::NotSupported(
+            "file publication requires a path",
+        ))
+    }
+    fn read_content(&self, id: &str, _ctx: &OperationContext) -> Result<Vec<u8>, StorageError> {
+        self.bytes(id)
+            .map_err(|e| StorageError::IOError(std::io::Error::other(e.to_string())))
+    }
+}
+
+#[cfg(test)]
+mod tests;

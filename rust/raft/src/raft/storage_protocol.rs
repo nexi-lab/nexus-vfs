@@ -10,6 +10,7 @@ pub(crate) enum StorageProtocol {
     RecordLifetime,
     ReplicaControl,
     SignedCrl,
+    Files,
 }
 
 impl Command {
@@ -32,6 +33,7 @@ impl Command {
             | Self::ApplyReplicaIssuance(_)
             | Self::ActivateReplicaControl { .. } => Some(StorageProtocol::ReplicaControl),
             Self::ApplyCrlControl(_) => Some(StorageProtocol::SignedCrl),
+            Self::EnableFileFormat | Self::FileVersion(_) => Some(StorageProtocol::Files),
             _ => None,
         }
     }

@@ -22,12 +22,17 @@ pub struct PreparedReplicaControl {
 pub enum ReplicaPreparationError {
     #[error(transparent)]
     Consensus(#[from] RaftError),
-    #[error("replica-control member {member} preparation: {error}")]
+    #[error("storage reader preparation for member {member}: {error}")]
     Member {
         member: u64,
         #[source]
         error: Box<crate::transport::TransportError>,
     },
+}
+
+enum ReaderPreparation {
+    ReplicaControl,
+    Files,
 }
 
 impl PreparedReplicaControl {
@@ -47,6 +52,48 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     pub async fn prepare_replica_control_members(
         &self,
     ) -> std::result::Result<PreparedReplicaControl, ReplicaPreparationError> {
+        let observed = self
+            .prepare_reader_members(ReaderPreparation::ReplicaControl)
+            .await?;
+        let (tx, rx) = oneshot::channel();
+        self.msg_tx
+            .try_send(super::RaftMsg::CompleteReplicaControlPreparation { observed, tx })
+            .map_err(channel_try_send_err)?;
+        Ok(rx.await.map_err(|_| RaftError::ChannelClosed)??)
+    }
+
+    pub(crate) async fn enable_file_format(&self) -> Result<super::CommandResult> {
+        if self
+            .file_format_active
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .read_linearizable(|sm| sm.file_format_enabled())
+                .await??
+        {
+            return Ok(super::CommandResult::Success);
+        }
+        let observed = self
+            .prepare_reader_members(ReaderPreparation::Files)
+            .await
+            .map_err(|error| RaftError::ProposalRejected(error.to_string()))?;
+        let (tx, rx) = oneshot::channel();
+        self.msg_tx
+            .try_send(super::RaftMsg::ProposeStorage {
+                submission: super::StorageSubmission {
+                    protocol: super::StorageProtocol::Files,
+                    command: super::Command::EnableFileFormat,
+                    configuration: Some(observed),
+                },
+                tx,
+            })
+            .map_err(channel_try_send_err)?;
+        super::storage_activation::await_storage_commit(rx).await
+    }
+
+    async fn prepare_reader_members(
+        &self,
+        reader: ReaderPreparation,
+    ) -> std::result::Result<StorageActivationView, ReplicaPreparationError> {
         let observed = self.storage_activation_view().await?;
         let members = observed.member_ids();
         let mut remote = Vec::new();
@@ -81,21 +128,25 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                         member: address.id,
                         error: Box::new(error),
                     })?;
-                client
-                    .prepare_replica_control_transport(&context.zone_id)
-                    .await
-                    .map_err(|error| ReplicaPreparationError::Member {
-                        member: address.id,
-                        error: Box::new(error),
-                    })?;
+                match reader {
+                    ReaderPreparation::ReplicaControl => {
+                        client
+                            .prepare_replica_control_transport(&context.zone_id)
+                            .await
+                    }
+                    ReaderPreparation::Files => client.prepare_file_reader(&context.zone_id).await,
+                }
+                .map_err(|error| ReplicaPreparationError::Member {
+                    member: address.id,
+                    error: Box::new(error),
+                })?;
             }
         }
-        self.prepare_replica_control_reader().await?;
-        let (tx, rx) = oneshot::channel();
-        self.msg_tx
-            .try_send(super::RaftMsg::CompleteReplicaControlPreparation { observed, tx })
-            .map_err(channel_try_send_err)?;
-        Ok(rx.await.map_err(|_| RaftError::ChannelClosed)??)
+        match reader {
+            ReaderPreparation::ReplicaControl => self.prepare_replica_control_reader().await?,
+            ReaderPreparation::Files => self.prepare_file_reader().await?,
+        }
+        Ok(observed)
     }
 }
 

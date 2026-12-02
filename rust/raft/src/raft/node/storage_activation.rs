@@ -61,6 +61,27 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         Ok(())
     }
 
+    pub(super) fn prepare_file_reader(&mut self) -> Result<()> {
+        if self.config.is_witness {
+            return Err(RaftError::UnsupportedOperation(
+                "replicated file storage requires full members",
+            ));
+        }
+        self.config.membership_policy.require_managed()?;
+        if self.failed {
+            return Err(RaftError::InvalidState("Raft driver has failed".into()));
+        }
+        if !self
+            .file_reader_prepared
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.raw_node.store().prepare_file_reader()?;
+            self.file_reader_prepared
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// The outbound dialect follows the original durable reader floor.
     /// This derived driver cache is initialized from storage on every boot.
     pub fn raft_message_protocol(&self) -> RaftMessageProtocol {
@@ -154,6 +175,20 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         }
         if let Some(observed) = &submission.configuration {
             self.validate_storage_activation_view(observed)?;
+        }
+        if submission.protocol == StorageProtocol::Files {
+            return if matches!(submission.command, Command::EnableFileFormat)
+                && submission.configuration.is_some()
+                && self
+                    .file_reader_prepared
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                Ok(())
+            } else {
+                Err(RaftError::UnsupportedOperation(
+                    "file format requires a prepared member configuration",
+                ))
+            };
         }
         match (self.config.membership_policy, submission.protocol) {
             (MembershipPolicy::FixedLocal, _) if submission.configuration.is_none() => Ok(()),

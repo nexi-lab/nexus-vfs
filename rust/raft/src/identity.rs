@@ -228,37 +228,13 @@ pub fn persist_peers(
     existing: &Identity,
     additions: &[String],
 ) -> Result<Identity, String> {
-    let mut merged = existing.peers.clone();
-    for peer in additions {
-        if !peer.is_empty() && !merged.iter().any(|p| p == peer) {
-            merged.push(peer.clone());
+    edit(identity_dir, Some(existing), |identity| {
+        for peer in additions {
+            if !peer.is_empty() && !identity.peers.contains(peer) {
+                identity.peers.push(peer.clone());
+            }
         }
-    }
-    // No-op if peer set unchanged AND the on-disk file already carries
-    // the current SCHEMA_VERSION.  A v1 file that survived without
-    // widening still needs a write to upgrade to v2 — otherwise a fresh
-    // `data_dir` wipe would find a v1 file with no zones, take the
-    // JoinFederationZones no-op branch, and never fill zones.
-    let on_disk_matches = merged == existing.peers
-        && identity_dir.join(IDENTITY_FILE).exists()
-        && existing.schema_version == SCHEMA_VERSION;
-    if on_disk_matches {
-        return Ok(existing.clone());
-    }
-    let updated = Identity {
-        schema_version: SCHEMA_VERSION,
-        peers: merged,
-        zones: existing.zones.clone(),
-    };
-    let path = identity_dir.join(IDENTITY_FILE);
-    atomic_write(&path, &updated)?;
-    tracing::info!(
-        identity_path = %path.display(),
-        peers = updated.peers.len(),
-        zones = updated.zones.len(),
-        "identity peers persisted",
-    );
-    Ok(updated)
+    })
 }
 
 /// Record this node's DURABLE role INTENT for a zone (voter/learner as the
@@ -275,32 +251,71 @@ pub fn persist_zone_intent(
     zone_id: &str,
     desired_role: IdentityZoneRole,
 ) -> Result<Identity, String> {
-    let mut zones = existing.zones.clone();
-    match zones.iter_mut().find(|z| z.zone_id == zone_id) {
-        Some(slot) => {
-            if slot.as_role == desired_role && existing.schema_version == SCHEMA_VERSION {
-                return Ok(existing.clone());
-            }
-            slot.as_role = desired_role;
+    edit(identity_dir, Some(existing), |identity| {
+        match identity
+            .zones
+            .iter_mut()
+            .find(|zone| zone.zone_id == zone_id)
+        {
+            Some(zone) => zone.as_role = desired_role,
+            None => identity.zones.push(IdentityZone {
+                zone_id: zone_id.to_owned(),
+                as_role: desired_role,
+            }),
         }
-        None => zones.push(IdentityZone {
-            zone_id: zone_id.to_string(),
-            as_role: desired_role,
-        }),
-    }
-    let updated = Identity {
-        schema_version: SCHEMA_VERSION,
-        peers: existing.peers.clone(),
-        zones,
+    })
+}
+
+/// Enroll newly discovered zones as learners. Store the entire selection
+/// before the first join so a restart retains every intended role.
+pub fn remember_discovered_zones(
+    identity_dir: &Path,
+    zone_ids: &[String],
+) -> Result<Identity, String> {
+    edit(identity_dir, None, |identity| {
+        for id in zone_ids {
+            if !identity.zones.iter().any(|zone| zone.zone_id == *id) {
+                identity.zones.push(IdentityZone {
+                    zone_id: id.clone(),
+                    as_role: IdentityZoneRole::Learner,
+                });
+            }
+        }
+    })
+}
+
+fn edit(
+    dir: &Path,
+    initial: Option<&Identity>,
+    change: impl FnOnce(&mut Identity),
+) -> Result<Identity, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create identity dir '{}': {e}", dir.display()))?;
+    // Zone setup, discovery and an offline CLI can update different fields.
+    // Lock the stable name across the read and replacement of identity.json.
+    let path = dir.join(IDENTITY_FILE);
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))
+        .map_err(|e| format!("open identity lock: {e}"))?;
+    lock.lock()
+        .map_err(|e| format!("acquire identity lock: {e}"))?;
+    let exists = path
+        .try_exists()
+        .map_err(|e| format!("inspect identity: {e}"))?;
+    let current = if exists {
+        load(dir)?
+    } else {
+        initial.cloned().unwrap_or_default()
     };
-    let path = identity_dir.join(IDENTITY_FILE);
-    atomic_write(&path, &updated)?;
-    tracing::info!(
-        identity_path = %path.display(),
-        zone = %zone_id,
-        desired_role = ?desired_role,
-        "identity zone role intent persisted",
-    );
+    let mut updated = current.clone();
+    change(&mut updated);
+    updated.schema_version = SCHEMA_VERSION;
+    if !exists || updated != current {
+        atomic_write(&path, &updated)?;
+    }
     Ok(updated)
 }
 
@@ -321,7 +336,13 @@ fn atomic_write(path: &Path, ident: &Identity) -> Result<(), String> {
             .map_err(|e| format!("sync tmp identity '{}': {e}", tmp.display()))?;
     }
     lib::file_durability::replace_file(&tmp, path)
-        .map_err(|e| format!("rename '{}' -> '{}': {e}", tmp.display(), path.display(),))
+        .map_err(|e| format!("rename '{}' -> '{}': {e}", tmp.display(), path.display()))?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        lib::file_durability::sync_directory(parent)
+            .map_err(|e| format!("sync identity directory '{}': {e}", parent.display()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -453,6 +474,35 @@ mod tests {
             mtime_before
         );
         assert_eq!(load(dir.path()).unwrap().zones, c.zones);
+    }
+
+    #[test]
+    fn discovery_and_independent_zone_updates_preserve_each_intent() {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let previous = load(path).unwrap();
+        std::thread::scope(|threads| {
+            threads.spawn(|| persist_peers(path, &previous, &["seed:1234".into()]).unwrap());
+            threads.spawn(|| {
+                persist_zone_intent(path, &previous, "private", IdentityZoneRole::Voter).unwrap()
+            });
+            threads.spawn(|| {
+                remember_discovered_zones(path, &["alpha".into(), "beta".into()]).unwrap()
+            });
+        });
+        let all =
+            remember_discovered_zones(path, &["private".into(), "alpha".into(), "beta".into()])
+                .unwrap();
+        assert_eq!(all.peers, ["seed:1234"]);
+        assert_eq!(all.zones.len(), 3);
+        for zone in all.zones {
+            let expected = if zone.zone_id == "private" {
+                IdentityZoneRole::Voter
+            } else {
+                IdentityZoneRole::Learner
+            };
+            assert_eq!(zone.as_role, expected);
+        }
     }
 
     #[test]

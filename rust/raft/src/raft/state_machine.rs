@@ -23,6 +23,7 @@ use super::Result;
 
 mod conditional_metadata;
 mod crl_control;
+pub mod file_versions;
 mod metadata_rename;
 mod node_identity;
 mod protected_metadata;
@@ -30,6 +31,9 @@ mod record_guard;
 mod replica_activation;
 mod replica_binding;
 mod replica_issuance;
+mod snapshot_image;
+#[cfg(feature = "consensus")]
+pub(crate) use snapshot_image::file_snapshot_image;
 mod storage_admission;
 pub use conditional_metadata::VersionedMetadata;
 pub use record_guard::GuardedRecordMutation;
@@ -341,17 +345,26 @@ pub enum Command {
     /// receipt in the same transaction. Appended for log compatibility.
     ApplyReplicaIssuance(Box<contracts::replica_credential::ReplicaIssuanceRequest>),
     /// Commit the one-way reader-protocol activation and its original operation.
-    ActivateReplicaControl { operation_id: String },
+    ActivateReplicaControl {
+        operation_id: String,
+    },
     /// Native atomic signed-CRL transition. Existing command indices stay fixed.
     /// This has a separate storage admission domain and durable reader floor.
     ApplyCrlControl(Box<contracts::crl_control::CrlControlRequest>),
+    FileVersion(file_versions::Operation),
+    EnableFileFormat,
 }
 
 impl Command {
     /// Ordinary commands that replace, remove or reinterpret a metadata image.
     pub(super) fn ordinary_metadata_key(&self) -> Option<&str> {
         match self {
-            Self::SetMetadata { key, .. }
+            Self::FileVersion(file_versions::Operation::SetAttributes { key, .. })
+            | Self::FileVersion(file_versions::Operation::Publish { key, .. })
+            | Self::FileVersion(file_versions::Operation::ImportPage(
+                file_versions::ImportPage { key, .. },
+            ))
+            | Self::SetMetadata { key, .. }
             | Self::DeleteMetadata { key }
             | Self::CasSetMetadata { key, .. }
             | Self::AdjustCounter { key, .. } => Some(key),
@@ -426,6 +439,10 @@ pub enum CommandResult {
 /// File content is NOT stored in the state machine - it remains in
 /// the content-addressable storage (CAS) backend (S3, GCS, local).
 pub trait StateMachine: Send + Sync {
+    fn file_format_enabled(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// The committed activation fact; a transport probe is not a stored fact.
     fn replica_control_activation(&self) -> Result<Option<ReplicaControlActivation>> {
         Ok(None)
@@ -750,7 +767,7 @@ impl StateMachine for WitnessStateMachineInMemory {
         if data.is_empty() {
             return Ok(());
         }
-        let snapshot: Snapshot = bincode::deserialize(data)?;
+        let snapshot = Snapshot::decode(data)?;
         storage_admission::validate_snapshot_reader(&snapshot, policy, replica_reader)
     }
 
@@ -858,7 +875,7 @@ impl StateMachine for WitnessStateMachine {
         if data.is_empty() {
             return Ok(());
         }
-        let snapshot: Snapshot = bincode::deserialize(data)?;
+        let snapshot = Snapshot::decode(data)?;
         storage_admission::validate_snapshot_reader(&snapshot, policy, replica_reader)
     }
 
@@ -1121,6 +1138,7 @@ pub struct FullStateMachine {
     /// [`Self::get_control_state`] / [`Self::list_control_state`]. Keyed by
     /// ``namespace\0key``.
     control_state: RedbTree,
+    file_versions: RedbTree,
     /// Advisory lock SSOT — shared with the kernel's `LockManager`.
     advisory: Arc<Mutex<LockState>>,
     /// Last applied metadata/Noop log index (persisted to redb).
@@ -1207,6 +1225,25 @@ impl MountDecl {
     }
 }
 
+#[cfg(all(feature = "grpc", has_protos))]
+fn has_metadata_children_in(txn: &redb::ReadTransaction, table: &str, path: &str) -> Result<bool> {
+    let storage_error = |e: redb::StorageError| super::RaftError::Storage(e.to_string());
+    let rows = match txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(table)) {
+        Ok(rows) => rows,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(error) => return Err(super::RaftError::Storage(error.to_string())),
+    };
+    let prefix = format!("{}/", path.trim_end_matches('/'));
+    let mut range = rows
+        .range::<&[u8]>(prefix.as_bytes()..)
+        .map_err(storage_error)?;
+    Ok(range
+        .next()
+        .transpose()
+        .map_err(storage_error)?
+        .is_some_and(|(key, _)| key.value().starts_with(prefix.as_bytes())))
+}
+
 impl FullStateMachine {
     /// Create a new full state machine with its own advisory-lock Arc.
     ///
@@ -1226,6 +1263,7 @@ impl FullStateMachine {
         let metadata = store.tree(TREE_METADATA)?;
         let stream_entries = store.tree(TREE_STREAM_ENTRIES)?;
         let control_state = store.tree(TREE_CONTROL_STATE)?;
+        let file_versions = store.tree(file_versions::TABLE)?;
 
         // Load last_applied from metadata tree.
         let last_applied = match metadata.get(KEY_LAST_APPLIED)? {
@@ -1248,6 +1286,7 @@ impl FullStateMachine {
             metadata,
             stream_entries,
             control_state,
+            file_versions,
             advisory,
             last_applied: Arc::new(AtomicU64::new(last_applied)),
             apply_observers: Arc::new(parking_lot::RwLock::new(Vec::new())),
@@ -1663,13 +1702,12 @@ impl FullStateMachine {
     /// Whether the metadata range for the directory contains at least one child.
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn has_metadata_children(&self, path: &str) -> Result<bool> {
-        let prefix = format!("{}/", path.trim_end_matches('/'));
-        let mut found = false;
-        self.metadata.for_each_prefix(prefix.as_bytes(), |_, _| {
-            found = true;
-            Ok(false)
-        })?;
-        Ok(found)
+        let txn = self
+            .metadata
+            .raw_db()
+            .begin_read()
+            .map_err(|e| super::RaftError::Storage(e.to_string()))?;
+        has_metadata_children_in(&txn, self.metadata.name(), path)
     }
 
     /// List all metadata with prefix.
@@ -1948,6 +1986,8 @@ struct Snapshot {
     /// ``serde(default)`` so pre-control-store snapshots still restore (empty).
     #[serde(default)]
     control_state: HashMap<String, Vec<u8>>,
+    #[serde(skip)]
+    file_versions: snapshot_image::Rows,
     /// Advisory lock SSOT at snapshot time (clone of the BTreeMap).
     advisory: LockState,
     /// Last applied index.
@@ -1956,8 +1996,9 @@ struct Snapshot {
 
 #[cfg(test)]
 pub(crate) fn assert_snapshots_equal(left: &[u8], right: &[u8]) {
-    let left: Snapshot = bincode::deserialize(left).unwrap();
-    let right: Snapshot = bincode::deserialize(right).unwrap();
+    let left = Snapshot::decode(left).unwrap();
+    let right = Snapshot::decode(right).unwrap();
+    assert_eq!(left.file_versions, right.file_versions);
     assert_eq!(left.metadata, right.metadata);
     assert_eq!(left.stream_entries, right.stream_entries);
     assert_eq!(left.control_state, right.control_state);
@@ -1975,6 +2016,7 @@ impl FullStateMachine {
     /// inside a caller-provided transaction for atomicity with `last_applied`.
     fn execute(&self, command: &Command) -> Result<CommandResult> {
         match command {
+            Command::FileVersion(_) | Command::EnableFileFormat => Err(super::RaftError::InvalidState("file publication requires consensus".into())),
             Command::SetMetadata { key, value } => self.apply_set_metadata(key, value),
             Command::CasSetMetadata {
                 key,
@@ -2067,9 +2109,15 @@ impl FullStateMachine {
     /// could cause non-idempotent commands (e.g. AdjustCounter) to replay.
     fn execute_metadata_in_txn(
         &self,
+        index: u64,
         txn: &redb::WriteTransaction,
         command: &Command,
     ) -> Result<CommandResult> {
+        if self.obsolete_publication(txn, command)? {
+            return Ok(CommandResult::Error(
+                "this zone requires replicated file publication".into(),
+            ));
+        }
         if let Some(refusal) = self.record_guard_refusal(txn, command)? {
             return Ok(refusal);
         }
@@ -2105,6 +2153,8 @@ impl FullStateMachine {
                 value,
                 incarnation,
             } => self.retire_record_guard_in_txn(txn, key, expected_version, value, *incarnation),
+            Command::FileVersion(op) => self.apply_file_version(txn, index, op),
+            Command::EnableFileFormat => self.enable_file_format(txn),
             Command::SetMetadata { key, value } => {
                 self.refresh_tracked_version(txn, key)?;
                 let mut table = txn
@@ -2569,7 +2619,7 @@ impl FullStateMachine {
         index: u64,
         command: &Command,
     ) -> CommandResult {
-        match self.execute_metadata_in_txn(txn, command) {
+        match self.execute_metadata_in_txn(index, txn, command) {
             Ok(result) => result,
             Err(e) => {
                 panic!(
@@ -2593,6 +2643,10 @@ impl FullStateMachine {
 }
 
 impl StateMachine for FullStateMachine {
+    fn file_format_enabled(&self) -> Result<bool> {
+        self.read_file_format()
+    }
+
     fn validate_storage_reader(
         &self,
         policy: super::MembershipPolicy,
@@ -2607,7 +2661,7 @@ impl StateMachine for FullStateMachine {
         policy: super::MembershipPolicy,
         replica_reader: bool,
     ) -> Result<()> {
-        let snapshot: Snapshot = bincode::deserialize(data)?;
+        let snapshot = Snapshot::decode(data)?;
         self.validate_owned_snapshot_reader(&snapshot, policy, replica_reader)
     }
 
@@ -2635,7 +2689,7 @@ impl StateMachine for FullStateMachine {
         data: &[u8],
         policy: super::MembershipPolicy,
     ) -> Result<()> {
-        let snapshot: Snapshot = bincode::deserialize(data)?;
+        let snapshot = Snapshot::decode(data)?;
         self.validate_owned_snapshot_policy(&snapshot, policy)
     }
 
@@ -2643,7 +2697,11 @@ impl StateMachine for FullStateMachine {
         Ok(command.requires_conditional_sc()
             || command.requires_replica_sc()
             || super::member_address::is_record_command(command)
-            || self.ordinary_write_is_protected(command)?)
+            || self.ordinary_write_is_protected(command)?
+            || (command
+                .ordinary_metadata_key()
+                .is_some_and(|key| key.starts_with('/'))
+                && self.file_format_enabled()?))
     }
 
     fn apply_local(&mut self, command: &Command) -> Result<CommandResult> {
@@ -2782,12 +2840,15 @@ impl StateMachine for FullStateMachine {
         // missed EC keys change. DT_STREAM entries are NOT here: streams are
         // strong consistency (raft-committed), replicated via the log itself,
         // never the EC plane.
+        let replicated_files = self.file_format_enabled()?;
         let protected = self.protected_metadata_paths()?;
         Ok(self
             .list_metadata("")?
             .into_iter()
             .filter(|(key, _)| {
-                !conditional_metadata::is_managed_key(key) && !protected.contains(key)
+                !(replicated_files && key.starts_with('/'))
+                    && !conditional_metadata::is_managed_key(key)
+                    && !protected.contains(key)
             })
             .map(|(key, value)| Command::SetMetadata { key, value })
             .collect())
@@ -2982,14 +3043,18 @@ impl StateMachine for FullStateMachine {
             stream_entries,
             control_state,
             advisory,
+            file_versions: self
+                .file_versions
+                .iter()
+                .collect::<std::result::Result<_, _>>()?,
             last_applied: self.last_applied.load(Ordering::Relaxed),
         };
 
-        Ok(bincode::serialize(&snapshot)?)
+        snapshot.encode()
     }
 
     fn restore_snapshot(&mut self, data: &[u8]) -> Result<()> {
-        let snapshot: Snapshot = bincode::deserialize(data)?;
+        let snapshot = Snapshot::decode(data)?;
 
         // Check the reader format and original activation before replacing any
         // durable state. The owning driver also checks its membership policy.
@@ -3032,7 +3097,7 @@ impl FullStateMachine {
                 "missing full-member snapshot image or index (index {index})"
             )));
         }
-        let snapshot: Snapshot = bincode::deserialize(&image.data)?;
+        let snapshot = Snapshot::decode(&image.data)?;
         if snapshot.last_applied != index {
             return Err(super::RaftError::InvalidState(format!(
                 "snapshot application index {} differs from Raft index {index}",
@@ -3051,6 +3116,14 @@ impl FullStateMachine {
         replica_reader: bool,
     ) -> Result<()> {
         let snapshot = self.admit_raft_snapshot(image, policy, replica_reader)?;
+        if self.file_format_enabled()?
+            && snapshot.file_versions.is_empty()
+            && snapshot.last_applied >= self.last_applied_index()
+        {
+            return Err(super::RaftError::InvalidState(
+                "stored snapshot drops the committed file format".into(),
+            ));
+        }
         self.replace_snapshot(snapshot)
     }
 
@@ -3122,6 +3195,20 @@ impl FullStateMachine {
             }
         }
 
+        let file_def = redb::TableDefinition::<&[u8], &[u8]>::new(self.file_versions.name());
+        write_txn
+            .delete_table(file_def)
+            .map_err(snapshot_image::storage_error)?;
+        {
+            let mut files = write_txn
+                .open_table(file_def)
+                .map_err(snapshot_image::storage_error)?;
+            for (key, value) in &snapshot.file_versions {
+                files
+                    .insert(key.as_slice(), value.as_slice())
+                    .map_err(snapshot_image::storage_error)?;
+            }
+        }
         write_txn
             .commit()
             .map_err(|e| super::RaftError::Storage(format!("commit snapshot restore: {e}")))?;

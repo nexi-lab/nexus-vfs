@@ -74,6 +74,8 @@ use prost::Message;
 
 mod cache;
 mod conditional;
+pub(crate) mod files;
+pub mod import_fixture;
 mod protected;
 mod record_guard;
 use cache::MetadataCache;
@@ -181,7 +183,17 @@ fn register_cache_invalidator(
             return;
         }
         let zone_key = match entry.command {
-            Command::SetMetadata { key, .. }
+            Command::FileVersion(crate::raft::file_versions::Operation::SetAttributes {
+                key,
+                ..
+            })
+            | Command::FileVersion(crate::raft::file_versions::Operation::Publish {
+                key, ..
+            })
+            | Command::FileVersion(crate::raft::file_versions::Operation::ImportPage(
+                crate::raft::file_versions::ImportPage { key, .. },
+            ))
+            | Command::SetMetadata { key, .. }
             | Command::CasSetMetadata { key, .. }
             | Command::DeleteMetadata { key }
             | Command::WriteVersionedMetadata { key, .. }
@@ -292,6 +304,16 @@ impl ZoneMetaStore {
         mount_point: String,
         target_subtree: String,
     ) -> Arc<dyn MetaStore> {
+        Self::deferred_store(registry, zone_id, runtime, mount_point, target_subtree)
+    }
+
+    pub(crate) fn deferred_store(
+        registry: Arc<crate::raft::ZoneRaftRegistry>,
+        zone_id: &str,
+        runtime: tokio::runtime::Handle,
+        mount_point: String,
+        target_subtree: String,
+    ) -> Arc<Self> {
         Arc::new(Self {
             binding: ZoneBinding::Deferred {
                 registry,
@@ -470,6 +492,8 @@ pub(crate) fn compose_zone_key(mount_point: &str, target_subtree: &str, full_pat
 
 pub(crate) use kernel::core::vfs_router::project_zone_key;
 
+use crate::metadata_time::{format_timestamp_ms, parse_timestamp_ms};
+
 pub(crate) fn proto_to_kernel(bytes: &[u8]) -> Result<KernelFileMetadata, MetaStoreError> {
     let proto = ProtoFileMetadata::decode(bytes)
         .map_err(|e| MetaStoreError::IOError(format!("FileMetadata proto decode: {e}")))?;
@@ -494,8 +518,8 @@ pub(crate) fn proto_to_kernel(bytes: &[u8]) -> Result<KernelFileMetadata, MetaSt
         } else {
             Some(proto.mime_type)
         },
-        created_at_ms: None,
-        modified_at_ms: None,
+        created_at_ms: parse_timestamp_ms(&proto.created_at),
+        modified_at_ms: parse_timestamp_ms(&proto.modified_at),
         // The durable DT_MOUNT wiring path: this is the decoder a mount is
         // re-wired from on restart, so dropping the subtree here is what would
         // make a founder correct on its first boot and aliasing on its next.
@@ -531,7 +555,7 @@ pub(crate) fn proto_to_kernel(bytes: &[u8]) -> Result<KernelFileMetadata, MetaSt
     })
 }
 
-pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Vec<u8> {
+pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Result<Vec<u8>, MetaStoreError> {
     // Destructured EXHAUSTIVELY, with no `..`, so a field added to
     // `FileMetadata` is a compile error here rather than a value this encoder
     // silently drops. `FileMetadata` is encoded three ways in this repo and
@@ -546,8 +570,8 @@ pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Vec<u8> {
         entry_type,
         zone_id,
         mime_type,
-        created_at_ms: _,
-        modified_at_ms: _,
+        created_at_ms,
+        modified_at_ms,
         last_writer_address,
         target_zone_id,
         target_subtree,
@@ -555,6 +579,10 @@ pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Vec<u8> {
         owner_id,
     } = meta;
     let proto = ProtoFileMetadata {
+        created_at: format_timestamp_ms(*created_at_ms)
+            .map_err(|e| MetaStoreError::IOError(format!("file creation time: {e}")))?,
+        modified_at: format_timestamp_ms(*modified_at_ms)
+            .map_err(|e| MetaStoreError::IOError(format!("file modification time: {e}")))?,
         path: path.clone(),
         size: *size as i64,
         content_id: content_id.clone().unwrap_or_default(),
@@ -579,7 +607,7 @@ pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Vec<u8> {
         owner_id: owner_id.clone().unwrap_or_default(),
         ..Default::default()
     };
-    proto.encode_to_vec()
+    Ok(proto.encode_to_vec())
 }
 
 impl MetaStore for ZoneMetaStore {
@@ -607,6 +635,57 @@ impl MetaStore for ZoneMetaStore {
         })
     }
 
+    fn set_file_attributes(
+        &self,
+        mut defaults: KernelFileMetadata,
+        update: &kernel::abc::meta_store::FileAttributeUpdate,
+    ) -> Result<Option<u8>, MetaStoreError> {
+        let node = self.node()?;
+        if !node.file_reader_prepared() {
+            return update.apply_to_store(self, defaults);
+        }
+        let active = bridge_block_on(
+            &self.runtime,
+            node.with_state_machine(|sm| sm.raft_publication_active()),
+        )
+        .map_err(|e| MetaStoreError::Unavailable(e.to_string()))?;
+        if !active {
+            let observed = bridge_block_on(&self.runtime, async {
+                tokio::time::timeout(
+                    crate::raft::REPLICA_READ_BUDGET,
+                    node.read_linearizable(|sm| sm.raft_publication_active()),
+                )
+                .await
+            })
+            .map_err(|_| {
+                read_barrier_timeout("file publication read barrier timed out")
+            })?
+            .map_err(|e| MetaStoreError::Unavailable(e.to_string()))?
+            .map_err(|e| MetaStoreError::IOError(e.to_string()))?;
+            if !observed {
+                return update.apply_to_store(self, defaults);
+            }
+        }
+        let key = self.to_zone_key(&defaults.path);
+        defaults.path = key.clone();
+        import_fixture::pause_attribute_race(&key, "attrs")?;
+        let op = crate::raft::file_versions::Operation::SetAttributes {
+            key,
+            defaults: kernel_to_proto(&defaults)?,
+            update: update.clone(),
+        };
+        match bridge_block_on(&self.runtime, node.propose(Command::FileVersion(op)))
+            .map_err(|e| proposal_error("file attributes", &e))?
+        {
+            CommandResult::Value(raw) => bincode::deserialize(&raw)
+                .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string())),
+            CommandResult::Error(reason) => Err(MetaStoreError::IOError(reason)),
+            _ => Err(MetaStoreError::OutcomeUnknown(
+                "file attribute receipt is missing".into(),
+            )),
+        }
+    }
+
     fn put(&self, path: &str, mut metadata: KernelFileMetadata) -> Result<(), MetaStoreError> {
         let zone_key = self.to_zone_key(path);
         // Rewrite the proto's path field to match the stored key so
@@ -617,7 +696,7 @@ impl MetaStore for ZoneMetaStore {
         metadata.path = zone_key.clone();
         let cmd = Command::SetMetadata {
             key: zone_key,
-            value: kernel_to_proto(&metadata),
+            value: kernel_to_proto(&metadata)?,
         };
         let result = bridge_block_on(&self.runtime, self.node()?.propose(cmd))
             .map_err(|e| proposal_error(format_args!("ZoneMetaStore.put({path})"), &e))?;
@@ -687,7 +766,7 @@ impl MetaStore for ZoneMetaStore {
         bridge_block_on(&self.runtime, async {
             tokio::time::timeout(crate::raft::REPLICA_READ_BUDGET, read).await
         })
-        .map_err(|_| MetaStoreError::Unavailable("zone Stat read barrier timed out".into()))?
+        .map_err(|_| read_barrier_timeout("zone Stat read barrier timed out"))?
         .map_err(|e| MetaStoreError::Unavailable(format!("zone Stat read barrier: {e}")))?
     }
 
@@ -937,6 +1016,13 @@ fn append_offset(stream_prefix: &str, result: CommandResult) -> Result<u64, Meta
         CommandResult::Error(e) => Err(unknown(format!("apply answered with an error: {e}"))),
         _ => Err(unknown("apply returned no offset".to_string())),
     }
+}
+
+fn read_barrier_timeout(message: &'static str) -> MetaStoreError {
+    MetaStoreError::Visibility(kernel::meta_store::VisibilityError {
+        reason: kernel::meta_store::MetadataVisibility::ReadBarrierTimeout,
+        message: message.into(),
+    })
 }
 
 /// Preserve the state machine's answer even when a follower has yet to apply it.
@@ -1228,22 +1314,33 @@ mod tests {
             entry_type: 0, // DT_REG
             zone_id: Some("zone-a".to_string()),
             mime_type: Some("text/markdown".to_string()),
-            created_at_ms: None,
-            modified_at_ms: None,
+            created_at_ms: Some(-1),
+            modified_at_ms: Some(1_796_100_000_731),
             last_writer_address: Some("nexus-1:2028".to_string()),
             target_zone_id: Some("sharedzone".to_string()),
             target_subtree: Some("/agents".to_string()),
             link_target: None,
             owner_id: Some("user-alice".to_string()),
         };
-        let restored = proto_to_kernel(&kernel_to_proto(&meta)).unwrap();
+        let restored = proto_to_kernel(&kernel_to_proto(&meta).unwrap()).unwrap();
         assert_eq!(restored, meta);
 
+        assert!(kernel_to_proto(&KernelFileMetadata {
+            modified_at_ms: Some(i64::MAX),
+            ..meta.clone()
+        })
+        .is_err());
+
         let legacy = KernelFileMetadata {
+            created_at_ms: None,
+            modified_at_ms: None,
             owner_id: None,
             ..meta
         };
-        assert_eq!(proto_to_kernel(&kernel_to_proto(&legacy)).unwrap(), legacy);
+        assert_eq!(
+            proto_to_kernel(&kernel_to_proto(&legacy).unwrap()).unwrap(),
+            legacy
+        );
     }
 
     /// Pure-function translation is unit-testable without a live

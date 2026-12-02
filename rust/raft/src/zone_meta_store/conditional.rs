@@ -117,7 +117,7 @@ impl ConditionalMetadata for ZoneMetaStore {
             &self.runtime,
             node.replace_conditional_metadata(
                 key,
-                kernel_to_proto(&metadata),
+                kernel_to_proto(&metadata).map_err(ConditionalMetadataError::Failed)?,
                 expected_version.map(<[u8]>::to_vec),
                 rand::random(),
             ),

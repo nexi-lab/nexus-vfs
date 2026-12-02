@@ -12,6 +12,9 @@
 //! Naming note: the Rust trait is `MetaStore`, for visual symmetry
 //! with `ObjectStore` / `CacheStore`.
 
+mod file_attributes;
+pub use file_attributes::FileAttributeUpdate;
+
 // ── Dirent-type constants ────────────────────────────────────────────
 //
 // Values for [`FileMetadata::entry_type`] — mirrors the entry_type
@@ -118,6 +121,8 @@ pub enum StatLookup {
 /// Why a metadata operation could not observe the required revision locally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetadataVisibility {
+    /// The read deadline expired before the authority could supply a current view.
+    ReadBarrierTimeout,
     ReplicaBehind {
         required: u64,
         applied: u64,
@@ -226,6 +231,15 @@ pub struct PaginatedList {
 /// federation-layer concerns never leak up. Returned ``FileMetadata.path``
 /// values are likewise full paths.
 pub trait MetaStore: Send + Sync {
+    /// Apply only the supplied fields. Return the previous entry type, or None for a create.
+    fn set_file_attributes(
+        &self,
+        defaults: FileMetadata,
+        update: &FileAttributeUpdate,
+    ) -> Result<Option<u8>, MetaStoreError> {
+        update.apply_to_store(self, defaults)
+    }
+
     /// Qualified owner admission, record mutation and permanent retirement.
     fn as_guarded_records(
         &self,

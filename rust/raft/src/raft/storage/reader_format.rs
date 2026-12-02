@@ -2,12 +2,16 @@
 
 use super::*;
 
+const FILE_FORMAT: &[u8; 8] = b"NXRFMT01";
+pub(super) const REPLICA_CONTROL: u8 = 1;
+const FILE_BODIES: u8 = 2;
+const BOTH: u8 = REPLICA_CONTROL | FILE_BODIES;
 const VERSIONED_INDEX: &[u8; 8] = b"NXRIDX01";
 
 #[derive(Clone, Copy)]
 pub(super) struct LogBoundary {
     pub(super) index: u64,
-    versioned: bool,
+    requirements: u8,
 }
 
 impl LogBoundary {
@@ -15,12 +19,15 @@ impl LogBoundary {
         let Some(bytes) = bytes else {
             return Ok(Self {
                 index: 1,
-                versioned: false,
+                requirements: 0,
             });
         };
-        let (index, versioned) = match bytes.len() {
-            8 => (bytes, false),
-            16 if bytes.starts_with(VERSIONED_INDEX) => (&bytes[8..], true),
+        let (index, requirements) = match bytes.len() {
+            8 => (bytes, 0),
+            16 if bytes.starts_with(VERSIONED_INDEX) => (&bytes[8..], REPLICA_CONTROL),
+            17 if bytes.starts_with(FILE_FORMAT) && matches!(bytes[8], FILE_BODIES | BOTH) => {
+                (&bytes[9..], bytes[8])
+            }
             _ => {
                 return Err(RaftError::Storage(
                     "unsupported Raft log-boundary format".into(),
@@ -29,14 +36,20 @@ impl LogBoundary {
         };
         Ok(Self {
             index: u64::from_be_bytes(index.try_into().expect("validated index width")),
-            versioned,
+            requirements,
         })
     }
 
     fn encode(self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(if self.versioned { 16 } else { 8 });
-        if self.versioned {
-            bytes.extend_from_slice(VERSIONED_INDEX);
+        let mut bytes = Vec::with_capacity(17);
+        match self.requirements {
+            0 => {}
+            REPLICA_CONTROL => bytes.extend_from_slice(VERSIONED_INDEX),
+            FILE_BODIES | BOTH => {
+                bytes.extend_from_slice(FILE_FORMAT);
+                bytes.push(self.requirements);
+            }
+            _ => unreachable!("reader requirements validated on decode"),
         }
         bytes.extend_from_slice(&self.index.to_be_bytes());
         bytes
@@ -50,19 +63,37 @@ impl RaftStorage {
     /// Earlier readers reject the mandatory index record before starting Raft,
     /// including when the node uses a witness state machine.
     pub fn prepare_replica_control_reader(&self) -> Result<()> {
-        self.update_log_boundary(None, true)
+        self.update_log_boundary(None, REPLICA_CONTROL)
     }
 
     /// Inspect the durable local reader requirement without granting activation.
     pub fn replica_control_reader_required(&self) -> Result<bool> {
-        Ok(LogBoundary::decode(self.state.get(KEY_FIRST_INDEX)?.as_deref())?.versioned)
+        Ok(
+            LogBoundary::decode(self.state.get(KEY_FIRST_INDEX)?.as_deref())?.requirements
+                & REPLICA_CONTROL
+                != 0,
+        )
+    }
+
+    /// Require a file-capable reader on subsequent local opens. May be
+    /// prepared independently from fixed-local control-plane qualification.
+    pub fn prepare_file_reader(&self) -> Result<()> {
+        self.update_log_boundary(None, FILE_BODIES)
+    }
+
+    pub fn file_reader_required(&self) -> Result<bool> {
+        Ok(
+            LogBoundary::decode(self.state.get(KEY_FIRST_INDEX)?.as_deref())?.requirements
+                & FILE_BODIES
+                != 0,
+        )
     }
 
     pub(super) fn set_first_index(&self, index: u64) -> Result<()> {
-        self.update_log_boundary(Some(index), false)
+        self.update_log_boundary(Some(index), 0)
     }
 
-    pub(super) fn update_log_boundary(&self, index: Option<u64>, upgrade: bool) -> Result<()> {
+    pub(super) fn update_log_boundary(&self, index: Option<u64>, upgrade: u8) -> Result<()> {
         let txn = self
             .state
             .raw_db()
@@ -78,7 +109,7 @@ impl RaftStorage {
             let mut boundary = LogBoundary::decode(current.as_ref().map(|value| value.value()))?;
             drop(current);
             boundary.index = index.unwrap_or(boundary.index);
-            boundary.versioned |= upgrade;
+            boundary.requirements |= upgrade;
             table
                 .insert(KEY_FIRST_INDEX, boundary.encode().as_slice())
                 .map_err(to_storage_error)?;

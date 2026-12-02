@@ -433,6 +433,27 @@ impl RaftClient {
         })
     }
 
+    pub async fn prepare_file_reader(&mut self, zone_id: &str) -> Result<()> {
+        if !self.is_node_channel {
+            return Err(TransportError::Connection(
+                "file reader preparation requires an exact cluster Node channel".into(),
+            ));
+        }
+        let reply = self
+            .inner_mut()?
+            .prepare_file_reader_v1(super::proto::PrepareFileReaderRequest {
+                zone_id: zone_id.to_owned(),
+            })
+            .await?
+            .into_inner();
+        if !reply.prepared {
+            return Err(TransportError::Rpc(
+                "peer did not acknowledge the file reader".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Get the endpoint this client is connected to.
     pub fn endpoint(&self) -> &str {
         &self.endpoint
