@@ -157,6 +157,6 @@ fn peer_content_discovery_uses_the_mount_that_served_the_bytes() {
     let observed = replacement.get(ledger).unwrap().unwrap();
     assert_eq!(
         (observed.size, observed.content_id.as_deref()),
-        (3, Some("ledger"))
+        (3, None)
     );
 }

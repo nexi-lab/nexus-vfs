@@ -77,7 +77,7 @@ impl Kernel {
                 self.observe_backend_content_in_store(
                     path,
                     bytes.len() as u64,
-                    Some(object.to_owned()),
+                    None,
                     &route.zone_id,
                     ctx,
                     store,
