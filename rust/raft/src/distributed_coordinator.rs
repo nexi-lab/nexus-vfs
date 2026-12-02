@@ -2605,7 +2605,6 @@ fn unwire_mount_core(
 
 /// Shared by the routers attached to the same live registry entry.
 struct ResidentMountDeclarations {
-    instance: usize,
     image: Arc<kernel::vfs_router::MountDeclarations>,
 }
 
@@ -2615,9 +2614,9 @@ impl ResidentMountDeclarations {
         projection: &Arc<kernel::vfs_router::MountProjection>,
     ) -> Self {
         Self {
-            instance: node.coherence_id(),
-            image: Arc::new(kernel::vfs_router::MountDeclarations::new(
+            image: Arc::new(kernel::vfs_router::MountDeclarations::for_store(
                 projection.clone(),
+                node.coherence_id(),
             )),
         }
     }
@@ -2659,7 +2658,7 @@ fn install_mount_apply_cb_impl(
     }) else {
         return;
     };
-    if resident.instance != consensus.coherence_id() {
+    if resident.image.store_identity() != Some(consensus.coherence_id()) {
         return;
     }
     let declarations = Arc::downgrade(&resident);

@@ -1,3 +1,4 @@
+use super::drivers::{DriverHost, DriverSite, ZoneDrivers};
 use crate::meta_store::{MetaStore, MetaStoreError};
 use contracts::mount::MountDecl;
 use parking_lot::RwLock;
@@ -8,6 +9,7 @@ use std::sync::{
 };
 
 type Declarations = BTreeMap<String, MountDecl>;
+pub(super) type MountRows<'a> = parking_lot::RwLockReadGuard<'a, Option<Declarations>>;
 type OpenStore =
     dyn Fn(&str, &str, &str) -> Result<Arc<dyn MetaStore>, MetaStoreError> + Send + Sync;
 
@@ -22,6 +24,8 @@ type OpenZone = dyn Fn(&str, bool) -> Result<ZoneImage, MetaStoreError> + Send +
 #[derive(Default)]
 pub struct MountDeclarations {
     pub(super) rows: RwLock<Option<Declarations>>,
+    pub(super) drivers: ZoneDrivers,
+    pub(super) store_identity: Option<usize>,
     generation: AtomicU64,
     projection: Arc<super::MountProjection>,
 }
@@ -30,10 +34,23 @@ impl MountDeclarations {
     pub fn new(projection: Arc<super::MountProjection>) -> Self {
         Self {
             rows: Default::default(),
+            drivers: Default::default(),
+            store_identity: None,
             generation: Default::default(),
             projection,
         }
     }
+    pub fn for_store(projection: Arc<super::MountProjection>, identity: usize) -> Self {
+        Self {
+            store_identity: Some(identity),
+            ..Self::new(projection)
+        }
+    }
+
+    pub fn store_identity(&self) -> Option<usize> {
+        self.store_identity
+    }
+
     pub(super) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -44,15 +61,21 @@ impl MountDeclarations {
     }
 
     pub fn retired(&self) {
+        let mut guard = self.rows.write();
+        let retired = guard.take();
+        let bindings = self.drivers.take();
         self.changed();
+        drop(guard);
+        drop((retired, bindings));
     }
 
     pub fn replace(&self, rows: Declarations) {
         let mut guard = self.rows.write();
+        let bindings = self.drivers.remove_changed(guard.as_ref(), &rows);
         let retired = guard.replace(rows);
         self.changed();
         drop(guard);
-        drop(retired);
+        drop((retired, bindings));
     }
 
     /// Returns whether this committed row changed the mount set.
@@ -69,13 +92,17 @@ impl MountDeclarations {
             None => rows.remove(path).is_some(),
         };
         if changed {
+            let bindings = self.drivers.remove(path);
             self.changed();
+            drop(guard);
+            drop(bindings);
         }
         changed
     }
 }
 
 pub struct MountNamespace {
+    pub(super) host: Arc<DriverHost>,
     pub(super) open_zone: Box<OpenZone>,
     pub(super) projection: Arc<super::MountProjection>,
     pub(super) open_store: Box<OpenStore>,
@@ -83,7 +110,7 @@ pub struct MountNamespace {
 
 pub(super) enum Resolution {
     Local,
-    Driver,
+    Driver(DriverSite),
     Federation { surface: String, target: MountDecl },
 }
 
@@ -95,6 +122,7 @@ impl MountNamespace {
     ) -> Self {
         Self {
             projection,
+            host: Default::default(),
             open_zone,
             open_store,
         }
@@ -157,7 +185,12 @@ impl MountNamespace {
                         return Ok(selection);
                     }
                     if target.zone == zone {
-                        return Ok(Resolution::Driver);
+                        return Ok(Resolution::Driver(DriverSite {
+                            zone,
+                            key,
+                            surface: surface.to_owned(),
+                            image: image.clone(),
+                        }));
                     }
                     if !redirects.insert((zone.clone(), key.clone())) {
                         return Err(MetaStoreError::IOError(

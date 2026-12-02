@@ -16,6 +16,7 @@
 //! remove are rare (mount-lifecycle events) so the per-shard write lock is
 //! invisible in practice.
 
+mod drivers;
 mod namespace;
 mod projection;
 mod scopes;
@@ -186,6 +187,8 @@ impl MountEntry {
 /// re-canonicalizing.
 #[derive(Clone)]
 pub struct RouteResult {
+    /// Zone-relative key when a native filesystem has a distinct disk-relative path.
+    pub driver_zone_path: Option<String>,
     pub backend_role: BackendRole,
     /// Zone-canonical key (`/{zone_id}{user_mount_point}`).
     pub mount_point: String,
@@ -236,7 +239,9 @@ pub struct RouteResult {
 impl RouteResult {
     /// Zone-local metadata key for this visible spelling.
     pub(crate) fn logical_path<'a>(&'a self, visible: &'a str) -> std::borrow::Cow<'a, str> {
-        if self.target_zone_id.is_some() {
+        if let Some(path) = &self.driver_zone_path {
+            path.as_str().into()
+        } else if self.target_zone_id.is_some() {
             format!("/{}", self.backend_path.trim_start_matches('/')).into()
         } else {
             visible.into()
@@ -744,9 +749,7 @@ impl VFSRouter {
         self.entries
             .iter()
             .filter_map(|entry| {
-                if self.mount_namespace.get().is_some()
-                    && entry.backend_role == BackendRole::ContentStorage
-                {
+                if !self.registered(&entry) {
                     return None;
                 }
                 let (lookup_zone, mount) = extract_zone_from_canonical(entry.key());
@@ -794,15 +797,6 @@ impl VFSRouter {
     /// policy (predicate) that decides which entries should receive
     /// the new backend.
     ///
-    /// Typical caller use: fix a boot-order bug where
-    /// `RaftDistributedCoordinator::replay_mounts_for_zone` replays
-    /// federation DT_MOUNT entries before Python installs the root
-    /// mount that carries this node's CAS backend, leaving those
-    /// entries with `backend=None`. The caller predicate
-    /// `|e| e.backend.is_none() && e.metastore.is_some()` selects
-    /// exactly the stranded-federation mounts; plain backend-only
-    /// local mounts (`metastore=None`) and Python-connector mounts
-    /// (`metastore=None`) are left alone.
     pub fn rebind_missing_backends(
         &self,
         new_backend: &Arc<dyn ObjectStore>,
@@ -961,15 +955,27 @@ impl VFSRouter {
         zone_id: &str,
         allow_open: bool,
     ) -> Result<Option<RouteResult>, crate::meta_store::MetaStoreError> {
-        let Some(ns) = self
-            .mount_namespace
-            .get()
-            .filter(|_| zone_id == contracts::ROOT_ZONE_ID)
-        else {
+        let Some(ns) = self.mount_namespace.get() else {
             return Ok(self.host_route(path, zone_id));
         };
+        if zone_id != contracts::ROOT_ZONE_ID {
+            let local = self.host_route(path, zone_id);
+            if let Some(route) = &local {
+                if route.zone_id == zone_id && route.target_zone_id.is_none() {
+                    return Ok(local);
+                }
+            }
+            // A zone-scoped caller can use a globally projected spelling of
+            // its native mount. Other spellings retain the zone's own lookup.
+            return match ns.resolve(path, allow_open) {
+                Ok(namespace::Resolution::Driver(site)) if site.zone == zone_id => {
+                    site.route(self, ns, path).map(Some)
+                }
+                _ => Ok(local),
+            };
+        }
         match ns.resolve(path, allow_open)? {
-            namespace::Resolution::Driver => Ok(self.host_route(path, zone_id)),
+            namespace::Resolution::Driver(site) => site.route(self, ns, path).map(Some),
             namespace::Resolution::Local => Ok(self.route_matching(path, zone_id, true)),
             namespace::Resolution::Federation { surface, target } => {
                 let local = self.route_matching(path, zone_id, true);
@@ -986,6 +992,7 @@ impl VFSRouter {
                 let backend_path = zone_relative_path(path, &surface, Some(&target.subtree));
                 let metastore = (ns.open_store)(&target.zone, &surface, &target.subtree)?;
                 Ok(Some(RouteResult {
+                    driver_zone_path: None,
                     backend_role: BackendRole::ContentStorage,
                     mount_point,
                     backend_path,
@@ -1089,6 +1096,7 @@ impl VFSRouter {
                 drop(entry);
 
                 return Some(RouteResult {
+                    driver_zone_path: None,
                     backend_role,
                     mount_point,
                     backend_path,
@@ -1858,6 +1866,7 @@ mod tests {
         // No backend + no target_zone_id — plain local mount that
         // never wired federation.  Both predicates fail.
         RouteResult {
+            driver_zone_path: None,
             backend_role: BackendRole::MountedFilesystem,
             mount_point: "/root".to_string(),
             backend_path: "x".to_string(),
@@ -1874,6 +1883,7 @@ mod tests {
         // No backend + target_zone_id Some — placeholder MountEntry
         // shape installed by `wire_mount_core` on non-SSOT voters.
         RouteResult {
+            driver_zone_path: None,
             backend_role: BackendRole::MountedFilesystem,
             mount_point: "/sharedzone".to_string(),
             backend_path: "x".to_string(),
