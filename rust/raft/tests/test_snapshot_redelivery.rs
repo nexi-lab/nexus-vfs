@@ -183,20 +183,35 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     .unwrap();
     let published = ZoneMetaStore::new(leader.clone(), runtime, "/shared".into());
     let marker = "/shared/implicit/marker";
+    let removed = "/shared/removed";
+    let resized = "/shared/resized";
+    let put_size = |path: &str, size| {
+        published
+            .put(
+                path,
+                FileMetadata {
+                    path: path.into(),
+                    entry_type: DT_REG,
+                    size,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    put_size(removed, 11);
+    put_size(resized, 12);
+    eventually("the learner applied both original files", || {
+        learner.applied_index() >= leader.applied_index()
+    })
+    .await;
+    assert_eq!(fs.try_stat(removed, "root").unwrap().unwrap().size, 11);
+    assert_eq!(fs.try_stat(resized, "root").unwrap().unwrap().size, 12);
     // ── Starved: heartbeats only, while the leader compacts past it. ──
     link.set(STARVE);
     let behind = learner.applied_index();
-    published
-        .put(
-            marker,
-            FileMetadata {
-                path: marker.into(),
-                entry_type: DT_REG,
-                size: 41,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    assert!(published.delete(removed).unwrap());
+    put_size(resized, 27);
+    put_size(marker, 41);
     // A writer on a different node set no read-your-writes floor here.
     assert!(matches!(
         fs.try_stat(marker, "root"),
@@ -329,6 +344,16 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
         .own_writes_visible()
         .await
         .expect("the learner's own write is visible to its reads now");
+    assert!(!has(&learner, "/removed").await);
+    let after_install = [
+        fs.try_stat(removed, "root").unwrap().map(|stat| stat.size),
+        fs.try_stat(resized, "root").unwrap().map(|stat| stat.size),
+    ];
+    assert_eq!(
+        after_install,
+        [None, Some(27)],
+        "mounted Stat after snapshot catch-up"
+    );
     assert_eq!(fs.try_stat(marker, "root").unwrap().unwrap().size, 41);
     let rows = fs
         .try_stat_batch(
