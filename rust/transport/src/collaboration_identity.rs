@@ -604,6 +604,7 @@ mod tests {
             slot,
             crate::grpc::DataPlaneReady::open(),
             "collaboration-tls-fixture",
+            contracts::MAX_GRPC_MESSAGE_BYTES,
             None,
         );
         let gate_verifier = verifier.clone();

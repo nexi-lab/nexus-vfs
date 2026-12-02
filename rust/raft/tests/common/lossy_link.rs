@@ -7,9 +7,10 @@
 
 #![allow(dead_code)] // each test binary uses a different subset
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nexus_raft::raft::message_bound::MAX_RAFT_MESSAGE_BYTES;
 use nexus_raft::transport::proto::nexus::raft::{
@@ -33,6 +34,9 @@ pub const STARVE: u8 = 1;
 /// Answer every call of the next snapshot transfer "received" without
 /// forwarding any, then pass.
 pub const SWALLOW_NEXT_SNAPSHOT: u8 = 2;
+/// Drop the first ReadIndex response for each opaque context, including
+/// background probes. Only a repeated context can reach the reader.
+pub const LOSE_FIRST_READ_REPLY: u8 = 3;
 
 /// The node's side of the network, as the other members see it.
 pub struct LossyLink {
@@ -48,6 +52,8 @@ pub struct LossyLink {
     pub snapshots_refused: AtomicUsize,
     /// The largest raft message forwarded, in encoded bytes.
     pub largest_forwarded: AtomicUsize,
+    dropped_read_contexts: Mutex<HashSet<Vec<u8>>>,
+    pub repeated_read_replies: AtomicUsize,
 }
 
 impl LossyLink {
@@ -67,6 +73,8 @@ impl LossyLink {
             snapshots_swallowed: AtomicUsize::new(0),
             snapshots_refused: AtomicUsize::new(0),
             largest_forwarded: AtomicUsize::new(0),
+            dropped_read_contexts: Mutex::new(HashSet::new()),
+            repeated_read_replies: AtomicUsize::new(0),
         });
         let service = ZoneTransportServiceServer::from_arc(Arc::clone(&link))
             .max_decoding_message_size(MAX_RAFT_MESSAGE_BYTES)
@@ -87,11 +95,23 @@ impl LossyLink {
         &self,
         request: Request<StepMessageRequest>,
     ) -> Result<Response<StepMessageResponse>, Status> {
-        let message_type = raft::eraftpb::Message::parse_from_bytes(&request.get_ref().message)
-            .map(|message| message.get_msg_type())
+        let message = raft::eraftpb::Message::parse_from_bytes(&request.get_ref().message)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        if self.mode.load(Ordering::SeqCst) == STARVE && message_type == MessageType::MsgAppend {
-            return Err(Status::unavailable("lossy link: starving the learner"));
+        match (self.mode.load(Ordering::SeqCst), message.get_msg_type()) {
+            (STARVE, MessageType::MsgAppend) => {
+                return Err(Status::unavailable("lossy link: starving the learner"));
+            }
+            (LOSE_FIRST_READ_REPLY, MessageType::MsgReadIndexResp) => {
+                let context = message.entries[0].data.to_vec();
+                if self.dropped_read_contexts.lock().unwrap().insert(context) {
+                    return Ok(Response::new(StepMessageResponse {
+                        success: true,
+                        error: None,
+                    }));
+                }
+                self.repeated_read_replies.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
         }
         self.largest_forwarded
             .fetch_max(request.get_ref().message.len(), Ordering::SeqCst);

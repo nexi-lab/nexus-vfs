@@ -458,13 +458,23 @@ fn proto_command_to_internal(proto: RaftCommand) -> Option<Command> {
     }
 }
 
+#[allow(clippy::result_large_err)]
+fn local_zone_node(
+    registry: &ZoneRaftRegistry,
+    zone_id: &str,
+) -> std::result::Result<Option<ZoneConsensus<FullStateMachine>>, Status> {
+    registry
+        .try_get_node(zone_id)
+        .map_err(|_| Status::unavailable(format!("zone '{zone_id}' is unavailable on this node")))
+}
+
 /// Look up a zone's ZoneConsensus from the registry, or return a gRPC error.
 #[allow(clippy::result_large_err)]
 fn get_zone_node(
     registry: &ZoneRaftRegistry,
     zone_id: &str,
 ) -> std::result::Result<ZoneConsensus<FullStateMachine>, Status> {
-    registry.get_node(zone_id).ok_or_else(|| {
+    local_zone_node(registry, zone_id)?.ok_or_else(|| {
         Status::not_found(format!(
             "zone '{}' not found on this node",
             if zone_id.is_empty() {
@@ -728,7 +738,7 @@ impl ZoneTransportServiceImpl {
         &self,
         zone_id: &str,
     ) -> std::result::Result<ZoneConsensus<FullStateMachine>, Status> {
-        match self.registry.get_node(zone_id) {
+        match local_zone_node(&self.registry, zone_id)? {
             Some(node) => Ok(node),
             None => self.join_step_zone(zone_id),
         }
@@ -1931,7 +1941,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
             }));
         }
 
-        if self.registry.get_node(zone_id).is_none() {
+        if local_zone_node(&self.registry, zone_id)?.is_none() {
             return Ok(Response::new(DeleteZoneResponse {
                 success: true,
                 error: None,
@@ -3412,6 +3422,42 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::NotFound);
         // Registry must remain empty — no side-effect reopen.
         assert!(registry.list_zones().is_empty());
+    }
+
+    #[tokio::test]
+    async fn locked_hosted_zone_is_unavailable_until_the_store_can_reopen() {
+        use crate::raft::ZoneLoadPolicy;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let holder = ZoneRaftRegistry::new(tmp.path().into(), 1);
+        holder.create_zone("corp", &runtime).unwrap();
+        let registry = Arc::new(ZoneRaftRegistry::new(tmp.path().into(), 1));
+        assert_eq!(registry.index_persisted_zones().unwrap(), 1);
+        registry.arm_materialization(runtime, ZoneLoadPolicy::OnDemand);
+        let service = ZoneTransportServiceImpl {
+            registry: registry.clone(),
+            snapshots: Default::default(),
+        };
+
+        let lookup_error = get_zone_node(&registry, "corp").err().unwrap();
+        assert_eq!(lookup_error.code(), tonic::Code::Unavailable);
+        assert!(!lookup_error
+            .message()
+            .contains(tmp.path().to_str().unwrap()));
+        assert_eq!(
+            service.step_zone("corp").err().unwrap().code(),
+            tonic::Code::Unavailable
+        );
+        assert!(registry.resident_zones().is_empty());
+        let absent = get_zone_node(&registry, "missing").err().unwrap();
+        assert_eq!(absent.code(), tonic::Code::NotFound);
+
+        holder.shutdown().released().await;
+        assert!(service.step_zone("corp").is_ok());
+        assert_eq!(registry.resident_zones(), vec!["corp".to_string()]);
+        registry.shutdown().released().await;
     }
 
     /// A witness opening a zone it does not hold — even with seeds known —

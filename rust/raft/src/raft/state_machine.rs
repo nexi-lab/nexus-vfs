@@ -25,6 +25,10 @@ mod conditional_metadata;
 mod crl_control;
 pub mod file_versions;
 mod metadata_rename;
+#[cfg(feature = "grpc")]
+mod mount_projection;
+#[cfg(feature = "grpc")]
+pub(crate) use mount_projection::MountUpdate;
 mod node_identity;
 mod protected_metadata;
 mod record_guard;
@@ -680,7 +684,7 @@ pub struct AppliedEntry<'a> {
     /// Key whose committed pre-image was a DT_MOUNT that this command
     /// removes / overwrites — captured before the write txn (the one
     /// fact not recomputable post-commit). ``None`` for everything else;
-    /// only the mount observer reads it.
+    /// ordinary metadata commands use this field for the replaced mount key.
     pub removed_mount_key: Option<&'a str>,
 }
 
@@ -702,7 +706,7 @@ pub type ApplyObserver = (
 );
 
 /// A DT_MOUNT apply event — the mount observer's internal representation,
-/// produced by [`FullStateMachine::mount_apply_event_from`].
+/// carrying the zone-relative key and its committed target.
 ///
 /// All payload fields derive from replicated state (raft log `Command` +
 /// state-machine `FileMetadata` proto), so every replica firing this
@@ -1154,6 +1158,10 @@ pub struct FullStateMachine {
     /// RwLock. The state machine is the SSOT; the Arc is how we
     /// surface it, not a shadow copy.
     last_applied: Arc<AtomicU64>,
+    /// Identifies the current metadata table to mounted readers on this process.
+    metadata_image: Arc<AtomicU64>,
+    #[cfg(feature = "grpc")]
+    mount_sink: parking_lot::RwLock<Option<mount_projection::MountSink>>,
     /// Unified apply-side observer list — shared ``Arc<RwLock<Vec<..>>>``
     /// so downstream owners can ``push`` observers *after* this state
     /// machine is moved into ``ZoneConsensus``.
@@ -1188,42 +1196,7 @@ pub struct FullStateMachine {
 /// mount path: `join <peer>:/<zone> <local-path>` lets two nodes mount one zone
 /// at different local paths, and deriving would make them disagree about that
 /// zone's own keys.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MountDecl {
-    /// Zone this mount points into.
-    pub zone: String,
-    /// Subtree of `zone` to expose; `"/"` for the whole zone.
-    pub subtree: String,
-}
-
-impl MountDecl {
-    /// A mount exposing the whole zone — what every mount meant before
-    /// subtrees, and what an operator-declared `--cluster-init-mount
-    /// <path>=<zone>` still means.
-    ///
-    /// `&str` rather than `impl Into<String>`: these are called from several
-    /// crates with a mix of `&str`, `String` and `&String`, and a generic
-    /// parameter monomorphizes per combination — `subtree_of` would do it
-    /// across the CROSS PRODUCT of its two. The production binary has a size
-    /// budget measured in CI, and codegen for an ergonomic conversion is not
-    /// what it should be spent on.
-    #[must_use]
-    pub fn whole_zone(zone: &str) -> Self {
-        Self {
-            zone: zone.to_string(),
-            subtree: contracts::VFS_ROOT.to_string(),
-        }
-    }
-
-    /// A mount exposing only `subtree` of the zone.
-    #[must_use]
-    pub fn subtree_of(zone: &str, subtree: &str) -> Self {
-        Self {
-            zone: zone.to_string(),
-            subtree: subtree.to_string(),
-        }
-    }
-}
+pub use contracts::mount::MountDecl;
 
 #[cfg(all(feature = "grpc", has_protos))]
 fn has_metadata_children_in(txn: &redb::ReadTransaction, table: &str, path: &str) -> Result<bool> {
@@ -1289,6 +1262,9 @@ impl FullStateMachine {
             file_versions,
             advisory,
             last_applied: Arc::new(AtomicU64::new(last_applied)),
+            metadata_image: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "grpc")]
+            mount_sink: Default::default(),
             apply_observers: Arc::new(parking_lot::RwLock::new(Vec::new())),
         })
     }
@@ -1351,69 +1327,6 @@ impl FullStateMachine {
         }
     }
 
-    /// Translate a committed command into a [`MountApplyEvent`], or
-    /// ``None`` if it isn't a DT_MOUNT set / remove. The mount observer
-    /// calls this; the pre-image (``removed_mount_key``) is captured in
-    /// ``apply`` before the write txn (the one fact not recomputable
-    /// post-commit).
-    ///
-    /// - Set path: decode the ``SetMetadata`` value; if it's a DT_MOUNT
-    ///   with non-empty ``target_zone_id`` → ``Set``. Otherwise, if this
-    ///   overwrote a prior DT_MOUNT (``removed_mount_key == Some(key)``)
-    ///   → ``Delete`` (e.g. federation_unmount writes DT_DIR at the mount
-    ///   path). Else ``None``.
-    /// - Delete path: ``Delete`` iff ``removed_mount_key == Some(key)``.
-    /// - proto decode failure on Set → ``warn!`` + ``None`` (upstream
-    ///   writer wrote garbage; apply can't reject committed entries).
-    #[cfg(feature = "grpc")]
-    pub(crate) fn mount_apply_event_from(
-        command: &Command,
-        removed_mount_key: Option<&str>,
-    ) -> Option<MountApplyEvent> {
-        use crate::transport::proto::nexus::core::FileMetadata as ProtoFileMetadata;
-        use prost::Message as ProstMessage;
-
-        match command {
-            Command::SetMetadata { key, value } => {
-                let proto = match ProtoFileMetadata::decode(value.as_slice()) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!(
-                            path = %key,
-                            error = %e,
-                            "mount-apply: FileMetadata decode failed on apply (non-FileMetadata SetMetadata?)",
-                        );
-                        return None;
-                    }
-                };
-                const DT_MOUNT: i32 = 2;
-                if proto.entry_type == DT_MOUNT && !proto.target_zone_id.is_empty() {
-                    Some(MountApplyEvent::Set {
-                        key: key.clone(),
-                        target_zone_id: proto.target_zone_id,
-                        // Empty is a record written before subtrees existed,
-                        // which meant the whole zone.
-                        target_subtree: crate::zone_meta_store::subtree_or_whole_zone(
-                            &proto.target_subtree,
-                        ),
-                    })
-                } else if removed_mount_key == Some(key.as_str()) {
-                    // Overwrite of prior DT_MOUNT with a non-mount entry
-                    // (e.g. federation_unmount writes DT_DIR at the mount
-                    // path). Fire Delete so wire_federation_mount_impl
-                    // removes this mount from the local VFSRouter.
-                    Some(MountApplyEvent::Delete { key: key.clone() })
-                } else {
-                    None
-                }
-            }
-            Command::DeleteMetadata { key } if removed_mount_key == Some(key.as_str()) => {
-                Some(MountApplyEvent::Delete { key: key.clone() })
-            }
-            _ => None,
-        }
-    }
-
     /// Fire the unified apply-side observers for a committed command.
     ///
     /// Called once per committed metadata-path command, AFTER the apply
@@ -1430,6 +1343,13 @@ impl FullStateMachine {
         result: &CommandResult,
         removed_mount_key: Option<&str>,
     ) {
+        #[cfg(feature = "grpc")]
+        {
+            let sink = self.mount_sink.read().clone();
+            if let Some(sink) = sink {
+                mount_projection::publish_row(&sink, command, result);
+            }
+        }
         // Snapshot the observer vec under the read lock, release before
         // invoking — observers must never reacquire this lock (a future
         // installer would deadlock) and must stay short to not stall the
@@ -1693,10 +1613,17 @@ impl FullStateMachine {
 
     /// Get metadata for multiple paths in a single call.
     pub fn get_metadata_multi(&self, paths: &[String]) -> Result<Vec<(String, Option<Vec<u8>>)>> {
-        paths
+        Ok(paths
             .iter()
-            .map(|path| self.get_metadata(path).map(|opt| (path.clone(), opt)))
-            .collect()
+            .cloned()
+            .zip(self.metadata_values(paths)?)
+            .collect())
+    }
+
+    pub(crate) fn metadata_values(&self, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        Ok(self
+            .metadata
+            .get_many(paths.iter().map(|path| path.as_bytes()))?)
     }
 
     /// Whether the metadata range for the directory contains at least one child.
@@ -1737,30 +1664,7 @@ impl FullStateMachine {
     /// or have an empty target_zone_id.
     #[cfg(feature = "grpc")]
     pub fn iter_dt_mount_entries(&self) -> Result<Vec<(String, MountDecl)>> {
-        use crate::transport::proto::nexus::core::FileMetadata as ProtoFileMetadata;
-        use prost::Message as ProstMessage;
-
-        let mut result = Vec::new();
-        for (key, bytes) in self.list_metadata("/")? {
-            let Ok(proto) = ProtoFileMetadata::decode(bytes.as_slice()) else {
-                continue;
-            };
-            const DT_MOUNT: i32 = 2;
-            if proto.entry_type == DT_MOUNT && !proto.target_zone_id.is_empty() {
-                result.push((
-                    key,
-                    MountDecl {
-                        zone: proto.target_zone_id,
-                        // Empty is what a record written before subtrees
-                        // existed holds, and it means the whole zone.
-                        subtree: crate::zone_meta_store::subtree_or_whole_zone(
-                            &proto.target_subtree,
-                        ),
-                    },
-                ));
-            }
-        }
-        Ok(result)
+        Ok(self.mount_declarations()?.into_iter().collect())
     }
 
     /// Get a stream entry by key (R19.1b').
@@ -2909,20 +2813,8 @@ impl StateMachine for FullStateMachine {
             return Ok(CommandResult::Success);
         }
 
-        // Capture pre-delete DT_MOUNT classification BEFORE the
-        // write txn removes the entry. Apply is serial, so no
-        // concurrent writer can slip in between this read and the txn
-        // that performs the delete. Only DeleteMetadata needs the
-        // pre-capture — for SetMetadata the proto is on the command
-        // itself, accessible from mount_apply_event_from. Threaded to
-        // observers as AppliedEntry::removed_mount_key.
-        //
-        // federation_unmount also writes a DT_DIR at the mount path
-        // to replace the DT_MOUNT entry — that's a SetMetadata, not a
-        // DeleteMetadata. We detect "previous entry was DT_MOUNT but
-        // the new one isn't" and fire a Delete event so
-        // wire_federation_mount_impl removes the mount from
-        // VFSRouter on every node.
+        // Retain the previous mount key in the public applied-entry notification
+        // when ordinary replacement or deletion removes an existing mount.
         #[cfg(feature = "grpc")]
         let delete_mount_key: Option<String> = match command {
             Command::DeleteMetadata { key } if self.peek_is_dt_mount(key) => Some(key.clone()),
@@ -3127,7 +3019,25 @@ impl FullStateMachine {
         self.replace_snapshot(snapshot)
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn metadata_image_clock(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.metadata_image)
+    }
+
+    fn invalidate_metadata_image(&self) {
+        // At saturation mounted readers fall back to uncached state-machine reads.
+        let _ = self
+            .metadata_image
+            .try_update(Ordering::Release, Ordering::Relaxed, |image| {
+                image.checked_add(1)
+            });
+    }
+
     fn replace_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
+        #[cfg(feature = "grpc")]
+        let sink = self.mount_sink.read().clone();
+        let mount_changes = sink.map(|sink| (sink, Self::snapshot_mounts(&snapshot)));
+
         // Atomic restore for metadata: clear + repopulate in a single
         // redb transaction. Advisory locks are in-memory only — they
         // are replaced under their own mutex after the redb commit.
@@ -3222,6 +3132,11 @@ impl FullStateMachine {
             *guard = snapshot.advisory;
         }
 
+        #[cfg(feature = "grpc")]
+        if let Some((sink, image)) = mount_changes {
+            mount_projection::notify(&sink, MountUpdate::Image(image));
+        }
+        self.invalidate_metadata_image();
         // Update in-memory state only after both writes succeed.
         self.last_applied
             .store(snapshot.last_applied, Ordering::Release);
@@ -3319,22 +3234,25 @@ mod tests {
         let store = RedbStore::open_temporary().unwrap();
         let sm = FullStateMachine::new(&store).unwrap();
         let events: Arc<StdMutex<Vec<MountApplyEvent>>> = Arc::new(StdMutex::new(Vec::new()));
-        let slot = sm
-            .apply_observers_slot()
-            .expect("FullStateMachine exposes an apply-observers slot");
-        let events_cb = Arc::clone(&events);
-        // Mirror the real mount installer: translate the applied entry
-        // to a MountApplyEvent and record it.
-        slot.write().push((
-            None,
-            Arc::new(move |entry: &AppliedEntry| {
-                if let Some(e) =
-                    FullStateMachine::mount_apply_event_from(entry.command, entry.removed_mount_key)
-                {
-                    events_cb.lock().unwrap().push(e);
-                }
-            }),
-        ));
+        let seen = Arc::clone(&events);
+        let declarations = kernel::vfs_router::MountDeclarations::default();
+        sm.install_mount_sink(Arc::new(move |event| match event {
+            MountUpdate::Image(rows) => declarations.replace(rows),
+            MountUpdate::Row { path, target } if declarations.update(path, target.as_ref()) => {
+                let key = path.to_owned();
+                let event = match target {
+                    Some(decl) => MountApplyEvent::Set {
+                        key,
+                        target_zone_id: decl.zone,
+                        target_subtree: decl.subtree,
+                    },
+                    None => MountApplyEvent::Delete { key },
+                };
+                seen.lock().unwrap().push(event);
+            }
+            _ => {}
+        }))
+        .unwrap();
         let mut sm = sm;
 
         sm.apply(
@@ -3444,20 +3362,15 @@ mod tests {
 
         let store = RedbStore::open_temporary().unwrap();
         let sm = FullStateMachine::new(&store).unwrap();
-        let slot = sm.apply_observers_slot().unwrap();
-        slot.write().push((
-            None,
-            Arc::new(|entry: &AppliedEntry| {
-                // Only panic once the entry translates to a real mount
-                // event — mirrors the installer, which does nothing for
-                // non-mount commands.
-                if FullStateMachine::mount_apply_event_from(entry.command, entry.removed_mount_key)
-                    .is_some()
-                {
-                    panic!("intentional test panic");
-                }
-            }),
-        ));
+        sm.install_mount_sink(Arc::new(|event| {
+            if let MountUpdate::Row {
+                target: Some(_), ..
+            } = event
+            {
+                panic!("mount observer");
+            }
+        }))
+        .unwrap();
         let mut sm = sm;
 
         let value = ProtoFileMetadata {
@@ -3615,15 +3528,8 @@ mod tests {
             g.retain(|(k, _)| *k != Some("federation_mount"));
             g.push((
                 Some("federation_mount"),
-                Arc::new(move |entry: &AppliedEntry| {
-                    if FullStateMachine::mount_apply_event_from(
-                        entry.command,
-                        entry.removed_mount_key,
-                    )
-                    .is_some()
-                    {
-                        c.fetch_add(1, AtOrd::SeqCst);
-                    }
+                Arc::new(move |_| {
+                    c.fetch_add(1, AtOrd::SeqCst);
                 }),
             ));
         }

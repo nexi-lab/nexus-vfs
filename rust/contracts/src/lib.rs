@@ -12,11 +12,15 @@ pub mod credential_intent;
 pub mod crl_control;
 pub mod local_host;
 pub mod lock_state;
+pub mod mount;
 pub mod node_identity;
 pub mod operation_context;
 pub mod operation_id;
 pub mod replica_binding;
 pub mod replica_credential;
+mod rpc_error_code {
+    include!(concat!(env!("OUT_DIR"), "/rpc_error_code.rs"));
+}
 pub mod runtime_status;
 pub mod rust_service;
 pub mod zone_id;
@@ -37,6 +41,7 @@ pub use credential_intent::{AgentCertificateIntent, SignedAgentCertificate};
 pub use lock_state::{HolderInfo, LockAcquireResult, LockEntry, LockInfo, LockState, Locks};
 pub use operation_context::OperationContext;
 pub use operation_id::{validate_operation_id, OperationIdError};
+pub use rpc_error_code::RpcErrorCode;
 pub use rust_service::{RustCallError, RustService};
 pub use zone_id::{validate_zone_id, validate_zone_id_for, ZoneIdError, ZoneIdUse};
 pub use zone_path::{validate_zone_path, ZonePathError};

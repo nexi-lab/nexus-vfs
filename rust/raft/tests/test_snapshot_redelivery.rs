@@ -168,7 +168,9 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
 
     use kernel::kernel::convenience::{KernelConvenience, MountOptions};
     use kernel::kernel::{Kernel, KernelError, OperationContext};
-    use kernel::meta_store::{FileMetadata, MetaStore, DT_REG};
+    use kernel::meta_store::{
+        FileMetadata, MetaStore, MetaStoreError, MetadataVisibility, VisibilityError, DT_REG,
+    };
     use nexus_raft::zone_meta_store::ZoneMetaStore;
     let runtime = tokio::runtime::Handle::current();
     let fs = Kernel::new();
@@ -181,24 +183,42 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     .unwrap();
     let published = ZoneMetaStore::new(leader.clone(), runtime, "/shared".into());
     let marker = "/shared/implicit/marker";
+    let removed = "/shared/removed";
+    let resized = "/shared/resized";
+    let put_size = |path: &str, size| {
+        published
+            .put(
+                path,
+                FileMetadata {
+                    path: path.into(),
+                    entry_type: DT_REG,
+                    size,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    put_size(removed, 11);
+    put_size(resized, 12);
+    eventually("the learner applied both original files", || {
+        learner.applied_index() >= leader.applied_index()
+    })
+    .await;
+    assert_eq!(fs.try_stat(removed, "root").unwrap().unwrap().size, 11);
+    assert_eq!(fs.try_stat(resized, "root").unwrap().unwrap().size, 12);
     // ── Starved: heartbeats only, while the leader compacts past it. ──
     link.set(STARVE);
     let behind = learner.applied_index();
-    published
-        .put(
-            marker,
-            FileMetadata {
-                path: marker.into(),
-                entry_type: DT_REG,
-                size: 41,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    assert!(published.delete(removed).unwrap());
+    put_size(resized, 27);
+    put_size(marker, 41);
     // A writer on a different node set no read-your-writes floor here.
     assert!(matches!(
         fs.try_stat(marker, "root"),
-        Err(KernelError::WouldBlock(_))
+        Err(KernelError::MetadataVisibility(VisibilityError {
+            reason: MetadataVisibility::ReadBarrierTimeout,
+            ..
+        }))
     ));
     for i in 0..STARVED_WRITES {
         write(&leader, &format!("/during/{i}")).await;
@@ -235,7 +255,6 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     );
     assert_eq!(learner.applied_index(), behind);
 
-    use kernel::meta_store::{MetaStoreError, MetadataVisibility, VisibilityError};
     let via_learner = "/shared/forwarded";
     let before = learner.replication();
     let receipt = view.put(
@@ -325,6 +344,16 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
         .own_writes_visible()
         .await
         .expect("the learner's own write is visible to its reads now");
+    assert!(!has(&learner, "/removed").await);
+    let after_install = [
+        fs.try_stat(removed, "root").unwrap().map(|stat| stat.size),
+        fs.try_stat(resized, "root").unwrap().map(|stat| stat.size),
+    ];
+    assert_eq!(
+        after_install,
+        [None, Some(27)],
+        "mounted Stat after snapshot catch-up"
+    );
     assert_eq!(fs.try_stat(marker, "root").unwrap().unwrap().size, 41);
     let rows = fs
         .try_stat_batch(
@@ -332,6 +361,9 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
                 "/shared/implicit".into(),
                 "/shared/missing".into(),
                 marker.into(),
+                resized.into(),
+                removed.into(),
+                resized.into(),
             ],
             "root",
         )
@@ -339,6 +371,9 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     assert!(rows[0].as_ref().unwrap().is_directory);
     assert!(rows[1].is_none());
     assert_eq!(rows[2].as_ref().unwrap().size, 41);
+    assert_eq!(rows[3].as_ref().unwrap().size, 27);
+    assert!(rows[4].is_none());
+    assert_eq!(rows[5].as_ref().unwrap().size, 27);
     let healed = learner.replication();
     assert_eq!(
         healed.replica_behind_total,
@@ -375,7 +410,10 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     let started = std::time::Instant::now();
     assert!(matches!(
         fs.try_stat("/shared/never-published", "root"),
-        Err(KernelError::WouldBlock(_))
+        Err(KernelError::MetadataVisibility(VisibilityError {
+            reason: MetadataVisibility::ReadBarrierTimeout,
+            ..
+        }))
     ));
     assert!(started.elapsed() < std::time::Duration::from_secs(8));
     drop(fs);

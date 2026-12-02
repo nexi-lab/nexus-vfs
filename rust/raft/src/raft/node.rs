@@ -421,9 +421,7 @@ pub enum RaftMsg {
     ///
     /// Wait for a quorum round issued after admission and for the local
     /// state machine to apply through its confirmed index.
-    ReadIndex {
-        tx: oneshot::Sender<Result<()>>,
-    },
+    ReadIndex { tx: oneshot::Sender<Result<()>> },
     /// ReadIndex without the apply wait: resolve `tx` with the leader's
     /// commit index once raft-rs confirms it.
     LeaderCommit {
@@ -1474,12 +1472,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             .try_send(RaftMsg::ReadIndex { tx })
             .map_err(channel_try_send_err)?;
         rx.await.map_err(|_| RaftError::ChannelClosed)??;
-        tracing::trace!(target: "g4_read_timing", "g4_read.ready");
         let sm = self.state_machine.read().await;
-        tracing::trace!(target: "g4_read_timing", "g4_read.locked");
-        let value = f(&*sm);
-        tracing::trace!(target: "g4_read_timing", "g4_read.evaluated");
-        Ok(value)
+        Ok(f(&*sm))
     }
 
     /// The leader's commit index, confirmed through ReadIndex — the first
@@ -2629,33 +2623,11 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         tracing::trace!(from = msg.from, to = msg.to, msg_type = ?msg.get_msg_type(),
             ?protocol, "raft.driver.step");
         let from = msg.from;
-        let received = if msg.get_msg_type() == raft::eraftpb::MessageType::MsgAppend
-            && tracing::enabled!(target: "g4_read_timing", tracing::Level::TRACE)
-        {
-            Some((
-                msg.term,
-                msg.index,
-                msg.entries.last().map_or(msg.index, |e| e.index),
-                self.raw_node.raft.raft_log.last_index(),
-                self.raw_node.raft.msgs.len(),
-            ))
-        } else {
-            None
-        };
         // The RPC acknowledges protocol admission. Raft responses, emitted by
         // advance after persistence, carry consensus acknowledgement. Preserve
         // raft-rs's independent rejection of stale or unknown-peer responses.
         if let Err(error) = self.raw_node.step(msg) {
             tracing::warn!(%error, "raft step error");
-        }
-        if let Some((term, prev, last, local_before, offset)) = received {
-            for answer in self.raw_node.raft.msgs.get(offset..).unwrap_or_default() {
-                if answer.get_msg_type() == raft::eraftpb::MessageType::MsgAppendResponse
-                    && answer.to == from
-                {
-                    tracing::trace!(target:"g4_read_timing",scope=self.read_request_ids.trace_scope(),term,prev,last,local_before,after=self.raw_node.raft.raft_log.last_index(),response_index=answer.index,rejected=answer.reject,"g4_read.receipt");
-                }
-            }
         }
         if from != 0 && from != self.config.id && from == self.raw_node.raft.leader_id {
             self.leader_contact.touch();
@@ -3340,12 +3312,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             return;
         }
         let applied = self.state_machine.read().await.last_applied_index();
-        tracing::trace!(target: "g4_read_timing", required = self.applied_waiters[0].0, applied, last_log = self.raw_node.raft.raft_log.last_index(), persisted = self.raw_node.raft.raft_log.persisted, committed = self.raw_node.raft.raft_log.committed, "g4_read.progress");
         let mut i = 0;
         while i < self.applied_waiters.len() {
             if self.applied_waiters[i].0 <= applied {
-                let (required, tx) = self.applied_waiters.swap_remove(i);
-                tracing::trace!(target: "g4_read_timing", applied, required, closed = tx.is_closed(), "g4_read.applied");
+                let (_, tx) = self.applied_waiters.swap_remove(i);
                 let _ = tx.send(Ok(()));
             } else {
                 i += 1;

@@ -55,53 +55,24 @@ The contract must be robust against:
 
 ## 3. Contract
 
-### 3.1 A kernel-side mechanism, NOT a backend trait
+### 3.1 Mount registration
 
-> **Design correction (learned from a live test).** An earlier draft
-> modelled this as an `ObserverBackend` trait with an
-> `ObjectStore::as_observer()` downcast. That is **wrong for the
-> production deployment**: `local-connector` is loaded as a **dylib
-> plugin**, so the kernel sees it as an opaque `DylibObjectStore`, and a
-> concrete-type downcast (`as_observer`) cannot cross the dylib C-ABI
-> boundary — it returns `None`, and the sync never arms. The mechanism
-> is instead a **kernel-side generic reconcile** that only calls
-> `ObjectStore::list_dir` + `stat` (which DO cross the C-ABI), so it works
-> uniformly for dylib and built-in backends. It lives in
-> `kernel/src/core/metadata_sync.rs` — a §4 kernel primitive, not an
-> `abc/` or `extensions/` trait.
+The cluster profile arms an installed passthrough filesystem using
+`Kernel::arm_metadata_sync`. Its mount entry owns the observer. The observer
+enumerates the filesystem through `ObjectStore::list_dir` and `stat`, including
+drivers loaded through the plugin ABI. Each observation uses a backend-relative
+name and the metadata view captured when that filesystem was installed.
 
-The pieces:
+A second visible alias of the same installation uses the same observer.
+Retiring the installation stops its worker. An external file whose stat fails
+can be rediscovered on a later scan. A successful stat can report an empty file.
 
-```rust
-// kernel/src/core/metadata_sync.rs
+The applied namespace stops at a native driver. A declaration hidden beneath
+that disk can remain in the zone's stored metadata. The disk walk skips its
+subtree. A request to install another visible mount inside this native
+filesystem receives an error before writing a hidden declaration.
 
-/// Kernel-side channel a reconcile pass proposes metadata rows through
-/// (idempotent get-check-then-propose via the SetMetadata command path).
-pub struct MetadataSink { /* Weak<Kernel> + zone + mount_prefix */ }
-
-/// RAII guard; Drop stops the reconcile thread (dropped by the DLC on unmount).
-pub(crate) struct MetadataSyncHandle { /* opaque */ }
-
-/// Generic walk over ANY backend — the same code drives a built-in
-/// backend and a C-ABI-forwarded DylibObjectStore.
-fn collect_backend_listing(backend: &dyn ObjectStore) -> Vec<(path, kind, size)>;
-
-/// Run the initial walk synchronously, then spawn the periodic reconcile.
-pub(crate) fn arm(backend: Arc<dyn ObjectStore>, sink: MetadataSink) -> MetadataSyncHandle;
-```
-
-Arming is an explicit per-mount opt-in — `Kernel::arm_metadata_sync(mount_point, zone)`
-(takes `&Arc<Kernel>` so the reconcile thread gets a weak self-ref) — called by
-the boot path after mounting a passthrough connector. Every non-armed mount runs
-none of this code.
-
-### 3.2 The reconcile's triggers
-
-The kernel-side mechanism keeps the metastore coherent with the backend
-through **three triggers**, all funnelling into the one idempotent
-propose atom (`Kernel::observe_backend_entry`, which never clobbers an
-existing row — the existing row is SSOT for `last_writer_address`
-routing). Each trigger enumerates the backend the cheapest way for it:
+### 3.2 Triggers
 
 **Trigger 1: Initial walk (correctness on mount)**
 
@@ -152,45 +123,14 @@ A subsequent `sys_read` on the stale path routes to the backend and
 returns a natural `ENOENT` — no data loss, only a visible "ghost" entry
 until the row is cleared through the normal `sys_unlink` path.
 
-### 3.4 Kernel changes
-
-The lazy read-miss `fan_out` and peer-probe chains are deleted outright
-(commit 4). After the cut over:
-
-- `sys_readdir` serves entries from the metastore, unioned with the local
-  backend listing for read-your-writes. On an armed mount that union also
-  seeds freshly-discovered out-of-band entries (Trigger 2 above) via the
-  shared `observe_backend_entry` atom — a principled, opt-in-gated seed,
-  not the deleted lazy peer-probe.
-- `sys_read` on a metastore miss returns `ENOENT`. No `fan_out` safety
-  net.
-- The metastore is kept populated ahead of readers. Out-of-band backends
-  (LocalConnector) are covered by the three triggers in § 3.2; content-owning
-  backends (S3, CAS, PathLocal) publish metadata via the existing `sys_write`
-  path at content-arrival time. Both publish BEFORE the reader arrives, so no
-  lazy fallback is needed.
-
 ## 4. Implementation
 
-The mechanism is **kernel-side and generic** — not a backend trait. The
-kernel walks any `&dyn ObjectStore` via `list_dir` + `stat` (which cross the
-dylib C-ABI, unlike an `as_*()` downcast) and proposes rows through the one
-idempotent atom `Kernel::observe_backend_entry`. LocalConnector implements no
-observer trait; it is an ordinary `ObjectStore`.
-
-- **Primitive (SSOT):** `rust/kernel/src/core/metadata_sync.rs` — the
-  `MetadataSink`, the recursive `collect_backend_listing` walk, `arm` (initial
-  walk + periodic reconcile thread), and the `MetadataSyncHandle` RAII guard.
-- **Atom:** `Kernel::observe_backend_entry` (`rust/kernel/src/kernel/mod.rs`) —
-  builds the row, stamps `last_writer_address`, proposes, idempotent.
-- **On-access seed:** `Kernel::sys_readdir` (`rust/kernel/src/kernel/io.rs`),
-  gated on `DriverLifecycleCoordinator::is_sync_armed`.
-- **Opt-in + lifetime:** `Kernel::arm_metadata_sync` arms a mount; the DLC
-  holds the handle and drops it on unmount.
-- **Architecture context + coherence taxonomy:** `KERNEL-ARCHITECTURE.html` §4.5.
-
-Symlink policy honours the backend's own `follow_symlinks` behaviour — the
-walk consults `list_dir`/`stat`, so there is no separate walker to diverge.
+The mount entry and its routed reference are in
+`rust/kernel/src/core/vfs_router.rs`. The initial and periodic disk walks
+are in `rust/kernel/src/core/metadata_sync.rs`. On-access seeding in
+`rust/kernel/src/kernel/readdir.rs` calls the same observer after merging new
+backend names into the listing. Unarmed filesystems can contribute names to
+the listing without issuing observation writes.
 
 ## 5. Status
 

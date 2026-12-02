@@ -104,19 +104,14 @@ impl Kernel {
         &self,
         stream_path: &str,
         zone: &str,
-    ) -> Option<Arc<dyn ObjectStore>> {
-        for (lookup_zone, path) in self.vfs_router.project_zone_path(zone, stream_path) {
-            if let Some(route) = self.vfs_router.route(&path, &lookup_zone) {
-                let address =
-                    crate::kernel::StreamAddress::from_route(&path, &lookup_zone, Some(&route));
-                if address.zone == zone && address.path == stream_path {
-                    if let Some(backend) = route.backend {
-                        return Some(backend);
-                    }
-                }
+    ) -> Result<Option<Arc<dyn ObjectStore>>, String> {
+        for candidate in self.vfs_router.zone_routes(zone, stream_path) {
+            let candidate = candidate.map_err(|e| e.to_string())?;
+            if let Some(backend) = candidate.route.backend {
+                return Ok(Some(backend));
             }
         }
-        self.federation_cache_arc()
+        Ok(self.federation_cache_arc())
     }
 
     /// Write a sealed segment blob to the content pillar, returning the id to
@@ -130,7 +125,7 @@ impl Kernel {
         bytes: &[u8],
     ) -> Result<String, String> {
         let backend = self
-            .stream_content_backend(stream_path, zone_id)
+            .stream_content_backend(stream_path, zone_id)?
             .ok_or_else(|| format!("no content backend for stream {stream_path}"))?;
         write_cold_segment_to(backend.as_ref(), stream_path, zone_id, base, bytes)
     }
@@ -152,7 +147,7 @@ impl Kernel {
             base,
             content_id,
             origin,
-            self.stream_content_backend(stream_path, zone_id),
+            self.stream_content_backend(stream_path, zone_id)?,
         )
     }
 
@@ -216,7 +211,7 @@ impl Kernel {
         zone_id: &str,
         content_id: &str,
     ) -> bool {
-        let Some(backend) = self.stream_content_backend(stream_path, zone_id) else {
+        let Ok(Some(backend)) = self.stream_content_backend(stream_path, zone_id) else {
             return false;
         };
         // Either arm succeeding is a reclaim; NotSupported from the wrong arm for
