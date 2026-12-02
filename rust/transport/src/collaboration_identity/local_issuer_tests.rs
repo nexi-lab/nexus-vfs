@@ -77,6 +77,7 @@ async fn connect(
         slot,
         crate::grpc::DataPlaneReady::open(),
         "current-local-issuer-fixture",
+        contracts::MAX_GRPC_MESSAGE_BYTES,
         None,
     );
     let admitted = Arc::new(Mutex::new(Vec::new()));
