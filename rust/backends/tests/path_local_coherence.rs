@@ -318,3 +318,63 @@ fn mkdir_recreates_deleted_native_directories_and_does_not_publish_failed_create
     );
     assert!(kernel.sys_stat("/document.txt/child", "root").is_none());
 }
+
+#[test]
+fn read_follows_the_current_mount_while_the_original_disk_is_still_online() {
+    use kernel::kernel::convenience::MountOptions;
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let (kernel, context) = setup(first.path());
+    assert_eq!(read(&kernel, &context).unwrap(), b"original contents");
+    let operator = OperationContext::new("operator", "root", true, None, true);
+    let mount = |directory: &Path| {
+        kernel
+            .mount(
+                "/",
+                MountOptions::new(&operator, "path-local")
+                    .with_backend(Arc::new(PathLocalBackend::new(directory, false).unwrap())),
+            )
+            .unwrap();
+    };
+    mount(second.path());
+    let missing = read(&kernel, &context);
+    assert!(
+        matches!(missing, Err(KernelError::FileNotFound(_))),
+        "{missing:?}"
+    );
+    std::fs::write(second.path().join("document.txt"), b"second disk").unwrap();
+    assert_eq!(read(&kernel, &context).unwrap(), b"second disk");
+    assert!(
+        kernel
+            .write("/document.txt", &context, b"updated second disk", 0)
+            .unwrap()
+            .hit
+    );
+    mount(first.path());
+    assert_eq!(read(&kernel, &context).unwrap(), b"original contents");
+}
+
+#[test]
+fn read_follows_the_current_content_id_on_the_same_disk() {
+    use kernel::meta_store::{FileMetadata, LocalMetaStore, MetaStore};
+    let disk = tempfile::tempdir().unwrap();
+    let (kernel, context) = setup(disk.path());
+    std::fs::write(disk.path().join("second.txt"), b"current revision").unwrap();
+    let store = Arc::new(LocalMetaStore::in_memory().unwrap());
+    store
+        .put(
+            "/document.txt",
+            FileMetadata {
+                path: "/document.txt".into(),
+                content_id: Some("second.txt".into()),
+                size: 16,
+                entry_type: DT_REG,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let router = kernel.vfs_router_arc();
+    let mount = router.route("/document.txt", "root").unwrap().mount_point;
+    router.install_metastore(&mount, store);
+    assert_eq!(read(&kernel, &context).unwrap(), b"current revision");
+}
