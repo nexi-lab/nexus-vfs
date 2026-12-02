@@ -12,7 +12,9 @@ use contracts::lock_state::Locks;
 
 use super::{validate_path_fast, Kernel, KernelError};
 use crate::core::lock::{normalize_path, shared_lock_to_kernel, KernelLockInfo};
-use crate::core::vfs_router::{extract_zone_from_canonical, project_zone_key, zone_relative_path};
+use crate::core::vfs_router::{
+    extract_zone_from_canonical, project_zone_key, zone_relative_path, MountScan,
+};
 
 impl Kernel {
     /// Resolve both the lock domain and the key from one routing result.
@@ -25,7 +27,15 @@ impl Kernel {
     ) -> Result<(Arc<dyn Locks>, String), KernelError> {
         validate_path_fast(path)?;
         let path = normalize_path(path);
-        let route = self.vfs_router.route(&path, lookup_zone);
+        let route = self
+            .vfs_router
+            .try_route(&path, lookup_zone)
+            .map_err(|error| {
+                KernelError::from_metastore(
+                    &error,
+                    format!("resolving advisory lock at {path}: {error}"),
+                )
+            })?;
         let coordinator = self.distributed_coordinator();
         if !coordinator.is_initialized(self) {
             if route.as_ref().is_some_and(|r| r.target_zone_id.is_some()) {
@@ -38,15 +48,7 @@ impl Kernel {
         let zone = route.as_ref().map_or(lookup_zone, |r| r.zone_id.as_str());
         let key = route.as_ref().map_or_else(
             || path.to_string(),
-            |r| {
-                if r.target_zone_id.is_some() {
-                    format!("/{}", r.backend_path)
-                } else {
-                    // Plain storage mounts do not change metadata identity.
-                    // /work/a and /other/a remain different root-zone keys.
-                    path.to_string()
-                }
-            },
+            |route| route.logical_path(&path).into_owned(),
         );
         let backend = coordinator.locks_for_zone(self, zone).map_err(|error| {
             KernelError::IOError(format!("advisory lock in zone {zone}: {error}"))
@@ -72,95 +74,85 @@ impl Kernel {
         if !coordinator.is_initialized(self) {
             return self.lock_manager.list_locks(prefix, limit);
         }
-        let mut visible = std::collections::BTreeMap::new();
-        // Query each visible mount in its own key space. Applying `limit`
-        // before translating the prefix would let unrelated rows hide a
-        // requested lock. Drop the mount-table guard before routing again.
-        for canonical in self.vfs_router.canonical_keys() {
-            let (lookup_zone, mount) = extract_zone_from_canonical(&canonical);
-            if lookup_zone != contracts::ROOT_ZONE_ID {
-                continue;
-            }
-            let Some(entry) = self.vfs_router.get_canonical(&canonical) else {
-                continue;
-            };
-            let target = entry.target_zone_id.clone();
-            let subtree = entry.target_subtree.clone();
-            drop(entry);
-            let zone = target.as_deref().unwrap_or(&lookup_zone);
-            let under_mount = mount == "/"
-                || prefix == mount
-                || prefix
-                    .strip_prefix(&mount)
-                    .is_some_and(|s| s.starts_with('/'));
-            let key_prefix = if under_mount {
-                if target.is_some() {
-                    format!(
-                        "/{}",
-                        zone_relative_path(prefix, &mount, subtree.as_deref())
-                    )
-                } else {
-                    prefix.to_string()
+        let mut visible = std::collections::BTreeMap::<String, KernelLockInfo>::new();
+        self.vfs_router
+            .visit_matching_mounts(prefix, |mount, target| {
+                if visible.len() == limit
+                    && visible
+                        .last_key_value()
+                        .is_some_and(|(last, _)| mount >= last.as_str())
+                {
+                    return MountScan::SkipSubtree;
                 }
-            } else if mount.starts_with(prefix) {
-                if target.is_some() {
-                    subtree.clone().unwrap_or_else(|| "/".to_string())
-                } else {
-                    mount.clone()
+                let lookup_zone = contracts::ROOT_ZONE_ID;
+                let Some(route) = self.vfs_router.route(mount, lookup_zone) else {
+                    return MountScan::MayContainRows;
+                };
+                if extract_zone_from_canonical(&route.mount_point).1 != mount {
+                    return MountScan::MayContainRows;
                 }
-            } else {
-                continue;
-            };
-            let Ok(backend) = coordinator.locks_for_zone(self, zone) else {
-                continue;
-            };
-            let mut requested = limit;
-            loop {
-                let rows = backend.list_locks(&key_prefix, requested);
-                let exhausted = rows.len() < requested;
-                let mut matching = std::collections::BTreeSet::new();
-                for info in rows {
-                    let path = if target.is_some() {
-                        let Some(path) =
-                            project_zone_key(&mount, subtree.as_deref().unwrap_or("/"), &info.path)
-                        else {
+                let zone = &route.zone_id;
+                let subtree = route.logical_path(mount);
+                let key_prefix = if mount == "/"
+                    || prefix == mount
+                    || prefix
+                        .strip_prefix(mount)
+                        .is_some_and(|s| s.starts_with('/'))
+                {
+                    format!("/{}", zone_relative_path(prefix, mount, Some(&subtree)))
+                } else {
+                    subtree.to_string()
+                };
+                let Ok(backend) = coordinator.locks_for_zone(self, zone) else {
+                    return MountScan::MayContainRows;
+                };
+                let same_domain =
+                    target.is_none_or(|decl| decl.zone == *zone && decl.subtree == subtree);
+                let mut requested = limit;
+                loop {
+                    let rows = backend.list_locks(&key_prefix, requested);
+                    if rows.is_empty() {
+                        return if same_domain {
+                            MountScan::Empty
+                        } else {
+                            MountScan::MayContainRows
+                        };
+                    }
+                    let exhausted = rows.len() < requested;
+                    let mut matching = std::collections::BTreeSet::new();
+                    for info in rows {
+                        let Some(path) = project_zone_key(mount, &subtree, &info.path) else {
                             continue;
                         };
-                        path
-                    } else {
-                        info.path.clone()
-                    };
-                    if !path.starts_with(prefix) {
-                        continue;
+                        if !path.starts_with(prefix) {
+                            continue;
+                        }
+                        // A more-specific mount can shadow an older root-zone row.
+                        // Only expose the lock through a spelling that still routes
+                        // to this exact domain/key.
+                        let Some(route) = self.vfs_router.route(&path, lookup_zone) else {
+                            continue;
+                        };
+                        if &route.zone_id != zone || route.logical_path(&path) != info.path {
+                            continue;
+                        }
+                        matching.insert(path.clone());
+                        let mut projected = info.clone();
+                        projected.path = path.clone();
+                        visible.insert(path, shared_lock_to_kernel(projected));
+                        if visible.len() > limit {
+                            visible.pop_last();
+                        }
                     }
-                    // A more-specific mount can shadow an older root-zone row.
-                    // Only expose the lock through a spelling that still routes
-                    // to this exact domain/key.
-                    let Some(route) = self.vfs_router.route(&path, &lookup_zone) else {
-                        continue;
-                    };
-                    let key = if route.target_zone_id.is_some() {
-                        format!("/{}", route.backend_path)
-                    } else {
-                        path.clone()
-                    };
-                    if route.zone_id != zone || key != info.path {
-                        continue;
+                    // More-specific mounts can shadow rows from this domain.
+                    // Fetch past them rather than returning an incomplete page.
+                    if exhausted || matching.len() >= limit || requested == usize::MAX {
+                        return MountScan::MayContainRows;
                     }
-                    matching.insert(path.clone());
-                    let mut projected = info.clone();
-                    projected.path = path.clone();
-                    visible.insert(path, shared_lock_to_kernel(projected));
+                    requested = requested.saturating_mul(2);
                 }
-                // More-specific mounts can shadow rows from this domain.
-                // Fetch past them rather than returning an incomplete page.
-                if exhausted || matching.len() >= limit || requested == usize::MAX {
-                    break;
-                }
-                requested = requested.saturating_mul(2);
-            }
-        }
-        visible.into_values().take(limit).collect()
+            });
+        visible.into_values().collect()
     }
 
     // ── Advisory lock primitive ─────────────────────────────────
@@ -272,6 +264,31 @@ mod tests {
         Arc::new(LocalLocks::new(Arc::new(parking_lot::Mutex::new(
             LockState::new(),
         ))))
+    }
+
+    #[test]
+    fn a_temporarily_unavailable_mount_propagates_to_lock_operations() {
+        use crate::core::vfs_router::{MountNamespace, MountProjection};
+        use crate::meta_store::MetaStoreError;
+
+        let root = locks();
+        let k = Kernel::new();
+        k.set_distributed_coordinator(Arc::new(Zones(BTreeMap::from([(
+            "root".into(),
+            root.clone(),
+        )]))));
+        let ns = MountNamespace::new(
+            Arc::new(MountProjection::default()),
+            Box::new(|_, _| Err(MetaStoreError::Unavailable("group is opening".into()))),
+            Box::new(|_, _, _| unreachable!()),
+        );
+        assert!(k.vfs_router.mount_namespace.set(Arc::new(ns)).is_ok());
+        let path = "/library/book";
+        assert!(matches!(
+            k.sys_lock(path, "", 1, 60, "reader"),
+            Err(KernelError::WouldBlock(_))
+        ));
+        assert!(root.get_lock(path).is_none());
     }
 
     #[test]

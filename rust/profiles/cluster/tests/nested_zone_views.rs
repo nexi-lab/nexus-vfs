@@ -381,20 +381,7 @@ fn legacy_alias_wal_is_reported_instead_of_opening_an_empty_stream() {
 #[test]
 fn addressed_file_read_follows_the_surviving_nested_mount() {
     let dir = tempfile::tempdir().unwrap();
-    let addr = address();
-    let manager = node(41, dir.path(), &addr);
-    for zone in ["root", "library", "books"] {
-        let group = manager.create_zone(zone).unwrap();
-        manager
-            .runtime_handle()
-            .block_on(group.consensus_node().campaign())
-            .unwrap();
-    }
-    manager.mount("root", "/old", "library", true).unwrap();
-    manager
-        .mount_subtree("library", "/manual", "books", "/editions", false)
-        .unwrap();
-    let kernel = build_kernel(&manager, &addr);
+    let (manager, kernel) = mounted_library(dir.path());
     let cache =
         backends::storage::path_local::PathLocalBackend::new(&dir.path().join("cache"), false)
             .unwrap();
@@ -429,6 +416,63 @@ fn addressed_file_read_follows_the_surviving_nested_mount() {
     );
     assert_eq!(kernel.read_local_zone_content("books", key).unwrap(), body);
     manager.shutdown();
+}
+
+#[test]
+fn listed_lock_follows_the_surviving_nested_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(dir.path());
+    let old = "/old/manual/check";
+    let id = kernel.sys_lock(old, "", 1, 120, "reader").unwrap().unwrap();
+    let listed = |prefix: &str| {
+        kernel
+            .readdir_paged(
+                &format!("{}{prefix}", contracts::LOCKS_PATH_PREFIX),
+                "root",
+                true,
+                0,
+                None,
+            )
+            .items
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>()
+    };
+    let current = "/current/manual/check";
+    manager.mount("root", "/current", "library", true).unwrap();
+    assert_eq!(listed(""), [current, old]);
+    manager.unmount("root", "/old").unwrap();
+    assert_eq!(
+        kernel
+            .sys_lock(current, &id, 1, 120, "reader")
+            .unwrap()
+            .as_ref(),
+        Some(&id)
+    );
+    assert_eq!(listed("/curr"), [current]);
+    assert_eq!(listed("/current/manual/ch"), [current]);
+    assert!(listed("/old").is_empty());
+    assert!(kernel.sys_unlock(current, &id, false).unwrap());
+    assert!(listed("").is_empty());
+    manager.shutdown();
+}
+
+fn mounted_library(dir: &Path) -> (Arc<ZoneManager>, Arc<Kernel>) {
+    let addr = address();
+    let manager = node(41, dir, &addr);
+    for zone in ["root", "library", "books"] {
+        let group = manager.create_zone(zone).unwrap();
+        manager
+            .runtime_handle()
+            .block_on(group.consensus_node().campaign())
+            .unwrap();
+    }
+    manager.mount("root", "/old", "library", true).unwrap();
+    manager
+        .mount_subtree("library", "/manual", "books", "/editions", true)
+        .unwrap();
+    let kernel = build_kernel(&manager, &addr);
+    (manager, kernel)
 }
 
 fn node(id: u64, dir: &Path, addr: &str) -> Arc<ZoneManager> {
