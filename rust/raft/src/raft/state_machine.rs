@@ -1657,10 +1657,17 @@ impl FullStateMachine {
 
     /// Get metadata for multiple paths in a single call.
     pub fn get_metadata_multi(&self, paths: &[String]) -> Result<Vec<(String, Option<Vec<u8>>)>> {
-        paths
+        Ok(paths
             .iter()
-            .map(|path| self.get_metadata(path).map(|opt| (path.clone(), opt)))
-            .collect()
+            .cloned()
+            .zip(self.metadata_values(paths)?)
+            .collect())
+    }
+
+    pub(crate) fn metadata_values(&self, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        Ok(self
+            .metadata
+            .get_many(paths.iter().map(|path| path.as_bytes()))?)
     }
 
     /// Whether the metadata range for the directory contains at least one child.

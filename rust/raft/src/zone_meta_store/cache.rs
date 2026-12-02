@@ -40,25 +40,28 @@ pub(super) struct MetadataCache {
     state: parking_lot::RwLock<State>,
 }
 
+enum CacheRead<T> {
+    Hit(T),
+    Load(Option<(u64, u64)>),
+}
+
 impl MetadataCache {
-    pub(super) fn get_or_load(
+    fn probe<T>(
         &self,
-        path: &str,
         image_clock: &AtomicU64,
-        load: impl FnOnce() -> Result<Option<KernelFileMetadata>, MetaStoreError>,
-    ) -> Result<Option<KernelFileMetadata>, MetaStoreError> {
-        let (image, generation) = loop {
+        lookup: impl Fn(&HashMap<String, KernelFileMetadata>) -> Option<T>,
+    ) -> CacheRead<T> {
+        loop {
             let state = self.state.read();
             let image = image_clock.load(Ordering::Acquire);
             if image == u64::MAX {
-                drop(state);
-                return load();
+                return CacheRead::Load(None);
             }
             if state.image == image {
-                if let Some(value) = state.entries.get(path) {
-                    return Ok(Some(value.clone()));
-                }
-                break (image, state.generation);
+                return match lookup(&state.entries) {
+                    Some(value) => CacheRead::Hit(value),
+                    None => CacheRead::Load(state.generation.map(|generation| (image, generation))),
+                };
             }
             drop(state);
             let mut state = self.state.write();
@@ -69,27 +72,69 @@ impl MetadataCache {
                 drop(state);
                 drop(retired);
             }
+        }
+    }
+
+    pub(super) fn get_or_load(
+        &self,
+        path: &str,
+        image_clock: &AtomicU64,
+        load: impl FnOnce() -> Result<Option<KernelFileMetadata>, MetaStoreError>,
+    ) -> Result<Option<KernelFileMetadata>, MetaStoreError> {
+        let stamp = match self.probe(image_clock, |entries| entries.get(path).cloned()) {
+            CacheRead::Hit(row) => return Ok(Some(row)),
+            CacheRead::Load(stamp) => stamp,
         };
-        // Actor I/O runs outside the cache lock: apply notifications can keep
-        // serving the actor while this read waits for its queued snapshot.
         let value = load()?;
-        if let Some(value) = &value {
-            self.fill_if_current(path, image, generation, value);
+        if let Some(row) = &value {
+            self.fill(stamp, std::iter::once((path, row)));
         }
         Ok(value)
     }
 
-    #[inline(never)]
-    fn fill_if_current(
+    pub(super) fn get_batch_or_load(
         &self,
-        path: &str,
-        image: u64,
-        generation: Option<u64>,
-        value: &KernelFileMetadata,
+        paths: &[String],
+        image_clock: &AtomicU64,
+        load: impl FnOnce() -> Result<Vec<Option<KernelFileMetadata>>, MetaStoreError>,
+    ) -> Result<Vec<Option<KernelFileMetadata>>, MetaStoreError> {
+        let stamp = match self.probe(image_clock, |entries| {
+            paths
+                .iter()
+                .map(|path| entries.get(path).map(|row| Some(row.clone())))
+                .collect()
+        }) {
+            CacheRead::Hit(rows) => return Ok(rows),
+            CacheRead::Load(stamp) => stamp,
+        };
+        let rows = load()?;
+        if rows.len() != paths.len() {
+            return Err(MetaStoreError::IOError("incomplete metadata batch".into()));
+        }
+        self.fill(
+            stamp,
+            paths
+                .iter()
+                .zip(&rows)
+                .filter_map(|(path, row)| row.as_ref().map(|row| (path.as_str(), row))),
+        );
+        Ok(rows)
+    }
+
+    #[inline(never)]
+    fn fill<'a>(
+        &self,
+        stamp: Option<(u64, u64)>,
+        rows: impl Iterator<Item = (&'a str, &'a KernelFileMetadata)>,
     ) {
+        let Some((image, generation)) = stamp else {
+            return;
+        };
         let mut state = self.state.write();
-        if generation.is_some() && state.generation == generation && state.image == image {
-            state.entries.insert(path.into(), value.clone());
+        if state.generation == Some(generation) && state.image == image {
+            for (path, row) in rows {
+                state.entries.insert(path.into(), row.clone());
+            }
         }
     }
 
@@ -172,6 +217,78 @@ mod tests {
         drop(store);
         assert_eq!(observers.read().len(), baseline);
         manager.shutdown();
+    }
+
+    #[test]
+    fn delayed_batch_cannot_fill_a_newer_image_or_cache_a_missing_path() {
+        let cache = Arc::new(MetadataCache::default());
+        let clock = Arc::new(AtomicU64::new(0));
+        let paths = vec!["/a".into(), "/b".into(), "/a".into()];
+        let old_rows = vec![
+            Some(KernelFileMetadata {
+                size: 11,
+                ..Default::default()
+            }),
+            None,
+            Some(KernelFileMetadata {
+                size: 11,
+                ..Default::default()
+            }),
+        ];
+        let new_rows: Vec<_> = [27, 13, 27]
+            .map(|size| {
+                Some(KernelFileMetadata {
+                    size,
+                    ..Default::default()
+                })
+            })
+            .into();
+        let (started, ready) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let old = scope.spawn(|| {
+                cache
+                    .get_batch_or_load(&paths, &clock, move || {
+                        started.send(()).unwrap();
+                        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(old_rows)
+                    })
+                    .unwrap()
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            clock.store(1, Ordering::Release);
+            cache
+                .get_batch_or_load(&paths, &clock, || Ok(new_rows.clone()))
+                .unwrap();
+            resume.send(()).unwrap();
+            assert!(old.join().unwrap()[1].is_none());
+        });
+        let result = cache
+            .get_batch_or_load(&paths, &clock, || panic!("new image should be cached"))
+            .unwrap();
+        assert_eq!(
+            result
+                .iter()
+                .map(|r| r.as_ref().unwrap().size)
+                .collect::<Vec<_>>(),
+            [27, 13, 27]
+        );
+        cache.invalidate("/b");
+        let mut missing = new_rows.clone();
+        missing[1] = None;
+        assert!(cache
+            .get_batch_or_load(&paths, &clock, || Ok(missing))
+            .unwrap()[1]
+            .is_none());
+        assert_eq!(
+            cache
+                .get_batch_or_load(&paths, &clock, || Ok(new_rows))
+                .unwrap()[1]
+                .as_ref()
+                .unwrap()
+                .size,
+            13
+        );
     }
 
     #[test]
