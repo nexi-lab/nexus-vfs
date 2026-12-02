@@ -587,10 +587,16 @@ impl Kernel {
             }
         }
 
-        // FDT fast path: pread from pre-opened fd (PAS backends).
-        // Skips VFS lock + backend I/O entirely (same as DT_PIPE pattern).
+        // A metadata-only discovery has no locally addressable object.
+        let content_id_opt = entry.content_id.as_deref().filter(|id| !id.is_empty());
+        // The same virtual path can select a different disk after a mount change.
         if entry.entry_type == DT_REG && mount.view.is_none() {
-            if let Some(data) = self.fdt.pread(path) {
+            if let Some(data) = self.fdt.pread(path, || {
+                route
+                    .backend
+                    .as_ref()?
+                    .resolve_physical_path(content_id_opt?)
+            }) {
                 return Ok(SysReadResult {
                     data: Some(data),
                     post_hook_needed: self.read_hook_count.load(Ordering::Relaxed) > 0,
@@ -601,22 +607,6 @@ impl Kernel {
                 });
             }
         }
-
-        // Content identifier: CAS backends use content_id (hash).
-        // Path-addressed backends derive their physical path from `path
-        // - mount_prefix` inside the backend itself; the kernel always
-        // passes the content_id.
-        //
-        // Lazy-observe (#46) entries materialised by a peer's
-        // `BlobFetcher::read` carry an empty content_id by design —
-        // metadata records that some node served bytes for `path` once,
-        // not where those bytes live in any local backend.  Skipping the
-        // local-backend probe in that case is correct: the local backend
-        // necessarily has nothing addressable under "" anyway.
-        // On a local miss, `try_remote_fetch` sends the owning zone's backing
-        // path to last_writer_address. The peer resolves its content identifier
-        // from that zone's own metadata.
-        let content_id_opt = entry.content_id.as_deref().filter(|s| !s.is_empty());
 
         // 4. VFS lock (blocking acquire — wrapper releases GIL before calling this)
         let lock_handle =
