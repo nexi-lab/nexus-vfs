@@ -1136,6 +1136,8 @@ pub struct FullStateMachine {
     /// RwLock. The state machine is the SSOT; the Arc is how we
     /// surface it, not a shadow copy.
     last_applied: Arc<AtomicU64>,
+    /// Identifies the current metadata table to mounted readers on this process.
+    metadata_image: Arc<AtomicU64>,
     /// Unified apply-side observer list — shared ``Arc<RwLock<Vec<..>>>``
     /// so downstream owners can ``push`` observers *after* this state
     /// machine is moved into ``ZoneConsensus``.
@@ -1250,6 +1252,7 @@ impl FullStateMachine {
             control_state,
             advisory,
             last_applied: Arc::new(AtomicU64::new(last_applied)),
+            metadata_image: Arc::new(AtomicU64::new(0)),
             apply_observers: Arc::new(parking_lot::RwLock::new(Vec::new())),
         })
     }
@@ -3054,6 +3057,20 @@ impl FullStateMachine {
         self.replace_snapshot(snapshot)
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn metadata_image_clock(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.metadata_image)
+    }
+
+    fn invalidate_metadata_image(&self) {
+        // At saturation mounted readers fall back to uncached state-machine reads.
+        let _ = self
+            .metadata_image
+            .try_update(Ordering::Release, Ordering::Relaxed, |image| {
+                image.checked_add(1)
+            });
+    }
+
     fn replace_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
         // Atomic restore for metadata: clear + repopulate in a single
         // redb transaction. Advisory locks are in-memory only — they
@@ -3135,6 +3152,7 @@ impl FullStateMachine {
             *guard = snapshot.advisory;
         }
 
+        self.invalidate_metadata_image();
         // Update in-memory state only after both writes succeed.
         self.last_applied
             .store(snapshot.last_applied, Ordering::Release);

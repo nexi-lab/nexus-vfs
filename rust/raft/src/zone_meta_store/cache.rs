@@ -1,10 +1,12 @@
 //! Cache fills are conditional on no apply notification crossing their read.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{KernelFileMetadata, MetaStoreError};
 
 struct State {
+    image: u64,
     generation: Option<u64>,
     entries: HashMap<String, KernelFileMetadata>,
 }
@@ -12,6 +14,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            image: 0,
             generation: Some(0),
             entries: HashMap::new(),
         }
@@ -41,28 +44,51 @@ impl MetadataCache {
     pub(super) fn get_or_load(
         &self,
         path: &str,
+        image_clock: &AtomicU64,
         load: impl FnOnce() -> Result<Option<KernelFileMetadata>, MetaStoreError>,
     ) -> Result<Option<KernelFileMetadata>, MetaStoreError> {
-        let generation = {
+        let (image, generation) = loop {
             let state = self.state.read();
-            if let Some(value) = state.entries.get(path) {
-                return Ok(Some(value.clone()));
+            let image = image_clock.load(Ordering::Acquire);
+            if image == u64::MAX {
+                drop(state);
+                return load();
             }
-            state.generation
+            if state.image == image {
+                if let Some(value) = state.entries.get(path) {
+                    return Ok(Some(value.clone()));
+                }
+                break (image, state.generation);
+            }
+            drop(state);
+            let mut state = self.state.write();
+            let current = image_clock.load(Ordering::Acquire);
+            if state.image != current {
+                state.image = current;
+                let retired = std::mem::take(&mut state.entries);
+                drop(state);
+                drop(retired);
+            }
         };
         // Actor I/O runs outside the cache lock: apply notifications can keep
         // serving the actor while this read waits for its queued snapshot.
         let value = load()?;
         if let Some(value) = &value {
-            self.fill_if_current(path, generation, value);
+            self.fill_if_current(path, image, generation, value);
         }
         Ok(value)
     }
 
     #[inline(never)]
-    fn fill_if_current(&self, path: &str, generation: Option<u64>, value: &KernelFileMetadata) {
+    fn fill_if_current(
+        &self,
+        path: &str,
+        image: u64,
+        generation: Option<u64>,
+        value: &KernelFileMetadata,
+    ) {
         let mut state = self.state.write();
-        if generation.is_some() && state.generation == generation {
+        if generation.is_some() && state.generation == generation && state.image == image {
             state.entries.insert(path.into(), value.clone());
         }
     }
@@ -150,21 +176,28 @@ mod tests {
 
     #[test]
     fn late_reads_cannot_refill_an_invalidated_image() {
-        for subtree in [false, true] {
+        enum Change {
+            Row,
+            Subtree,
+            Snapshot,
+        }
+        for change in [Change::Row, Change::Subtree, Change::Snapshot] {
+            let image_clock = Arc::new(AtomicU64::new(0));
             let cache = Arc::new(MetadataCache::default());
             let image = |value: &str| KernelFileMetadata {
                 content_id: Some(value.into()),
                 ..Default::default()
             };
             cache
-                .get_or_load("/neighbor", || Ok(Some(image("unaffected"))))
+                .get_or_load("/neighbor", &image_clock, || Ok(Some(image("unaffected"))))
                 .unwrap();
             let (observed_tx, observed_rx) = mpsc::channel();
             let (resume_tx, resume_rx) = mpsc::channel();
             let reading = Arc::clone(&cache);
+            let old_clock = Arc::clone(&image_clock);
             let old_read = std::thread::spawn(move || {
                 reading
-                    .get_or_load("/source", || {
+                    .get_or_load("/source", &old_clock, || {
                         let old = image("old");
                         observed_tx.send(()).unwrap();
                         resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -173,13 +206,15 @@ mod tests {
                     .unwrap()
             });
             observed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            if subtree {
-                cache.invalidate_where(|path| path == "/source" || path.starts_with("/source/"));
-            } else {
-                cache.invalidate("/source");
+            match change {
+                Change::Row => cache.invalidate("/source"),
+                Change::Subtree => {
+                    cache.invalidate_where(|path| path == "/source" || path.starts_with("/source/"))
+                }
+                Change::Snapshot => image_clock.store(1, Ordering::Release),
             }
             cache
-                .get_or_load("/source", || Ok(Some(image("new"))))
+                .get_or_load("/source", &image_clock, || Ok(Some(image("new"))))
                 .unwrap();
             resume_tx.send(()).unwrap();
             assert_eq!(
@@ -187,17 +222,26 @@ mod tests {
                 Some("old")
             );
             let current = cache
-                .get_or_load("/source", || panic!("new image must remain cached"))
+                .get_or_load("/source", &image_clock, || {
+                    panic!("new image must remain cached")
+                })
                 .unwrap()
                 .unwrap();
             assert_eq!(current.content_id.as_deref(), Some("new"));
             let neighbor = cache
-                .get_or_load("/neighbor", || {
-                    panic!("unaffected image must remain cached")
+                .get_or_load("/neighbor", &image_clock, || {
+                    assert!(
+                        matches!(change, Change::Snapshot),
+                        "ordinary changes preserve the neighbor"
+                    );
+                    Ok(None)
                 })
-                .unwrap()
                 .unwrap();
-            assert_eq!(neighbor.content_id.as_deref(), Some("unaffected"));
+            if matches!(change, Change::Snapshot) {
+                assert!(neighbor.is_none());
+            } else {
+                assert_eq!(neighbor.unwrap().content_id.as_deref(), Some("unaffected"));
+            }
         }
     }
 }
