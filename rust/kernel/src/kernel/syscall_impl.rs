@@ -441,7 +441,7 @@ impl Kernel {
                     // backend_path).
                     if ctx.propagates_cross_node() {
                         Self::with_captured_metastore_route(route, |store| {
-                            self.observe_backend_content_in_store(
+                            self.observe_backend_content(
                                 path,
                                 size,
                                 Some(route.backend_path.clone()),

@@ -1179,89 +1179,8 @@ impl Kernel {
         }
     }
 
-    /// Lazily materialize metadata for a path whose backend just produced
-    /// bytes — the single kernel-side hook unifying sys_write commit and
-    /// peer-served read paths.
-    ///
-    /// # Contract
-    ///
-    /// One rule, gated by [`OperationContext::propagates_cross_node`]:
-    /// **propose metadata iff the current operation's consumer is
-    /// federation-visible**.
-    ///
-    /// Three call sites converge here:
-    ///
-    /// 1. **`sys_write` commit** — the caller explicitly chose to write
-    ///    through Nexus; `propagates_cross_node = true` is set at sys_write
-    ///    entry.  Metadata always proposed.
-    ///
-    /// 2. **`sys_read` backend fallback (metastore-miss → backend hit)** —
-    ///    for a local user the ctx is `propagates_cross_node = false`, so
-    ///    this helper is a near-zero-cost no-op (one inlined bool check).
-    ///    For a peer-served call (the BlobFetcher entry synthesises a ctx
-    ///    with `propagates_cross_node = true`), the bytes from the local
-    ///    backend get a metadata entry whose `last_writer_address` makes
-    ///    every future cross-node read routable via existing
-    ///    `try_remote_fetch` (no new substrate, no new field).
-    ///
-    /// 3. **Anywhere a future caller wants the same "lazy materialize"
-    ///    semantic** — by routing through this helper with the appropriate
-    ///    ctx flag, that caller automatically picks up the same idempotency
-    ///    + raft-aware proposal flow.
-    ///
-    /// # Idempotency
-    ///
-    /// Pre-checks `metastore_get` and short-circuits if the entry already
-    /// exists.  Concurrent observers (e.g. two peers fan-out-served by the
-    /// same host in the same instant) race only on the small window
-    /// between the get and the put; raft serialises any double-propose, and
-    /// the second apply is a last-writer-wins no-op against an entry of the
-    /// same shape.
-    ///
-    /// # last_writer_address semantic
-    ///
-    /// Auto-filled by `build_metadata` from `self.self_address` — for the
-    /// peer-served case (call site #2 above), the helper runs on the
-    /// **byte host** node (the peer responding to a `ReadBlob`), so the
-    /// `last_writer_address` records "where to fetch the bytes from",
-    /// which IS what `try_remote_fetch` needs.  No new routing layer
-    /// required.
-    ///
-    /// # Known limitations
-    ///
-    /// * **Delete propagation** — host-fs deletions don't trigger this
-    ///   helper.  Metadata can outlive the file briefly; on remote
-    ///   `ReadBlob` against deleted content the host returns a backend
-    ///   error and the caller sees `FileNotFound`.  Acceptable for the
-    ///   cc-tasks-share use case (append-mostly); other drivers may want
-    ///   TTL or a ReadBlob-miss-but-metadata-exists invalidation hook.
-    ///
-    /// * **Stale `size` / `modified_at_ms`** — content changes in-place
-    ///   (host-fs overwrite) keep serving correct bytes via `try_remote_fetch`,
-    ///   but `vfs_stat` returns the metadata's frozen snapshot.  Acceptable
-    ///   for cc-tasks-share (CC doesn't depend on precise stat).
-    pub fn observe_backend_content(
-        &self,
-        path: &str,
-        size: u64,
-        content_id: Option<String>,
-        zone_id: &str,
-        ctx: &OperationContext,
-    ) {
-        // Single duality gate.  Local-user reads early-return — one
-        // predicted-not-taken branch on the hot path, fully inlinable.
-        if !ctx.propagates_cross_node() {
-            return;
-        }
-
-        let mount_point = self.resolve_mount_point(path, contracts::ROOT_ZONE_ID);
-        self.with_metastore(&mount_point, |store| {
-            self.observe_backend_content_in_store(path, size, content_id, zone_id, ctx, store);
-        });
-    }
-
-    /// Publish an already gated observation to the store that supplied its route.
-    fn observe_backend_content_in_store(
+    /// Publish peer-visible content through the metadata view used for its read.
+    fn observe_backend_content(
         &self,
         path: &str,
         size: u64,
@@ -1297,7 +1216,7 @@ impl Kernel {
 
     /// Idempotent metadata-row proposal — the SSOT primitive behind
     /// backend observation.  Both the read-path materialization
-    /// ([`Self::observe_backend_content`], after its cross-node gate) and
+    /// ([`Self::observe_backend_content`], using the captured store) and
     /// the [`crate::extensions::observer_backend::ObserverBackend`] eager
     /// sync (via `ObservationSink::propose`) route through here so the
     /// "build a row for a backend entry" mechanics live in one place.
@@ -1355,8 +1274,8 @@ impl Kernel {
         content_id: Option<String>,
         store: &dyn crate::meta_store::MetaStore,
     ) -> bool {
-        // Idempotency: never clobber an existing row.
-        if matches!(store.get(path), Ok(Some(_))) {
+        // A failed lookup cannot establish that the disk entry is new.
+        if !matches!(store.get(path), Ok(None)) {
             return false;
         }
 
@@ -2844,31 +2763,12 @@ impl Kernel {
     /// path-addressed mounts. Returns ``None`` on routing failure,
     /// missing metadata, or empty content_id.
     ///
-    /// Public surface (kernel's syscall layer, not MetaStore-shaped) so
-    /// cross-crate callers (federation's ``KernelBlobFetcher``) reach it
-    /// through the same boundary the syscall API uses — no
-    /// ``Arc<dyn MetaStore>`` leak across crates.
     pub fn lookup_content_id(&self, path: &str, zone_id: &str) -> Option<String> {
         let route = self.vfs_router.route(path, zone_id)?;
         self.with_metastore_route(&route, |ms| ms.get(path).ok().flatten())
             .flatten()
             .and_then(|m| m.content_id)
             .filter(|s| !s.is_empty())
-    }
-
-    /// Hand out a long-lived closure that calls
-    /// [`Self::lookup_content_id`] under a fixed ``zone_id``. The
-    /// closure clones the kernel's ``Arc`` so it survives the call
-    /// frame that produced it — federation's ``KernelBlobFetcher``
-    /// holds it for the lifetime of the gRPC server.
-    #[allow(clippy::type_complexity)]
-    pub fn content_id_lookup_fn(
-        self: &Arc<Self>,
-        zone_id: &str,
-    ) -> Arc<dyn Fn(&str) -> Option<String> + Send + Sync> {
-        let kernel = Arc::clone(self);
-        let zone = zone_id.to_string();
-        Arc::new(move |path: &str| kernel.lookup_content_id(path, &zone))
     }
 
     /// Borrow the kernel's `AgentRegistry` (the per-PID SSOT).  Used by
