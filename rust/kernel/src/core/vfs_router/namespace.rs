@@ -2,7 +2,10 @@ use crate::meta_store::{MetaStore, MetaStoreError};
 use contracts::mount::MountDecl;
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 type Declarations = BTreeMap<String, MountDecl>;
 type OpenStore =
@@ -19,6 +22,7 @@ type OpenZone = dyn Fn(&str, bool) -> Result<ZoneImage, MetaStoreError> + Send +
 #[derive(Default)]
 pub struct MountDeclarations {
     pub(super) rows: RwLock<Option<Declarations>>,
+    generation: AtomicU64,
     projection: Arc<super::MountProjection>,
 }
 
@@ -26,17 +30,27 @@ impl MountDeclarations {
     pub fn new(projection: Arc<super::MountProjection>) -> Self {
         Self {
             rows: Default::default(),
+            generation: Default::default(),
             projection,
         }
     }
-    pub fn retired(&self) {
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn changed(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
         self.projection.invalidate();
+    }
+
+    pub fn retired(&self) {
+        self.changed();
     }
 
     pub fn replace(&self, rows: Declarations) {
         let mut guard = self.rows.write();
         let retired = guard.replace(rows);
-        self.projection.invalidate();
+        self.changed();
         drop(guard);
         drop(retired);
     }
@@ -55,7 +69,7 @@ impl MountDeclarations {
             None => rows.remove(path).is_some(),
         };
         if changed {
-            self.projection.invalidate();
+            self.changed();
         }
         changed
     }
@@ -91,6 +105,28 @@ impl MountNamespace {
         path: &str,
         allow_open: bool,
     ) -> Result<Resolution, MetaStoreError> {
+        self.walk_path(path, allow_open, |_, _| false)
+    }
+
+    pub(super) fn declares_mount(
+        &self,
+        path: &str,
+        lookup_zone: &str,
+    ) -> Result<bool, MetaStoreError> {
+        let mut found = false;
+        self.walk_path(path, true, |surface, scope| {
+            found = surface == path && scope == lookup_zone;
+            found
+        })?;
+        Ok(found)
+    }
+
+    fn walk_path(
+        &self,
+        path: &str,
+        allow_open: bool,
+        mut found: impl FnMut(&str, &str) -> bool,
+    ) -> Result<Resolution, MetaStoreError> {
         let mut zone = contracts::ROOT_ZONE_ID.to_owned();
         let mut key = String::from("/");
         let mut visible = String::new();
@@ -111,6 +147,15 @@ impl MountNamespace {
             })?;
             loop {
                 if let Some(target) = rows.get(&key) {
+                    let surface = if visible.is_empty() { "/" } else { &visible };
+                    let lookup_zone = if target.zone == zone {
+                        &zone
+                    } else {
+                        contracts::ROOT_ZONE_ID
+                    };
+                    if found(surface, lookup_zone) {
+                        return Ok(selection);
+                    }
                     if target.zone == zone {
                         return Ok(Resolution::Driver);
                     }
@@ -122,11 +167,7 @@ impl MountNamespace {
                     zone.clone_from(&target.zone);
                     key.clone_from(&target.subtree);
                     selection = Resolution::Federation {
-                        surface: if visible.is_empty() {
-                            "/".to_owned()
-                        } else {
-                            visible.clone()
-                        },
+                        surface: surface.to_owned(),
                         target: target.clone(),
                     };
                     break;

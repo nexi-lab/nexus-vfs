@@ -437,6 +437,104 @@ mod tests {
     }
 
     #[test]
+    fn a_registry_walk_reports_a_mount_image_replaced_during_enumeration() {
+        let f = fixture(
+            BTreeMap::from([(
+                "root".into(),
+                BTreeMap::from([
+                    ("/a".into(), mount("first", "/")),
+                    ("/b".into(), mount("second", "/")),
+                ]),
+            )]),
+            BTreeSet::new(),
+        );
+        let mut seen = Vec::new();
+        let listing = f.router.visit_mount_keys(|name| {
+            if name == "/root/a" {
+                f.images["root"].replace(BTreeMap::from([("/c".into(), mount("third", "/"))]));
+            }
+            seen.push(name);
+            std::ops::ControlFlow::Continue(())
+        });
+        assert!(
+            matches!(listing, Err(MetaStoreError::Unavailable(_))),
+            "{listing:?}: {seen:?}"
+        );
+        assert_eq!(f.router.canonical_keys(), ["/root/c"]);
+    }
+
+    #[test]
+    fn registry_uses_the_first_mount_boundary_and_driver_lookup_zone() {
+        let f = fixture(
+            BTreeMap::from([
+                (
+                    "root".into(),
+                    BTreeMap::from([
+                        ("/guide".into(), mount("library", "/books")),
+                        ("/guide/hidden".into(), mount("former", "/")),
+                    ]),
+                ),
+                (
+                    "library".into(),
+                    BTreeMap::from([
+                        ("/books/disk".into(), mount("library", "/")),
+                        ("/books/disk/hidden".into(), mount("former", "/")),
+                        ("/books/remote".into(), mount("elsewhere", "/")),
+                        ("/bookshelf".into(), mount("unrelated", "/")),
+                    ]),
+                ),
+            ]),
+            BTreeSet::new(),
+        );
+        f.router.add_mount("/disk", "desktop", None, false);
+        assert_eq!(
+            f.router.canonical_keys(),
+            [
+                "/desktop/disk",
+                "/library/guide/disk",
+                "/root/guide",
+                "/root/guide/remote",
+            ]
+        );
+        assert!(f.router.has_visible_mount("/guide/disk", "library"));
+        assert!(!f.router.has_visible_mount("/guide/disk", "root"));
+        assert!(f.router.has_visible_mount("/guide/remote", "root"));
+        assert!(!f.router.has_visible_mount("/guide/hidden", "root"));
+    }
+
+    #[test]
+    fn stopping_the_registry_visitor_leaves_unvisited_aliases_unopened() {
+        let (f, _) = diamond(20);
+        let mut emitted = 0;
+        f.router
+            .visit_mount_keys(|_| {
+                emitted += 1;
+                if emitted == 32 {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            })
+            .unwrap();
+        let probes = f.probes.load(Ordering::Relaxed);
+        assert_eq!(emitted, 32);
+        assert!(probes <= 21, "{probes}");
+    }
+
+    #[test]
+    fn replacing_an_explicit_binding_reports_an_incomplete_inventory() {
+        let router = VFSRouter::new();
+        router.add_mount("/old", "desktop", None, false);
+        let result = router.visit_mount_keys(|_| {
+            router.remove("/old", "desktop");
+            router.add_mount("/new", "desktop", None, false);
+            std::ops::ControlFlow::Continue(())
+        });
+        assert!(matches!(result, Err(MetaStoreError::Unavailable(_))));
+        assert_eq!(router.canonical_keys(), ["/desktop/new"]);
+    }
+
+    #[test]
     fn an_empty_mount_scan_reuses_equivalent_subtrees() {
         let depth = 14;
         let (f, _) = diamond(depth);

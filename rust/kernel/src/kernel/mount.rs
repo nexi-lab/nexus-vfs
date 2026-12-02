@@ -125,7 +125,7 @@ impl Kernel {
 
     /// Check if a mount exists.
     pub fn has_mount(&self, mount_point: &str, zone_id: &str) -> bool {
-        self.vfs_router.has(mount_point, zone_id)
+        self.vfs_router.has_visible_mount(mount_point, zone_id)
     }
 
     /// List all mount points (zone-canonical keys, sorted).

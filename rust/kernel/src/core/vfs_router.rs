@@ -128,6 +128,11 @@ pub struct MountEntry {
 }
 
 impl MountEntry {
+    fn is_local_binding(&self) -> bool {
+        self.backend_role == BackendRole::MountedFilesystem
+            && (self.target_zone_id.is_none() || self.backend.is_some())
+    }
+
     /// Construct a backend entry. Bootstrap may attach its metastore separately;
     /// a caller supplying both storage pillars publishes them together.
     pub fn new(backend: Option<Arc<dyn ObjectStore>>) -> Self {
@@ -479,6 +484,7 @@ impl std::fmt::Debug for RouteResult {
 pub struct VFSRouter {
     pub mount_namespace: std::sync::OnceLock<Arc<MountNamespace>>,
     entries: DashMap<String, MountEntry>,
+    binding_revision: std::sync::atomic::AtomicU64,
 }
 
 impl Default for VFSRouter {
@@ -491,8 +497,18 @@ impl VFSRouter {
     pub fn new() -> Self {
         Self {
             entries: DashMap::new(),
+            binding_revision: Default::default(),
             mount_namespace: Default::default(),
         }
+    }
+
+    fn registered(&self, entry: &MountEntry) -> bool {
+        self.mount_namespace.get().is_none() || entry.is_local_binding()
+    }
+
+    fn binding_changed(&self) {
+        self.binding_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     // ── Write ops (called by DLC.mount/unmount) ────────────────────────
@@ -533,9 +549,15 @@ impl VFSRouter {
                 if entry.metastore.is_none() {
                     entry.metastore = occ.get().metastore.clone();
                 }
+                if self.registered(occ.get()) != self.registered(&entry) {
+                    self.binding_changed();
+                }
                 *occ.get_mut() = entry;
             }
             Entry::Vacant(vac) => {
+                if self.registered(&entry) {
+                    self.binding_changed();
+                }
                 vac.insert(entry);
             }
         }
@@ -604,7 +626,15 @@ impl VFSRouter {
     /// Remove a mount. Returns `true` if it existed.
     pub fn remove(&self, mount_point: &str, zone_id: &str) -> bool {
         let canonical = canonicalize_mount_path(mount_point, zone_id);
-        self.entries.remove(&canonical).is_some()
+        if let Entry::Occupied(entry) = self.entries.entry(canonical) {
+            if self.registered(entry.get()) {
+                self.binding_changed();
+            }
+            entry.remove();
+            true
+        } else {
+            false
+        }
     }
 
     /// Replace (or set) the per-mount metastore on an entry.
@@ -628,6 +658,7 @@ impl VFSRouter {
             Entry::Vacant(vac) => {
                 let mut entry = MountEntry::new(None);
                 entry.metastore = Some(metastore);
+                self.binding_changed();
                 vac.insert(entry);
             }
         }
@@ -672,11 +703,17 @@ impl VFSRouter {
         self.entries.iter_mut()
     }
 
-    /// All registered canonical keys (sorted). Cheap copy — mounts are rare.
+    /// Sorted zone-canonical mount keys. Fallible consumers can use `visit_mount_keys`
+    /// to distinguish an incomplete namespace from an empty registry.
     pub fn canonical_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self.entries.iter().map(|e| e.key().clone()).collect();
-        keys.sort();
-        keys
+        let mut keys = std::collections::BTreeSet::new();
+        if let Err(error) = self.visit_mount_keys(|key| {
+            keys.insert(key);
+            std::ops::ControlFlow::Continue(())
+        }) {
+            tracing::warn!(%error, "mount registry enumeration incomplete");
+        }
+        keys.into_iter().collect()
     }
 
     /// Currently resolvable mount spellings of a zone-local path.
@@ -775,7 +812,11 @@ impl VFSRouter {
         let mut rebound = 0;
         for mut entry in self.entries.iter_mut() {
             if should_rebind(entry.value()) {
+                let registered = self.registered(&entry);
                 entry.backend = Some(Arc::clone(new_backend));
+                if self.registered(&entry) != registered {
+                    self.binding_changed();
+                }
                 entry.is_cas = new_is_cas;
                 rebound += 1;
             }
@@ -786,9 +827,9 @@ impl VFSRouter {
     /// All user-facing mount points (zone prefix stripped, sorted).
     pub fn mount_points(&self) -> Vec<String> {
         let mut points: Vec<String> = self
-            .entries
-            .iter()
-            .map(|e| extract_zone_from_canonical(e.key()).1)
+            .canonical_keys()
+            .into_iter()
+            .map(|key| extract_zone_from_canonical(&key).1)
             .collect();
         points.sort();
         points
@@ -1023,11 +1064,11 @@ impl VFSRouter {
         let mut current = canonical;
 
         loop {
-            if let Some(entry) = self.entries.get(current).filter(|entry| {
-                !local_only
-                    || (entry.backend_role == BackendRole::MountedFilesystem
-                        && (entry.target_zone_id.is_none() || entry.backend.is_some()))
-            }) {
+            if let Some(entry) = self
+                .entries
+                .get(current)
+                .filter(|entry| !local_only || entry.is_local_binding())
+            {
                 let mount_point = current.to_string();
                 // Subtree-anchored, so the content address and the metadata key
                 // agree for every mount of a shared zone.

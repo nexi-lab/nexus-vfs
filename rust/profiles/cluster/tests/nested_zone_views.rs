@@ -457,6 +457,47 @@ fn listed_lock_follows_the_surviving_nested_mount() {
     manager.shutdown();
 }
 
+#[test]
+fn mount_registry_tracks_nested_aliases_and_explicit_zone_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(dir.path());
+    kernel
+        .vfs_router_arc()
+        .add_mount("/scratch", "local-tools", None, false);
+    manager.mount("root", "/current", "library", true).unwrap();
+    assert_eq!(
+        kernel.get_mount_points(),
+        [
+            "/local-tools/scratch",
+            "/root",
+            "/root/current",
+            "/root/current/manual",
+            "/root/old",
+            "/root/old/manual",
+        ]
+    );
+    manager.unmount("root", "/old").unwrap();
+    assert_eq!(
+        kernel.get_mount_points(),
+        [
+            "/local-tools/scratch",
+            "/root",
+            "/root/current",
+            "/root/current/manual",
+        ]
+    );
+    assert!(kernel.has_mount("/current/manual", "root"));
+    assert!(!kernel.has_mount("/old/manual", "root"));
+    assert!(!kernel.has_mount("/current/manual/check", "root"));
+    assert!(kernel.has_mount("/scratch", "local-tools"));
+    assert!(!kernel.has_mount("/scratch", "root"));
+    assert_eq!(
+        kernel.vfs_router_arc().mount_points(),
+        ["/", "/current", "/current/manual", "/scratch"]
+    );
+    manager.shutdown();
+}
+
 fn mounted_library(dir: &Path) -> (Arc<ZoneManager>, Arc<Kernel>) {
     let addr = address();
     let manager = node(41, dir, &addr);
