@@ -378,6 +378,59 @@ fn legacy_alias_wal_is_reported_instead_of_opening_an_empty_stream() {
     manager.shutdown();
 }
 
+#[test]
+fn addressed_file_read_follows_the_surviving_nested_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = address();
+    let manager = node(41, dir.path(), &addr);
+    for zone in ["root", "library", "books"] {
+        let group = manager.create_zone(zone).unwrap();
+        manager
+            .runtime_handle()
+            .block_on(group.consensus_node().campaign())
+            .unwrap();
+    }
+    manager.mount("root", "/old", "library", true).unwrap();
+    manager
+        .mount_subtree("library", "/manual", "books", "/editions", false)
+        .unwrap();
+    let kernel = build_kernel(&manager, &addr);
+    let cache =
+        backends::storage::path_local::PathLocalBackend::new(&dir.path().join("cache"), false)
+            .unwrap();
+    kernel.set_federation_cache(Arc::new(cache));
+    let body = b"a book written through the first mount";
+    let ctx = kernel::kernel::OperationContext::new("system", "root", true, None, true);
+    let write = kernel
+        .sys_write(
+            &[kernel::kernel::WriteRequest {
+                path: "/old/manual/check".into(),
+                content: body.to_vec(),
+                offset: 0,
+            }],
+            &ctx,
+        )
+        .remove(0)
+        .unwrap();
+    assert!(write.hit);
+    let key = "/editions/check";
+    assert_eq!(kernel.read_local_zone_content("books", key).unwrap(), body);
+
+    manager.mount("root", "/current", "library", true).unwrap();
+    manager.unmount("root", "/old").unwrap();
+    let current = "/current/manual/check";
+    assert_eq!(
+        kernel.vfs_router_arc().project_zone_path("books", key),
+        [("root".into(), current.into())]
+    );
+    assert_eq!(
+        kernel.stat_for_peer(current, "root").unwrap().unwrap().size,
+        body.len() as u64
+    );
+    assert_eq!(kernel.read_local_zone_content("books", key).unwrap(), body);
+    manager.shutdown();
+}
+
 fn node(id: u64, dir: &Path, addr: &str) -> Arc<ZoneManager> {
     ZoneManager::with_node_id(
         "nested-zone-views",

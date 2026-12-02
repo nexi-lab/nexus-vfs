@@ -170,6 +170,11 @@ struct Materialization {
 
 /// A single zone entry in the registry.
 struct ZoneEntry {
+    /// Application resources scoped to this resident instance. The registry releases
+    /// them before destroying the group's files, including when the name is reused.
+    resources: parking_lot::Mutex<
+        std::collections::HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>,
+    >,
     /// ZoneConsensus handle (Clone + Send + Sync).
     node: ZoneConsensus<FullStateMachine>,
     /// Route book for this zone, derived by its driver from the applied
@@ -1163,6 +1168,7 @@ impl ZoneRaftRegistry {
         self.zones.insert(
             zone_id.to_string(),
             ZoneEntry {
+                resources: Default::default(),
                 node: handle.clone(),
                 peers: shared_peers,
                 node_id,
@@ -1400,6 +1406,7 @@ impl ZoneRaftRegistry {
         let _removal_lifetime = removal_lifetime;
 
         let ZoneEntry {
+            resources,
             node,
             peers,
             node_id,
@@ -1449,6 +1456,7 @@ impl ZoneRaftRegistry {
                 self.zones.insert(
                     zone_id.to_string(),
                     ZoneEntry {
+                        resources,
                         node,
                         peers,
                         node_id,
@@ -1468,6 +1476,7 @@ impl ZoneRaftRegistry {
         // Stop and join the zone's tasks, then drop the last handle: no redb
         // handle may survive into the rmdir (Windows refuses to remove an open
         // file).
+        drop(resources);
         tasks.stop().released().await;
         drop(node);
 
@@ -1501,6 +1510,25 @@ impl ZoneRaftRegistry {
     /// shutdown and diagnostics only.
     pub fn resident_zones(&self) -> Vec<String> {
         self.zones.iter().map(|e| e.key().clone()).collect()
+    }
+
+    /// Capture a resource and the consensus handle for the same live residency.
+    /// Resource initialization runs under the registry guard and must be local.
+    pub(crate) fn resident_resource<T: Send + Sync + 'static>(
+        &self,
+        zone_id: &str,
+        init: impl FnOnce(&ZoneConsensus<FullStateMachine>) -> T,
+    ) -> Option<Arc<T>> {
+        let zone = self.zones.get(zone_id)?;
+        let resource = zone
+            .resources
+            .lock()
+            .entry(std::any::TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(init(&zone.node)))
+            .clone()
+            .downcast::<T>()
+            .expect("resource keyed by its concrete type");
+        Some(resource)
     }
 
     /// Whether `zone_id`'s runtime is resident now. Never materializes.

@@ -16,6 +16,7 @@ path = "src/bin/witness.rs"
 required-features = ["grpc"]
 
 [dependencies]
+lru = { version = "0.18", optional = true }
 # Cross-tier constants (ROOT_ZONE_ID, …) — mirror of
 # ``nexus.contracts.constants``. Pulled in so raft shares one source
 # of truth with the kernel crate instead of hardcoding ``"root"``.
@@ -113,7 +114,7 @@ consensus = ["raft", "protobuf", "slog", "async", "rand"]
 # Enable gRPC transport (tonic + protobuf) — EXPERIMENTAL, default OFF.
 # Requires `consensus` feature. Not used in production.
 # See: docs/rfcs/adr-raft-sled-strategy.md (Decision 4)
-grpc = ["tonic", "prost", "tonic-prost", "lib/transport", "lib/runtime-bridge", "bytes", "dep:tonic-prost-build", "async", "tracing-subscriber", "consensus", "dashmap", "time", "sha2", "rcgen", "x509-parser", "pem", "base64", "gethostname"]
+grpc = ["dep:lru", "tonic", "prost", "tonic-prost", "lib/transport", "lib/runtime-bridge", "bytes", "dep:tonic-prost-build", "async", "tracing-subscriber", "consensus", "dashmap", "time", "sha2", "rcgen", "x509-parser", "pem", "base64", "gethostname"]
 
 full = ["grpc", "consensus"]
 
