@@ -132,6 +132,69 @@ fn ordinary_mounts_open_the_selected_file_publisher_and_share_batch_views() {
 }
 
 #[test]
+fn opened_file_view_keeps_its_subtree_and_generation_across_remount() {
+    let data = tempfile::tempdir().unwrap();
+    let address = "127.0.0.1:0";
+    let manager = start(28, data.path(), address, None);
+    assert!(manager
+        .create_zone("library")
+        .unwrap()
+        .wait_for_leader(DEADLINE));
+    select_empty_zone(&manager, "library");
+    for (mount, subtree) in [("/shared", "/first"), ("/all", "/")] {
+        manager
+            .mount_subtree("root", mount, "library", subtree, false)
+            .unwrap();
+    }
+    let kernel = mount_kernel(&manager, address, None);
+    let ctx = OperationContext::new("owner", "root", true, None, true);
+    let public = "/shared/book";
+    let canonical_alias = "/all/first/book";
+    assert!(kernel.write(public, &ctx, b"first", 0).unwrap().hit);
+    assert!(kernel.write("/all/book", &ctx, b"other", 0).unwrap().hit);
+    let original = kernel.read(public, &ctx, 0, 0).unwrap();
+    let route = kernel
+        .vfs_router_arc()
+        .try_route(public, "root")
+        .unwrap()
+        .unwrap();
+    let view = route
+        .file_publication
+        .unwrap()
+        .read_view()
+        .unwrap()
+        .unwrap();
+
+    manager.unmount("root", "/shared").unwrap();
+    manager
+        .mount_subtree("root", "/shared", "library", "/", false)
+        .unwrap();
+    assert!(
+        kernel
+            .write(canonical_alias, &ctx, b"newer", 0)
+            .unwrap()
+            .hit
+    );
+    let current = kernel.read(canonical_alias, &ctx, 0, 0).unwrap();
+    let other = kernel.read(public, &ctx, 0, 0).unwrap();
+    assert_eq!(current.data.as_deref(), Some(b"newer".as_slice()));
+    assert_eq!(current.gen, original.gen + 1);
+    assert_eq!(other.data.as_deref(), Some(b"other".as_slice()));
+    assert_eq!(other.gen, original.gen);
+    assert_ne!(other.content_id, original.content_id);
+
+    let held = view.metadata(public).unwrap().unwrap();
+    assert_eq!(held.content_id, original.content_id);
+    assert_eq!(held.gen, original.gen);
+    assert_eq!(
+        view.content(held.content_id.as_deref().unwrap()).unwrap(),
+        b"first"
+    );
+    drop(view);
+    manager.shutdown();
+}
+
+#[test]
 fn preparing_members_preserves_native_reads_until_publication() {
     let data = tempfile::tempdir().unwrap();
     let disk = tempfile::tempdir().unwrap();
