@@ -1,4 +1,4 @@
-param([string]$Daemon, [string]$Operator, [string]$Previous)
+param([string]$Daemon, [string]$Operator, [string]$Previous,[string]$Box)
 
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:NEXUS_QUALIFICATION_RUNNER -ne 'github-hosted') {
@@ -50,6 +50,8 @@ try {
     foreach ($executable in 'nexusd-cluster.exe','nexus-agent-enroll.exe') {
         Copy-Item -LiteralPath (Join-Path $Previous $executable) -Destination $prior.FullName
     }
+    Copy-Item -LiteralPath $Box -Destination (Join-Path $bin 'scode.exe')
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows_box.py') -Destination $bin
     $entry = Join-Path $bin 'windows_enrollment_accounts.py'
     $credential = [pscredential]::new("$env:COMPUTERNAME\$name",$password)
     $authority = Start-Process -PassThru -NoNewWindow -FilePath $python -WorkingDirectory $bin -ArgumentList "-E -s -B `"$entry`" issuer"
