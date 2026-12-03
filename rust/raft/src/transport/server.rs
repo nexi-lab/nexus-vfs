@@ -1271,26 +1271,11 @@ impl ZoneApiService for ZoneApiServiceImpl {
             }
         }
 
-        // Use submit_to_channel (leader-only, no forwarding) for forwarded
-        // requests to prevent infinite loops. For direct requests, use
-        // propose() which may forward to leader transparently.
         let result = if req.forwarded {
-            // Forwarded request: must be handled locally (no re-forwarding)
-            match node.submit_to_channel(&cmd) {
-                Ok(rx) => {
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(crate::raft::PROPOSAL_TIMEOUT_SECS),
-                        rx,
-                    )
-                    .await
-                    {
-                        Ok(Ok(r)) => r,
-                        Ok(Err(_)) => Err(RaftError::ProposalDropped),
-                        Err(_) => Err(RaftError::Timeout(crate::raft::PROPOSAL_TIMEOUT_SECS)),
-                    }
-                }
-                Err(e) => Err(e),
-            }
+            // The receiving node may serve as leader, but only the origin routes the request.
+            let deadline = tokio::time::Instant::now()
+                + std::time::Duration::from_secs(crate::raft::PROPOSAL_TIMEOUT_SECS);
+            node.propose_as_leader(&cmd, deadline).await
         } else {
             node.propose(cmd).await
         };
