@@ -1,0 +1,174 @@
+//! Recover the committed application and membership before exposing a consensus handle.
+
+use super::*;
+use protobuf::Message as ProtoMessage;
+use raft::storage::MemStorage;
+use raft_proto::conf_state_eq;
+
+pub(super) fn recover<S: StateMachine>(
+    config: &RaftConfig,
+    storage: &RaftStorage,
+    state: &mut S,
+    logger: &Logger,
+) -> Result<u64> {
+    let disk = storage.initial_state_impl()?;
+    let commit = disk.hard_state.commit;
+    let applied = state.last_applied_index();
+    let snapshot = storage.recovery_snapshot()?;
+    if applied > commit {
+        return Err(RaftError::InvalidState(format!(
+            "application index {applied} exceeds durable commit {commit}"
+        )));
+    }
+    let (base, initial, remember_seed) = if let Some(image) = &snapshot {
+        let meta = image.get_metadata();
+        (meta.index, meta.get_conf_state().clone(), false)
+    } else {
+        let (initial, remember) = initial_membership(storage, &disk.conf_state, commit)?;
+        (0, initial, remember)
+    };
+    let project = || {
+        RawNode::new(
+            &Config {
+                id: config.id,
+                ..Config::default()
+            },
+            MemStorage::new_with_conf_state(initial.clone()),
+            logger,
+        )
+        .map_err(|e| RaftError::Raft(e.to_string()))
+    };
+    let mut projection = project()?;
+    // The creator entry point must reject a different local identity before
+    // mutating either store. A joining or resuming member can have any role.
+    if !config.skip_bootstrap {
+        let mut admission = project()?;
+        if base < commit {
+            storage.visit_entries(base + 1, commit, |entry| {
+                match entry.get_entry_type() {
+                    EntryType::EntryConfChange if entry.data.is_empty() => {}
+                    EntryType::EntryConfChange | EntryType::EntryConfChangeV2 => {
+                        let _ = admission.apply_conf_change(&configuration_change(entry)?);
+                    }
+                    EntryType::EntryNormal => {}
+                }
+                Ok(())
+            })?;
+        }
+        let voters = admission.raft.prs().conf().to_conf_state().voters;
+        if !voters.contains(&config.id) {
+            return Err(RaftError::Storage(format!(
+                "committed ConfState voters={voters:?} does not contain self id={} — partial wipe or removed member", config.id
+            )));
+        }
+    }
+    let mut addresses = if let Some(image) = snapshot {
+        let records = state.recover_snapshot(
+            &image,
+            config.membership_policy,
+            storage.replica_control_reader_required()?,
+        )?;
+        if config.is_witness && state.last_applied_index() < base {
+            state.apply(base, &Command::Noop)?;
+        }
+        if state.last_applied_index() < base {
+            return Err(RaftError::InvalidState(format!(
+                "snapshot did not restore application index {base}"
+            )));
+        }
+        records
+    } else {
+        Default::default()
+    };
+    if remember_seed {
+        storage.remember_membership_origin(&initial)?;
+    }
+    if commit == 0 {
+        return Ok(0);
+    }
+
+    let rebuild_locks = state.advisory_handle().is_some();
+    if base < commit {
+        storage.visit_entries(base + 1, commit, |entry| {
+            let pending = entry.index > applied;
+            match entry.get_entry_type() {
+                EntryType::EntryNormal | EntryType::EntryConfChange if entry.data.is_empty() => {
+                    if pending {
+                        state.apply(entry.index, &Command::Noop)?;
+                    }
+                }
+                EntryType::EntryNormal => {
+                    let (_, command) = Command::from_log_data(&entry.data)?;
+                    if pending || (rebuild_locks && command.is_lock_command()) {
+                        state.apply(entry.index, &command)?;
+                    }
+                    super::super::member_address::replay_record(&mut addresses, &command);
+                }
+                EntryType::EntryConfChange | EntryType::EntryConfChangeV2 => {
+                    let change = configuration_change(entry)?;
+                    if projection.apply_conf_change(&change).is_ok() {
+                        let effects = super::super::member_address::transition_effects(&change);
+                        for effect in &effects {
+                            super::super::member_address::replay_record(&mut addresses, effect);
+                        }
+                        if pending {
+                            state.apply_membership(entry.index, &effects)?;
+                        }
+                    } else if pending {
+                        state.apply(entry.index, &Command::Noop)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+    state.recover_member_addresses(addresses)?;
+    let recovered = projection.raft.prs().conf().to_conf_state();
+    if !conf_state_eq(&disk.conf_state, &recovered) {
+        storage.set_conf_state(&recovered)?;
+    }
+    Ok(commit)
+}
+
+fn initial_membership(
+    storage: &RaftStorage,
+    installed: &ConfState,
+    commit: u64,
+) -> Result<(ConfState, bool)> {
+    if let Some(seed) = storage.membership_origin()? {
+        return Ok((seed, false));
+    }
+    if commit == 0 {
+        return Ok((installed.clone(), !installed.voters.is_empty()));
+    }
+    let founder = storage
+        .get_entry(1)?
+        .ok_or_else(|| RaftError::Storage("missing committed founding entry".into()))?;
+    if founder.index == 1
+        && founder.term == 1
+        && founder.get_entry_type() == EntryType::EntryConfChange
+    {
+        let change = ConfChange::parse_from_bytes(&founder.data)
+            .map_err(|e| RaftError::Serialization(e.to_string()))?;
+        if change.node_id != 0
+            && change.get_change_type() == ConfChangeType::AddNode
+            && change.context.is_empty()
+        {
+            return Ok((ConfState::default(), false));
+        }
+    }
+    // Without a journaled founder, a history consisting entirely of normal
+    // entries proves that the saved configuration is still the original seed.
+    storage.visit_entries(1, commit, |entry| {
+        if entry.get_entry_type() != EntryType::EntryNormal
+            && !(entry.get_entry_type() == EntryType::EntryConfChange && entry.data.is_empty())
+        {
+            return Err(RaftError::InvalidState(
+                "membership history needs an indexed snapshot or its original voter configuration"
+                    .into(),
+            ));
+        }
+        Ok(())
+    })?;
+    Ok((installed.clone(), !installed.voters.is_empty()))
+}

@@ -1,0 +1,286 @@
+//! Cold startup must recover the membership and the application at the same committed cut.
+#![cfg(all(feature = "grpc", has_protos))]
+
+use nexus_raft::{
+    raft::{Command, FullStateMachine, RaftConfig, RaftStorage, StateMachine, ZoneConsensus},
+    storage::RedbStore,
+};
+use protobuf::Message;
+use raft::eraftpb::{
+    ConfChange, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType, HardState, Snapshot,
+};
+use raft_proto::new_conf_change_single;
+
+fn normal(index: u64, command: &Command) -> Entry {
+    let mut data = 0u64.to_be_bytes().to_vec();
+    data.extend(bincode::serialize(command).unwrap());
+    Entry {
+        index,
+        term: 2,
+        data: data.into(),
+        ..Default::default()
+    }
+}
+
+fn lock(path: &str) -> Command {
+    Command::AcquireLock {
+        path: path.into(),
+        lock_id: "holder".into(),
+        max_holders: 1,
+        ttl_secs: 300,
+        holder_info: "original holder".into(),
+        now_secs: 100,
+    }
+}
+
+fn address(value: &[u8], if_absent: bool) -> Command {
+    Command::PutControlState {
+        namespace: contracts::constants::CONTROL_NS_MEMBER_ADDRESS.into(),
+        key: "2".into(),
+        value: value.to_vec(),
+        if_absent,
+    }
+}
+
+#[tokio::test]
+async fn snapshot_rebuilds_locks_and_keeps_newer_working_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = ConfState {
+        voters: vec![1, 2],
+        ..Default::default()
+    };
+    {
+        let db = RedbStore::open(dir.path().join("sm")).unwrap();
+        let mut app = FullStateMachine::new(&db).unwrap();
+        let donor_db = RedbStore::open_temporary().unwrap();
+        let mut donor = FullStateMachine::new(&donor_db).unwrap();
+        donor.apply(1, &lock("/before")).unwrap();
+        donor
+            .apply_membership(2, &[address(b"from-snapshot:9000", false)])
+            .unwrap();
+        // The old local replay consumed the same configuration entry as a no-op.
+        app.apply(2, &Command::Noop).unwrap();
+        let mut snapshot = Snapshot {
+            data: donor.snapshot().unwrap().into(),
+            ..Default::default()
+        };
+        snapshot.mut_metadata().index = 2;
+        snapshot.mut_metadata().term = 2;
+        snapshot.mut_metadata().set_conf_state(conf);
+        let log = RaftStorage::open(dir.path()).unwrap();
+        log.apply_snapshot(&snapshot).unwrap();
+        let later = lock("/after");
+        log.append(&[normal(3, &later), normal(4, &Command::Noop)])
+            .unwrap();
+        log.set_hard_state(&HardState {
+            commit: 4,
+            term: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        app.apply(3, &later).unwrap();
+        app.apply(4, &Command::Noop).unwrap();
+        app.apply_local(&Command::SetMetadata {
+            key: "/working".into(),
+            value: b"post-snapshot".to_vec(),
+        })
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let db = RedbStore::open(dir.path().join("sm")).unwrap();
+        let state = FullStateMachine::new(&db).unwrap();
+        let (node, _driver) = ZoneConsensus::new(
+            RaftConfig {
+                id: 1,
+                ..Default::default()
+            },
+            RaftStorage::open(dir.path()).unwrap(),
+            state,
+            None,
+        )
+        .unwrap();
+        node.with_state_machine(|app| {
+            assert!(app.get_lock("/before").unwrap().is_some());
+            assert!(app.get_lock("/after").unwrap().is_some());
+            assert_eq!(
+                app.get_metadata("/working").unwrap().as_deref(),
+                Some(b"post-snapshot".as_slice())
+            );
+            assert_eq!(
+                app.member_addresses().unwrap().unwrap(),
+                [(2, "from-snapshot:9000".into())]
+            );
+            assert_eq!(app.last_applied_index(), 4);
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn committed_member_address_respects_subsequent_registration_and_removal() {
+    for (suffix, expected) in [
+        (vec![], Some("joint:9000")),
+        (vec![address(b"conditional:9000", true)], Some("joint:9000")),
+        (
+            vec![address(b"replacement:9000", false)],
+            Some("replacement:9000"),
+        ),
+        (
+            vec![Command::DeleteControlState {
+                namespace: contracts::constants::CONTROL_NS_MEMBER_ADDRESS.into(),
+                key: "2".into(),
+            }],
+            None,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RaftStorage::open(dir.path()).unwrap();
+        let db = RedbStore::open(dir.path().join("sm")).unwrap();
+        let mut app = FullStateMachine::new(&db).unwrap();
+        let founder = ConfChange {
+            node_id: 1,
+            change_type: ConfChangeType::AddNode,
+            ..Default::default()
+        };
+        let mut joint = ConfChangeV2::default();
+        joint.set_transition(raft::eraftpb::ConfChangeTransition::Explicit);
+        joint
+            .changes
+            .push(new_conf_change_single(2, ConfChangeType::AddNode));
+        joint.context = b"joint:9000".to_vec().into();
+        let mut entries = vec![
+            Entry {
+                index: 1,
+                term: 1,
+                entry_type: EntryType::EntryConfChange,
+                data: founder.write_to_bytes().unwrap().into(),
+                ..Default::default()
+            },
+            Entry {
+                index: 2,
+                term: 2,
+                entry_type: EntryType::EntryConfChangeV2,
+                data: joint.write_to_bytes().unwrap().into(),
+                ..Default::default()
+            },
+        ];
+        // The previous implementation reopened already-joint membership and consumed
+        // its original joint entry as rejected. The application therefore missed its put.
+        app.apply(2, &Command::Noop).unwrap();
+        for (idx, cmd) in suffix.iter().enumerate() {
+            let index = idx as u64 + 3;
+            entries.push(normal(index, cmd));
+            app.apply(index, cmd).unwrap();
+        }
+        let commit = entries.last().unwrap().index;
+        log.append(&entries).unwrap();
+        log.set_hard_state(&HardState {
+            commit,
+            term: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        log.set_conf_state(&ConfState {
+            voters: vec![1, 2],
+            voters_outgoing: vec![1],
+            ..Default::default()
+        })
+        .unwrap();
+        let (node, _driver) = ZoneConsensus::new(
+            RaftConfig {
+                id: 1,
+                ..Default::default()
+            },
+            log,
+            app,
+            None,
+        )
+        .unwrap();
+        node.with_state_machine(|s| {
+            assert_eq!(
+                s.get_control_state(contracts::constants::CONTROL_NS_MEMBER_ADDRESS, "2")
+                    .unwrap()
+                    .as_deref(),
+                expected.map(str::as_bytes)
+            );
+            assert_eq!(s.last_applied_index(), commit);
+        })
+        .await;
+    }
+}
+
+#[test]
+fn founding_request_checks_committed_membership_before_applying_or_bootstrapping() {
+    for (requester, cached, permitted) in
+        [(1, vec![9], true), (9, vec![9], false), (1, vec![], true)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RedbStore::open(dir.path().join("sm")).unwrap();
+        let log = RaftStorage::open(dir.path()).unwrap();
+        let founder = ConfChange {
+            node_id: 1,
+            change_type: ConfChangeType::AddNode,
+            ..Default::default()
+        };
+        let entries = [
+            Entry {
+                index: 1,
+                term: 1,
+                entry_type: EntryType::EntryConfChange,
+                data: founder.write_to_bytes().unwrap().into(),
+                ..Default::default()
+            },
+            normal(
+                2,
+                &Command::SetMetadata {
+                    key: "/committed".into(),
+                    value: vec![7],
+                },
+            ),
+        ];
+        log.append(&entries).unwrap();
+        log.set_hard_state(&HardState {
+            term: 2,
+            commit: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        log.set_conf_state(&ConfState {
+            voters: cached.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let opened = ZoneConsensus::new(
+            RaftConfig {
+                id: requester,
+                ..Default::default()
+            },
+            log,
+            FullStateMachine::new(&db).unwrap(),
+            None,
+        );
+        if permitted {
+            let (node, _driver) = opened.unwrap();
+            assert_eq!(node.voters(), [1]);
+            assert_eq!(node.applied_index(), 2);
+            assert_eq!(
+                FullStateMachine::new(&db)
+                    .unwrap()
+                    .get_metadata("/committed")
+                    .unwrap(),
+                Some(vec![7])
+            );
+        } else {
+            let error = opened
+                .err()
+                .expect("a different founding identity opened this disk");
+            assert!(error.to_string().contains("partial wipe"), "{error}");
+            let state = FullStateMachine::new(&db).unwrap();
+            assert_eq!(state.last_applied_index(), 0);
+            assert!(state.get_metadata("/committed").unwrap().is_none());
+            let log = RaftStorage::open(dir.path()).unwrap();
+            assert_eq!(log.conf_state().unwrap().voters, cached);
+            assert_eq!(log.initial_state_impl().unwrap().hard_state.commit, 2);
+        }
+    }
+}
