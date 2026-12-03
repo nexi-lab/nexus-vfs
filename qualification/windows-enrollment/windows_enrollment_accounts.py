@@ -158,20 +158,21 @@ def use_desktop(scratch):
     legacy.address = receive(published / "address", 40).decode()
     assert legacy.address.startswith("127.0.0.1:") and legacy.address.removeprefix("127.0.0.1:").isdigit()
     legacy.env["NEXUS_ADVERTISE_ADDR"] = legacy.address
+    legacy.data.mkdir(parents=True)
+    (legacy.data / ".node_id").write_bytes(old_id.to_bytes(8, "big"))
     legacy.start()
     import atexit
     atexit.register(legacy.stop)
     initial_cluster = cluster_identity(legacy.root)
     invitation = dict(endpoint=legacy.address, token=(legacy.data / "tls/join-token").read_text().strip())
-    data = scratch / "data"
+    data = legacy.data
     replacement = scratch / "next"
-    retired = scratch / "retired"
-    for path, node_id in ((data, old_id), (replacement, new_id)):
-        path.mkdir()
-        (path / ".node_id").write_bytes(node_id.to_bytes(8, "big"))
-        cli([previous / daemon.name, "enroll", invitation["endpoint"], invitation["token"]],
-            env=os.environ | {"NEXUS_DATA_DIR": str(path),
-                              "NEXUS_IDENTITY_DIR": str(scratch / (path.name + "-identity"))})
+    carried = scratch / "signed-agent-bundles"
+    replacement.mkdir()
+    (replacement / ".node_id").write_bytes(new_id.to_bytes(8, "big"))
+    cli([previous / daemon.name, "enroll", invitation["endpoint"], invitation["token"]],
+        env=os.environ | {"NEXUS_DATA_DIR": str(replacement),
+                          "NEXUS_IDENTITY_DIR": str(scratch / "next-identity")})
     original = scratch / "operator" / "original.json"
     active = original.with_name("active.json")
 
@@ -211,11 +212,12 @@ def use_desktop(scratch):
         for number, result in rows.items():
             assert record(number) == original_records[number]
             stat(result)
-            if i in (0,2):
+            if i == 0:
                 assert invoke(previous,original,number,"--receipt-only") == result
 
     check(0)
     legacy.stop()
+    (data / "agents").rename(carried)
     exported = desktop / "cold-export"
     cold_copy(legacy.root, exported)
     assert cluster_identity(exported) == initial_cluster
@@ -230,9 +232,9 @@ def use_desktop(scratch):
                 raise AssertionError("issuer custody was not isolated")
         except PermissionError:
             pass
-    data.rename(retired)
+    data.parent.mkdir()
     replacement.rename(data)
-    (retired / "agents").rename(data / "agents")
+    carried.rename(data / "agents")
     initialize(active, tools)
     assert invoke(tools, active, 1, "--receipt-only")["outcome"] == "unknown"
     submit("destination.pem", (data / "tls/node.pem").read_bytes())
@@ -247,16 +249,16 @@ def use_desktop(scratch):
     stat(current)
     submit("finished-1", b"1")
     receive(published / "version-2")
-    data.rename(replacement)
-    retired.rename(data)
-    (replacement / "agents").rename(data / "agents")
+    # Rolling back the issuer executable keeps the issuer in its protected account.
+    # The new desktop Node can settle only its own or individually endorsed operations.
+    assert invoke(previous, active, 1, "--receipt-only") == rows[1]
+    assert invoke(previous, active, 30, "--receipt-only") == current
+    for number in range(2, 30):
+        assert invoke(previous, active, number, "--receipt-only")["outcome"] == "unknown"
     check(2)
     stat(current)
     submit("finished-2", b"1")
     receive(published / "version-3")
-    data.rename(retired)
-    replacement.rename(data)
-    (retired / "agents").rename(data / "agents")
     check(3)
     stat(current)
     assert invoke(tools, active, 30, "--receipt-only") == current
