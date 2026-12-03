@@ -70,22 +70,26 @@ fn mount_kernel(manager: &Arc<ZoneManager>, address: &str, native: Option<&Path>
     kernel
 }
 
-fn select_empty_zone(manager: &ZoneManager, name: &str) {
+fn try_select_empty_zone(manager: &ZoneManager, name: &str) -> crate::raft::Result<()> {
     let zone = manager.get_zone(name).unwrap();
     manager.runtime_handle().block_on(async {
         let consensus = zone.consensus_node();
-        consensus.enable_file_format().await.unwrap();
+        consensus.enable_file_format().await?;
         let receipt = consensus
             .propose(Command::FileVersion(Operation::ActivatePublication(
                 ImportManifest::default().digest(),
             )))
-            .await
-            .unwrap();
+            .await?;
         assert!(
             matches!(receipt, CommandResult::Success | CommandResult::Value(_)),
             "{receipt:?}"
         );
-    });
+        Ok(())
+    })
+}
+
+fn select_empty_zone(manager: &ZoneManager, name: &str) {
+    try_select_empty_zone(manager, name).unwrap();
 }
 
 #[test]
@@ -330,7 +334,11 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
                     && n.leader_id() == Some(leader.id())
                     && n.term() == leader.term()
             }) {
-                break i;
+                match try_select_empty_zone(&nodes[i], name) {
+                    Ok(()) => break i,
+                    Err(crate::raft::RaftError::NotLeader { .. }) => {}
+                    Err(error) => panic!("selecting shared file format: {error}"),
+                }
             }
         }
         assert!(
@@ -340,7 +348,6 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         std::thread::sleep(Duration::from_millis(50));
     };
     drop(replicas);
-    select_empty_zone(&nodes[writer_index], name);
     for manager in &nodes {
         manager
             .mount_subtree("root", "/left", name, "/volumes/first", false)

@@ -157,6 +157,14 @@ fn replica_lag(index: &Option<u64>, applied: u64) -> String {
 }
 
 impl RaftError {
+    /// Report a driver refusal established before the proposal entered the log.
+    pub(crate) fn before_storage_submission(self) -> Self {
+        match self {
+            Self::NotLeader { .. } | Self::ProposalRejected(_) => self,
+            error => Self::ProposalRejected(error.to_string()),
+        }
+    }
+
     /// Whether a failed proposal may nonetheless have been committed.
     ///
     /// Raft gives a client three outcomes, not two, and the third is the one that
