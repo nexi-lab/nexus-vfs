@@ -1341,6 +1341,12 @@ pub fn bootstrap_or_join_zone(
         }
     }
 
+    if as_learner && (bootstrap_new || peer_addrs.is_empty()) {
+        return Err(format!(
+            "cannot initialize learner for zone {zone_id}: joining requires an existing group and a peer address"
+        ));
+    }
+
     // Branch 2: founder — either operator explicit (`bootstrap_new`)
     // or implicit (empty peers = single-node alone).
     //

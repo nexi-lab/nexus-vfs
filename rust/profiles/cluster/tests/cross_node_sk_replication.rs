@@ -48,6 +48,15 @@ fn await_listed(joiner_env: &[(&str, &str)], needle: &str, present: bool) -> (bo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_sk_key_minted_on_the_founder_replicates_to_a_joiner() {
+    check_control_replication(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrolled_node_joins_the_control_group_from_its_saved_seed() {
+    check_control_replication(true).await;
+}
+
+async fn check_control_replication(use_saved_seed: bool) {
     let zone_registered = format!("Zone '{ZONE}' registered");
     let tmp = tempfile::tempdir().expect("tempdir");
     let fdata = tmp.path().join("f-data").to_string_lossy().into_owned();
@@ -96,14 +105,26 @@ async fn an_sk_key_minted_on_the_founder_replicates_to_a_joiner() {
         .expect("founder forms sharedzone over mTLS");
 
     // ── Joiner: auto-enroll + join (becomes a control-zone LEARNER) ──
-    let joiner_env_boot = vec![
+    let mut joiner_env_boot = vec![
         ("NEXUS_DATA_DIR", jdata.as_str()),
         ("NEXUS_IDENTITY_DIR", jid.as_str()),
         ("NEXUS_ADVERTISE_ADDR", jadv.as_str()),
-        ("NEXUS_PEERS", fadv.as_str()),
-        ("NEXUS_JOIN_TOKEN", token.as_str()),
         ("RUST_LOG", LOG_FILTER),
     ];
+    if use_saved_seed {
+        use nexus_raft::identity::{load, persist_peers, persist_zone_intent, IdentityZoneRole};
+        let (ok, _, err) = cli(&joiner_env_boot, &["enroll", &fadv, &token]);
+        assert!(ok, "provision joiner: {err}");
+        let dir = std::path::Path::new(&jid);
+        let identity =
+            persist_peers(dir, &load(dir).unwrap(), std::slice::from_ref(&fadv)).unwrap();
+        persist_zone_intent(dir, &identity, ZONE, IdentityZoneRole::Learner).unwrap();
+    } else {
+        joiner_env_boot.extend([
+            ("NEXUS_PEERS", fadv.as_str()),
+            ("NEXUS_JOIN_TOKEN", token.as_str()),
+        ]);
+    }
     let mut joiner = Daemon::spawn(&["--bind-addr", &jadv], &joiner_env_boot);
     joiner
         .wait_for_log(&zone_registered, BUDGET)
