@@ -1484,8 +1484,12 @@ impl Kernel {
         }))?;
 
         // 2. Route (check write access)
-        let route = match self.vfs_router.route(path, &ctx.zone_id) {
-            Some(r) => r,
+        let route = match self
+            .vfs_router
+            .try_route(path, &ctx.zone_id)
+            .map_err(|error| KernelError::from_metastore(&error, error.to_string()))?
+        {
+            Some(r) => self.capture_metastore_route(r),
             None => return miss(0),
         };
 
@@ -1498,6 +1502,7 @@ impl Kernel {
         // Mirrors the ``sys_stat`` synthesis above.
         let (parent_zone, _user_mp) =
             crate::vfs_router::extract_zone_from_canonical(&route.mount_point);
+        let mut file_owner = None;
         let entry = if route.backend_path.is_empty()
             && (parent_zone != route.zone_id || route.driver_zone_path.is_some())
         {
@@ -1521,9 +1526,25 @@ impl Kernel {
         } else {
             // 3. Get metadata via the routed metastore (per-mount first,
             //    global fallback — internal cache fast path).
-            let meta: Option<FileMetadata> = self
-                .with_metastore_route(&route, |ms| ms.get(path).ok().flatten())
-                .flatten();
+            let meta = if let Some(files) = super::file_mount::open_file_mount(&route)? {
+                let observe = |e: crate::meta_store::MetaStoreError| {
+                    KernelError::from_metastore(&e, e.to_string())
+                };
+                file_owner = Some(files.publisher);
+                match files.view.metadata(path).map_err(observe)? {
+                    Some(entry) => Some(entry),
+                    None if files.view.is_implicit_directory(path).map_err(observe)? => {
+                        Some(FileMetadata {
+                            path: path.to_string(),
+                            entry_type: DT_DIR,
+                            ..Default::default()
+                        })
+                    }
+                    None => return miss(0),
+                }
+            } else {
+                read_metadata(route.metastore.as_deref(), path)?
+            };
 
             match meta {
                 Some(e) => e,
@@ -1748,7 +1769,11 @@ impl Kernel {
         // SysUnlinkResult with that flag.  `None` = not a federation
         // route; fall through to the local VFS-write-lock + backend
         // delete path below.
-        if let Some(hit) = route.via_federation_unlink(self, path) {
+        let peer = match file_owner {
+            Some(_) => None,
+            None => route.via_federation_unlink(self, path),
+        };
+        if let Some(hit) = peer {
             return Ok(SysUnlinkResult {
                 hit,
                 entry_type: entry.entry_type,
@@ -1774,32 +1799,28 @@ impl Kernel {
         // from a failed backend delete are collected by a background GC sweep.
         // The inverse ordering (backend-first) risks deleting bytes while leaving
         // live metadata if the metastore call fails — unrecoverable data loss.
-        let del_res = self
-            .with_metastore_route(&route, |ms| ms.delete(path))
-            .ok_or_else(|| KernelError::IOError("no metastore wired".into()))
-            .and_then(|r| {
-                r.map_err(|e| {
-                    KernelError::from_metastore(&e, format!("metastore_delete({path}): {e}"))
-                })
-            });
-        if let Err(e) = del_res {
-            self.lock_manager.do_release(lock_handle);
-            return Err(e);
-        }
-
-        // 7. Backend delete (PAS only, best-effort after metastore commit).
-        // Errors are not surfaced to the caller — the namespace is already clean
-        // and orphaned bytes are harmless pending GC. CAS backends do not track
-        // content by path; their GC handles unreferenced blobs independently.
-        //
-        // No federation-peer fallback here: the
-        // `via_federation_unlink` short-circuit earlier in this
-        // function already deferred the entire unlink to the peer and
-        // returned, so any path that reaches step 7 has either a local
-        // backend or no peer dispatch is appropriate (e.g. a connector
-        // mount with no Rust backend and no target_zone_id).
-        if let Some(backend) = route.backend.as_ref() {
-            let _ = backend.delete_file(&route.backend_path);
+        let removed = match file_owner {
+            Some(files) => files.unlink(path),
+            None => match route.metastore.as_deref() {
+                Some(store) => store.delete(path).map(|deleted| deleted.then_some(entry)),
+                None => Err(crate::meta_store::MetaStoreError::IOError(
+                    "no metastore wired".into(),
+                )),
+            },
+        };
+        let entry = match removed {
+            Ok(Some(removed)) => removed,
+            other => {
+                self.lock_manager.do_release(lock_handle);
+                other
+                    .map_err(|e| KernelError::from_metastore(&e, format!("unlink({path}): {e}")))?;
+                return miss(DT_REG);
+            }
+        };
+        if file_owner.is_none() {
+            if let Some(backend) = route.backend.as_ref() {
+                let _ = backend.delete_file(&route.backend_path);
+            }
         }
 
         // 7b. FDT cleanup — close pre-opened fd (if any).

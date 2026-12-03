@@ -139,6 +139,11 @@ pub trait FilePublisher: Send + Sync {
         data: &[u8],
         offset: u64,
     ) -> Result<FilePublication, crate::meta_store::MetaStoreError>;
+
+    fn unlink(
+        &self,
+        path: &str,
+    ) -> Result<Option<crate::meta_store::FileMetadata>, crate::meta_store::MetaStoreError>;
 }
 
 /// ObjectStore pillar — kernel `file_operations` contract.

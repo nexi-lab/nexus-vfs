@@ -599,3 +599,60 @@ fn concurrent_mounted_writers_report_the_actual_replaced_version_through_aliases
     }
     manager.shutdown();
 }
+
+#[test]
+fn mounted_unlink_reports_the_version_removed_after_an_independent_writer() {
+    use kernel::lock_manager::LockMode;
+    let data = tempfile::tempdir().unwrap();
+    let manager = start(38, data.path(), "127.0.0.1:0", None);
+    let group = "journal-data";
+    assert!(manager
+        .create_zone(group)
+        .unwrap()
+        .wait_for_leader(DEADLINE));
+    select_empty_zone(&manager, group);
+    for alias in ["/left", "/right"] {
+        manager
+            .mount_subtree("root", alias, group, "/shared", false)
+            .unwrap();
+    }
+    let left = mount_kernel(&manager, "127.0.0.1:0", None);
+    let right = mount_kernel(&manager, "127.0.0.1:0", None);
+    left.set_vfs_lock_timeout(30_000);
+    let ctx = OperationContext::new("owner", "root", true, None, true);
+    let path = "/left/document";
+    let alias = "/right/document";
+    let locks = left.lock_manager_arc();
+    for replace in [true, false] {
+        let original = left.write(path, &ctx, b"first version", 0).unwrap();
+        assert!(original.hit && original.is_new);
+        let held = locks.blocking_acquire(path, LockMode::Write, 0);
+        assert_ne!(held, 0);
+        let initial = locks.contention_count();
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| left.unlink(path, &ctx, false));
+            let started = Instant::now();
+            while locks.contention_count() == initial {
+                assert!(!pending.is_finished() && started.elapsed() < DEADLINE);
+                std::thread::yield_now();
+            }
+            if replace {
+                let replacement = right.write(alias, &ctx, b"new", 0).unwrap();
+                assert_eq!(replacement.old_content_id, original.content_id);
+                locks.do_release(held);
+                let removed = pending.join().unwrap().unwrap();
+                assert!(removed.hit);
+                assert_eq!(removed.content_id, replacement.content_id);
+                assert_eq!(removed.size, replacement.size);
+            } else {
+                let other = right.unlink(alias, &ctx, false).unwrap();
+                assert!(other.hit && other.content_id == original.content_id);
+                locks.do_release(held);
+                assert!(!pending.join().unwrap().unwrap().hit);
+            }
+        });
+        assert!(left.try_stat(path, "root").unwrap().is_none());
+        assert!(right.try_stat(alias, "root").unwrap().is_none());
+    }
+    manager.shutdown();
+}

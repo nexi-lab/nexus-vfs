@@ -202,6 +202,22 @@ impl FilePublisher for ReplicatedFiles {
 
         Ok(published)
     }
+
+    fn unlink(&self, path: &str) -> Result<Option<FileMetadata>, MetaStoreError> {
+        let key = self.0.to_zone_key(path);
+        let CommandResult::Value(raw) = self.submit(Operation::Unlink { key })? else {
+            return Err(MetaStoreError::OutcomeUnknown(
+                "unlink receipt missing".into(),
+            ));
+        };
+        let previous: Option<Vec<u8>> = bincode::deserialize(&raw)
+            .map_err(|error| MetaStoreError::OutcomeUnknown(error.to_string()))?;
+        previous
+            .as_deref()
+            .map(|row| self.0.decode_metadata(row))
+            .transpose()
+            .map_err(|error| MetaStoreError::OutcomeUnknown(error.to_string()))
+    }
 }
 
 impl ObjectStore for ReplicatedFiles {

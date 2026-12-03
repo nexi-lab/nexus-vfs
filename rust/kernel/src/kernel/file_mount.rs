@@ -44,10 +44,21 @@ fn read_view(publisher: &dyn FilePublisher) -> Result<Option<Arc<dyn FileReadVie
 pub(super) fn open_read_view(
     route: &RouteResult,
 ) -> Result<Option<Arc<dyn FileReadView>>, KernelError> {
-    match paired_publisher(route)? {
-        Some(files) => read_view(files),
-        None => Ok(None),
-    }
+    Ok(open_file_mount(route)?.map(|mount| mount.view))
+}
+
+pub(super) struct OpenFileMount<'a> {
+    pub publisher: &'a dyn FilePublisher,
+    pub view: Arc<dyn FileReadView>,
+}
+
+pub(super) fn open_file_mount(
+    route: &RouteResult,
+) -> Result<Option<OpenFileMount<'_>>, KernelError> {
+    let Some(publisher) = paired_publisher(route)? else {
+        return Ok(None);
+    };
+    Ok(read_view(publisher)?.map(|view| OpenFileMount { publisher, view }))
 }
 
 type HeldView = (
