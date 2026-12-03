@@ -71,9 +71,9 @@ exit /b %errorlevel%
 "@ | Set-Content -LiteralPath $entryCmd -Encoding ascii
     $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
     $action = New-ScheduledTaskAction -Execute $cmd -Argument ('/d /s /c ""' + $entryCmd + '""') -WorkingDirectory $bin
-    $principal = New-ScheduledTaskPrincipal -UserId ($env:COMPUTERNAME + '\' + $serviceAccount.Name) -LogonType S4U -RunLevel Limited
+    $serviceCredential = [pscredential]::new(($env:COMPUTERNAME + '\' + $serviceAccount.Name), $servicePassword)
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    Register-ScheduledTask -TaskName $founderTask -Action $action -Principal $principal -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings | Out-Null
+    Register-ScheduledTask -TaskName $founderTask -Action $action -User $serviceCredential.UserName -Password $serviceCredential.GetNetworkCredential().Password -RunLevel Limited -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings | Out-Null
     $taskRegistered = $true
     $env:FIXTURE_FOUNDER_TASK = $founderTask
     $env:FIXTURE_FOUNDER_SID = $serviceAccount.SID.Value
