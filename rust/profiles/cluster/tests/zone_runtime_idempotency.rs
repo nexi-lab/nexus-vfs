@@ -111,6 +111,12 @@ async fn a_lost_response_never_creates_a_second_zone() {
     );
 
     // And the refused reuse did not corrupt the original record.
+    assert_eq!(
+        err.metadata()
+            .get("nexus-zone-precondition")
+            .and_then(|value| value.to_str().ok()),
+        Some("refused")
+    );
     let record2 = rt
         .get_zone_operation(OP, "")
         .await

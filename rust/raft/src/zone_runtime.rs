@@ -51,6 +51,10 @@ pub enum ZoneRuntimeError {
     /// replayed operation id, different membership, reserved zone,
     /// deleted zone).
     Conflict(String),
+    /// Another executor may still finish this operation.
+    InFlight(String),
+    /// The journal has an unresolved intent whose execution contract changed.
+    RecoveryRequired(String),
     /// Journal lookup miss.
     NotFound(String),
     /// The cluster could not be reached to carry the mutation out (no leader
@@ -66,6 +70,8 @@ impl std::fmt::Display for ZoneRuntimeError {
             ZoneRuntimeError::PermissionDenied(m)
             | ZoneRuntimeError::Invalid(m)
             | ZoneRuntimeError::Conflict(m)
+            | ZoneRuntimeError::InFlight(m)
+            | ZoneRuntimeError::RecoveryRequired(m)
             | ZoneRuntimeError::NotFound(m)
             | ZoneRuntimeError::Unavailable(m)
             | ZoneRuntimeError::Internal(m) => f.write_str(m),
@@ -82,11 +88,6 @@ pub(crate) const OUTCOME_MOUNTED: &str = "MOUNTED";
 pub(crate) const OUTCOME_UNMOUNTED: &str = "UNMOUNTED";
 pub(crate) const OUTCOME_REPLICA_REMOVED: &str = "REPLICA_REMOVED";
 pub(crate) const OUTCOME_DEPROVISIONED: &str = "DEPROVISIONED";
-/// Replay fallback when a COMPLETED record's receipt bytes fail to decode:
-/// the replay still answers (status + evidence trail), but the outcome says
-/// the receipt was undecodable instead of silently reading as empty.
-pub(crate) const OUTCOME_RECEIPT_UNDECODABLE: &str = "RECEIPT-UNDECODABLE";
-
 /// How long a receipt read-back waits for the zone's apply loop to catch
 /// up with its own log before snapshotting facts (same budget as the
 /// coordinator's federation replay).
@@ -215,10 +216,10 @@ impl ZoneRuntimeBackend {
         let header = require_header(req.mutation.as_ref())?;
         validate_zone_id_for(ZoneIdUse::TenantCreate, &req.zone_id)
             .map_err(|e| ZoneRuntimeError::Invalid(format!("zone_id: {e}")))?;
-        let hash = request_hash(b"create", &[&req.zone_id]);
-
+        #[allow(deprecated)]
+        let peers = &req.peers;
         if let Some(replay) =
-            self.begin_or_replay(&header.operation_id, hash, "create", &req.zone_id)?
+            self.begin_membership(&header.operation_id, &req.zone_id, None, peers)?
         {
             return Ok(replay);
         }
@@ -296,10 +297,10 @@ impl ZoneRuntimeBackend {
                 req.zone_id
             )));
         }
-        let hash = request_hash(b"join", &[&req.zone_id, &req.learner.to_string()]);
-
+        #[allow(deprecated)]
+        let peers = &req.peers;
         if let Some(replay) =
-            self.begin_or_replay(&header.operation_id, hash, "join", &req.zone_id)?
+            self.begin_membership(&header.operation_id, &req.zone_id, Some(req.learner), peers)?
         {
             return Ok(replay);
         }
@@ -827,18 +828,88 @@ impl ZoneRuntimeBackend {
             .map_err(|e| ZoneRuntimeError::Invalid(format!("operation_id: {e}")))?;
         let rec = self
             .journal
-            .get(&req.operation_id)
-            .map_err(ZoneRuntimeError::Internal)?
+            .lookup(&req.operation_id)
+            .map_err(ZoneRuntimeError::Unavailable)?
             .ok_or_else(|| {
                 ZoneRuntimeError::NotFound(format!(
                     "no journal record for operation_id '{}'",
                     req.operation_id
                 ))
             })?;
-        Ok(record_from_journal(rec))
+        record_from_journal(rec)
     }
 
     // ── internals ─────────────────────────────────────────────────────
+
+    /// Empty address books use the current membership contract. An explicit
+    /// address book can only identify an existing request on its original terms.
+    fn begin_membership(
+        &self,
+        operation_id: &str,
+        zone_id: &str,
+        learner: Option<bool>,
+        peers: &[String],
+    ) -> Result<Option<ZoneReceipt>, ZoneRuntimeError> {
+        let kind = if learner.is_some() { "join" } else { "create" };
+        let role = learner.map(|value| if value { "true" } else { "false" });
+        let hash = match role {
+            Some(role) => request_hash(b"join", &[zone_id, role]),
+            None => request_hash(b"create", &[zone_id]),
+        };
+        let record = if peers.is_empty() {
+            match self
+                .journal
+                .claim(operation_id, hash, kind, zone_id)
+                .map_err(journal_error)?
+            {
+                BeginOutcome::Begin => return Ok(None),
+                BeginOutcome::AlreadyInProgress(record)
+                    if record.matches(operation_id, kind, zone_id, hash) =>
+                {
+                    return self.resume_operation(operation_id, zone_id, record);
+                }
+                BeginOutcome::AlreadyInProgress(record) => record,
+            }
+        } else {
+            if peers
+                .iter()
+                .any(|peer| peer.is_empty() || peer.contains('\u{1}'))
+            {
+                return Err(ZoneRuntimeError::Invalid(
+                    "the supplied peers cannot identify a unique historical address book".into(),
+                ));
+            }
+            self.journal
+                .lookup(operation_id)
+                .map_err(ZoneRuntimeError::Unavailable)?
+                .ok_or_else(|| ZoneRuntimeError::Invalid(
+                    "new zone operations use node configuration; omit the request peer addresses".into(),
+                ))?
+        };
+        let mut ordered: Vec<_> = peers.iter().map(String::as_str).collect();
+        ordered.sort_unstable();
+        let addresses = ordered.join("\u{1}");
+        let previous_hash = match role {
+            Some(role) => request_hash(b"join", &[zone_id, &addresses, role]),
+            None => request_hash(b"create", &[zone_id, &addresses]),
+        };
+        if !record.matches(operation_id, kind, zone_id, previous_hash) {
+            if !peers.is_empty() && record.matches(operation_id, kind, zone_id, hash) {
+                return Err(ZoneRuntimeError::RecoveryRequired(format!(
+                    "operation_id '{operation_id}' was recorded without peer addresses; query GetZoneOperation to inspect its recorded intent"
+                )));
+            }
+            return Err(ZoneRuntimeError::Conflict(format!(
+                "operation_id '{operation_id}' already recorded with a different request"
+            )));
+        }
+        match terminal_receipt(&record)? {
+            Some(receipt) => Ok(Some(receipt)),
+            None => Err(ZoneRuntimeError::RecoveryRequired(format!(
+                "operation_id '{operation_id}' is pending under its original membership configuration; query GetZoneOperation and reconcile with that configuration"
+            ))),
+        }
+    }
 
     /// Journal `begin`, mapping the outcome: `Ok(None)` = we are the
     /// executor; `Ok(Some(receipt))` = replay answer for the caller.
@@ -849,78 +920,56 @@ impl ZoneRuntimeBackend {
         kind: &str,
         zone_id: &str,
     ) -> Result<Option<ZoneReceipt>, ZoneRuntimeError> {
-        match self.journal.begin(operation_id, hash, kind, zone_id) {
-            Ok(BeginOutcome::Begin) => Ok(None),
-            Ok(BeginOutcome::AlreadyInProgress(rec)) => match rec.status.as_str() {
-                crate::zone_op_journal::STATUS_COMPLETED => {
-                    let mut receipt = decode_receipt(&rec);
-                    receipt.replayed = true;
-                    Ok(Some(receipt))
-                }
-                crate::zone_op_journal::STATUS_REJECTED => {
-                    Err(ZoneRuntimeError::Conflict(format!(
-                        "operation_id '{}' was previously REJECTED: {}",
-                        operation_id,
-                        rec.error.as_deref().unwrap_or("<no reason recorded>")
-                    )))
-                }
-                // A PENDING record with the SAME request hash is a crash
-                // orphan: the previous executor died between begin and
-                // complete, and nothing replays journal PENDINGs. Hash
-                // equality makes it the same logical operation — but that
-                // alone cannot tell a dead executor from one still in
-                // flight (the mount read-back budget alone is 10 s), so a
-                // takeover additionally requires the record to be older
-                // than PENDING_TAKEOVER_GRACE_MS, and the taker-over
-                // re-stamps the record (journal refresh) so its own
-                // execution window is grace-protected too. A DIFFERENT
-                // hash under the same operation_id stays a hard conflict,
-                // and a grace-window retry is told the operation is still
-                // in flight.
-                crate::zone_op_journal::STATUS_PENDING if rec.request_hash == hash => {
-                    let now = wall_now_ms();
-                    if self.take_stopped(&rec) {
-                        tracing::info!(
-                            operation_id,
-                            zone_id,
-                            "driving a PENDING operation again: its execution on this node stopped \
-                             without an outcome and no executor has claimed it since",
-                        );
-                    } else if pending_takeover_allowed(&rec, now) {
-                        tracing::warn!(
-                            operation_id,
-                            zone_id,
-                            "taking over an orphaned PENDING journal record (crash between begin and complete)"
-                        );
-                    } else {
-                        return Err(ZoneRuntimeError::Conflict(format!(
-                            "operation_id '{operation_id}' is still in flight (PENDING for \
-                             {} ms); retry after {PENDING_TAKEOVER_GRACE_MS} ms, query \
-                             GetZoneOperation, or mint a fresh operation_id",
-                            now - rec.updated_at_ms
-                        )));
-                    }
-                    // Restart the grace window: this execution is protected
-                    // like any other.
-                    if let Err(e) = self.journal.refresh(operation_id) {
-                        return Err(ZoneRuntimeError::Internal(format!(
-                            "journal refresh for takeover: {e}"
-                        )));
-                    }
-                    Ok(None)
-                }
-                _ => Err(ZoneRuntimeError::Conflict(format!(
-                    "operation_id '{}' is still PENDING with a different request hash; \
-                     mint a fresh operation_id",
-                    operation_id
-                ))),
-            },
-            // A store/transport failure is retryable (the claim's outcome is
-            // unknown) — INTERNAL, not FAILED_PRECONDITION, so a transient
-            // leader election is not mistaken for a hard conflict.
-            Err(JournalError::Store(e)) => Err(ZoneRuntimeError::Internal(e)),
-            Err(JournalError::Conflict(e)) => Err(ZoneRuntimeError::Conflict(e)),
+        match self
+            .journal
+            .begin(operation_id, hash, kind, zone_id)
+            .map_err(journal_error)?
+        {
+            BeginOutcome::Begin => Ok(None),
+            BeginOutcome::AlreadyInProgress(record) => {
+                self.resume_operation(operation_id, zone_id, record)
+            }
         }
+    }
+
+    fn resume_operation(
+        &self,
+        operation_id: &str,
+        zone_id: &str,
+        rec: JournalRecord,
+    ) -> Result<Option<ZoneReceipt>, ZoneRuntimeError> {
+        if let Some(receipt) = terminal_receipt(&rec)? {
+            return Ok(Some(receipt));
+        }
+        let now = wall_now_ms();
+        if self.take_stopped(&rec) {
+            tracing::info!(
+                operation_id,
+                zone_id,
+                "driving a PENDING operation again: its execution on this node stopped \
+                             without an outcome and no executor has claimed it since",
+            );
+        } else if pending_takeover_allowed(&rec, now) {
+            tracing::warn!(
+                operation_id,
+                zone_id,
+                "taking over an orphaned PENDING journal record (crash between begin and complete)"
+            );
+        } else {
+            return Err(ZoneRuntimeError::InFlight(format!(
+                "operation_id '{operation_id}' is still in flight (PENDING for \
+                 {} ms); query GetZoneOperation or retry this operation after {PENDING_TAKEOVER_GRACE_MS} ms",
+                now - rec.updated_at_ms
+            )));
+        }
+        // Restart the grace window: this execution is protected
+        // like any other.
+        if let Err(e) = self.journal.refresh(operation_id) {
+            return Err(ZoneRuntimeError::Internal(format!(
+                "journal refresh for takeover: {e}"
+            )));
+        }
+        Ok(None)
     }
 
     /// Persist a COMPLETED record and hand back the receipt.
@@ -1085,41 +1134,52 @@ fn base_receipt(operation_id: &str, zone_id: &str, kind: &str, outcome: &str) ->
     }
 }
 
-fn decode_receipt(rec: &JournalRecord) -> ZoneReceipt {
-    rec.receipt
-        .as_deref()
-        .and_then(|bytes| {
-            ZoneReceipt::decode(bytes)
-                .map_err(|e| {
-                    // Corrupted receipt bytes degrade to an empty outcome —
-                    // but never silently: the replay is claiming success on
-                    // the strength of a record whose evidence did not decode.
-                    tracing::warn!(
-                        operation_id = %rec.operation_id,
-                        "journal COMPLETED receipt failed to decode ({e:?}); replaying an \
-                         empty-outcome fallback receipt"
-                    );
-                    e
-                })
-                .ok()
-        })
-        .unwrap_or_else(|| {
-            base_receipt(
-                &rec.operation_id,
-                &rec.zone_id,
-                &rec.kind,
-                OUTCOME_RECEIPT_UNDECODABLE,
-            )
-        })
+fn journal_error(error: JournalError) -> ZoneRuntimeError {
+    match error {
+        JournalError::Store(message) => ZoneRuntimeError::Internal(message),
+        JournalError::Conflict(message) => ZoneRuntimeError::Conflict(message),
+    }
 }
 
-fn record_from_journal(rec: JournalRecord) -> ZoneOperationRecord {
+fn terminal_receipt(record: &JournalRecord) -> Result<Option<ZoneReceipt>, ZoneRuntimeError> {
+    match record.status.as_str() {
+        crate::zone_op_journal::STATUS_COMPLETED => {
+            let mut receipt = decode_receipt(record)?;
+            receipt.replayed = true;
+            Ok(Some(receipt))
+        }
+        crate::zone_op_journal::STATUS_REJECTED => Err(ZoneRuntimeError::Conflict(format!(
+            "operation_id '{}' was previously REJECTED: {}",
+            record.operation_id,
+            record.error.as_deref().unwrap_or("<no reason recorded>")
+        ))),
+        crate::zone_op_journal::STATUS_PENDING => Ok(None),
+        status => Err(ZoneRuntimeError::Internal(format!(
+            "unexpected journal status '{status}' for operation '{}'",
+            record.operation_id
+        ))),
+    }
+}
+
+fn decode_receipt(record: &JournalRecord) -> Result<ZoneReceipt, ZoneRuntimeError> {
+    record.receipt.as_deref().and_then(|bytes| ZoneReceipt::decode(bytes).ok())
+        .filter(|receipt| receipt.operation_id == record.operation_id
+            && receipt.kind == record.kind
+            && receipt.zone_id == record.zone_id
+            && !receipt.outcome.is_empty())
+        .ok_or_else(|| ZoneRuntimeError::RecoveryRequired(format!(
+            "operation_id '{}' is COMPLETED but its recorded receipt is missing, invalid or inconsistent",
+            record.operation_id
+        )))
+}
+
+fn record_from_journal(rec: JournalRecord) -> Result<ZoneOperationRecord, ZoneRuntimeError> {
     let receipt = if rec.status == crate::zone_op_journal::STATUS_COMPLETED {
-        Some(decode_receipt(&rec))
+        Some(decode_receipt(&rec)?)
     } else {
         None
     };
-    ZoneOperationRecord {
+    Ok(ZoneOperationRecord {
         operation_id: rec.operation_id,
         kind: rec.kind,
         zone_id: rec.zone_id,
@@ -1127,7 +1187,7 @@ fn record_from_journal(rec: JournalRecord) -> ZoneOperationRecord {
         status: rec.status,
         receipt,
         error: rec.error.unwrap_or_default(),
-    }
+    })
 }
 
 fn map_raft_err(e: RaftError) -> ZoneRuntimeError {
@@ -1171,6 +1231,8 @@ fn pending_takeover_allowed(rec: &JournalRecord, now_ms: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod upgrade;
 
     fn record_stamped(updated_at_ms: i64) -> JournalRecord {
         JournalRecord {
@@ -1320,10 +1382,10 @@ mod tests {
             .begin_or_replay("op-takeover-fresh", hash, "mount", "tenant-a")
             .expect_err("a record inside the grace window must not be taken over");
         match err {
-            ZoneRuntimeError::Conflict(msg) => {
+            ZoneRuntimeError::InFlight(msg) => {
                 assert!(msg.contains("still in flight"), "message: {msg}");
             }
-            other => panic!("expected Conflict, got {other:?}"),
+            other => panic!("expected InFlight, got {other:?}"),
         }
     }
 
