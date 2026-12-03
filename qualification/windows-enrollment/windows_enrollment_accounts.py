@@ -17,6 +17,7 @@ import traceback
 from types import SimpleNamespace
 
 from operator_agent_enrollment import Node
+from windows_box import ManagedBox
 
 
 role = sys.argv[1]
@@ -103,10 +104,11 @@ def cluster_identity(folder):
 def issuer():
     node = Node(SimpleNamespace(daemon=previous / daemon.name, root=private, taken=set(), output=private),
                 "founder", "sharedzone")
+    owner = ManagedBox(node, private / "box-owner", tools / "scode.exe")
     try:
         def run_stage(i):
             node.daemon = active_versions[i] / daemon.name
-            node.start()
+            owner.start()
             version = cli([node.daemon, "--version"]).decode().split()[1]
             expected = ["v0.8.29-rc.18", "v0.8.29-rc.19"][i % 2]
             assert version == expected
@@ -119,6 +121,15 @@ def issuer():
         original = cluster_identity(source)
         cold_copy(source, node.root)
         assert cluster_identity(node.root) == original
+        backups = private / "cold-backups"
+        backups.mkdir()
+        for i in range(1, 8):
+            incoming = desktop / f"backup-{i}"
+            checkpoint = backups / str(i)
+            cold_copy(incoming, checkpoint)
+            assert cluster_identity(checkpoint) == original
+            check = cli([daemon, "doctor", "--data-dir", checkpoint/"data"])
+            assert b"All checks look healthy" in check
         run_stage(1)
         receive(inbox / "ready", 1)
         ca = ssl.PEM_cert_to_DER_cert((node.data / "tls/ca.pem").read_text())
@@ -141,7 +152,7 @@ def issuer():
             publish(published / f"decision-{number}.sig", output.read_bytes())
         for i in (2, 3):
             receive(inbox / f"finished-{i-1}", 1)
-            node.stop()
+            owner.stop()
             if i == 2:
                 checkpoint = private / "candidate-checkpoint"
                 node.root.rename(checkpoint)
@@ -150,7 +161,7 @@ def issuer():
             run_stage(i)
         receive(inbox / "done", 1)
     finally:
-        node.stop()
+        owner.stop()
 
 
 def use_desktop(scratch):
@@ -219,14 +230,26 @@ def use_desktop(scratch):
 
     check(0)
     legacy.stop()
+    owner = ManagedBox(legacy, scratch/"box-owner", tools/"scode.exe")
+    owner.start()
+    try:
+        for row in rows.values():
+            stat(row)
+    finally:
+        owner.stop()
+    owner.retire_local_owner()
     (data / "agents").rename(carried)
     exported = desktop / "cold-export"
     cold_copy(legacy.root, exported)
     assert cluster_identity(exported) == initial_cluster
+    for i in range(1, 8):
+        cold_copy(exported, desktop / f"backup-{i}")
     for number, (docs, _) in original_records.items():
         submit(f"attempt-{number}.json", docs[0])
     submit("finished-0", b"1")
     receive(published / "version-1")
+    for i in range(1, 8):
+        shutil.rmtree(desktop / f"backup-{i}")
     shutil.rmtree(exported)
     shutil.rmtree(legacy.root)
     assert not exported.exists() and not legacy.root.exists()
@@ -236,6 +259,12 @@ def use_desktop(scratch):
                 raise AssertionError("issuer custody was not isolated")
         except PermissionError:
             pass
+    for i in range(1, 8):
+        try:
+            list((private / "cold-backups" / str(i)).iterdir())
+        except PermissionError:
+            continue
+        raise AssertionError("desktop can list protected fixture backup")
     data.parent.mkdir()
     replacement.rename(data)
     carried.rename(data / "agents")

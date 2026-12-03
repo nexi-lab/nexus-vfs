@@ -28,6 +28,18 @@ jobs:
           run-id: 47030508253
           github-token: ${{ github.token }}
           path: candidate
+      - name: Download and verify the public Windows Box supervisor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.2.44 -R sudoprivacy/sudocode -p scode-windows-x64.zip --dir box
+          if ((Get-FileHash box/scode-windows-x64.zip).Hash -ne 'b0b5f7ed25668a2a93bfe301d595eb4c83cec6bf11bee892ec6125d10357a040') {
+            throw 'Unexpected Box package'
+          }
+          Expand-Archive box/scode-windows-x64.zip -DestinationPath box
+          if ((Get-FileHash box/scode-windows-x64/scode.exe).Hash -ne 'b6421f28ecef46637b8abe7c256c4a292b4f43d8b9b593e4036ca7f73e061347') {
+            throw 'Unexpected Box supervisor'
+          }
       - name: Check the packages and run the two-account journey
         shell: pwsh
         env:
@@ -45,4 +57,4 @@ jobs:
             Expand-Archive $package -DestinationPath $version
           }
           $dir = 'candidate/nexusd-cluster-windows-x86_64'
-          ./qualification/windows-enrollment/windows_enrollment_accounts.ps1 -Daemon "$dir/nexusd-cluster.exe" -Operator "$dir/nexus-agent-enroll.exe" -Previous 'previous/nexusd-cluster-windows-x86_64'
+          ./qualification/windows-enrollment/windows_enrollment_accounts.ps1 -Daemon "$dir/nexusd-cluster.exe" -Operator "$dir/nexus-agent-enroll.exe" -Previous 'previous/nexusd-cluster-windows-x86_64' -Box 'box/scode-windows-x64/scode.exe'
