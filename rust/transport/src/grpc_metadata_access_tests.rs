@@ -256,9 +256,106 @@ impl kernel::meta_store::MetaStore for DelayedMetadata {
             message: "write committed at the authority".into(),
         }))
     }
-    fn delete(&self, _: &str) -> Result<bool, kernel::meta_store::MetaStoreError> {
-        unreachable!()
+    fn delete(&self, path: &str) -> Result<bool, kernel::meta_store::MetaStoreError> {
+        assert_eq!(path, "/shared/cold");
+        Ok(false)
     }
+}
+
+#[tokio::test]
+async fn unlink_requires_a_confirmed_namespace_outcome_before_removing_native_bytes() {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+    use kernel::kernel::vfs_proto::DeleteRequest;
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["blocked", "unobserved", "cold", "lead"] {
+        std::fs::write(dir.path().join(name), name).unwrap();
+    }
+    let store = Arc::new(DelayedMetadata::default());
+    let kernel = Arc::new(kernel::kernel::Kernel::new());
+    let ctx = OperationContext::new("owner", "root", true, None, true);
+    kernel
+        .mount(
+            "/shared",
+            MountOptions::new(&ctx, "path_local")
+                .with_backend(Arc::new(PathLocalBackend::new(dir.path(), false).unwrap()))
+                .with_metastore(store.clone()),
+        )
+        .unwrap();
+    kernel.set_vfs_lock_timeout(0);
+    let locks = kernel.lock_manager_arc();
+    let (mut client, stop, server) = serve(VfsServiceImpl::for_test(kernel)).await;
+    let request = |name: &str| DeleteRequest {
+        path: format!("/shared/{name}"),
+        ..Default::default()
+    };
+
+    let blocked = client
+        .delete(request("blocked"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        std::fs::read(dir.path().join("blocked")).ok().as_deref(),
+        Some(b"blocked".as_slice())
+    );
+    assert!(blocked.is_error);
+    let err: serde_json::Value = serde_json::from_slice(&blocked.error_payload).unwrap();
+    assert_eq!(err["data"]["reason"], "ReplicaBehind");
+    assert_eq!(store.barriers.load(Ordering::SeqCst), 0);
+
+    let unconfirmed = client
+        .delete(request("unobserved"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(unconfirmed.is_error);
+    assert_eq!(
+        std::fs::read(dir.path().join("unobserved")).unwrap(),
+        b"unobserved"
+    );
+    assert_eq!(store.barriers.load(Ordering::SeqCst), 1);
+    store.ready.store(true, Ordering::SeqCst);
+
+    let held = locks.blocking_acquire("/shared/lead", kernel::lock_manager::LockMode::Write, 0);
+    assert_ne!(held, 0);
+    let busy = client.delete(request("lead")).await.unwrap().into_inner();
+    locks.do_release(held);
+    assert!(busy.is_error);
+    assert_eq!(std::fs::read(dir.path().join("lead")).unwrap(), b"lead");
+
+    #[cfg(unix)]
+    {
+        let invalid = client
+            .delete(request("unobserved/child"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(invalid.is_error);
+        assert!(dir.path().join("unobserved").is_file());
+    }
+
+    let raced = client.delete(request("cold")).await.unwrap().into_inner();
+    assert!(!raced.is_error);
+    assert_eq!(raced.success, Some(false));
+    assert_eq!(std::fs::read(dir.path().join("cold")).unwrap(), b"cold");
+    let removed = client
+        .delete(request("unobserved"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!removed.is_error && removed.success == Some(true));
+    assert!(!dir.path().join("unobserved").exists());
+    let absent = client
+        .delete(request("unobserved"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!absent.is_error && absent.success == Some(false));
+    stop.send(()).unwrap();
+    server.await.unwrap();
 }
 
 #[tokio::test]
