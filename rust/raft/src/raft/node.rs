@@ -2352,7 +2352,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             }
             RaftMsg::ProposeStorage { submission, tx } => {
                 if let Err(error) = self.validate_storage_submission(&submission) {
-                    let _ = tx.send(Err(RaftError::ProposalRejected(error.to_string())));
+                    let _ = tx.send(Err(error.before_storage_submission()));
                     return;
                 }
                 match bincode::serialize(&submission.command) {

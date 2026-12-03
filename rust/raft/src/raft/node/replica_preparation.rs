@@ -75,7 +75,10 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         let observed = self
             .prepare_reader_members(ReaderPreparation::Files)
             .await
-            .map_err(|error| RaftError::ProposalRejected(error.to_string()))?;
+            .map_err(|error| match error {
+                ReplicaPreparationError::Consensus(error) => error.before_storage_submission(),
+                member => RaftError::ProposalRejected(member.to_string()),
+            })?;
         let (tx, rx) = oneshot::channel();
         self.msg_tx
             .try_send(super::RaftMsg::ProposeStorage {
@@ -217,7 +220,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 crate::raft::state_machine::validate_replica_activation_operation(&operation_id)
             });
         if let Err(error) = admitted {
-            let _ = tx.send(Err(RaftError::ProposalRejected(error.to_string())));
+            let _ = tx.send(Err(error.before_storage_submission()));
             return;
         }
         let command = crate::raft::Command::ActivateReplicaControl { operation_id };

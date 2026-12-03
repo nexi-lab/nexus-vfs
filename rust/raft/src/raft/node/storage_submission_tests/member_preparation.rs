@@ -139,6 +139,57 @@ async fn completion_rechecks_epoch_and_original_incarnation_after_remote_awaits(
 }
 
 #[tokio::test]
+async fn file_format_on_a_follower_reports_leadership_before_admission() {
+    let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
+    let last = driver.raw_node.raft.raft_log.last_index();
+    assert!(matches!(
+        drive(&mut driver, handle.enable_file_format()).await,
+        Err(RaftError::NotLeader { .. })
+    ));
+    assert_eq!(driver.raw_node.raft.raft_log.last_index(), last);
+    assert!(!handle
+        .state_machine
+        .read()
+        .await
+        .file_format_enabled()
+        .unwrap());
+
+    drive(&mut driver, handle.campaign()).await.unwrap();
+    let prepared = drive(&mut driver, handle.storage_activation_view())
+        .await
+        .unwrap();
+    drive(&mut driver, handle.prepare_file_reader())
+        .await
+        .unwrap();
+    let next_term = driver.raw_node.raft.term + 1;
+    driver.raw_node.raft.become_follower(next_term, 0);
+    let last = driver.raw_node.raft.raft_log.last_index();
+    let (tx, rx) = oneshot::channel();
+    handle
+        .msg_tx
+        .try_send(RaftMsg::ProposeStorage {
+            submission: StorageSubmission {
+                command: Command::EnableFileFormat,
+                protocol: StorageProtocol::Files,
+                configuration: Some(prepared),
+            },
+            tx,
+        })
+        .unwrap();
+    assert!(matches!(
+        drive(&mut driver, rx).await.unwrap(),
+        Err(RaftError::NotLeader { .. })
+    ));
+    assert_eq!(driver.raw_node.raft.raft_log.last_index(), last);
+    assert!(!handle
+        .state_machine
+        .read()
+        .await
+        .file_format_enabled()
+        .unwrap());
+}
+
+#[tokio::test]
 async fn file_format_qualification_precedes_the_first_file_entry() {
     use crate::raft::file_versions::{ImportManifest, Operation};
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
