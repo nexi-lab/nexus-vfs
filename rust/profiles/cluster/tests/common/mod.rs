@@ -1177,6 +1177,7 @@ impl ZoneRuntime {
                     request_hash: 0,
                 }),
                 zone_id: zone_id.to_string(),
+                ..Default::default()
             })
             .await?
             .into_inner())
@@ -1199,6 +1200,7 @@ impl ZoneRuntime {
                 }),
                 zone_id: zone_id.to_string(),
                 learner,
+                ..Default::default()
             })
             .await?
             .into_inner())
