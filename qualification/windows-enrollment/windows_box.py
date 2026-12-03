@@ -103,7 +103,19 @@ class ManagedBox:
         """
         # setup could launch its own owner if the declared service is down.
         # Establish process ownership before any setup call.
-        assert (outcome := ps(ownership)) == "owned", outcome
+        outcome = ps(ownership)
+        if outcome != "owned":
+            import re
+            startup = self.root.parent / "startup.err"
+            stderr = startup.read_text(errors="replace").lower() if startup.is_file() else ""
+            known = ("access is denied", "permission denied", "os error 5", "os error 2",
+                     "cannot find", "did not become ready", "already running", "does not match",
+                     "another service owner", "persisted", "certificate", "privilege", "path")
+            result = re.fullmatch(r"startup result (\d+)", outcome)
+            print("Founder task result", result[1] if result else "unknown",
+                  "startup error bytes", len(stderr), "categories", [k for k in known if k in stderr],
+                  "discovery", (self.root/"run/service.json").is_file(), flush=True)
+            raise RuntimeError("scheduled founder failed identity or startup verification")
 
     def stop(self):
         if self.managed:
