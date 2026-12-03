@@ -4,7 +4,7 @@ use crate::raft::{
     file_versions::{ImportManifest, Operation},
     Command, CommandResult,
 };
-use crate::transport::{call_join_zone_rpc, generate_node_cert, generate_zone_ca, NodeAddress};
+use crate::transport::{generate_node_cert, generate_zone_ca, NodeAddress};
 use crate::zone_manager::TlsFiles;
 use crate::zone_meta_store::ZoneMetaStore;
 use crate::ZoneManager;
@@ -271,44 +271,50 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         .block_on(storage.consensus_node().campaign())
         .unwrap();
     let endpoint = |i: usize| format!("https://{}", addresses[i]);
-    for i in 1..3 {
-        let id = 41 + i as u64;
-        let seed = NodeAddress::parse(&format!("41@{}", addresses[0]), true).unwrap();
+    for i in 1..nodes.len() {
+        let seeds: Vec<_> = (0..i)
+            .map(|peer| {
+                NodeAddress::parse(&format!("{}@{}", 41 + peer, addresses[peer]), true).unwrap()
+            })
+            .collect();
         bootstrap_or_join_zone(
             &nodes[i],
             name,
-            id,
+            41 + i as u64,
             &addresses[i],
-            &[seed],
+            &seeds,
             false,
             Some(3),
-            true,
+            false,
         )
         .unwrap();
-        let started = Instant::now();
-        loop {
-            let joined = founder.runtime_handle().block_on(call_join_zone_rpc(
-                &endpoint(0),
-                name,
-                id,
-                &endpoint(i),
-                false,
-                nodes[i].registry().tls_config().unwrap(),
-                4,
-            ));
-            if joined.is_ok_and(|result| result.success)
-                && storage.consensus_node().voters().contains(&id)
-            {
-                break;
-            }
-            assert!(started.elapsed() < DEADLINE, "voter {id} did not join");
-            std::thread::sleep(Duration::from_millis(100));
-        }
     }
-    let mut voters = storage.consensus_node().voters();
-    voters.sort_unstable();
-    assert_eq!(voters, [41, 42, 43]);
-    select_empty_zone(founder, name);
+    let replicas: Vec<_> = nodes
+        .iter()
+        .map(|n| n.get_zone(name).unwrap().consensus_node())
+        .collect();
+    let started = Instant::now();
+    let writer_index = loop {
+        if let Some(i) = replicas.iter().position(|n| n.is_leader()) {
+            let leader = &replicas[i];
+            if replicas.iter().all(|n| {
+                let mut voters = n.voters();
+                voters.sort_unstable();
+                voters == [41, 42, 43]
+                    && n.leader_id() == Some(leader.id())
+                    && n.term() == leader.term()
+            }) {
+                break i;
+            }
+        }
+        assert!(
+            started.elapsed() < DEADLINE,
+            "voters did not agree on membership and leader"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    drop(replicas);
+    select_empty_zone(&nodes[writer_index], name);
     for manager in &nodes {
         manager
             .mount_subtree("root", "/left", name, "/volumes/first", false)
@@ -318,20 +324,26 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
             .unwrap();
     }
     let ctx = OperationContext::new("reader", "root", true, None, true);
-    let writer = mount_kernel(founder, &addresses[0], None);
+    let writer = mount_kernel(&nodes[writer_index], &addresses[writer_index], None);
     let left = "/left/ledger";
     let right = "/right/ledger";
     let first: Vec<_> = (0..310_107).map(|i| (i % 237) as u8).collect();
     assert!(writer.write(left, &ctx, &first, 0).unwrap().hit);
     assert!(writer.write(right, &ctx, b"second volume", 0).unwrap().hit);
-    founder.shutdown();
-    assert!(
-        TcpStream::connect_timeout(&addresses[0].parse().unwrap(), Duration::from_millis(200))
-            .is_err()
-    );
+    nodes[writer_index].shutdown();
+    assert!(TcpStream::connect_timeout(
+        &addresses[writer_index].parse().unwrap(),
+        Duration::from_millis(200)
+    )
+    .is_err());
     let started = Instant::now();
+    let survivors: Vec<_> = (0..nodes.len()).filter(|&i| i != writer_index).collect();
     let leader = loop {
-        if let Some(i) = (1..3).find(|&i| nodes[i].get_zone(name).unwrap().is_leader()) {
+        if let Some(i) = survivors
+            .iter()
+            .copied()
+            .find(|&i| nodes[i].get_zone(name).unwrap().is_leader())
+        {
             break i;
         }
         assert!(
@@ -364,7 +376,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         .sys_readdir_peer_dispatch("/left/absent", "root", true)
         .unwrap()
         .is_empty());
-    let peer = 3 - leader;
+    let peer = survivors.into_iter().find(|&i| i != leader).unwrap();
     let fresh = mount_kernel(&nodes[peer], &addresses[peer], None);
     assert_eq!(read(&fresh, left), first);
     assert_eq!(read(&fresh, right), b"majority rewrite");
