@@ -22,9 +22,9 @@ $inbox = Join-Path $root 'inbox'
 $worker = $null
 $authority = $null
 $account = $null
-$serviceAccount = $null
-$founderTask = "Nexus-qualification-$id"
-$taskRegistered = $false
+$serviceName = "NexusFixture$id"
+$virtualAccount = "NT SERVICE\$serviceName"
+$serviceCreated = $false
 try {
     $password = ConvertTo-SecureString ("aA1!" + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
     $account = New-LocalUser -Name $name -Password $password -Description 'Disposable enrollment test'
@@ -55,30 +55,43 @@ try {
     }
     Copy-Item -LiteralPath $Box -Destination (Join-Path $bin 'scode.exe')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows_box.py') -Destination $bin
-    $servicePassword = ConvertTo-SecureString ("aA1!" + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
-    $serviceAccount = New-LocalUser -Name ('nxs-' + $id.Substring(0,12)) -Password $servicePassword -Description 'Disposable founder service'
-    $serviceSid = '*' + $serviceAccount.SID.Value
-    Set-FixtureAccess @($root, '/grant', "${serviceSid}:(RX)")
-    Set-FixtureAccess @($bin, '/grant', "${serviceSid}:(OI)(CI)(RX)")
-    Set-FixtureAccess @($issuer, '/grant', "${serviceSid}:(OI)(CI)(M)")
+    $wrapper = Join-Path $bin 'founder.exe'
+    Copy-Item -LiteralPath 'box/WinSW-x64.exe' -Destination $wrapper
+    if ((Get-FileHash $wrapper).Hash -ne '77bc980a0ad882ada588d7682ad4281fcdf4a540e6dd599e35d3a28d1f622448') { throw 'Unexpected service host' }
+    $runtime = Join-Path $issuer runtime
+    New-Item -ItemType Directory -Path $runtime | Out-Null
     $entryCmd = Join-Path $bin 'start-founder.cmd'
     @"
 @echo off
-set "SCODE_SERVICE_ROOT=$issuer\box-owner"
+set "SCODE_SERVICE_ROOT=$runtime\box-owner"
 if not exist "%SCODE_SERVICE_ROOT%\run\local-box.json" exit /b 42
-"$bin\scode.exe" service daemon 1>"$issuer\startup.out" 2>"$issuer\startup.err"
+"$bin\scode.exe" service daemon
 exit /b %errorlevel%
 "@ | Set-Content -LiteralPath $entryCmd -Encoding ascii
-    $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
-    $action = New-ScheduledTaskAction -Execute $cmd -Argument ('/d /s /c ""' + $entryCmd + '""') -WorkingDirectory $bin
-    $serviceCredential = [pscredential]::new(($env:COMPUTERNAME + '\' + $serviceAccount.Name), $servicePassword)
-    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    & (Join-Path $env:SystemRoot 'System32\wevtutil.exe') sl 'Microsoft-Windows-TaskScheduler/Operational' /e:true
-    if ($LASTEXITCODE -ne 0) { throw 'Task Scheduler diagnostics unavailable on disposable runner' }
-    Register-ScheduledTask -TaskName $founderTask -Action $action -User $serviceCredential.UserName -Password $serviceCredential.GetNetworkCredential().Password -RunLevel Limited -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings | Out-Null
-    $taskRegistered = $true
-    $env:FIXTURE_FOUNDER_TASK = $founderTask
-    $env:FIXTURE_FOUNDER_SID = $serviceAccount.SID.Value
+    @"
+<service>
+  <id>$serviceName</id>
+  <name>$serviceName</name>
+  <executable>$env:SystemRoot\System32\cmd.exe</executable>
+  <arguments>/d /s /c ""$entryCmd""</arguments>
+  <workingdirectory>$bin</workingdirectory>
+  <logpath>$runtime</logpath>
+  <log mode="roll"/>
+</service>
+"@ | Set-Content -LiteralPath (Join-Path $bin 'founder.xml') -Encoding utf8
+    $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
+    & $sc create $serviceName binPath= ('"' + $wrapper + '"') obj= $virtualAccount start= auto | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Virtual service account registration failed' }
+    $serviceCreated = $true
+    $serviceSid = ([Security.Principal.NTAccount]::new($virtualAccount)).Translate([Security.Principal.SecurityIdentifier]).Value
+    Set-FixtureAccess @($root, '/grant', ('*' + $serviceSid + ':(RX)'))
+    Set-FixtureAccess @($bin, '/grant', ('*' + $serviceSid + ':(OI)(CI)(RX)'))
+    Set-FixtureAccess @($issuer, '/grant', ('*' + $serviceSid + ':(RX)'))
+    Set-FixtureAccess @($runtime, '/grant', ('*' + $serviceSid + ':(OI)(CI)(M)'))
+    $definition = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+    if ($definition.StartName -ne $virtualAccount -or $definition.StartMode -ne 'Auto') { throw 'Unexpected startup identity' }
+    $env:FIXTURE_FOUNDER_SERVICE = $serviceName
+    $env:FIXTURE_FOUNDER_SID = $serviceSid
     $entry = Join-Path $bin 'windows_enrollment_accounts.py'
     $credential = [pscredential]::new("$env:COMPUTERNAME\$name",$password)
     $authority = Start-Process -PassThru -NoNewWindow -FilePath $python -WorkingDirectory $bin -ArgumentList "-E -s -B `"$entry`" issuer"
@@ -87,27 +100,15 @@ exit /b %errorlevel%
     if (-not $authority.WaitForExit(60000) -or $authority.ExitCode -ne 0) { throw 'Issuer qualification failed.' }
     Write-Output 'Verified 116 signed Stats from 29 founder-issued bundles in their original desktop paths. Each original receipt replayed under its own scoped endorsement after the account transition, protected cold restore, binary rollback and re-upgrade.'
 } finally {
-    if ($taskRegistered) {
-        $history = Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-TaskScheduler/Operational';StartTime=(Get-Date).AddMinutes(-12)} -ErrorAction SilentlyContinue
-        foreach ($item in $history) {
-            $xml = [xml]$item.ToXml()
-            $fields = @($xml.Event.EventData.Data)
-            if ($fields | Where-Object { $_.'#text' -eq ('\' + $founderTask) }) {
-                $codes = @($fields | Where-Object {$_.Name -in 'ErrorValue','ResultCode','ErrorCode'} | ForEach-Object { $_.'#text' })
-                Write-Host ('Founder scheduler event {0} result {1}' -f $item.Id, ($codes -join ','))
-            }
-        }
-    }
     if ($authority -and -not $authority.HasExited) {
         New-Item -ItemType File -Path (Join-Path $published 'abort') -Force | Out-Null
         if (-not $authority.WaitForExit(30000)) { $authority.Kill() }
     }
     if ($worker -and -not $worker.HasExited) { $worker.Kill(); $worker.WaitForExit() }
-    if ($taskRegistered) {
-        Stop-ScheduledTask -TaskName $founderTask
-        Unregister-ScheduledTask -TaskName $founderTask -Confirm:$false
+    if ($serviceCreated) {
+        Stop-Service -Name $serviceName -ErrorAction SilentlyContinue
+        & $sc delete $serviceName | Out-Null
     }
-    if ($serviceAccount) { Remove-LocalUser -SID $serviceAccount.SID }
     if ($account) { Remove-LocalUser -SID $account.SID }
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

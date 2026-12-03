@@ -102,9 +102,9 @@ def cluster_identity(folder):
 
 
 def issuer():
-    node = Node(SimpleNamespace(daemon=previous / daemon.name, root=private, taken=set(), output=private),
+    node = Node(SimpleNamespace(daemon=previous / daemon.name, root=private / "runtime", taken=set(), output=private),
                 "founder", "sharedzone")
-    owner = ManagedBox(node, private / "box-owner", tools / "scode.exe")
+    owner = ManagedBox(node, private / "runtime/box-owner", tools / "scode.exe", service=True)
     try:
         def run_stage(i):
             node.daemon = active_versions[i] / daemon.name
@@ -255,7 +255,7 @@ def use_desktop(scratch):
     assert not exported.exists() and not legacy.root.exists()
     for name in ("ca-key.pem", "node-key.pem"):
         try:
-            with (private / "founder/data/tls" / name).open("rb"):
+            with (private / "runtime/founder/data/tls" / name).open("rb"):
                 raise AssertionError("issuer custody was not isolated")
         except PermissionError:
             pass
