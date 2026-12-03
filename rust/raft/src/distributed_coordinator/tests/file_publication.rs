@@ -536,3 +536,66 @@ fn running_native_mount_switches_only_after_its_manifest_commits() {
     );
     manager.shutdown();
 }
+
+#[test]
+fn concurrent_mounted_writers_report_the_actual_replaced_version_through_aliases() {
+    use std::sync::Barrier;
+
+    let data = tempfile::tempdir().unwrap();
+    let manager = start(37, data.path(), "127.0.0.1:0", None);
+    let group = "journal-data";
+    assert!(manager
+        .create_zone(group)
+        .unwrap()
+        .wait_for_leader(DEADLINE));
+    select_empty_zone(&manager, group);
+    for alias in ["/left", "/right"] {
+        manager
+            .mount_subtree("root", alias, group, "/shared", false)
+            .unwrap();
+    }
+    let left = mount_kernel(&manager, "127.0.0.1:0", None);
+    let right = mount_kernel(&manager, "127.0.0.1:0", None);
+    let context = OperationContext::new("owner", "root", true, None, true);
+    let mut current = left
+        .write("/left/document", &context, b"initial", 0)
+        .unwrap();
+    assert!(current.hit && current.is_new);
+    assert!(current.old_content_id.is_none());
+    for generation in 0..8 {
+        let first = format!("left revision {generation}");
+        let second = format!("right revision {generation}");
+        let ready = Barrier::new(2);
+        let (a, b) = std::thread::scope(|s| {
+            let concurrent = s.spawn(|| {
+                ready.wait();
+                left.write("/left/document", &context, first.as_bytes(), 0)
+                    .unwrap()
+            });
+            ready.wait();
+            let b = right
+                .write("/right/document", &context, second.as_bytes(), 0)
+                .unwrap();
+            (concurrent.join().unwrap(), b)
+        });
+        let (first_ack, last_ack, visible) = if a.gen < b.gen {
+            (a, b, second)
+        } else {
+            (b, a, first)
+        };
+        for (before, after) in [(&current, &first_ack), (&first_ack, &last_ack)] {
+            assert!(after.hit && !after.is_new);
+            assert_eq!(after.old_content_id, before.content_id);
+            assert_eq!(after.old_size, Some(before.size));
+            assert_eq!(after.old_version, Some(before.version));
+            assert_eq!(after.gen, before.gen + 1);
+        }
+        for (kernel, path) in [(&left, "/left/document"), (&right, "/right/document")] {
+            let read = kernel.read(path, &context, 0, 0).unwrap();
+            assert_eq!(read.content_id, last_ack.content_id);
+            assert_eq!(read.data.as_deref(), Some(visible.as_bytes()));
+        }
+        current = last_ack;
+    }
+    manager.shutdown();
+}

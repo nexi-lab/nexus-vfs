@@ -583,3 +583,6 @@ impl FileView {
         Ok(data)
     }
 }
+
+#[cfg(all(test, feature = "grpc", has_protos))]
+mod journal_tests;
