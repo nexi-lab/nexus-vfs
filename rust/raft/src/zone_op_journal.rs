@@ -64,14 +64,22 @@ pub struct JournalRecord {
     pub updated_at_ms: i64,
 }
 
+impl JournalRecord {
+    pub(crate) fn matches(&self, id: &str, kind: &str, zone: &str, hash: u64) -> bool {
+        self.operation_id == id
+            && self.kind == kind
+            && self.zone_id == zone
+            && self.request_hash == hash
+    }
+}
+
 /// What `begin` found for an `operation_id`.
 pub enum BeginOutcome {
     /// No prior record — this caller is the single executor. A PENDING
     /// record is durably in place; proceed with the mutation.
     Begin,
-    /// The operation already ran (or is running) under this exact
-    /// `operation_id` + `request_hash`. Carries the record so the caller
-    /// can answer with `replayed = true` (COMPLETED) or "still PENDING".
+    /// The operation ID already has a record. `begin` verifies its request
+    /// identity. Callers of `claim` must verify it before using the record.
     AlreadyInProgress(JournalRecord),
 }
 
@@ -111,6 +119,26 @@ impl ZoneOpJournal {
         kind: &str,
         zone_id: &str,
     ) -> Result<BeginOutcome, JournalError> {
+        let outcome = self.claim(operation_id, request_hash, kind, zone_id)?;
+        if let BeginOutcome::AlreadyInProgress(record) = &outcome {
+            if !record.matches(operation_id, kind, zone_id, request_hash) {
+                return Err(JournalError::Conflict(format!(
+                    "operation_id '{operation_id}' already belongs to a different request"
+                )));
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Atomically claim a new ID or return the record whose insertion won.
+    /// Callers must verify the winning request before using its result.
+    pub(crate) fn claim(
+        &self,
+        operation_id: &str,
+        request_hash: u64,
+        kind: &str,
+        zone_id: &str,
+    ) -> Result<BeginOutcome, JournalError> {
         let pending = JournalRecord {
             operation_id: operation_id.to_string(),
             request_hash,
@@ -130,7 +158,6 @@ impl ZoneOpJournal {
         {
             return Ok(BeginOutcome::Begin);
         }
-        // Already claimed. Hash match ⇒ replay; mismatch ⇒ refuse.
         let existing = self
             .get(operation_id)
             .map_err(JournalError::Store)?
@@ -139,13 +166,6 @@ impl ZoneOpJournal {
                     "journal record '{operation_id}' vanished mid-begin"
                 ))
             })?;
-        if existing.request_hash != request_hash {
-            return Err(JournalError::Conflict(format!(
-                "operation_id '{operation_id}' already recorded with a different request \
-                 (hash {} ≠ {}); mint a new operation_id for a new request",
-                existing.request_hash, request_hash
-            )));
-        }
         Ok(BeginOutcome::AlreadyInProgress(existing))
     }
 
@@ -183,14 +203,28 @@ impl ZoneOpJournal {
         })
     }
 
-    /// Read one record (the `GetZoneOperation` backing store).
+    /// Read local state after this node's own writes are visible.
     pub fn get(&self, operation_id: &str) -> Result<Option<JournalRecord>, String> {
-        match self.store.get(operation_id)? {
-            None => Ok(None),
-            Some(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| format!("journal decode '{operation_id}': {e}")),
-        }
+        Self::decode(operation_id, self.store.get(operation_id)?)
+    }
+
+    /// Resolve a recovery lookup at a quorum-confirmed read point.
+    pub(crate) fn lookup(&self, operation_id: &str) -> Result<Option<JournalRecord>, String> {
+        let key = operation_id.to_owned();
+        let value = self.store.read_linearizable(move |sm| {
+            sm.get_control_state(CONTROL_NS_ZONE_OPS, &key)
+                .map_err(|e| e.to_string())
+        })??;
+        Self::decode(operation_id, value)
+    }
+
+    fn decode(operation_id: &str, value: Option<Vec<u8>>) -> Result<Option<JournalRecord>, String> {
+        value
+            .map(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("journal decode '{operation_id}': {e}"))
+            })
+            .transpose()
     }
 
     /// Shared read-judge-write for the PENDING → terminal transition. A
