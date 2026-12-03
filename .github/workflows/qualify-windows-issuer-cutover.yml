@@ -32,6 +32,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          gh release download v2.14.2 -R winsw/winsw -p WinSW-x64.exe --dir box
           gh release download v0.2.44 -R sudoprivacy/sudocode -p scode-windows-x64.zip --dir box
           if ((Get-FileHash box/scode-windows-x64.zip).Hash -ne 'b0b5f7ed25668a2a93bfe301d595eb4c83cec6bf11bee892ec6125d10357a040') {
             throw 'Unexpected Box package'

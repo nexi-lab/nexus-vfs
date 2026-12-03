@@ -12,7 +12,8 @@ def digest(path):
 
 
 class ManagedBox:
-    def __init__(self, node, owner_root, scode):
+    def __init__(self, node, owner_root, scode, *, service=False):
+        self.service = service
         self.node = node
         self.root = owner_root
         self.scode = scode
@@ -60,8 +61,8 @@ class ManagedBox:
             old = json.loads(self.profile.read_bytes())
             assert all(old[k] == v for k,v in declaration.items() if k not in ("binary","binarySha256"))
             config.replace(self.profile)
-        if self.root.parent.name == "issuer":
-            self.start_scheduled()
+        if self.service:
+            self.start_service()
         row = self.call("setup", "--mode", "shared", "--output-format", "json")
         self.managed = True
         service = row["service"]
@@ -70,18 +71,19 @@ class ManagedBox:
         check = self.call("setup", "--check", "--output-format", "json")
         assert check["box"]["endpoint"] == node.address
 
-    def start_scheduled(self):
-        scheduler = Path(os.environ["SystemRoot"]) / "System32/schtasks.exe"
-        name = os.environ["FIXTURE_FOUNDER_TASK"]
-        # The preceding stop drains the service lock. The task might still be
-        # retiring its command interpreter, so wait for Task Scheduler as well.
-        powershell = scheduler.parent / "WindowsPowerShell/v1.0/powershell.exe"
+    def start_service(self):
+        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+
         def ps(script):
             return subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script],
-                                  env=self.env, capture_output=True, text=True, timeout=80, check=True).stdout.strip()
-        state = ps("$t=(Get-Date).AddSeconds(30); do { $s=(Get-ScheduledTask -TaskName $env:FIXTURE_FOUNDER_TASK).State; if ($s -ne 'Running') {break}; Start-Sleep -Milliseconds 200 } while ((Get-Date) -lt $t); $s")
-        assert state == "Ready", state
-        subprocess.run([scheduler, "/run", "/tn", name], capture_output=True, timeout=30, check=True)
+                                  env=self.env, capture_output=True, text=True, timeout=85, check=True).stdout.strip()
+
+        ps("""
+            $ErrorActionPreference = 'Stop'
+            $svc = Get-Service -Name $env:FIXTURE_FOUNDER_SERVICE
+            $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(25))
+            Start-Service -InputObject $svc
+        """)
         ownership = """
         $t=(Get-Date).AddSeconds(55)
         do {
@@ -98,24 +100,13 @@ class ManagedBox:
             } catch {}
             Start-Sleep -Milliseconds 400
         } while ((Get-Date) -lt $t)
-        $info=Get-ScheduledTaskInfo -TaskName $env:FIXTURE_FOUNDER_TASK
-        Write-Output ('startup result ' + $info.LastTaskResult)
+        $svc=Get-CimInstance Win32_Service -Filter ("Name='" + $env:FIXTURE_FOUNDER_SERVICE + "'")
+        Write-Output ('state=' + $svc.State + ' exit=' + $svc.ExitCode)
         """
-        # setup could launch its own owner if the declared service is down.
-        # Establish process ownership before any setup call.
         outcome = ps(ownership)
         if outcome != "owned":
-            import re
-            startup = self.root.parent / "startup.err"
-            stderr = startup.read_text(errors="replace").lower() if startup.is_file() else ""
-            known = ("access is denied", "permission denied", "os error 5", "os error 2",
-                     "cannot find", "did not become ready", "already running", "does not match",
-                     "another service owner", "persisted", "certificate", "privilege", "path")
-            result = re.fullmatch(r"startup result (\d+)", outcome)
-            print("Founder task result", result[1] if result else "unknown",
-                  "startup error bytes", len(stderr), "categories", [k for k in known if k in stderr],
-                  "discovery", (self.root/"run/service.json").is_file(), flush=True)
-            raise RuntimeError("scheduled founder failed identity or startup verification")
+            print("Fixture service:", outcome, flush=True)
+            raise RuntimeError("The fixture service did not own the published Box")
 
     def stop(self):
         if self.managed:
