@@ -375,13 +375,8 @@ impl Command {
     /// Ordinary commands that replace, remove or reinterpret a metadata image.
     pub(super) fn ordinary_metadata_key(&self) -> Option<&str> {
         match self {
-            Self::FileVersion(file_versions::Operation::SetAttributes { key, .. })
-            | Self::FileVersion(file_versions::Operation::Publish { key, .. })
-            | Self::FileVersion(file_versions::Operation::Unlink { key, .. })
-            | Self::FileVersion(file_versions::Operation::ImportPage(
-                file_versions::ImportPage { key, .. },
-            ))
-            | Self::SetMetadata { key, .. }
+            Self::FileVersion(operation) => operation.metadata_key(),
+            Self::SetMetadata { key, .. }
             | Self::DeleteMetadata { key }
             | Self::CasSetMetadata { key, .. }
             | Self::AdjustCounter { key, .. } => Some(key),
@@ -1243,7 +1238,6 @@ fn has_metadata_children_in(txn: &redb::ReadTransaction, table: &str, path: &str
     table_has_prefix(&rows, format!("{}/", path.trim_end_matches('/')).as_bytes())
 }
 
-#[cfg(all(feature = "grpc", has_protos))]
 fn table_has_prefix(
     rows: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
     prefix: &[u8],

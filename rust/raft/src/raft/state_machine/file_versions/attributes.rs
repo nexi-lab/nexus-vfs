@@ -1,10 +1,19 @@
 use super::super::metadata_image::replace_fields;
-use super::{failed, object, refuse, CommandResult, FullStateMachine, Object, Result};
+use super::{
+    failed, journal, object, refuse, CommandResult, FileAttributePatch, FullStateMachine, Object,
+    Result,
+};
 use crate::metadata_time::format_timestamp_ms;
 use crate::transport::proto::nexus::core::FileMetadata;
-use kernel::abc::meta_store::FileAttributeUpdate;
 use prost::Message;
 use redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
+
+fn update_field<T: PartialEq>(field: &mut T, value: T, tag: u32, changed: &mut Vec<u32>) {
+    if *field != value {
+        *field = value;
+        changed.push(tag);
+    }
+}
 
 impl FullStateMachine {
     pub(super) fn set_file_attributes_in_txn(
@@ -12,22 +21,31 @@ impl FullStateMachine {
         txn: &WriteTransaction,
         rows: &mut Table<'_, &[u8], &[u8]>,
         index: u64,
-        key: &str,
-        defaults: &[u8],
-        update: &FileAttributeUpdate,
+        patch: &FileAttributePatch,
+        change: Option<&journal::Change>,
     ) -> Result<CommandResult> {
+        let FileAttributePatch {
+            key,
+            defaults,
+            update,
+        } = patch;
         let previous = self.metadata_in_txn(txn, key)?;
         let mut row = match &previous {
             Some(raw) => FileMetadata::decode(raw.as_slice()).map_err(failed)?,
-            None => match FileMetadata::decode(defaults) {
+            None => match FileMetadata::decode(defaults.as_slice()) {
                 Ok(row) => row,
                 Err(_) => return Ok(refuse("invalid file creation attributes")),
             },
         };
-        if !key.starts_with('/') || row.path != key {
+        if !key.starts_with('/') || row.path != *key {
             return Ok(refuse("file attribute path does not match the namespace"));
         }
         let existed = previous.is_some();
+        if !existed && !self.can_place_entry(txn, key, false)? {
+            return Ok(refuse(
+                "file attributes conflict with the namespace hierarchy",
+            ));
+        }
         if !existed
             && (row.entry_type != 0 || row.gen != 0 || !row.content_id.is_empty() || row.size != 0)
         {
@@ -49,31 +67,31 @@ impl FullStateMachine {
         let receipt = CommandResult::Value(bincode::serialize(&prior_kind).map_err(failed)?);
         let mut changed = Vec::new();
         if let Some(value) = &update.mime_type {
-            row.mime_type.clone_from(value);
-            changed.push(6);
+            update_field(&mut row.mime_type, value.clone(), 6, &mut changed);
         }
         if let Some(ms) = update.modified_at_ms {
             let Ok(value) = format_timestamp_ms(Some(ms)) else {
                 return Ok(refuse("invalid modification time"));
             };
-            row.modified_at = value;
-            changed.push(8);
+            update_field(&mut row.modified_at, value, 8, &mut changed);
         }
         if let Some(version) = update.version {
-            row.version = version as i32;
-            changed.push(9);
+            update_field(&mut row.version, version as i32, 9, &mut changed);
         }
         if let Some(ms) = update.created_at_ms {
             let Ok(value) = format_timestamp_ms(Some(ms)) else {
                 return Ok(refuse("invalid creation time"));
             };
-            row.created_at = value;
-            changed.push(7);
+            update_field(&mut row.created_at, value, 7, &mut changed);
         }
-        let selected = if let Some(old) = previous {
-            if changed.is_empty() {
-                return Ok(receipt);
-            }
+        if existed && changed.is_empty() {
+            return Ok(receipt);
+        }
+        let recorder = match journal::admit(rows, key, change)? {
+            Ok(recorder) => recorder,
+            Err(refused) => return Ok(refused),
+        };
+        let selected = if let Some(old) = previous.as_deref() {
             if row.entry_type == 0 {
                 let descriptor = rows
                     .get(object(&row.content_id).as_slice())
@@ -85,7 +103,7 @@ impl FullStateMachine {
                     return Ok(refuse("file body has not finished importing"));
                 }
             }
-            replace_fields(&old, &row.encode_to_vec(), &changed)?
+            replace_fields(old, &row.encode_to_vec(), &changed)?
         } else {
             row.content_id = super::available_id(rows, index, index)?;
             rows.insert(
@@ -106,6 +124,9 @@ impl FullStateMachine {
             .map_err(failed)?
             .insert(key.as_bytes(), selected.as_slice())
             .map_err(failed)?;
+        if let Some(recorder) = recorder {
+            recorder.record(rows, index, previous.as_deref(), Some(&selected))?;
+        }
         Ok(receipt)
     }
 }

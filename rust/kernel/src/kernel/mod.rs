@@ -2364,43 +2364,24 @@ impl Kernel {
         version: Option<u32>,
         created_at_ms: Option<i64>,
     ) -> Result<SysSetAttrResult, KernelError> {
-        // Route-scoped metastore resolution — same path sys_write/sys_read
-        // use, ensuring SSOT. Falls back to global metastore_get/metastore_put
-        // when no VFS route covers the path (e.g. boot-time, tests).
-        let route = self.vfs_router.route(path, zone_id);
-
-        // §X.7. Federation-peer mount side effect: when the route is
-        // a placeholder MountEntry (backend=None + target_zone_id=Some,
-        // installed by `wire_mount_core` on non-SSOT voters), FIRE the
-        // peer's typed `NexusVFSService.Setattr` so the SSOT-side
-        // metastore.put commits the DT_REG row authoritatively on the
-        // peer.  SUPPLEMENT, not defer-and-return — the local-side
-        // metastore put / upsert BELOW STILL runs so the joiner's
-        // dcache observes the updated row IMMEDIATELY, without
-        // waiting for the peer's raft apply to round-trip.  Raft LWW
-        // dedupes the two metastore mutations on `modified_at_ms`.
-        //
-        // Best-effort: `supplement_setattr` swallows dispatch failure
-        // (no reachable voter / RPC error / coordinator without an
-        // installed FederationGrpcOps) — the local-side flow proceeds
-        // regardless, preserving the legacy "metadata-only setattr
-        // on backend-less mount succeeds" shape.  PR #81-equivalent
-        // silent-miss semantics.  See
-        // `feedback_defer_to_peer_only_for_byte_ops` for why this is
-        // a supplement (setattr produces metadata the joiner needs
-        // LOCAL immediately for subsequent read consistency) rather
-        // than the pure-defer pattern sys_write / sys_unlink use.
-        if let Some(ref r) = route {
-            r.supplement_setattr(
-                self,
-                path,
-                mime_type,
-                content_id,
-                modified_at_ms,
-                created_at_ms,
-                size,
-                version,
-            );
+        let route = self
+            .vfs_router
+            .try_route(path, zone_id)
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
+            .map(|route| self.capture_metastore_route(route));
+        if let Some(r) = &route {
+            if r.is_federation_peer_mount() && file_mount::file_publisher(r)?.is_none() {
+                r.supplement_setattr(
+                    self,
+                    path,
+                    mime_type,
+                    content_id,
+                    modified_at_ms,
+                    created_at_ms,
+                    size,
+                    version,
+                );
+            }
         }
 
         let update = crate::abc::meta_store::FileAttributeUpdate {
@@ -2431,7 +2412,7 @@ impl Kernel {
         let apply =
             |store: &dyn crate::meta_store::MetaStore| store.set_file_attributes(defaults, &update);
         let outcome = match &route {
-            Some(r) => self.with_metastore_route(r, apply),
+            Some(r) => Self::with_captured_metastore_route(r, apply),
             None => self.with_metastore(&self.resolve_mount_point(path, target_zone), apply),
         }
         .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?

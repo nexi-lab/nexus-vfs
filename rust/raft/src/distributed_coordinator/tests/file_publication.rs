@@ -232,7 +232,9 @@ fn preparing_members_preserves_native_reads_until_publication() {
 }
 
 mod learner_snapshot;
+mod namespace;
 mod rename;
+mod workspace;
 
 fn member_tls_paths(dir: &Path) -> TlsFiles {
     TlsFiles {

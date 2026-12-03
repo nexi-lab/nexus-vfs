@@ -70,6 +70,7 @@ fn inspect_manifest(
     objects: &impl ReadableTable<&'static [u8], &'static [u8]>,
 ) -> Result<ManifestInspection> {
     let mut actual = ImportManifest::default();
+    let mut previous = String::new();
     for row in namespace
         .range(b"/".as_slice()..b"0".as_slice())
         .map_err(failed)?
@@ -80,6 +81,20 @@ fn inspect_manifest(
                 "unrecognized namespace record during file activation",
             ));
         };
+        let Ok(path) = std::str::from_utf8(key.value()) else {
+            return Ok(ManifestInspection::Incomplete(
+                "invalid namespace path during activation",
+            ));
+        };
+        if (path == "/" && !super::namespace::can_have_children(file.entry_type))
+            || !super::namespace::can_traverse(namespace, path, &previous)?
+        {
+            return Ok(ManifestInspection::Incomplete(
+                "a leaf occupies a directory in the namespace",
+            ));
+        }
+        previous.clear();
+        previous.push_str(path);
         if file.entry_type != kernel::meta_store::DT_REG as i32 {
             continue;
         }

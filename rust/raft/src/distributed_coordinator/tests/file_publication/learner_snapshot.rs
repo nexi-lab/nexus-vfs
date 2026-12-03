@@ -1,3 +1,4 @@
+use super::workspace::set_mime;
 use super::*;
 use crate::raft::{file_versions::journal::Entry, RaftStorage, ZonePersistence};
 use crate::zone_meta_store::files::ReplicatedFiles;
@@ -9,6 +10,7 @@ const ALIAS: &str = "/docs";
 const SUBTREE: &str = "/records";
 const FILE: &str = "/docs/ledger";
 const MOVED: &str = "/docs/moved-ledger";
+const NESTED: &str = "/docs/moved-ledger/notes/first";
 
 fn local_history(manager: &ZoneManager, owner: [u8; 16]) -> Vec<Entry> {
     let node = manager.get_zone(ZONE).unwrap().consensus_node();
@@ -141,9 +143,10 @@ fn late_learner_process() {
         );
         let new_id = tracked.selected.content_id.unwrap();
         assert!(fs.sys_rename(FILE, MOVED, &ctx).unwrap().success);
+        assert!(set_mime(&fs, &ctx, MOVED, "application/first"));
         let published = node.applied_index();
         let entries = local_history(&founder, owner);
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 4);
         for _ in 0..12 {
             assert!(matches!(
                 rt.block_on(node.propose(Command::Noop)).unwrap(),
@@ -225,20 +228,27 @@ fn late_learner_process() {
             assert_eq!(append.old_content_id.as_deref(), Some(new_id.as_str()));
             wait_for_apply(leader.applied_index());
             assert!(client.sys_rename(MOVED, FILE, &ctx).unwrap().success);
+            assert!(set_mime(&client, &ctx, FILE, "application/returned"));
+            client
+                .write(NESTED, &ctx, b"nested after restore", 0)
+                .unwrap();
             let tail = local_history(&founder, owner);
-            assert_eq!(tail.len(), 6);
+            assert_eq!(tail.len(), 9);
             assert_eq!(tail[..prefix.len()], prefix);
             assert_eq!(
                 tail.iter()
                     .map(|e| e.event)
                     .collect::<std::collections::HashSet<_>>()
                     .len(),
-                6
+                9
             );
             wait_for_apply(leader.applied_index());
             assert_eq!(local_history(&learner, owner), tail);
             for fs in [&publisher, &client] {
-                assert!(fs.try_stat(MOVED, "root").unwrap().is_none());
+                assert_eq!(
+                    fs.read(NESTED, &ctx, 0, 0).unwrap().data.unwrap(),
+                    b"nested after restore"
+                );
                 assert_eq!(
                     fs.read(FILE, &ctx, 0, 0).unwrap().data.unwrap(),
                     b"post-snapshot revision"
@@ -279,6 +289,18 @@ fn late_learner_process() {
         view.file_body(&selected.content_id, 0, None).unwrap(),
         b"post-snapshot revision"
     );
+    assert_eq!(selected.mime_type, "application/returned");
+    let raw = view
+        .metadata("/records/moved-ledger/notes/first")
+        .unwrap()
+        .unwrap();
+    let nested: crate::transport::proto::nexus::core::FileMetadata =
+        prost::Message::decode(raw.as_slice()).unwrap();
+    assert_eq!(
+        view.file_body(&nested.content_id, 0, None).unwrap(),
+        b"nested after restore"
+    );
+    assert_eq!(tail.last().unwrap().after.as_deref(), Some(raw.as_slice()));
     assert_eq!(view.file_body(&new_id, 0, None).unwrap(), active);
     assert_eq!(view.file_body(&old_id, 0, None).unwrap(), original);
     drop(view);

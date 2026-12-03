@@ -115,22 +115,8 @@ impl FullStateMachine {
             if !directory && rows.len() != 1 {
                 return Ok(CommandResult::Error("file has namespace children".into()));
             }
-            let mut cursor = new_key;
-            while let Some((parent, _)) = cursor.rsplit_once('/') {
-                if parent.is_empty()
-                    || old_key
-                        .strip_prefix(parent)
-                        .is_some_and(|tail| tail.starts_with('/'))
-                {
-                    break;
-                }
-                if let Some(raw) = self.metadata_in_txn(txn, parent)? {
-                    match decode_rename_entry(&raw, parent) {
-                        Ok(row) if row.entry_type == i32::from(DT_DIR) => {}
-                        _ => return receipt(RenameOutcome::DestinationConflict),
-                    }
-                }
-                cursor = parent;
+            if !self.can_place_entry(txn, new_key, false)? {
+                return receipt(RenameOutcome::DestinationConflict);
             }
             if let Some(destination) = self.metadata_in_txn(txn, new_key)? {
                 match decode_rename_entry(&destination, new_key) {
@@ -140,15 +126,6 @@ impl FullStateMachine {
                     Err(reason) => return Ok(CommandResult::Error(reason)),
                     _ => {}
                 }
-            }
-            let target_prefix = format!("{new_key}/");
-            let table = txn
-                .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
-                    self.metadata.name(),
-                ))
-                .map_err(|e| super::super::RaftError::Storage(e.to_string()))?;
-            if table_has_prefix(&table, target_prefix.as_bytes())? {
-                return receipt(RenameOutcome::DestinationConflict);
             }
         } else if let Some(refusal) = self.rename_target_refusal(txn, new_key)? {
             return Ok(CommandResult::Error(refusal));
