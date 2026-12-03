@@ -66,7 +66,7 @@ try {
 @echo off
 set "SCODE_SERVICE_ROOT=$issuer\box-owner"
 if not exist "%SCODE_SERVICE_ROOT%\run\local-box.json" exit /b 42
-"$bin\scode.exe" service daemon
+"$bin\scode.exe" service daemon 1>"$issuer\startup.out" 2>"$issuer\startup.err"
 exit /b %errorlevel%
 "@ | Set-Content -LiteralPath $entryCmd -Encoding ascii
     $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
