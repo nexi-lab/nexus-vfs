@@ -4001,6 +4001,110 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn restarting_a_promoted_voter_set_preserves_it_throughout_recovery() {
+        let (handle, mut driver, dir) = leader_1voter().await;
+        let mut add = ConfChange::default();
+        add.set_change_type(ConfChangeType::AddLearnerNode);
+        add.node_id = 2;
+        driver.raw_node.propose_conf_change(vec![], add).unwrap();
+        advance_until_membership(&mut driver, |m| m.learners == [2]).await;
+
+        let mut promote = ConfChange::default();
+        promote.set_change_type(ConfChangeType::AddNode);
+        promote.node_id = 2;
+        driver
+            .raw_node
+            .propose_conf_change(vec![], promote)
+            .unwrap();
+        advance_until_membership(&mut driver, |m| m.voters == [1, 2]).await;
+        let promotion = handle.commit_index();
+        assert_eq!(handle.applied_index(), promotion);
+        let config = driver.config().clone();
+        drop(driver);
+        drop(handle);
+
+        let storage = RaftStorage::open(dir.path()).unwrap();
+        let store = RedbStore::open(dir.path().join("sm")).unwrap();
+        let sm = FullStateMachine::new(&store).unwrap();
+        assert_eq!(sm.last_applied_index(), promotion);
+        let (handle, mut restarted) = ZoneConsensus::new(config, storage, sm, None).unwrap();
+        // A small delivery budget makes intermediate membership observable between Ready batches.
+        restarted.raw_node.raft.set_max_committed_size_per_ready(1);
+        for _ in 0..=promotion {
+            let mut visible = handle.voters();
+            visible.sort_unstable();
+            assert_eq!(
+                visible,
+                [1, 2],
+                "a committed promotion regressed after reopening"
+            );
+            let mut durable = restarted.raw_node.store().conf_state().unwrap().voters;
+            durable.sort_unstable();
+            assert_eq!(durable, [1, 2], "restart rewrote the durable voter set");
+            if !restarted.raw_node.has_ready() {
+                return;
+            }
+            restarted.advance().await.unwrap();
+        }
+        panic!("restart did not finish delivering its committed log");
+    }
+
+    #[tokio::test]
+    async fn restart_finishes_the_address_effect_of_a_persisted_joint_transition() {
+        use raft::eraftpb::{ConfChangeSingle, ConfChangeTransition};
+        let (handle, mut driver, dir) = leader_1voter().await;
+        let before = handle.applied_index();
+        let mut change = ConfChangeV2::default();
+        change.set_transition(ConfChangeTransition::Explicit);
+        change.context = b"nexus-2:9000".to_vec().into();
+        let mut peer = ConfChangeSingle::default();
+        peer.set_change_type(ConfChangeType::AddNode);
+        peer.node_id = 2;
+        change.changes.push(peer);
+        driver
+            .raw_node
+            .propose_conf_change(vec![], change.clone())
+            .unwrap();
+
+        // Stop between the durable ConfState and the address transaction for the same entry.
+        let ready = driver.raw_node.ready();
+        let index = ready.entries().last().unwrap().index;
+        driver.raw_node.mut_store().append(ready.entries()).unwrap();
+        if let Some(hard) = ready.hs() {
+            driver.raw_node.mut_store().set_hard_state(hard).unwrap();
+        }
+        let _light = driver.raw_node.advance_append(ready);
+        let hard = driver.raw_node.raft.hard_state();
+        assert_eq!(hard.commit, index);
+        driver.raw_node.mut_store().set_hard_state(&hard).unwrap();
+        let joint = driver.raw_node.apply_conf_change(&change).unwrap();
+        assert_eq!(joint.voters_outgoing, [1]);
+        driver.raw_node.mut_store().set_conf_state(&joint).unwrap();
+        assert_eq!(handle.applied_index(), before);
+        assert!(before < index);
+        let config = driver.config().clone();
+        drop(driver);
+        drop(handle);
+
+        let storage = RaftStorage::open(dir.path()).unwrap();
+        let store = RedbStore::open(dir.path().join("sm")).unwrap();
+        let sm = FullStateMachine::new(&store).unwrap();
+        let (_handle, mut reopened) = ZoneConsensus::new(config, storage, sm, None).unwrap();
+        for _ in 0..=index {
+            if !reopened.raw_node.has_ready() {
+                break;
+            }
+            reopened.advance().await.unwrap();
+        }
+        assert_eq!(
+            applied_member_addresses(&reopened).await,
+            (vec![(2, "nexus-2:9000".to_owned())], index)
+        );
+        let recovered = reopened.raw_node.store().conf_state().unwrap();
+        assert_eq!(recovered.voters_outgoing, joint.voters_outgoing);
+    }
+
     async fn applied_member_addresses(
         driver: &ZoneConsensusDriver<FullStateMachine>,
     ) -> (Vec<(u64, String)>, u64) {
