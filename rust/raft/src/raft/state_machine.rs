@@ -375,6 +375,7 @@ impl Command {
         match self {
             Self::FileVersion(file_versions::Operation::SetAttributes { key, .. })
             | Self::FileVersion(file_versions::Operation::Publish { key, .. })
+            | Self::FileVersion(file_versions::Operation::Unlink { key })
             | Self::FileVersion(file_versions::Operation::ImportPage(
                 file_versions::ImportPage { key, .. },
             ))

@@ -80,6 +80,9 @@ pub enum Operation {
         defaults: Vec<u8>,
         update: kernel::abc::meta_store::FileAttributeUpdate,
     },
+    Unlink {
+        key: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -431,6 +434,35 @@ impl FullStateMachine {
                     Ok(CommandResult::Value(
                         bincode::serialize(&Receipt { previous, selected }).map_err(failed)?,
                     ))
+                }
+            }
+            Operation::Unlink { key } => {
+                #[cfg(all(feature = "grpc", has_protos))]
+                {
+                    use crate::transport::proto::nexus::core::FileMetadata;
+                    use prost::Message;
+                    let def = TableDefinition::<&[u8], &[u8]>::new(self.metadata.name());
+                    let mut metadata = txn.open_table(def).map_err(failed)?;
+                    let previous = metadata
+                        .get(key.as_bytes())
+                        .map_err(failed)?
+                        .map(|row| row.value().to_vec());
+                    if let Some(raw) = &previous {
+                        let row = FileMetadata::decode(raw.as_slice()).map_err(failed)?;
+                        if row.entry_type != kernel::meta_store::DT_REG as i32 {
+                            return Ok(refuse("published target is not a regular file"));
+                        }
+                        self.refresh_tracked_version(txn, key)?;
+                        metadata.remove(key.as_bytes()).map_err(failed)?;
+                    }
+                    Ok(CommandResult::Value(
+                        bincode::serialize(&previous).map_err(failed)?,
+                    ))
+                }
+                #[cfg(not(all(feature = "grpc", has_protos)))]
+                {
+                    let _ = key;
+                    Ok(refuse("no file metadata codec"))
                 }
             }
             Operation::SetAttributes {
