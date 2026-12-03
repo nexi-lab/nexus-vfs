@@ -54,7 +54,7 @@ try {
     $worker = Start-Process -PassThru -NoNewWindow -FilePath $python -WorkingDirectory $bin -Credential $credential -LoadUserProfile -ArgumentList "-E -s -B `"$entry`" desktop"
     if (-not $worker.WaitForExit(420000) -or $worker.ExitCode -ne 0) { throw 'Desktop enrollment qualification failed.' }
     if (-not $authority.WaitForExit(60000) -or $authority.ExitCode -ne 0) { throw 'Issuer qualification failed.' }
-    Write-Output 'Verified 29 original agents in four stages under distinct Windows accounts, including 116 authenticated Stats and 58 original operator replays.'
+    Write-Output 'Verified a Windows founder changed from the desktop to an independent issuer account, including cold data restoration, service rollback, 116 agent Stats and 58 original receipt replays.'
 } finally {
     if ($authority -and -not $authority.HasExited) {
         New-Item -ItemType File -Path (Join-Path $published 'abort') -Force | Out-Null

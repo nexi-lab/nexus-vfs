@@ -7,6 +7,7 @@ import json
 import msvcrt
 import os
 from pathlib import Path
+import shutil
 import ssl
 import subprocess
 import sys
@@ -82,6 +83,23 @@ def cli(argv, data=None, env=None):
     return result.stdout
 
 
+def cold_copy(source, target):
+    # Both processes have stopped before copying the private fixture's cold tree.
+    # Fresh destination files inherit their receiving account's directory ACL.
+    import stat
+    for directory, folders, files in os.walk(source, followlinks=False):
+        for name in [*folders, *files]:
+            info = (Path(directory) / name).lstat()
+            if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise RuntimeError("unexpected link in the synthetic cold state")
+    shutil.copytree(source, target, copy_function=shutil.copyfile)
+
+
+def cluster_identity(folder):
+    return [(folder / "data/.node_id").read_bytes().hex(),
+            hashlib.sha256((folder / "data/tls/ca.pem").read_bytes()).hexdigest()]
+
+
 def issuer():
     node = Node(SimpleNamespace(daemon=previous / daemon.name, root=private, taken=set(), output=private),
                 "founder", "sharedzone")
@@ -92,18 +110,15 @@ def issuer():
             version = cli([node.daemon, "--version"]).decode().split()[1]
             expected = ["v0.8.29-rc.18", "v0.8.29-rc.19"][i % 2]
             assert version == expected
-            cluster = (node.data / ".node_id").read_bytes(), (node.data / "tls/ca.pem").read_bytes()
             publish(published / f"version-{i}", version.encode())
-            return cluster
 
-        original = run_stage(0)
-        invite = dict(endpoint=node.address, token=(node.data / "tls/join-token").read_text().strip())
-        publish(published / "invitation.json", json.dumps(invite).encode())
-        # Check the proposed reservation against this issuer's own test order,
-        # original subject, configured endpoints, known Node IDs and CA.
+        publish(published / "address", node.address.encode())
         receive(inbox / "finished-0", 1)
-        node.stop()
-        assert run_stage(1) == original
+        source = desktop / "cold-export"
+        original = cluster_identity(source)
+        cold_copy(source, node.root)
+        assert cluster_identity(node.root) == original
+        run_stage(1)
         receive(inbox / "ready", 1)
         raw = receive(inbox / "attempt.json")
         record = json.loads(raw)
@@ -125,7 +140,12 @@ def issuer():
         for i in (2, 3):
             receive(inbox / f"finished-{i-1}", 1)
             node.stop()
-            assert run_stage(i) == original
+            if i == 2:
+                checkpoint = private / "candidate-checkpoint"
+                node.root.rename(checkpoint)
+                cold_copy(checkpoint, node.root)
+            assert cluster_identity(node.root) == original
+            run_stage(i)
         receive(inbox / "done", 1)
     finally:
         node.stop()
@@ -133,13 +153,16 @@ def issuer():
 
 def use_desktop(scratch):
     assert not ctypes.windll.shell32.IsUserAnAdmin(), "ordinary account required"
-    invitation = json.loads(receive(published / "invitation.json"))
-    for name in ("ca-key.pem", "node-key.pem"):
-        try:
-            with (private / "founder/data/tls" / name).open("rb"):
-                raise AssertionError("desktop opened the issuer's " + name)
-        except PermissionError:
-            pass
+    legacy = Node(SimpleNamespace(daemon=previous / daemon.name, root=scratch, taken=set(), output=scratch),
+                  "founder","sharedzone")
+    legacy.address = receive(published / "address", 40).decode()
+    assert legacy.address.startswith("127.0.0.1:") and legacy.address.removeprefix("127.0.0.1:").isdigit()
+    legacy.env["NEXUS_ADVERTISE_ADDR"] = legacy.address
+    legacy.start()
+    import atexit
+    atexit.register(legacy.stop)
+    initial_cluster = cluster_identity(legacy.root)
+    invitation = dict(endpoint=legacy.address, token=(legacy.data / "tls/join-token").read_text().strip())
     data = scratch / "data"
     replacement = scratch / "next"
     retired = scratch / "retired"
@@ -192,8 +215,21 @@ def use_desktop(scratch):
                 assert invoke(previous,original,number,"--receipt-only") == result
 
     check(0)
+    legacy.stop()
+    exported = desktop / "cold-export"
+    cold_copy(legacy.root, exported)
+    assert cluster_identity(exported) == initial_cluster
     submit("finished-0", b"1")
     receive(published / "version-1")
+    shutil.rmtree(exported)
+    shutil.rmtree(legacy.root)
+    assert not exported.exists() and not legacy.root.exists()
+    for name in ("ca-key.pem", "node-key.pem"):
+        try:
+            with (private / "founder/data/tls" / name).open("rb"):
+                raise AssertionError("issuer custody was not isolated")
+        except PermissionError:
+            pass
     data.rename(retired)
     replacement.rename(data)
     (retired / "agents").rename(data / "agents")
