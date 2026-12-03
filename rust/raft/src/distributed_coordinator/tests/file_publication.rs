@@ -329,7 +329,49 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     let right = "/right/ledger";
     let first: Vec<_> = (0..310_107).map(|i| (i % 237) as u8).collect();
     assert!(writer.write(left, &ctx, &first, 0).unwrap().hit);
-    assert!(writer.write(right, &ctx, b"second volume", 0).unwrap().hit);
+    let initial = writer
+        .write(right, &ctx, b"before tracking", 0)
+        .unwrap()
+        .content_id;
+    let transaction = *uuid::Uuid::now_v7().as_bytes();
+    let history = |member: usize| {
+        let store = nodes[member].get_zone(name).unwrap().consensus_node();
+        nodes[member]
+            .runtime_handle()
+            .block_on(store.read_linearizable(|state| state.selected_file_view().unwrap().unwrap()))
+            .unwrap()
+            .journal_entries(&transaction)
+            .unwrap()
+    };
+    let store = nodes[writer_index].get_zone(name).unwrap().consensus_node();
+    let runtime = nodes[writer_index].runtime_handle();
+    assert!(matches!(
+        runtime
+            .block_on(
+                store.propose(Command::FileVersion(Operation::OpenParticipant(
+                    transaction
+                )))
+            )
+            .unwrap(),
+        CommandResult::Success
+    ));
+    let file_owner = crate::zone_meta_store::files::ReplicatedFiles(Arc::new(
+        ZoneMetaStore::new_with_subtree(store, runtime, "/right".into(), "/volumes/second".into()),
+    ));
+    let tracked = file_owner
+        .replace_file(
+            kernel::meta_store::FileMetadata {
+                path: right.into(),
+                ..Default::default()
+            },
+            b"second volume",
+            0,
+            Some(transaction),
+        )
+        .unwrap();
+    assert_eq!(tracked.previous.unwrap().content_id, initial);
+    let acknowledged = history(writer_index);
+    assert_eq!(acknowledged.len(), 1);
     nodes[writer_index].shutdown();
     assert!(TcpStream::connect_timeout(
         &addresses[writer_index].parse().unwrap(),
@@ -356,11 +398,32 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     let read = |kernel: &Kernel, path| kernel.read(path, &ctx, 0, 0).unwrap().data.unwrap();
     assert_eq!(read(&survivor, left), first);
     assert_eq!(read(&survivor, right), b"second volume");
-    assert!(
-        survivor
-            .write(right, &ctx, b"majority rewrite", 0)
-            .unwrap()
-            .hit
+    assert_eq!(history(leader), acknowledged);
+    let rewrite = survivor.write(right, &ctx, b"majority rewrite", 0).unwrap();
+    assert!(rewrite.hit);
+    assert_eq!(rewrite.old_content_id, tracked.selected.content_id);
+    let continued = history(leader);
+    assert_eq!(continued.len(), 2);
+    assert_eq!(continued[..1], acknowledged);
+    assert_eq!(continued[1].path, "/volumes/second/ledger");
+    assert_ne!(continued[1].event, continued[0].event);
+    let content = |bytes: &[u8]| {
+        use crate::transport::proto::nexus::core::FileMetadata;
+        use prost::Message;
+        FileMetadata::decode(bytes).unwrap().content_id
+    };
+    assert_eq!(continued[0].before.as_deref().map(content), initial);
+    assert_eq!(
+        continued[0].after.as_deref().map(content),
+        rewrite.old_content_id
+    );
+    assert_eq!(
+        continued[1].before.as_deref().map(content),
+        rewrite.old_content_id
+    );
+    assert_eq!(
+        continued[1].after.as_deref().map(content),
+        rewrite.content_id
     );
     let list = survivor
         .sys_readdir_checked("/left", "root", true, Default::default())
