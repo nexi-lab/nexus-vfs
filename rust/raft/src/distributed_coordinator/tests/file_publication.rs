@@ -846,6 +846,38 @@ fn file_participant_journals_ordinary_mounted_writes_and_deletes_across_aliases(
     assert!(unlink.hit && unlink.content_id.as_ref() == Some(&replacement));
     expected.push((Some(replacement), None));
     assert!(!right.unlink(alias, &env, false).unwrap().hit);
+    // The name still belongs to this participant while its selected file is absent.
+    let directory_image = WireMetadata {
+        path: "/shared/document".into(),
+        entry_type: kernel::meta_store::DT_DIR.into(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let raw = |command| {
+        manager
+            .runtime_handle()
+            .block_on(consensus.propose(command))
+            .unwrap()
+    };
+    for command in [
+        Command::SetMetadata {
+            key: "/shared/document".into(),
+            value: directory_image.clone(),
+        },
+        Command::CasSetMetadata {
+            key: "/shared/document".into(),
+            expected_version: 0,
+            value: directory_image,
+        },
+        Command::DeleteMetadata {
+            key: "/shared/document".into(),
+        },
+    ] {
+        assert!(
+            matches!(raw(command), CommandResult::Error(reason) if reason.contains("replicated file publication"))
+        );
+        assert!(left.try_stat(path, "root").unwrap().is_none());
+    }
     assert!(file_owner
         .replace_file(attributes(), b"rival on absent name", 0, Some(competitor))
         .is_err());

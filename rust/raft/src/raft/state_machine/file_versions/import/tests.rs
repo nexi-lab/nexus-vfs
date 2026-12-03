@@ -204,6 +204,9 @@ fn publication_authority_survives_snapshot_and_covers_ec_transfer() {
     assert_eq!(fresh.get_metadata("/kept").unwrap(), Some(original.clone()));
     let commands = [
         late,
+        Command::DeleteMetadata {
+            key: "/kept".into(),
+        },
         legacy("/fresh", &changed),
         Command::CasSetMetadata {
             key: "/fresh".into(),
@@ -244,6 +247,13 @@ fn publication_authority_survives_snapshot_and_covers_ec_transfer() {
         fresh.apply(20, &legacy("/dir", &dir)).unwrap(),
         CommandResult::Success
     ));
+    assert!(matches!(
+        fresh
+            .apply(21, &Command::DeleteMetadata { key: "/dir".into() })
+            .unwrap(),
+        CommandResult::Success
+    ));
+    assert!(fresh.get_metadata("/dir").unwrap().is_none());
 }
 
 #[test]
