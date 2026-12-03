@@ -194,5 +194,6 @@ async fn a_fresh_learner_requires_a_peer_before_creating_any_zone_state() {
     .await
     .unwrap();
     assert!(result.unwrap_err().contains("learner"));
-    assert!(manager.try_get_zone("team").unwrap().is_none());
+    assert!(!manager.hosts_zone("team"));
+    assert!(!dir.path().join("team").exists());
 }
