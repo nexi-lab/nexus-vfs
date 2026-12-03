@@ -35,7 +35,9 @@ try {
     New-Item -ItemType Directory -Path $bin,$issuer,$desktop,$published,$inbox | Out-Null
     Set-FixtureAccess @($issuer, '/inheritance:r', '/grant:r', $admins, $system, "${operatorSid}:(OI)(CI)(F)")
     Set-FixtureAccess @($desktop, '/grant:r', "${who}:(OI)(CI)(M)")
-    foreach ($slot in 'attempt.json','destination.pem','ready','done','finished-0','finished-1','finished-2') {
+    $slots = @('destination.pem','ready','done','finished-0','finished-1','finished-2')
+    $slots += 1..29 | ForEach-Object { "attempt-$_.json" }
+    foreach ($slot in $slots) {
         $path = Join-Path $inbox $slot
         New-Item -ItemType File -Path $path | Out-Null
         Set-FixtureAccess @($path, '/grant', "${who}:(WD)")
@@ -54,7 +56,7 @@ try {
     $worker = Start-Process -PassThru -NoNewWindow -FilePath $python -WorkingDirectory $bin -Credential $credential -LoadUserProfile -ArgumentList "-E -s -B `"$entry`" desktop"
     if (-not $worker.WaitForExit(420000) -or $worker.ExitCode -ne 0) { throw 'Desktop enrollment qualification failed.' }
     if (-not $authority.WaitForExit(60000) -or $authority.ExitCode -ne 0) { throw 'Issuer qualification failed.' }
-    Write-Output 'Verified 116 signed Stats from 29 founder-issued bundles in their original desktop paths. Protected issuer restore and rollback preserved the scoped receipt; the 28 unendorsed historical operations remained unknown to the replacement Node.'
+    Write-Output 'Verified 116 signed Stats from 29 founder-issued bundles in their original desktop paths. Each original receipt replayed under its own scoped endorsement after the account transition, protected cold restore, binary rollback and re-upgrade.'
 } finally {
     if ($authority -and -not $authority.HasExited) {
         New-Item -ItemType File -Path (Join-Path $published 'abort') -Force | Out-Null

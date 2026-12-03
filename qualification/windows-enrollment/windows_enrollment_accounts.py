@@ -114,29 +114,31 @@ def issuer():
 
         publish(published / "address", node.address.encode())
         receive(inbox / "finished-0", 1)
+        original_evidence = {i:receive(inbox / f"attempt-{i}.json") for i in range(1,30)}
         source = desktop / "cold-export"
         original = cluster_identity(source)
         cold_copy(source, node.root)
         assert cluster_identity(node.root) == original
         run_stage(1)
         receive(inbox / "ready", 1)
-        raw = receive(inbox / "attempt.json")
-        record = json.loads(raw)
-        assert record["claim"] == claim(1)
-        assert record["ownerNodeIdentity"] == f"nexus://zone/root/node/{old_id}"
-        canonical = record["canonicalWorkspace"].removeprefix("\\\\?\\")
-        assert os.path.normcase(canonical) == os.path.normcase(str(project))
-        assert record["endpoint"] == "https://" + node.address
         ca = ssl.PEM_cert_to_DER_cert((node.data / "tls/ca.pem").read_text())
-        assert record["caCertificateSha256"] == hashlib.sha256(ca).hexdigest()
-        registered = cli([daemon, "--bind-addr", node.address, "auth", "list"], env=node.env)
-        assert ("agent:" + claim(1)["actor"]).encode() in registered.split()
-        output = private / "decision.sig"
-        cli([daemon, "--data-dir", node.data, "endorse-enrollment-handoff",
-             "--approved-reservation-sha256", hashlib.sha256(raw).hexdigest(),
-             "--approved-destination", f"nexus://zone/root/node/{new_id}",
-             "--output", output], receive(inbox / "destination.pem"))
-        publish(published / "decision.sig", output.read_bytes())
+        registered = cli([daemon, "--bind-addr", node.address, "auth", "list"], env=node.env).split()
+        for number in range(1, 30):
+            raw = original_evidence[number]
+            record = json.loads(raw)
+            assert record["claim"] == claim(number)
+            assert record["ownerNodeIdentity"] == f"nexus://zone/root/node/{old_id}"
+            canonical = record["canonicalWorkspace"].removeprefix("\\\\?\\")
+            assert os.path.normcase(canonical) == os.path.normcase(str(project))
+            assert record["endpoint"] == "https://" + node.address
+            assert record["caCertificateSha256"] == hashlib.sha256(ca).hexdigest()
+            assert ("agent:" + claim(number)["actor"]).encode() in registered
+            output = private / f"decision-{number}.sig"
+            cli([daemon, "--data-dir", node.data, "endorse-enrollment-handoff",
+                 "--approved-reservation-sha256", hashlib.sha256(raw).hexdigest(),
+                 "--approved-destination", f"nexus://zone/root/node/{new_id}",
+                 "--output", output], receive(inbox / "destination.pem"))
+            publish(published / f"decision-{number}.sig", output.read_bytes())
         for i in (2, 3):
             receive(inbox / f"finished-{i-1}", 1)
             node.stop()
@@ -221,6 +223,8 @@ def use_desktop(scratch):
     exported = desktop / "cold-export"
     cold_copy(legacy.root, exported)
     assert cluster_identity(exported) == initial_cluster
+    for number, (docs, _) in original_records.items():
+        submit(f"attempt-{number}.json", docs[0])
     submit("finished-0", b"1")
     receive(published / "version-1")
     shutil.rmtree(exported)
@@ -238,9 +242,11 @@ def use_desktop(scratch):
     initialize(active, tools)
     assert invoke(tools, active, 1, "--receipt-only")["outcome"] == "unknown"
     submit("destination.pem", (data / "tls/node.pem").read_bytes())
-    submit("attempt.json", original_records[1][0][0])
     submit("ready", b"1")
-    publish(state / (rows[1]["actor"] + ".handoff.sig"), receive(published / "decision.sig"))
+    for number, row in rows.items():
+        proof = receive(published / f"decision-{number}.sig")
+        publish(state / (row["actor"] + ".handoff.sig"), proof)
+        assert invoke(tools, active, number, "--receipt-only") == row
     assert invoke(tools, active, 1, "--receipt-only") == rows[1]
     current = invoke(tools, active, 30)
     assert current["actor"] == claim(30)["actor"]
@@ -253,13 +259,15 @@ def use_desktop(scratch):
     # The new desktop Node can settle only its own or individually endorsed operations.
     assert invoke(previous, active, 1, "--receipt-only") == rows[1]
     assert invoke(previous, active, 30, "--receipt-only") == current
-    for number in range(2, 30):
-        assert invoke(previous, active, number, "--receipt-only")["outcome"] == "unknown"
+    for number, receipt in rows.items():
+        assert invoke(previous, active, number, "--receipt-only") == receipt
     check(2)
     stat(current)
     submit("finished-2", b"1")
     receive(published / "version-3")
     check(3)
+    for number, receipt in rows.items():
+        assert invoke(tools, active, number, "--receipt-only") == receipt
     stat(current)
     assert invoke(tools, active, 30, "--receipt-only") == current
     assert invoke(tools, active, 1, "--receipt-only") == rows[1]
