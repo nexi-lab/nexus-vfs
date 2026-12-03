@@ -24,6 +24,8 @@ use super::Result;
 mod conditional_metadata;
 mod crl_control;
 pub mod file_versions;
+#[cfg(all(feature = "grpc", has_protos))]
+mod metadata_image;
 mod metadata_rename;
 #[cfg(feature = "grpc")]
 mod mount_projection;
@@ -1233,21 +1235,26 @@ pub use contracts::mount::MountDecl;
 
 #[cfg(all(feature = "grpc", has_protos))]
 fn has_metadata_children_in(txn: &redb::ReadTransaction, table: &str, path: &str) -> Result<bool> {
-    let storage_error = |e: redb::StorageError| super::RaftError::Storage(e.to_string());
     let rows = match txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(table)) {
         Ok(rows) => rows,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
         Err(error) => return Err(super::RaftError::Storage(error.to_string())),
     };
-    let prefix = format!("{}/", path.trim_end_matches('/'));
-    let mut range = rows
-        .range::<&[u8]>(prefix.as_bytes()..)
-        .map_err(storage_error)?;
+    table_has_prefix(&rows, format!("{}/", path.trim_end_matches('/')).as_bytes())
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+fn table_has_prefix(
+    rows: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
+    prefix: &[u8],
+) -> Result<bool> {
+    let storage_error = |e: redb::StorageError| super::RaftError::Storage(e.to_string());
+    let mut range = rows.range::<&[u8]>(prefix..).map_err(storage_error)?;
     Ok(range
         .next()
         .transpose()
         .map_err(storage_error)?
-        .is_some_and(|(key, _)| key.value().starts_with(prefix.as_bytes())))
+        .is_some_and(|(key, _)| key.value().starts_with(prefix)))
 }
 
 impl FullStateMachine {

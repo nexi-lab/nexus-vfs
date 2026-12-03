@@ -216,6 +216,35 @@ impl FileReadView for PublishedView {
 }
 
 impl FilePublisher for ReplicatedFiles {
+    fn rename(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<kernel::abc::object_store::RenameOutcome<FileMetadata>, MetaStoreError> {
+        use kernel::abc::object_store::RenameOutcome;
+        let result = self.submit(Operation::Rename {
+            from: self.0.to_zone_key(from),
+            to: self.0.to_zone_key(to),
+            event: *uuid::Uuid::now_v7().as_bytes(),
+        })?;
+        let CommandResult::Value(raw) = result else {
+            return Err(MetaStoreError::OutcomeUnknown(
+                "rename receipt missing".into(),
+            ));
+        };
+        let result: RenameOutcome<Vec<u8>> = bincode::deserialize(&raw)
+            .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?;
+        Ok(match result {
+            RenameOutcome::Moved(row) => RenameOutcome::Moved(
+                row.as_deref()
+                    .map(|r| self.0.decode_metadata(r))
+                    .transpose()
+                    .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?,
+            ),
+            RenameOutcome::Missing => RenameOutcome::Missing,
+            RenameOutcome::DestinationConflict => RenameOutcome::DestinationConflict,
+        })
+    }
     fn selected(&self) -> Result<bool, MetaStoreError> {
         self.0.selects_file_publication(self.0.node()?.as_ref())
     }
