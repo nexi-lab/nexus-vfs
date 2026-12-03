@@ -18,8 +18,7 @@
 
 use crate::raft::zone_persistence::DeletionRecord;
 use crate::raft::{
-    FullStateMachine, RaftConfig, RaftStorage, ReplicationLog, StateMachine, ZoneConsensus,
-    ZonePersistence,
+    FullStateMachine, RaftConfig, RaftStorage, ReplicationLog, ZoneConsensus, ZonePersistence,
 };
 use crate::transport::{
     NodeAddress, SharedPeerMap, TlsConfig, TransportError, ZoneTasks, ZonesStopped,
@@ -887,18 +886,8 @@ impl ZoneRaftRegistry {
         Ok(count)
     }
 
-    /// Internal: open sled, create ZoneConsensus + driver, spawn transport loop, register zone.
-    ///
-    /// Sync — every operation here is sync-callable: redb open, raft
-    /// storage open, `FullStateMachine::new`, optional snapshot
-    /// rehydration, `ZoneConsensus::new` (no I/O), and
-    /// `runtime_handle.spawn` (submits the future without requiring
-    /// the calling thread to be a runtime worker). Leader election is
-    /// driven by raft-rs's tick loop inside the spawned transport
-    /// task — no external `campaign()` call is needed; raft-rs
-    /// converges on its own (single voter self-elects on the first
-    /// election timeout, multi-voter runs the standard randomized
-    /// MsgVote dance).
+    /// Open both stores, recover the committed state and publish the zone.
+    /// The spawned transport loop drives elections and subsequent replication.
     #[allow(clippy::result_large_err)]
     fn setup_zone(
         &self,
@@ -1048,36 +1037,9 @@ impl ZoneRaftRegistry {
         let raft_storage = RaftStorage::open(persistence.raft_path()).map_err(|e| {
             TransportError::Connection(format!("Failed to open raft storage: {}", e))
         })?;
-        let mut state_machine = FullStateMachine::new(&store).map_err(|e| {
+        let state_machine = FullStateMachine::new(&store).map_err(|e| {
             TransportError::Connection(format!("Failed to create state machine: {}", e))
         })?;
-        // Admission precedes rehydration, which writes the restored image back
-        // to disk. A rejected mode change must preserve the existing store.
-        let replica_reader = raft_storage
-            .replica_control_reader_required()
-            .map_err(|e| TransportError::Connection(format!("Reader admission: {e}")))?;
-        state_machine
-            .validate_storage_reader(config.membership_policy, replica_reader)
-            .map_err(|e| TransportError::Connection(format!("Storage admission: {e}")))?;
-
-        // raft-rs replays the retained log on startup. The application owns
-        // restoration of the snapshot that precedes those entries.
-        if let Some(snapshot) = raft_storage
-            .recovery_snapshot()
-            .map_err(|e| TransportError::Connection(format!("Stored snapshot admission: {e}")))?
-        {
-            state_machine
-                .restore_stored_snapshot(&snapshot, config.membership_policy, replica_reader)
-                .map_err(|e| {
-                    TransportError::Connection(format!("Stored snapshot admission: {e}"))
-                })?;
-            tracing::info!(
-                zone = %zone_id,
-                snapshot_index = snapshot.get_metadata().index,
-                "Restored state machine from stored snapshot",
-            );
-        }
-
         // Create EC replication log (non-witness nodes only)
         let replication_log = if !config.is_witness {
             let log = ReplicationLog::new(&store, config.id).map_err(|e| {

@@ -3654,6 +3654,7 @@ dependencies = [
  "protobuf",
  "protoc-bin-vendored",
  "raft 0.7.0",
+ "raft-proto",
  "rand 0.10.1",
  "rcgen",
  "redb",
