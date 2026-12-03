@@ -9,6 +9,16 @@ use kernel::meta_store::{FileMetadata, MetaStore, DT_LINK, DT_REG, DT_STREAM};
 use nexus_raft::blob_fetcher::BlobFetcher;
 use nexus_raft::zone_meta_store::ZoneMetaStore;
 
+fn scoped_cas(root: &std::path::Path) -> CasLocalBackend {
+    match CasLocalBackend::new_durable(root) {
+        Ok(backend) => backend,
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            CasLocalBackend::new(root, true).unwrap()
+        }
+        Err(error) => panic!("open scoped CAS fixture: {error}"),
+    }
+}
+
 #[test]
 fn default_fetcher_resolves_scoped_files_and_indexed_segments_for_cas_and_pas() {
     let directory = tempfile::tempdir().unwrap();
@@ -32,7 +42,7 @@ fn default_fetcher_resolves_scoped_files_and_indexed_segments_for_cas_and_pas() 
         let label = if cas { "cas" } else { "pas" };
         let content_dir = directory.path().join(label);
         let backend: Arc<dyn ObjectStore> = if cas {
-            Arc::new(CasLocalBackend::new_durable(&content_dir).unwrap())
+            Arc::new(scoped_cas(&content_dir))
         } else {
             Arc::new(PathLocalBackend::new(&content_dir, true).unwrap())
         };
@@ -288,8 +298,7 @@ impl SegmentInstance {
             "/".into(),
             "/".into(),
         ));
-        let backend: Arc<dyn ObjectStore> =
-            Arc::new(CasLocalBackend::new_durable(&directory.join("objects")).unwrap());
+        let backend: Arc<dyn ObjectStore> = Arc::new(scoped_cas(&directory.join("objects")));
         let context = OperationContext::new("system", "agent-alice", true, None, true);
         let content_id = backend
             .write_content(bytes, "", &context, 0)

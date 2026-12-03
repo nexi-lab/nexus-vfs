@@ -9,7 +9,7 @@ use raft::{Error as RaftCoreError, RaftState, Storage, StorageError as RaftStora
 // transaction can read the current HardState before writing the
 // advanced one (needed to preserve `vote` and to compute the
 // `max(current, snapshot)` advancement of `term` / `commit`).
-use redb::ReadableTable;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::storage::{RedbStore, RedbTree};
 
@@ -22,6 +22,7 @@ const TREE_STATE: &str = "raft_state";
 // State keys
 const KEY_HARD_STATE: &[u8] = b"hard_state";
 const KEY_CONF_STATE: &[u8] = b"conf_state";
+const KEY_MEMBERSHIP_ORIGIN: &[u8] = b"membership_origin";
 const KEY_SNAPSHOT: &[u8] = b"snapshot";
 const KEY_FIRST_INDEX: &[u8] = b"first_index";
 /// `(index, term)` of the entry just before the log, written by [`RaftStorage::compact`]:
@@ -111,12 +112,11 @@ impl RaftStorage {
             .get(KEY_SNAPSHOT)?
             .map(|bytes| {
                 protobuf::Message::parse_from_bytes(&bytes)
-                    .map_err(|e| RaftError::Serialization(e.to_string()))
+                    .map_err(|e| RaftError::Serialization(format!("decode stored snapshot: {e}")))
             })
             .transpose()
     }
 
-    #[cfg(all(feature = "grpc", has_protos))]
     pub(super) fn recovery_snapshot(&self) -> Result<Option<Snapshot>> {
         let image = self.stored_snapshot()?;
         let index = image.as_ref().map_or(0, |s| s.get_metadata().index);
@@ -126,19 +126,22 @@ impl RaftStorage {
                 "snapshot index {index} precedes compacted log boundary {boundary}"
             )));
         }
-        if image.is_some() {
-            let commit = self.initial_state_impl()?.hard_state.commit;
-            if index > commit {
-                return Err(RaftError::InvalidState(format!(
-                    "snapshot index {index} exceeds durable commit {commit}"
-                )));
-            }
-            let last = self.last_index_impl()?;
-            if commit > last {
-                return Err(RaftError::InvalidState(format!(
-                    "durable commit {commit} exceeds last retained index {last} after snapshot {index}"
-                )));
-            }
+        let commit = self.initial_state_impl()?.hard_state.commit;
+        if index > commit {
+            return Err(RaftError::InvalidState(format!(
+                "snapshot index {index} exceeds durable commit {commit}"
+            )));
+        }
+        let last = self.last_index_impl()?;
+        if last == u64::MAX {
+            return Err(RaftError::InvalidState(
+                "retained log index is exhausted".into(),
+            ));
+        }
+        if commit > last {
+            return Err(RaftError::InvalidState(format!(
+                "durable commit {commit} exceeds last retained index {last} after snapshot {index}"
+            )));
         }
         Ok(image)
     }
@@ -185,6 +188,35 @@ impl RaftStorage {
         let value = protobuf::Message::write_to_bytes(hs)
             .map_err(|e| RaftError::Serialization(e.to_string()))?;
         self.state.set(KEY_HARD_STATE, &value)?;
+        Ok(())
+    }
+
+    pub(super) fn membership_origin(&self) -> Result<Option<ConfState>> {
+        self.state
+            .get(KEY_MEMBERSHIP_ORIGIN)?
+            .map(|data| {
+                protobuf::Message::parse_from_bytes(&data)
+                    .map_err(|e| RaftError::Serialization(e.to_string()))
+            })
+            .transpose()
+    }
+
+    pub(super) fn remember_membership_origin(&self, state: &ConfState) -> Result<()> {
+        let data = protobuf::Message::write_to_bytes(state)
+            .map_err(|e| RaftError::Serialization(e.to_string()))?;
+        if let Err(existing) =
+            self.state
+                .compare_and_swap(KEY_MEMBERSHIP_ORIGIN, None, Some(&data))?
+        {
+            let previous =
+                protobuf::Message::parse_from_bytes(existing.as_deref().unwrap_or_default())
+                    .map_err(|error| RaftError::Serialization(error.to_string()))?;
+            if !raft_proto::conf_state_eq(state, &previous) {
+                return Err(RaftError::InvalidState(
+                    "original voter configuration changed".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -432,8 +464,52 @@ impl RaftStorage {
         Ok(())
     }
 
-    /// Get entry at the given index.
-    fn get_entry(&self, index: u64) -> Result<Option<Entry>> {
+    /// Visit one contiguous inclusive log range with one read transaction.
+    pub(super) fn visit_entries(
+        &self,
+        first: u64,
+        last: u64,
+        mut visit: impl FnMut(&Entry) -> Result<()>,
+    ) -> Result<()> {
+        if first > last {
+            return Ok(());
+        }
+        let txn = self
+            .entries
+            .raw_db()
+            .begin_read()
+            .map_err(crate::storage::StorageError::from)?;
+        let table = txn
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(TREE_ENTRIES))
+            .map_err(crate::storage::StorageError::from)?;
+        let range = table
+            .range::<&[u8]>(first.to_be_bytes().as_slice()..=last.to_be_bytes().as_slice())
+            .map_err(crate::storage::StorageError::from)?;
+        let end = last
+            .checked_add(1)
+            .ok_or_else(|| RaftError::InvalidState("retained log index is exhausted".into()))?;
+        let mut next = first;
+        for row in range {
+            let (key, value) = row.map_err(crate::storage::StorageError::from)?;
+            let entry: Entry = protobuf::Message::parse_from_bytes(value.value())
+                .map_err(|error| RaftError::Serialization(error.to_string()))?;
+            if entry.index != next || key.value() != entry.index.to_be_bytes() {
+                return Err(RaftError::Storage(format!(
+                    "noncontiguous retained log at {next}"
+                )));
+            }
+            visit(&entry)?;
+            next += 1;
+        }
+        if next != end {
+            return Err(RaftError::Storage(format!(
+                "missing retained log entry {next}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn get_entry(&self, index: u64) -> Result<Option<Entry>> {
         match self.entries.get(&index.to_be_bytes())? {
             Some(bytes) => {
                 let entry: Entry = protobuf::Message::parse_from_bytes(&bytes)

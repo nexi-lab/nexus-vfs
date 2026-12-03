@@ -14,6 +14,82 @@ fn decode_index(bytes: &[u8]) -> Result<u64> {
 }
 
 impl RaftStorage {
+    /// Publish the founding voter, indexed entry and durable commit together.
+    /// Any existing Raft history or explicitly configured seed owns this store.
+    pub(in crate::raft) fn bootstrap_empty_store(&self, id: u64) -> Result<()> {
+        use protobuf::Message as _;
+        use raft::eraftpb::{ConfChange, ConfChangeType, EntryType};
+        let txn = self.state.raw_db().begin_write().map_err(storage_error)?;
+        {
+            let mut state = txn
+                .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(TREE_STATE))
+                .map_err(storage_error)?;
+            let mut entries = txn
+                .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(TREE_ENTRIES))
+                .map_err(storage_error)?;
+            let boundary = state.get(KEY_FIRST_INDEX).map_err(storage_error)?;
+            if reader_format::LogBoundary::decode(boundary.as_ref().map(|v| v.value()))?.index != 1
+                || entries.first().map_err(storage_error)?.is_some()
+            {
+                return Ok(());
+            }
+            drop(boundary);
+            for key in [
+                KEY_HARD_STATE,
+                KEY_CONF_STATE,
+                KEY_SNAPSHOT,
+                KEY_MEMBERSHIP_ORIGIN,
+            ] {
+                if state.get(key).map_err(storage_error)?.is_some() {
+                    return Ok(());
+                }
+            }
+            let membership = ConfState {
+                voters: vec![id],
+                ..Default::default()
+            };
+            let change = ConfChange {
+                node_id: id,
+                change_type: ConfChangeType::AddNode,
+                ..Default::default()
+            };
+            let entry = Entry {
+                index: 1,
+                term: 1,
+                entry_type: EntryType::EntryConfChange,
+                data: change.write_to_bytes().map_err(storage_error)?.into(),
+                ..Default::default()
+            };
+            let hard = HardState {
+                term: 1,
+                commit: 1,
+                ..Default::default()
+            };
+            entries
+                .insert(
+                    1u64.to_be_bytes().as_slice(),
+                    entry.write_to_bytes().map_err(storage_error)?.as_slice(),
+                )
+                .map_err(storage_error)?;
+            state
+                .insert(
+                    KEY_CONF_STATE,
+                    membership
+                        .write_to_bytes()
+                        .map_err(storage_error)?
+                        .as_slice(),
+                )
+                .map_err(storage_error)?;
+            state
+                .insert(
+                    KEY_HARD_STATE,
+                    hard.write_to_bytes().map_err(storage_error)?.as_slice(),
+                )
+                .map_err(storage_error)?;
+        }
+        txn.commit().map_err(storage_error)
+    }
+
     pub(super) fn replace_suffix(&self, entries: &[Entry]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());

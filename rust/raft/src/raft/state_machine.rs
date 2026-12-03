@@ -360,6 +360,16 @@ pub enum Command {
 }
 
 impl Command {
+    pub(super) fn is_lock_command(&self) -> bool {
+        matches!(
+            self,
+            Command::AcquireLock { .. }
+                | Command::ReleaseLock { .. }
+                | Command::ForceReleaseLock { .. }
+                | Command::ExtendLock { .. }
+        )
+    }
+
     /// Ordinary commands that replace, remove or reinterpret a metadata image.
     pub(super) fn ordinary_metadata_key(&self) -> Option<&str> {
         match self {
@@ -498,6 +508,28 @@ pub trait StateMachine: Send + Sync {
             return Ok(());
         }
         self.validate_snapshot_reader(&image.data, policy, replica_reader)
+    }
+
+    /// Recover the snapshot cut before consuming its committed suffix. Full replicas
+    /// also read the baseline member records from that same admitted image.
+    #[cfg(feature = "consensus")]
+    fn recover_snapshot(
+        &mut self,
+        image: &raft::eraftpb::Snapshot,
+        policy: super::MembershipPolicy,
+        replica_reader: bool,
+    ) -> Result<HashMap<u64, Vec<u8>>> {
+        self.validate_raft_snapshot(image, policy, replica_reader)?;
+        if self.last_applied_index() < image.get_metadata().index {
+            self.restore_snapshot(&image.data)?;
+        }
+        Ok(HashMap::new())
+    }
+
+    /// Reconcile member records with the admitted snapshot and committed log.
+    #[cfg(feature = "consensus")]
+    fn recover_member_addresses(&mut self, _values: HashMap<u64, Vec<u8>>) -> Result<()> {
+        Ok(())
     }
 
     /// Admission shared by EC origin, ingress and state-machine apply.
@@ -2546,16 +2578,6 @@ impl FullStateMachine {
             }
         }
     }
-
-    fn is_lock_command(command: &Command) -> bool {
-        matches!(
-            command,
-            Command::AcquireLock { .. }
-                | Command::ReleaseLock { .. }
-                | Command::ForceReleaseLock { .. }
-                | Command::ExtendLock { .. }
-        )
-    }
 }
 
 impl StateMachine for FullStateMachine {
@@ -2589,6 +2611,78 @@ impl StateMachine for FullStateMachine {
         replica_reader: bool,
     ) -> Result<()> {
         self.admit_raft_snapshot(image, policy, replica_reader)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "consensus")]
+    fn recover_snapshot(
+        &mut self,
+        image: &raft::eraftpb::Snapshot,
+        policy: super::MembershipPolicy,
+        replica_reader: bool,
+    ) -> Result<HashMap<u64, Vec<u8>>> {
+        let snapshot = self.admit_raft_snapshot(image, policy, replica_reader)?;
+        if self.file_format_enabled()?
+            && snapshot.file_versions.is_empty()
+            && snapshot.last_applied >= self.last_applied_index()
+        {
+            return Err(super::RaftError::InvalidState(
+                "stored snapshot drops the committed file format".into(),
+            ));
+        }
+        let records = snapshot
+            .control_state
+            .iter()
+            .filter_map(|(key, value)| {
+                let (ns, key) = key.split_once('\0')?;
+                if ns != super::member_address::NAMESPACE {
+                    return None;
+                }
+                let id = super::member_address::node_id(key)?;
+                Some((id, value.clone()))
+            })
+            .collect();
+        if self.last_applied_index() < snapshot.last_applied {
+            self.replace_snapshot(snapshot)?;
+        } else {
+            *self.advisory.lock() = snapshot.advisory;
+        }
+        Ok(records)
+    }
+
+    #[cfg(feature = "consensus")]
+    fn recover_member_addresses(&mut self, mut values: HashMap<u64, Vec<u8>>) -> Result<()> {
+        let prefix = control_key(super::member_address::NAMESPACE, "");
+        let mut changes = None;
+        self.control_state
+            .for_each_prefix(&prefix, |key, existing| {
+                let id = std::str::from_utf8(&key[prefix.len()..])
+                    .ok()
+                    .and_then(super::member_address::node_id);
+                if let Some(id) = id {
+                    let desired = values.remove(&id);
+                    if desired.as_deref() != Some(existing) {
+                        let batch = changes.get_or_insert_with(|| self.control_state.batch());
+                        match desired {
+                            Some(value) => batch.insert(key, &value),
+                            None => batch.remove(key),
+                        }
+                    }
+                }
+                Ok(true)
+            })?;
+        for (id, value) in values {
+            let key = control_key(
+                super::member_address::NAMESPACE,
+                &super::member_address::key(id),
+            );
+            changes
+                .get_or_insert_with(|| self.control_state.batch())
+                .insert(&key, &value);
+        }
+        if let Some(batch) = changes {
+            batch.apply()?;
+        }
         Ok(())
     }
 
@@ -2780,7 +2874,7 @@ impl StateMachine for FullStateMachine {
         // when `last_applied` has been persisted — the metadata side
         // still uses the guard, but the advisory side needs every
         // committed entry replayed.
-        if Self::is_lock_command(command) {
+        if command.is_lock_command() {
             let result = match command {
                 Command::AcquireLock {
                     path,
@@ -3010,25 +3104,6 @@ impl FullStateMachine {
         }
         self.validate_owned_snapshot_reader(&snapshot, policy, replica_reader)?;
         Ok(snapshot)
-    }
-
-    #[cfg(all(feature = "grpc", has_protos))]
-    pub(super) fn restore_stored_snapshot(
-        &mut self,
-        image: &raft::eraftpb::Snapshot,
-        policy: super::MembershipPolicy,
-        replica_reader: bool,
-    ) -> Result<()> {
-        let snapshot = self.admit_raft_snapshot(image, policy, replica_reader)?;
-        if self.file_format_enabled()?
-            && snapshot.file_versions.is_empty()
-            && snapshot.last_applied >= self.last_applied_index()
-        {
-            return Err(super::RaftError::InvalidState(
-                "stored snapshot drops the committed file format".into(),
-            ));
-        }
-        self.replace_snapshot(snapshot)
     }
 
     #[cfg(all(feature = "grpc", has_protos))]

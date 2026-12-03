@@ -22,6 +22,7 @@ pub mod bitmap;
 pub mod bloom;
 pub mod glob;
 pub mod hash;
+pub mod peer_authority;
 pub mod rebac;
 pub mod search;
 pub mod trigram;

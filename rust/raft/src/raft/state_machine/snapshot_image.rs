@@ -139,7 +139,7 @@ mod tests {
             incoming.mut_metadata().index = index;
             incoming.data = legacy.snapshot().unwrap().into();
             let error = state
-                .restore_stored_snapshot(&incoming, MembershipPolicy::Managed, false)
+                .recover_snapshot(&incoming, MembershipPolicy::Managed, false)
                 .unwrap_err();
             assert!(error
                 .to_string()
@@ -150,7 +150,7 @@ mod tests {
         versioned.mut_metadata().index = 1;
         versioned.data = original.clone().into();
         state
-            .restore_stored_snapshot(&versioned, MembershipPolicy::Managed, false)
+            .recover_snapshot(&versioned, MembershipPolicy::Managed, false)
             .unwrap();
         assert_eq!(state.snapshot().unwrap(), original);
     }
