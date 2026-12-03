@@ -12,19 +12,14 @@ pub(super) fn recover<S: StateMachine>(
     logger: &Logger,
 ) -> Result<u64> {
     let disk = storage.initial_state_impl()?;
-    let commit = disk.hard_state.commit;
+    let persisted_commit = disk.hard_state.commit;
     let applied = state.last_applied_index();
     let snapshot = storage.recovery_snapshot()?;
-    if applied > commit {
-        return Err(RaftError::InvalidState(format!(
-            "application index {applied} exceeds durable commit {commit}"
-        )));
-    }
     let (base, initial, remember_seed) = if let Some(image) = &snapshot {
         let meta = image.get_metadata();
         (meta.index, meta.get_conf_state().clone(), false)
     } else {
-        let (initial, remember) = initial_membership(storage, &disk.conf_state, commit)?;
+        let (initial, remember) = initial_membership(storage, &disk.conf_state, persisted_commit)?;
         (0, initial, remember)
     };
     let project = || {
@@ -41,10 +36,10 @@ pub(super) fn recover<S: StateMachine>(
     let mut projection = project()?;
     // The creator entry point must reject a different local identity before
     // mutating either store. A joining or resuming member can have any role.
-    if !config.skip_bootstrap {
+    if !config.skip_bootstrap || applied > persisted_commit {
         let mut admission = project()?;
-        if base < commit {
-            storage.visit_entries(base + 1, commit, |entry| {
+        if base < persisted_commit {
+            storage.visit_entries(base + 1, persisted_commit, |entry| {
                 match entry.get_entry_type() {
                     EntryType::EntryConfChange if entry.data.is_empty() => {}
                     EntryType::EntryConfChange | EntryType::EntryConfChangeV2 => {
@@ -56,12 +51,16 @@ pub(super) fn recover<S: StateMachine>(
             })?;
         }
         let voters = admission.raft.prs().conf().to_conf_state().voters;
-        if !voters.contains(&config.id) {
+        if !config.skip_bootstrap && !voters.contains(&config.id) {
             return Err(RaftError::Storage(format!(
                 "committed ConfState voters={voters:?} does not contain self id={} — partial wipe or removed member", config.id
             )));
         }
+        if applied > persisted_commit {
+            validate_applied_suffix(storage, &disk.hard_state, &admission, applied)?;
+        }
     }
+    let commit = persisted_commit.max(applied);
     let mut addresses = if let Some(image) = snapshot {
         let records = state.recover_snapshot(
             &image,
@@ -133,7 +132,45 @@ pub(super) fn recover<S: StateMachine>(
     if !conf_state_eq(&disk.conf_state, &recovered) {
         storage.set_conf_state(&recovered)?;
     }
+    if commit > persisted_commit {
+        let mut hard = disk.hard_state;
+        hard.commit = commit;
+        storage.set_hard_state(&hard)?;
+    }
     Ok(commit)
+}
+
+/// Older leaders could apply LightReady after flushing the entries and their
+/// term/vote, without flushing its new commit index. Recover only the already
+/// applied prefix for which this disk independently proves a current-term quorum.
+fn validate_applied_suffix(
+    storage: &RaftStorage,
+    hard: &raft::eraftpb::HardState,
+    membership: &RawNode<MemStorage>,
+    applied: u64,
+) -> Result<()> {
+    let node = membership.raft.id;
+    let tracker = membership.raft.prs();
+    let refused = || {
+        RaftError::InvalidState(format!(
+            "application index {applied} exceeds durable commit {} without a verifiable local quorum. \
+             Recover from a committed zone snapshot",
+            hard.commit
+        ))
+    };
+    if hard.term == 0
+        || hard.vote != node
+        || !tracker.conf().voters().contains(node)
+        || !tracker.has_quorum(&std::iter::once(node).collect())
+    {
+        return Err(refused());
+    }
+    storage.visit_entries(hard.commit + 1, applied, |entry| {
+        if entry.term != hard.term || entry.get_entry_type() != EntryType::EntryNormal {
+            return Err(refused());
+        }
+        Ok(())
+    })
 }
 
 fn initial_membership(

@@ -46,6 +46,9 @@ jobs:
         run: 'cargo --config .github/ci/functional-tests.toml test -p raft@0.1.0 --lib -- zone_runtime:: raft::storage:: raft::replication_log::tests raft::zone_persistence::tests'
       - name: "Database bootstrap: Record I/O lifetime on the native filesystem"
         run: 'cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata -- record_io::'
+      - name: Recover membership without the gRPC transport
+        if: runner.os == 'Linux'
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --no-default-features --features consensus --test test_membership_recovery
       - name: "Database bootstrap: Committed record notifications on the native filesystem"
         run: 'cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata -- record_wakeup::'
       - name: "Database bootstrap: Owned WAL I/O and background retirement on the native filesystem"

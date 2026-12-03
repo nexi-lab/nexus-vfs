@@ -159,6 +159,18 @@ membership when first opened. An older preconfigured store with committed
 membership changes and neither source needs an authoritative snapshot of its
 zone to reopen. Startup reports that condition before serving.
 
+Some earlier leaders applied entries returned by raft-rs after the log flush
+while their stored commit index still pointed to the previous entry. When
+the application is ahead, recovery checks the original voting configuration,
+the persisted vote and the log up to the application index. It can advance
+the commit index through ordinary entries in the local leader's term when
+its disk accounts for a quorum of that configuration. Any later entries
+remain subject to normal Raft commitment. A gap, intervening membership
+change or missing quorum evidence requires an authoritative zone snapshot.
+
+Both networked and consensus-only builds use the same peer authority parser
+when applying or recovering member addresses.
+
 A zone created before the record exists has members in its ConfState without
 records. Each member, a witness included, registers itself the next time the
 zone becomes resident on it, using the recorded addresses it reads and its seed

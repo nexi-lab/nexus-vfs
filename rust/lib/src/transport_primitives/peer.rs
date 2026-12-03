@@ -1,6 +1,7 @@
 //! Peer addressing — hostname parsing and node ID derivation.
 
 use super::error::{Result, TransportError};
+use crate::peer_authority::{parse_peer, PeerAuthority};
 
 /// Derive a deterministic node ID from a hostname.  Witness-only.
 ///
@@ -28,74 +29,7 @@ pub fn hostname_to_node_id(hostname: &str) -> u64 {
     }
 }
 
-fn format_host_port(hostname: &str, port: u16) -> String {
-    let needs_brackets =
-        hostname.contains(':') && !hostname.starts_with('[') && !hostname.ends_with(']');
-    if needs_brackets {
-        format!("[{}]:{}", hostname, port)
-    } else {
-        format!("{}:{}", hostname, port)
-    }
-}
-
-#[allow(clippy::result_large_err)]
-fn parse_host_port(addr: &str, original: &str) -> Result<(String, u16)> {
-    let (hostname, port_str) = if let Some(rest) = addr.strip_prefix('[') {
-        let Some(close_idx) = rest.find(']') else {
-            return Err(TransportError::InvalidAddress(format!(
-                "missing closing ']' in '{}'",
-                original
-            )));
-        };
-        let hostname = &rest[..close_idx];
-        let remainder = &rest[close_idx + 1..];
-        let Some(port_str) = remainder.strip_prefix(':') else {
-            return Err(TransportError::InvalidAddress(format!(
-                "expected ':port' after host in '{}'",
-                original
-            )));
-        };
-        (hostname, port_str)
-    } else {
-        let Some((hostname, port_str)) = addr.rsplit_once(':') else {
-            return Err(TransportError::InvalidAddress(format!(
-                "expected 'host:port', got '{}'",
-                original
-            )));
-        };
-
-        // Require bracketed IPv6 to avoid ambiguous host/port parsing.
-        if hostname.contains(':') {
-            return Err(TransportError::InvalidAddress(format!(
-                "IPv6 addresses must be bracketed: '{}'",
-                original
-            )));
-        }
-        (hostname, port_str)
-    };
-
-    let hostname = hostname.trim();
-    if hostname.is_empty() {
-        return Err(TransportError::InvalidAddress(format!(
-            "host cannot be empty: '{}'",
-            original
-        )));
-    }
-
-    let port: u16 = port_str.parse().map_err(|_| {
-        TransportError::InvalidAddress(format!("invalid port in '{}': '{}'", original, port_str))
-    })?;
-    if port == 0 {
-        return Err(TransportError::InvalidAddress(format!(
-            "port must be 1-65535 in '{}'",
-            original
-        )));
-    }
-
-    Ok((hostname.to_string(), port))
-}
-
-/// Infallible companion to [`parse_host_port`] used by
+/// Lenient field extraction used by
 /// [`PeerAddress::new`] when the caller supplies an already-canonical
 /// endpoint (e.g. from raft `ConfChange` context).  Returns
 /// `(String::new(), 0)` on shapes that don't fit `host:port`, so the
@@ -195,49 +129,14 @@ impl PeerAddress {
 
     #[allow(clippy::result_large_err)]
     fn parse_inner(s: &str, use_tls: bool, allow_id_prefix: bool) -> Result<Self> {
-        let s = s.trim();
-        let addr = s
-            .strip_prefix("http://")
-            .or_else(|| s.strip_prefix("https://"))
-            .unwrap_or(s);
-
-        let (explicit_id, addr) = match addr.find('@') {
-            Some(pos) => {
-                if !allow_id_prefix {
-                    let prefix = &addr[..pos];
-                    let remainder = &addr[pos + 1..];
-                    return Err(TransportError::InvalidAddress(format!(
-                        "peer address '{s}' uses the legacy 'id@host:port' form \
-                         (id='{prefix}'); pass just 'host:port' (e.g. '{remainder}').  \
-                         Peer node_id is opaque + random per boot — the transport \
-                         layer learns it from the first inbound raft message via \
-                         learn_peer_address; carrying an explicit id in the operator-\
-                         facing address book had no protocol purpose."
-                    )));
-                }
-                let id_str = &addr[..pos];
-                let id = id_str.parse::<u64>().map_err(|_| {
-                    TransportError::InvalidAddress(format!(
-                        "invalid node id in '{}': '{}'",
-                        s, id_str
-                    ))
-                })?;
-                if id == 0 {
-                    return Err(TransportError::InvalidAddress(format!(
-                        "node id must be non-zero in '{}'",
-                        s
-                    )));
-                }
-                (Some(id), &addr[pos + 1..])
-            }
-            None => (None, addr),
-        };
-
-        let (hostname, port) = parse_host_port(addr, s)?;
+        let (explicit_id, authority) =
+            parse_peer(s, allow_id_prefix).map_err(TransportError::InvalidAddress)?;
+        let hostname = authority.hostname.to_owned();
+        let port = authority.port;
         let id = explicit_id.unwrap_or_else(|| hostname_to_node_id(&hostname));
 
         let scheme = if use_tls { "https" } else { "http" };
-        let endpoint = format!("{}://{}", scheme, format_host_port(&hostname, port));
+        let endpoint = format!("{scheme}://{authority}");
 
         Ok(Self {
             hostname,
@@ -278,7 +177,11 @@ impl PeerAddress {
                 .trim_start_matches("https://")
                 .to_string()
         } else {
-            format_host_port(&self.hostname, self.port)
+            PeerAuthority {
+                hostname: &self.hostname,
+                port: self.port,
+            }
+            .to_string()
         }
     }
 
