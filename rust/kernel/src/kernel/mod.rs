@@ -2587,10 +2587,6 @@ impl Kernel {
     /// path-addressed mounts. Returns ``None`` on routing failure,
     /// missing metadata, or empty content_id.
     ///
-    /// Public surface (kernel's syscall layer, not MetaStore-shaped) so
-    /// cross-crate callers (federation's ``KernelBlobFetcher``) reach it
-    /// through the same boundary the syscall API uses — no
-    /// ``Arc<dyn MetaStore>`` leak across crates.
     pub fn lookup_content_id(&self, path: &str, zone_id: &str) -> Option<String> {
         let route = self.vfs_router.route(path, zone_id)?;
         self.with_metastore_route(&route, |ms| ms.get(path).ok().flatten())

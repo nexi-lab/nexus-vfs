@@ -55,11 +55,15 @@ impl Kernel {
             .flatten();
 
         let (backend, object) = if let Some(backend) = route.backend.as_ref() {
-            let object = row
+            let object = match row
                 .as_ref()
                 .and_then(|row| row.content_id.as_deref())
                 .filter(|id| !id.is_empty())
-                .unwrap_or(&route.backend_path);
+            {
+                Some(id) => id,
+                None if route.is_cas => return Ok(None),
+                None => &route.backend_path,
+            };
             (backend.clone(), object)
         } else if route.target_zone_id.is_some() {
             let Some(cache) = self.federation_cache_arc() else {

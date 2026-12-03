@@ -37,6 +37,7 @@ lib = { workspace = true, features = ["redb-storage"] }
 
 # Raft consensus (tikv/raft-rs)
 raft = { version = "0.7", default-features = false, features = ["protobuf-codec"], optional = true }
+raft-proto = { version = "0.7", default-features = false, features = ["protobuf-codec"], optional = true }
 protobuf = { version = "2.28", optional = true }  # Required by raft-rs
 slog = { version = "2.8", optional = true }  # Required by raft-rs for logging
 
@@ -110,7 +111,7 @@ async = ["tokio"]
 # Enable Raft consensus (tikv/raft-rs) — EXPERIMENTAL, default OFF.
 # Not used in production. Preserved for future multi-node support.
 # See: docs/rfcs/adr-raft-sled-strategy.md (Decision 2)
-consensus = ["raft", "protobuf", "slog", "async", "rand"]
+consensus = ["raft", "raft-proto", "protobuf", "slog", "async", "rand"]
 
 # Enable gRPC transport (tonic + protobuf) — EXPERIMENTAL, default OFF.
 # Requires `consensus` feature. Not used in production.

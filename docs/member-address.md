@@ -140,18 +140,36 @@ hold a second membership list.
   replayed entry at or below the marker writes nothing twice.
 - `RawNode::apply_conf_change` remains the only membership authority; the record
   is the address effect of the same entry, never a second membership list.
-- The snapshot holds the records and the ConfState of one applied index, and a
-  snapshot install replaces both together. A restarted node rebuilds its routes
-  from the restored state.
-- Routing reads applied state plus transport observations. Nothing outside apply
-  writes the state machine.
+- A snapshot identifies the membership and application at one committed index.
+  On restart the node recovers the snapshot and its committed suffix before
+  exposing membership or routes. It rebuilds member records in log order,
+  including subsequent conditional registrations and removals.
+- Routing reads applied member records and transport observations.
 - Registration only proposes. A witness reads another member's applied records
   and changes nothing locally; a stale read costs at most a repeated put of the
   same value, which applies idempotently.
-- The founder's bootstrap entry is pre-applied and carries no context; the
-  founder's first self-registration commits its record like any other put.
+- Founding commits the local voter, its first log entry and the initial hard
+  state together. The founder registers its address through an ordinary proposal.
 
 ## Migration
+
+A retained founding entry or indexed snapshot establishes the starting
+membership for replay. Explicitly preconfigured stores record their starting
+membership when first opened. An older preconfigured store with committed
+membership changes and neither source needs an authoritative snapshot of its
+zone to reopen. Startup reports that condition before serving.
+
+Some earlier leaders applied entries returned by raft-rs after the log flush
+while their stored commit index still pointed to the previous entry. When
+the application is ahead, recovery checks the original voting configuration,
+the persisted vote and the log up to the application index. It can advance
+the commit index through ordinary entries in the local leader's term when
+its disk accounts for a quorum of that configuration. Any later entries
+remain subject to normal Raft commitment. A gap, intervening membership
+change or missing quorum evidence requires an authoritative zone snapshot.
+
+Both networked and consensus-only builds use the same peer authority parser
+when applying or recovering member addresses.
 
 A zone created before the record exists has members in its ConfState without
 records. Each member, a witness included, registers itself the next time the

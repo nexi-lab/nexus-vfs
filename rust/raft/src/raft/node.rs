@@ -51,8 +51,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use raft::eraftpb::{
-    ConfChange, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType, HardState, Message,
-    Snapshot,
+    ConfChange, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType, Message, Snapshot,
 };
 use raft::{Config, RawNode, Storage};
 use slog::{o, Logger};
@@ -79,6 +78,7 @@ use member_readback::MemberAddressView;
 mod proposal_receipt;
 #[cfg(test)]
 mod proposal_receipt_tests;
+mod recovery;
 use proposal_receipt::{ProposalReceipts, Reply as ProposalReply};
 mod read_index;
 #[cfg(test)]
@@ -717,6 +717,18 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
 // ZoneConsensus (handle) implementation
 // ---------------------------------------------------------------------------
 
+fn configuration_change(entry: &Entry) -> Result<ConfChangeV2> {
+    use protobuf::Message as _;
+    use raft_proto::ConfChangeI;
+    if entry.get_entry_type() == EntryType::EntryConfChangeV2 {
+        return ConfChangeV2::parse_from_bytes(&entry.data)
+            .map_err(|e| RaftError::Serialization(e.to_string()));
+    }
+    let change = ConfChange::parse_from_bytes(&entry.data)
+        .map_err(|e| RaftError::Serialization(e.to_string()))?;
+    Ok(change.into_v2())
+}
+
 impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// Create a new Raft node, returning a (handle, driver) pair.
     ///
@@ -725,174 +737,26 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// loop which will call [`ZoneConsensusDriver::process_messages`] and
     /// [`ZoneConsensusDriver::advance`] sequentially from a single task.
     ///
-    /// If the storage has no existing ConfState (fresh cluster), initializes
-    /// the voter set with this node and all configured peers.
+    /// A fresh founding store starts with its local voter. Existing stores
+    /// recover their committed membership before publishing the handle.
     pub fn new(
         config: RaftConfig,
         storage: RaftStorage,
-        state_machine: S,
+        mut state_machine: S,
         replication_log: Option<Arc<ReplicationLog>>,
     ) -> Result<(Self, ZoneConsensusDriver<S>)> {
-        // Bootstrap: set initial ConfState if this is a fresh cluster
-        let initial_state = storage
-            .initial_state()
-            .map_err(|e| RaftError::Storage(e.to_string()))?;
-
+        let mut raft_config = config.to_raft_config();
+        raft_config
+            .validate()
+            .map_err(|e| RaftError::Config(e.to_string()))?;
         config
             .membership_policy
             .validate_storage(&config, &storage, &state_machine)?;
-
-        if !config.skip_bootstrap {
-            // Bootstrap contract — `create_zone` only.  Under the
-            // opaque-ID contract (see `distributed_coordinator.rs`) the
-            // bootstrap path always creates a 1-voter cluster
-            // consisting of `config.id` only.  Other voters arrive via
-            // ConfChangeV2 AddNode driven by JoinZone — never seeded
-            // from a peer list at boot.  This eliminates the
-            // hostname-deterministic ConfState convergence pattern
-            // that broke wipe-rejoin: with random IDs no two nodes can
-            // independently agree on the same ConfState without a
-            // round-trip, so we don't try.
-            let voters = vec![config.id];
-
-            let needs_bootstrap = if initial_state.conf_state.voters.is_empty() {
-                // Fresh cluster — no ConfState in storage yet.
-                true
-            } else if !initial_state.conf_state.voters.contains(&config.id) {
-                // Persisted ConfState doesn't contain our (random) id.
-                // Under the opaque-ID contract this only happens if the
-                // operator wiped `.node_id` while keeping the redb
-                // files — partial wipe is operator error.  Surface it
-                // loudly rather than silently rebooting as a 1-voter
-                // cluster (which would partition any live federation).
-                return Err(RaftError::Storage(format!(
-                    "persisted ConfState voters={:?} does not contain self id={} — \
-                     partial wipe detected. Either restore .node_id or wipe \
-                     <NEXUS_DATA_DIR> entirely and JoinZone fresh.",
-                    initial_state.conf_state.voters, config.id,
-                )));
-            } else {
-                // Restart with intact ConfState containing self —
-                // authoritative; resume.
-                tracing::info!(
-                    "Restart with persisted ConfState (voters={:?}); preserving membership",
-                    initial_state.conf_state.voters,
-                );
-                false
-            };
-
-            if needs_bootstrap {
-                // Bootstrap: 1-voter ConfState consisting of self only.
-                // Joining nodes (skip_bootstrap=true) skip this branch.
-                //
-                // The bootstrap writes BOTH the runtime ConfState (so
-                // raft-rs can elect at startup — Configuration::new
-                // requires a non-empty voter set) AND a matching
-                // AddNode(self) entry at log index 1 with hard_state
-                // commit advanced to cover it.  These are two views of
-                // the same fact: every ConfState change is also a log
-                // entry.
-                //
-                // Why the log entry matters: a future joiner catches up
-                // via plain AppendEntries replay.  Without an AddNode
-                // entry to apply, the joiner's local ConfState stays
-                // empty through replay; the eventual AddLearnerNode-
-                // for-self entry then applies on top of voters=[] and
-                // raft-rs's Changer::simple rejects with "removed all
-                // voters" (raft-0.7.0 src/confchange/changer.rs:181).
-                // Logging AddNode(self) at bootstrap turns the log
-                // into the full SSOT for ConfState — joiner replay
-                // reconstructs exactly what the leader's authoritative
-                // view holds, no out-of-band seeding required.
-                //
-                // raft-rs's normal leader-init NoOp will land at index
-                // 2 with the post-election term; entry 1 here is
-                // committed before any election runs (term=1, the term
-                // raft-rs's first election will adopt — Configuration
-                // accepts both equal- and lower-term log prefixes when
-                // a candidate steps up).  Apply of entry 1 is
-                // idempotent: AddNode(self) on a ConfState that
-                // already includes self is a no-op via Changer's
-                // membership-set semantics.
-                let cs = ConfState {
-                    voters: voters.clone(),
-                    ..Default::default()
-                };
-                storage.set_conf_state(&cs).map_err(|e| {
-                    RaftError::Storage(format!("failed to set initial ConfState: {e}"))
-                })?;
-
-                // The entry is pre-applied below and never reaches the
-                // state machine, so it carries no address: the founder
-                // registers its member address with an ordinary put, which
-                // every replica applies identically.
-                let cc = ConfChange {
-                    change_type: ConfChangeType::AddNode,
-                    node_id: config.id,
-                    ..Default::default()
-                };
-                let cc_data = protobuf::Message::write_to_bytes(&cc).map_err(|e| {
-                    RaftError::Storage(format!("encode bootstrap AddNode ConfChange: {e}"))
-                })?;
-
-                let bootstrap_entry = Entry {
-                    entry_type: EntryType::EntryConfChange,
-                    term: 1,
-                    index: 1,
-                    data: cc_data.into(),
-                    ..Default::default()
-                };
-
-                storage.append(&[bootstrap_entry]).map_err(|e| {
-                    RaftError::Storage(format!("append bootstrap AddNode entry: {e}"))
-                })?;
-
-                let hs = HardState {
-                    term: 1,
-                    commit: 1,
-                    vote: 0,
-                    ..Default::default()
-                };
-                storage
-                    .set_hard_state(&hs)
-                    .map_err(|e| RaftError::Storage(format!("set bootstrap hard state: {e}")))?;
-
-                tracing::info!(
-                    "Bootstrapped ConfState with voters: {:?}; \
-                     persisted AddNode(self) log entry at index 1, term 1, commit 1",
-                    voters
-                );
-            }
+        if !config.skip_bootstrap && state_machine.last_applied_index() == 0 {
+            storage.bootstrap_empty_store(config.id)?;
         }
-
-        let mut raft_config = config.to_raft_config();
-
-        // If the founder bootstrap wrote AddNode(self) at log index 1
-        // (the `if needs_bootstrap` branch above), mark it pre-applied so
-        // raft-rs's `hup` does not block the first election with "still
-        // pending configuration changes to apply" — see
-        // raft-0.7.0/src/raft.rs:1551.  The bootstrap entry is
-        // semantically already applied: `storage.set_conf_state([self])`
-        // ran before this RawNode is constructed, so the application
-        // state (ConfState) already reflects what the entry says.
-        // `c.applied` on `Raft::new` just calls
-        // `r.commit_apply(c.applied)` which advances `raft_log.applied`
-        // past the bootstrap entry — Aaron-correct, no replay drift.
-        let initial_state_after_bootstrap = storage
-            .initial_state()
-            .map_err(|e| RaftError::Storage(e.to_string()))?;
-        if initial_state_after_bootstrap.hard_state.commit > 0
-            && !initial_state_after_bootstrap.conf_state.voters.is_empty()
-            && initial_state.conf_state.voters.is_empty()
-        {
-            // Fresh-bootstrap case: there was no ConfState before
-            // (initial_state was empty above) AND now there's a
-            // committed log entry (we wrote one).  Mark it applied.
-            raft_config.applied = initial_state_after_bootstrap.hard_state.commit;
-        }
-
-        // Create a discard logger for raft-rs (we use tracing for our own logging)
         let logger = Logger::root(slog::Discard, o!());
+        raft_config.applied = recovery::recover(&config, &storage, &mut state_machine, &logger)?;
 
         // Create the raw node
         let raw_node = RawNode::new(&raft_config, storage, &logger)
@@ -3150,27 +3014,12 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                         let _ = tx.send(Ok(result));
                     }
                 }
-                EntryType::EntryConfChange => {
-                    let cc: ConfChange = protobuf::Message::parse_from_bytes(&entry.data)
-                        .map_err(|e| RaftError::Serialization(e.to_string()))?;
-
-                    // raft-rs contract (RawNode::apply_conf_change): a
-                    // ConfChange may be rejected, in which case
-                    // apply_conf_change must NOT be retried. On rejection
-                    // mark the committed entry applied (Noop) so
-                    // applied_index advances past it — otherwise raft-rs
-                    // re-delivers the same entry every tick, wedging the
-                    // zone in an apply-error loop. The common rejection is
-                    // "removed all voters" on a wipe-rejoined zone.
-                    let cs = match self.raw_node.apply_conf_change(&cc) {
+                EntryType::EntryConfChange | EntryType::EntryConfChangeV2 => {
+                    let change = configuration_change(&entry)?;
+                    let cs = match self.raw_node.apply_conf_change(&change) {
                         Ok(cs) => cs,
                         Err(e) => {
-                            tracing::warn!(
-                                index = entry.index,
-                                peer_node_id = cc.node_id,
-                                error = %e,
-                                "raft.conf_change.rejected — advancing past rejected change",
-                            );
+                            tracing::warn!(index = entry.index, error = %e, "raft.conf_change.rejected");
                             sm.apply(entry.index, &Command::Noop)?;
                             if let Some(reply) = waiting {
                                 reply.fail(RaftError::Raft(e.to_string()));
@@ -3178,122 +3027,30 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                             continue;
                         }
                     };
-
-                    self.raw_node
-                        .mut_store()
-                        .set_conf_state(&cs)
-                        .map_err(|e| RaftError::Storage(e.to_string()))?;
-                    // Membership changed → the stored snapshot must be refreshed
-                    // to include the new/removed member before it is used to
-                    // catch anyone up (see the field docstring).
+                    self.raw_node.mut_store().set_conf_state(&cs)?;
+                    sm.apply_membership(
+                        entry.index,
+                        &super::member_address::transition_effects(&change),
+                    )?;
                     self.membership_changed_since_snapshot = true;
                     self.membership_epoch =
                         self.membership_epoch.and_then(|epoch| epoch.checked_add(1));
-
                     #[cfg(all(feature = "grpc", has_protos))]
                     {
                         self.routes_stale = true;
                     }
-
-                    // Emitted on EVERY node that applies the entry, not only the
-                    // proposer — a membership change is in force where it has been
-                    // applied. The leader returning from `propose_conf_change` says
-                    // the change COMMITTED; it says nothing about whether a new
-                    // voter is counting toward quorum on its own node yet.
-                    //
-                    // `voter_count` carries the part `voters` makes a reader count
-                    // by hand, and it is what distinguishes the two changes a join
-                    // performs: adding a learner leaves the voter count alone,
-                    // promoting one raises it, and only the second moves quorum.
-                    tracing::info!(
-                        index = entry.index,
-                        change_type = ?cc.get_change_type(),
-                        peer_node_id = cc.node_id,
-                        voters = ?cs.voters,
-                        voter_count = cs.voters.len(),
-                        "raft.conf_change.applied",
-                    );
-                    sm.apply_membership(
-                        entry.index,
-                        &super::member_address::conf_change_commands(
-                            &[(cc.get_change_type(), cc.node_id)],
-                            &cc.context,
-                        ),
-                    )?;
-
-                    self.update_cached_status();
-
-                    // Notify waiting JoinZone caller (if any)
-                    if let Some(ProposalReply::Membership(tx)) = waiting {
-                        let _ = tx.send(Ok(cs));
+                    if entry.get_entry_type() == EntryType::EntryConfChange {
+                        let member = &change.changes[0];
+                        tracing::info!(index = entry.index, change_type = ?member.get_change_type(),
+                            peer_node_id = member.node_id, voters = ?cs.voters,
+                            voter_count = cs.voters.len(), "raft.conf_change.applied");
+                    } else {
+                        tracing::info!(index = entry.index, num_changes = change.changes.len(),
+                            voters = ?cs.voters, voter_count = cs.voters.len(), "raft.conf_change.applied");
+                        tracing::info!(index = entry.index, num_changes = change.changes.len(),
+                            voters = ?cs.voters, "raft.conf_change_v2.applied");
                     }
-                }
-                EntryType::EntryConfChangeV2 => {
-                    // An empty V2 is raft-rs's automatic leave of a joint
-                    // configuration; it applies like any other change.
-                    let cc: ConfChangeV2 = protobuf::Message::parse_from_bytes(&entry.data)
-                        .map_err(|e| RaftError::Serialization(e.to_string()))?;
-
-                    // See EntryConfChange above — same raft-rs rejection
-                    // contract.
-                    let cs = match self.raw_node.apply_conf_change(&cc) {
-                        Ok(cs) => cs,
-                        Err(e) => {
-                            tracing::warn!(
-                                index = entry.index,
-                                num_changes = cc.changes.len(),
-                                error = %e,
-                                "raft.conf_change_v2.rejected — advancing past rejected change",
-                            );
-                            sm.apply(entry.index, &Command::Noop)?;
-                            if let Some(reply) = waiting {
-                                reply.fail(RaftError::Raft(e.to_string()));
-                            }
-                            continue;
-                        }
-                    };
-
-                    self.raw_node
-                        .mut_store()
-                        .set_conf_state(&cs)
-                        .map_err(|e| RaftError::Storage(e.to_string()))?;
-                    // Same signal as the V1 arm — see its comment. The V2 arm
-                    // had none, so a joint change applied silently.
-                    tracing::info!(
-                        index = entry.index,
-                        num_changes = cc.changes.len(),
-                        voters = ?cs.voters,
-                        voter_count = cs.voters.len(),
-                        "raft.conf_change.applied",
-                    );
-                    // Membership changed → refresh the stored snapshot (see V1 arm).
-                    self.membership_changed_since_snapshot = true;
-                    self.membership_epoch =
-                        self.membership_epoch.and_then(|epoch| epoch.checked_add(1));
-
-                    #[cfg(all(feature = "grpc", has_protos))]
-                    {
-                        self.routes_stale = true;
-                    }
-
-                    tracing::info!(
-                        index = entry.index,
-                        num_changes = cc.changes.len(),
-                        voters = ?cs.voters,
-                        "raft.conf_change_v2.applied",
-                    );
-                    let changes: Vec<_> = cc
-                        .changes
-                        .iter()
-                        .map(|single| (single.get_change_type(), single.node_id))
-                        .collect();
-                    sm.apply_membership(
-                        entry.index,
-                        &super::member_address::conf_change_commands(&changes, &cc.context),
-                    )?;
-
                     self.update_cached_status();
-
                     if let Some(ProposalReply::Membership(tx)) = waiting {
                         let _ = tx.send(Ok(cs));
                     }
@@ -4082,6 +3839,164 @@ mod tests {
             read_membership(&driver.raw_node),
             driver.raw_node.store().conf_state()
         );
+    }
+
+    async fn storage_after_promotion() -> (TempDir, RaftConfig, u64, ConfState) {
+        let dir = TempDir::new().unwrap();
+        let storage = RaftStorage::open(dir.path()).unwrap();
+        let store = RedbStore::open(dir.path().join("sm")).unwrap();
+        let sm = FullStateMachine::new(&store).unwrap();
+        let config = RaftConfig {
+            id: 1,
+            ..Default::default()
+        };
+        let (handle, mut driver) = ZoneConsensus::new(config, storage, sm, None).unwrap();
+        driver.raw_node.campaign().unwrap();
+        for _ in 0..10 {
+            driver.advance().await.unwrap();
+            if handle.is_leader() {
+                break;
+            }
+        }
+        assert!(handle.is_leader());
+        // Separate learner admission and promotion across the bounded Ready batches on restart.
+        driver.raw_node.propose(Vec::new(), Vec::new()).unwrap();
+        let fence = driver.raw_node.raft.raft_log.last_index();
+        while handle.applied_index() < fence {
+            driver.advance().await.unwrap();
+        }
+
+        let mut add = ConfChange::default();
+        add.set_change_type(ConfChangeType::AddLearnerNode);
+        add.node_id = 2;
+        driver.raw_node.propose_conf_change(vec![], add).unwrap();
+        advance_until_membership(&mut driver, |m| m.learners == [2]).await;
+
+        let historical = driver.raw_node.store().conf_state().unwrap();
+
+        let mut promote = ConfChange::default();
+        promote.set_change_type(ConfChangeType::AddNode);
+        promote.node_id = 2;
+        driver
+            .raw_node
+            .propose_conf_change(vec![], promote)
+            .unwrap();
+        advance_until_membership(&mut driver, |m| m.voters == [1, 2]).await;
+        let promotion = handle.commit_index();
+        assert_eq!(handle.applied_index(), promotion);
+        let config = driver.config().clone();
+        (dir, config, promotion, historical)
+    }
+
+    #[tokio::test]
+    async fn restarting_a_promoted_voter_set_preserves_it_throughout_recovery() {
+        let (dir, config, promotion, _) = storage_after_promotion().await;
+        let storage = RaftStorage::open(dir.path()).unwrap();
+        let store = RedbStore::open(dir.path().join("sm")).unwrap();
+        let sm = FullStateMachine::new(&store).unwrap();
+        assert_eq!(sm.last_applied_index(), promotion);
+        let (handle, mut restarted) = ZoneConsensus::new(config, storage, sm, None).unwrap();
+        // A small delivery budget makes intermediate membership observable between Ready batches.
+        restarted.raw_node.raft.set_max_committed_size_per_ready(1);
+        for _ in 0..=promotion {
+            let mut visible = handle.voters();
+            visible.sort_unstable();
+            let mut durable = restarted.raw_node.store().conf_state().unwrap().voters;
+            durable.sort_unstable();
+            assert_eq!(
+                (visible, durable),
+                (vec![1, 2], vec![1, 2]),
+                "restart regressed public or durable membership"
+            );
+            if !restarted.raw_node.has_ready() {
+                return;
+            }
+            restarted.advance().await.unwrap();
+        }
+        panic!("restart did not finish delivering its committed log");
+    }
+
+    #[tokio::test]
+    async fn restart_recovers_a_legacy_membership_replay_interrupted_after_demotion() {
+        let (dir, config, promotion, historical) = storage_after_promotion().await;
+        let storage = RaftStorage::open(dir.path()).unwrap();
+        // A previous runtime could persist this earlier configuration while redelivering
+        // the AddLearner entry. Its committed log and the application's durable index
+        // already include the subsequent promotion.
+        storage.set_conf_state(&historical).unwrap();
+        drop(storage);
+
+        let storage = RaftStorage::open(dir.path()).unwrap();
+        let store = RedbStore::open(dir.path().join("sm")).unwrap();
+        let sm = FullStateMachine::new(&store).unwrap();
+        assert_eq!(sm.last_applied_index(), promotion);
+        assert_eq!(
+            storage.initial_state().unwrap().hard_state.commit,
+            promotion
+        );
+        let (handle, _driver) = ZoneConsensus::new(config, storage, sm, None).unwrap();
+        let mut voters = handle.voters();
+        voters.sort_unstable();
+        assert_eq!(
+            voters,
+            [1, 2],
+            "opened a configuration older than the committed promotion"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_finishes_the_address_effect_of_a_persisted_joint_transition() {
+        use raft::eraftpb::{ConfChangeSingle, ConfChangeTransition};
+        let (handle, mut driver, dir) = leader_1voter().await;
+        let before = handle.applied_index();
+        let mut change = ConfChangeV2::default();
+        change.set_transition(ConfChangeTransition::Explicit);
+        change.context = b"nexus-2:9000".to_vec().into();
+        let mut peer = ConfChangeSingle::default();
+        peer.set_change_type(ConfChangeType::AddNode);
+        peer.node_id = 2;
+        change.changes.push(peer);
+        driver
+            .raw_node
+            .propose_conf_change(vec![], change.clone())
+            .unwrap();
+
+        // Stop between the durable ConfState and the address transaction for the same entry.
+        let ready = driver.raw_node.ready();
+        let index = ready.entries().last().unwrap().index;
+        driver.raw_node.mut_store().append(ready.entries()).unwrap();
+        if let Some(hard) = ready.hs() {
+            driver.raw_node.mut_store().set_hard_state(hard).unwrap();
+        }
+        let _light = driver.raw_node.advance_append(ready);
+        let hard = driver.raw_node.raft.hard_state();
+        assert_eq!(hard.commit, index);
+        driver.raw_node.mut_store().set_hard_state(&hard).unwrap();
+        let joint = driver.raw_node.apply_conf_change(&change).unwrap();
+        assert_eq!(joint.voters_outgoing, [1]);
+        driver.raw_node.mut_store().set_conf_state(&joint).unwrap();
+        assert_eq!(handle.applied_index(), before);
+        assert!(before < index);
+        let config = driver.config().clone();
+        drop(driver);
+        drop(handle);
+
+        let storage = RaftStorage::open(dir.path()).unwrap();
+        let store = RedbStore::open(dir.path().join("sm")).unwrap();
+        let sm = FullStateMachine::new(&store).unwrap();
+        let (_handle, mut reopened) = ZoneConsensus::new(config, storage, sm, None).unwrap();
+        for _ in 0..=index {
+            if !reopened.raw_node.has_ready() {
+                break;
+            }
+            reopened.advance().await.unwrap();
+        }
+        assert_eq!(
+            applied_member_addresses(&reopened).await,
+            (vec![(2, "nexus-2:9000".to_owned())], index)
+        );
+        let recovered = reopened.raw_node.store().conf_state().unwrap();
+        assert_eq!(recovered.voters_outgoing, joint.voters_outgoing);
     }
 
     async fn applied_member_addresses(
