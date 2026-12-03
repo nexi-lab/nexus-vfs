@@ -4001,14 +4001,38 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn restarting_a_promoted_voter_set_preserves_it_throughout_recovery() {
-        let (handle, mut driver, dir) = leader_1voter().await;
+    async fn storage_after_promotion() -> (TempDir, RaftConfig, u64, ConfState) {
+        let dir = TempDir::new().unwrap();
+        let storage = RaftStorage::open(dir.path()).unwrap();
+        let store = RedbStore::open(dir.path().join("sm")).unwrap();
+        let sm = FullStateMachine::new(&store).unwrap();
+        let config = RaftConfig {
+            id: 1,
+            ..Default::default()
+        };
+        let (handle, mut driver) = ZoneConsensus::new(config, storage, sm, None).unwrap();
+        driver.raw_node.campaign().unwrap();
+        for _ in 0..10 {
+            driver.advance().await.unwrap();
+            if handle.is_leader() {
+                break;
+            }
+        }
+        assert!(handle.is_leader());
+        // Separate learner admission and promotion across the bounded Ready batches on restart.
+        driver.raw_node.propose(Vec::new(), Vec::new()).unwrap();
+        let fence = driver.raw_node.raft.raft_log.last_index();
+        while handle.applied_index() < fence {
+            driver.advance().await.unwrap();
+        }
+
         let mut add = ConfChange::default();
         add.set_change_type(ConfChangeType::AddLearnerNode);
         add.node_id = 2;
         driver.raw_node.propose_conf_change(vec![], add).unwrap();
         advance_until_membership(&mut driver, |m| m.learners == [2]).await;
+
+        let historical = driver.raw_node.store().conf_state().unwrap();
 
         let mut promote = ConfChange::default();
         promote.set_change_type(ConfChangeType::AddNode);
@@ -4021,9 +4045,12 @@ mod tests {
         let promotion = handle.commit_index();
         assert_eq!(handle.applied_index(), promotion);
         let config = driver.config().clone();
-        drop(driver);
-        drop(handle);
+        (dir, config, promotion, historical)
+    }
 
+    #[tokio::test]
+    async fn restarting_a_promoted_voter_set_preserves_it_throughout_recovery() {
+        let (dir, config, promotion, _) = storage_after_promotion().await;
         let storage = RaftStorage::open(dir.path()).unwrap();
         let store = RedbStore::open(dir.path().join("sm")).unwrap();
         let sm = FullStateMachine::new(&store).unwrap();
@@ -4034,20 +4061,47 @@ mod tests {
         for _ in 0..=promotion {
             let mut visible = handle.voters();
             visible.sort_unstable();
-            assert_eq!(
-                visible,
-                [1, 2],
-                "a committed promotion regressed after reopening"
-            );
             let mut durable = restarted.raw_node.store().conf_state().unwrap().voters;
             durable.sort_unstable();
-            assert_eq!(durable, [1, 2], "restart rewrote the durable voter set");
+            assert_eq!(
+                (visible, durable),
+                (vec![1, 2], vec![1, 2]),
+                "restart regressed public or durable membership"
+            );
             if !restarted.raw_node.has_ready() {
                 return;
             }
             restarted.advance().await.unwrap();
         }
         panic!("restart did not finish delivering its committed log");
+    }
+
+    #[tokio::test]
+    async fn restart_recovers_a_legacy_membership_replay_interrupted_after_demotion() {
+        let (dir, config, promotion, historical) = storage_after_promotion().await;
+        let storage = RaftStorage::open(dir.path()).unwrap();
+        // A previous runtime could persist this earlier configuration while redelivering
+        // the AddLearner entry. Its committed log and the application's durable index
+        // already include the subsequent promotion.
+        storage.set_conf_state(&historical).unwrap();
+        drop(storage);
+
+        let storage = RaftStorage::open(dir.path()).unwrap();
+        let store = RedbStore::open(dir.path().join("sm")).unwrap();
+        let sm = FullStateMachine::new(&store).unwrap();
+        assert_eq!(sm.last_applied_index(), promotion);
+        assert_eq!(
+            storage.initial_state().unwrap().hard_state.commit,
+            promotion
+        );
+        let (handle, _driver) = ZoneConsensus::new(config, storage, sm, None).unwrap();
+        let mut voters = handle.voters();
+        voters.sort_unstable();
+        assert_eq!(
+            voters,
+            [1, 2],
+            "opened a configuration older than the committed promotion"
+        );
     }
 
     #[tokio::test]
