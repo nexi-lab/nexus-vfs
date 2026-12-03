@@ -3278,16 +3278,19 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         let is_founder = common.data_dir.join("tls").join("ca-key.pem").exists();
         let zm_cz = zm.clone();
         let self_addr_cz = self_address.clone();
-        let peers_cz = cli_peer_addrs.clone();
         let control_zone = contracts::CONTROL_ZONE_ID.to_string();
         tokio::task::spawn_blocking(move || {
-            let peers: &[NodeAddress] = if is_founder { &[] } else { &peers_cz };
+            let peers = if is_founder {
+                Vec::new()
+            } else {
+                zm_cz.seed_peers()
+            };
             nexus_raft::distributed_coordinator::bootstrap_or_join_zone(
                 zm_cz.as_ref(),
                 &control_zone,
                 node_id,
                 &self_addr_cz,
-                peers,
+                &peers,
                 /* bootstrap_new */ is_founder,
                 /* max_attempts  */
                 (!is_founder).then_some(nexus_raft::distributed_coordinator::BOUNDED_JOIN_ATTEMPTS),
