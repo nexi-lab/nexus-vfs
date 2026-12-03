@@ -464,7 +464,6 @@ impl RaftStorage {
         Ok(())
     }
 
-    /// Get entry at the given index.
     /// Visit one contiguous inclusive log range with one read transaction.
     pub(super) fn visit_entries(
         &self,

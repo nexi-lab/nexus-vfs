@@ -35,25 +35,15 @@ pub(super) fn node_id(key: &str) -> Option<u64> {
 
 /// The canonical bare `host:port` form of `address` (a scheme prefix is
 /// accepted and dropped), or `None` when it is not a dial address. A wildcard
-/// host (`0.0.0.0`, `[::]`) names no machine to dial. A build without the
-/// network transport has no dial addresses.
+/// host (`0.0.0.0`, `[::]`) names no machine to dial.
 #[cfg(feature = "consensus")]
 pub(crate) fn canonical(address: &str) -> Option<String> {
-    #[cfg(feature = "grpc")]
-    {
-        let parsed =
-            lib::transport_primitives::PeerAddress::parse_operator_addr(address, false).ok()?;
-        let wildcard = parsed
-            .hostname
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_unspecified());
-        (!wildcard).then(|| parsed.to_operator_str())
-    }
-    #[cfg(not(feature = "grpc"))]
-    {
-        let _ = address;
-        None
-    }
+    let authority = lib::peer_authority::PeerAuthority::parse(address).ok()?;
+    let wildcard = authority
+        .hostname
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_unspecified());
+    (!wildcard).then(|| authority.to_string())
 }
 
 /// Record `address` for `node_id`, or `None` when `address` is not a dial

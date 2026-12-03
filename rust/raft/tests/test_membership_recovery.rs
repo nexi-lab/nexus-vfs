@@ -1,5 +1,5 @@
 //! Cold startup must recover the membership and the application at the same committed cut.
-#![cfg(all(feature = "grpc", has_protos))]
+#![cfg(feature = "consensus")]
 
 use nexus_raft::{
     raft::{Command, FullStateMachine, RaftConfig, RaftStorage, StateMachine, ZoneConsensus},
@@ -39,6 +39,101 @@ fn address(value: &[u8], if_absent: bool) -> Command {
         key: "2".into(),
         value: value.to_vec(),
         if_absent,
+    }
+}
+
+#[test]
+fn legacy_light_ready_recovers_only_a_provable_applied_prefix() {
+    let single = ConfState {
+        voters: vec![1],
+        learners: vec![2],
+        ..Default::default()
+    };
+    let joint = ConfState {
+        voters: vec![1],
+        voters_outgoing: vec![1, 2],
+        learners_next: vec![2],
+        ..Default::default()
+    };
+    let business = Command::SetMetadata {
+        key: "/acknowledged".into(),
+        value: vec![7],
+    };
+    let entry = normal(2, &business);
+    let old_term = Entry {
+        term: 1,
+        ..entry.clone()
+    };
+    let change = ConfChange {
+        node_id: 2,
+        change_type: ConfChangeType::AddNode,
+        ..Default::default()
+    };
+    let membership = Entry {
+        entry_type: EntryType::EntryConfChange,
+        data: change.write_to_bytes().unwrap().into(),
+        ..entry.clone()
+    };
+    for (conf, vote, suffix, allowed) in [
+        (single.clone(), 1, Some(entry.clone()), true),
+        (joint, 1, Some(entry.clone()), false),
+        (single.clone(), 2, Some(entry), false),
+        (single.clone(), 1, Some(old_term), false),
+        (single.clone(), 1, Some(membership), false),
+        (single, 1, None, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RaftStorage::open(dir.path()).unwrap();
+        let db = RedbStore::open(dir.path().join("sm")).unwrap();
+        let mut app = FullStateMachine::new(&db).unwrap();
+        app.apply(1, &Command::Noop).unwrap();
+        let mut snap = Snapshot {
+            data: app.snapshot().unwrap().into(),
+            ..Default::default()
+        };
+        snap.mut_metadata().index = 1;
+        snap.mut_metadata().term = 1;
+        snap.mut_metadata().set_conf_state(conf);
+        log.apply_snapshot(&snap).unwrap();
+        if let Some(suffix) = suffix {
+            log.append(&[suffix, normal(3, &address(b"uncommitted:9000", false))])
+                .unwrap();
+        }
+        let hard = HardState {
+            term: 2,
+            vote,
+            commit: 1,
+            ..Default::default()
+        };
+        log.set_hard_state(&hard).unwrap();
+        // Even a persisted singleton cache cannot supply the outgoing quorum.
+        log.set_conf_state(&ConfState {
+            voters: vec![1],
+            ..Default::default()
+        })
+        .unwrap();
+        app.apply(2, &business).unwrap();
+        let config = RaftConfig {
+            id: 1,
+            skip_bootstrap: true,
+            ..Default::default()
+        };
+        let opened = ZoneConsensus::new(config, log, app, None);
+        assert_eq!(opened.is_ok(), allowed, "{:?}", opened.as_ref().err());
+        drop(opened);
+        let stored = RaftStorage::open(dir.path())
+            .unwrap()
+            .initial_state_impl()
+            .unwrap();
+        let expected = HardState {
+            commit: if allowed { 2 } else { 1 },
+            ..hard
+        };
+        assert_eq!(stored.hard_state, expected);
+        let app = FullStateMachine::new(&db).unwrap();
+        assert_eq!(app.last_applied_index(), 2);
+        assert_eq!(app.get_metadata("/acknowledged").unwrap(), Some(vec![7]));
+        assert!(app.member_addresses().unwrap().unwrap().is_empty());
     }
 }
 
@@ -118,14 +213,21 @@ async fn snapshot_rebuilds_locks_and_keeps_newer_working_data() {
 
 #[tokio::test]
 async fn committed_member_address_respects_subsequent_registration_and_removal() {
-    for (suffix, expected) in [
-        (vec![], Some("joint:9000")),
-        (vec![address(b"conditional:9000", true)], Some("joint:9000")),
+    for (stored, suffix, expected) in [
+        (true, vec![], Some("joint:9000")),
+        (false, vec![], Some("joint:9000")),
         (
+            false,
+            vec![address(b"conditional:9000", true)],
+            Some("joint:9000"),
+        ),
+        (
+            false,
             vec![address(b"replacement:9000", false)],
             Some("replacement:9000"),
         ),
         (
+            false,
             vec![Command::DeleteControlState {
                 namespace: contracts::constants::CONTROL_NS_MEMBER_ADDRESS.into(),
                 key: "2".into(),
@@ -164,9 +266,13 @@ async fn committed_member_address_respects_subsequent_registration_and_removal()
                 ..Default::default()
             },
         ];
-        // The previous implementation reopened already-joint membership and consumed
-        // its original joint entry as rejected. The application therefore missed its put.
-        app.apply(2, &Command::Noop).unwrap();
+        if stored {
+            app.apply_membership(2, &[address(b"joint:9000", false)])
+                .unwrap();
+        } else {
+            // Replaying the original joint entry against its result used to skip its put.
+            app.apply(2, &Command::Noop).unwrap();
+        }
         for (idx, cmd) in suffix.iter().enumerate() {
             let index = idx as u64 + 3;
             entries.push(normal(index, cmd));
