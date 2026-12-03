@@ -2062,7 +2062,7 @@ impl FullStateMachine {
         txn: &redb::WriteTransaction,
         command: &Command,
     ) -> Result<CommandResult> {
-        if self.obsolete_publication(txn, command)? {
+        if self.requires_file_publisher(txn, command)? {
             return Ok(CommandResult::Error(
                 "this zone requires replicated file publication".into(),
             ));

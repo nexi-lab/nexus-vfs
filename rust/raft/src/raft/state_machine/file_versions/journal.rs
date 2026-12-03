@@ -33,6 +33,14 @@ fn participant(owner: &Id) -> Vec<u8> {
 fn binding(path: &str) -> Vec<u8> {
     [b"journal/path/".as_slice(), path.as_bytes()].concat()
 }
+#[cfg(all(feature = "grpc", has_protos))]
+pub(super) fn tracks_path(rows: &redb::Table<'_, &[u8], &[u8]>, path: &str) -> Result<bool> {
+    Ok(rows
+        .get(binding(path).as_slice())
+        .map_err(failed)?
+        .is_some())
+}
+
 fn entry_key(owner: &Id, index: u64) -> Vec<u8> {
     [b"journal/entry/".as_slice(), owner, &index.to_be_bytes()].concat()
 }

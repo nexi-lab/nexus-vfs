@@ -146,7 +146,7 @@ fn available_id(rows: &redb::Table<'_, &[u8], &[u8]>, stage: u64, index: u64) ->
 }
 
 impl Command {
-    fn replacement_image(&self) -> Option<(&str, &[u8])> {
+    fn namespace_image_change(&self) -> Option<(&str, Option<&[u8]>)> {
         match self {
             Command::SetMetadata { key, value }
             | Command::CasSetMetadata { key, value, .. }
@@ -155,7 +155,8 @@ impl Command {
             | Command::GuardedRecord {
                 mutation: GuardedRecordMutation::ReplaceMetadata { key, value, .. },
                 ..
-            } => Some((key, value)),
+            } => Some((key, Some(value))),
+            Command::DeleteMetadata { key } => Some((key, None)),
             _ => None,
         }
     }
@@ -166,13 +167,13 @@ impl FullStateMachine {
         Ok(self.file_versions.get(ZONE_PUBLICATION)?.is_some())
     }
 
-    pub(super) fn obsolete_publication(
+    pub(super) fn requires_file_publisher(
         &self,
         txn: &redb::WriteTransaction,
         cmd: &Command,
     ) -> Result<bool> {
         let image = cmd
-            .replacement_image()
+            .namespace_image_change()
             .filter(|(key, _)| key.starts_with('/'));
         let changes_address = matches!(cmd, Command::RenameMetadata { is_pas: true, .. })
             || matches!(cmd,Command::AdjustCounter { key, .. } if key.starts_with('/'));
@@ -190,7 +191,7 @@ impl FullStateMachine {
         if changes_address {
             return Ok(true);
         }
-        let (key, value) = image.expect("replacement image selected");
+        let (key, value) = image.expect("metadata image change selected");
         #[cfg(all(feature = "grpc", has_protos))]
         {
             use crate::transport::proto::nexus::core::FileMetadata;
@@ -200,11 +201,12 @@ impl FullStateMachine {
                     .map(|m| m.entry_type == kernel::meta_store::DT_REG as i32)
                     .unwrap_or(true)
             };
-            Ok(regular(value)
+            Ok(value.is_some_and(regular)
                 || self
                     .metadata_in_txn(txn, key)?
                     .as_deref()
-                    .is_some_and(regular))
+                    .is_some_and(regular)
+                || journal::tracks_path(&rows, key)?)
         }
         #[cfg(not(all(feature = "grpc", has_protos)))]
         {
