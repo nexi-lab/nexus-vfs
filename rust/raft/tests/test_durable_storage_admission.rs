@@ -277,6 +277,10 @@ fn reader_floor_fixtures(destination: &Path) {
         let mut snapshot = Snapshot::default();
         snapshot.mut_metadata().index = 3;
         snapshot.mut_metadata().term = 2;
+        let donor = RedbStore::open_temporary().unwrap();
+        let mut full = FullStateMachine::new(&donor).unwrap();
+        full.apply(3, &nexus_raft::raft::Command::Noop).unwrap();
+        snapshot.data = full.snapshot().unwrap().into();
         snapshot.mut_metadata().mut_conf_state().voters = vec![1, 2];
         storage
             .set_conf_state(snapshot.get_metadata().get_conf_state())

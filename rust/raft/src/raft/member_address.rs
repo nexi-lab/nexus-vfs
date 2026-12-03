@@ -20,35 +20,30 @@ pub(crate) fn key(node_id: u64) -> String {
 /// Decode one stored record. Only a canonical non-zero decimal key and a UTF-8
 /// value form a record.
 pub(crate) fn decode(key: &str, value: &[u8]) -> Option<(u64, String)> {
-    let node_id: u64 = key.parse().ok()?;
-    if node_id == 0 || node_id.to_string() != key {
-        return None;
-    }
+    let node_id = node_id(key)?;
     let address = std::str::from_utf8(value).ok()?;
     Some((node_id, address.to_string()))
 }
 
+pub(super) fn node_id(key: &str) -> Option<u64> {
+    let node_id: u64 = key.parse().ok()?;
+    if node_id == 0 || node_id.to_string() != key {
+        return None;
+    }
+    Some(node_id)
+}
+
 /// The canonical bare `host:port` form of `address` (a scheme prefix is
 /// accepted and dropped), or `None` when it is not a dial address. A wildcard
-/// host (`0.0.0.0`, `[::]`) names no machine to dial. A build without the
-/// network transport has no dial addresses.
+/// host (`0.0.0.0`, `[::]`) names no machine to dial.
 #[cfg(feature = "consensus")]
 pub(crate) fn canonical(address: &str) -> Option<String> {
-    #[cfg(feature = "grpc")]
-    {
-        let parsed =
-            lib::transport_primitives::PeerAddress::parse_operator_addr(address, false).ok()?;
-        let wildcard = parsed
-            .hostname
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_unspecified());
-        (!wildcard).then(|| parsed.to_operator_str())
-    }
-    #[cfg(not(feature = "grpc"))]
-    {
-        let _ = address;
-        None
-    }
+    let authority = lib::peer_authority::PeerAuthority::parse(address).ok()?;
+    let wildcard = authority
+        .hostname
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_unspecified());
+    (!wildcard).then(|| authority.to_string())
 }
 
 /// Record `address` for `node_id`, or `None` when `address` is not a dial
@@ -102,6 +97,16 @@ pub(crate) fn conf_change_commands(
         .collect()
 }
 
+#[cfg(feature = "consensus")]
+pub(super) fn transition_effects(change: &raft::eraftpb::ConfChangeV2) -> Vec<Command> {
+    let changes: Vec<_> = change
+        .changes
+        .iter()
+        .map(|c| (c.get_change_type(), c.node_id))
+        .collect();
+    conf_change_commands(&changes, &change.context)
+}
+
 /// Whether `command` writes a member-address record. Such a command changes
 /// state only as a committed Raft entry: the consistency classifier refuses it
 /// on the EC and local write paths, and an applied batch that contains one
@@ -112,6 +117,44 @@ pub(crate) fn is_record_command(command: &Command) -> bool {
         Command::PutControlState { namespace, .. } | Command::DeleteControlState { namespace, .. }
             if namespace == NAMESPACE
     )
+}
+
+#[cfg(feature = "consensus")]
+pub(super) fn record_id(command: &Command) -> Option<u64> {
+    match command {
+        Command::PutControlState { namespace, key, .. }
+        | Command::DeleteControlState { namespace, key }
+            if namespace == NAMESPACE =>
+        {
+            node_id(key)
+        }
+        _ => None,
+    }
+}
+
+/// Replay committed address mutations in log order, including conditional registrations.
+#[cfg(feature = "consensus")]
+pub(super) fn replay_record(
+    records: &mut std::collections::HashMap<u64, Vec<u8>>,
+    command: &Command,
+) {
+    let Some(id) = record_id(command) else { return };
+    match command {
+        Command::PutControlState {
+            value,
+            if_absent: true,
+            ..
+        } => {
+            records.entry(id).or_insert_with(|| value.clone());
+        }
+        Command::PutControlState { value, .. } => {
+            records.insert(id, value.clone());
+        }
+        Command::DeleteControlState { .. } => {
+            records.remove(&id);
+        }
+        _ => unreachable!("member-address mutation"),
+    }
 }
 
 /// The `(node_id, address)` a member-address put records, when its key and

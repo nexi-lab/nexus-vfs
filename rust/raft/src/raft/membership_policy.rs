@@ -6,7 +6,7 @@ use {
     protobuf::Message,
     raft::{
         eraftpb::{ConfChange, ConfChangeType, ConfState, Entry, EntryType},
-        GetEntriesContext, Storage,
+        Storage,
     },
 };
 
@@ -92,54 +92,35 @@ impl MembershipPolicy {
     }
 
     // Admission covers retained entries that can be replayed or committed later.
-    // Bounded batches keep startup memory independent of retained log size.
+    // The reader visits one retained entry at a time.
     fn validate_retained_entries(
         self,
         storage: &RaftStorage,
-        mut next: u64,
+        next: u64,
         last: u64,
         local_id: Option<u64>,
     ) -> Result<()> {
         let replica_reader = storage.replica_control_reader_required()?;
-        let end = last
-            .checked_add(1)
-            .ok_or_else(|| invalid("stored log index is exhausted"))?;
-        while next < end {
-            let entries = storage
-                .entries(
-                    next,
-                    end,
-                    Some(1024 * 1024),
-                    GetEntriesContext::empty(false),
-                )
-                .map_err(|error| invalid(&format!("read stored log: {error}")))?;
-            if entries.is_empty() {
-                return Err(invalid("stored log is incomplete"));
-            }
-            for entry in entries {
-                self.validate_entry_for_reader(&entry, replica_reader)?;
-                match entry.get_entry_type() {
-                    EntryType::EntryNormal => {}
-                    EntryType::EntryConfChange if local_id.is_some() => {
-                        let change =
-                            ConfChange::parse_from_bytes(&entry.data).map_err(|error| {
-                                invalid(&format!("decode stored membership: {error}"))
-                            })?;
-                        if change.get_change_type() != ConfChangeType::AddNode
-                            || local_id != Some(change.node_id)
-                        {
-                            return Err(invalid("stored log changes local membership"));
-                        }
+        storage.visit_entries(next, last, |entry| {
+            self.validate_entry_for_reader(entry, replica_reader)?;
+            match entry.get_entry_type() {
+                EntryType::EntryNormal => {}
+                EntryType::EntryConfChange if local_id.is_some() => {
+                    let change = ConfChange::parse_from_bytes(&entry.data)
+                        .map_err(|error| invalid(&format!("decode stored membership: {error}")))?;
+                    if change.get_change_type() != ConfChangeType::AddNode
+                        || local_id != Some(change.node_id)
+                    {
+                        return Err(invalid("stored log changes local membership"));
                     }
-                    EntryType::EntryConfChangeV2 if local_id.is_some() => {
-                        return Err(invalid("stored log contains a membership transition"));
-                    }
-                    _ => {}
                 }
-                next = entry.index + 1;
+                EntryType::EntryConfChangeV2 if local_id.is_some() => {
+                    return Err(invalid("stored log contains a membership transition"));
+                }
+                _ => {}
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
