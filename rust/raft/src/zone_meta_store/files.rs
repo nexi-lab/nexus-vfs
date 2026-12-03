@@ -45,6 +45,26 @@ impl ReplicatedFiles {
         view.file_body(id, 0, None).map_err(err)
     }
 
+    fn pinned_view(&self) -> Result<Option<PublishedView>, MetaStoreError> {
+        let node = self.0.node()?;
+        let view = bridge_block_on(&self.0.runtime, async {
+            tokio::time::timeout(
+                crate::raft::REPLICA_READ_BUDGET,
+                node.read_linearizable(|state| state.selected_file_view()),
+            )
+            .await
+        })
+        .map_err(|_| super::read_barrier_timeout("file namespace read barrier timed out"))?
+        .map_err(|error| {
+            MetaStoreError::Unavailable(format!("file namespace read barrier: {error}"))
+        })?
+        .map_err(err)?;
+        Ok(view.map(|view| PublishedView {
+            mount: self.0.clone(),
+            view,
+        }))
+    }
+
     fn stage(&self, data: &[u8]) -> Result<u64, MetaStoreError> {
         let mut pages = data.chunks(PAGE);
         let first = pages.next().unwrap_or_default();
@@ -115,25 +135,9 @@ impl FilePublisher for ReplicatedFiles {
     }
 
     fn read_view(&self) -> Result<Option<Arc<dyn FileReadView>>, MetaStoreError> {
-        let node = self.0.node()?;
-        let view = bridge_block_on(&self.0.runtime, async {
-            tokio::time::timeout(
-                crate::raft::REPLICA_READ_BUDGET,
-                node.read_linearizable(|state| state.selected_file_view()),
-            )
-            .await
-        })
-        .map_err(|_| super::read_barrier_timeout("file namespace read barrier timed out"))?
-        .map_err(|error| {
-            MetaStoreError::Unavailable(format!("file namespace read barrier: {error}"))
-        })?
-        .map_err(err)?;
-        Ok(view.map(|view| {
-            Arc::new(PublishedView {
-                mount: self.0.clone(),
-                view,
-            }) as Arc<dyn FileReadView>
-        }))
+        Ok(self
+            .pinned_view()?
+            .map(|view| Arc::new(view) as Arc<dyn FileReadView>))
     }
 
     fn replace(
@@ -147,12 +151,12 @@ impl FilePublisher for ReplicatedFiles {
         let bytes = if offset == 0 {
             input
         } else {
-            let old = self
-                .0
-                .get(&attributes.path)?
+            let view = self.pinned_view()?.ok_or_else(publication_unavailable)?;
+            let old = view
+                .metadata(&attributes.path)?
                 .and_then(|m| m.content_id)
                 .ok_or_else(|| err("partial write requires a published file"))?;
-            merged = self.bytes(&old)?;
+            merged = view.view.file_body(&old, 0, None).map_err(err)?;
             let start = usize::try_from(offset).map_err(err)?;
             let end = start
                 .checked_add(input.len())
