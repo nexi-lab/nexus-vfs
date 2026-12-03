@@ -73,6 +73,8 @@ exit /b %errorlevel%
     $action = New-ScheduledTaskAction -Execute $cmd -Argument ('/d /s /c ""' + $entryCmd + '""') -WorkingDirectory $bin
     $serviceCredential = [pscredential]::new(($env:COMPUTERNAME + '\' + $serviceAccount.Name), $servicePassword)
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    & (Join-Path $env:SystemRoot 'System32\wevtutil.exe') sl 'Microsoft-Windows-TaskScheduler/Operational' /e:true
+    if ($LASTEXITCODE -ne 0) { throw 'Task Scheduler diagnostics unavailable on disposable runner' }
     Register-ScheduledTask -TaskName $founderTask -Action $action -User $serviceCredential.UserName -Password $serviceCredential.GetNetworkCredential().Password -RunLevel Limited -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings | Out-Null
     $taskRegistered = $true
     $env:FIXTURE_FOUNDER_TASK = $founderTask
@@ -85,6 +87,17 @@ exit /b %errorlevel%
     if (-not $authority.WaitForExit(60000) -or $authority.ExitCode -ne 0) { throw 'Issuer qualification failed.' }
     Write-Output 'Verified 116 signed Stats from 29 founder-issued bundles in their original desktop paths. Each original receipt replayed under its own scoped endorsement after the account transition, protected cold restore, binary rollback and re-upgrade.'
 } finally {
+    if ($taskRegistered) {
+        $history = Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-TaskScheduler/Operational';StartTime=(Get-Date).AddMinutes(-12)} -ErrorAction SilentlyContinue
+        foreach ($item in $history) {
+            $xml = [xml]$item.ToXml()
+            $fields = @($xml.Event.EventData.Data)
+            if ($fields | Where-Object { $_.'#text' -eq ('\' + $founderTask) }) {
+                $codes = @($fields | Where-Object {$_.Name -in 'ErrorValue','ResultCode','ErrorCode'} | ForEach-Object { $_.'#text' })
+                Write-Host ('Founder scheduler event {0} result {1}' -f $item.Id, ($codes -join ','))
+            }
+        }
+    }
     if ($authority -and -not $authority.HasExited) {
         New-Item -ItemType File -Path (Join-Path $published 'abort') -Force | Out-Null
         if (-not $authority.WaitForExit(30000)) { $authority.Kill() }
