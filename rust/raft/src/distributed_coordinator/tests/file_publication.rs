@@ -231,6 +231,36 @@ fn preparing_members_preserves_native_reads_until_publication() {
     manager.shutdown();
 }
 
+mod learner_snapshot;
+
+fn member_tls_paths(dir: &Path) -> TlsFiles {
+    TlsFiles {
+        cert_path: dir.join("member.pem"),
+        key_path: dir.join("member.key"),
+        ca_path: dir.join("ca.pem"),
+        ca_key_path: None,
+        join_token_hash: None,
+    }
+}
+
+fn member_credentials(name: &str, disks: &[tempfile::TempDir]) -> Vec<TlsFiles> {
+    let (ca, signer) = generate_zone_ca(name).unwrap();
+    disks
+        .iter()
+        .enumerate()
+        .map(|(i, disk)| {
+            let id = 41 + i as u64;
+            let (cert, key) =
+                generate_node_cert(id, name, &ca, &signer, &[], Some("member")).unwrap();
+            let tls = member_tls_paths(disk.path());
+            std::fs::write(&tls.cert_path, cert).unwrap();
+            std::fs::write(&tls.key_path, key).unwrap();
+            std::fs::write(&tls.ca_path, &ca).unwrap();
+            tls
+        })
+        .collect()
+}
+
 #[test]
 fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     let listeners: Vec<_> = (0..3)
@@ -243,25 +273,17 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     drop(listeners);
     let disks: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let name = "shared-storage";
-    let (ca, signer) = generate_zone_ca(name).unwrap();
+    let credentials = member_credentials(name, &disks);
     let nodes: Vec<_> = disks
         .iter()
         .enumerate()
         .map(|(i, disk)| {
-            let id = 41 + i as u64;
-            let (cert, key) =
-                generate_node_cert(id, name, &ca, &signer, &[], Some("member")).unwrap();
-            let tls = TlsFiles {
-                cert_path: disk.path().join("member.pem"),
-                key_path: disk.path().join("member.key"),
-                ca_path: disk.path().join("ca.pem"),
-                ca_key_path: None,
-                join_token_hash: None,
-            };
-            std::fs::write(&tls.cert_path, cert).unwrap();
-            std::fs::write(&tls.key_path, key).unwrap();
-            std::fs::write(&tls.ca_path, &ca).unwrap();
-            start(id, disk.path(), &addresses[i], Some(tls))
+            start(
+                41 + i as u64,
+                disk.path(),
+                &addresses[i],
+                Some(credentials[i].clone()),
+            )
         })
         .collect();
     let founder = &nodes[0];
