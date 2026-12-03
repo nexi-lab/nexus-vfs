@@ -191,7 +191,7 @@ fn register_cache_invalidator(
             | Command::FileVersion(crate::raft::file_versions::Operation::ImportPage(
                 crate::raft::file_versions::ImportPage { key, .. },
             ))
-            | Command::FileVersion(crate::raft::file_versions::Operation::Unlink { key })
+            | Command::FileVersion(crate::raft::file_versions::Operation::Unlink { key, .. })
             | Command::SetMetadata { key, .. }
             | Command::CasSetMetadata { key, .. }
             | Command::DeleteMetadata { key }

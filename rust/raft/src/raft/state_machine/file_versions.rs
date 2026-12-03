@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub(super) const TABLE: &str = "sm_file_versions";
 pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v1";
 const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v1";
+pub mod journal;
 pub const PAGE: usize = 256 * 1024;
 
 #[cfg(all(feature = "grpc", has_protos))]
@@ -72,6 +73,7 @@ pub enum Operation {
         stage: u64,
         size: u64,
         expected: Option<String>,
+        change: journal::Change,
     },
     ImportPage(ImportPage),
     ActivatePublication([u8; 32]),
@@ -82,7 +84,10 @@ pub enum Operation {
     },
     Unlink {
         key: String,
+        change: journal::Change,
     },
+    OpenParticipant(journal::Id),
+    CommitParticipant(journal::Id),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -269,7 +274,18 @@ impl FullStateMachine {
             _ if !active => return Ok(refuse("replicated file publication is not active")),
             _ => {}
         }
+        let recorder = match op {
+            Operation::Publish { key, change, .. } | Operation::Unlink { key, change } => {
+                match journal::admit(&rows, key, change)? {
+                    Ok(recorder) => recorder,
+                    Err(refused) => return Ok(refused),
+                }
+            }
+            _ => None,
+        };
         match op {
+            Operation::OpenParticipant(owner) => journal::open(&mut rows, owner),
+            Operation::CommitParticipant(owner) => journal::commit(&mut rows, owner),
             Operation::ActivatePublication(digest) => {
                 #[cfg(all(feature = "grpc", has_protos))]
                 {
@@ -334,6 +350,7 @@ impl FullStateMachine {
                 stage,
                 size,
                 expected,
+                ..
             } => {
                 #[cfg(not(all(feature = "grpc", has_protos)))]
                 {
@@ -423,7 +440,6 @@ impl FullStateMachine {
                         }
                         _ => selected.encode_to_vec(),
                     };
-                    drop(rows);
                     self.refresh_tracked_version(txn, key)?;
                     let mut metadata = txn
                         .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
@@ -431,12 +447,15 @@ impl FullStateMachine {
                     metadata
                         .insert(key.as_bytes(), selected.as_slice())
                         .map_err(failed)?;
+                    if let Some(recorder) = recorder {
+                        recorder.record(&mut rows, index, previous.as_deref(), Some(&selected))?;
+                    }
                     Ok(CommandResult::Value(
                         bincode::serialize(&Receipt { previous, selected }).map_err(failed)?,
                     ))
                 }
             }
-            Operation::Unlink { key } => {
+            Operation::Unlink { key, .. } => {
                 #[cfg(all(feature = "grpc", has_protos))]
                 {
                     use crate::transport::proto::nexus::core::FileMetadata;
@@ -454,6 +473,9 @@ impl FullStateMachine {
                         }
                         self.refresh_tracked_version(txn, key)?;
                         metadata.remove(key.as_bytes()).map_err(failed)?;
+                        if let Some(recorder) = recorder {
+                            recorder.record(&mut rows, index, Some(raw), None)?;
+                        }
                     }
                     Ok(CommandResult::Value(
                         bincode::serialize(&previous).map_err(failed)?,
@@ -522,6 +544,14 @@ pub(crate) struct FileView {
 }
 
 impl FileView {
+    pub(crate) fn journal_entries(&self, owner: &journal::Id) -> Result<Vec<journal::Entry>> {
+        let rows = self
+            .txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(&self.table_name))
+            .map_err(failed)?;
+        journal::entries(&rows, owner)
+    }
+
     #[cfg(test)]
     pub(crate) fn objects_and_stages(&self) -> Result<(usize, usize, usize)> {
         let rows = self

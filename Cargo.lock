@@ -3675,6 +3675,7 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "x509-parser",
 ]
 

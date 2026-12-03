@@ -633,7 +633,18 @@ fn mounted_unlink_reports_the_version_removed_after_an_independent_writer() {
             let pending = scope.spawn(|| left.unlink(path, &ctx, false));
             let started = Instant::now();
             while locks.contention_count() == initial {
-                assert!(!pending.is_finished() && started.elapsed() < DEADLINE);
+                if pending.is_finished() {
+                    locks.do_release(held);
+                    let early = pending.join().unwrap().unwrap();
+                    panic!(
+                        "unlink finished before the ordinary write lock: hit={}, content={:?}",
+                        early.hit, early.content_id
+                    );
+                }
+                assert!(
+                    started.elapsed() < DEADLINE,
+                    "unlink never reached the ordinary write lock"
+                );
                 std::thread::yield_now();
             }
             if replace {
@@ -654,5 +665,164 @@ fn mounted_unlink_reports_the_version_removed_after_an_independent_writer() {
         assert!(left.try_stat(path, "root").unwrap().is_none());
         assert!(right.try_stat(alias, "root").unwrap().is_none());
     }
+    manager.shutdown();
+}
+
+#[test]
+fn file_participant_journals_ordinary_mounted_writes_and_deletes_across_aliases() {
+    use crate::prelude::{FullStateMachine, StateMachine};
+    use crate::storage::RedbStore;
+    use crate::transport::proto::nexus::core::FileMetadata as WireMetadata;
+    use crate::zone_meta_store::files::ReplicatedFiles;
+    use kernel::meta_store::FileMetadata;
+    use prost::Message;
+
+    let directory = tempfile::tempdir().unwrap();
+    let manager = start(39, directory.path(), "127.0.0.1:0", None);
+    let group = "files";
+    let zone = manager.create_zone(group).unwrap();
+    assert!(zone.wait_for_leader(DEADLINE));
+    select_empty_zone(&manager, group);
+    let consensus = zone.consensus_node();
+    let apply = |op| {
+        manager
+            .runtime_handle()
+            .block_on(consensus.propose(Command::FileVersion(op)))
+            .unwrap()
+    };
+    for alias in ["/left", "/right"] {
+        manager
+            .mount_subtree("root", alias, group, "/shared", false)
+            .unwrap();
+    }
+    let left = mount_kernel(&manager, "127.0.0.1:0", None);
+    let right = mount_kernel(&manager, "127.0.0.1:0", None);
+    let env = OperationContext::new("owner", "root", true, None, true);
+    let path = "/left/document";
+    let alias = "/right/document";
+    let original = left
+        .write(path, &env, b"original", 0)
+        .unwrap()
+        .content_id
+        .unwrap();
+
+    let file_owner = ReplicatedFiles(Arc::new(ZoneMetaStore::new_with_subtree(
+        consensus.clone(),
+        manager.runtime_handle(),
+        "/left".into(),
+        "/shared".into(),
+    )));
+    let attributes = || FileMetadata {
+        path: path.to_string(),
+        ..Default::default()
+    };
+    let owner = *uuid::Uuid::now_v7().as_bytes();
+    let competitor = *uuid::Uuid::now_v7().as_bytes();
+    for id in [owner, competitor] {
+        assert!(matches!(
+            apply(Operation::OpenParticipant(id)),
+            CommandResult::Success
+        ));
+    }
+    let history = |id| {
+        manager
+            .runtime_handle()
+            .block_on(
+                consensus.read_linearizable(|state| state.selected_file_view().unwrap().unwrap()),
+            )
+            .unwrap()
+            .journal_entries(&id)
+            .unwrap()
+    };
+    assert!(history(owner).is_empty());
+    let mut expected = Vec::new();
+    let record = |data: Option<&[u8]>| data.map(|v| WireMetadata::decode(v).unwrap().content_id);
+    let first = file_owner
+        .replace_file(attributes(), b"explicit", 0, Some(owner))
+        .unwrap();
+    assert_eq!(
+        first.previous.unwrap().content_id.as_deref(),
+        Some(original.as_str())
+    );
+    let first = first.selected.content_id.unwrap();
+    expected.push((Some(original), Some(first.clone())));
+    assert!(file_owner
+        .replace_file(attributes(), b"rival", 0, Some(competitor))
+        .is_err());
+    assert!(file_owner.unlink_file(path, Some(competitor)).is_err());
+    assert!(history(competitor).is_empty());
+    let replacement = right
+        .write(alias, &env, b"through the other mount", 0)
+        .unwrap();
+    assert_eq!(replacement.old_content_id, Some(first.clone()));
+    let replacement = replacement.content_id.unwrap();
+    expected.push((Some(first), Some(replacement.clone())));
+    let unlink = left.unlink(path, &env, false).unwrap();
+    assert!(unlink.hit && unlink.content_id.as_ref() == Some(&replacement));
+    expected.push((Some(replacement), None));
+    assert!(!right.unlink(alias, &env, false).unwrap().hit);
+    assert!(file_owner
+        .replace_file(attributes(), b"rival on absent name", 0, Some(competitor))
+        .is_err());
+    let created = right.write(alias, &env, b"recreated", 0).unwrap();
+    assert!(created.is_new);
+    expected.push((None, created.content_id.clone()));
+    let entries = history(owner);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (record(e.before.as_deref()), record(e.after.as_deref())))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(entries
+        .iter()
+        .all(|e| e.path == "/shared/document"
+            && uuid::Uuid::from_bytes(e.event).get_version_num() == 7));
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| e.event)
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        entries.len()
+    );
+
+    let image = manager
+        .runtime_handle()
+        .block_on(consensus.read_linearizable(|state| state.snapshot().unwrap()))
+        .unwrap();
+    let db = RedbStore::open(directory.path().join("restored.redb")).unwrap();
+    let mut cold = FullStateMachine::new(&db).unwrap();
+    cold.restore_snapshot(&image).unwrap();
+    let view = cold.selected_file_view().unwrap().unwrap();
+    assert_eq!(view.journal_entries(&owner).unwrap(), entries);
+    assert!(view.journal_entries(&competitor).unwrap().is_empty());
+    let selected = created.content_id.unwrap();
+    assert_eq!(view.file_body(&selected, 0, None).unwrap(), b"recreated");
+    drop(view);
+    for _ in 0..2 {
+        assert!(matches!(
+            apply(Operation::CommitParticipant(owner)),
+            CommandResult::Success
+        ));
+    }
+    assert!(matches!(
+        apply(Operation::OpenParticipant(owner)),
+        CommandResult::Error(_)
+    ));
+    assert!(file_owner
+        .replace_file(attributes(), b"late", 0, Some(owner))
+        .is_err());
+    let next = file_owner
+        .replace_file(attributes(), b"next", 0, Some(competitor))
+        .unwrap();
+    assert_eq!(next.previous.unwrap().content_id, Some(selected));
+    assert_eq!(history(owner), entries);
+    assert_eq!(history(competitor).len(), 1);
+    assert_eq!(
+        right.read(alias, &env, 0, 0).unwrap().data.as_deref(),
+        Some(b"next".as_slice())
+    );
     manager.shutdown();
 }
