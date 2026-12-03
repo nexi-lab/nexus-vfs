@@ -1366,7 +1366,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     ///
     /// Returns the oneshot receiver for callers that want to wait for commit
     /// (SC path). EC callers simply drop the receiver.
-    pub(crate) fn submit_to_channel(
+    fn submit_to_channel(
         &self,
         command: &Command,
     ) -> Result<oneshot::Receiver<Result<CommandResult>>> {
@@ -1602,25 +1602,26 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// Commit and local visibility share one 10-second deadline.
     pub async fn propose(&self, command: Command) -> Result<CommandResult> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(PROPOSAL_TIMEOUT_SECS);
-        match self.submit_to_channel(&command) {
-            Ok(rx) => {
-                // Leader path: wait for commit
-                match super::proposal::wait_for_commit(rx, deadline).await {
-                    // The actor may process a leadership change after the handle
-                    // checked its cached role. A definite pre-submit refusal can
-                    // use the normal leader-forwarding path without replaying a
-                    // command that may already have committed.
-                    Err(RaftError::NotLeader { .. }) => {
-                        self.forward_to_leader(command, deadline).await
-                    }
-                    result => result,
-                }
+        match self.propose_as_leader(&command, deadline).await {
+            Err(RaftError::NotLeader { .. }) => self.forward_to_leader(command, deadline).await,
+            result => result,
+        }
+    }
+
+    /// Submit on this node only. A committed replacement at the same log index
+    /// proves the previous attempt never applied, so admission can run again.
+    pub(crate) async fn propose_as_leader(
+        &self,
+        command: &Command,
+        deadline: tokio::time::Instant,
+    ) -> Result<CommandResult> {
+        loop {
+            let receipt = self.submit_to_channel(command)?;
+            match super::proposal::wait_for_commit(receipt, deadline).await {
+                Err(RaftError::ProposalSuperseded { .. })
+                    if tokio::time::Instant::now() < deadline => {}
+                result => return result,
             }
-            Err(RaftError::NotLeader { .. }) => {
-                // Follower: forward to leader if transport is available
-                self.forward_to_leader(command, deadline).await
-            }
-            Err(e) => Err(e),
         }
     }
 
@@ -1727,41 +1728,14 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             .leader_id()
             .ok_or(RaftError::NotLeader { leader_hint: None })?;
 
-        // Leader-is-self path: don't RPC-forward to ourselves.
-        //
-        // Forwarding via gRPC to our own advertised address either
-        // hits a hairpin failure (Tailscale: own public IP
-        // unreachable from self on Windows / macOS) or uselessly
-        // round-trips the proposal across two extra HTTP/2 hops
-        // back to the same process.  The reason we're in
-        // `forward_to_leader` despite being leader is the boot-time
-        // window where `submit_to_channel` ran before
-        // `update_cached_status` reflected post-election state.
-        // That window closes within one driver tick (~10ms), so
-        // bounded local retry of `submit_to_channel` resolves
-        // cleanly without ever leaving the process.
-        //
-        // PROPOSAL_TIMEOUT_SECS aligns this path's bound with the
-        // leader-path timeout above; 20ms backoff is two
-        // tick_intervals so each retry samples fresh raft state.
+        // A current local leader can answer directly. A refusal returns to the
+        // forwarding loop so it can sample the current leader on its next attempt.
         if leader_id == self.config.id {
-            loop {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(RaftError::Timeout(PROPOSAL_TIMEOUT_SECS));
-                }
-                match self.submit_to_channel(command) {
-                    Ok(rx) => {
-                        let result = super::proposal::wait_for_commit(rx, deadline).await?;
-                        return Ok(super::proposal::Committed {
-                            result,
-                            index: Some(self.applied_index()),
-                        });
-                    }
-                    Err(RaftError::NotLeader { .. }) => continue,
-                    Err(e) => return Err(e),
-                }
-            }
+            let result = self.propose_as_leader(command, deadline).await?;
+            return Ok(super::proposal::Committed {
+                result,
+                index: Some(self.applied_index()),
+            });
         }
 
         let leader_addr = {
