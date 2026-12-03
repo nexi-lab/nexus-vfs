@@ -219,6 +219,7 @@ fn founding_request_checks_committed_membership_before_applying_or_bootstrapping
         let log = RaftStorage::open(dir.path()).unwrap();
         let founder = ConfChange {
             node_id: 1,
+            context: b"founder:9000".to_vec().into(),
             change_type: ConfChangeType::AddNode,
             ..Default::default()
         };
@@ -262,6 +263,14 @@ fn founding_request_checks_committed_membership_before_applying_or_bootstrapping
         if permitted {
             let (node, _driver) = opened.unwrap();
             assert_eq!(node.voters(), [1]);
+            assert_eq!(
+                FullStateMachine::new(&db)
+                    .unwrap()
+                    .member_addresses()
+                    .unwrap()
+                    .unwrap(),
+                [(1, "founder:9000".to_owned())]
+            );
             assert_eq!(node.applied_index(), 2);
             assert_eq!(
                 FullStateMachine::new(&db)
@@ -283,4 +292,78 @@ fn founding_request_checks_committed_membership_before_applying_or_bootstrapping
             assert_eq!(log.initial_state_impl().unwrap().hard_state.commit, 2);
         }
     }
+}
+
+#[tokio::test]
+async fn unjournaled_joint_requires_an_authoritative_starting_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = RedbStore::open(dir.path().join("sm")).unwrap();
+    let config = RaftConfig {
+        id: 1,
+        skip_bootstrap: true,
+        ..Default::default()
+    };
+    let log = RaftStorage::open(dir.path()).unwrap();
+    let mut joint = ConfChangeV2::default();
+    joint.set_transition(raft::eraftpb::ConfChangeTransition::Explicit);
+    joint
+        .changes
+        .push(new_conf_change_single(2, ConfChangeType::AddNode));
+    joint.context = b"peer:9000".to_vec().into();
+    let conf = ConfState {
+        voters: vec![1, 2],
+        voters_outgoing: vec![1],
+        ..Default::default()
+    };
+    log.append(&[
+        normal(1, &Command::Noop),
+        Entry {
+            index: 2,
+            term: 2,
+            entry_type: EntryType::EntryConfChangeV2,
+            data: joint.write_to_bytes().unwrap().into(),
+            ..Default::default()
+        },
+    ])
+    .unwrap();
+    log.set_conf_state(&conf).unwrap();
+    log.set_hard_state(&HardState {
+        term: 2,
+        commit: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut local = FullStateMachine::new(&db).unwrap();
+    local.apply(2, &Command::Noop).unwrap();
+    let error = ZoneConsensus::new(config.clone(), log, local, None)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("original voter configuration"));
+    let local = FullStateMachine::new(&db).unwrap();
+    assert_eq!(local.last_applied_index(), 2);
+    assert!(local.member_addresses().unwrap().unwrap().is_empty());
+
+    let donor_db = RedbStore::open_temporary().unwrap();
+    let mut donor = FullStateMachine::new(&donor_db).unwrap();
+    donor
+        .apply_membership(2, &[address(b"peer:9000", false)])
+        .unwrap();
+    let mut image = Snapshot {
+        data: donor.snapshot().unwrap().into(),
+        ..Default::default()
+    };
+    image.mut_metadata().index = 2;
+    image.mut_metadata().term = 2;
+    image.mut_metadata().set_conf_state(conf);
+    let log = RaftStorage::open(dir.path()).unwrap();
+    log.apply_snapshot(&image).unwrap();
+    let (node, _driver) = ZoneConsensus::new(config, log, local, None).unwrap();
+    node.with_state_machine(|app| {
+        assert_eq!(
+            app.member_addresses().unwrap().unwrap(),
+            [(2, "peer:9000".into())]
+        );
+        assert_eq!(app.last_applied_index(), 2);
+    })
+    .await;
 }

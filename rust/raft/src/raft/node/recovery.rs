@@ -122,6 +122,12 @@ pub(super) fn recover<S: StateMachine>(
             Ok(())
         })?;
     }
+    let applied = state.last_applied_index();
+    if applied != commit {
+        return Err(RaftError::InvalidState(format!(
+            "recovered application index {applied} differs from durable commit {commit}"
+        )));
+    }
     state.recover_member_addresses(addresses)?;
     let recovered = projection.raft.prs().conf().to_conf_state();
     if !conf_state_eq(&disk.conf_state, &recovered) {
@@ -150,15 +156,17 @@ fn initial_membership(
     {
         let change = ConfChange::parse_from_bytes(&founder.data)
             .map_err(|e| RaftError::Serialization(e.to_string()))?;
-        if change.node_id != 0
-            && change.get_change_type() == ConfChangeType::AddNode
-            && change.context.is_empty()
-        {
+        if change.node_id != 0 && change.get_change_type() == ConfChangeType::AddNode {
             return Ok((ConfState::default(), false));
         }
     }
     // Without a journaled founder, a history consisting entirely of normal
     // entries proves that the saved configuration is still the original seed.
+    if installed.voters.is_empty() {
+        return Err(RaftError::InvalidState(
+            "committed history has no original voter configuration or indexed snapshot".into(),
+        ));
+    }
     storage.visit_entries(1, commit, |entry| {
         if entry.get_entry_type() != EntryType::EntryNormal
             && !(entry.get_entry_type() == EntryType::EntryConfChange && entry.data.is_empty())
