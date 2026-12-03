@@ -27,11 +27,115 @@ const MOUNT: &str = "/agents";
 const MINT_SECRET: &str = "joiner-restart-probe-secret";
 const BUDGET: Duration = Duration::from_secs(90);
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn declared_learner_projects_only_its_zones_across_restart() {
+    use nexus_raft::identity::{load, persist_peers, persist_zone_intent, IdentityZoneRole};
+    use nexus_raft::transport::{call_discover_zones_rpc, ClientConfig, RaftApiClient};
+    use std::collections::BTreeSet;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fport = free_port();
+    let jport = free_port();
+    let fadv = format!("127.0.0.1:{fport}");
+    let jadv = format!("127.0.0.1:{jport}");
+    let fdata = tmp.path().join("founder-data");
+    let fid = tmp.path().join("founder-id");
+    let jdata = tmp.path().join("learner-data");
+    let jid = tmp.path().join("learner-id");
+    let mut founder = Daemon::spawn(
+        &["--bind-addr", &fadv],
+        &founder_env(
+            fdata.to_str().unwrap(),
+            fid.to_str().unwrap(),
+            &fadv,
+            "/agents=sharedzone,/shared=sharedzone,/elsewhere=other",
+            "sharedzone,other",
+        ),
+    );
+    founder
+        .wait_ready(BUDGET)
+        .await
+        .expect("founder publishes both zones");
+    let topology = |entries: Vec<nexus_raft::transport::DiscoveredZone>| {
+        entries
+            .into_iter()
+            .map(|m| (m.zone_id, m.mount_path, m.target_subtree))
+            .collect::<BTreeSet<_>>()
+    };
+    let published = topology(
+        call_discover_zones_rpc(&format!("http://{fadv}"), None, 5)
+            .await
+            .unwrap(),
+    );
+    assert!(published.iter().any(|(z, _, _)| z == "other"));
+    let expected: BTreeSet<_> = published
+        .into_iter()
+        .filter(|(z, _, _)| z == ZONE)
+        .collect();
+    assert!(expected.contains(&(ZONE.into(), "/agents".into(), "/agents".into())));
+    assert!(expected.contains(&(ZONE.into(), "/shared".into(), "/".into())));
+    let identity = persist_peers(&jid, &load(&jid).unwrap(), std::slice::from_ref(&fadv)).unwrap();
+    persist_zone_intent(&jid, &identity, ZONE, IdentityZoneRole::Learner).unwrap();
+    let path = "/agents/first-boot";
+    let mut f = Vfs::dial_ready(fport, BUDGET).await;
+    f.write_file(path, b"original bytes", "").await.unwrap();
+    for boot in ["initial", "restart"] {
+        let mut joiner = Daemon::spawn(
+            &["--bind-addr", &jadv],
+            &joiner_env(jdata.to_str().unwrap(), jid.to_str().unwrap(), &jadv, &fadv),
+        );
+        joiner
+            .wait_ready(BUDGET)
+            .await
+            .expect("declared learner serves");
+        assert_eq!(
+            topology(
+                call_discover_zones_rpc(&format!("http://{jadv}"), None, 5)
+                    .await
+                    .unwrap()
+            ),
+            expected,
+            "{boot} scoped publications"
+        );
+        assert!(!jdata.join("other/raft/raft.redb").exists());
+        for (zone, joined) in [(ZONE, true), ("other", false)] {
+            let mut authority =
+                RaftApiClient::connect(&format!("http://{fadv}"), ClientConfig::default())
+                    .await
+                    .unwrap()
+                    .with_zone_id(zone.to_owned());
+            let info = authority.get_cluster_info().await.unwrap();
+            let config = info.config.expect("committed membership");
+            assert_eq!(config.voters.len(), 1, "{boot} voters in {zone}");
+            assert_eq!(config.voters[0].id, info.node_id);
+            let learners: Vec<_> = config
+                .learners
+                .iter()
+                .map(|peer| peer.address.as_str())
+                .collect();
+            let expected_address = format!("http://{jadv}");
+            assert_eq!(
+                learners,
+                if joined {
+                    vec![expected_address.as_str()]
+                } else {
+                    vec![]
+                },
+                "{boot} learners in {zone}"
+            );
+        }
+        let mut j = Vfs::dial_ready(jport, BUDGET).await;
+        await_replicated(&mut j, path, "", BUDGET).await;
+        assert_eq!(j.read_file(path, "").await.unwrap(), b"original bytes");
+    }
+}
+
 fn founder_env<'a>(
     data: &'a str,
     id: &'a str,
     adv: &'a str,
     mounts: &'a str,
+    zones: &'a str,
 ) -> Vec<(&'a str, &'a str)> {
     vec![
         ("NEXUS_DATA_DIR", data),
@@ -39,7 +143,7 @@ fn founder_env<'a>(
         ("NEXUS_ADVERTISE_ADDR", adv),
         ("NEXUS_NO_TLS", "true"),
         ("NEXUS_INSECURE_NO_AUTH", "true"),
-        ("NEXUS_CLUSTER_INIT", ZONE),
+        ("NEXUS_CLUSTER_INIT", zones),
         ("NEXUS_CLUSTER_INIT_MOUNTS", mounts),
         ("RUST_LOG", LOG_FILTER),
     ]
@@ -85,7 +189,7 @@ async fn replication_survives_restart(
 
     let mut founder = Daemon::spawn(
         &["--bind-addr", &fadv],
-        &founder_env(&fdata, &fid, &fadv, &mounts),
+        &founder_env(&fdata, &fid, &fadv, &mounts, ZONE),
     );
     founder
         .wait_for_log("Static topology applied", BUDGET)
