@@ -370,11 +370,8 @@ pub fn plan_boot_action(cfg: &BootConfig) -> BootAction {
             peers: cfg.cli_peer_addrs.clone(),
             zones: zones_from_identity,
             as_learner_per_zone,
-            // Mounts are NOT re-installed at boot: DT_MOUNT entries
-            // live in raft state, and the leader's snapshot install
-            // + apply-cb replay re-materializes them on the wiped
-            // joiner.  Carrying an empty mounts map here is the
-            // correct shape.
+            // The local root holds federation mounts. A rejoining daemon
+            // discovers its zones' published paths and subtrees from peers.
             mounts: cfg.federation_mounts.clone(),
         };
     }
@@ -738,7 +735,7 @@ mod tests {
                 );
                 assert!(
                     mounts.is_empty(),
-                    "DT_MOUNT entries replay via raft state, not boot dispatch"
+                    "a joiner discovers published mounts from its peers"
                 );
             }
             other => panic!("expected JoinFederationZones, got {other:?}"),
