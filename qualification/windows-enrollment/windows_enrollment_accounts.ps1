@@ -22,6 +22,9 @@ $inbox = Join-Path $root 'inbox'
 $worker = $null
 $authority = $null
 $account = $null
+$serviceAccount = $null
+$founderTask = "Nexus-qualification-$id"
+$taskRegistered = $false
 try {
     $password = ConvertTo-SecureString ("aA1!" + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
     $account = New-LocalUser -Name $name -Password $password -Description 'Disposable enrollment test'
@@ -52,6 +55,28 @@ try {
     }
     Copy-Item -LiteralPath $Box -Destination (Join-Path $bin 'scode.exe')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows_box.py') -Destination $bin
+    $servicePassword = ConvertTo-SecureString ("aA1!" + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+    $serviceAccount = New-LocalUser -Name ('nxs-' + $id.Substring(0,12)) -Password $servicePassword -Description 'Disposable founder service'
+    $serviceSid = '*' + $serviceAccount.SID.Value
+    Set-FixtureAccess @($root, '/grant', "${serviceSid}:(RX)")
+    Set-FixtureAccess @($bin, '/grant', "${serviceSid}:(OI)(CI)(RX)")
+    Set-FixtureAccess @($issuer, '/grant', "${serviceSid}:(OI)(CI)(M)")
+    $entryCmd = Join-Path $bin 'start-founder.cmd'
+    @"
+@echo off
+set "SCODE_SERVICE_ROOT=$issuer\box-owner"
+if not exist "%SCODE_SERVICE_ROOT%\run\local-box.json" exit /b 42
+"$bin\scode.exe" service daemon
+exit /b %errorlevel%
+"@ | Set-Content -LiteralPath $entryCmd -Encoding ascii
+    $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $action = New-ScheduledTaskAction -Execute $cmd -Argument ('/d /s /c ""' + $entryCmd + '""') -WorkingDirectory $bin
+    $principal = New-ScheduledTaskPrincipal -UserId ($env:COMPUTERNAME + '\' + $serviceAccount.Name) -LogonType S4U -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName $founderTask -Action $action -Principal $principal -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings | Out-Null
+    $taskRegistered = $true
+    $env:FIXTURE_FOUNDER_TASK = $founderTask
+    $env:FIXTURE_FOUNDER_SID = $serviceAccount.SID.Value
     $entry = Join-Path $bin 'windows_enrollment_accounts.py'
     $credential = [pscredential]::new("$env:COMPUTERNAME\$name",$password)
     $authority = Start-Process -PassThru -NoNewWindow -FilePath $python -WorkingDirectory $bin -ArgumentList "-E -s -B `"$entry`" issuer"
@@ -65,6 +90,11 @@ try {
         if (-not $authority.WaitForExit(30000)) { $authority.Kill() }
     }
     if ($worker -and -not $worker.HasExited) { $worker.Kill(); $worker.WaitForExit() }
+    if ($taskRegistered) {
+        Stop-ScheduledTask -TaskName $founderTask
+        Unregister-ScheduledTask -TaskName $founderTask -Confirm:$false
+    }
+    if ($serviceAccount) { Remove-LocalUser -SID $serviceAccount.SID }
     if ($account) { Remove-LocalUser -SID $account.SID }
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

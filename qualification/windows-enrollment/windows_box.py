@@ -60,6 +60,8 @@ class ManagedBox:
             old = json.loads(self.profile.read_bytes())
             assert all(old[k] == v for k,v in declaration.items() if k not in ("binary","binarySha256"))
             config.replace(self.profile)
+        if self.root.parent.name == "issuer":
+            self.start_scheduled()
         row = self.call("setup", "--mode", "shared", "--output-format", "json")
         self.managed = True
         service = row["service"]
@@ -67,6 +69,41 @@ class ManagedBox:
         assert service["binarySha256"] == declaration["binarySha256"]
         check = self.call("setup", "--check", "--output-format", "json")
         assert check["box"]["endpoint"] == node.address
+
+    def start_scheduled(self):
+        scheduler = Path(os.environ["SystemRoot"]) / "System32/schtasks.exe"
+        name = os.environ["FIXTURE_FOUNDER_TASK"]
+        # The preceding stop drains the service lock. The task might still be
+        # retiring its command interpreter, so wait for Task Scheduler as well.
+        powershell = scheduler.parent / "WindowsPowerShell/v1.0/powershell.exe"
+        def ps(script):
+            return subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+                                  env=self.env, capture_output=True, text=True, timeout=80, check=True).stdout.strip()
+        state = ps("$t=(Get-Date).AddSeconds(30); do { $s=(Get-ScheduledTask -TaskName $env:FIXTURE_FOUNDER_TASK).State; if ($s -ne 'Running') {break}; Start-Sleep -Milliseconds 200 } while ((Get-Date) -lt $t); $s")
+        assert state == "Ready", state
+        subprocess.run([scheduler, "/run", "/tn", name], capture_output=True, timeout=30, check=True)
+        ownership = """
+        $t=(Get-Date).AddSeconds(55)
+        do {
+            try {
+                $row=Get-Content -Raw -LiteralPath (Join-Path $env:SCODE_SERVICE_ROOT 'run/service.json') -ErrorAction Stop | ConvertFrom-Json
+                $pids=@([int]$row.supervisor_pid,[int]$row.nexus_pid)
+                $matches=@(foreach ($n in $pids) {
+                    $proc=Get-CimInstance Win32_Process -Filter "ProcessId=$n" -ErrorAction Stop
+                    if ($proc) { (Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid -ErrorAction Stop).Sid }
+                })
+                if ($matches.Count -eq 2 -and $matches[0] -eq $env:FIXTURE_FOUNDER_SID -and $matches[1] -eq $env:FIXTURE_FOUNDER_SID) {
+                    'owned'; exit 0
+                }
+            } catch {}
+            Start-Sleep -Milliseconds 400
+        } while ((Get-Date) -lt $t)
+        $info=Get-ScheduledTaskInfo -TaskName $env:FIXTURE_FOUNDER_TASK
+        Write-Output ('startup result ' + $info.LastTaskResult)
+        """
+        # setup could launch its own owner if the declared service is down.
+        # Establish process ownership before any setup call.
+        assert (outcome := ps(ownership)) == "owned", outcome
 
     def stop(self):
         if self.managed:
