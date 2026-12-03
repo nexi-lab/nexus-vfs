@@ -161,7 +161,12 @@ fn register_cache_invalidator(
         };
         if let Command::RenameMetadata {
             old_key, new_key, ..
-        } = entry.command
+        }
+        | Command::FileVersion(crate::raft::file_versions::Operation::Rename {
+            from: old_key,
+            to: new_key,
+            ..
+        }) = entry.command
         {
             // Moving an ancestor changes every row in the view. Moving a
             // descendant changes only that suffix and its children.
@@ -181,18 +186,11 @@ fn register_cache_invalidator(
             return;
         }
         let zone_key = match entry.command {
-            Command::FileVersion(crate::raft::file_versions::Operation::SetAttributes {
-                key,
-                ..
-            })
-            | Command::FileVersion(crate::raft::file_versions::Operation::Publish {
-                key, ..
-            })
-            | Command::FileVersion(crate::raft::file_versions::Operation::ImportPage(
-                crate::raft::file_versions::ImportPage { key, .. },
-            ))
-            | Command::FileVersion(crate::raft::file_versions::Operation::Unlink { key, .. })
-            | Command::SetMetadata { key, .. }
+            Command::FileVersion(operation) => match operation.metadata_key() {
+                Some(key) => key,
+                None => return,
+            },
+            Command::SetMetadata { key, .. }
             | Command::CasSetMetadata { key, .. }
             | Command::DeleteMetadata { key }
             | Command::WriteVersionedMetadata { key, .. }
@@ -723,11 +721,15 @@ impl MetaStore for ZoneMetaStore {
         }
         let key = self.to_zone_key(&defaults.path);
         defaults.path = key.clone();
-        let op = crate::raft::file_versions::Operation::SetAttributes {
-            key,
-            defaults: kernel_to_proto(&defaults)?,
-            update: update.clone(),
-        };
+        use crate::raft::file_versions::{journal::Change, FileAttributePatch, Operation};
+        let op = Operation::PatchAttributes(
+            FileAttributePatch {
+                key,
+                defaults: kernel_to_proto(&defaults)?,
+                update: update.clone(),
+            },
+            Change::proposed(None),
+        );
         match bridge_block_on(&self.runtime, node.propose(Command::FileVersion(op)))
             .map_err(|e| proposal_error("file attributes", &e))?
         {

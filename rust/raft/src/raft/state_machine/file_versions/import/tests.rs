@@ -4,6 +4,83 @@ use crate::raft::state_machine::{Command, StateMachine};
 use crate::storage::RedbStore;
 
 #[test]
+fn existing_namespace_must_admit_its_children_before_file_activation() {
+    let db = RedbStore::open_temporary().unwrap();
+    let mut state = FullStateMachine::new(&db).unwrap();
+    state.prepare_format_fixture();
+    for (index, path, kind) in [
+        (1, "/prefix", 6),
+        (2, "/prefix/child", 1),
+        (3, "/prefix-other/child", 1),
+    ] {
+        let image = FileMetadata {
+            path: path.into(),
+            entry_type: kind,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert!(matches!(
+            state
+                .apply(
+                    index,
+                    &Command::SetMetadata {
+                        key: path.into(),
+                        value: image
+                    }
+                )
+                .unwrap(),
+            CommandResult::Success
+        ));
+    }
+    let activate = Command::FileVersion(Operation::ActivatePublication(
+        super::super::ImportManifest::default().digest(),
+    ));
+    assert!(matches!(
+        state.apply(4, &activate).unwrap(),
+        CommandResult::Error(_)
+    ));
+    assert!(!state.raft_publication_active().unwrap());
+    assert!(state.get_metadata("/prefix/child").unwrap().is_some());
+    assert!(matches!(
+        state
+            .apply(
+                5,
+                &Command::DeleteMetadata {
+                    key: "/prefix/child".into()
+                }
+            )
+            .unwrap(),
+        CommandResult::Success
+    ));
+    assert!(matches!(
+        state.apply(6, &activate).unwrap(),
+        CommandResult::Success
+    ));
+    assert!(state.get_metadata("/prefix-other/child").unwrap().is_some());
+}
+
+#[test]
+fn original_attribute_command_bytes_keep_their_fields_and_discriminant() {
+    let key = "/entry".to_owned();
+    let defaults = vec![4u8, 5, 6];
+    let update = kernel::abc::meta_store::FileAttributeUpdate {
+        mime_type: Some("text/plain".into()),
+        ..Default::default()
+    };
+    let mut original = 5_u32.to_le_bytes().to_vec();
+    original.extend(bincode::serialize(&(&key, &defaults, &update)).unwrap());
+    let op: Operation = bincode::deserialize(&original).unwrap();
+    assert_eq!(bincode::serialize(&op).unwrap(), original);
+    let Operation::SetAttributes(patch) = op else {
+        panic!("attribute command decoded as a different operation")
+    };
+    assert_eq!(
+        (patch.key, patch.defaults, patch.update),
+        (key, defaults, update)
+    );
+}
+
+#[test]
 fn restore_an_incomplete_import_and_attach_two_source_names_to_one_body() {
     let db = RedbStore::open_temporary().unwrap();
     let mut state = FullStateMachine::new(&db).unwrap();
@@ -299,14 +376,14 @@ fn attributes_follow_committed_content_and_preserve_unknown_source_fields() {
     }
     .encode_to_vec();
     let patch = |mime: &str| {
-        Command::FileVersion(Operation::SetAttributes {
+        Command::FileVersion(Operation::SetAttributes(super::super::FileAttributePatch {
             key: key.into(),
             defaults: defaults.clone(),
             update: FileAttributeUpdate {
                 mime_type: Some(mime.into()),
                 ..Default::default()
             },
-        })
+        }))
     };
     assert!(matches!(
         apply(&mut sm, patch("too-early")),
@@ -410,11 +487,12 @@ fn attributes_follow_committed_content_and_preserve_unknown_source_fields() {
             .unwrap(),
         b"next"
     );
-    let malformed = Command::FileVersion(Operation::SetAttributes {
-        key: "/new".into(),
-        defaults: vec![255],
-        update: FileAttributeUpdate::default(),
-    });
+    let malformed =
+        Command::FileVersion(Operation::SetAttributes(super::super::FileAttributePatch {
+            key: "/new".into(),
+            defaults: vec![255],
+            update: FileAttributeUpdate::default(),
+        }));
     assert!(matches!(
         apply(&mut restored, malformed),
         CommandResult::Error(_)

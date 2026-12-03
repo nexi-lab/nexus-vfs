@@ -14,6 +14,8 @@ mod activation;
 #[cfg(all(feature = "grpc", has_protos))]
 mod attributes;
 #[cfg(all(feature = "grpc", has_protos))]
+mod namespace;
+#[cfg(all(feature = "grpc", has_protos))]
 pub use activation::ImportManifest;
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use activation::ManifestInspection;
@@ -60,6 +62,13 @@ impl Object {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileAttributePatch {
+    pub key: String,
+    pub defaults: Vec<u8>,
+    pub update: kernel::abc::meta_store::FileAttributeUpdate,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Operation {
     Start(Vec<u8>),
     Extend {
@@ -77,11 +86,7 @@ pub enum Operation {
     },
     ImportPage(ImportPage),
     ActivatePublication([u8; 32]),
-    SetAttributes {
-        key: String,
-        defaults: Vec<u8>,
-        update: kernel::abc::meta_store::FileAttributeUpdate,
-    },
+    SetAttributes(FileAttributePatch),
     Unlink {
         key: String,
         change: journal::Change,
@@ -93,6 +98,18 @@ pub enum Operation {
         to: String,
         event: journal::Id,
     },
+    PatchAttributes(FileAttributePatch, journal::Change),
+}
+
+impl Operation {
+    pub(crate) fn metadata_key(&self) -> Option<&str> {
+        match self {
+            Self::SetAttributes(patch) | Self::PatchAttributes(patch, _) => Some(&patch.key),
+            Self::Publish { key, .. } | Self::Unlink { key, .. } => Some(key),
+            Self::ImportPage(page) => Some(&page.key),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -206,12 +223,25 @@ impl FullStateMachine {
                     .map(|m| m.entry_type == kernel::meta_store::DT_REG as i32)
                     .unwrap_or(true)
             };
-            Ok(value.is_some_and(regular)
-                || self
-                    .metadata_in_txn(txn, key)?
-                    .as_deref()
-                    .is_some_and(regular)
-                || journal::tracks_path(&rows, key)?)
+            if let Some(bytes) = value {
+                let Ok(metadata) = FileMetadata::decode(bytes) else {
+                    return Ok(true);
+                };
+                if metadata.entry_type == kernel::meta_store::DT_REG as i32
+                    || !self.can_place_entry(
+                        txn,
+                        key,
+                        namespace::can_have_children(metadata.entry_type),
+                    )?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(self
+                .metadata_in_txn(txn, key)?
+                .as_deref()
+                .is_some_and(regular)
+                || journal::overlaps_binding(&rows, key)?)
         }
         #[cfg(not(all(feature = "grpc", has_protos)))]
         {
@@ -283,7 +313,7 @@ impl FullStateMachine {
         }
         let recorder = match op {
             Operation::Publish { key, change, .. } | Operation::Unlink { key, change } => {
-                match journal::admit(&rows, key, change)? {
+                match journal::admit(&rows, key, Some(change))? {
                     Ok(recorder) => recorder,
                     Err(refused) => return Ok(refused),
                 }
@@ -411,6 +441,11 @@ impl FullStateMachine {
                         return Ok(refuse("version incomplete or already published"));
                     }
                     let previous = self.metadata_in_txn(txn, key)?;
+                    if previous.is_none() && !self.can_place_entry(txn, key, false)? {
+                        return Ok(refuse(
+                            "regular file conflicts with the namespace hierarchy",
+                        ));
+                    }
                     let old = previous
                         .as_deref()
                         .map(FileMetadata::decode)
@@ -518,18 +553,18 @@ impl FullStateMachine {
                     Ok(refuse("no file metadata codec"))
                 }
             }
-            Operation::SetAttributes {
-                key,
-                defaults,
-                update,
-            } => {
+            Operation::SetAttributes(patch) | Operation::PatchAttributes(patch, _) => {
                 #[cfg(all(feature = "grpc", has_protos))]
                 {
-                    self.set_file_attributes_in_txn(txn, &mut rows, index, key, defaults, update)
+                    let change = match op {
+                        Operation::PatchAttributes(_, change) => Some(change),
+                        _ => None,
+                    };
+                    self.set_file_attributes_in_txn(txn, &mut rows, index, patch, change)
                 }
                 #[cfg(not(all(feature = "grpc", has_protos)))]
                 {
-                    let _ = (key, defaults, update);
+                    let _ = patch;
                     Ok(refuse("no file metadata codec"))
                 }
             }

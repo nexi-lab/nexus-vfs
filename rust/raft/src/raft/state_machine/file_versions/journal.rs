@@ -33,12 +33,79 @@ fn participant(owner: &Id) -> Vec<u8> {
 fn binding(path: &str) -> Vec<u8> {
     [b"journal/path/".as_slice(), path.as_bytes()].concat()
 }
+// A namespace mutation intersects the named entry, its ancestors and its descendants.
+fn any_overlapping_owner(
+    rows: &redb::Table<'_, &[u8], &[u8]>,
+    path: &str,
+    mut matches: impl FnMut(Id) -> bool,
+) -> Result<bool> {
+    let mut key = binding(path);
+    let base = key.len() - path.len();
+    for length in std::iter::once(path.len())
+        .chain(path.rmatch_indices('/').map(|(i, _)| i).filter(|i| *i > 0))
+    {
+        if bound_owner(rows, &key[..base + length])?.is_some_and(&mut matches) {
+            return Ok(true);
+        }
+    }
+    if !path.ends_with('/') {
+        key.push(b'/');
+    }
+    for item in rows.range::<&[u8]>(key.as_slice()..).map_err(failed)? {
+        let (name, value) = item.map_err(failed)?;
+        if !name.value().starts_with(&key) {
+            break;
+        }
+        if matches(Id::try_from(value.value()).map_err(failed)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(all(feature = "grpc", has_protos))]
-pub(super) fn tracks_path(rows: &redb::Table<'_, &[u8], &[u8]>, path: &str) -> Result<bool> {
-    Ok(rows
-        .get(binding(path).as_slice())
-        .map_err(failed)?
-        .is_some())
+pub(super) fn overlaps_binding(rows: &redb::Table<'_, &[u8], &[u8]>, path: &str) -> Result<bool> {
+    Ok(has_bindings(rows)? && any_overlapping_owner(rows, path, |_| true)?)
+}
+
+type Admission<T> = std::result::Result<T, CommandResult>;
+
+fn mutation_owner(
+    rows: &redb::Table<'_, &[u8], &[u8]>,
+    paths: &[&str],
+    requested: Option<Id>,
+) -> Result<Admission<Option<Id>>> {
+    let mut owner = requested;
+    if has_bindings(rows)? {
+        for path in paths {
+            let conflict = any_overlapping_owner(rows, path, |id| match owner {
+                Some(active) => active != id,
+                None => {
+                    owner = Some(id);
+                    false
+                }
+            })?;
+            if conflict {
+                return Ok(Err(refuse(
+                    "namespace changes span different active snapshot transactions",
+                )));
+            }
+        }
+    }
+    if let Some(id) = owner {
+        if !rows
+            .get(participant(&id).as_slice())
+            .map_err(failed)?
+            .is_some_and(|r| r.value() == [1])
+        {
+            return Ok(Err(refuse("snapshot participant is not active")));
+        }
+    }
+    Ok(Ok(owner))
+}
+
+fn valid_event(id: &Id) -> bool {
+    id[6] >> 4 == 7 && id[8] >> 6 == 2
 }
 
 fn entry_key(owner: &Id, index: u64, ordinal: u64) -> Vec<u8> {
@@ -75,7 +142,6 @@ pub(super) fn open(rows: &mut redb::Table<'_, &[u8], &[u8]>, owner: &Id) -> Resu
 pub(super) struct Recorder<'a> {
     owner: Id,
     key: Vec<u8>,
-    new_binding: bool,
     path: &'a str,
     event: Id,
 }
@@ -83,32 +149,24 @@ pub(super) struct Recorder<'a> {
 pub(super) fn admit<'a>(
     rows: &redb::Table<'_, &[u8], &[u8]>,
     path: &'a str,
-    change: &Change,
-) -> Result<std::result::Result<Option<Recorder<'a>>, CommandResult>> {
-    let key = binding(path);
-    let current = bound_owner(rows, &key)?;
-    let owner = match (change.transaction, current) {
-        (Some(wanted), Some(active)) if wanted != active => {
-            return Ok(Err(refuse("path already tracked")))
-        }
-        (Some(wanted), _) => wanted,
-        (None, Some(active)) => active,
-        (None, None) => return Ok(Ok(None)),
+    change: Option<&Change>,
+) -> Result<Admission<Option<Recorder<'a>>>> {
+    let owner = match mutation_owner(rows, &[path], change.and_then(|c| c.transaction))? {
+        Ok(Some(owner)) => owner,
+        Ok(None) => return Ok(Ok(None)),
+        Err(refused) => return Ok(Err(refused)),
     };
-    if !rows
-        .get(participant(&owner).as_slice())
-        .map_err(failed)?
-        .is_some_and(|r| r.value() == [1])
-    {
-        return Ok(Err(refuse("snapshot participant is not active")));
-    }
-    if change.event[6] >> 4 != 7 || change.event[8] >> 6 != 2 {
+    let Some(change) = change else {
+        return Ok(Err(refuse(
+            "tracked attribute change requires a snapshot event",
+        )));
+    };
+    if !valid_event(&change.event) {
         return Ok(Err(refuse("invalid snapshot event ID")));
     }
     Ok(Ok(Some(Recorder {
         owner,
-        key,
-        new_binding: current.is_none(),
+        key: binding(path),
         path,
         event: change.event,
     })))
@@ -135,7 +193,7 @@ impl Recorder<'_> {
     ) -> Result<()> {
         #[cfg(all(test, feature = "grpc", has_protos))]
         super::journal_tests::stop_child("after-selection", 71);
-        if self.new_binding {
+        if rows.get(self.key.as_slice()).map_err(failed)?.is_none() {
             rows.insert(self.key.as_slice(), self.owner.as_slice())
                 .map_err(failed)?;
         }
@@ -156,7 +214,6 @@ impl Recorder<'_> {
     }
 }
 
-#[cfg(all(feature = "grpc", has_protos))]
 pub(in crate::raft::state_machine) fn has_bindings(
     rows: &redb::Table<'_, &[u8], &[u8]>,
 ) -> Result<bool> {
@@ -174,39 +231,12 @@ pub(in crate::raft::state_machine) fn record_rename(
     changes: &[super::super::metadata_rename::MovedRow],
 ) -> Result<Option<CommandResult>> {
     use sha2::{Digest, Sha256};
-    let mut owner = None;
-    let mut already_bound = std::collections::HashSet::new();
-    let implicit_roots = (changes.first().is_some_and(|row| row.source != roots[0]))
-        .then_some(roots)
-        .into_iter()
-        .flatten();
-    let changed_paths = changes
-        .iter()
-        .flat_map(|row| [row.source.as_str(), row.target.as_str()]);
-    for path in implicit_roots.chain(changed_paths) {
-        if let Some(id) = bound_owner(rows, &binding(path))? {
-            if owner.is_some_and(|other| other != id) {
-                return Ok(Some(refuse(
-                    "rename spans different active snapshot transactions",
-                )));
-            }
-            owner = Some(id);
-            already_bound.insert(path);
-        }
-    }
-    let Some(owner) = owner else {
-        return Ok(None);
+    let owner = match mutation_owner(rows, &roots, None)? {
+        Ok(Some(owner)) => owner,
+        Ok(None) => return Ok(None),
+        Err(refused) => return Ok(Some(refused)),
     };
-    if !rows
-        .get(participant(&owner).as_slice())
-        .map_err(failed)?
-        .is_some_and(|row| row.value() == [1])
-    {
-        return Err(failed(
-            "rename found a binding without an active participant",
-        ));
-    }
-    if event[6] >> 4 != 7 || event[8] >> 6 != 2 {
+    if !valid_event(event) {
         return Ok(Some(refuse("invalid snapshot event ID")));
     }
     let mut timestamp = [0u8; 8];
@@ -237,7 +267,6 @@ pub(in crate::raft::state_machine) fn record_rename(
         Recorder {
             owner,
             key: binding(path),
-            new_binding: !already_bound.contains(path),
             path,
             event: *id.as_bytes(),
         }
