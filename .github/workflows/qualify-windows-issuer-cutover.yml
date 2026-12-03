@@ -1,0 +1,48 @@
+name: Qualify Windows enrollment across rc.18 and rc.19
+on:
+  push:
+    branches: [qualify/windows-issuer-cutover-20261203]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the test RPC client
+        run: python -m pip install grpcio==1.83.1
+      - name: Download the previous public release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v0.8.29-rc.18 --pattern nexusd-cluster-windows-x86_64.zip --dir previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: nexusd-cluster-windows-x86_64
+          run-id: 47030508253
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Check the packages and run the two-account journey
+        shell: pwsh
+        env:
+          NEXUS_QUALIFICATION_RUNNER: ${{ runner.environment }}
+        run: |
+          $hashes = @{
+            previous = 'de6ff136e8775185e403bd2215c788ff93089a0bd8c45562193ec164abee612b'
+            candidate = '12e5bb5416f0ccc47de9c8ae9a79edc8085c34dc4aa32f946617237e2bc265d0'
+          }
+          foreach ($version in $hashes.Keys) {
+            $package = "$version/nexusd-cluster-windows-x86_64.zip"
+            if ((Get-FileHash $package -Algorithm SHA256).Hash -ne $hashes[$version]) {
+              throw "Checksum mismatch for $version"
+            }
+            Expand-Archive $package -DestinationPath $version
+          }
+          $dir = 'candidate/nexusd-cluster-windows-x86_64'
+          ./qualification/windows-enrollment/windows_enrollment_accounts.ps1 -Daemon "$dir/nexusd-cluster.exe" -Operator "$dir/nexus-agent-enroll.exe" -Previous 'previous/nexusd-cluster-windows-x86_64'
