@@ -142,3 +142,60 @@ async fn an_unavailable_mount_view_does_not_discover_a_file() {
     assert!(handler.read("/shelf/ledger").await.is_err());
     assert_eq!(store.0.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
+
+#[test]
+fn a_peer_looks_up_an_unlisted_name_only_on_a_mounted_filesystem() {
+    use kernel::vfs_router::{BackendRole, MountEntry};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct EmptyFilesystem(AtomicUsize);
+
+    impl ObjectStore for EmptyFilesystem {
+        fn name(&self) -> &str {
+            "empty-filesystem"
+        }
+
+        fn read_content(&self, name: &str, _: &OperationContext) -> Result<Vec<u8>, StorageError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(StorageError::NotFound(name.to_owned()))
+        }
+
+        fn write_content(
+            &self,
+            _: &[u8],
+            _: &str,
+            _: &OperationContext,
+            _: u64,
+        ) -> Result<WriteResult, StorageError> {
+            unreachable!("read-only fixture")
+        }
+    }
+
+    for (role, expected) in [
+        (BackendRole::MountedFilesystem, 1),
+        (BackendRole::ContentStorage, 0),
+    ] {
+        let kernel = Kernel::new();
+        let ctx = OperationContext::new("librarian", "root", true, None, true);
+        let backend = Arc::new(EmptyFilesystem::default());
+        let mut mount = MountEntry::new(Some(backend.clone())).with_target_zone("library");
+        mount.backend_role = role;
+        let router = kernel.vfs_router_arc();
+        router.add("/shelf", "root", mount);
+        router.install_metastore(
+            "/root/shelf",
+            Arc::new(LocalMetaStore::in_memory().unwrap()),
+        );
+
+        assert!(kernel
+            .read_local_path_content("/shelf/unlisted", &ctx)
+            .unwrap()
+            .is_none());
+        assert_eq!(backend.0.load(Ordering::Relaxed), expected);
+        assert!(kernel
+            .read_local_zone_content("library", "/unlisted")
+            .is_err());
+        assert_eq!(backend.0.load(Ordering::Relaxed), 2 * expected);
+    }
+}

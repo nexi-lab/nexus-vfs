@@ -3,16 +3,22 @@
 use crate::core::stream::wal::wal_stream_prefix;
 use crate::federation::ColdSegmentAddress;
 use crate::meta_store::{DT_REG, DT_STREAM};
+use crate::vfs_router::RouteResult;
 
 use super::{Kernel, OperationContext};
 
 const UNAVAILABLE: &str = "zone content is unavailable";
 
+/// Only an explicitly mounted path-addressed filesystem can supply a native name.
+fn exposes_native_names(route: &RouteResult) -> bool {
+    !route.is_cas
+        && route
+            .namespace_backend()
+            .is_some_and(|backend| backend.file_publisher().is_none())
+}
+
 /// A published version binds the directory row and its bytes to one quorum read.
-fn published_file(
-    route: &crate::vfs_router::RouteResult,
-    path: &str,
-) -> Result<Option<Vec<u8>>, String> {
+fn published_file(route: &RouteResult, path: &str) -> Result<Option<Vec<u8>>, String> {
     let Some(view) = super::file_mount::open_read_view(route).map_err(|error| error.to_string())?
     else {
         return Ok(None);
@@ -27,7 +33,9 @@ fn published_file(
         .as_deref()
         .filter(|id| !id.is_empty())
         .ok_or(UNAVAILABLE)?;
-    view.content(object).map(Some).map_err(|_| UNAVAILABLE.to_owned())
+    view.content(object)
+        .map(Some)
+        .map_err(|_| UNAVAILABLE.to_owned())
 }
 
 impl Kernel {
@@ -53,6 +61,10 @@ impl Kernel {
             .transpose()
             .map_err(|error| error.to_string())?
             .flatten();
+
+        if row.is_none() && !exposes_native_names(&route) {
+            return Ok(None);
+        }
 
         let (backend, object) = if let Some(backend) = route.backend.as_ref() {
             let object = match row
@@ -158,16 +170,7 @@ impl Kernel {
                     .filter(|id| !id.is_empty())
                     .ok_or(UNAVAILABLE)?,
                 Some(_) => return Err(UNAVAILABLE.into()),
-                // PAS discovery uses only this captured backend. CAS never
-                // interprets a file path as permission to read a raw hash.
-                None if !route.is_cas
-                    && route
-                        .backend
-                        .as_ref()
-                        .is_none_or(|backend| backend.file_publisher().is_none()) =>
-                {
-                    route.backend_path.clone()
-                }
+                None if exposes_native_names(&route) => route.backend_path.clone(),
                 None => return Err(UNAVAILABLE.into()),
             }
         };
