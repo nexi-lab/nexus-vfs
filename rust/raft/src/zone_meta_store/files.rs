@@ -88,6 +88,95 @@ impl ReplicatedFiles {
         }
         Ok(stage)
     }
+
+    pub(crate) fn replace_file(
+        &self,
+        mut attributes: FileMetadata,
+        input: &[u8],
+        offset: u64,
+        transaction: Option<crate::raft::file_versions::journal::Id>,
+    ) -> Result<FilePublication, MetaStoreError> {
+        let mut merged;
+        let mut expected = None;
+        let bytes = if offset == 0 {
+            input
+        } else {
+            let view = self.pinned_view()?.ok_or_else(publication_unavailable)?;
+            let old = view
+                .metadata(&attributes.path)?
+                .and_then(|m| m.content_id)
+                .ok_or_else(|| err("partial write requires a published file"))?;
+            merged = view.view.file_body(&old, 0, None).map_err(err)?;
+            let start = usize::try_from(offset).map_err(err)?;
+            let end = start
+                .checked_add(input.len())
+                .ok_or_else(|| err("file exceeds addressable range"))?;
+            merged
+                .try_reserve(end.saturating_sub(merged.len()))
+                .map_err(err)?;
+            merged.resize(merged.len().max(end), 0);
+            merged[start..end].copy_from_slice(input);
+            expected = Some(old);
+            merged.as_slice()
+        };
+        let stage = self.stage(bytes)?;
+        let path = attributes.path.clone();
+        let key = self.0.to_zone_key(&path);
+        attributes.path = key.clone();
+        let CommandResult::Value(raw) = self.submit(Operation::Publish {
+            change: crate::raft::file_versions::journal::Change::proposed(transaction),
+            key,
+            stage,
+            size: bytes.len() as u64,
+            attributes: kernel_to_proto(&attributes)?,
+            expected,
+        })?
+        else {
+            return Err(MetaStoreError::OutcomeUnknown(
+                "publication result missing".into(),
+            ));
+        };
+        let receipt: Receipt = bincode::deserialize(&raw)
+            .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?;
+        let published = FilePublication {
+            previous: receipt
+                .previous
+                .as_deref()
+                .map(|b| self.0.decode_metadata(b))
+                .transpose()
+                .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?,
+            selected: self
+                .0
+                .decode_metadata(&receipt.selected)
+                .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?,
+        };
+
+        Ok(published)
+    }
+
+    pub(crate) fn unlink_file(
+        &self,
+        path: &str,
+        transaction: Option<crate::raft::file_versions::journal::Id>,
+    ) -> Result<Option<FileMetadata>, MetaStoreError> {
+        let key = self.0.to_zone_key(path);
+        let CommandResult::Value(raw) = self.submit(Operation::Unlink {
+            key,
+            change: crate::raft::file_versions::journal::Change::proposed(transaction),
+        })?
+        else {
+            return Err(MetaStoreError::OutcomeUnknown(
+                "unlink receipt missing".into(),
+            ));
+        };
+        let previous: Option<Vec<u8>> = bincode::deserialize(&raw)
+            .map_err(|error| MetaStoreError::OutcomeUnknown(error.to_string()))?;
+        previous
+            .as_deref()
+            .map(|row| self.0.decode_metadata(row))
+            .transpose()
+            .map_err(|error| MetaStoreError::OutcomeUnknown(error.to_string()))
+    }
 }
 
 struct PublishedView {
@@ -142,81 +231,14 @@ impl FilePublisher for ReplicatedFiles {
 
     fn replace(
         &self,
-        mut attributes: FileMetadata,
+        attributes: FileMetadata,
         input: &[u8],
         offset: u64,
     ) -> Result<FilePublication, MetaStoreError> {
-        let mut merged;
-        let mut expected = None;
-        let bytes = if offset == 0 {
-            input
-        } else {
-            let view = self.pinned_view()?.ok_or_else(publication_unavailable)?;
-            let old = view
-                .metadata(&attributes.path)?
-                .and_then(|m| m.content_id)
-                .ok_or_else(|| err("partial write requires a published file"))?;
-            merged = view.view.file_body(&old, 0, None).map_err(err)?;
-            let start = usize::try_from(offset).map_err(err)?;
-            let end = start
-                .checked_add(input.len())
-                .ok_or_else(|| err("file exceeds addressable range"))?;
-            merged
-                .try_reserve(end.saturating_sub(merged.len()))
-                .map_err(err)?;
-            merged.resize(merged.len().max(end), 0);
-            merged[start..end].copy_from_slice(input);
-            expected = Some(old);
-            merged.as_slice()
-        };
-        let stage = self.stage(bytes)?;
-        let path = attributes.path.clone();
-        let key = self.0.to_zone_key(&path);
-        attributes.path = key.clone();
-        let CommandResult::Value(raw) = self.submit(Operation::Publish {
-            key,
-            stage,
-            size: bytes.len() as u64,
-            attributes: kernel_to_proto(&attributes)?,
-            expected,
-        })?
-        else {
-            return Err(MetaStoreError::OutcomeUnknown(
-                "publication result missing".into(),
-            ));
-        };
-        let receipt: Receipt = bincode::deserialize(&raw)
-            .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?;
-        let published = FilePublication {
-            previous: receipt
-                .previous
-                .as_deref()
-                .map(|b| self.0.decode_metadata(b))
-                .transpose()
-                .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?,
-            selected: self
-                .0
-                .decode_metadata(&receipt.selected)
-                .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?,
-        };
-
-        Ok(published)
+        self.replace_file(attributes, input, offset, None)
     }
-
     fn unlink(&self, path: &str) -> Result<Option<FileMetadata>, MetaStoreError> {
-        let key = self.0.to_zone_key(path);
-        let CommandResult::Value(raw) = self.submit(Operation::Unlink { key })? else {
-            return Err(MetaStoreError::OutcomeUnknown(
-                "unlink receipt missing".into(),
-            ));
-        };
-        let previous: Option<Vec<u8>> = bincode::deserialize(&raw)
-            .map_err(|error| MetaStoreError::OutcomeUnknown(error.to_string()))?;
-        previous
-            .as_deref()
-            .map(|row| self.0.decode_metadata(row))
-            .transpose()
-            .map_err(|error| MetaStoreError::OutcomeUnknown(error.to_string()))
+        self.unlink_file(path, None)
     }
 }
 

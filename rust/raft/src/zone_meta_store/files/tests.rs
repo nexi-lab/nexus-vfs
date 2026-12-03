@@ -479,6 +479,7 @@ fn ordinary_offset_and_batch_write_preserve_versions_across_mount_aliases() {
     let mut meta = current.clone();
     meta.path = key.clone();
     let stale = files.submit(Operation::Publish {
+        change: crate::raft::file_versions::journal::Change::proposed(None),
         key,
         attributes: kernel_to_proto(&meta).unwrap(),
         stage,

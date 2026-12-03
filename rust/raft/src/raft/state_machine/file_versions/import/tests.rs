@@ -352,6 +352,7 @@ fn attributes_follow_committed_content_and_preserve_unknown_source_fields() {
     let result = apply(
         &mut sm,
         Command::FileVersion(Operation::Publish {
+            change: crate::raft::file_versions::journal::Change::proposed(None),
             key: key.into(),
             attributes: defaults.clone(),
             stage,

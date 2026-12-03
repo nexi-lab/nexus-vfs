@@ -4,14 +4,19 @@ use crate::storage::RedbStore;
 use crate::transport::proto::nexus::core::FileMetadata;
 use prost::Message;
 use std::path::Path;
-use std::process::{Command as Process, ExitCode};
+use std::process::Command as Process;
 
 const PATH: &str = "/document";
-const ENTRY: &[u8] = b"journal/ordinary-mount-trial";
-const PUBLISH_INDEX: u64 = 7;
+const PARTICIPANT: journal::Id = [41; 16];
+const EVENT: journal::Id = [0, 0, 0, 0, 0, 5, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1];
+const PUBLISH_INDEX: u64 = 8;
 
-fn publication(stage: u64, bytes: &[u8]) -> Command {
+fn publication(stage: u64, bytes: &[u8], tracked: bool) -> Command {
     Command::FileVersion(Operation::Publish {
+        change: journal::Change {
+            transaction: tracked.then_some(PARTICIPANT),
+            event: EVENT,
+        },
         key: PATH.into(),
         attributes: FileMetadata {
             path: PATH.into(),
@@ -24,61 +29,36 @@ fn publication(stage: u64, bytes: &[u8]) -> Command {
     })
 }
 
-fn read_body_and_journal(state: &FullStateMachine) -> (Vec<u8>, Option<Receipt>) {
+fn read_body_and_journal(state: &FullStateMachine) -> (Vec<u8>, Vec<journal::Entry>) {
     let view = state.selected_file_view().unwrap().unwrap();
     let head = FileMetadata::decode(view.metadata(PATH).unwrap().unwrap().as_slice()).unwrap();
     let body = view.file_body(&head.content_id, 0, None).unwrap();
-    let rows = view
-        .txn
-        .open_table(TableDefinition::<&[u8], &[u8]>::new(&view.table_name))
-        .unwrap();
-    let record = rows
-        .get(ENTRY)
-        .unwrap()
-        .map(|v| bincode::deserialize(v.value()).unwrap());
-    (body, record)
+    (body, view.journal_entries(&PARTICIPANT).unwrap())
 }
 
-// Exercise the existing file owner and its actual checkpoint transaction.
-fn apply_publication_and_journal(state: &FullStateMachine, stop_at: &str) {
-    if state.last_applied_index() >= PUBLISH_INDEX {
-        return;
+pub(super) fn stop_child(point: &str, exit: i32) {
+    if std::env::var("NEXUS_TEST_FILE_JOURNAL_STOP").as_deref() == Ok(point) {
+        std::process::exit(exit);
     }
-    state.commit_applied(PUBLISH_INDEX, |txn| {
-        let op = publication(6, b"tracked replacement");
-        let outcome = state
-            .execute_metadata_in_txn(PUBLISH_INDEX, txn, &op)
-            .unwrap();
-        let CommandResult::Value(receipt) = outcome else {
-            panic!("publication refused: {outcome:?}");
-        };
-        if stop_at == "after-selection" {
-            std::process::exit(71);
-        }
-        let mut rows = txn
-            .open_table(TableDefinition::<&[u8], &[u8]>::new(
-                state.file_versions.name(),
-            ))
-            .unwrap();
-        assert!(rows.insert(ENTRY, receipt.as_slice()).unwrap().is_none());
-        if stop_at == "after-journal" {
-            std::process::exit(72);
-        }
-    });
-    if stop_at == "after-commit" {
-        std::process::exit(73);
-    }
+}
+
+fn publish_replacement(state: &mut FullStateMachine) {
+    let command = publication(6, b"tracked replacement", true);
+    let outcome = state.apply(PUBLISH_INDEX, &command).unwrap();
+    assert!(matches!(
+        outcome,
+        CommandResult::Value(_) | CommandResult::Success
+    ));
 }
 
 #[test]
 #[ignore = "child process for the physical application interruption test"]
-fn interrupted_publication_child() -> ExitCode {
+fn interrupted_publication_child() {
     let db_path = std::env::var_os("NEXUS_TEST_FILE_JOURNAL_DB").unwrap();
-    let mode = std::env::var("NEXUS_TEST_FILE_JOURNAL_STOP").unwrap();
     let db = RedbStore::open(Path::new(&db_path)).unwrap();
-    let state = FullStateMachine::new(&db).unwrap();
-    apply_publication_and_journal(&state, &mode);
-    ExitCode::SUCCESS
+    let mut state = FullStateMachine::new(&db).unwrap();
+    publish_replacement(&mut state);
+    stop_child("after-commit", 73);
 }
 
 #[test]
@@ -107,7 +87,9 @@ fn interrupted_file_publication_preserves_journal_and_applied_index_together() {
                         &Command::FileVersion(Operation::Start(bytes.to_vec())),
                     )
                     .unwrap();
-                let outcome = state.apply(stage + 1, &publication(stage, bytes)).unwrap();
+                let outcome = state
+                    .apply(stage + 1, &publication(stage, bytes, false))
+                    .unwrap();
                 assert!(matches!(outcome, CommandResult::Value(_)));
             }
             let view = state.selected_file_view().unwrap().unwrap();
@@ -120,7 +102,14 @@ fn interrupted_file_publication_preserves_journal_and_applied_index_together() {
                     &Command::FileVersion(Operation::Start(b"tracked replacement".to_vec())),
                 )
                 .unwrap();
-            assert_eq!(state.last_applied_index(), 6);
+            let opened = state
+                .apply(
+                    7,
+                    &Command::FileVersion(Operation::OpenParticipant(PARTICIPANT)),
+                )
+                .unwrap();
+            assert!(matches!(opened, CommandResult::Success));
+            assert_eq!(state.last_applied_index(), PUBLISH_INDEX - 1);
         }
         let status = Process::new(std::env::current_exe().unwrap())
             .args([
@@ -134,10 +123,17 @@ fn interrupted_file_publication_preserves_journal_and_applied_index_together() {
             .unwrap();
         assert_eq!(status.code(), Some(exit));
         let db = RedbStore::open(&path).unwrap();
-        let state = FullStateMachine::new(&db).unwrap();
+        let mut state = FullStateMachine::new(&db).unwrap();
         let (bytes, journal) = read_body_and_journal(&state);
-        assert_eq!(state.last_applied_index(), if committed { 7 } else { 6 });
-        assert_eq!(journal.is_some(), committed);
+        assert_eq!(
+            state.last_applied_index(),
+            if committed {
+                PUBLISH_INDEX
+            } else {
+                PUBLISH_INDEX - 1
+            }
+        );
+        assert_eq!(journal.len(), usize::from(committed));
         assert_eq!(
             bytes,
             if committed {
@@ -146,14 +142,17 @@ fn interrupted_file_publication_preserves_journal_and_applied_index_together() {
                 b"independent"
             }
         );
-        apply_publication_and_journal(&state, "replay");
-        apply_publication_and_journal(&state, "replay");
+        publish_replacement(&mut state);
+        publish_replacement(&mut state);
         let (bytes, journal) = read_body_and_journal(&state);
         assert_eq!(bytes, b"tracked replacement");
-        let receipt = journal.unwrap();
-        let before = FileMetadata::decode(receipt.previous.unwrap().as_slice()).unwrap();
+        assert_eq!(journal.len(), 1);
+        let receipt = &journal[0];
+        assert_eq!(receipt.event, EVENT);
+        assert_eq!(receipt.path, PATH);
+        let before = FileMetadata::decode(receipt.before.as_deref().unwrap()).unwrap();
         assert_eq!(before.content_id, actual_old_id);
-        let selected = FileMetadata::decode(receipt.selected.as_slice()).unwrap();
+        let selected = FileMetadata::decode(receipt.after.as_deref().unwrap()).unwrap();
         assert_eq!(selected.gen, before.gen + 1);
         assert_eq!(
             state
@@ -171,6 +170,7 @@ fn interrupted_file_publication_preserves_journal_and_applied_index_together() {
         restored.restore_snapshot(&image).unwrap();
         let (restored_body, restored_journal) = read_body_and_journal(&restored);
         assert_eq!(restored_body, bytes);
-        assert_eq!(restored_journal.unwrap().selected, receipt.selected);
+        assert_eq!(restored_journal, journal);
+        assert_eq!(restored.last_applied_index(), PUBLISH_INDEX);
     }
 }
