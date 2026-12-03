@@ -233,6 +233,7 @@ fn preparing_members_preserves_native_reads_until_publication() {
 
 mod learner_snapshot;
 mod namespace;
+mod reclamation;
 mod rename;
 mod workspace;
 
@@ -397,6 +398,12 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     assert_eq!(tracked.previous.unwrap().content_id, initial);
     let acknowledged = history(writer_index);
     assert_eq!(acknowledged.len(), 1);
+    let refused = vec![11; 5 * crate::raft::file_versions::PAGE + 17];
+    assert!(writer
+        .write(&format!("{left}/child"), &ctx, &refused, 0)
+        .is_err());
+    let ticket = reclamation::reclaim_next_provisional(&nodes[writer_index], name).unwrap();
+    assert_eq!(ticket.1, refused.len() as u64);
     nodes[writer_index].shutdown();
     assert!(TcpStream::connect_timeout(
         &addresses[writer_index].parse().unwrap(),
@@ -424,6 +431,11 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     assert_eq!(read(&survivor, left), first);
     assert_eq!(read(&survivor, right), b"second volume");
     assert_eq!(history(leader), acknowledged);
+    assert_eq!(
+        reclamation::reclaim_next_provisional(&nodes[leader], name),
+        Some(ticket)
+    );
+    assert!(reclamation::reclaim_next_provisional(&nodes[leader], name).is_none());
     let rewrite = survivor.write(right, &ctx, b"majority rewrite", 0).unwrap();
     assert!(rewrite.hit);
     assert_eq!(rewrite.old_content_id, tracked.selected.content_id);

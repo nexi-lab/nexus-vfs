@@ -8,6 +8,7 @@ pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v1";
 const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v1";
 pub mod journal;
 pub const PAGE: usize = 256 * 1024;
+mod reclaim;
 
 #[cfg(all(feature = "grpc", has_protos))]
 mod activation;
@@ -99,6 +100,10 @@ pub enum Operation {
         event: journal::Id,
     },
     PatchAttributes(FileAttributePatch, journal::Change),
+    ReclaimStage {
+        stage: u64,
+        observed_size: u64,
+    },
 }
 
 impl Operation {
@@ -130,10 +135,10 @@ fn failed(e: impl std::fmt::Display) -> RaftError {
 fn refuse(reason: &str) -> CommandResult {
     CommandResult::Error(reason.into())
 }
-fn encode_header(size: u64, revision: u64) -> [u8; 16] {
+fn encode_header(size: u64, reclaim_prefix: u64) -> [u8; 16] {
     let mut row = [0; 16];
     row[..8].copy_from_slice(&size.to_be_bytes());
-    row[8..].copy_from_slice(&revision.to_be_bytes());
+    row[8..].copy_from_slice(&reclaim_prefix.to_be_bytes());
     row
 }
 fn decode_header(row: &[u8]) -> Result<(u64, u64)> {
@@ -321,6 +326,10 @@ impl FullStateMachine {
             _ => None,
         };
         match op {
+            Operation::ReclaimStage {
+                stage,
+                observed_size,
+            } => reclaim::unpublished(&mut rows, *stage, *observed_size),
             Operation::OpenParticipant(owner) => journal::open(&mut rows, owner),
             Operation::Rename { from, to, event } => {
                 #[cfg(all(feature = "grpc", has_protos))]
