@@ -34,7 +34,7 @@ pub fn imported_attributes(
     if tags.is_empty() {
         return Ok(source.to_vec());
     }
-    super::attributes::replace_fields(source, &observed.encode_to_vec(), &tags)
+    super::super::metadata_image::replace_fields(source, &observed.encode_to_vec(), &tags)
 }
 
 impl FullStateMachine {

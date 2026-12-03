@@ -88,6 +88,11 @@ pub enum Operation {
     },
     OpenParticipant(journal::Id),
     CommitParticipant(journal::Id),
+    Rename {
+        from: String,
+        to: String,
+        event: journal::Id,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -175,7 +180,7 @@ impl FullStateMachine {
         let image = cmd
             .namespace_image_change()
             .filter(|(key, _)| key.starts_with('/'));
-        let changes_address = matches!(cmd, Command::RenameMetadata { is_pas: true, .. })
+        let changes_address = matches!(cmd, Command::RenameMetadata { .. })
             || matches!(cmd,Command::AdjustCounter { key, .. } if key.starts_with('/'));
         if image.is_none() && !changes_address {
             return Ok(false);
@@ -287,6 +292,26 @@ impl FullStateMachine {
         };
         match op {
             Operation::OpenParticipant(owner) => journal::open(&mut rows, owner),
+            Operation::Rename { from, to, event } => {
+                #[cfg(all(feature = "grpc", has_protos))]
+                {
+                    self.move_namespace(
+                        txn,
+                        from,
+                        to,
+                        super::metadata_rename::RenameMode::Replicated {
+                            journal: &mut rows,
+                            index,
+                            event,
+                        },
+                    )
+                }
+                #[cfg(not(all(feature = "grpc", has_protos)))]
+                {
+                    let _ = (from, to, event);
+                    Ok(refuse("no file metadata codec"))
+                }
+            }
             Operation::CommitParticipant(owner) => journal::commit(&mut rows, owner),
             Operation::ActivatePublication(digest) => {
                 #[cfg(all(feature = "grpc", has_protos))]
@@ -438,7 +463,11 @@ impl FullStateMachine {
                             if row.created_at.is_empty() {
                                 tags.push(7);
                             }
-                            attributes::replace_fields(raw, &selected.encode_to_vec(), &tags)?
+                            super::metadata_image::replace_fields(
+                                raw,
+                                &selected.encode_to_vec(),
+                                &tags,
+                            )?
                         }
                         _ => selected.encode_to_vec(),
                     };
@@ -571,6 +600,7 @@ impl FileView {
                 Some(b'v') => counts.1 += 1,
                 Some(b'p') => counts.2 += 1,
                 _ if matches!(key.value(), FILE_FORMAT | ZONE_PUBLICATION) => {}
+                _ if key.value().starts_with(b"journal/") => {}
                 _ => return Err(failed("unknown file row")),
             }
         }
@@ -649,4 +679,4 @@ impl FileView {
 }
 
 #[cfg(all(test, feature = "grpc", has_protos))]
-mod journal_tests;
+pub(super) mod journal_tests;

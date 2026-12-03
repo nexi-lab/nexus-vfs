@@ -1908,14 +1908,54 @@ impl Kernel {
         }))?;
 
         // 2. Route both
-        let old_route = match self.vfs_router.route(old_path, &ctx.zone_id) {
-            Some(r) => r,
+        let old_route = match self
+            .vfs_router
+            .try_route(old_path, &ctx.zone_id)
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
+        {
+            Some(route) => self.capture_metastore_route(route),
             None => return miss(),
         };
-        let new_route = match self.vfs_router.route(new_path, &ctx.zone_id) {
-            Some(r) => r,
+        let new_route = match self
+            .vfs_router
+            .try_route(new_path, &ctx.zone_id)
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
+        {
+            Some(route) => self.capture_metastore_route(route),
             None => return miss(),
         };
+        if old_route.mount_point == new_route.mount_point {
+            if let Some(owner) = file_publisher(&old_route)? {
+                use crate::abc::object_store::RenameOutcome;
+                if !new_route
+                    .metastore
+                    .as_deref()
+                    .is_some_and(|other| std::ptr::addr_eq(owner.namespace(), other))
+                {
+                    return Err(KernelError::WouldBlock("rename mount is changing".into()));
+                }
+                let result = owner
+                    .rename(old_path, new_path)
+                    .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+                let original = match result {
+                    RenameOutcome::Missing => {
+                        return Err(KernelError::FileNotFound(old_path.into()))
+                    }
+                    RenameOutcome::DestinationConflict => {
+                        return Err(KernelError::FileExists(new_path.into()))
+                    }
+                    RenameOutcome::Moved(image) => image,
+                };
+                let is_directory = original.as_ref().is_none_or(|m| m.entry_type == DT_DIR);
+                return self.finish_rename(
+                    old_path,
+                    new_path,
+                    ctx,
+                    is_directory,
+                    original.as_ref(),
+                );
+            }
+        }
 
         // §2.7. Federation-peer mount side effect: when both paths
         // share a placeholder MountEntry (backend=None +
@@ -2196,6 +2236,17 @@ impl Kernel {
         // 10. Release sorted locks
         release_locks(&self.lock_manager, lock1, lock2);
 
+        self.finish_rename(old_path, new_path, ctx, is_directory, old_meta.as_ref())
+    }
+
+    fn finish_rename(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        ctx: &OperationContext,
+        is_directory: bool,
+        old_meta: Option<&FileMetadata>,
+    ) -> Result<SysRenameResult, KernelError> {
         // 11. OBSERVE-phase dispatch (§11 OBSERVE): queue FileRename.
         // Convention (mirrors Python FileEvent for renames): primary
         // `path` is the source, `new_path` is the destination.
@@ -2216,7 +2267,7 @@ impl Kernel {
         // Metastore is the SSOT — its internal cache covers what the
         // legacy dcache used to mirror.
         let (rename_old_etag, rename_old_size, rename_old_version, rename_old_modified_at_ms) =
-            match &old_meta {
+            match old_meta {
                 Some(m) => (
                     m.content_id.clone(),
                     Some(m.size),

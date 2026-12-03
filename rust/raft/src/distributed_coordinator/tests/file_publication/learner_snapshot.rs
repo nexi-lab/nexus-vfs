@@ -8,6 +8,7 @@ const ZONE: &str = "shared-files";
 const ALIAS: &str = "/docs";
 const SUBTREE: &str = "/records";
 const FILE: &str = "/docs/ledger";
+const MOVED: &str = "/docs/moved-ledger";
 
 fn local_history(manager: &ZoneManager, owner: [u8; 16]) -> Vec<Entry> {
     let node = manager.get_zone(ZONE).unwrap().consensus_node();
@@ -139,9 +140,10 @@ fn late_learner_process() {
             Some(old_id.as_str())
         );
         let new_id = tracked.selected.content_id.unwrap();
+        assert!(fs.sys_rename(FILE, MOVED, &ctx).unwrap().success);
         let published = node.applied_index();
         let entries = local_history(&founder, owner);
-        assert_eq!(entries.len(), 1);
+        assert_eq!(entries.len(), 3);
         for _ in 0..12 {
             assert!(matches!(
                 rt.block_on(node.propose(Command::Noop)).unwrap(),
@@ -211,22 +213,37 @@ fn late_learner_process() {
                 .mount_subtree("root", ALIAS, ZONE, SUBTREE, false)
                 .unwrap();
             let client = mount_kernel(&learner, addresses[1], None);
-            assert_eq!(client.read(FILE, &ctx, 0, 0).unwrap().data.unwrap(), active);
+            assert!(client.try_stat(FILE, "root").unwrap().is_none());
+            assert_eq!(
+                client.read(MOVED, &ctx, 0, 0).unwrap().data.unwrap(),
+                active
+            );
             let publisher = mount_kernel(&founder, addresses[0], None);
             let append = publisher
-                .write(FILE, &ctx, b"post-snapshot revision", 0)
+                .write(MOVED, &ctx, b"post-snapshot revision", 0)
                 .unwrap();
             assert_eq!(append.old_content_id.as_deref(), Some(new_id.as_str()));
+            wait_for_apply(leader.applied_index());
+            assert!(client.sys_rename(MOVED, FILE, &ctx).unwrap().success);
             let tail = local_history(&founder, owner);
-            assert_eq!(tail.len(), 2);
-            assert_eq!(tail[..1], prefix);
-            assert_ne!(tail[0].event, tail[1].event);
+            assert_eq!(tail.len(), 6);
+            assert_eq!(tail[..prefix.len()], prefix);
+            assert_eq!(
+                tail.iter()
+                    .map(|e| e.event)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                6
+            );
             wait_for_apply(leader.applied_index());
             assert_eq!(local_history(&learner, owner), tail);
-            assert_eq!(
-                client.read(FILE, &ctx, 0, 0).unwrap().data.unwrap(),
-                b"post-snapshot revision"
-            );
+            for fs in [&publisher, &client] {
+                assert!(fs.try_stat(MOVED, "root").unwrap().is_none());
+                assert_eq!(
+                    fs.read(FILE, &ctx, 0, 0).unwrap().data.unwrap(),
+                    b"post-snapshot revision"
+                );
+            }
             learner.shutdown();
             tail
         };
@@ -254,6 +271,7 @@ fn late_learner_process() {
     let view = cold
         .runtime_handle()
         .block_on(replica.with_state_machine(|sm| sm.selected_file_view().unwrap().unwrap()));
+    assert!(view.metadata("/records/moved-ledger").unwrap().is_none());
     let raw = view.metadata("/records/ledger").unwrap().unwrap();
     let selected: crate::transport::proto::nexus::core::FileMetadata =
         prost::Message::decode(raw.as_slice()).unwrap();

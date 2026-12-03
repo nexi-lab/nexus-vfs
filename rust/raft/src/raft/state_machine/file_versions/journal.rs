@@ -41,8 +41,19 @@ pub(super) fn tracks_path(rows: &redb::Table<'_, &[u8], &[u8]>, path: &str) -> R
         .is_some())
 }
 
-fn entry_key(owner: &Id, index: u64) -> Vec<u8> {
-    [b"journal/entry/".as_slice(), owner, &index.to_be_bytes()].concat()
+fn entry_key(owner: &Id, index: u64, ordinal: u64) -> Vec<u8> {
+    let mut key = [b"journal/entry/".as_slice(), owner, &index.to_be_bytes()].concat();
+    if ordinal != 0 {
+        key.extend_from_slice(&ordinal.to_be_bytes());
+    }
+    key
+}
+
+fn bound_owner(rows: &redb::Table<'_, &[u8], &[u8]>, key: &[u8]) -> Result<Option<Id>> {
+    rows.get(key)
+        .map_err(failed)?
+        .map(|v| Id::try_from(v.value()).map_err(failed))
+        .transpose()
 }
 
 pub(super) fn open(rows: &mut redb::Table<'_, &[u8], &[u8]>, owner: &Id) -> Result<CommandResult> {
@@ -75,11 +86,7 @@ pub(super) fn admit<'a>(
     change: &Change,
 ) -> Result<std::result::Result<Option<Recorder<'a>>, CommandResult>> {
     let key = binding(path);
-    let current = rows
-        .get(key.as_slice())
-        .map_err(failed)?
-        .map(|v| Id::try_from(v.value()).map_err(failed))
-        .transpose()?;
+    let current = bound_owner(rows, &key)?;
     let owner = match (change.transaction, current) {
         (Some(wanted), Some(active)) if wanted != active => {
             return Ok(Err(refuse("path already tracked")))
@@ -115,6 +122,17 @@ impl Recorder<'_> {
         before: Option<&[u8]>,
         after: Option<&[u8]>,
     ) -> Result<()> {
+        self.record_at(rows, index, 0, before, after)
+    }
+
+    fn record_at(
+        self,
+        rows: &mut redb::Table<'_, &[u8], &[u8]>,
+        index: u64,
+        ordinal: u64,
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
+    ) -> Result<()> {
         #[cfg(all(test, feature = "grpc", has_protos))]
         super::journal_tests::stop_child("after-selection", 71);
         if self.new_binding {
@@ -128,7 +146,7 @@ impl Recorder<'_> {
             after: after.map(Vec::from),
         };
         rows.insert(
-            entry_key(&self.owner, index).as_slice(),
+            entry_key(&self.owner, index, ordinal).as_slice(),
             bincode::serialize(&entry).map_err(failed)?.as_slice(),
         )
         .map_err(failed)?;
@@ -136,6 +154,96 @@ impl Recorder<'_> {
         super::journal_tests::stop_child("after-journal", 72);
         Ok(())
     }
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+pub(in crate::raft::state_machine) fn has_bindings(
+    rows: &redb::Table<'_, &[u8], &[u8]>,
+) -> Result<bool> {
+    super::super::table_has_prefix(rows, b"journal/path/")
+}
+
+/// Journal the namespace move in the same apply transaction as its rows. If any
+/// affected path belongs to a participant, both ends of every move join it.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(in crate::raft::state_machine) fn record_rename(
+    rows: &mut redb::Table<'_, &[u8], &[u8]>,
+    index: u64,
+    event: &Id,
+    roots: [&str; 2],
+    changes: &[super::super::metadata_rename::MovedRow],
+) -> Result<Option<CommandResult>> {
+    use sha2::{Digest, Sha256};
+    let mut owner = None;
+    let mut already_bound = std::collections::HashSet::new();
+    let implicit_roots = (changes.first().is_some_and(|row| row.source != roots[0]))
+        .then_some(roots)
+        .into_iter()
+        .flatten();
+    let changed_paths = changes
+        .iter()
+        .flat_map(|row| [row.source.as_str(), row.target.as_str()]);
+    for path in implicit_roots.chain(changed_paths) {
+        if let Some(id) = bound_owner(rows, &binding(path))? {
+            if owner.is_some_and(|other| other != id) {
+                return Ok(Some(refuse(
+                    "rename spans different active snapshot transactions",
+                )));
+            }
+            owner = Some(id);
+            already_bound.insert(path);
+        }
+    }
+    let Some(owner) = owner else {
+        return Ok(None);
+    };
+    if !rows
+        .get(participant(&owner).as_slice())
+        .map_err(failed)?
+        .is_some_and(|row| row.value() == [1])
+    {
+        return Err(failed(
+            "rename found a binding without an active participant",
+        ));
+    }
+    if event[6] >> 4 != 7 || event[8] >> 6 != 2 {
+        return Ok(Some(refuse("invalid snapshot event ID")));
+    }
+    let mut timestamp = [0u8; 8];
+    timestamp[2..].copy_from_slice(&event[..6]);
+    let milliseconds = u64::from_be_bytes(timestamp);
+    let deltas = changes.iter().flat_map(|change| {
+        [
+            (
+                change.source.as_str(),
+                Some(change.original.as_slice()),
+                None,
+            ),
+            (
+                change.target.as_str(),
+                change.replacement.as_deref(),
+                Some(change.selected.as_slice()),
+            ),
+        ]
+    });
+    for (ordinal, (path, before, after)) in deltas.enumerate() {
+        // Preserve proposal time and give every changed canonical name its own stable ID on all replicas.
+        let digest = Sha256::new()
+            .chain_update(event)
+            .chain_update(path.as_bytes())
+            .finalize();
+        let random = digest[..10].try_into().map_err(failed)?;
+        let id = uuid::Builder::from_unix_timestamp_millis(milliseconds, random).into_uuid();
+        Recorder {
+            owner,
+            key: binding(path),
+            new_binding: !already_bound.contains(path),
+            path,
+            event: *id.as_bytes(),
+        }
+        .record_at(rows, index, ordinal as u64, before, after)?;
+    }
+    Ok(None)
 }
 
 pub(super) fn entries(
@@ -150,7 +258,7 @@ fn read_entries<T, C: FromIterator<T>>(
     owner: &Id,
     select: impl Fn(Entry) -> T,
 ) -> Result<C> {
-    rows.range(entry_key(owner, 0).as_slice()..=entry_key(owner, u64::MAX).as_slice())
+    rows.range(entry_key(owner, 0, 0).as_slice()..=entry_key(owner, u64::MAX, u64::MAX).as_slice())
         .map_err(failed)?
         .map(|row| {
             let (_, value) = row.map_err(failed)?;

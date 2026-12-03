@@ -3,6 +3,27 @@
 use super::*;
 
 #[cfg(all(feature = "grpc", has_protos))]
+pub(super) struct MovedRow {
+    pub source: String,
+    pub target: String,
+    pub original: Vec<u8>,
+    pub replacement: Option<Vec<u8>>,
+    pub selected: Vec<u8>,
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+pub(super) enum RenameMode<'a, 'db> {
+    Metadata {
+        is_pas: bool,
+    },
+    Replicated {
+        journal: &'a mut redb::Table<'db, &'static [u8], &'static [u8]>,
+        index: u64,
+        event: &'a file_versions::journal::Id,
+    },
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
 #[inline(never)]
 fn decode_rename_entry(
     image: &[u8],
@@ -30,14 +51,31 @@ impl FullStateMachine {
         new_key: &str,
         is_pas: bool,
     ) -> Result<CommandResult> {
+        self.move_namespace(txn, old_key, new_key, RenameMode::Metadata { is_pas })
+    }
+
+    pub(super) fn move_namespace(
+        &self,
+        txn: &redb::WriteTransaction,
+        old_key: &str,
+        new_key: &str,
+        mode: RenameMode<'_, '_>,
+    ) -> Result<CommandResult> {
+        use kernel::abc::object_store::RenameOutcome;
+        use kernel::meta_store::DT_DIR;
         use prost::Message;
+        let receipt = |outcome: RenameOutcome<Vec<u8>>| {
+            bincode::serialize(&outcome)
+                .map(CommandResult::Value)
+                .map_err(|e| super::super::RaftError::Storage(e.to_string()))
+        };
 
         for path in [old_key, new_key] {
             if let Err(error) = kernel::kernel::validate_path_fast(path) {
                 return Ok(CommandResult::Error(error.to_string()));
             }
         }
-        if old_key == new_key {
+        if old_key == new_key && matches!(mode, RenameMode::Metadata { .. }) {
             return Ok(CommandResult::Success);
         }
         let prefix = format!("{}/", old_key.trim_end_matches('/'));
@@ -47,7 +85,72 @@ impl FullStateMachine {
             ));
         }
         let rows = self.metadata_rename_rows(txn, old_key, &prefix)?;
-        if let Some(refusal) = self.rename_target_refusal(txn, new_key)? {
+        let replicated = matches!(mode, RenameMode::Replicated { .. });
+        let is_pas = matches!(mode, RenameMode::Metadata { is_pas: true });
+        let journal = match mode {
+            RenameMode::Replicated {
+                journal,
+                index,
+                event,
+            } if file_versions::journal::has_bindings(journal)? => Some((journal, index, event)),
+            _ => None,
+        };
+        let mut outcome = CommandResult::Success;
+        if replicated {
+            let Some((first, image)) = rows.first() else {
+                return receipt(RenameOutcome::Missing);
+            };
+            let root = (first == old_key).then_some(image);
+            let directory = match root {
+                Some(raw) => match decode_rename_entry(raw, old_key) {
+                    Ok(row) => row.entry_type == i32::from(DT_DIR),
+                    Err(reason) => return Ok(CommandResult::Error(reason)),
+                },
+                None => true,
+            };
+            outcome = receipt(RenameOutcome::Moved(root.cloned()))?;
+            if old_key == new_key {
+                return Ok(outcome);
+            }
+            if !directory && rows.len() != 1 {
+                return Ok(CommandResult::Error("file has namespace children".into()));
+            }
+            let mut cursor = new_key;
+            while let Some((parent, _)) = cursor.rsplit_once('/') {
+                if parent.is_empty()
+                    || old_key
+                        .strip_prefix(parent)
+                        .is_some_and(|tail| tail.starts_with('/'))
+                {
+                    break;
+                }
+                if let Some(raw) = self.metadata_in_txn(txn, parent)? {
+                    match decode_rename_entry(&raw, parent) {
+                        Ok(row) if row.entry_type == i32::from(DT_DIR) => {}
+                        _ => return receipt(RenameOutcome::DestinationConflict),
+                    }
+                }
+                cursor = parent;
+            }
+            if let Some(destination) = self.metadata_in_txn(txn, new_key)? {
+                match decode_rename_entry(&destination, new_key) {
+                    Ok(row) if directory || row.entry_type == i32::from(DT_DIR) => {
+                        return receipt(RenameOutcome::DestinationConflict)
+                    }
+                    Err(reason) => return Ok(CommandResult::Error(reason)),
+                    _ => {}
+                }
+            }
+            let target_prefix = format!("{new_key}/");
+            let table = txn
+                .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                    self.metadata.name(),
+                ))
+                .map_err(|e| super::super::RaftError::Storage(e.to_string()))?;
+            if table_has_prefix(&table, target_prefix.as_bytes())? {
+                return receipt(RenameOutcome::DestinationConflict);
+            }
+        } else if let Some(refusal) = self.rename_target_refusal(txn, new_key)? {
             return Ok(CommandResult::Error(refusal));
         }
         let target_prefix = format!("{}/", new_key.trim_end_matches('/'));
@@ -67,8 +170,11 @@ impl FullStateMachine {
                 Ok(metadata) => metadata,
                 Err(error) => return Ok(CommandResult::Error(error)),
             };
-            if let Some(refusal) = self.rename_target_refusal(txn, &target)? {
-                return Ok(CommandResult::Error(refusal));
+            let replacement = self.metadata_in_txn(txn, &target)?;
+            if let Some(raw) = &replacement {
+                if let Err(reason) = decode_rename_entry(raw, &target) {
+                    return Ok(CommandResult::Error(reason));
+                }
             }
             metadata.path = target.clone();
             if is_pas {
@@ -80,11 +186,33 @@ impl FullStateMachine {
                     metadata.content_id = content_id;
                 }
             }
-            changes.push((source, target, metadata.encode_to_vec()));
+            let selected = metadata_image::replace_fields(
+                &image,
+                &metadata.encode_to_vec(),
+                if is_pas { &[1, 5] } else { &[1] },
+            )?;
+            changes.push(MovedRow {
+                source,
+                target,
+                original: if journal.is_some() { image } else { Vec::new() },
+                replacement: if journal.is_some() { replacement } else { None },
+                selected,
+            });
+        }
+        if let Some((journal, index, event)) = journal {
+            if let Some(refusal) = file_versions::journal::record_rename(
+                journal,
+                index,
+                event,
+                [old_key, new_key],
+                &changes,
+            )? {
+                return Ok(refusal);
+            }
         }
         // All logical refusals precede mutation. Storage errors abort this redb
         // transaction together with the enclosing last-applied marker.
-        for (source, target, _) in &changes {
+        for MovedRow { source, target, .. } in &changes {
             let tracked = self.refresh_tracked_version(txn, source)?;
             if tracked && conditional_metadata::is_managed_key(target) {
                 // The source image is already admitted. Its new path receives
@@ -100,17 +228,24 @@ impl FullStateMachine {
                 self.metadata.name(),
             ))
             .map_err(|error| super::super::RaftError::Storage(error.to_string()))?;
-        for (source, _, _) in &changes {
+        for MovedRow { source, .. } in &changes {
             table
                 .remove(source.as_bytes())
                 .map_err(|error| super::super::RaftError::Storage(error.to_string()))?;
         }
-        for (_, target, image) in &changes {
+        #[cfg(test)]
+        file_versions::journal_tests::stop_child("rename-after-source-removal", 74);
+        for MovedRow {
+            target,
+            selected: image,
+            ..
+        } in &changes
+        {
             table
                 .insert(target.as_bytes(), image.as_slice())
                 .map_err(|error| super::super::RaftError::Storage(error.to_string()))?;
         }
-        Ok(CommandResult::Success)
+        Ok(outcome)
     }
 
     fn rename_target_refusal(

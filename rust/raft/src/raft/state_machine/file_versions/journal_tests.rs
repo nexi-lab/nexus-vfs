@@ -36,7 +36,7 @@ fn read_body_and_journal(state: &FullStateMachine) -> (Vec<u8>, Vec<journal::Ent
     (body, view.journal_entries(&PARTICIPANT).unwrap())
 }
 
-pub(super) fn stop_child(point: &str, exit: i32) {
+pub(in crate::raft::state_machine) fn stop_child(point: &str, exit: i32) {
     if std::env::var("NEXUS_TEST_FILE_JOURNAL_STOP").as_deref() == Ok(point) {
         std::process::exit(exit);
     }

@@ -1,27 +1,10 @@
+use super::super::metadata_image::replace_fields;
 use super::{failed, object, refuse, CommandResult, FullStateMachine, Object, Result};
 use crate::metadata_time::format_timestamp_ms;
 use crate::transport::proto::nexus::core::FileMetadata;
 use kernel::abc::meta_store::FileAttributeUpdate;
-use prost::encoding::{decode_key, skip_field, DecodeContext};
 use prost::Message;
 use redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
-
-/// Replace selected protobuf fields, retaining unknown fields and their original encoding.
-pub(super) fn replace_fields(old: &[u8], new: &[u8], tags: &[u32]) -> Result<Vec<u8>> {
-    let mut merged = Vec::with_capacity(old.len().max(new.len()));
-    for (data, take_selected) in [(old, false), (new, true)] {
-        let mut rest = data;
-        while !rest.is_empty() {
-            let start = rest;
-            let (tag, kind) = decode_key(&mut rest).map_err(failed)?;
-            skip_field(kind, tag, &mut rest, DecodeContext::default()).map_err(failed)?;
-            if tags.contains(&tag) == take_selected {
-                merged.extend_from_slice(&start[..start.len() - rest.len()]);
-            }
-        }
-    }
-    Ok(merged)
-}
 
 impl FullStateMachine {
     pub(super) fn set_file_attributes_in_txn(

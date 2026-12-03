@@ -110,6 +110,14 @@ pub struct FilePublication {
     pub selected: crate::meta_store::FileMetadata,
 }
 
+/// The source image returned by the atomic move is absent for an implicit directory.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub enum RenameOutcome<T> {
+    Moved(Option<T>),
+    Missing,
+    DestinationConflict,
+}
+
 /// A committed namespace observation and its referenced bytes stay valid together.
 pub trait FileReadView: Send + Sync {
     fn metadata(
@@ -125,6 +133,11 @@ pub trait FileReadView: Send + Sync {
 }
 
 pub trait FilePublisher: Send + Sync {
+    fn rename(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<RenameOutcome<crate::meta_store::FileMetadata>, crate::meta_store::MetaStoreError>;
     /// Whether writes on this mount must publish a replicated version.
     fn selected(&self) -> Result<bool, crate::meta_store::MetaStoreError>;
     fn namespace(&self) -> &dyn crate::meta_store::MetaStore;
