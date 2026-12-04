@@ -83,5 +83,4 @@ impl FullStateMachine {
             Ok(true)
         }
     }
-
 }
