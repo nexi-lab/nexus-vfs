@@ -43,10 +43,8 @@ impl MetaStore for UnreadableStore {
         Ok(false)
     }
 
-    fn list(&self, prefix: &str) -> Result<Vec<FileMetadata>, MetaStoreError> {
-        Err(MetaStoreError::IOError(format!(
-            "index unreadable while listing {prefix}"
-        )))
+    fn list(&self, _prefix: &str) -> Result<Vec<FileMetadata>, MetaStoreError> {
+        Err(MetaStoreError::IOError("index unreadable".into()))
     }
 
     fn exists(&self, _path: &str) -> Result<bool, MetaStoreError> {
