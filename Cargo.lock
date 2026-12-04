@@ -2698,7 +2698,9 @@ dependencies = [
  "pem",
  "permission",
  "prost",
+ "protobuf",
  "raft 0.1.0",
+ "raft-proto",
  "rand 0.10.1",
  "rcgen",
  "reqwest 0.12.28",
@@ -3638,7 +3640,6 @@ name = "raft"
 version = "0.1.0"
 dependencies = [
  "a2a",
- "backends",
  "base64 0.22.1",
  "bincode",
  "blake3",
