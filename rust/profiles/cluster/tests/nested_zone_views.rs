@@ -538,7 +538,7 @@ fn native_driver_uses_the_same_disk_through_a_surviving_zone_alias() {
     assert!(owner_view.backend.is_some());
     assert_eq!(
         kernel
-            .read_local_zone_content("library", "/shelf/yearbook")
+            .read_local_zone_file_range("library", "/shelf/yearbook", contracts::FileRange::WHOLE)
             .unwrap(),
         bytes
     );
@@ -561,7 +561,7 @@ fn native_driver_uses_the_same_disk_through_a_surviving_zone_alias() {
     );
     assert_eq!(
         kernel
-            .read_local_zone_content("library", "/shelf/yearbook")
+            .read_local_zone_file_range("library", "/shelf/yearbook", contracts::FileRange::WHOLE)
             .unwrap(),
         next
     );
@@ -610,12 +610,67 @@ fn peer_file_reads_distinguish_same_named_files_on_two_disks() {
     for (shelf, body) in files {
         let key = format!("/{shelf}/notes");
         assert_eq!(
-            kernel.read_local_zone_content("library", &key).unwrap(),
+            kernel
+                .read_local_zone_file_range("library", &key, contracts::FileRange::WHOLE)
+                .unwrap(),
             body
         );
         let read = kernel.read(&format!("/current{key}"), &ctx, 0, 0).unwrap();
         assert_eq!(read.data.as_deref(), Some(body.as_slice()));
     }
+    manager.shutdown();
+}
+
+#[test]
+fn mounted_and_zone_relative_peer_names_can_identify_different_files() {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+    let state = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(state.path());
+    let disks = tempfile::tempdir().unwrap();
+    let ctx = kernel::kernel::OperationContext::new("system", "root", true, None, true);
+    let metadata = kernel
+        .vfs_router_arc()
+        .route("/old", "root")
+        .unwrap()
+        .metastore
+        .unwrap();
+    for (name, mount, bytes) in [
+        ("a", "/old/shelf", b"first".as_slice()),
+        ("b", "/old/old/shelf", b"other".as_slice()),
+    ] {
+        let backend = Arc::new(PathLocalBackend::new(&disks.path().join(name), false).unwrap());
+        kernel
+            .mount(
+                mount,
+                MountOptions::new(&ctx, "path-local")
+                    .with_backend(backend)
+                    .with_zone("library")
+                    .with_metastore(metadata.clone()),
+            )
+            .unwrap();
+        assert!(
+            kernel
+                .write(&format!("{mount}/notes"), &ctx, bytes, 0)
+                .unwrap()
+                .hit
+        );
+    }
+    let spelling = "/old/shelf/notes";
+    assert_eq!(
+        kernel.read_local_zone_content("library", spelling).unwrap(),
+        b"first"
+    );
+    assert_eq!(
+        kernel
+            .read_local_zone_file_range("library", spelling, contracts::FileRange::WHOLE)
+            .unwrap(),
+        b"other"
+    );
+    assert!(kernel
+        .read_local_zone_content("library", "/shelf/notes")
+        .is_err());
+    assert!(kernel.read_local_zone_content("books", spelling).is_err());
     manager.shutdown();
 }
 
