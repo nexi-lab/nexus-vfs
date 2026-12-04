@@ -194,6 +194,29 @@ async fn a_declared_subtree_reopens_its_files_when_the_founder_switches_volumes(
     let endpoint = format!("http://{addr}");
     let a = b"confirmed on the original";
     let b = b"from the replacement";
+    let old =
+        std::env::var("NEXUS_TEST_PREVIOUS_DAEMON").unwrap_or_else(|_| common::bin().to_owned());
+    let env = base_env(data.to_str().unwrap(), identity.to_str().unwrap(), &addr);
+    let original = [
+        "--bind-addr",
+        &addr,
+        "--cluster-init",
+        "library",
+        "--cluster-init-mount",
+        "/vault=library",
+    ];
+    let legacy = b"written via the whole-zone mount";
+    {
+        let mut daemon = Daemon::spawn_binary(&old, &original, &env);
+        daemon.wait_ready(BUDGET).await.unwrap();
+        let mut fs = Vfs::dial_ready(port, BUDGET).await;
+        fs.write_file("/vault/volumes/a/legacy", legacy, "")
+            .await
+            .unwrap();
+        fs.write_file("/vault/ledger", b"unassigned flat file", "")
+            .await
+            .unwrap();
+    }
     for (boot, volume) in ["a", "b", "a"].into_iter().enumerate() {
         let subtree = format!("/volumes/{volume}");
         let mount = format!("/shelf=library:{subtree}");
@@ -208,7 +231,7 @@ async fn a_declared_subtree_reopens_its_files_when_the_founder_switches_volumes(
                 "--cluster-init-mount",
                 &mount,
             ],
-            &base_env(data.to_str().unwrap(), identity.to_str().unwrap(), &addr),
+            &env,
         );
         daemon.wait_ready(BUDGET).await.unwrap();
         let exports = call_discover_zones_rpc(&endpoint, None, 5).await.unwrap();
@@ -251,6 +274,10 @@ async fn a_declared_subtree_reopens_its_files_when_the_founder_switches_volumes(
             ),
             ("/vault/volumes/a/ledger", a.as_slice()),
         ];
+        expected.push(("/vault/ledger", b"unassigned flat file"));
+        if volume == "a" {
+            expected.push(("/shelf/legacy", legacy));
+        }
         if boot >= 1 {
             expected.push(("/vault/volumes/b/ledger", b.as_slice()));
         }
@@ -271,6 +298,21 @@ async fn a_declared_subtree_reopens_its_files_when_the_founder_switches_volumes(
                 "boot {boot} Read({path})"
             );
         }
+    }
+    let mut previous = Daemon::spawn_binary(&old, &original, &env);
+    previous.wait_ready(BUDGET).await.unwrap();
+    let mut fs = Vfs::dial_ready(port, BUDGET).await;
+    for (path, bytes) in [
+        ("/vault/ledger", b"unassigned flat file".as_slice()),
+        ("/vault/volumes/a/legacy", legacy.as_slice()),
+        ("/vault/volumes/a/ledger", a.as_slice()),
+        ("/vault/volumes/b/ledger", b.as_slice()),
+    ] {
+        assert_eq!(
+            fs.read_file(path, "").await.unwrap(),
+            bytes,
+            "rollback Read({path})"
+        );
     }
 }
 
