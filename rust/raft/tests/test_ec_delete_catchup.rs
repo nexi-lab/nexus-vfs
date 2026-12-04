@@ -5,27 +5,22 @@ mod common;
 #[path = "common/zone_cluster.rs"]
 mod zone_cluster;
 
-use nexus_raft::prelude::Command;
 use nexus_raft::transport::proto::nexus::core::FileMetadata;
-use nexus_raft::ZoneManager;
+use nexus_raft::{Consistency, ZoneHandle};
 use prost::Message;
 use zone_cluster::{
-    consensus, eventually, found, has_key, join_as_learner, restart_member, stop, Node,
+    consensus, eventually, found, has_key, join_as_learner, restart_member, stop, Node, ZONE,
 };
 
-async fn create(owner: &ZoneManager, path: &str) -> u64 {
+fn create(zone: &ZoneHandle, path: &str) -> u64 {
     let value = FileMetadata {
         path: path.into(),
         version: 1,
         ..Default::default()
     };
-    consensus(owner)
-        .propose_ec_local(Command::SetMetadata {
-            key: path.into(),
-            value: value.encode_to_vec(),
-        })
-        .await
+    tokio::task::block_in_place(|| zone.set_metadata(path, value.encode_to_vec(), Consistency::Ec))
         .expect("owner accepts the EC write")
+        .expect("EC write returns its sequence")
 }
 
 async fn missed_delete(compact: bool) -> bool {
@@ -33,27 +28,25 @@ async fn missed_delete(compact: bool) -> bool {
     let founder = Node::new();
     let returning = Node::new();
     let owner = found(&founder, vec![]).await;
+    let zone = owner.get_zone(ZONE).unwrap();
     let learner = returning.start(vec![founder.endpoint()]).await;
     join_as_learner(&learner, &returning, &founder, &returning.endpoint()).await;
 
     let deleted = "/ordinary/deleted-while-offline";
-    create(&owner, deleted).await;
+    create(&zone, deleted);
     eventually("learner to observe the original file", || {
         has_key(&learner, deleted)
     })
     .await;
     stop(learner).await;
 
-    let delete_seq = consensus(&owner)
-        .propose_ec_local(Command::DeleteMetadata {
-            key: deleted.into(),
-        })
-        .await
-        .expect("owner accepts the EC delete");
+    let delete_seq = tokio::task::block_in_place(|| zone.delete_metadata(deleted, Consistency::Ec))
+        .expect("owner accepts the EC delete")
+        .expect("EC delete returns its sequence");
     assert!(!has_key(&owner, deleted).await);
-    let first_later = create(&owner, "/ordinary/later-0").await;
+    let first_later = create(&zone, "/ordinary/later-0");
     for i in 1..16 {
-        create(&owner, &format!("/ordinary/later-{i}")).await;
+        create(&zone, &format!("/ordinary/later-{i}"));
     }
     if compact {
         eventually(
@@ -77,6 +70,7 @@ async fn missed_delete(compact: bool) -> bool {
     )
     .await;
     let retained = has_key(&learner, deleted).await;
+    drop(zone);
     stop(learner).await;
     stop(owner).await;
     retained
