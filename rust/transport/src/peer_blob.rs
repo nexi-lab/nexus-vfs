@@ -25,6 +25,7 @@ use tokio::sync::Semaphore;
 
 use nexus_raft::transport::proto::nexus::raft::{
     zone_api_service_client::ZoneApiServiceClient, ReadBlobRequest, ReadZoneBlobRequest,
+    ReadZoneFileRequest,
 };
 
 /// Default per-peer permit count — caps outstanding RPCs per peer so one
@@ -38,6 +39,13 @@ const DEFAULT_GLOBAL_PERMITS: usize = 16;
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 use crate::peer_channels::{PeerChannels, TlsPolicy};
+
+#[derive(Clone, Copy)]
+enum ContentScope<'a> {
+    Cluster,
+    ZoneObject(&'a str),
+    ZoneFile(&'a str),
+}
 
 /// Shared peer-RPC client. Construct once per kernel, clone the `Arc` into
 /// any caller that needs to fetch blobs from peers.
@@ -117,7 +125,8 @@ impl PeerBlobClient {
         address: &str,
         content_id: &str,
     ) -> Result<Vec<u8>, String> {
-        self.fetch_scoped_async(address, None, content_id).await
+        self.fetch_scoped_async(address, ContentScope::Cluster, content_id)
+            .await
     }
 
     /// Fetch only from the named data zone. Servers without this RPC refuse
@@ -128,17 +137,17 @@ impl PeerBlobClient {
         zone_id: &str,
         content_id: &str,
     ) -> Result<Vec<u8>, String> {
-        self.fetch_scoped_async(address, Some(zone_id), content_id)
+        self.fetch_scoped_async(address, ContentScope::ZoneObject(zone_id), content_id)
             .await
     }
 
     async fn fetch_scoped_async(
         &self,
         address: &str,
-        zone_id: Option<&str>,
+        scope: ContentScope<'_>,
         content_id: &str,
     ) -> Result<Vec<u8>, String> {
-        if let Some(zone_id) = zone_id {
+        if let ContentScope::ZoneObject(zone_id) | ContentScope::ZoneFile(zone_id) = scope {
             contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, zone_id)
                 .map_err(|error| error.to_string())?;
         }
@@ -166,30 +175,38 @@ impl PeerBlobClient {
         let mut client = ZoneApiServiceClient::new(channel)
             .max_decoding_message_size(contracts::MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(contracts::MAX_GRPC_MESSAGE_BYTES);
-        let method = if zone_id.is_some() {
-            "ReadZoneBlob"
-        } else {
-            "ReadBlob"
-        };
-        let resp = match zone_id {
-            Some(zone_id) => {
+        let (method, response) = match scope {
+            ContentScope::ZoneFile(zone_id) => {
+                let mut request = tonic::Request::new(ReadZoneFileRequest {
+                    zone_id: zone_id.to_owned(),
+                    path: content_id.to_owned(),
+                });
+                request.set_timeout(self.timeout);
+                return client
+                    .read_zone_file(request)
+                    .await
+                    .map(|reply| reply.into_inner().content)
+                    .map_err(|error| format!("ReadZoneFile {address}: {error}"));
+            }
+            ContentScope::ZoneObject(zone_id) => {
                 let mut request = tonic::Request::new(ReadZoneBlobRequest {
                     zone_id: zone_id.to_string(),
                     content_id: content_id.to_string(),
                 });
                 request.set_timeout(self.timeout);
-                client.read_zone_blob(request).await
+                ("ReadZoneBlob", client.read_zone_blob(request).await)
             }
-            None => {
+            ContentScope::Cluster => {
                 let mut request = tonic::Request::new(ReadBlobRequest {
                     content_id: content_id.to_string(),
                 });
                 request.set_timeout(self.timeout);
-                client.read_blob(request).await
+                ("ReadBlob", client.read_blob(request).await)
             }
-        }
-        .map_err(|error| format!("{method} {address}: {error}"))?
-        .into_inner();
+        };
+        let resp = response
+            .map_err(|error| format!("{method} {address}: {error}"))?
+            .into_inner();
         if !resp.error.is_empty() {
             return Err(format!("{method} {address} error: {}", resp.error));
         }
@@ -199,7 +216,7 @@ impl PeerBlobClient {
     /// Blocking fetch on the shared runtime, including from a worker already
     /// executing on that runtime.
     pub(crate) fn fetch(&self, address: &str, content_id: &str) -> Result<Vec<u8>, String> {
-        self.fetch_scoped(address, None, content_id)
+        self.fetch_scoped(address, ContentScope::Cluster, content_id)
     }
 
     /// Blocking scoped fetch on the same shared runtime and connection policy.
@@ -209,7 +226,7 @@ impl PeerBlobClient {
         zone_id: &str,
         content_id: &str,
     ) -> Result<Vec<u8>, String> {
-        self.fetch_scoped(address, Some(zone_id), content_id)
+        self.fetch_scoped(address, ContentScope::ZoneObject(zone_id), content_id)
     }
 
     /// Drive both blocking entry points through the shared runtime bridge,
@@ -217,12 +234,12 @@ impl PeerBlobClient {
     fn fetch_scoped(
         &self,
         address: &str,
-        zone_id: Option<&str>,
+        scope: ContentScope<'_>,
         content_id: &str,
     ) -> Result<Vec<u8>, String> {
         lib::rt::block_on_via(
             &self.runtime,
-            self.fetch_scoped_async(address, zone_id, content_id),
+            self.fetch_scoped_async(address, scope, content_id),
         )
     }
 }
@@ -258,6 +275,15 @@ impl kernel::hal::peer::PeerBlobClient for PeerBlobClient {
         content_id: &str,
     ) -> kernel::hal::peer::PeerBlobResult<Vec<u8>> {
         PeerBlobClient::fetch_in_zone(self, addr, zone_id, content_id)
+    }
+
+    fn read_zone_file(
+        &self,
+        addr: &str,
+        zone: &str,
+        path: &str,
+    ) -> kernel::hal::peer::PeerBlobResult<Vec<u8>> {
+        self.fetch_scoped(addr, ContentScope::ZoneFile(zone), path)
     }
 
     fn install_tls(&self, ca_pem: &[u8], cert_pem: Option<&[u8]>, key_pem: Option<&[u8]>) {

@@ -1,5 +1,6 @@
 //! Kernel mount routing through the production peer adapter and real mTLS.
 use super::*;
+use crate::test_peer::ScopedRpc;
 use kernel::kernel::syscall::KernelSyscall;
 use kernel::kernel::{Kernel, OperationContext};
 use kernel::meta_store::{FileMetadata, LocalMetaStore, MetaStore, DT_REG};
@@ -34,7 +35,7 @@ fn mount_remote_file(
 #[test]
 fn kernel_file_reads_keep_scope_and_backing_path_across_aliases() {
     let runtime = build_kernel_runtime();
-    let fixture = runtime.block_on(Fixture::start_with_scoped(true, true));
+    let fixture = runtime.block_on(Fixture::start_with_scoped(ScopedRpc::File));
     let directory = tempfile::tempdir().unwrap();
     let kernel = Kernel::new();
     let client = Arc::new(PeerBlobClient::new(runtime.handle().clone()));
@@ -83,9 +84,9 @@ fn kernel_file_reads_keep_scope_and_backing_path_across_aliases() {
 }
 
 #[test]
-fn kernel_file_reads_refuse_peers_without_scoped_content() {
+fn kernel_file_reads_refuse_peers_that_only_serve_blobs() {
     let runtime = build_kernel_runtime();
-    let fixture = runtime.block_on(Fixture::start(true));
+    let fixture = runtime.block_on(Fixture::start_with_scoped(ScopedRpc::Blob));
     let directory = tempfile::tempdir().unwrap();
     let kernel = Kernel::new();
     let client = Arc::new(PeerBlobClient::new(runtime.handle().clone()));
@@ -101,7 +102,7 @@ fn kernel_file_reads_refuse_peers_without_scoped_content() {
     let ctx = OperationContext::new("reader", "root", true, None, true);
     let error = KernelSyscall::sys_read(&kernel, "/visible/shared", &ctx, 0, 0)
         .err()
-        .expect("a peer without scoped content must refuse the read");
+        .expect("a peer serving only blobs must refuse the file read");
     assert!(
         error
             .to_string()

@@ -1,6 +1,7 @@
 //! Actual mTLS peer for content and federation client regression tests.
 use nexus_raft::transport::proto::nexus::raft::{
     JoinZoneRequest, JoinZoneResponse, ReadBlobRequest, ReadBlobResponse, ReadZoneBlobRequest,
+    ReadZoneFileRequest, ReadZoneFileResponse,
 };
 use nexus_raft::transport::{generate_node_cert, generate_zone_ca};
 use std::convert::Infallible;
@@ -17,15 +18,38 @@ pub(crate) const BODY: &[u8] = b"private peer fixture";
 
 pub(crate) type ScopedCall = (Option<u64>, String, String);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScopedRpc {
+    None,
+    Blob,
+    File,
+}
+
 #[derive(Clone)]
 struct BlobService {
     calls: Arc<Mutex<Vec<Option<u64>>>>,
     scoped_calls: Arc<Mutex<Vec<ScopedCall>>>,
-    supports_scoped: bool,
+    scoped: ScopedRpc,
     ca_der: Arc<Vec<u8>>,
 }
 
 impl BlobService {
+    fn allow_content(
+        &self,
+        node: Option<u64>,
+        zone: &str,
+        path: &str,
+    ) -> Result<(), tonic::Status> {
+        self.scoped_calls
+            .lock()
+            .unwrap()
+            .push((node, zone.to_owned(), path.to_owned()));
+        if zone == "agent-alice" && path == "/sessions/shared" {
+            return Ok(());
+        }
+        Err(tonic::Status::permission_denied("unavailable zone content"))
+    }
+
     fn peer_node<T>(&self, request: &tonic::Request<T>) -> Option<u64> {
         request
             .extensions()
@@ -65,20 +89,33 @@ impl tonic::server::UnaryService<ReadZoneBlobRequest> for BlobService {
     fn call(&mut self, request: tonic::Request<ReadZoneBlobRequest>) -> Self::Future {
         let node = self.peer_node(&request);
         let request = request.into_inner();
-        self.scoped_calls.lock().unwrap().push((
-            node,
-            request.zone_id.clone(),
-            request.content_id.clone(),
-        ));
-        if request.zone_id != "agent-alice" || request.content_id != "/sessions/shared" {
-            return ready(Err(tonic::Status::permission_denied(
-                "unavailable zone content",
-            )));
-        }
-        ready(Ok(tonic::Response::new(ReadBlobResponse {
-            content: BODY.to_vec(),
-            error: String::new(),
-        })))
+        ready(
+            self.allow_content(node, &request.zone_id, &request.content_id)
+                .map(|()| {
+                    tonic::Response::new(ReadBlobResponse {
+                        content: BODY.to_vec(),
+                        error: String::new(),
+                    })
+                }),
+        )
+    }
+}
+
+impl tonic::server::UnaryService<ReadZoneFileRequest> for BlobService {
+    type Response = ReadZoneFileResponse;
+    type Future = Ready<Result<tonic::Response<ReadZoneFileResponse>, tonic::Status>>;
+
+    fn call(&mut self, request: tonic::Request<ReadZoneFileRequest>) -> Self::Future {
+        let node = self.peer_node(&request);
+        let file = request.into_inner();
+        ready(
+            self.allow_content(node, &file.zone_id, &file.path)
+                .map(|()| {
+                    tonic::Response::new(ReadZoneFileResponse {
+                        content: BODY.to_vec(),
+                    })
+                }),
+        )
     }
 }
 
@@ -114,11 +151,20 @@ impl Service<http::Request<tonic::body::Body>> for BlobService {
                     .unary(handler, request)
                     .await);
             }
-            if handler.supports_scoped
+            if handler.scoped == ScopedRpc::Blob
                 && request.uri().path() == "/nexus.raft.ZoneApiService/ReadZoneBlob"
             {
                 let codec =
                     tonic_prost::ProstCodec::<ReadBlobResponse, ReadZoneBlobRequest>::default();
+                return Ok(tonic::server::Grpc::new(codec)
+                    .unary(handler, request)
+                    .await);
+            }
+            if handler.scoped == ScopedRpc::File
+                && request.uri().path() == "/nexus.raft.ZoneApiService/ReadZoneFile"
+            {
+                let codec =
+                    tonic_prost::ProstCodec::<ReadZoneFileResponse, ReadZoneFileRequest>::default();
                 return Ok(tonic::server::Grpc::new(codec)
                     .unary(handler, request)
                     .await);
@@ -152,18 +198,18 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) async fn start(is_tls: bool) -> Self {
-        Self::start_with_scoped(is_tls, false).await
+        Self::start_with_options(is_tls, ScopedRpc::None, false).await
     }
 
-    pub(crate) async fn start_with_scoped(is_tls: bool, supports_scoped: bool) -> Self {
-        Self::start_with_options(is_tls, supports_scoped, false).await
+    pub(crate) async fn start_with_scoped(scoped: ScopedRpc) -> Self {
+        Self::start_with_options(true, scoped, false).await
     }
 
     pub(crate) async fn start_with_shared_tls() -> Self {
-        Self::start_with_options(true, true, true).await
+        Self::start_with_options(true, ScopedRpc::Blob, true).await
     }
 
-    async fn start_with_options(is_tls: bool, supports_scoped: bool, is_shared: bool) -> Self {
+    async fn start_with_options(is_tls: bool, scoped: ScopedRpc, is_shared: bool) -> Self {
         lib::transport_primitives::ensure_crypto_provider();
         let (ca, ca_key) = generate_zone_ca("root").unwrap();
         let (cert, key) = generate_node_cert(1, "root", &ca, &ca_key, &[], None).unwrap();
@@ -174,7 +220,7 @@ impl Fixture {
         let service = BlobService {
             calls: Arc::clone(&calls),
             scoped_calls: Arc::clone(&scoped_calls),
-            supports_scoped,
+            scoped,
             ca_der: Arc::new(pem::parse(&ca).unwrap().into_contents()),
         };
         let mut builder = Server::builder();
