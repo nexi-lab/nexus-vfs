@@ -110,7 +110,14 @@ fn raft_contents(path: &Path) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
 }
 
 fn refuse_versioned_raft_storage(fixtures: &Path) {
-    for name in ["reader-prepared", "reader-compacted", "reader-snapshot"] {
+    for name in [
+        "reader-prepared",
+        "reader-compacted",
+        "reader-snapshot",
+        "file-reader-prepared",
+        "file-reader-compacted",
+        "file-reader-snapshot",
+    ] {
         let path = fixtures.join(name);
         let before = raft_contents(&path);
         for witness in [false, true] {

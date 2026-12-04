@@ -266,12 +266,14 @@ fn replica_format_fixtures_for_previous_reader() {
             install_snapshot(&path, &destination.join(snapshot_name), &snapshot);
         }
     }
-    reader_floor_fixtures(&destination);
+    reader_floor_fixtures(&destination, false);
+    reader_floor_fixtures(&destination, true);
 }
 
-fn reader_floor_fixtures(destination: &Path) {
-    for name in ["reader-prepared", "reader-compacted", "reader-snapshot"] {
-        let directory = destination.join(name);
+fn reader_floor_fixtures(destination: &Path, files: bool) {
+    let prefix = if files { "file-reader" } else { "reader" };
+    for phase in ["prepared", "compacted", "snapshot"] {
+        let directory = destination.join(format!("{prefix}-{phase}"));
         std::fs::create_dir_all(&directory).unwrap();
         let storage = RaftStorage::open(&directory).unwrap();
         let mut snapshot = Snapshot::default();
@@ -304,11 +306,15 @@ fn reader_floor_fixtures(destination: &Path) {
                 ..Default::default()
             })
             .unwrap();
-        storage.prepare_replica_control_reader().unwrap();
-        if name == "reader-compacted" {
+        if files {
+            storage.prepare_file_reader().unwrap();
+        } else {
+            storage.prepare_replica_control_reader().unwrap();
+        }
+        if phase == "compacted" {
             storage.store_snapshot(&snapshot).unwrap();
             storage.compact(4).unwrap();
-        } else if name == "reader-snapshot" {
+        } else if phase == "snapshot" {
             storage.apply_snapshot(&snapshot).unwrap();
         }
         drop(storage);
@@ -317,7 +323,8 @@ fn reader_floor_fixtures(destination: &Path) {
         // business and witness state machines, including snapshot-only history.
         for witness in [false, true] {
             let storage = RaftStorage::open(&directory).unwrap();
-            assert!(storage.replica_control_reader_required().unwrap());
+            assert_eq!(storage.file_reader_required().unwrap(), files);
+            assert_eq!(storage.replica_control_reader_required().unwrap(), !files);
             let config = RaftConfig {
                 id: 1,
                 is_witness: witness,
