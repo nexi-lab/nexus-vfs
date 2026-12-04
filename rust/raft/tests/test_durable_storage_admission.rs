@@ -319,8 +319,7 @@ fn reader_floor_fixtures(destination: &Path, files: bool) {
         }
         drop(storage);
 
-        // Real current driver boot uses this same retained storage for both
-        // business and witness state machines, including snapshot-only history.
+        // A file-serving zone needs full members, including after log compaction.
         for witness in [false, true] {
             let storage = RaftStorage::open(&directory).unwrap();
             assert_eq!(storage.file_reader_required().unwrap(), files);
@@ -336,8 +335,15 @@ fn reader_floor_fixtures(destination: &Path, files: bool) {
                     .unwrap();
             if witness {
                 let state = WitnessStateMachine::new(&state_store).unwrap();
-                let (node, _driver) = ZoneConsensus::new(config, storage, state, None).unwrap();
-                assert!(node.is_witness());
+                let boot = ZoneConsensus::new(config, storage, state, None);
+                if files {
+                    assert!(
+                        matches!(boot, Err(nexus_raft::raft::RaftError::Config(reason))
+                        if reason == "prepared file storage requires a full managed member")
+                    );
+                } else {
+                    assert!(boot.unwrap().0.is_witness());
+                }
             } else {
                 let state = FullStateMachine::new(&state_store).unwrap();
                 let (node, _driver) = ZoneConsensus::new(config, storage, state, None).unwrap();

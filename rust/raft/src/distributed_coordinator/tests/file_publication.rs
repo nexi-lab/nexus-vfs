@@ -541,6 +541,10 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     let read = |kernel: &Kernel, path| kernel.read(path, &ctx, 0, 0).unwrap().data.unwrap();
     assert_eq!(read(&survivor, "/legacy/indexed"), old_bytes);
     assert_eq!(
+        survivor.read_local_zone_content(name, "/indexed").unwrap(),
+        old_bytes
+    );
+    assert_eq!(
         survivor
             .try_stat("/legacy/indexed", "root")
             .unwrap()

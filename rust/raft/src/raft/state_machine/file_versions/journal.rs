@@ -315,6 +315,7 @@ pub(in crate::raft::state_machine) fn record_rename(
     Ok(None)
 }
 
+#[cfg(test)]
 pub(super) fn entries(
     rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
     owner: &Id,
