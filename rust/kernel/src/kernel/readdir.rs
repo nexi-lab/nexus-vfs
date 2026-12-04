@@ -182,7 +182,10 @@ impl Kernel {
                     .then(|| self.vfs_router.route(&meta.path, &route.zone_id))
                     .flatten();
                 let entry_type = if let Some(child_route) = child_route {
-                    let local_origin = super::syscall_impl::has_local_content_origin(&meta, local_address.as_deref());
+                    let local_origin = super::syscall_impl::has_local_content_origin(
+                        &meta,
+                        local_address.as_deref(),
+                    );
                     match reference_file_metadata(&child_route, &meta, local_origin) {
                         Some(Ok(metadata)) => {
                             if metadata.is_dir {

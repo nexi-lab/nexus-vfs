@@ -38,8 +38,8 @@ pub use authorization::CurrentResourceGrants;
 #[cfg(feature = "experimental-managed-agent-csr")]
 mod csr_cli;
 mod doctor;
-mod federation_mounts;
 mod enrollment_handoff;
+mod federation_mounts;
 mod founder_mounts;
 use founder_mounts::{
     declared_mount_targets, parse_founder_subtree, refuse_aliased_subtrees,
