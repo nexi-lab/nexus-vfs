@@ -1644,6 +1644,24 @@ mod tests {
 
             let manager = StreamManager::new();
             manager.register("/log", c.clone()).unwrap();
+            if failed_base == 3 {
+                let prefix = contracts::FileRange {
+                    offset: 1,
+                    length: Some(5),
+                };
+                assert_eq!(
+                    manager.read_payload_range("/log", prefix).unwrap(),
+                    b"0m1m2"
+                );
+                let overlaps_missing = contracts::FileRange {
+                    length: Some(6),
+                    ..prefix
+                };
+                assert!(matches!(
+                    manager.read_payload_range("/log", overlaps_missing),
+                    Err(StreamManagerError::Backend(StreamError::ReadFailed(_)))
+                ));
+            }
             // Failure at the first frame and after a readable prefix must both
             // fail, including on a closed stream. The lifecycle flag must not
             // turn missing/corrupt content into EOF.
@@ -1805,6 +1823,21 @@ mod tests {
             }
         }
         assert_eq!(c.earliest_offset(), earliest as usize);
+        let manager = crate::stream_manager::StreamManager::new();
+        manager.register("/trim", Arc::new(c)).unwrap();
+        let bytes = manager
+            .read_payload_range(
+                "/trim",
+                contracts::FileRange {
+                    offset: 3,
+                    length: Some(2),
+                },
+            )
+            .unwrap();
+        let retained = (earliest..tail)
+            .map(|seq| format!("v{seq:03}"))
+            .collect::<String>();
+        assert_eq!(bytes, &retained.as_bytes()[3..5]);
         let cold_bytes: u64 = store
             .list_stream_segments(&prefix)
             .unwrap()

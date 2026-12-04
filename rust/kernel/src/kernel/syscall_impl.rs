@@ -117,9 +117,15 @@ struct ResolvedRead {
 }
 
 #[derive(Clone, Copy)]
+enum StreamRead {
+    FrameAt(u64),
+    PayloadBytes,
+}
+
+#[derive(Clone, Copy)]
 struct ReadOptions {
     timeout_ms: u64,
-    stream_offset: u64,
+    stream: StreamRead,
     file_range: FileRange,
 }
 
@@ -127,7 +133,7 @@ impl From<&super::ReadRequest> for ReadOptions {
     fn from(req: &super::ReadRequest) -> Self {
         Self {
             timeout_ms: req.timeout_ms,
-            stream_offset: req.offset,
+            stream: StreamRead::FrameAt(req.offset),
             file_range: FileRange {
                 offset: req.offset,
                 length: req.len,
@@ -236,10 +242,36 @@ impl Kernel {
             max_link_hops,
             ReadOptions {
                 timeout_ms,
-                stream_offset: offset,
+                stream: StreamRead::FrameAt(offset),
                 file_range: FileRange::WHOLE,
             },
         )
+    }
+
+    /// The filesystem service presents a byte view. A stream's byte offset
+    /// belongs to its concatenated payload, while the stream backend owns its frame cursor.
+    pub(super) fn read_service_bytes(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        range: FileRange,
+    ) -> Result<Vec<u8>, KernelError> {
+        let result = self.read_path(
+            path,
+            ctx,
+            1,
+            ReadOptions {
+                timeout_ms: 5000,
+                stream: StreamRead::PayloadBytes,
+                file_range: range,
+            },
+        )?;
+        let data = result.data.unwrap_or_default();
+        if result.entry_type == DT_PIPE {
+            Ok(range.select(data))
+        } else {
+            Ok(data)
+        }
     }
 
     fn read_path(
@@ -386,7 +418,7 @@ impl Kernel {
         let not_found = || KernelError::FileNotFound(path.to_string());
         let ReadOptions {
             timeout_ms,
-            stream_offset: offset,
+            stream,
             file_range,
         } = options;
         self.check_unscoped_content_io(path, route)?;
@@ -518,6 +550,13 @@ impl Kernel {
                 &target_ctx,
             )?;
             let key = address.key();
+            let StreamRead::FrameAt(offset) = stream else {
+                let bytes = self
+                    .stream_manager
+                    .read_payload_range(&key, file_range)
+                    .map_err(super::stream_mgr_err)?;
+                return Ok(SysReadResult::ipc(DT_STREAM, Some(bytes), None));
+            };
             match self
                 .stream_manager
                 .read_at(&key, offset as usize)
@@ -3876,6 +3915,37 @@ mod read_batch_tests {
             len,
             timeout_ms: 5000,
         }
+    }
+
+    #[test]
+    fn service_reads_use_byte_offsets_for_streams_and_consume_one_pipe_frame() {
+        let kernel = kernel_with_backend();
+        let ctx = ctx();
+        kernel.create_stream("/log", 4096).unwrap();
+        kernel.stream_write_nowait("/log", b"abc", &ctx).unwrap();
+        kernel.stream_write_nowait("/log", b"def", &ctx).unwrap();
+        kernel
+            .setattr_create_link("/log-link", "root", "/log")
+            .unwrap();
+        kernel.create_pipe("/pipe", 4096).unwrap();
+        kernel.pipe_write_nowait("/pipe", b"abcdef", &ctx).unwrap();
+        kernel.pipe_write_nowait("/pipe", b"next", &ctx).unwrap();
+        let interval = contracts::FileRange {
+            offset: 2,
+            length: Some(3),
+        };
+        for path in ["/log", "/log-link", "/pipe"] {
+            assert_eq!(
+                kernel.read_service_bytes(path, &ctx, interval).unwrap(),
+                b"cde"
+            );
+        }
+        assert_eq!(
+            kernel
+                .read_service_bytes("/pipe", &ctx, contracts::FileRange::WHOLE)
+                .unwrap(),
+            b"next"
+        );
     }
 
     #[test]
