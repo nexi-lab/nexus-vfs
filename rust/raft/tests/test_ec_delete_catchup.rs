@@ -6,7 +6,8 @@ mod common;
 mod zone_cluster;
 
 use kernel::meta_store::{FileMetadata as MountedMetadata, MetaStore};
-use nexus_raft::prelude::{Command, CommandResult, StateMachine};
+use nexus_raft::prelude::{Command, CommandResult, FullStateMachine, StateMachine};
+use nexus_raft::storage::RedbStore;
 use nexus_raft::transport::proto::nexus::core::FileMetadata;
 use nexus_raft::zone_meta_store::ZoneMetaStore;
 use nexus_raft::{Consistency, ZoneHandle};
@@ -202,5 +203,41 @@ async fn delayed_ec_snapshot_preserves_a_later_committed_delete() {
         (after_delivery, after_restart),
         (false, false),
         "the committed deletion must survive asynchronous snapshot delivery and cold reopen"
+    );
+}
+
+#[test]
+fn swapping_the_raft_and_ec_writers_changes_the_ec_snapshot() {
+    let snapshot = |ec_path: &str| {
+        let disk = RedbStore::open_temporary().unwrap();
+        let mut state = FullStateMachine::new(&disk).unwrap();
+        for key in ["/a", "/b"] {
+            let value = FileMetadata {
+                path: key.into(),
+                version: 1,
+                ..Default::default()
+            };
+            let command = Command::SetMetadata {
+                key: key.into(),
+                value: value.encode_to_vec(),
+            };
+            let applied = if key == ec_path {
+                state.apply_local(&command)
+            } else {
+                state.apply(1, &command)
+            }
+            .unwrap();
+            assert!(!matches!(applied, CommandResult::Error(_)), "{applied:?}");
+        }
+        let entries = state.ec_state_snapshot().unwrap();
+        assert!(entries
+            .iter()
+            .any(|cmd| matches!(cmd, Command::SetMetadata { key, .. } if key == ec_path)));
+        bincode::serialize(&entries).unwrap()
+    };
+    assert_ne!(
+        snapshot("/a"),
+        snapshot("/b"),
+        "the EC image must distinguish which write belongs to the asynchronous owner"
     );
 }
