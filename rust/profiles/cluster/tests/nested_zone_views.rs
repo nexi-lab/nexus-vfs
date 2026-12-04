@@ -571,6 +571,55 @@ fn native_driver_uses_the_same_disk_through_a_surviving_zone_alias() {
 }
 
 #[test]
+fn peer_file_reads_distinguish_same_named_files_on_two_disks() {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+
+    let state = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(state.path());
+    let disks = tempfile::tempdir().unwrap();
+    let ctx = kernel::kernel::OperationContext::new("system", "root", true, None, true);
+    let parent = kernel.vfs_router_arc().route("/old", "root").unwrap();
+    let metadata = parent.metastore.unwrap();
+    let files = [("north", b"north"), ("south", b"south")];
+    for (shelf, body) in files {
+        let disk = disks.path().join(shelf);
+        std::fs::create_dir(&disk).unwrap();
+        let path = format!("/old/{shelf}");
+        let backend = Arc::new(PathLocalBackend::new(&disk, false).unwrap());
+        kernel
+            .mount(
+                &path,
+                MountOptions::new(&ctx, "path-local")
+                    .with_backend(backend)
+                    .with_zone("library")
+                    .with_metastore(Arc::clone(&metadata)),
+            )
+            .unwrap();
+        assert!(
+            kernel
+                .write(&format!("{path}/notes"), &ctx, body, 0)
+                .unwrap()
+                .hit
+        );
+        assert_eq!(std::fs::read(disk.join("notes")).unwrap(), body);
+    }
+
+    manager.mount("root", "/current", "library", true).unwrap();
+    manager.unmount("root", "/old").unwrap();
+    for (shelf, body) in files {
+        let key = format!("/{shelf}/notes");
+        assert_eq!(
+            kernel.read_local_zone_content("library", &key).unwrap(),
+            body
+        );
+        let read = kernel.read(&format!("/current{key}"), &ctx, 0, 0).unwrap();
+        assert_eq!(read.data.as_deref(), Some(body.as_slice()));
+    }
+    manager.shutdown();
+}
+
+#[test]
 fn driver_binding_belongs_to_one_kernel_and_one_live_zone() {
     use backends::storage::path_local::PathLocalBackend;
     use kernel::kernel::convenience::{KernelConvenience, MountOptions};
