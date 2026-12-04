@@ -996,6 +996,7 @@ impl PluginLoader {
         &self,
         path: &Path,
         kernel_handle: &KernelHandle,
+        read_range: nexus_plugin_abi::KernelReadRangeFn,
     ) -> Result<(String, PluginKind), String> {
         // 0. Verify the detached Ed25519 signature next to the plugin
         // against the compile-time-embedded trusted public keys. Done
@@ -1087,7 +1088,14 @@ impl PluginLoader {
                         );
                     }
                 }
-                let handle = unsafe { create_fn(kernel_handle as *const KernelHandle) };
+                let handle = unsafe {
+                    match lib.get::<nexus_plugin_abi::ServiceCreateV2Fn>(
+                        nexus_plugin_abi::symbols::SERVICE_CREATE_V2.as_bytes(),
+                    ) {
+                        Ok(create) => create(kernel_handle, read_range),
+                        Err(_) => create_fn(kernel_handle),
+                    }
+                };
                 if handle.is_null() {
                     return Err(format!("nexus_service_create returned null for '{name}'"));
                 }
