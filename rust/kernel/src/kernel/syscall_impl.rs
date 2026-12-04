@@ -242,6 +242,34 @@ impl Kernel {
         )
     }
 
+    /// The filesystem service presents a byte view. A stream's byte offset
+    /// belongs to its concatenated payload, while its cursor counts records.
+    pub(super) fn read_service_bytes(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        range: FileRange,
+    ) -> Result<Vec<u8>, KernelError> {
+        let result = self.read_path(
+            path,
+            ctx,
+            1,
+            ReadOptions {
+                timeout_ms: 5000,
+                stream_offset: 0,
+                file_range: range,
+            },
+        )?;
+        let data = result.data.unwrap_or_default();
+        match result.entry_type {
+            DT_STREAM => self
+                .stream_collect_all(path)
+                .map(|bytes| range.select(bytes)),
+            DT_PIPE => Ok(range.select(data)),
+            _ => Ok(data),
+        }
+    }
+
     fn read_path(
         &self,
         path: &str,
@@ -3871,6 +3899,34 @@ mod read_batch_tests {
             len,
             timeout_ms: 5000,
         }
+    }
+
+    #[test]
+    fn service_reads_use_byte_offsets_for_streams_and_consume_one_pipe_frame() {
+        let kernel = kernel_with_backend();
+        let ctx = ctx();
+        kernel.create_stream("/log", 4096).unwrap();
+        kernel.stream_write_nowait("/log", b"abc", &ctx).unwrap();
+        kernel.stream_write_nowait("/log", b"def", &ctx).unwrap();
+        kernel.create_pipe("/pipe", 4096).unwrap();
+        kernel.pipe_write_nowait("/pipe", b"abcdef", &ctx).unwrap();
+        kernel.pipe_write_nowait("/pipe", b"next", &ctx).unwrap();
+        let interval = contracts::FileRange {
+            offset: 2,
+            length: Some(3),
+        };
+        for path in ["/log", "/pipe"] {
+            assert_eq!(
+                kernel.read_service_bytes(path, &ctx, interval).unwrap(),
+                b"cde"
+            );
+        }
+        assert_eq!(
+            kernel
+                .read_service_bytes("/pipe", &ctx, contracts::FileRange::WHOLE)
+                .unwrap(),
+            b"next"
+        );
     }
 
     #[test]

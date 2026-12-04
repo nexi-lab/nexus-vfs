@@ -196,6 +196,7 @@ pub enum PluginResult {
 /// instance. The kernel guarantees this by holding a strong reference
 /// to itself while any plugin is loaded.
 #[repr(C)]
+#[derive(Clone)]
 pub struct KernelHandle {
     /// `sys_read(kernel, path, out_buf, out_len) -> i32`
     ///
@@ -401,6 +402,8 @@ pub mod symbols {
     // ── Service plugin symbols ──────────────────────────────────
     /// `fn(kernel: *const KernelHandle) -> *mut c_void`
     pub const SERVICE_CREATE: &str = "nexus_service_create";
+    /// Optional service constructor accepting a positional read callback.
+    pub const SERVICE_CREATE_V2: &str = "nexus_service_create_v2";
     /// `fn(svc, method, payload, len, out_buf, out_len) -> i32`
     pub const SERVICE_DISPATCH: &str = "nexus_service_dispatch";
     /// `fn(svc, ctx, method, payload, len, out_buf, out_len) -> i32` — OPTIONAL.
@@ -548,6 +551,22 @@ pub type NexusFreeFn = unsafe extern "C" fn(ptr: *mut u8, len: usize);
 
 /// Type of the `nexus_service_create` symbol.
 pub type ServiceCreateFn = unsafe extern "C" fn(kernel: *const KernelHandle) -> *mut c_void;
+
+/// Read at most `length` bytes starting at `offset` in the mounted byte view.
+/// EOF returns success and zero bytes. The host owns the resulting buffer
+/// and the service releases it through `KernelHandle::free_buf`.
+pub type KernelReadRangeFn = unsafe extern "C" fn(
+    kernel: *const c_void,
+    path: *const c_char,
+    offset: u64,
+    length: u64,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32;
+
+/// A service exporting both constructors receives exactly one creation call.
+pub type ServiceCreateV2Fn =
+    unsafe extern "C" fn(kernel: *const KernelHandle, read: KernelReadRangeFn) -> *mut c_void;
 
 /// Authenticated caller credentials passed to `nexus_service_dispatch_v2`.
 ///
