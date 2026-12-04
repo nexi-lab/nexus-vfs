@@ -5,6 +5,7 @@ mod common;
 #[path = "common/zone_cluster.rs"]
 mod zone_cluster;
 
+use nexus_raft::prelude::{Command, CommandResult, StateMachine};
 use nexus_raft::transport::proto::nexus::core::FileMetadata;
 use nexus_raft::{Consistency, ZoneHandle};
 use prost::Message;
@@ -118,5 +119,74 @@ async fn a_returning_learner_observes_an_offline_delete_after_compaction() {
         (incremental, compacted_delete, restarted_writer),
         (false, false, false),
         "deleted file still visible after incremental, compacted-delete or restarted-writer recovery"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delayed_ec_snapshot_preserves_a_later_committed_delete() {
+    let founder = Node::new();
+    let follower = Node::new();
+    let owner = found(&founder, vec![]).await;
+    let learner = follower.start(vec![founder.endpoint()]).await;
+    join_as_learner(&learner, &follower, &founder, &follower.endpoint()).await;
+
+    let path = "/ordinary/committed-file";
+    let zone = owner.get_zone(ZONE).unwrap();
+    let file = FileMetadata {
+        path: path.into(),
+        version: 1,
+        ..Default::default()
+    };
+    tokio::task::block_in_place(|| zone.set_metadata(path, file.encode_to_vec(), Consistency::Sc))
+        .unwrap();
+    eventually("strong file to reach the learner", || {
+        has_key(&learner, path)
+    })
+    .await;
+
+    let marker = "/ordinary/independent-ec-file";
+    create(&learner.get_zone(ZONE).unwrap(), marker);
+    let snapshot = consensus(&learner)
+        .with_state_machine(|state| state.ec_state_snapshot())
+        .await
+        .unwrap();
+    assert!(snapshot
+        .iter()
+        .any(|cmd| matches!(cmd, Command::SetMetadata { key, .. } if key == marker)));
+
+    tokio::task::block_in_place(|| zone.delete_metadata(path, Consistency::Sc)).unwrap();
+    eventually("committed absence on both nodes", || async {
+        !has_key(&owner, path).await && !has_key(&learner, path).await
+    })
+    .await;
+    drop(zone);
+    stop(learner).await;
+    stop(owner).await;
+    let owner = restart_member(&founder, vec![]).await;
+    assert!(
+        !has_key(&owner, path).await,
+        "cold Raft recovery preserves the deletion"
+    );
+
+    // Pause delivery between the production snapshot producer and the
+    // receiver's apply call so the two replication paths have a known order.
+    for command in snapshot {
+        let result = consensus(&owner)
+            .apply_ec_from_peer(command, 0)
+            .await
+            .unwrap();
+        assert!(!matches!(result, CommandResult::Error(_)), "{result:?}");
+    }
+    assert!(has_key(&owner, marker).await);
+    let after_delivery = has_key(&owner, path).await;
+    stop(owner).await;
+    let reopened = restart_member(&founder, vec![]).await;
+    let after_restart = has_key(&reopened, path).await;
+    assert!(has_key(&reopened, marker).await);
+    stop(reopened).await;
+    assert_eq!(
+        (after_delivery, after_restart),
+        (false, false),
+        "the committed deletion must survive asynchronous snapshot delivery and cold reopen"
     );
 }
