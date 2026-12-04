@@ -1937,9 +1937,9 @@ pub(crate) fn stat_status(error: KernelError) -> Status {
         KernelError::MetadataVisibility(error) => {
             let mut status = Status::unavailable(error.message);
             status.metadata_mut().insert_bin(
-                "nexus-visibility-bin",
+                contracts::metadata_visibility::GRPC_TRAILER,
                 tonic::metadata::MetadataValue::from_bytes(
-                    visibility_data(error.reason).to_string().as_bytes(),
+                    error.reason.wire_data().to_string().as_bytes(),
                 ),
             );
             status
@@ -1978,28 +1978,9 @@ fn kernel_err_code(err: &KernelError) -> RpcErrorCode {
     }
 }
 
-fn visibility_data(reason: kernel::meta_store::MetadataVisibility) -> serde_json::Value {
-    use kernel::meta_store::MetadataVisibility;
-    use serde_json::json;
-    match reason {
-        MetadataVisibility::ReadBarrierTimeout => json!({"reason": "ReadBarrierTimeout"}),
-        MetadataVisibility::ReplicaBehind { required, applied } => json!({
-            "reason": "ReplicaBehind", "required_index": required.to_string(), "applied_index": applied.to_string(),
-        }),
-        MetadataVisibility::CommittedNotVisible { committed, applied } => {
-            let mut data =
-                json!({"reason":"CommittedNotVisible", "applied_index":applied.to_string()});
-            if let Some(index) = committed {
-                data["committed_index"] = json!(index.to_string());
-            }
-            data
-        }
-    }
-}
-
 fn encode_kernel_error(error: &KernelError) -> Vec<u8> {
     let data = match error {
-        KernelError::MetadataVisibility(detail) => Some(visibility_data(detail.reason)),
+        KernelError::MetadataVisibility(detail) => Some(detail.reason.wire_data()),
         _ => None,
     };
     rpc_error_payload(kernel_err_code(error), &error.to_string(), data)
