@@ -1893,6 +1893,52 @@ mod tests {
     }
 
     #[test]
+    fn reference_stat_requires_an_advertised_observation_and_preserves_driver_errors() {
+        unsafe extern "C" fn observe(
+            _: *mut c_void,
+            path: *const std::ffi::c_char,
+            out: *mut nexus_plugin_abi::ReferenceStatV1,
+        ) -> i32 {
+            match unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes() {
+                b"missing" => PluginResult::NotFound as i32,
+                b"denied" => PluginResult::PermissionDenied as i32,
+                path => {
+                    unsafe {
+                        out.write(nexus_plugin_abi::ReferenceStatV1 {
+                            size: 23,
+                            mode: 0o640,
+                            modified_at_ms: -50,
+                            has_modified_at: 1,
+                            is_dir: if path == b"invalid" { 2 } else { 0 },
+                        });
+                    }
+                    0
+                }
+            }
+        }
+        let mut store = build_stub_store_with_rmdir(None);
+        assert!(!store.supports_reference_metadata());
+        assert!(store.reference_metadata("file").is_none());
+        store.reference_stat_fn = Some(observe);
+        assert!(store.supports_reference_metadata());
+        let attrs = store.reference_metadata("file").unwrap().unwrap();
+        assert_eq!(
+            (attrs.size, attrs.mode, attrs.modified_at_ms, attrs.is_dir),
+            (23, 0o640, Some(-50), false)
+        );
+        for (path, kind) in [
+            ("missing", std::io::ErrorKind::NotFound),
+            ("denied", std::io::ErrorKind::PermissionDenied),
+            ("invalid", std::io::ErrorKind::InvalidData),
+        ] {
+            assert_eq!(
+                store.reference_metadata(path).unwrap().unwrap_err().kind(),
+                kind
+            );
+        }
+    }
+
+    #[test]
     fn dylib_rmdir_passes_recursive_flag_through_to_driver() {
         // v5 ABI pin: when the driver exports nexus_driver_rmdir,
         // DylibObjectStore::rmdir(_, recursive=true) reaches the
