@@ -27,11 +27,10 @@
 //!   3. afterwards the learner's own write is visible to its reads and the
 //!      leader sees the learner replicating again.
 
-#![cfg(all(feature = "grpc", has_protos))]
-
-mod common;
-#[path = "common/lossy_link.rs"]
+#[path = "../../../raft/tests/common/lossy_link.rs"]
 mod lossy_link;
+#[path = "common/ports.rs"]
+mod ports;
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -108,7 +107,7 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     );
 
     let (leader_dir, leader_id) = node_dir();
-    let leader_bind = common::node_bind_addr();
+    let leader_bind = format!("127.0.0.1:{}", ports::free_port());
     let leader_zm = ZoneManager::with_node_id(
         "leader",
         leader_id,
@@ -127,8 +126,8 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     eventually("the founder elects itself", || leader.is_leader()).await;
 
     let (learner_dir, learner_id) = node_dir();
-    let learner_bind = common::node_bind_addr();
-    let link_addr = common::node_bind_socket_addr();
+    let learner_bind = format!("127.0.0.1:{}", ports::free_port());
+    let link_addr = std::net::SocketAddr::from(([127, 0, 0, 1], ports::free_port()));
     let link = LossyLink::start(link_addr, &learner_bind).await;
     let learner_zm = ZoneManager::with_node_id(
         "learner",
