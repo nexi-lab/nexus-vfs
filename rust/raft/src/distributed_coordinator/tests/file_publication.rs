@@ -46,10 +46,18 @@ fn start(id: u64, data: &Path, addr: &str, tls: Option<TlsFiles>) -> Arc<ZoneMan
 }
 
 fn mount_kernel(manager: &Arc<ZoneManager>, address: &str, native: Option<&Path>) -> Arc<Kernel> {
-    let kernel = Arc::new(Kernel::new());
-    let router = kernel.vfs_router_arc();
     let backend = native
         .map(|path| Arc::new(PathLocalBackend::new(path, true).unwrap()) as Arc<dyn ObjectStore>);
+    mount_kernel_with_backend(manager, address, backend)
+}
+
+fn mount_kernel_with_backend(
+    manager: &Arc<ZoneManager>,
+    address: &str,
+    backend: Option<Arc<dyn ObjectStore>>,
+) -> Arc<Kernel> {
+    let kernel = Arc::new(Kernel::new());
+    let router = kernel.vfs_router_arc();
     router.add_mount("/", "root", backend, false);
     let root = manager.get_zone("root").unwrap();
     router.install_metastore(
@@ -235,6 +243,7 @@ fn preparing_members_preserves_native_reads_until_publication() {
     manager.shutdown();
 }
 
+mod import_origin;
 mod learner_snapshot;
 mod namespace;
 mod native_retirement;
@@ -335,11 +344,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
                     && n.leader_id() == Some(leader.id())
                     && n.term() == leader.term()
             }) {
-                match try_select_empty_zone(&nodes[i], name) {
-                    Ok(()) => break i,
-                    Err(crate::raft::RaftError::NotLeader { .. }) => {}
-                    Err(error) => panic!("selecting shared file format: {error}"),
-                }
+                break i;
             }
         }
         assert!(
@@ -349,7 +354,43 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         std::thread::sleep(Duration::from_millis(50));
     };
     drop(replicas);
+    let ctx = OperationContext::new("reader", "root", true, None, true);
+    let cas_disk = tempfile::tempdir().unwrap();
+    let cas = Arc::new(
+        backends::storage::cas_local::CasLocalBackend::new(cas_disk.path(), false).unwrap(),
+    );
+    let old_bytes = b"file from CAS";
+    let confirmed = b"file from PAS";
+    let old = cas.write_content(old_bytes, "", &ctx, 0).unwrap();
+    let key = format!("/{}", old.content_id);
+    let source_disk = tempfile::tempdir().unwrap();
+    let (_, imported) = import_origin::write_legacy_file(
+        &nodes[writer_index],
+        name,
+        &addresses[writer_index],
+        Arc::new(PathLocalBackend::new(source_disk.path(), false).unwrap()),
+        &key,
+        confirmed,
+        &ctx,
+    );
+    let node = nodes[writer_index].get_zone(name).unwrap().consensus_node();
+    let runtime = nodes[writer_index].runtime_handle();
+    runtime.block_on(node.enable_file_format()).unwrap();
+    let manifest = import_origin::import_manifest(std::slice::from_ref(&imported));
+    for operation in [
+        Operation::ImportPage(imported),
+        Operation::ActivatePublication(manifest),
+    ] {
+        let receipt = runtime
+            .block_on(node.propose(Command::FileVersion(operation)))
+            .unwrap();
+        assert!(matches!(receipt, CommandResult::Success), "{receipt:?}");
+    }
+    drop(node);
     for manager in &nodes {
+        manager
+            .mount_subtree("root", "/legacy", name, "/", false)
+            .unwrap();
         manager
             .mount_subtree("root", "/left", name, "/volumes/first", false)
             .unwrap();
@@ -357,7 +398,6 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
             .mount_subtree("root", "/right", name, "/volumes/second", false)
             .unwrap();
     }
-    let ctx = OperationContext::new("reader", "root", true, None, true);
     let writer = mount_kernel(&nodes[writer_index], &addresses[writer_index], None);
     let left = "/left/ledger";
     let right = "/right/ledger";
@@ -434,7 +474,31 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         );
         std::thread::sleep(Duration::from_millis(50));
     };
-    let survivor = mount_kernel(&nodes[leader], &addresses[leader], None);
+    source_disk.close().unwrap();
+    let survivor = mount_kernel_with_backend(&nodes[leader], &addresses[leader], Some(cas.clone()));
+    let legacy_path = format!("/legacy{key}");
+    let selected = survivor.try_stat(&legacy_path, "root").unwrap().unwrap();
+    assert_eq!(
+        selected.content_id.as_deref(),
+        Some(old.content_id.as_str())
+    );
+    assert_eq!(
+        selected.last_writer_address.as_deref(),
+        Some(addresses[writer_index].as_str())
+    );
+    assert_eq!(cas.read_content(&old.content_id, &ctx).unwrap(), old_bytes);
+    assert_eq!(
+        survivor
+            .read(&legacy_path, &ctx, 0, 0)
+            .unwrap()
+            .data
+            .unwrap(),
+        confirmed
+    );
+    assert_eq!(
+        survivor.read_local_zone_content(name, &key).unwrap(),
+        confirmed
+    );
     let read = |kernel: &Kernel, path| kernel.read(path, &ctx, 0, 0).unwrap().data.unwrap();
     assert_eq!(read(&survivor, left), first);
     assert_eq!(read(&survivor, right), b"second volume");
@@ -558,7 +622,6 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
 fn running_native_mount_switches_only_after_its_manifest_commits() {
     use crate::raft::file_versions::ImportPage;
     use crate::raft::StateMachine;
-    use sha2::{Digest, Sha256};
 
     let raft = tempfile::tempdir().unwrap();
     let disk = tempfile::tempdir().unwrap();
@@ -598,12 +661,7 @@ fn running_native_mount_switches_only_after_its_manifest_commits() {
         .unwrap()
         .unwrap()
         .unwrap();
-    let mut hash = Sha256::new();
-    hash.update(b"nexus.file-import.page.v1");
-    hash.update(0_u64.to_be_bytes());
-    hash.update([0_u8; 32]);
-    hash.update(original);
-    let source_root: [u8; 32] = hash.finalize().into();
+    let source_root = ImportPage::commitment(0, &[0; 32], original);
     let source = ImportPage {
         key: key.into(),
         attributes: raw.clone(),

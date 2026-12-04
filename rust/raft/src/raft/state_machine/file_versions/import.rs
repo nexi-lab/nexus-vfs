@@ -7,6 +7,19 @@ use prost::Message;
 use redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
 use sha2::{Digest, Sha256};
 
+impl ImportPage {
+    /// Commit to this extent, its position, and the remainder of the source.
+    pub fn commitment(offset: u64, next_page_hash: &[u8; 32], bytes: &[u8]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"nexus.file-import.page.v1")
+            .chain_update(offset.to_be_bytes())
+            .chain_update(next_page_hash)
+            .chain_update(bytes)
+            .finalize()
+            .into()
+    }
+}
+
 /// Keep the source wire image, including unknown fields. Only the observed
 /// backing-file timestamp can supersede the raw inode's modification time.
 pub fn imported_attributes(
@@ -148,12 +161,7 @@ impl FullStateMachine {
         if start != prefix {
             return Ok(refuse("source extent out of order"));
         }
-        let mut hash = Sha256::new();
-        hash.update(b"nexus.file-import.page.v1");
-        hash.update(start.to_be_bytes());
-        hash.update(input.next_page_hash);
-        hash.update(&input.bytes);
-        let actual: [u8; 32] = hash.finalize().into();
+        let actual = ImportPage::commitment(start, &input.next_page_hash, &input.bytes);
         if expected_page_hash != actual || (end == size && input.next_page_hash != [0; 32]) {
             return Ok(refuse("source page commitment mismatch"));
         }
