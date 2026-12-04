@@ -878,8 +878,8 @@ enum Cmd {
         /// looking for zones (presence of `<zone>/raft/raft.redb`).
         #[arg(long)]
         data_dir: PathBuf,
-        /// Restrict the audit to a single zone id — defaults to all
-        /// zones found on disk.
+        /// Inspect this zone. A live audit queries its current status directly.
+        /// Omitting the selector audits the zones discovered in the data directory.
         #[arg(long)]
         zone: Option<String>,
         /// Audit the running daemon's replication (peer progress, replica

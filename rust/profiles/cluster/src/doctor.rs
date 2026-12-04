@@ -391,10 +391,10 @@ fn audit_zones(
 
 /// `doctor --live`: replication health of the RUNNING daemon at `endpoint`.
 ///
-/// Per-peer progress and replica lag are observations the daemon keeps in
-/// memory and never persists, so the on-disk audit cannot see them; each zone
-/// found under `data_dir` is read through the daemon's `ZoneStatus`, as this
-/// node. Alarms (exit 2), each held for at least `stall`:
+/// The daemon supplies replica progress through `ZoneStatus`. An explicit
+/// zone goes directly to the daemon. Without a selector the data directory
+/// supplies candidate zones. Live health requires observations from at least
+/// one resident replica. The following progress alarms use `stall`:
 ///
 ///   * `PEER_STUCK_IN_SNAPSHOT` / `PEER_STUCK_IN_PROBE` — on the leader, a
 ///     member behind the commit index holds that flow-control state without
@@ -418,7 +418,13 @@ pub(super) async fn run_live(
     zone_filter: Option<&str>,
     stall: std::time::Duration,
 ) -> Result<()> {
-    let zones = discover_zones(data_dir, zone_filter)?;
+    let zones = match zone_filter {
+        Some(zone) => vec![zone.to_owned()],
+        None => discover_zones(data_dir, None)?
+            .into_iter()
+            .map(|(zone, _)| zone)
+            .collect(),
+    };
     println!(
         "# Doctor (live) — {} zone(s) under {}, via {endpoint}",
         zones.len(),
@@ -426,7 +432,8 @@ pub(super) async fn run_live(
     );
     println!();
     let mut alarmed = 0usize;
-    for (zone_id, _) in &zones {
+    let mut inspected = 0usize;
+    for zone_id in &zones {
         println!("## zone '{zone_id}'");
         let report =
             match nexus_raft::transport::call_zone_status_rpc(endpoint, zone_id, tls.clone(), 10)
@@ -434,11 +441,11 @@ pub(super) async fn run_live(
             {
                 Ok(status) => audit_replication(&status, stall),
                 Err(error) => ReplicationReport {
-                    lines: Vec::new(),
                     alarms: vec![format!(
                         "DAEMON_UNREACHABLE: ZoneStatus({zone_id}) via {endpoint} failed — is the \
                      daemon running in this environment?  {error}"
                     )],
+                    ..ReplicationReport::default()
                 },
             };
         for line in &report.lines {
@@ -447,23 +454,26 @@ pub(super) async fn run_live(
         for alarm in &report.alarms {
             println!("  ALARM  {alarm}");
         }
-        if report.alarms.is_empty() {
-            println!("  OK");
-        } else {
+        inspected += usize::from(report.inspected);
+        if !report.alarms.is_empty() {
             alarmed += 1;
+        } else if report.inspected {
+            println!("  OK");
         }
         println!();
     }
     println!(
-        "Summary: {alarmed} alarmed / {} total zone(s).  {}",
+        "Summary: {alarmed} alarmed / {} total zone(s).  {inspected} inspected.  {}",
         zones.len(),
-        if alarmed == 0 {
-            "Replication looks healthy."
-        } else {
+        if alarmed > 0 {
             "A replica that is not fed converges only once the alarm clears."
+        } else if inspected == 0 {
+            "No resident replica supplied replication facts."
+        } else {
+            "Replication looks healthy."
         }
     );
-    if alarmed > 0 {
+    if alarmed > 0 || inspected == 0 {
         std::process::exit(2);
     }
     Ok(())
@@ -472,6 +482,7 @@ pub(super) async fn run_live(
 /// What one zone's `ZoneStatus` says about replication.
 #[derive(Debug, Default)]
 struct ReplicationReport {
+    inspected: bool,
     lines: Vec<String>,
     alarms: Vec<String>,
 }
@@ -502,6 +513,7 @@ fn audit_replication(
         );
         return report;
     };
+    report.inspected = true;
     let secs = |ms: u64| ms / 1000;
     report.lines.push(format!(
         "leader     = {}  term = {}  commit = {}  applied = {}",
