@@ -3700,8 +3700,7 @@ impl Kernel {
             let has_local_references = route
                 .backend
                 .as_ref()
-                .and_then(|backend| backend.resolve_physical_path(""))
-                .is_some();
+                .is_some_and(|backend| backend.supports_reference_metadata());
             // Directories that exist because something below them does — see
             // [`implied_relative_dirs`] for why a listing derives them instead of
             // reading rows that a write never planted.

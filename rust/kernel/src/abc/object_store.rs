@@ -299,6 +299,11 @@ pub trait ObjectStore: Send + Sync {
         None
     }
 
+    /// Whether directory entries backed by path references have live attributes.
+    fn supports_reference_metadata(&self) -> bool {
+        self.resolve_physical_path("").is_some()
+    }
+
     /// Revalidate a local reference without changing its durable metadata.
     ///
     /// Uses the same physical-path capability as the descriptor cache. CAS,
