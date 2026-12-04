@@ -9,7 +9,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use kernel::abc::object_store::{BackendStat, ObjectStore, StorageError, WriteResult};
+use kernel::abc::object_store::{
+    BackendStat, ObjectStore, ReferenceMetadata, StorageError, WriteResult,
+};
 
 ///
 /// Mounts an external local folder into Nexus. Files remain at original
@@ -34,6 +36,23 @@ impl LocalConnectorBackend {
             follow_symlinks,
             fsync,
         })
+    }
+
+    /// Observe the referenced file through the connector’s configured path policy.
+    pub fn stat_reference(&self, path: &str) -> Result<ReferenceMetadata, StorageError> {
+        let target = if path.is_empty() {
+            self.root_path.clone()
+        } else {
+            self.resolve_path(path)?
+        };
+        let md = fs::metadata(&target).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                StorageError::NotFound(path.to_string())
+            } else {
+                StorageError::IOError(e)
+            }
+        })?;
+        Ok(ReferenceMetadata::from(md))
     }
 
     /// Resolve virtual path to physical path with escape detection.
@@ -232,22 +251,23 @@ impl ObjectStore for LocalConnectorBackend {
     }
 
     fn stat(&self, path: &str) -> Result<BackendStat, StorageError> {
-        let target = if path.is_empty() {
-            self.root_path.clone()
-        } else {
-            self.resolve_path(path)?
-        };
-        let md = fs::metadata(&target).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                StorageError::NotFound(path.to_string())
-            } else {
-                StorageError::IOError(e)
-            }
-        })?;
+        let attrs = self.stat_reference(path)?;
         Ok(BackendStat {
-            size: if md.is_dir() { 0 } else { md.len() },
-            is_dir: md.is_dir(),
+            size: if attrs.is_dir { 0 } else { attrs.size },
+            is_dir: attrs.is_dir,
         })
+    }
+
+    fn supports_reference_metadata(&self) -> bool {
+        true
+    }
+
+    fn reference_metadata(&self, path: &str) -> Option<io::Result<ReferenceMetadata>> {
+        Some(self.stat_reference(path).map_err(|e| match e {
+            StorageError::IOError(e) => e,
+            StorageError::NotFound(_) => io::ErrorKind::NotFound.into(),
+            StorageError::NotSupported(_) => io::ErrorKind::Unsupported.into(),
+        }))
     }
 
     fn list_dir(&self, path: &str) -> Result<Vec<String>, StorageError> {
