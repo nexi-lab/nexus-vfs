@@ -324,3 +324,75 @@ async fn measure_point_batch_and_directory_for_materialized_references() {
         );
     }
 }
+
+/// Inspect the persisted authority a conditional publisher could have captured
+/// before the node stopped. The two consecutive boots on A control for startup
+/// changes that occur even when the physical directory is unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "compare stopped native zone images with a supplied signed connector"]
+async fn inspect_cold_mount_authority_across_an_external_disk_swap() {
+    use nexus_raft::prelude::{FullStateMachine, RedbStore};
+    use nexus_raft::transport::proto::nexus::core::FileMetadata;
+    use prost::Message;
+
+    let host = DiskHost::new();
+    let saved = host.root.path().join("saved");
+    let other = host.root.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("ledger"), b"replacement directory").unwrap();
+    let mut images = Vec::new();
+    for boot in 0..4 {
+        if boot == 2 {
+            std::fs::rename(&host.disk, &saved).unwrap();
+            std::fs::rename(&other, &host.disk).unwrap();
+        } else if boot == 3 {
+            std::fs::rename(&host.disk, &other).unwrap();
+            std::fs::rename(&saved, &host.disk).unwrap();
+        }
+        {
+            let _daemon = host.boot().await;
+            let mut fs = Vfs::dial_ready(host.port, BUDGET).await;
+            let file = "/agents/files/ledger";
+            if boot == 0 {
+                fs.write_file(file, b"first directory", "").await.unwrap();
+            }
+            let bytes = fs.read_file(file, "").await.unwrap();
+            assert_eq!(bytes, std::fs::read(host.disk.join("ledger")).unwrap());
+        }
+        let mut image = Vec::new();
+        for (zone, key) in [
+            ("root", "/agents"),
+            ("library", "/agents/files"),
+            ("library", "/agents/files/ledger"),
+        ] {
+            let db = RedbStore::open(host.root.path().join("data").join(zone).join("sm")).unwrap();
+            let state = FullStateMachine::new(&db).unwrap();
+            let raw = state
+                .get_metadata(key)
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing {zone}:{key} after boot {boot}"));
+            let inode = FileMetadata::decode(raw.as_slice()).unwrap();
+            eprintln!(
+                "boot={boot} {zone}:{key} kind={} zone={} subtree={} version={} content_id={}",
+                inode.entry_type,
+                inode.target_zone_id,
+                inode.target_subtree,
+                inode.version,
+                inode.content_id
+            );
+            image.push(raw);
+        }
+        images.push(image);
+    }
+    for (i, key) in ["zone mount", "native mount", "file"]
+        .into_iter()
+        .enumerate()
+    {
+        eprintln!(
+            "cold {key} raw row equality: A/A={} A/B={} A/returned-A={}",
+            images[0][i] == images[1][i],
+            images[1][i] == images[2][i],
+            images[0][i] == images[3][i]
+        );
+    }
+}
