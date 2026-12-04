@@ -1,5 +1,6 @@
 //! A real disk scan must preserve a concurrent syscall write across database reopen.
 use backends::storage::path_local::PathLocalBackend;
+use kernel::abc::meta_store::NativeMountLifetime;
 use kernel::kernel::convenience::{KernelConvenience, MountOptions};
 use kernel::kernel::{Kernel, OperationContext};
 use kernel::meta_store::{FileMetadata, LocalMetaStore, MetaStore, MetadataInsert};
@@ -8,29 +9,51 @@ use std::time::Duration;
 
 type ReadGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
-struct PausedRead {
+enum PauseAt {
+    Read,
+    Insert(std::sync::mpsc::Sender<MetadataInsert>),
+}
+
+struct PausedStore {
     inner: Arc<dyn MetaStore>,
     pause: std::sync::Mutex<Option<ReadGate>>,
+    at: PauseAt,
 }
 type StoreResult<T> = Result<T, kernel::meta_store::MetaStoreError>;
 
-impl MetaStore for PausedRead {
+impl PausedStore {
+    fn wait(&self) {
+        let gate = self.pause.lock().unwrap().take();
+        if let Some((entered, resume)) = gate {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(15)).unwrap();
+        }
+    }
+}
+
+impl MetaStore for PausedStore {
     fn get(&self, path: &str) -> StoreResult<Option<FileMetadata>> {
         let row = self.inner.get(path)?;
-        if row.is_none() && path.ends_with("/ledger") {
-            let pause = self.pause.lock().unwrap().take();
-            if let Some((inspected, resume)) = pause {
-                inspected.send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(15)).unwrap();
-            }
+        if matches!(self.at, PauseAt::Read) && row.is_none() && path.ends_with("/ledger") {
+            self.wait();
         }
         Ok(row)
     }
     fn put(&self, path: &str, row: FileMetadata) -> StoreResult<()> {
         self.inner.put(path, row)
     }
-    fn insert_if_absent(&self, row: FileMetadata) -> StoreResult<MetadataInsert> {
-        self.inner.insert_if_absent(row)
+    fn insert_observation(
+        &self,
+        row: FileMetadata,
+        source: &NativeMountLifetime,
+    ) -> StoreResult<MetadataInsert> {
+        if let PauseAt::Insert(receipt) = &self.at {
+            self.wait();
+            let result = self.inner.insert_observation(row, source)?;
+            receipt.send(result).unwrap();
+            return Ok(result);
+        }
+        self.inner.insert_observation(row, source)
     }
     fn delete(&self, path: &str) -> StoreResult<bool> {
         self.inner.delete(path)
@@ -57,7 +80,8 @@ fn a_disk_scan_preserves_a_successful_concurrent_write_after_reopen() {
         let ctx = OperationContext::new("librarian", "root", true, None, true);
         let (inspected, waiting) = std::sync::mpsc::channel();
         let (resume, paused) = std::sync::mpsc::channel();
-        let delayed = PausedRead {
+        let delayed = PausedStore {
+            at: PauseAt::Read,
             inner: store.clone(),
             pause: std::sync::Mutex::new(Some((inspected, paused))),
         };
@@ -83,32 +107,6 @@ fn a_disk_scan_preserves_a_successful_concurrent_write_after_reopen() {
 }
 
 #[test]
-fn a_version_zero_directory_is_occupied() {
-    use kernel::meta_store::{DT_DIR, DT_REG};
-    let store = LocalMetaStore::in_memory().unwrap();
-    let directory = FileMetadata {
-        path: "/shelf".into(),
-        entry_type: DT_DIR,
-        version: 0,
-        ..Default::default()
-    };
-    let observed = FileMetadata {
-        entry_type: DT_REG,
-        version: 1,
-        ..directory.clone()
-    };
-    assert_eq!(
-        store.insert_if_absent(directory.clone()).unwrap(),
-        MetadataInsert::Created
-    );
-    assert_eq!(
-        store.insert_if_absent(observed).unwrap(),
-        MetadataInsert::Occupied(DT_DIR)
-    );
-    assert_eq!(store.get("/shelf").unwrap(), Some(directory));
-}
-
-#[test]
 fn peer_content_discovery_uses_the_mount_that_served_the_bytes() {
     use nexus_raft::blob_fetcher::BlobFetcher;
     use nexus_raft::blob_fetcher_handler::KernelBlobFetcher;
@@ -120,7 +118,8 @@ fn peer_content_discovery_uses_the_mount_that_served_the_bytes() {
     let replacement = Arc::new(LocalMetaStore::in_memory().unwrap());
     let (inspected, waiting) = std::sync::mpsc::channel();
     let (resume, paused) = std::sync::mpsc::channel();
-    let delayed = PausedRead {
+    let delayed = PausedStore {
+        at: PauseAt::Read,
         inner: original.clone(),
         pause: std::sync::Mutex::new(Some((inspected, paused))),
     };
@@ -155,8 +154,77 @@ fn peer_content_discovery_uses_the_mount_that_served_the_bytes() {
         .unwrap();
     assert_eq!(runtime.block_on(fetcher.read(ledger)).unwrap(), b"old");
     let observed = replacement.get(ledger).unwrap().unwrap();
+    assert_eq!((observed.size, observed.content_id.as_deref()), (3, None));
+}
+
+#[test]
+fn queued_observation_cannot_register_after_the_same_disk_and_store_return() {
+    let disk = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let database = state.path().join("metadata.redb");
+    let file = "/shelf/ledger";
+    let current = b"contents after reattachment";
+    {
+        let store = Arc::new(LocalMetaStore::open(&database).unwrap());
+        let kernel = Arc::new(Kernel::new());
+        let ctx = OperationContext::new("librarian", "root", true, None, true);
+        kernel
+            .mount(
+                "/",
+                MountOptions::new(&ctx, "memory").with_metastore(store.clone()),
+            )
+            .unwrap();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, gate) = std::sync::mpsc::channel();
+        let (receipt, received) = std::sync::mpsc::channel();
+        let adapter = Arc::new(PausedStore {
+            inner: store.clone(),
+            at: PauseAt::Insert(receipt),
+            pause: std::sync::Mutex::new(Some((entered, gate))),
+        });
+        let backend = Arc::new(PathLocalBackend::new(disk.path(), false).unwrap());
+        let attach = || {
+            kernel
+                .mount(
+                    "/shelf",
+                    MountOptions::new(&ctx, "path-local")
+                        .with_backend(backend.clone())
+                        .with_metastore(adapter.clone()),
+                )
+                .unwrap()
+        };
+        attach();
+        std::fs::write(disk.path().join("ledger"), b"old").unwrap();
+        let observer = kernel.clone();
+        let scan = std::thread::spawn(move || observer.arm_metadata_sync("/shelf", "root"));
+        waiting.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert!(kernel.unlink("/shelf", &ctx, false).unwrap().hit);
+        std::fs::write(disk.path().join("ledger"), current).unwrap();
+        attach();
+        resume.send(()).unwrap();
+        scan.join().unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(15)).unwrap(),
+            MetadataInsert::Retired
+        );
+        assert!(store.get(file).unwrap().is_none());
+        kernel.arm_metadata_sync("/shelf", "root");
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(15)).unwrap(),
+            MetadataInsert::Created
+        );
+        assert_eq!(
+            kernel.try_stat(file, "root").unwrap().unwrap().size,
+            current.len() as u64
+        );
+    }
     assert_eq!(
-        (observed.size, observed.content_id.as_deref()),
-        (3, None)
+        LocalMetaStore::open(&database)
+            .unwrap()
+            .get(file)
+            .unwrap()
+            .unwrap()
+            .size,
+        current.len() as u64
     );
 }

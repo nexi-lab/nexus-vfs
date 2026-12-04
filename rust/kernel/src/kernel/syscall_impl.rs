@@ -476,7 +476,7 @@ impl Kernel {
                                 path,
                                 size,
                                 Some(route.backend_path.clone()),
-                                &route.zone_id,
+                                route,
                                 ctx,
                                 store,
                             );
