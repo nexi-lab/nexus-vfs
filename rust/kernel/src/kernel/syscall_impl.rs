@@ -633,8 +633,12 @@ impl Kernel {
             }),
             // Project the authorized route into the peer's zone namespace.
             None => {
-                let address = super::StreamAddress::from_route(path, &ctx.zone_id, Some(route));
-                self.try_remote_fetch(path, &address, &entry, file_range)
+                let content_key = if route.target_zone_id.is_some() {
+                    format!("/{}", route.backend_path.trim_start_matches('/'))
+                } else {
+                    path.to_owned()
+                };
+                self.try_remote_fetch(path, &route.zone_id, &content_key, &entry, file_range)
             }
         }
     }
@@ -646,7 +650,8 @@ impl Kernel {
     fn try_remote_fetch(
         &self,
         path: &str,
-        address: &super::StreamAddress,
+        zone: &str,
+        fetch_key: &str,
         entry: &FileMetadata,
         range: FileRange,
     ) -> Result<SysReadResult, KernelError> {
@@ -664,12 +669,10 @@ impl Kernel {
             }
         }
 
-        // Retain the owning zone from the authorized route. Its backing path
-        // is independent of either node's visible mount spelling.
-        let fetch_key = &address.path;
         let client = self.peer_client_arc();
         let data = client
-            .read_zone_file(origin, &address.zone, fetch_key, range)
+            .fetch_in_zone(origin, zone, fetch_key)
+            .map(|bytes| range.select(bytes))
             .map_err(|e| {
                 // Surface cross-node fetch failures — otherwise the error string
                 // is lost at the C-ABI boundary (only an errno reaches the FUSE
