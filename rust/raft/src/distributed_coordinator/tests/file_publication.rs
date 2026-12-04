@@ -556,6 +556,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
 #[test]
 fn running_native_mount_switches_only_after_its_manifest_commits() {
     use crate::raft::file_versions::ImportPage;
+    use crate::raft::StateMachine;
     use sha2::{Digest, Sha256};
 
     let raft = tempfile::tempdir().unwrap();
@@ -584,6 +585,12 @@ fn running_native_mount_switches_only_after_its_manifest_commits() {
     let physical = disk.path().join(route.backend_path.trim_start_matches('/'));
     assert_eq!(std::fs::read(&physical).unwrap(), original);
     let runtime = manager.runtime_handle();
+    let old_image = runtime
+        .block_on(node.with_state_machine(|sm| sm.ec_state_snapshot()))
+        .unwrap();
+    assert!(old_image
+        .iter()
+        .any(|command| matches!(command, Command::SetMetadata { key: old, .. } if old == key)));
     runtime.block_on(node.enable_file_format()).unwrap();
     let raw = runtime
         .block_on(node.read_linearizable(|sm| sm.get_metadata(key)))
@@ -640,6 +647,34 @@ fn running_native_mount_switches_only_after_its_manifest_commits() {
     assert_eq!(
         runtime.block_on(peer.read_in_zone("library", key)).unwrap(),
         next
+    );
+
+    let deliver_old_image = || {
+        for command in &old_image {
+            assert!(matches!(
+                runtime
+                    .block_on(node.apply_ec_from_peer(command.clone(), 0))
+                    .unwrap(),
+                CommandResult::Success
+            ));
+        }
+    };
+    assert!(host.unlink(public, &ctx, false).unwrap().hit);
+    deliver_old_image();
+    assert!(host.try_stat(public, "root").unwrap().is_none());
+    assert!(runtime
+        .block_on(node.read_linearizable(|sm| sm.get_metadata(key)))
+        .unwrap()
+        .unwrap()
+        .is_none());
+    let recreated = b"new file at the original path";
+    let receipt = host.write(public, &ctx, recreated, 0).unwrap();
+    assert!(receipt.hit && receipt.is_new);
+    deliver_old_image();
+    assert_eq!(read(&host), recreated);
+    assert_eq!(
+        runtime.block_on(peer.read_in_zone("library", key)).unwrap(),
+        recreated
     );
     manager.shutdown();
 }
