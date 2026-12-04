@@ -421,7 +421,9 @@ pub enum RaftMsg {
     ///
     /// Wait for a quorum round issued after admission and for the local
     /// state machine to apply through its confirmed index.
-    ReadIndex { tx: oneshot::Sender<Result<()>> },
+    ReadIndex {
+        tx: oneshot::Sender<Result<()>>,
+    },
     /// ReadIndex without the apply wait: resolve `tx` with the leader's
     /// commit index once raft-rs confirms it.
     LeaderCommit {
