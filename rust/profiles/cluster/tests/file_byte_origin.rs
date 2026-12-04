@@ -168,4 +168,56 @@ mod content_addresses {
         );
         assert_eq!(reader.read_local_zone_content("root", path).unwrap(), bytes);
     }
+
+    #[test]
+    fn a_native_write_does_not_refer_to_an_unrelated_immutable_object_with_the_same_name() {
+        use backends::storage::path_local::PathLocalBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = OperationContext::new("reader", "root", true, None, true);
+        let store = Arc::new(LocalMetaStore::in_memory().unwrap());
+        let cas = Arc::new(CasLocalBackend::new(&dir.path().join("cas"), false).unwrap());
+        let old = b"file from CAS";
+        let confirmed = b"file from PAS";
+        let independent = cas.write_content(old, "", &ctx, 0).unwrap();
+        let path = format!("/{}", independent.content_id);
+
+        let disk = Arc::new(PathLocalBackend::new(&dir.path().join("disk"), false).unwrap());
+        let writer = mount("writer:2126", disk, &store, &ctx);
+        let write = WriteRequest {
+            path: path.clone(),
+            content: confirmed.to_vec(),
+            offset: 0,
+        };
+        writer.sys_write(&[write], &ctx).pop().unwrap().unwrap();
+        let row = store.get(&path).unwrap().unwrap();
+        assert_eq!(
+            row.content_id.as_deref(),
+            Some(independent.content_id.as_str())
+        );
+        assert_eq!(row.size, old.len() as u64);
+        assert_eq!(row.last_writer_address.as_deref(), Some("writer:2126"));
+        assert_eq!(
+            std::fs::read(dir.path().join("disk").join(&independent.content_id)).unwrap(),
+            confirmed
+        );
+        drop(writer);
+
+        let reader = mount("reader:2126", cas, &store, &ctx);
+        let request = ReadRequest {
+            path: path.clone(),
+            offset: 0,
+            len: None,
+            timeout_ms: 0,
+        };
+        let read = reader.sys_read(&[request], &ctx).pop().unwrap();
+        if let Ok(read) = read {
+            assert_eq!(
+                read.data.unwrap(),
+                confirmed,
+                "the published write must determine successful bytes"
+            );
+        }
+        assert!(reader.read_local_path_content(&path, &ctx).is_err());
+        assert!(reader.read_local_zone_content("root", &path).is_err());
+    }
 }
