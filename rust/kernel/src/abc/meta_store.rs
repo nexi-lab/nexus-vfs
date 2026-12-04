@@ -378,6 +378,7 @@ pub trait MetaStore: Send + Sync {
     /// override this with a single transaction:
     /// - `LocalMetaStore`: overrides with a redb write txn (atomic).
     /// - `ZoneMetaStore` and `RemoteMetaStore` use this default.
+    ///
     /// A present version-zero row compares equal to an absent row here.
     fn put_if_version(
         &self,
