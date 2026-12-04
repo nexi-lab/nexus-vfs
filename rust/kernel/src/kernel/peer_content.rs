@@ -8,6 +8,12 @@ use super::{Kernel, OperationContext};
 
 const UNAVAILABLE: &str = "zone content is unavailable";
 
+/// File paths and the published content locator have distinct wire meanings.
+enum ZoneRead<'a> {
+    File(contracts::FileRange),
+    Blob(Option<crate::federation::ColdSegmentRead<'a>>),
+}
+
 impl Kernel {
     /// Resolve a global peer request against one local mount. A metadata
     /// failure is returned to the peer before trying another content source.
@@ -75,7 +81,7 @@ impl Kernel {
         let path = segment
             .as_ref()
             .map_or(content, |read| read.address.stream_path);
-        self.read_local_zone_data(zone, path, contracts::FileRange::WHOLE, segment)
+        self.read_local_zone_data(zone, path, ZoneRead::Blob(segment))
     }
 
     pub fn read_local_zone_file_range(
@@ -87,30 +93,53 @@ impl Kernel {
         if ColdSegmentAddress::parse_read(zone, content)?.is_some() {
             return Err(UNAVAILABLE.into());
         }
-        self.read_local_zone_data(zone, content, range, None)
+        self.read_local_zone_data(zone, content, ZoneRead::File(range))
     }
 
     fn read_local_zone_data(
         &self,
         zone: &str,
         path: &str,
-        range: contracts::FileRange,
-        segment_read: Option<crate::federation::ColdSegmentRead<'_>>,
+        request: ZoneRead<'_>,
     ) -> Result<Vec<u8>, String> {
-        let segment = segment_read.as_ref().map(|read| &read.address);
         contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone)
             .map_err(|_| UNAVAILABLE)?;
         contracts::validate_zone_path(path).map_err(|_| UNAVAILABLE)?;
-
-        let candidate = self
-            .vfs_router
-            .zone_routes(zone, path)
-            .next()
-            .transpose()
-            .map_err(|_| UNAVAILABLE)?
-            .ok_or(UNAVAILABLE)?;
-        let visible = candidate.visible;
-        let route = candidate.route;
+        let mounted_file = matches!(request, ZoneRead::Blob(None));
+        let (range, segment_read) = match request {
+            ZoneRead::File(range) => (range, None),
+            ZoneRead::Blob(segment) => (contracts::FileRange::WHOLE, segment),
+        };
+        let segment = segment_read.as_ref().map(|read| &read.address);
+        // ReadZoneBlob names a directly attached filesystem by its complete
+        // visible spelling. A zone-relative key with identical bytes may name
+        // another disk. The RPC selects the interpretation before any data I/O.
+        let mounted = if mounted_file {
+            self.vfs_router
+                .attached_filesystem_at(zone, path)
+                .map_err(|_| UNAVAILABLE)?
+        } else {
+            None
+        };
+        let (visible, route) = match mounted {
+            Some(route) => (path.to_owned(), route),
+            None => {
+                let candidate = self
+                    .vfs_router
+                    .zone_routes(zone, path)
+                    .next()
+                    .transpose()
+                    .map_err(|_| UNAVAILABLE)?
+                    .ok_or(UNAVAILABLE)?;
+                if mounted_file
+                    && candidate.route.has_attached_zone_filesystem()
+                    && candidate.visible != path
+                {
+                    return Err(UNAVAILABLE.into());
+                }
+                (candidate.visible, candidate.route)
+            }
+        };
         // A different zone cannot borrow the root's global metadata slot.
         if route.metastore.is_none() && zone != contracts::ROOT_ZONE_ID {
             return Err(UNAVAILABLE.into());

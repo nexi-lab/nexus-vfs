@@ -175,6 +175,27 @@ impl DriverSite {
     }
 }
 
+impl VFSRouter {
+    /// Resolve a mounted spelling using resident declarations. Only the named
+    /// zone may supply the store and backend for this peer read.
+    pub(crate) fn attached_filesystem_at(
+        &self,
+        zone: &str,
+        visible: &str,
+    ) -> Result<Option<RouteResult>, MetaStoreError> {
+        let Some(namespace) = self.mount_namespace.get() else {
+            return Ok(None);
+        };
+        match namespace.resolve(visible, false)? {
+            super::namespace::Resolution::Driver(site) if site.zone == zone => {
+                let route = site.route(self, namespace, visible)?;
+                Ok(route.has_attached_zone_filesystem().then_some(route))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 impl MountNamespace {
     pub(crate) fn driver_site(
         &self,

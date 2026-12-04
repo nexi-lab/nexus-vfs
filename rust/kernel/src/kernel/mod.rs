@@ -3206,7 +3206,8 @@ mod tests {
         let local = k.sys_read_single(path, &ctx, 1, 0, 0).unwrap();
         assert_eq!(local.data.as_deref(), Some(b"ordinary document".as_slice()));
         let address = k.stream_address(path, "root");
-        let bytes = k.read_local_zone_content(&address.zone, &address.path);
+        let bytes =
+            k.read_local_zone_file_range(&address.zone, &address.path, contracts::FileRange::WHOLE);
         assert_eq!(
             bytes.as_deref(),
             Ok(b"ordinary document".as_slice()),
