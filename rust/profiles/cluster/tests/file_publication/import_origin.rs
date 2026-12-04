@@ -283,3 +283,90 @@ fn independent_legacy_sources_with_distinct_handles_survive_cutover() {
 fn independent_legacy_sources_with_the_same_handle_survive_cutover() {
     two_legacy_sources(true);
 }
+
+#[test]
+fn interrupted_source_import_preserves_the_replacement_at_its_original_handle() {
+    use nexus_raft::raft::{
+        file_publication_trials::ReplicatedFiles, FullStateMachine, StateMachine,
+    };
+    use nexus_raft::storage::RedbStore;
+    use nexus_raft::transport::proto::nexus::core::FileMetadata;
+    use prost::Message;
+
+    let raft = tempfile::tempdir().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let address = "127.0.0.1:0";
+    let manager = start(41, raft.path(), address, None);
+    let name = "archive";
+    let zone = manager.create_zone(name).unwrap();
+    assert!(zone.wait_for_leader(DEADLINE));
+    let node = zone.consensus_node();
+    let rt = manager.runtime_handle();
+    let ctx = OperationContext::new("owner", "root", true, None, true);
+    let backend = Arc::new(PathLocalBackend::new(disk.path(), false).unwrap());
+    let key = "/ledger";
+    let page_size = nexus_raft::raft::file_publication_trials::PAGE;
+    let (_, mut obsolete) = write_legacy_file(
+        &manager,
+        name,
+        address,
+        backend.clone(),
+        key,
+        &vec![3; page_size + 17],
+        &ctx,
+    );
+    let tail = obsolete.bytes.split_off(page_size);
+    obsolete.next_page_hash = ImportPage::commitment(page_size as u64, &[0; 32], &tail);
+    obsolete.source_root = ImportPage::commitment(0, &obsolete.next_page_hash, &obsolete.bytes);
+    let delayed = ImportPage {
+        offset: page_size as u64,
+        bytes: tail,
+        next_page_hash: [0; 32],
+        ..obsolete.clone()
+    };
+    let handle = FileMetadata::decode(obsolete.attributes.as_slice())
+        .unwrap()
+        .content_id;
+    let propose = |op| {
+        let reply = rt.block_on(node.propose(Command::FileVersion(op))).unwrap();
+        assert!(matches!(reply, CommandResult::Success), "{reply:?}");
+    };
+    rt.block_on(node.enable_file_format()).unwrap();
+    propose(Operation::ImportPage(obsolete));
+    let replacement = b"new source contents";
+    let (_, current) = write_legacy_file(&manager, name, address, backend, key, replacement, &ctx);
+    assert_eq!(
+        FileMetadata::decode(current.attributes.as_slice())
+            .unwrap()
+            .content_id,
+        handle
+    );
+    let manifest = import_manifest(std::slice::from_ref(&current));
+    propose(Operation::ImportPage(current));
+    propose(Operation::ActivatePublication(manifest));
+    let result = rt
+        .block_on(node.propose(Command::FileVersion(Operation::ImportPage(delayed))))
+        .unwrap();
+    assert!(
+        matches!(result, CommandResult::Error(reason) if reason.contains("import has already closed"))
+    );
+    drop(disk);
+    let snapshot = rt
+        .block_on(node.read_linearizable(|sm| sm.snapshot().unwrap()))
+        .unwrap();
+    let db = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&db).unwrap();
+    restored.restore_snapshot(&snapshot).unwrap();
+    let view = restored.published_file_view().unwrap().unwrap();
+    let (published, provisional, pages) = view.objects_and_stages().unwrap();
+    println!(
+        "COLD_IMPORT snapshot_bytes={} published={published} provisional={provisional} pages={pages} ordinary_stage={:?}",
+        snapshot.len(),
+        view.next_provisional_stage(None).unwrap()
+    );
+    assert_eq!(view.head_body(key, &handle).unwrap(), replacement);
+    let files = ReplicatedFiles(Arc::new(ZoneMetaStore::new(node, rt, "/".into())));
+    assert_eq!(files.read_content(&handle, &ctx).unwrap(), replacement);
+    assert_eq!(view.file_body(&handle, 0, None).unwrap(), replacement);
+    manager.shutdown();
+}
