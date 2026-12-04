@@ -261,8 +261,9 @@ struct CommonArgs {
     )]
     cluster_init: Vec<String>,
 
-    /// Mount a founded zone into the VFS at boot, as `PATH=ZONE` (e.g.
-    /// `/shared=sharedzone`). Repeatable; comma-separated via
+    /// Mount a founded zone as `PATH=ZONE` or a specific subtree as
+    /// `PATH=ZONE:/SUBTREE` (e.g. `/shelf=library:/volumes/a`).
+    /// Repeatable and comma-separated via
     /// `NEXUS_CLUSTER_INIT_MOUNTS`. Founder-side, same mutual-exclusion with
     /// `--peers` as `--cluster-init`.
     #[arg(
@@ -472,54 +473,37 @@ fn refuse_aliased_subtrees(
     Ok(())
 }
 
-/// Which subtree of its target zone a mount at `path` exposes.
-///
-/// One rule, shared by the founder and the joiner: a mount at one of the
-/// replicated prefixes exposes that prefix; anything else exposes the whole
-/// zone, which is what `--cluster-init-mount <path>=<zone>` has always meant.
-///
-/// Derived from the PREFIX LIST rather than from the local mount path, and that
-/// distinction is what makes it safe: `default_replicated_prefixes()` is a
-/// compile-time constant every node shares, so a founder and a joiner reach the
-/// same answer without an RPC. Deriving from a local path would not be safe —
-/// `join <peer>:/<zone> <local-path>` lets two nodes mount one zone at
-/// different paths, and they would then disagree about that zone's keys.
-fn replicated_subtree_for(path: &str) -> String {
-    if default_replicated_prefixes().any(|prefix| prefix == path) {
-        path.to_string()
-    } else {
-        contracts::VFS_ROOT.to_string()
-    }
+/// Resolve operator targets once, before using them to validate zone names or found groups.
+fn declared_mount_targets(
+    mounts: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<std::collections::BTreeMap<String, nexus_raft::zone_manager::MountDecl>> {
+    use nexus_raft::zone_manager::MountDecl;
+    mounts
+        .iter()
+        .map(|(path, target)| {
+            let decl = match target.split_once(':') {
+                Some((zone, subtree)) if subtree.starts_with('/') => {
+                    anyhow::ensure!(!zone.is_empty(), "missing zone in mount {path}={target}");
+                    contracts::validate_zone_wire_path(subtree)
+                        .with_context(|| format!("invalid subtree in mount {path}={target}"))?;
+                    MountDecl::subtree_of(zone, subtree)
+                }
+                _ if default_replicated_prefixes().any(|prefix| prefix == path) => {
+                    MountDecl::subtree_of(target, path)
+                }
+                _ => MountDecl::whole_zone(target),
+            };
+            Ok((path.clone(), decl))
+        })
+        .collect()
 }
 
 fn with_default_replicated_mounts(
-    declared: &std::collections::BTreeMap<String, String>,
+    mut resolved: std::collections::BTreeMap<String, nexus_raft::zone_manager::MountDecl>,
     init_zones: &[String],
 ) -> std::collections::BTreeMap<String, nexus_raft::zone_manager::MountDecl> {
     use nexus_raft::zone_manager::MountDecl;
 
-    // The subtree follows the PATH, not who wrote the line.
-    //
-    // A mount at one of the replicated prefixes exposes that prefix's subtree
-    // whether this function injected it or an operator spelled it out — and the
-    // documented duet recipe spells all three out
-    // (`NEXUS_CLUSTER_INIT_MOUNTS='/agents=sharedzone,/conversations=sharedzone,…'`),
-    // as do the federation integration tests. Treating an operator's line as
-    // whole-zone made those configurations ALIAS exactly as before while the
-    // injected ones were disjoint, which the boot guard then refused — correctly,
-    // and it is how this was caught.
-    //
-    // Any other path is the whole zone, which is the meaning
-    // `--cluster-init-mount <path>=<zone>` has always had.
-    let mut resolved: std::collections::BTreeMap<String, MountDecl> = declared
-        .iter()
-        .map(|(path, zone)| {
-            (
-                path.clone(),
-                MountDecl::subtree_of(zone, &replicated_subtree_for(path)),
-            )
-        })
-        .collect();
     let [zone] = init_zones else {
         return resolved;
     };
@@ -2266,11 +2250,6 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // disk it is the first path segment of everything in that zone and can no
     // longer be changed.
     //
-    // `parse_zones_str` is pure (split, trim, dedupe) and is called again later
-    // where `init_zones` is bound for the boot plan. Parsing twice costs nothing
-    // on a flag-sized input and is preferable to moving that binding several
-    // hundred lines for the sake of this check.
-    //
     // Split on `data_dir_has_root`:
     //
     //   * FIRST boot — refuse. Nothing exists yet, so refusing costs nothing.
@@ -2283,26 +2262,17 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // list, and the TARGET of a mount. The second was the gap — a mount names a
     // zone that gets created at boot just as surely as `--cluster-init` does,
     // and it went through unchecked while the flag beside it was validated.
-    let declared_zones: Vec<String> =
-        nexus_raft::federation::parse_zones_str(&common.cluster_init.join(","))
-            .into_iter()
-            .chain(
-                nexus_raft::federation::parse_mounts_str(&common.cluster_init_mount.join(","))
-                    .mounts
-                    .into_values()
-                    // A mount TARGET may legitimately name a zone the kernel
-                    // owns: `/agents=root` mounts into the root zone, which
-                    // always exists and is not being created here. The format
-                    // rule is the tenant-facing one and refuses reserved ids, so
-                    // applying it to a target would refuse a mount that creates
-                    // nothing. Naming one in `--cluster-init` is the different
-                    // claim — "found this zone" — and stays refused.
-                    .filter(|zone| {
-                        zone != contracts::ROOT_ZONE_ID && zone != contracts::CONTROL_ZONE_ID
-                    }),
-            )
-            .collect();
-    for zone in &declared_zones {
+    let init_zones = nexus_raft::federation::parse_zones_str(&common.cluster_init.join(","));
+    let init_mounts =
+        nexus_raft::federation::parse_mounts_str(&common.cluster_init_mount.join(","));
+    let declared = declared_mount_targets(&init_mounts.mounts)?;
+    // A mount may refer to an existing system zone. A request to found one
+    // still goes through tenant zone validation.
+    let targets = declared
+        .values()
+        .map(|m| m.zone.as_str())
+        .filter(|&zone| zone != contracts::ROOT_ZONE_ID && zone != contracts::CONTROL_ZONE_ID);
+    for zone in init_zones.iter().map(String::as_str).chain(targets) {
         if let Err(err) = contracts::zone_id::validate_zone_id(zone) {
             if data_dir_has_root {
                 tracing::warn!(
@@ -2834,9 +2804,6 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // with raft's env-agnostic string parsers so the mount diagnostics below
     // still apply. This is the FOUNDER intent ("I am creating this cluster");
     // `--peers` is the JOINER intent — see the mutual-exclusion guard.
-    let init_zones = nexus_raft::federation::parse_zones_str(&common.cluster_init.join(","));
-    let init_mounts =
-        nexus_raft::federation::parse_mounts_str(&common.cluster_init_mount.join(","));
     let founder_declared = !init_zones.is_empty() || !init_mounts.mounts.is_empty();
 
     // --cluster-init ⊥ --peers — the found-vs-join hard互斥. `--cluster-init`
@@ -2913,7 +2880,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // and `founder_declared`, which was bound long before this line) — so an
     // auto-mount can never make a malformed or contradictory operator input
     // look valid. See `with_default_replicated_mounts`.
-    let federation_mounts = with_default_replicated_mounts(&init_mounts.mounts, &init_zones);
+    let federation_mounts = with_default_replicated_mounts(declared, &init_zones);
     refuse_aliased_subtrees(&federation_mounts)?;
 
     // S3 Phase G: single boot decision layer.  `plan_boot_action`
@@ -7335,11 +7302,25 @@ mod tests {
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn mounts(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
-        pairs
+    fn mounts(
+        pairs: &[(&str, &str)],
+    ) -> std::collections::BTreeMap<String, nexus_raft::zone_manager::MountDecl> {
+        let targets = pairs
             .iter()
-            .map(|(p, z)| ((*p).to_string(), (*z).to_string()))
-            .collect()
+            .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
+            .collect();
+        declared_mount_targets(&targets).unwrap()
+    }
+
+    #[test]
+    fn explicit_subtrees_override_the_implicit_prefix_and_require_a_canonical_path() {
+        let declared = mounts(&[("/agents", "library:/volumes/a"), ("/other", "library:/")]);
+        assert_eq!(declared["/agents"].subtree, "/volumes/a");
+        assert_eq!(declared["/other"].subtree, "/");
+        for target in [":/books", "library:/books/../other", "library:/books//a"] {
+            let raw = nexus_raft::federation::parse_mounts_str(&format!("/shelf={target}"));
+            assert!(declared_mount_targets(&raw.mounts).is_err(), "{target}");
+        }
     }
 
     /// An operator who SPELLS OUT a replicated prefix gets the same subtree the
@@ -7355,7 +7336,7 @@ mod tests {
     #[test]
     fn a_spelled_out_prefix_gets_the_same_subtree_as_an_injected_one() {
         let spelled = with_default_replicated_mounts(
-            &mounts(&[
+            mounts(&[
                 (a2a::A2A_INBOX_BASE, "sharedzone"),
                 (a2a::CONVERSATIONS_BASE, "sharedzone"),
                 (contracts::SESSIONS_BASE, "sharedzone"),
@@ -7374,7 +7355,7 @@ mod tests {
         refuse_aliased_subtrees(&spelled).expect("the documented recipe must not be refused");
 
         // A path that is NOT a replicated prefix still means the whole zone.
-        let other = with_default_replicated_mounts(&mounts(&[("/scratch", "other-zone")]), &[]);
+        let other = with_default_replicated_mounts(mounts(&[("/scratch", "other-zone")]), &[]);
         assert_eq!(
             other.get("/scratch").map(|d| d.subtree.as_str()),
             Some("/"),
@@ -7397,12 +7378,12 @@ mod tests {
     fn aliased_subtrees_on_one_zone_refuse_to_boot() {
         // The configuration we actually ship: one zone, three prefixes, each
         // declaring its own subtree.
-        let shipped = with_default_replicated_mounts(&mounts(&[]), &["sharedzone".to_string()]);
+        let shipped = with_default_replicated_mounts(mounts(&[]), &["sharedzone".to_string()]);
         refuse_aliased_subtrees(&shipped).expect("the shipped topology is disjoint and must boot");
 
         // Two operator lines naming one zone: both whole-zone, so they alias.
         let aliased = with_default_replicated_mounts(
-            &mounts(&[("/x", "sharedzone"), ("/y", "sharedzone")]),
+            mounts(&[("/x", "sharedzone"), ("/y", "sharedzone")]),
             &[],
         );
         let err = refuse_aliased_subtrees(&aliased)
@@ -7415,7 +7396,7 @@ mod tests {
 
         // Different zones at the same subtree is fine — nothing is shared.
         let distinct =
-            with_default_replicated_mounts(&mounts(&[("/x", "zone-a"), ("/y", "zone-b")]), &[]);
+            with_default_replicated_mounts(mounts(&[("/x", "zone-a"), ("/y", "zone-b")]), &[]);
         refuse_aliased_subtrees(&distinct).expect("different zones do not share a key space");
 
         // NESTED subtrees of one zone overlap too: everything under `/a/b` is
@@ -7452,7 +7433,7 @@ mod tests {
     #[test]
     fn a_joiner_gets_no_injected_mounts() {
         assert!(
-            with_default_replicated_mounts(&mounts(&[]), &[]).is_empty(),
+            with_default_replicated_mounts(mounts(&[]), &[]).is_empty(),
             "a node with no declared zones is a joiner — injecting would trip \
              plan_boot_action's row-6 split-brain guard"
         );
@@ -7467,7 +7448,7 @@ mod tests {
     /// passing while the new prefix silently went unmounted.
     #[test]
     fn a_single_declared_zone_mounts_every_declared_prefix() {
-        let resolved = with_default_replicated_mounts(&mounts(&[]), &["sharedzone".to_string()]);
+        let resolved = with_default_replicated_mounts(mounts(&[]), &["sharedzone".to_string()]);
         for prefix in default_replicated_prefixes() {
             let decl = resolved
                 .get(prefix)
@@ -7508,7 +7489,7 @@ mod tests {
     fn several_declared_zones_are_left_alone() {
         let declared = mounts(&[]);
         let resolved = with_default_replicated_mounts(
-            &declared,
+            declared,
             &["tenant-a".to_string(), "tenant-b".to_string()],
         );
         assert!(
@@ -7521,7 +7502,7 @@ mod tests {
     #[test]
     fn an_explicit_operator_mount_is_never_overridden() {
         let declared = mounts(&[(a2a::A2A_INBOX_BASE, "other-zone")]);
-        let resolved = with_default_replicated_mounts(&declared, &["sharedzone".to_string()]);
+        let resolved = with_default_replicated_mounts(declared, &["sharedzone".to_string()]);
         assert_eq!(
             resolved.get(a2a::A2A_INBOX_BASE).map(|d| d.zone.as_str()),
             Some("other-zone"),
