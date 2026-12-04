@@ -12,6 +12,7 @@ pub mod credential_intent;
 pub mod crl_control;
 pub mod local_host;
 pub mod lock_state;
+pub mod metadata_visibility;
 pub mod node_identity;
 pub mod operation_context;
 pub mod operation_id;
