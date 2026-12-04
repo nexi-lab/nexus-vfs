@@ -71,11 +71,35 @@ impl Kernel {
     /// peer, or discovers an object by a cluster-wide hash. Transport admission
     /// must establish the requesting node's data-zone authority first.
     pub fn read_local_zone_content(&self, zone: &str, content: &str) -> Result<Vec<u8>, String> {
+        let segment = ColdSegmentAddress::parse_read(zone, content)?;
+        let path = segment
+            .as_ref()
+            .map_or(content, |read| read.address.stream_path);
+        self.read_local_zone_data(zone, path, contracts::FileRange::WHOLE, segment)
+    }
+
+    pub fn read_local_zone_file_range(
+        &self,
+        zone: &str,
+        content: &str,
+        range: contracts::FileRange,
+    ) -> Result<Vec<u8>, String> {
+        if ColdSegmentAddress::parse_read(zone, content)?.is_some() {
+            return Err(UNAVAILABLE.into());
+        }
+        self.read_local_zone_data(zone, content, range, None)
+    }
+
+    fn read_local_zone_data(
+        &self,
+        zone: &str,
+        path: &str,
+        range: contracts::FileRange,
+        segment_read: Option<crate::federation::ColdSegmentRead<'_>>,
+    ) -> Result<Vec<u8>, String> {
+        let segment = segment_read.as_ref().map(|read| &read.address);
         contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone)
             .map_err(|_| UNAVAILABLE)?;
-        let segment_read = ColdSegmentAddress::parse_read(zone, content)?;
-        let segment = segment_read.as_ref().map(|read| &read.address);
-        let path = segment.map_or(content, |address| address.stream_path);
         contracts::validate_zone_path(path).map_err(|_| UNAVAILABLE)?;
 
         let candidate = self
@@ -148,21 +172,21 @@ impl Kernel {
                     .flatten()
             })
             .ok_or(UNAVAILABLE)?;
-        let bytes = backend
-            .read_content(&object, &ctx)
+        let read = backend
+            .read_content_range(&object, &ctx, range)
             .map_err(|_| UNAVAILABLE)?;
         if segment.is_none() && metadata.is_none() {
             let mut observed = ctx;
             observed.propagates_cross_node = true;
             self.observe_backend_content(
                 &visible,
-                bytes.len() as u64,
+                read.size,
                 Some(object),
                 zone,
                 &observed,
                 store.as_ref(),
             );
         }
-        Ok(bytes)
+        Ok(read.bytes)
     }
 }

@@ -1,7 +1,7 @@
 //! Actual mTLS peer for content and federation client regression tests.
 use nexus_raft::transport::proto::nexus::raft::{
     JoinZoneRequest, JoinZoneResponse, ReadBlobRequest, ReadBlobResponse, ReadZoneBlobRequest,
-    ReadZoneFileRequest, ReadZoneFileResponse,
+    ReadZoneFileRangeRequest, ReadZoneFileRangeResponse,
 };
 use nexus_raft::transport::{generate_node_cert, generate_zone_ca};
 use std::convert::Infallible;
@@ -101,18 +101,22 @@ impl tonic::server::UnaryService<ReadZoneBlobRequest> for BlobService {
     }
 }
 
-impl tonic::server::UnaryService<ReadZoneFileRequest> for BlobService {
-    type Response = ReadZoneFileResponse;
-    type Future = Ready<Result<tonic::Response<ReadZoneFileResponse>, tonic::Status>>;
+impl tonic::server::UnaryService<ReadZoneFileRangeRequest> for BlobService {
+    type Response = ReadZoneFileRangeResponse;
+    type Future = Ready<Result<tonic::Response<ReadZoneFileRangeResponse>, tonic::Status>>;
 
-    fn call(&mut self, request: tonic::Request<ReadZoneFileRequest>) -> Self::Future {
+    fn call(&mut self, request: tonic::Request<ReadZoneFileRangeRequest>) -> Self::Future {
         let node = self.peer_node(&request);
         let file = request.into_inner();
         ready(
             self.allow_content(node, &file.zone_id, &file.path)
                 .map(|()| {
-                    tonic::Response::new(ReadZoneFileResponse {
-                        content: BODY.to_vec(),
+                    tonic::Response::new(ReadZoneFileRangeResponse {
+                        content: contracts::FileRange {
+                            offset: file.offset,
+                            length: file.length,
+                        }
+                        .select(BODY.to_vec()),
                     })
                 }),
         )
@@ -161,10 +165,12 @@ impl Service<http::Request<tonic::body::Body>> for BlobService {
                     .await);
             }
             if handler.scoped == ScopedRpc::File
-                && request.uri().path() == "/nexus.raft.ZoneApiService/ReadZoneFile"
+                && request.uri().path() == "/nexus.raft.ZoneApiService/ReadZoneFileRange"
             {
-                let codec =
-                    tonic_prost::ProstCodec::<ReadZoneFileResponse, ReadZoneFileRequest>::default();
+                let codec = tonic_prost::ProstCodec::<
+                    ReadZoneFileRangeResponse,
+                    ReadZoneFileRangeRequest,
+                >::default();
                 return Ok(tonic::server::Grpc::new(codec)
                     .unary(handler, request)
                     .await);

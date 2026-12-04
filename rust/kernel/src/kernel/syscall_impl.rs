@@ -9,6 +9,7 @@
 //! `KernelConvenience`. `rmdir` is additionally invoked in-kernel by
 //! the `sys_unlink` DT_DIR branch.
 
+use contracts::FileRange;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -36,9 +37,9 @@ fn read_metadata(
         .map_err(|error| KernelError::from_metastore(&error, error.to_string()))
 }
 
-fn backend_read_or_miss(
-    result: Option<Result<Vec<u8>, crate::abc::object_store::StorageError>>,
-) -> Result<Option<Vec<u8>>, KernelError> {
+fn backend_read_or_miss<T>(
+    result: Option<Result<T, crate::abc::object_store::StorageError>>,
+) -> Result<Option<T>, KernelError> {
     use crate::abc::object_store::StorageError;
     match result {
         Some(Ok(content)) => Ok(Some(content)),
@@ -109,42 +110,54 @@ fn materialize_reference_directory(
     }
 }
 
-/// Per-request resolved state produced by Phase A of `sys_read` (batch path).
-/// Kept file-private; callers only see the final `Vec<Result<…>>`.
-/// `entry` is `None` when the metastore has no record yet; Phase B
-/// falls back to `sys_read_single` which retries the backend directly.
-///
-/// Fields are consumed by Task 4 coalescing; allow dead_code until then.
-#[allow(dead_code)]
+/// Metadata and mount captured for one authorized batch item.
 struct ResolvedRead {
     route: crate::core::vfs_router::RouteResult,
     entry: Option<FileMetadata>,
 }
 
-type ReadGroup = (String, String, usize, usize);
+#[derive(Clone, Copy)]
+struct ReadOptions {
+    timeout_ms: u64,
+    stream_offset: u64,
+    file_range: FileRange,
+}
+
+impl From<&super::ReadRequest> for ReadOptions {
+    fn from(req: &super::ReadRequest) -> Self {
+        Self {
+            timeout_ms: req.timeout_ms,
+            stream_offset: req.offset,
+            file_range: FileRange {
+                offset: req.offset,
+                length: req.len,
+            },
+        }
+    }
+}
+
+type ReadGroup = (String, String, usize, usize, FileRange);
 
 impl ResolvedRead {
-    fn group_key(&self, content_id: &str) -> ReadGroup {
-        (
+    fn group_key(&self, range: FileRange, local_address: Option<&str>) -> Option<ReadGroup> {
+        let entry = self.entry.as_ref()?;
+        let id = entry.content_id.as_deref().filter(|id| !id.is_empty())?;
+        if entry.entry_type != DT_REG || !has_local_content_origin(entry, local_address) {
+            return None;
+        }
+        Some((
             self.route.mount_point.clone(),
-            content_id.to_string(),
-            self.route
-                .metastore
-                .as_ref()
-                .map_or(0, |store| Arc::as_ptr(store).cast::<()>() as usize),
-            self.route
-                .backend
-                .as_ref()
-                .map_or(0, |backend| Arc::as_ptr(backend).cast::<()>() as usize),
-        )
+            id.to_owned(),
+            Arc::as_ptr(self.route.metastore.as_ref()?).cast::<()>() as usize,
+            Arc::as_ptr(self.route.backend.as_ref()?).cast::<()>() as usize,
+            range,
+        ))
     }
 }
 
 /// Build a per-consumer `SysReadResult` from the lead request's shared result.
 ///
-/// On success the caller's `offset` + `len` window is sliced out of the
-/// lead's full-file bytes, so every consumer in a coalesced group gets
-/// exactly the range it asked for without an extra backend round-trip.
+/// The group's requests name the same captured object and byte interval.
 ///
 /// `consumer_meta` is the consumer path's own `FileMetadata` snapshot.
 /// We use it for the per-path `content_id`, `gen`, and `entry_type` so
@@ -153,16 +166,12 @@ impl ResolvedRead {
 /// lead's. The shared payload is the only thing borrowed from the lead.
 fn clone_read_result(
     shared: &Result<SysReadResult, KernelError>,
-    req: &crate::kernel::ReadRequest,
     consumer_meta: Option<&FileMetadata>,
 ) -> Result<SysReadResult, KernelError> {
     match shared {
         Err(e) => Err(e.clone()),
         Ok(src) => {
-            let data = src
-                .data
-                .as_ref()
-                .map(|bytes| read_window(bytes, req).to_vec());
+            let data = src.data.clone();
             // Per-consumer metadata when available; fall back to lead's
             // values only when the consumer's metadata is missing (cold
             // PAS-mount path read).
@@ -190,33 +199,6 @@ fn clone_read_result(
     }
 }
 
-fn read_window<'a>(bytes: &'a [u8], req: &crate::kernel::ReadRequest) -> &'a [u8] {
-    let off = usize::try_from(req.offset)
-        .unwrap_or(usize::MAX)
-        .min(bytes.len());
-    let end = match req.len {
-        Some(len) => off
-            .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
-            .min(bytes.len()),
-        None => bytes.len(),
-    };
-    &bytes[off..end]
-}
-
-fn slice_read_result(
-    r: Result<SysReadResult, KernelError>,
-    req: &crate::kernel::ReadRequest,
-) -> Result<SysReadResult, KernelError> {
-    let mut r = r?;
-    if req.offset == 0 && req.len.is_none() {
-        return Ok(r);
-    }
-    if let Some(bytes) = r.data.as_ref() {
-        r.data = Some(read_window(bytes, req).to_vec());
-    }
-    Ok(r)
-}
-
 impl Kernel {
     /// Unified sys_read — accepts single or batch requests.
     ///
@@ -233,15 +215,7 @@ impl Kernel {
         }
         if reqs.len() == 1 {
             let req = &reqs[0];
-            let result = self
-                .sys_read_single(&req.path, ctx, 1, req.timeout_ms, req.offset)
-                .and_then(|result| {
-                    if matches!(result.entry_type, DT_PIPE | DT_STREAM) {
-                        Ok(result)
-                    } else {
-                        slice_read_result(Ok(result), req)
-                    }
-                });
+            let result = self.read_path(&req.path, ctx, 1, req.into());
             return vec![result];
         }
         self.sys_read_batch_impl(reqs, ctx)
@@ -255,6 +229,25 @@ impl Kernel {
         max_link_hops: u8,
         timeout_ms: u64,
         offset: u64,
+    ) -> Result<SysReadResult, KernelError> {
+        self.read_path(
+            path,
+            ctx,
+            max_link_hops,
+            ReadOptions {
+                timeout_ms,
+                stream_offset: offset,
+                file_range: FileRange::WHOLE,
+            },
+        )
+    }
+
+    fn read_path(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        max_link_hops: u8,
+        options: ReadOptions,
     ) -> Result<SysReadResult, KernelError> {
         let not_found = || KernelError::FileNotFound(path.to_string());
 
@@ -270,7 +263,7 @@ impl Kernel {
         self.apply_read_hooks(path, ctx)?;
 
         // Route → metastore → backend (shared logic)
-        self.sys_read_after_auth(path, ctx, max_link_hops, timeout_ms, offset)
+        self.sys_read_after_auth(path, ctx, max_link_hops, options)
     }
 
     /// Phase B fan-out read — routing + metastore + backend, no auth/hooks.
@@ -279,10 +272,11 @@ impl Kernel {
     /// via `sys_read_single`.
     fn sys_read_content_only(
         &self,
-        path: &str,
+        req: &super::ReadRequest,
         ctx: &OperationContext,
         route: &crate::vfs_router::RouteResult,
     ) -> Result<SysReadResult, KernelError> {
+        let path = req.path.as_str();
         let not_found = || KernelError::FileNotFound(path.to_string());
 
         validate_path_fast(path)?;
@@ -294,9 +288,9 @@ impl Kernel {
         // Directory aliases re-enter the gated target. Otherwise keep the
         // exact metadata/backend pair authorized in Phase A through I/O.
         if let Some(target) = self.directory_link_target(path, &ctx.zone_id)? {
-            return self.sys_read_single(&target, ctx, 0, 5000, 0);
+            return self.read_path(&target, ctx, 0, req.into());
         }
-        self.sys_read_from_route(path, ctx, 1, 5000, 0, route)
+        self.sys_read_from_route(path, ctx, 1, req.into(), route)
     }
 
     /// Gated DT_STREAM offset read (blocking when `timeout_ms > 0`).
@@ -354,8 +348,7 @@ impl Kernel {
         path: &str,
         ctx: &OperationContext,
         max_link_hops: u8,
-        timeout_ms: u64,
-        offset: u64,
+        options: ReadOptions,
     ) -> Result<SysReadResult, KernelError> {
         let not_found = || KernelError::FileNotFound(path.to_string());
 
@@ -368,7 +361,7 @@ impl Kernel {
                     "DT_LINK chain rejected (ELOOP) at {path}"
                 )));
             }
-            return self.sys_read_single(&target, ctx, max_link_hops - 1, timeout_ms, offset);
+            return self.read_path(&target, ctx, max_link_hops - 1, options);
         }
 
         // 2. Route (pure Rust LPM)
@@ -378,7 +371,7 @@ impl Kernel {
         };
         let route = self.capture_metastore_route(route);
 
-        self.sys_read_from_route(path, ctx, max_link_hops, timeout_ms, offset, &route)
+        self.sys_read_from_route(path, ctx, max_link_hops, options, &route)
     }
 
     /// Read using one captured metadata/backend pair, including policy checks.
@@ -387,11 +380,15 @@ impl Kernel {
         path: &str,
         ctx: &OperationContext,
         max_link_hops: u8,
-        timeout_ms: u64,
-        offset: u64,
+        options: ReadOptions,
         route: &crate::vfs_router::RouteResult,
     ) -> Result<SysReadResult, KernelError> {
         let not_found = || KernelError::FileNotFound(path.to_string());
+        let ReadOptions {
+            timeout_ms,
+            stream_offset: offset,
+            file_range,
+        } = options;
         self.check_unscoped_content_io(path, route)?;
 
         // 3. MetaStore lookup. The metastore impl serves cache hits from
@@ -410,12 +407,12 @@ impl Kernel {
                 if route.is_cas {
                     return Err(not_found());
                 }
-                if let Some(data) = backend_read_or_miss(
+                if let Some(read) = backend_read_or_miss(
                     route
                         .namespace_backend()
-                        .map(|b| b.read_content(&route.backend_path, ctx)),
+                        .map(|b| b.read_content_range(&route.backend_path, ctx, file_range)),
                 )? {
-                    let size = data.len() as u64;
+                    let size = read.size;
                     // Lazy metadata materialization — single duality gate
                     // inside the helper.  For a local-user ctx
                     // (`propagates_cross_node = false`) this is a near-
@@ -450,7 +447,7 @@ impl Kernel {
                         });
                     }
                     return Ok(SysReadResult {
-                        data: Some(data),
+                        data: Some(read.bytes),
                         post_hook_needed: self.read_hook_count.load(Ordering::Relaxed) > 0,
                         content_id: None,
                         gen: 0,
@@ -482,7 +479,7 @@ impl Kernel {
                     "DT_LINK chain rejected (ELOOP) at {path}"
                 )));
             }
-            return self.sys_read_single(target, ctx, max_link_hops - 1, timeout_ms, offset);
+            return self.read_path(target, ctx, max_link_hops - 1, options);
         }
 
         // DT_PIPE — Rust IPC registry: nowait pop, then optional blocking wait.
@@ -558,7 +555,7 @@ impl Kernel {
         // A metadata-only discovery has no locally addressable object.
         let content_id_opt = entry.content_id.as_deref().filter(|id| !id.is_empty());
         // The same virtual path can select a different disk after a mount change.
-        if entry.entry_type == DT_REG {
+        if entry.entry_type == DT_REG && file_range == FileRange::WHOLE {
             if let Some(data) = self.fdt.pread(path, || {
                 route
                     .backend
@@ -610,10 +607,13 @@ impl Kernel {
                 .is_some_and(|(writer, me)| writer == me);
         let content = if federation_cache_substitution_read {
             self.federation_cache_arc()
-                .map(|b| b.read_content(path, ctx))
+                .map(|b| b.read_content_range(path, ctx, file_range))
         } else {
             match content_id_opt {
-                Some(cid) => route.backend.as_ref().map(|b| b.read_content(cid, ctx)),
+                Some(cid) => route
+                    .backend
+                    .as_ref()
+                    .map(|b| b.read_content_range(cid, ctx, file_range)),
                 None => None,
             }
         };
@@ -623,8 +623,8 @@ impl Kernel {
 
         // 7. Return result
         match backend_read_or_miss(content)? {
-            Some(data) => Ok(SysReadResult {
-                data: Some(data),
+            Some(read) => Ok(SysReadResult {
+                data: Some(read.bytes),
                 post_hook_needed: self.read_hook_count.load(Ordering::Relaxed) > 0,
                 content_id: entry.content_id.clone(),
                 gen: entry.gen,
@@ -634,7 +634,7 @@ impl Kernel {
             // Project the authorized route into the peer's zone namespace.
             None => {
                 let address = super::StreamAddress::from_route(path, &ctx.zone_id, Some(route));
-                self.try_remote_fetch(path, &address, &entry)
+                self.try_remote_fetch(path, &address, &entry, file_range)
             }
         }
     }
@@ -648,6 +648,7 @@ impl Kernel {
         path: &str,
         address: &super::StreamAddress,
         entry: &FileMetadata,
+        range: FileRange,
     ) -> Result<SysReadResult, KernelError> {
         let not_found = || KernelError::FileNotFound(path.to_string());
 
@@ -668,7 +669,7 @@ impl Kernel {
         let fetch_key = &address.path;
         let client = self.peer_client_arc();
         let data = client
-            .read_zone_file(origin, &address.zone, fetch_key)
+            .read_zone_file(origin, &address.zone, fetch_key, range)
             .map_err(|e| {
                 // Surface cross-node fetch failures — otherwise the error string
                 // is lost at the C-ABI boundary (only an errno reaches the FUSE
@@ -3382,17 +3383,18 @@ impl Kernel {
                     reject.push(i);
                     continue;
                 }
-                let cid = meta.content_id.clone().unwrap_or_default();
-                let blob_size = meta.size as usize;
-                if cid.is_empty() {
-                    declared = declared.saturating_add(blob_size);
-                } else {
-                    let key = r.group_key(&cid);
+                // A legacy driver can still materialize the whole object to serve
+                // a range. Preserve the configured admission bound for that work.
+                let blob_size = usize::try_from(meta.size).unwrap_or(usize::MAX);
+                let range = ReadOptions::from(&reqs[i]).file_range;
+                if let Some(key) = r.group_key(range, self.self_address.read().as_deref()) {
                     let prev = sizes.entry(key).or_insert(0);
                     if blob_size > *prev {
                         declared = declared.saturating_add(blob_size - *prev);
                         *prev = blob_size;
                     }
+                } else {
+                    declared = declared.saturating_add(blob_size);
                 }
                 if declared > cap {
                     for j in i..n {
@@ -3425,15 +3427,11 @@ impl Kernel {
                 Some(r) => r,
                 None => continue,
             };
-            let cid = r
-                .entry
-                .as_ref()
-                .and_then(|e| e.content_id.as_deref())
-                .unwrap_or("");
-            if cid.is_empty() || r.route.metastore.is_none() || r.route.backend.is_none() {
-                singletons.push(i);
+            let range = ReadOptions::from(&reqs[i]).file_range;
+            if let Some(key) = r.group_key(range, self.self_address.read().as_deref()) {
+                groups.entry(key).or_default().push(i);
             } else {
-                groups.entry(r.group_key(cid)).or_default().push(i);
+                singletons.push(i);
             }
         }
 
@@ -3471,7 +3469,7 @@ impl Kernel {
                                 .as_ref()
                                 .expect("resolved set in Phase A")
                                 .route;
-                            let shared = self.sys_read_content_only(&req.path, ctx, lead_route);
+                            let shared = self.sys_read_content_only(req, ctx, lead_route);
                             let lead_cid = shared.as_ref().ok().and_then(|r| r.content_id.clone());
                             for &i in indices.iter() {
                                 let consumer_route = resolved
@@ -3489,7 +3487,7 @@ impl Kernel {
                                     continue;
                                 }
                                 if i == lead {
-                                    local.push((i, clone_read_result(&shared, req, None)));
+                                    local.push((i, clone_read_result(&shared, None)));
                                     continue;
                                 }
                                 let fresh_meta = match read_metadata(
@@ -3508,18 +3506,21 @@ impl Kernel {
                                     (Some(l), Some(c)) => l == c,
                                     _ => false,
                                 };
-                                if bytes_match {
-                                    local.push((
-                                        i,
-                                        clone_read_result(&shared, &reqs[i], fresh_meta.as_ref()),
-                                    ));
+                                if bytes_match
+                                    && fresh_meta.as_ref().is_some_and(|entry| {
+                                        entry.entry_type == DT_REG
+                                            && has_local_content_origin(
+                                                entry,
+                                                self.self_address.read().as_deref(),
+                                            )
+                                    })
+                                {
+                                    local
+                                        .push((i, clone_read_result(&shared, fresh_meta.as_ref())));
                                 } else {
-                                    let r = self.sys_read_content_only(
-                                        &reqs[i].path,
-                                        ctx,
-                                        consumer_route,
-                                    );
-                                    local.push((i, slice_read_result(r, &reqs[i])));
+                                    let r =
+                                        self.sys_read_content_only(&reqs[i], ctx, consumer_route);
+                                    local.push((i, r));
                                 }
                             }
                         }
@@ -3529,8 +3530,8 @@ impl Kernel {
                                 .as_ref()
                                 .expect("resolved set in Phase A")
                                 .route;
-                            let r = self.sys_read_content_only(&req.path, ctx, route);
-                            local.push((*idx, slice_read_result(r, req)));
+                            let r = self.sys_read_content_only(req, ctx, route);
+                            local.push((*idx, r));
                         }
                     }
                 }

@@ -51,7 +51,13 @@ pub trait PeerBlobClient: Send + Sync {
     }
 
     /// Read the logical file at its canonical path in the named zone.
-    fn read_zone_file(&self, _addr: &str, _zone: &str, _path: &str) -> PeerBlobResult<Vec<u8>> {
+    fn read_zone_file(
+        &self,
+        _addr: &str,
+        _zone: &str,
+        _path: &str,
+        _range: contracts::FileRange,
+    ) -> PeerBlobResult<Vec<u8>> {
         Err("zone-scoped peer file reads are unavailable".into())
     }
 
