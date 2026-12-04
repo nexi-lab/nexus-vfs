@@ -47,6 +47,21 @@ pub struct WriteResult {
     pub size: u64,
 }
 
+/// A byte interval and the logical size of its source at read time.
+pub struct ContentRead {
+    pub bytes: Vec<u8>,
+    pub size: u64,
+}
+
+impl ContentRead {
+    pub(crate) fn from_bytes(bytes: Vec<u8>, range: contracts::FileRange) -> Self {
+        Self {
+            size: bytes.len() as u64,
+            bytes: range.select(bytes),
+        }
+    }
+}
+
 /// Backend-side metadata snapshot for a single path.
 ///
 /// Returned by [`ObjectStore::stat`] so the kernel's `sys_stat` can
@@ -200,6 +215,16 @@ pub trait ObjectStore: Send + Sync {
         content_id: &str,
         ctx: &crate::kernel::OperationContext,
     ) -> Result<Vec<u8>, StorageError>;
+
+    fn read_content_range(
+        &self,
+        content_id: &str,
+        ctx: &crate::kernel::OperationContext,
+        range: contracts::FileRange,
+    ) -> Result<ContentRead, StorageError> {
+        let bytes = self.read_content(content_id, ctx)?;
+        Ok(ContentRead::from_bytes(bytes, range))
+    }
 
     /// Delete content by identifier.
     fn delete_content(&self, content_id: &str) -> Result<(), StorageError> {
