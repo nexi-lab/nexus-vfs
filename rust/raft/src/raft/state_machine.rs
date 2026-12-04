@@ -23,6 +23,9 @@ use super::Result;
 
 mod conditional_metadata;
 mod crl_control;
+pub(super) mod file_format;
+mod file_namespace_guard;
+#[cfg(all(feature = "grpc", has_protos))]
 pub mod file_versions;
 #[cfg(all(feature = "grpc", has_protos))]
 mod metadata_image;
@@ -357,7 +360,7 @@ pub enum Command {
     /// Native atomic signed-CRL transition. Existing command indices stay fixed.
     /// This has a separate storage admission domain and durable reader floor.
     ApplyCrlControl(Box<contracts::crl_control::CrlControlRequest>),
-    FileVersion(file_versions::Operation),
+    FileVersion(file_format::Operation),
     EnableFileFormat,
 }
 
@@ -1238,6 +1241,7 @@ fn has_metadata_children_in(txn: &redb::ReadTransaction, table: &str, path: &str
     table_has_prefix(&rows, format!("{}/", path.trim_end_matches('/')).as_bytes())
 }
 
+#[cfg(all(feature = "grpc", has_protos))]
 fn table_has_prefix(
     rows: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
     prefix: &[u8],
@@ -1270,7 +1274,7 @@ impl FullStateMachine {
         let metadata = store.tree(TREE_METADATA)?;
         let stream_entries = store.tree(TREE_STREAM_ENTRIES)?;
         let control_state = store.tree(TREE_CONTROL_STATE)?;
-        let file_versions = store.tree(file_versions::TABLE)?;
+        let file_versions = store.tree(file_format::TABLE)?;
 
         // Load last_applied from metadata tree.
         let last_applied = match metadata.get(KEY_LAST_APPLIED)? {
@@ -1944,7 +1948,7 @@ struct Snapshot {
     last_applied: u64,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "grpc", has_protos))]
 pub(crate) fn assert_snapshots_equal(left: &[u8], right: &[u8]) {
     let left = Snapshot::decode(left).unwrap();
     let right = Snapshot::decode(right).unwrap();
@@ -2063,6 +2067,8 @@ impl FullStateMachine {
         txn: &redb::WriteTransaction,
         command: &Command,
     ) -> Result<CommandResult> {
+        #[cfg(not(all(feature = "grpc", has_protos)))]
+        let _ = index;
         if self.requires_file_publisher(txn, command)? {
             return Ok(CommandResult::Error(
                 "this zone requires replicated file publication".into(),
@@ -2103,8 +2109,14 @@ impl FullStateMachine {
                 value,
                 incarnation,
             } => self.retire_record_guard_in_txn(txn, key, expected_version, value, *incarnation),
+            #[cfg(all(feature = "grpc", has_protos))]
             Command::FileVersion(op) => self.apply_file_version(txn, index, op),
+            #[cfg(all(feature = "grpc", has_protos))]
             Command::EnableFileFormat => self.enable_file_format(txn),
+            #[cfg(not(all(feature = "grpc", has_protos)))]
+            Command::FileVersion(_) | Command::EnableFileFormat => {
+                Err(file_format::unsupported_file_codec())
+            }
             Command::SetMetadata { key, value } => {
                 self.refresh_tracked_version(txn, key)?;
                 let mut table = txn
@@ -2867,6 +2879,10 @@ impl StateMachine for FullStateMachine {
     }
 
     fn apply(&mut self, index: u64, command: &Command) -> Result<CommandResult> {
+        #[cfg(not(all(feature = "grpc", has_protos)))]
+        if command.storage_protocol() == Some(super::storage_protocol::StorageProtocol::Files) {
+            return Err(file_format::unsupported_file_codec());
+        }
         // Lock commands: mutate the in-memory advisory map under its
         // own mutex. They are idempotent under full log replay
         // (acquire/release cycles cancel out, TTL expiry is

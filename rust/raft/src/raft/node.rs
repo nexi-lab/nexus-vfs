@@ -1991,6 +1991,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         rx.await.map_err(|_| RaftError::ChannelClosed)?
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn prepare_file_reader(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx
@@ -2020,6 +2021,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// reader floor. The response does not acknowledge persistence or commit of
     /// the Raft message. Cancellation leaves normal Raft retransmission intact.
     #[cfg(any(all(feature = "grpc", has_protos), test))]
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn step_transport(
         &self,
         msg: Message,

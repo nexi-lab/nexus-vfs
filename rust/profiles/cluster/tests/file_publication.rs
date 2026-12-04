@@ -1,16 +1,15 @@
-use super::FakeFederationGrpcOps;
-use crate::distributed_coordinator::{bootstrap_or_join_zone, RaftDistributedCoordinator};
-use crate::raft::{
-    file_versions::{ImportManifest, Operation},
-    Command, CommandResult,
-};
-use crate::transport::{generate_node_cert, generate_zone_ca, NodeAddress};
-use crate::zone_manager::TlsFiles;
-use crate::zone_meta_store::ZoneMetaStore;
-use crate::ZoneManager;
 use backends::storage::path_local::PathLocalBackend;
 use kernel::abc::object_store::ObjectStore;
 use kernel::kernel::{convenience::KernelConvenience, Kernel, OperationContext};
+use nexus_raft::distributed_coordinator::{bootstrap_or_join_zone, RaftDistributedCoordinator};
+use nexus_raft::raft::{
+    file_publication_trials::{ImportManifest, Operation},
+    Command, CommandResult,
+};
+use nexus_raft::transport::{generate_node_cert, generate_zone_ca, NodeAddress};
+use nexus_raft::zone_manager::TlsFiles;
+use nexus_raft::zone_meta_store::ZoneMetaStore;
+use nexus_raft::ZoneManager;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
@@ -73,12 +72,15 @@ fn mount_kernel_with_backend(
         manager.runtime_handle(),
         address,
         &kernel,
-        Arc::new(FakeFederationGrpcOps::default()),
+        Arc::new(transport::federation::FederationClient::new(
+            manager.runtime_handle(),
+            None,
+        )),
     );
     kernel
 }
 
-fn try_select_empty_zone(manager: &ZoneManager, name: &str) -> crate::raft::Result<()> {
+fn try_select_empty_zone(manager: &ZoneManager, name: &str) -> nexus_raft::raft::Result<()> {
     let zone = manager.get_zone(name).unwrap();
     manager.runtime_handle().block_on(async {
         let consensus = zone.consensus_node();
@@ -237,20 +239,28 @@ fn preparing_members_preserves_native_reads_until_publication() {
         .unwrap();
     assert!(!manager
         .runtime_handle()
-        .block_on(node.with_state_machine(|sm| sm.raft_publication_active()))
+        .block_on(node.with_state_machine(|sm| sm.published_file_view().map(|view| view.is_some())))
         .unwrap());
     check(&original);
     check(&mount_kernel(&manager, address, Some(disk.path())));
     manager.shutdown();
 }
 
+#[path = "file_publication/import_origin.rs"]
 mod import_origin;
+#[path = "file_publication/import_reads.rs"]
 mod import_reads;
+#[path = "file_publication/learner_snapshot.rs"]
 mod learner_snapshot;
+#[path = "file_publication/namespace.rs"]
 mod namespace;
+#[path = "file_publication/native_retirement.rs"]
 mod native_retirement;
+#[path = "file_publication/reclamation.rs"]
 mod reclamation;
+#[path = "file_publication/rename.rs"]
 mod rename;
+#[path = "file_publication/workspace.rs"]
 mod workspace;
 
 fn member_tls_paths(dir: &Path) -> TlsFiles {
@@ -450,7 +460,9 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         let store = nodes[member].get_zone(name).unwrap().consensus_node();
         nodes[member]
             .runtime_handle()
-            .block_on(store.read_linearizable(|state| state.selected_file_view().unwrap().unwrap()))
+            .block_on(
+                store.read_linearizable(|state| state.published_file_view().unwrap().unwrap()),
+            )
             .unwrap()
             .journal_entries(&transaction)
             .unwrap()
@@ -467,7 +479,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
             .unwrap(),
         CommandResult::Success
     ));
-    let file_owner = crate::zone_meta_store::files::ReplicatedFiles(Arc::new(
+    let file_owner = nexus_raft::raft::file_publication_trials::ReplicatedFiles(Arc::new(
         ZoneMetaStore::new_with_subtree(store, runtime, "/right".into(), "/volumes/second".into()),
     ));
     let tracked = file_owner
@@ -484,7 +496,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     assert_eq!(tracked.previous.unwrap().content_id, initial);
     let acknowledged = history(writer_index);
     assert_eq!(acknowledged.len(), 1);
-    let refused = vec![11; 5 * crate::raft::file_versions::PAGE + 17];
+    let refused = vec![11; 5 * nexus_raft::raft::file_publication_trials::PAGE + 17];
     assert!(writer
         .write(&format!("{left}/child"), &ctx, &refused, 0)
         .is_err());
@@ -569,7 +581,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     assert_eq!(continued[1].path, "/volumes/second/ledger");
     assert_ne!(continued[1].event, continued[0].event);
     let content = |bytes: &[u8]| {
-        use crate::transport::proto::nexus::core::FileMetadata;
+        use nexus_raft::transport::proto::nexus::core::FileMetadata;
         use prost::Message;
         FileMetadata::decode(bytes).unwrap().content_id
     };
@@ -605,15 +617,15 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     assert_eq!(read(&fresh, left), first);
     assert_eq!(read(&fresh, right), b"majority rewrite");
     nodes[peer].runtime_handle().block_on(async {
-        use crate::transport::proto::{ReadBlobRequest, ReadZoneBlobRequest};
         use lib::transport_primitives::{create_channel, ClientConfig};
+        use nexus_raft::transport::proto::{ReadBlobRequest, ReadZoneBlobRequest};
 
         let config = ClientConfig {
             tls: nodes[peer].registry().tls_config().unwrap(),
             ..Default::default()
         };
         let channel = create_channel(&endpoint(leader), &config).await.unwrap();
-        let mut rpc = crate::transport::zone_api_client(channel);
+        let mut rpc = nexus_raft::transport::zone_api_client(channel);
         let large = rpc
             .read_zone_blob(ReadZoneBlobRequest {
                 zone_id: name.into(),
@@ -672,8 +684,8 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
 
 #[test]
 fn running_native_mount_switches_only_after_its_manifest_commits() {
-    use crate::raft::file_versions::ImportPage;
-    use crate::raft::StateMachine;
+    use nexus_raft::raft::file_publication_trials::ImportPage;
+    use nexus_raft::raft::StateMachine;
 
     let raft = tempfile::tempdir().unwrap();
     let disk = tempfile::tempdir().unwrap();
@@ -752,8 +764,8 @@ fn running_native_mount_switches_only_after_its_manifest_commits() {
     assert_eq!(read(&fresh), next);
     assert_eq!(std::fs::read(&physical).unwrap(), retired);
 
-    use crate::blob_fetcher::BlobFetcher;
-    let peer = crate::blob_fetcher_handler::KernelBlobFetcher::new(fresh);
+    use nexus_raft::blob_fetcher::BlobFetcher;
+    let peer = nexus_raft::blob_fetcher_handler::KernelBlobFetcher::new(fresh);
     assert_eq!(runtime.block_on(peer.read(public)).unwrap(), next);
     assert_eq!(
         runtime.block_on(peer.read_in_zone("library", key)).unwrap(),
@@ -923,11 +935,11 @@ fn mounted_unlink_reports_the_version_removed_after_an_independent_writer() {
 
 #[test]
 fn file_participant_journals_ordinary_mounted_writes_and_deletes_across_aliases() {
-    use crate::prelude::{FullStateMachine, StateMachine};
-    use crate::storage::RedbStore;
-    use crate::transport::proto::nexus::core::FileMetadata as WireMetadata;
-    use crate::zone_meta_store::files::ReplicatedFiles;
     use kernel::meta_store::FileMetadata;
+    use nexus_raft::prelude::{FullStateMachine, StateMachine};
+    use nexus_raft::raft::file_publication_trials::ReplicatedFiles;
+    use nexus_raft::storage::RedbStore;
+    use nexus_raft::transport::proto::nexus::core::FileMetadata as WireMetadata;
     use prost::Message;
 
     let directory = tempfile::tempdir().unwrap();
@@ -981,7 +993,7 @@ fn file_participant_journals_ordinary_mounted_writes_and_deletes_across_aliases(
         manager
             .runtime_handle()
             .block_on(
-                consensus.read_linearizable(|state| state.selected_file_view().unwrap().unwrap()),
+                consensus.read_linearizable(|state| state.published_file_view().unwrap().unwrap()),
             )
             .unwrap()
             .journal_entries(&id)
@@ -1080,7 +1092,7 @@ fn file_participant_journals_ordinary_mounted_writes_and_deletes_across_aliases(
     let db = RedbStore::open(directory.path().join("restored.redb")).unwrap();
     let mut cold = FullStateMachine::new(&db).unwrap();
     cold.restore_snapshot(&image).unwrap();
-    let view = cold.selected_file_view().unwrap().unwrap();
+    let view = cold.published_file_view().unwrap().unwrap();
     assert_eq!(view.journal_entries(&owner).unwrap(), entries);
     assert!(view.journal_entries(&competitor).unwrap().is_empty());
     let selected = created.content_id.unwrap();

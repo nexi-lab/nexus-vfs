@@ -3749,6 +3749,4 @@ mod tests {
             "self_addr peer 'a' must not be invoked"
         );
     }
-
-    mod file_publication;
 }

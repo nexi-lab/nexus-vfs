@@ -1,0 +1,134 @@
+//! Durable file command and format declarations shared by Raft readers.
+use super::FullStateMachine;
+use crate::raft::{RaftError, Result};
+use redb::{ReadableDatabase, TableDefinition};
+use serde::{Deserialize, Serialize};
+
+pub(super) const TABLE: &str = "sm_file_versions";
+pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v2";
+pub(super) const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v2";
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImportPage {
+    pub key: String,
+    pub attributes: Vec<u8>,
+    pub created_at_ms: Option<i64>,
+    pub modified_at_ms: Option<i64>,
+    pub source_root: [u8; 32],
+    pub next_page_hash: [u8; 32],
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BodyRef {
+    pub id: String,
+    pub imported: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileAttributePatch {
+    pub key: String,
+    pub defaults: Vec<u8>,
+    pub update: kernel::abc::meta_store::FileAttributeUpdate,
+}
+
+pub type Id = [u8; 16];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Change {
+    pub transaction: Option<Id>,
+    pub event: Id,
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+impl Change {
+    pub fn proposed(transaction: Option<Id>) -> Self {
+        Self {
+            transaction,
+            event: *uuid::Uuid::now_v7().as_bytes(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Operation {
+    Start(Vec<u8>),
+    Extend {
+        stage: u64,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    Publish {
+        key: String,
+        attributes: Vec<u8>,
+        stage: u64,
+        size: u64,
+        expected: Option<BodyRef>,
+        change: Change,
+    },
+    ImportPage(ImportPage),
+    ActivatePublication([u8; 32]),
+    SetAttributes(FileAttributePatch),
+    Unlink {
+        key: String,
+        change: Change,
+    },
+    OpenParticipant(Id),
+    CommitParticipant(Id),
+    Rename {
+        from: String,
+        to: String,
+        event: Id,
+    },
+    PatchAttributes(FileAttributePatch, Change),
+    ReclaimStage {
+        stage: u64,
+        observed_size: u64,
+    },
+}
+
+impl Operation {
+    pub(crate) fn metadata_key(&self) -> Option<&str> {
+        match self {
+            Self::SetAttributes(patch) | Self::PatchAttributes(patch, _) => Some(&patch.key),
+            Self::Publish { key, .. } | Self::Unlink { key, .. } => Some(key),
+            Self::ImportPage(page) => Some(&page.key),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn failed(e: impl std::fmt::Display) -> RaftError {
+    RaftError::Storage(format!("file version: {e}"))
+}
+impl FullStateMachine {
+    pub(super) fn read_file_format(&self) -> Result<bool> {
+        let txn = self.file_versions.raw_db().begin_read().map_err(failed)?;
+        let table = txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(
+                self.file_versions.name(),
+            ))
+            .map_err(failed)?;
+        let record = table.get(FILE_FORMAT).map_err(failed)?;
+        match record.as_ref().map(|row| row.value()) {
+            Some([1]) => {
+                require_file_codec()?;
+                Ok(true)
+            }
+            None if redb::ReadableTableMetadata::is_empty(&table).map_err(failed)? => Ok(false),
+            _ => Err(failed("file data has no supported format declaration")),
+        }
+    }
+}
+
+pub(in crate::raft) fn require_file_codec() -> Result<()> {
+    if cfg!(all(feature = "grpc", has_protos)) {
+        Ok(())
+    } else {
+        Err(unsupported_file_codec())
+    }
+}
+
+pub(in crate::raft) fn unsupported_file_codec() -> RaftError {
+    RaftError::Config("replicated files require the file metadata codec".into())
+}

@@ -1,7 +1,7 @@
 use super::workspace::{set_mime, Workspace};
 use super::*;
-use crate::transport::proto::nexus::core::FileMetadata as WireMetadata;
 use kernel::meta_store::FileMetadata;
+use nexus_raft::transport::proto::nexus::core::FileMetadata as WireMetadata;
 use prost::Message;
 
 #[test]
@@ -13,7 +13,7 @@ fn ordinary_attribute_updates_capture_the_previous_image_once() {
     assert!(set_mime(&w.caller, &ctx, "/left/book", "text/plain"));
     assert!(set_mime(&w.observer, &ctx, "/right/book", "text/plain"));
     let cold = w.cold_image();
-    let view = cold.selected_file_view().unwrap().unwrap();
+    let view = cold.published_file_view().unwrap().unwrap();
     let events = view.journal_entries(&owner).unwrap();
     assert_eq!(
         events.len(),
@@ -38,7 +38,7 @@ fn ordinary_attribute_updates_capture_the_previous_image_once() {
     ));
     assert!(!set_mime(&w.caller, &ctx, "/left/book", "text/plain"));
     let cold = w.cold_image();
-    let view = cold.selected_file_view().unwrap().unwrap();
+    let view = cold.published_file_view().unwrap().unwrap();
     let events = view.journal_entries(&owner).unwrap();
     assert_eq!(events.len(), 4);
     assert_eq!(events[3].path, "/archive/book/part");
@@ -107,7 +107,7 @@ fn reserved_ancestors_and_descendants_share_one_snapshot_owner() {
             .success
     );
     let state = w.cold_image();
-    let view = state.selected_file_view().unwrap().unwrap();
+    let view = state.published_file_view().unwrap().unwrap();
     let paths: Vec<_> = view
         .journal_entries(&owner)
         .unwrap()

@@ -1,8 +1,8 @@
 use super::*;
-use crate::blob_fetcher::BlobFetcher;
-use crate::blob_fetcher_handler::KernelBlobFetcher;
 use kernel::abc::object_store::{StorageError, WriteResult};
 use kernel::kernel::convenience::MountOptions;
+use nexus_raft::blob_fetcher::BlobFetcher;
+use nexus_raft::blob_fetcher_handler::KernelBlobFetcher;
 use std::sync::{mpsc, Mutex};
 
 struct PausedDisk {

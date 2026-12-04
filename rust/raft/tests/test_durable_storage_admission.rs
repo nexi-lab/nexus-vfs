@@ -281,7 +281,12 @@ fn reader_floor_fixtures(destination: &Path, files: bool) {
         snapshot.mut_metadata().term = 2;
         let donor = RedbStore::open_temporary().unwrap();
         let mut full = FullStateMachine::new(&donor).unwrap();
-        full.apply(3, &nexus_raft::raft::Command::Noop).unwrap();
+        let command = if files {
+            nexus_raft::raft::Command::EnableFileFormat
+        } else {
+            nexus_raft::raft::Command::Noop
+        };
+        full.apply(3, &command).unwrap();
         snapshot.data = full.snapshot().unwrap().into();
         snapshot.mut_metadata().mut_conf_state().voters = vec![1, 2];
         storage
