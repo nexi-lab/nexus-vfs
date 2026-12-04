@@ -1,0 +1,326 @@
+//! Verify native file attributes through the signed Nexus local-connector.
+mod common;
+
+use common::{free_port, Daemon, Vfs, LOG_FILTER};
+use kernel::kernel::vfs_proto::{nexus_vfs_service_client::NexusVfsServiceClient, StatRequest};
+use std::time::Duration;
+
+use std::path::PathBuf;
+
+const BUDGET: Duration = Duration::from_secs(60);
+
+struct DiskHost {
+    root: tempfile::TempDir,
+    disk: PathBuf,
+    port: u16,
+}
+
+impl DiskHost {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let disk = root.path().join("disk");
+        let plugins = root.path().join("plugins");
+        let trust = root.path().join("trust");
+        for path in [&plugins, &trust, &disk] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let library = PathBuf::from(std::env::var_os("NEXUS_TEST_LOCAL_CONNECTOR").unwrap());
+        let installed = plugins.join(library.file_name().unwrap());
+        std::fs::copy(library, &installed).unwrap();
+        common::search_plugin::sign_plugin(&installed, &trust);
+        Self {
+            root,
+            disk,
+            port: free_port(),
+        }
+    }
+
+    async fn boot(&self) -> Daemon {
+        let root = self.root.path();
+        let data = root.join("data");
+        let identity = root.join("identity");
+        let plugins = root.join("plugins");
+        let trust = root.join("trust");
+        let addr = format!("127.0.0.1:{}", self.port);
+        let connector = format!(
+            "local-connector:library:/agents/files:{}",
+            serde_json::json!({"local_root": self.disk})
+        );
+        let binary =
+            std::env::var("NEXUS_TEST_DAEMON").unwrap_or_else(|_| common::bin().to_owned());
+        let mut daemon = Daemon::spawn_binary(
+            &binary,
+            &[
+                "--bind-addr",
+                &addr,
+                "--cluster-init",
+                "library",
+                "--cluster-init-mount",
+                "/shared=library",
+                "--plugin-dir",
+                plugins.to_str().unwrap(),
+                "--mount-driver",
+                &connector,
+            ],
+            &[
+                ("NEXUS_DATA_DIR", data.to_str().unwrap()),
+                ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
+                ("NEXUS_ADVERTISE_ADDR", &addr),
+                ("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()),
+                ("NEXUS_NO_TLS", "true"),
+                ("NEXUS_INSECURE_NO_AUTH", "true"),
+                ("RUST_LOG", LOG_FILTER),
+            ],
+        );
+        daemon.wait_ready(BUDGET).await.unwrap();
+        daemon
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
+async fn stat_and_read_agree_after_replacing_an_offline_disk_at_the_same_location() {
+    let host = DiskHost::new();
+    let saved = host.root.path().join("saved");
+    let replacement = host.root.path().join("replacement");
+    std::fs::create_dir(&replacement).unwrap();
+    let first = b"old contents";
+    let second = b"contents on the replacement disk";
+    std::fs::write(replacement.join("ledger"), second).unwrap();
+    let path = "/agents/files/ledger";
+    let mut observations = Vec::new();
+    for (boot, expected) in [first.as_slice(), second.as_slice(), first.as_slice()]
+        .into_iter()
+        .enumerate()
+    {
+        match boot {
+            1 => {
+                std::fs::rename(&host.disk, &saved).unwrap();
+                std::fs::rename(&replacement, &host.disk).unwrap();
+            }
+            2 => {
+                std::fs::rename(&host.disk, &replacement).unwrap();
+                std::fs::rename(&saved, &host.disk).unwrap();
+            }
+            _ => {}
+        }
+        let _daemon = host.boot().await;
+        let mut fs = Vfs::dial_ready(host.port, BUDGET).await;
+        if boot == 0 {
+            fs.write_file(path, first, "").await.unwrap();
+        }
+        let mut rpc = NexusVfsServiceClient::connect(host.endpoint())
+            .await
+            .unwrap();
+        let stat = rpc
+            .stat(StatRequest {
+                path: path.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            !stat.is_error && stat.found,
+            "boot {boot} Stat({path}): {stat:?}"
+        );
+        let body = fs.read_file(path, "").await.unwrap();
+        assert_eq!(std::fs::read(host.disk.join("ledger")).unwrap(), expected);
+        assert_eq!(body, expected, "boot {boot} Read({path})");
+        observations.push((stat.size, body.len() as i64));
+    }
+    assert!(
+        observations
+            .iter()
+            .all(|(advertised, read)| advertised == read),
+        "Stat size and bytes read on A, B, A: {observations:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
+async fn point_batch_and_listing_observe_changes_to_the_referenced_file() {
+    use kernel::kernel::vfs_proto::BatchStatRequest;
+
+    let host = DiskHost::new();
+    let path = "/agents/files/ledger";
+    let disk = host.disk.join("ledger");
+    let stored_row = || {
+        use nexus_raft::prelude::{FullStateMachine, RedbStore};
+        let db = RedbStore::open(host.root.path().join("data/library/sm")).unwrap();
+        FullStateMachine::new(&db)
+            .unwrap()
+            .get_metadata(path)
+            .unwrap()
+            .expect("the prior VFS write committed a file row")
+    };
+    {
+        let _daemon = host.boot().await;
+        let mut fs = Vfs::dial_ready(host.port, BUDGET).await;
+        fs.write_file(path, b"before", "").await.unwrap();
+    }
+    let written_row = stored_row();
+    let daemon = host.boot().await;
+    let mut fs = Vfs::dial_ready(host.port, BUDGET).await;
+    let mut rpc = NexusVfsServiceClient::connect(host.endpoint())
+        .await
+        .unwrap();
+    std::fs::write(&disk, b"after an external modification").unwrap();
+    for phase in 0..3 {
+        if phase == 1 {
+            std::fs::remove_file(&disk).unwrap();
+        }
+        if phase == 2 {
+            std::fs::create_dir(&disk).unwrap();
+        }
+        let stat = rpc
+            .stat(StatRequest {
+                path: path.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!stat.is_error, "phase {phase}: {stat:?}");
+        let batch = rpc
+            .batch_stat(BatchStatRequest {
+                paths: vec![path.into(), "/agents/files/missing".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .results;
+        assert_eq!(batch.len(), 2);
+        let first = &batch[0];
+        assert!(!batch[1].found);
+        assert_eq!(
+            (
+                first.found,
+                first.size,
+                first.is_directory,
+                first.modified_at_ms,
+                first.mode
+            ),
+            (
+                stat.found,
+                stat.size,
+                stat.is_directory,
+                stat.modified_at_ms,
+                stat.mode
+            ),
+            "phase {phase}"
+        );
+        assert_eq!(stat.found, phase != 1, "phase {phase}");
+        let listing = fs.readdir_names("/agents/files", "").await.unwrap();
+        assert_eq!(
+            listing
+                .iter()
+                .any(|name| name.trim_end_matches('/').rsplit('/').next() == Some("ledger")),
+            stat.found,
+            "phase {phase}: {listing:?}"
+        );
+        if stat.found {
+            let expected = kernel::abc::object_store::ReferenceMetadata::from(
+                std::fs::metadata(&disk).unwrap(),
+            );
+            assert_eq!(
+                (stat.size, stat.is_directory, stat.mode, stat.modified_at_ms),
+                (
+                    expected.size as i64,
+                    expected.is_dir,
+                    expected.mode,
+                    expected.modified_at_ms
+                )
+            );
+        }
+        if phase == 0 {
+            assert_eq!(
+                fs.read_file(path, "").await.unwrap(),
+                std::fs::read(&disk).unwrap()
+            );
+        }
+    }
+    drop(rpc);
+    drop(fs);
+    drop(daemon);
+    assert_eq!(
+        stored_row(),
+        written_row,
+        "observations changed the committed inode"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "measure a signed local connector supplied as NEXUS_TEST_LOCAL_CONNECTOR"]
+async fn measure_point_batch_and_directory_for_materialized_references() {
+    use kernel::kernel::vfs_proto::BatchStatRequest;
+    use std::time::Instant;
+
+    let host = DiskHost::new();
+    let _daemon = host.boot().await;
+    let mut fs = Vfs::dial_ready(host.port, BUDGET).await;
+    let mut rpc = NexusVfsServiceClient::connect(host.endpoint())
+        .await
+        .unwrap();
+    let paths: Vec<_> = (0..32)
+        .map(|i| format!("/agents/files/entry-{i}"))
+        .collect();
+    for path in &paths {
+        fs.write_file(path, b"x", "").await.unwrap();
+    }
+    let mut point = Vec::new();
+    let mut batch = Vec::new();
+    let mut directory = Vec::new();
+    for i in 0..65 {
+        let start = Instant::now();
+        let row = rpc
+            .stat(StatRequest {
+                path: paths[i % paths.len()].clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(row.found && !row.is_error && row.size == 1);
+        let observed_point = start.elapsed();
+        let start = Instant::now();
+        let rows = rpc
+            .batch_stat(BatchStatRequest {
+                paths: paths.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .results;
+        assert_eq!(rows.len(), paths.len());
+        assert!(rows.iter().all(|row| row.found && row.size == 1));
+        let observed_batch = start.elapsed();
+        let start = Instant::now();
+        let names = fs.readdir_names("/agents/files", "").await.unwrap();
+        assert_eq!(names.len(), paths.len());
+        if i > 0 {
+            point.push(observed_point.as_micros());
+            batch.push(observed_batch.as_micros());
+            directory.push(start.elapsed().as_micros());
+        }
+    }
+    for (operation, values) in [
+        ("stat", &mut point),
+        ("batch32", &mut batch),
+        ("list32", &mut directory),
+    ] {
+        values.sort_unstable();
+        eprintln!(
+            "{operation} samples={} p50_us={} p95_us={}",
+            values.len(),
+            values[31],
+            values[60]
+        );
+    }
+}

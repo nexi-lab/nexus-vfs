@@ -88,11 +88,11 @@ pub(super) fn has_local_content_origin(entry: &FileMetadata, local_address: Opti
 pub(super) fn reference_file_metadata(
     route: &crate::vfs_router::RouteResult,
     entry: &FileMetadata,
-    local_address: Option<&str>,
+    local_origin: bool,
 ) -> Option<std::io::Result<crate::abc::object_store::ReferenceMetadata>> {
     if entry.entry_type != DT_REG
         || entry.content_id.as_deref() != Some(route.backend_path.as_str())
-        || !has_local_content_origin(entry, local_address)
+        || !local_origin
     {
         return None;
     }
