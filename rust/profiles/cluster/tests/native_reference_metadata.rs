@@ -405,6 +405,31 @@ async fn inspect_cold_mount_authority_across_an_external_disk_swap() {
     }
 }
 
+async fn wait_for_writer(
+    rpc: &mut NexusVfsServiceClient<tonic::transport::Channel>,
+    path: &str,
+    writer: &str,
+) {
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let row = rpc
+                .stat(StatRequest {
+                    path: path.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            if row.found && row.last_writer_address == writer {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("replicated metadata names the expected byte host");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
 async fn a_peer_with_a_local_namesake_keeps_the_origin_of_a_confirmed_file() {
@@ -426,24 +451,7 @@ async fn a_peer_with_a_local_namesake_keeps_the_origin_of_a_confirmed_file() {
     let body = b"origin bytes";
     let unrelated = b"different bytes in the peer's local directory";
     writer.write_file(path, body, "").await.unwrap();
-    tokio::time::timeout(BUDGET, async {
-        loop {
-            let row = rpc
-                .stat(StatRequest {
-                    path: path.into(),
-                    ..Default::default()
-                })
-                .await
-                .unwrap()
-                .into_inner();
-            if row.found && row.last_writer_address == origin_addr {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("peer observed the original writer through replicated metadata");
+    wait_for_writer(&mut rpc, path, &origin_addr).await;
     assert_eq!(reader.read_file(path, "").await.unwrap(), body);
     std::fs::write(peer.disk.join("ledger"), unrelated).unwrap();
     let row = rpc
@@ -484,6 +492,27 @@ async fn a_peer_with_a_local_namesake_keeps_the_origin_of_a_confirmed_file() {
     assert!(!batch[0].is_error && !batch[1].is_error);
     assert_eq!(batch[0].content, body[1..5]);
     assert_eq!(batch[1].content, body[7..11]);
+    // A change of byte host leaves an already-read native object on its
+    // previous host. Both values have the same size.
+    let moving = "/agents/files/moving";
+    let first = b"first copy";
+    let second = b"other copy";
+    writer.write_file(moving, first, "").await.unwrap();
+    assert_eq!(writer.read_file(moving, "").await.unwrap(), first);
+    wait_for_writer(&mut rpc, moving, &origin_addr).await;
+    reader.write_file(moving, second, "").await.unwrap();
+    let mut founder_rpc = NexusVfsServiceClient::connect(origin.endpoint())
+        .await
+        .unwrap();
+    wait_for_writer(
+        &mut founder_rpc,
+        moving,
+        &format!("127.0.0.1:{}", peer.port),
+    )
+    .await;
+    assert_eq!(std::fs::read(origin.disk.join("moving")).unwrap(), first);
+    assert_eq!(std::fs::read(peer.disk.join("moving")).unwrap(), second);
+    assert_eq!(writer.read_file(moving, "").await.unwrap(), second);
     drop(origin_daemon);
     assert!(
         reader.read_file(path, "").await.is_err(),
