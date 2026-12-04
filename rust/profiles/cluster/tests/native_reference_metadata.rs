@@ -36,6 +36,10 @@ impl DiskHost {
     }
 
     async fn boot(&self) -> Daemon {
+        self.boot_with_peer(None).await
+    }
+
+    async fn boot_with_peer(&self, founder: Option<&str>) -> Daemon {
         let root = self.root.path();
         let data = root.join("data");
         let identity = root.join("identity");
@@ -48,30 +52,34 @@ impl DiskHost {
         );
         let binary =
             std::env::var("NEXUS_TEST_DAEMON").unwrap_or_else(|_| common::bin().to_owned());
-        let mut daemon = Daemon::spawn_binary(
-            &binary,
-            &[
-                "--bind-addr",
-                &addr,
+        let mut args = vec![
+            "--bind-addr",
+            &addr,
+            "--plugin-dir",
+            plugins.to_str().unwrap(),
+            "--mount-driver",
+            &connector,
+        ];
+        let mut env = vec![
+            ("NEXUS_DATA_DIR", data.to_str().unwrap()),
+            ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
+            ("NEXUS_ADVERTISE_ADDR", &addr),
+            ("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()),
+            ("NEXUS_NO_TLS", "true"),
+            ("NEXUS_INSECURE_NO_AUTH", "true"),
+            ("RUST_LOG", LOG_FILTER),
+        ];
+        if let Some(peer) = founder {
+            env.push(("NEXUS_PEERS", peer));
+        } else {
+            args.extend([
                 "--cluster-init",
                 "library",
                 "--cluster-init-mount",
                 "/shared=library",
-                "--plugin-dir",
-                plugins.to_str().unwrap(),
-                "--mount-driver",
-                &connector,
-            ],
-            &[
-                ("NEXUS_DATA_DIR", data.to_str().unwrap()),
-                ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
-                ("NEXUS_ADVERTISE_ADDR", &addr),
-                ("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()),
-                ("NEXUS_NO_TLS", "true"),
-                ("NEXUS_INSECURE_NO_AUTH", "true"),
-                ("RUST_LOG", LOG_FILTER),
-            ],
-        );
+            ]);
+        }
+        let mut daemon = Daemon::spawn_binary(&binary, &args, &env);
         daemon.wait_ready(BUDGET).await.unwrap();
         daemon
     }
@@ -395,4 +403,66 @@ async fn inspect_cold_mount_authority_across_an_external_disk_swap() {
             images[0][i] == images[3][i]
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
+async fn a_peer_with_a_local_namesake_keeps_the_origin_of_a_confirmed_file() {
+    let origin = DiskHost::new();
+    let peer = DiskHost::new();
+    let _origin_daemon = origin.boot().await;
+    let origin_addr = format!("127.0.0.1:{}", origin.port);
+    let mut peer_daemon = peer.boot_with_peer(Some(&origin_addr)).await;
+    peer_daemon
+        .wait_for_log("mounted driver plugin", BUDGET)
+        .await
+        .unwrap();
+    let mut writer = Vfs::dial_ready(origin.port, BUDGET).await;
+    let mut reader = Vfs::dial_ready(peer.port, BUDGET).await;
+    let mut rpc = NexusVfsServiceClient::connect(peer.endpoint())
+        .await
+        .unwrap();
+    let path = "/agents/files/ledger";
+    let body = b"origin bytes";
+    let unrelated = b"different bytes in the peer's local directory";
+    writer.write_file(path, body, "").await.unwrap();
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let row = rpc
+                .stat(StatRequest {
+                    path: path.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            if row.found && row.last_writer_address == origin_addr {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("peer observed the original writer through replicated metadata");
+    let before = reader.read_file(path, "").await;
+    std::fs::write(peer.disk.join("ledger"), unrelated).unwrap();
+    let row = rpc
+        .stat(StatRequest {
+            path: path.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let after = reader.read_file(path, "").await;
+    eprintln!(
+        "peer before={before:?}, after={after:?}, native_bytes={}, stat_size={}, writer={}",
+        unrelated.len(),
+        row.size,
+        row.last_writer_address
+    );
+    assert!(row.found && !row.is_error);
+    assert_eq!(row.last_writer_address, origin_addr);
+    assert_eq!(row.size, body.len() as i64);
+    assert_eq!(after.expect("read confirmed file"), body);
 }
