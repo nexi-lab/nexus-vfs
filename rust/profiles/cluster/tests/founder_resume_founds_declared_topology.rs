@@ -273,3 +273,99 @@ async fn a_declared_subtree_reopens_its_files_when_the_founder_switches_volumes(
         }
     }
 }
+
+/// Cross-repository acceptance with the local-connector built by Nexus.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
+async fn a_remounted_native_volume_recovers_its_discovered_and_written_files() {
+    use kernel::kernel::vfs_proto::{nexus_vfs_service_client::NexusVfsServiceClient, StatRequest};
+    let tmp = tempfile::tempdir().unwrap();
+    let plugins = tmp.path().join("plugins");
+    let trust = tmp.path().join("trust");
+    let data = tmp.path().join("data");
+    let id = tmp.path().join("identity");
+    let disks = [tmp.path().join("disk-a"), tmp.path().join("disk-b")];
+    let originals: [&[u8]; 2] = [b"old contents", b"contents on the replacement disk"];
+    let writes: [&[u8]; 2] = [b"first writer", b"replacement writer"];
+    std::fs::create_dir(&plugins).unwrap();
+    std::fs::create_dir(&trust).unwrap();
+    let library = std::path::PathBuf::from(std::env::var_os("NEXUS_TEST_LOCAL_CONNECTOR").unwrap());
+    let installed = plugins.join(library.file_name().unwrap());
+    std::fs::copy(&library, &installed).unwrap();
+    common::search_plugin::sign_plugin(&installed, &trust);
+    for (disk, original) in disks.iter().zip(originals) {
+        std::fs::create_dir(disk).unwrap();
+        std::fs::write(disk.join("ledger"), original).unwrap();
+    }
+
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let endpoint = format!("http://{addr}");
+    for (boot, slot) in [0, 1, 0].into_iter().enumerate() {
+        let volume = ["a", "b"][slot];
+        let mount = format!("/shelf=library:/volumes/{volume}");
+        let driver = format!(
+            "local-connector:library:/shelf/files:{}",
+            serde_json::json!({"local_root": disks[slot]})
+        );
+        let mut env = base_env(data.to_str().unwrap(), id.to_str().unwrap(), &addr);
+        env.push(("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()));
+        let mut daemon = Daemon::spawn(
+            &[
+                "--bind-addr",
+                &addr,
+                "--plugin-dir",
+                plugins.to_str().unwrap(),
+                "--cluster-init",
+                "library",
+                "--cluster-init-mount",
+                "/vault=library",
+                "--cluster-init-mount",
+                &mount,
+                "--mount-driver",
+                &driver,
+            ],
+            &env,
+        );
+        daemon.wait_ready(BUDGET).await.unwrap();
+        let mut fs = Vfs::dial_ready(port, BUDGET).await;
+        let mut rpc = NexusVfsServiceClient::connect(endpoint.clone())
+            .await
+            .unwrap();
+        if boot < 2 {
+            fs.write_file("/shelf/files/stored", writes[slot], "")
+                .await
+                .unwrap();
+        }
+        for (file, expected) in [("ledger", originals[slot]), ("stored", writes[slot])] {
+            assert_eq!(
+                std::fs::read(disks[slot].join(file)).unwrap(),
+                expected,
+                "boot {boot} physical {file}"
+            );
+            for path in [
+                format!("/shelf/files/{file}"),
+                format!("/vault/volumes/{volume}/files/{file}"),
+            ] {
+                let row = rpc
+                    .stat(StatRequest {
+                        path: path.clone(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(
+                    !row.is_error && row.found,
+                    "boot {boot} Stat({path}): {row:?}"
+                );
+                assert_eq!(row.size, expected.len() as i64, "boot {boot} Stat({path})");
+                assert_eq!(
+                    fs.read_file(&path, "").await.unwrap(),
+                    expected,
+                    "boot {boot} Read({path})"
+                );
+            }
+        }
+    }
+}
