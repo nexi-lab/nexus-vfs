@@ -50,6 +50,11 @@ pub trait PeerBlobClient: Send + Sync {
         Err("zone-scoped peer content is unavailable".into())
     }
 
+    /// Read the logical file at its canonical path in the named zone.
+    fn read_zone_file(&self, _addr: &str, _zone: &str, _path: &str) -> PeerBlobResult<Vec<u8>> {
+        Err("zone-scoped peer file reads are unavailable".into())
+    }
+
     /// Install TLS config (PEM bundle). Default impl no-ops so
     /// non-TLS callers (tests, Noop fallback) skip the burden.
     /// Production rpc-tier client impl overrides.

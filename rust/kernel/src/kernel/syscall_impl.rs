@@ -668,7 +668,7 @@ impl Kernel {
         let fetch_key = &address.path;
         let client = self.peer_client_arc();
         let data = client
-            .fetch_in_zone(origin, &address.zone, fetch_key)
+            .read_zone_file(origin, &address.zone, fetch_key)
             .map_err(|e| {
                 // Surface cross-node fetch failures — otherwise the error string
                 // is lost at the C-ABI boundary (only an errno reaches the FUSE
