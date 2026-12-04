@@ -13,6 +13,7 @@ pub mod crl_control;
 pub mod file_range;
 pub mod local_host;
 pub mod lock_state;
+pub mod metadata_visibility;
 pub mod mount;
 pub mod node_identity;
 pub mod operation_context;
