@@ -145,8 +145,7 @@ impl ResolvedRead {
     fn group_key<'a>(&self, path: &'a str, content_id: &'a str) -> ReadGroup<'a> {
         // A native object ID is a name on the serving host. Different visible
         // paths may name different writers even in the same mount.
-        let host_relative = self.mount.view.is_none()
-            && super::peer_content::uses_host_relative_content(&self.mount.route);
+        let host_relative = self.mount.view.is_none() && !self.mount.route.is_cas;
         (
             self.mount.route.mount_point.clone(),
             content_id,

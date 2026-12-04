@@ -17,10 +17,6 @@ fn exposes_native_names(route: &RouteResult) -> bool {
             .is_some_and(|backend| backend.file_publisher().is_none())
 }
 
-pub(super) fn uses_host_relative_content(route: &RouteResult) -> bool {
-    exposes_native_names(route) || (route.backend.is_none() && route.target_zone_id.is_some())
-}
-
 /// A published version binds the directory row and its bytes to one quorum read.
 fn published_file(route: &RouteResult, path: &str) -> Result<Option<Vec<u8>>, String> {
     let Some(view) = super::file_mount::open_read_view(route).map_err(|error| error.to_string())?
@@ -50,7 +46,8 @@ impl Kernel {
         row: &crate::meta_store::FileMetadata,
     ) -> bool {
         row.entry_type == DT_REG
-            && uses_host_relative_content(route)
+            && !route.is_cas
+            && row.last_writer_address.is_some()
             && !super::syscall_impl::has_local_content_origin(
                 row,
                 self.self_address.read().as_deref(),
