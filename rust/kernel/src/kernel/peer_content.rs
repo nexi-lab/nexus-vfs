@@ -15,6 +15,22 @@ enum ZoneRead<'a> {
 }
 
 impl Kernel {
+    /// A path addresses bytes on its writer. A content hash also identifies
+    /// the same bytes in another node's content-addressed store.
+    pub(super) fn needs_recorded_byte_host(
+        &self,
+        route: &crate::vfs_router::RouteResult,
+        row: &crate::meta_store::FileMetadata,
+    ) -> bool {
+        row.entry_type == DT_REG
+            && !route.is_cas
+            && row.last_writer_address.is_some()
+            && !super::syscall_impl::has_local_content_origin(
+                row,
+                self.self_address.read().as_deref(),
+            )
+    }
+
     /// Resolve a global peer request against one local mount. A metadata
     /// failure is returned to the peer before trying another content source.
     pub fn read_local_path_content(
@@ -34,6 +50,12 @@ impl Kernel {
             .transpose()
             .map_err(|error| error.to_string())?
             .flatten();
+        if row
+            .as_ref()
+            .is_some_and(|row| self.needs_recorded_byte_host(&route, row))
+        {
+            return Err(UNAVAILABLE.into());
+        }
 
         let read = if let Some(backend) = route.backend.as_ref() {
             let object = match row
@@ -149,6 +171,13 @@ impl Kernel {
             .map_err(|error| error.to_string())?;
         let store = route.metastore.as_ref().ok_or(UNAVAILABLE)?;
         let metadata = store.get(&visible).map_err(|_| UNAVAILABLE)?;
+        if segment.is_none()
+            && metadata
+                .as_ref()
+                .is_some_and(|row| self.needs_recorded_byte_host(&route, row))
+        {
+            return Err(UNAVAILABLE.into());
+        }
         let ctx = OperationContext::new("system", zone, true, None, true);
 
         let mut local_origin = metadata

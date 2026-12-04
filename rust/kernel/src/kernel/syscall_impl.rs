@@ -552,6 +552,11 @@ impl Kernel {
             }
         }
 
+        if self.needs_recorded_byte_host(route, &entry) {
+            let address = super::StreamAddress::from_route(path, &ctx.zone_id, Some(route));
+            return self.try_remote_fetch(path, &address, &entry, file_range);
+        }
+
         // A metadata-only discovery has no locally addressable object.
         let content_id_opt = entry.content_id.as_deref().filter(|id| !id.is_empty());
         // The same virtual path can select a different disk after a mount change.
