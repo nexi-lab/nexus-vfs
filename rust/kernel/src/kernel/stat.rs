@@ -249,8 +249,8 @@ impl Kernel {
     ) -> Result<Option<StatResult>, KernelError> {
         // A replicated inode can name another node's bytes. That node's
         // durable metadata remains authoritative over this node's filesystem.
-        let reference =
-            reference_file_metadata(&route, &entry, self.self_address.read().as_deref());
+        let local_origin = has_local_content_origin(&entry, self.self_address.read().as_deref());
+        let reference = reference_file_metadata(&route, &entry, local_origin);
         if let Some(observation) = reference {
             let Some(metadata) = observe_io(observation)? else {
                 return Ok(None);
@@ -262,9 +262,7 @@ impl Kernel {
         }
         // Virtual directory inodes may exist without a native directory. When
         // there is one, report its real permissions without persisting a copy.
-        if entry.entry_type == DT_DIR
-            && has_local_content_origin(&entry, self.self_address.read().as_deref())
-        {
+        if entry.entry_type == DT_DIR && local_origin {
             if let Some(metadata) = route
                 .namespace_backend()
                 .and_then(|b| b.reference_metadata(&route.backend_path))

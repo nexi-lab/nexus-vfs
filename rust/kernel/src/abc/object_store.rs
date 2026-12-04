@@ -364,9 +364,9 @@ pub trait ObjectStore: Send + Sync {
 
     /// Revalidate a local reference without changing its durable metadata.
     ///
-    /// Uses the same physical-path capability as the descriptor cache. CAS,
-    /// remote, and opaque driver backends return `None`; callers keep their
-    /// metastore semantics. `Some(Err(NotFound))` means an externally deleted
+    /// The default observes the path used by the descriptor cache. Filesystem
+    /// drivers can supply the observation through their own mount. Other
+    /// backends return `None` and retain their metastore semantics. `Some(Err(NotFound))` means an externally deleted
     /// reference, which must not be presented as a live regular file.
     fn reference_metadata(&self, path: &str) -> Option<io::Result<ReferenceMetadata>> {
         self.resolve_physical_path(path)
