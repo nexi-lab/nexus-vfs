@@ -21,10 +21,20 @@ struct Registration {
     _lifetime: mpsc::Sender<()>,
 }
 
-#[derive(Default)]
 struct ObserverSlot {
+    lifetime: crate::abc::meta_store::NativeMountLifetime,
     registration: OnceLock<Arc<Registration>>,
     scope: Option<super::vfs_router::NativeMountScope>,
+}
+
+impl Default for ObserverSlot {
+    fn default() -> Self {
+        Self {
+            lifetime: crate::abc::meta_store::NativeMountLifetime::new(),
+            registration: OnceLock::new(),
+            scope: None,
+        }
+    }
 }
 
 /// Owned by a single installation of a native filesystem.
@@ -39,12 +49,18 @@ impl MountObserver {
     pub(super) fn within(scope: super::vfs_router::NativeMountScope) -> Self {
         Self(Arc::new(ObserverSlot {
             scope: Some(scope),
-            registration: Default::default(),
+            ..ObserverSlot::default()
         }))
     }
 
     pub(super) fn reference(&self) -> MountObserverRef {
         MountObserverRef(Arc::downgrade(&self.0))
+    }
+}
+
+impl Drop for MountObserver {
+    fn drop(&mut self) {
+        self.0.lifetime.retire();
     }
 }
 
@@ -93,6 +109,21 @@ pub(crate) fn arm(kernel: &Arc<Kernel>, route: crate::vfs_router::RouteResult, m
 }
 
 impl MountObserverRef {
+    pub(crate) fn publish(
+        &self,
+        store: &dyn MetaStore,
+        row: crate::meta_store::FileMetadata,
+    ) -> Option<MetadataInsert> {
+        let slot = self.0.upgrade()?;
+        match store.insert_observation(row, &slot.lifetime) {
+            Ok(result) => Some(result),
+            Err(error) => {
+                tracing::warn!(target: "kernel::observe", %error, "could not publish native file metadata");
+                None
+            }
+        }
+    }
+
     pub(crate) fn is_armed(&self) -> bool {
         self.0
             .upgrade()
@@ -169,13 +200,7 @@ impl MountObserverRef {
             Ok(None) => {}
             Err(_) => return None,
         }
-        kernel.insert_backend_entry(
-            &path,
-            entry_type,
-            &reg.zone,
-            size,
-            content_id,
-            reg.store.as_ref(),
-        )
+        let row = kernel.backend_entry(&path, entry_type, &reg.zone, size, content_id);
+        self.publish(reg.store.as_ref(), row)
     }
 }

@@ -94,7 +94,7 @@ impl Kernel {
                     path,
                     bytes.len() as u64,
                     None,
-                    &route.zone_id,
+                    &route,
                     ctx,
                     store,
                 );
@@ -198,7 +198,7 @@ impl Kernel {
                 &visible,
                 bytes.len() as u64,
                 Some(object),
-                zone,
+                &route,
                 &observed,
                 store.as_ref(),
             );

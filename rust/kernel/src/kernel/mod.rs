@@ -1164,19 +1164,20 @@ impl Kernel {
         path: &str,
         size: u64,
         content_id: Option<String>,
-        zone_id: &str,
+        route: &crate::vfs_router::RouteResult,
         ctx: &OperationContext,
         store: &dyn crate::meta_store::MetaStore,
     ) {
         // Observers receive one FileWrite for a newly created row.
-        if let Some(crate::meta_store::MetadataInsert::Created) = self.insert_backend_entry(
+        let row = self.backend_entry(
             path,
             crate::meta_store::DT_REG,
-            zone_id,
+            &route.zone_id,
             size,
             content_id,
-            store,
-        ) {
+        );
+        if let Some(crate::meta_store::MetadataInsert::Created) = route.observer.publish(store, row)
+        {
             self.dispatch_mutation(
                 crate::core::dispatch::FileEventType::FileWrite,
                 path,
@@ -1188,22 +1189,21 @@ impl Kernel {
         }
     }
 
-    /// Populate metadata for a physical entry in the captured mount view.
-    pub(crate) fn insert_backend_entry(
+    /// Construct the metadata observed on a physical filesystem.
+    pub(crate) fn backend_entry(
         &self,
         path: &str,
         entry_type: u8,
         zone_id: &str,
         size: u64,
         content_id: Option<String>,
-        store: &dyn crate::meta_store::MetaStore,
-    ) -> Option<crate::meta_store::MetadataInsert> {
+    ) -> crate::meta_store::FileMetadata {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
 
-        let meta = self.build_metadata(
+        self.build_metadata(
             path,
             zone_id,
             entry_type,
@@ -1214,18 +1214,7 @@ impl Kernel {
             /* mime_type */ None,
             /* created_at_ms */ Some(now_ms),
             /* modified_at_ms */ Some(now_ms),
-        );
-
-        store
-            .insert_if_absent(meta)
-            .map_err(|error| {
-                tracing::warn!(
-                    target: "kernel::observe",
-                    %path, %error,
-                    "native metadata observation could not confirm the insertion",
-                );
-            })
-            .ok()
+        )
     }
 
     // ── MetaStore proxy methods (for Python RustMetastoreProxy) ────────

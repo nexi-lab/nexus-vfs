@@ -142,24 +142,35 @@ impl LocalMetaStore {
         &self,
         path: &str,
         metadata: FileMetadata,
-        only_if_absent: bool,
-    ) -> Result<Option<u8>, MetaStoreError> {
+        source: Option<&crate::abc::meta_store::NativeMountLifetime>,
+    ) -> Result<MetadataInsert, MetaStoreError> {
         let _coherence = self.cache_coherence.write();
         let data = serialize_metadata(&metadata);
         let txn = self
             .db
             .begin_write()
             .map_err(|e| MetaStoreError::IOError(format!("redb write txn: {e}")))?;
+        // Take admission after obtaining the database writer. Retiring a mount
+        // never waits on disk reads or a queued redb writer.
+        let _admission = match source {
+            Some(source) => match source.admit() {
+                Some(guard) => Some(guard),
+                None => return Ok(MetadataInsert::Retired),
+            },
+            None => None,
+        };
         {
             let mut table = txn
                 .open_table(METADATA_TABLE)
                 .map_err(|e| MetaStoreError::IOError(format!("redb open_table: {e}")))?;
-            if only_if_absent {
+            if source.is_some() {
                 if let Some(row) = table
                     .get(path)
                     .map_err(|e| MetaStoreError::IOError(format!("redb get: {e}")))?
                 {
-                    return Ok(Some(deserialize_metadata(row.value())?.entry_type));
+                    return Ok(MetadataInsert::Occupied(
+                        deserialize_metadata(row.value())?.entry_type,
+                    ));
                 }
             }
             table
@@ -171,7 +182,7 @@ impl LocalMetaStore {
         // Write-through cache update — store commit succeeded, refresh
         // the cache row so subsequent get() observes the new value.
         self.cache.insert(path.to_string(), metadata);
-        Ok(None)
+        Ok(MetadataInsert::Created)
     }
 
     fn from_database(db: Database, path: &Path) -> Result<Self, MetaStoreError> {
@@ -474,15 +485,16 @@ impl MetaStore for LocalMetaStore {
     }
 
     fn put(&self, path: &str, metadata: FileMetadata) -> Result<(), MetaStoreError> {
-        self.store_row(path, metadata, false).map(|_| ())
+        self.store_row(path, metadata, None).map(|_| ())
     }
 
-    fn insert_if_absent(&self, metadata: FileMetadata) -> Result<MetadataInsert, MetaStoreError> {
+    fn insert_observation(
+        &self,
+        metadata: FileMetadata,
+        source: &crate::abc::meta_store::NativeMountLifetime,
+    ) -> Result<MetadataInsert, MetaStoreError> {
         let path = metadata.path.clone();
-        match self.store_row(&path, metadata, true)? {
-            Some(kind) => Ok(MetadataInsert::Occupied(kind)),
-            None => Ok(MetadataInsert::Created),
-        }
+        self.store_row(&path, metadata, Some(source))
     }
 
     fn delete(&self, path: &str) -> Result<bool, MetaStoreError> {
@@ -956,6 +968,35 @@ impl MetaStore for LocalMetaStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_zero_directory_is_occupied() {
+        let source = crate::abc::meta_store::NativeMountLifetime::new();
+        let store = LocalMetaStore::in_memory().unwrap();
+        let directory = FileMetadata {
+            path: "/shelf".into(),
+            entry_type: DT_DIR,
+            version: 0,
+            ..Default::default()
+        };
+        let observed = FileMetadata {
+            entry_type: DT_REG,
+            version: 1,
+            ..directory.clone()
+        };
+        assert_eq!(
+            store
+                .insert_observation(directory.clone(), &source)
+                .unwrap(),
+            MetadataInsert::Created
+        );
+        assert_eq!(
+            store.insert_observation(observed, &source).unwrap(),
+            MetadataInsert::Occupied(DT_DIR)
+        );
+        assert_eq!(store.get("/shelf").unwrap(), Some(directory));
+    }
+
 
     /// EVERY field survives the stored encoding — the anti-drift guard.
     ///

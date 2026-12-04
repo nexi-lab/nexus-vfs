@@ -188,6 +188,30 @@ impl std::error::Error for MetaStoreError {}
 pub enum MetadataInsert {
     Created,
     Occupied(u8),
+    Retired,
+}
+
+/// The lifetime of one native disk attachment in this process. Local storage
+/// holds admission through commit. Distributed stores need authority at apply.
+pub struct NativeMountLifetime {
+    retired: parking_lot::RwLock<bool>,
+}
+
+impl NativeMountLifetime {
+    pub(crate) fn new() -> Self {
+        Self {
+            retired: parking_lot::RwLock::new(false),
+        }
+    }
+
+    pub(crate) fn retire(&self) {
+        *self.retired.write() = true;
+    }
+
+    pub(crate) fn admit(&self) -> Option<parking_lot::RwLockReadGuard<'_, bool>> {
+        let retired = self.retired.read();
+        (!*retired).then_some(retired)
+    }
 }
 
 /// Result of a `put_if_version` optimistic-concurrency check.
@@ -274,11 +298,15 @@ pub trait MetaStore: Send + Sync {
     /// Put metadata at a path (insert or update).
     fn put(&self, path: &str, metadata: FileMetadata) -> Result<(), MetaStoreError>;
 
-    /// Insert at the row's path only if it is absent at commit. An occupied
-    /// receipt carries the entry type seen by the same transaction.
-    fn insert_if_absent(&self, _metadata: FileMetadata) -> Result<MetadataInsert, MetaStoreError> {
+    /// Publish a discovery from its captured source only while it is admitted
+    /// and the row is absent. Return the existing type if the row is occupied.
+    fn insert_observation(
+        &self,
+        _metadata: FileMetadata,
+        _source: &NativeMountLifetime,
+    ) -> Result<MetadataInsert, MetaStoreError> {
         Err(MetaStoreError::Unavailable(
-            "this metastore cannot atomically insert an absent row".into(),
+            "this metastore cannot admit native filesystem observations".into(),
         ))
     }
 
