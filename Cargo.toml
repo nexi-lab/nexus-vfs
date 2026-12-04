@@ -211,3 +211,6 @@ strip = "symbols"
 # nightly build-std with panic_immediate_abort — tracked separately).
 [profile.release.package.nexus-cluster]
 opt-level = "z"
+
+[profile.release.package.kernel]
+opt-level = "s"
