@@ -111,3 +111,96 @@ fn native_read_crossing_activation_cannot_register_an_unimported_file() {
     assert_eq!(std::fs::read(physical).unwrap(), old);
     manager.shutdown();
 }
+
+#[test]
+fn a_captured_publisher_keeps_its_volume_when_the_same_zone_changes_subtrees() {
+    use kernel::meta_store::{FileMetadata, DT_REG};
+
+    const TEST_DATA: &str = "NEXUS_TEST_VOLUME_REPLACEMENT_DATABASE";
+    let Some(data) = std::env::var_os(TEST_DATA) else {
+        let data = tempfile::tempdir().unwrap();
+        let thread = std::thread::current();
+        for phase in ["publish", "reopen"] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap(), "--nocapture"])
+                .env(TEST_DATA, data.path())
+                .env("NEXUS_TEST_VOLUME_REPLACEMENT_PHASE", phase)
+                .status()
+                .unwrap();
+            assert!(
+                child.success() && data.path().join(phase).is_file(),
+                "{phase}"
+            );
+        }
+        return;
+    };
+    let data = std::path::PathBuf::from(data);
+    let addr = "127.0.0.1:0";
+    let file = "/shelf/ledger";
+    let next = b"body owned by the current volume";
+    let delayed = b"late original revision";
+    let ctx = OperationContext::new("owner", "root", true, None, true);
+    let check = |host: &Kernel| {
+        for (path, bytes) in [(file, next.as_slice()), ("/old/ledger", delayed.as_slice())] {
+            assert_eq!(
+                host.read(path, &ctx, 0, 0).unwrap().data.as_deref(),
+                Some(bytes)
+            );
+            assert_eq!(
+                host.try_stat(path, "root").unwrap().unwrap().size,
+                bytes.len() as u64
+            );
+        }
+    };
+    if std::env::var("NEXUS_TEST_VOLUME_REPLACEMENT_PHASE").unwrap() == "publish" {
+        let manager = start(58, &data, addr, None);
+        assert!(manager
+            .create_zone("library")
+            .unwrap()
+            .wait_for_leader(DEADLINE));
+        select_empty_zone(&manager, "library");
+        for mount in ["/shelf", "/old"] {
+            manager
+                .mount_subtree("root", mount, "library", "/volumes/a", false)
+                .unwrap();
+        }
+        let host = mount_kernel(&manager, addr, None);
+        assert!(
+            host.write(file, &ctx, b"confirmed before remount", 0)
+                .unwrap()
+                .hit
+        );
+        let previous = host
+            .vfs_router_arc()
+            .try_route(file, "root")
+            .unwrap()
+            .unwrap()
+            .file_publication
+            .unwrap();
+        manager.unmount("root", "/shelf").unwrap();
+        manager
+            .mount_subtree("root", "/shelf", "library", "/volumes/b", false)
+            .unwrap();
+        assert!(host.try_stat(file, "root").unwrap().is_none());
+        let receipt = host.write(file, &ctx, next, 0).unwrap();
+        assert!(receipt.hit && receipt.is_new);
+        let attrs = FileMetadata {
+            path: file.into(),
+            entry_type: DT_REG,
+            ..Default::default()
+        };
+        let published = previous.replace(attrs, delayed, 0).unwrap();
+        assert_eq!(published.selected.size, delayed.len() as u64);
+        check(&host);
+        manager.shutdown();
+        std::fs::write(data.join("publish"), b"two volumes read").unwrap();
+        return;
+    }
+    let cold = start(58, &data, addr, None);
+    for zone in ["root", "library"] {
+        assert!(cold.get_zone(zone).unwrap().wait_for_leader(DEADLINE));
+    }
+    check(&mount_kernel(&cold, addr, None));
+    cold.shutdown();
+    std::fs::write(data.join("reopen"), b"two volumes reopened").unwrap();
+}
