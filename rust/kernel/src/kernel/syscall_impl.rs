@@ -553,13 +553,9 @@ impl Kernel {
             let StreamRead::FrameAt(offset) = stream else {
                 let bytes = self
                     .stream_manager
-                    .collect_all_payloads(&key)
+                    .read_payload_range(&key, file_range)
                     .map_err(super::stream_mgr_err)?;
-                return Ok(SysReadResult::ipc(
-                    DT_STREAM,
-                    Some(file_range.select(bytes)),
-                    None,
-                ));
+                return Ok(SysReadResult::ipc(DT_STREAM, Some(bytes), None));
             };
             match self
                 .stream_manager
