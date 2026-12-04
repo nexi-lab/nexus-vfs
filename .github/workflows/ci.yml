@@ -76,7 +76,7 @@ jobs:
         run: cargo --config .github/ci/functional-tests.toml test --locked -p backends --no-default-features --features driver-cas-local,driver-path-local,driver-local-connector --lib storage::cas_local::tests::manifest_shaped_content_keeps_its_logical_size_after_partial_writes
       - name: "Mounted file publication, migration and majority recovery"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_publication
-      - name: "File format admission with a running rc.21 learner"
+      - name: "File format admission with a running rc.21 voter or learner"
         if: runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,7 +91,7 @@ jobs:
           )
           export NEXUS_FILE_PRIOR_BINARY="$prior/nexusd-cluster-linux-x86_64/nexusd-cluster"
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- \
-            --ignored --exact released_learner_must_upgrade_before_file_format_publication
+            --ignored --test-threads=1
       - name: "Secret file permissions: cargo test -p lib --features transport transport_primitives::secret_file --lib"
         run: cargo test -p lib --features transport transport_primitives::secret_file --lib
       - name: "Runtime observations: Real RPC instance, ownership, expiry and partial-directory journeys"
