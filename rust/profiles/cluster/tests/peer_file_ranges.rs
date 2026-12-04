@@ -45,7 +45,10 @@ fn one_byte_of_a_remote_file_can_be_read_across_the_message_size_limit() {
     let replica = manager.create_zone(zone).unwrap();
     assert!(replica.wait_for_leader(Duration::from_secs(15)));
     let owner = Arc::new(Kernel::new());
+    owner.set_self_address(&endpoint);
     let reader = Kernel::new();
+    let mounted_reader = Kernel::new();
+    mounted_reader.set_self_address("reader:2126");
     let ctx = OperationContext::new("reader", zone, true, None, true);
     let disk = root.join("books");
     let local = Arc::new(PathLocalBackend::new(&disk, false).unwrap());
@@ -61,6 +64,18 @@ fn one_byte_of_a_remote_file_can_be_read_across_the_message_size_limit() {
         .unwrap();
     reader.vfs_router_arc().add_mount("/", zone, None, false);
     reader.install_mount_metastore(Kernel::canonical_mount_key("/", zone), metadata.clone());
+    let reader_disk = root.join("reader-books");
+    mounted_reader
+        .mount(
+            "/",
+            MountOptions::new(&ctx, "path-local")
+                .with_zone(zone)
+                .with_backend(Arc::new(
+                    PathLocalBackend::new(&reader_disk, false).unwrap(),
+                ))
+                .with_metastore(metadata.clone()),
+        )
+        .unwrap();
     *manager.blob_fetcher_slot().write() = Some(Arc::new(KernelBlobFetcher::new(owner.clone())));
     let (cert, key) = generate_node_cert(2, "root", &ca, &ca_key, &[], None).unwrap();
     let peer = PeerBlobClient::new(reader.runtime().handle().clone());
@@ -69,7 +84,9 @@ fn one_byte_of_a_remote_file_can_be_read_across_the_message_size_limit() {
         cert_pem: cert,
         key_pem: key,
     });
-    reader.set_peer_client(Arc::new(peer));
+    let peer = Arc::new(peer);
+    reader.set_peer_client(peer.clone());
+    mounted_reader.set_peer_client(peer);
 
     for size in [1024_u64, contracts::MAX_GRPC_MESSAGE_BYTES as u64] {
         let filename = format!("book-{size}");
@@ -79,6 +96,11 @@ fn one_byte_of_a_remote_file_can_be_read_across_the_message_size_limit() {
         file.seek(SeekFrom::Start(size - 1)).unwrap();
         file.write_all(b"Z").unwrap();
         drop(file);
+        let mut namesake = File::create(reader_disk.join(&filename)).unwrap();
+        namesake.write_all(b"xyz").unwrap();
+        namesake.seek(SeekFrom::Start(size - 1)).unwrap();
+        namesake.write_all(b"!").unwrap();
+        drop(namesake);
         metadata
             .put(
                 &path,
@@ -99,7 +121,11 @@ fn one_byte_of_a_remote_file_can_be_read_across_the_message_size_limit() {
             len: Some(1),
             timeout_ms: 0,
         }];
-        for (site, kernel) in [("origin", owner.as_ref()), ("peer", &reader)] {
+        for (site, kernel) in [
+            ("origin", owner.as_ref()),
+            ("peer", &reader),
+            ("peer with another disk", &mounted_reader),
+        ] {
             let item = kernel
                 .sys_read(&requests, &ctx)
                 .pop()
@@ -134,6 +160,24 @@ fn one_byte_of_a_remote_file_can_be_read_across_the_message_size_limit() {
                     "{site}, size={size}, offset={offset}, len={len:?}"
                 );
             }
+        }
+        let tail = contracts::FileRange {
+            offset: size - 1,
+            length: Some(1),
+        };
+        assert_eq!(
+            owner.read_local_zone_file_range(zone, &path, tail).unwrap(),
+            b"Z"
+        );
+        assert!(mounted_reader
+            .read_local_zone_file_range(zone, &path, tail)
+            .is_err());
+        if size == 1024 {
+            assert_eq!(
+                owner.read_local_zone_content(zone, &path).unwrap().len(),
+                1024
+            );
+            assert!(mounted_reader.read_local_zone_content(zone, &path).is_err());
         }
     }
 }
