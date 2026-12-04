@@ -1,21 +1,21 @@
 //! Exercise file-format activation across an in-place upgrade of a live member.
 
 mod common;
+#[path = "common/raft_member.rs"]
+mod raft_member;
 
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::time::Duration;
 
-use common::{free_port, Daemon};
+use common::free_port;
 use nexus_raft::raft::{RaftError, RaftStorage, StateMachine};
 use nexus_raft::transport::{
-    call_join_zone_rpc, generate_zone_ca,
+    generate_zone_ca,
     proto::nexus::{core::FileMetadata, raft::raft_query_response},
-    ClientConfig, NodeAddress, RaftApiClient, RaftClientPool, TlsConfig, TransportError,
+    ClientConfig, NodeAddress, RaftApiClient, RaftClientPool, TransportError,
 };
 use nexus_raft::zone_manager::TlsFiles;
 use nexus_raft::ZoneManager;
+use raft_member::Member;
 
 const ZONE: &str = "rolling-files";
 const KEY: &str = "/original";
@@ -75,81 +75,6 @@ fn released_voter_must_upgrade_before_file_format_publication() {
     upgrade_member(true);
 }
 
-struct Member {
-    id: u64,
-    data: PathBuf,
-    identity: PathBuf,
-    address: String,
-    tls: TlsConfig,
-}
-
-impl Member {
-    fn new(root: &Path, id: u64, ca: &[u8], ca_key: &[u8]) -> Self {
-        let data = root.join(format!("member-{id}"));
-        common::write_tls_bundle(&data, id, ca, ca_key, "");
-        let tls = data.join("tls");
-        Self {
-            id,
-            data,
-            identity: root.join(format!("identity-{id}")),
-            address: format!("127.0.0.1:{}", free_port()),
-            tls: TlsConfig {
-                cert_pem: std::fs::read(tls.join("node.pem")).unwrap(),
-                key_pem: std::fs::read(tls.join("node-key.pem")).unwrap(),
-                ca_pem: ca.to_vec(),
-            },
-        }
-    }
-
-    fn endpoint(&self) -> String {
-        format!("https://{}", self.address)
-    }
-
-    async fn start(&self, binary: &str) -> Daemon {
-        let mut daemon = Daemon::spawn_binary(
-            binary,
-            &["--bind-addr", &self.address],
-            &[
-                ("NEXUS_DATA_DIR", self.data.to_str().unwrap()),
-                ("NEXUS_IDENTITY_DIR", self.identity.to_str().unwrap()),
-                ("NEXUS_ADVERTISE_ADDR", &self.address),
-                ("NEXUS_CLUSTER_INIT", "personal"),
-                ("RUST_LOG", common::LOG_FILTER),
-            ],
-        );
-        daemon
-            .wait_for_log("VFS data plane ready", TIMEOUT)
-            .await
-            .unwrap();
-        daemon
-    }
-
-    async fn join(&self, leader_url: &str, learner: bool) {
-        tokio::time::timeout(TIMEOUT, async {
-            loop {
-                let reply = call_join_zone_rpc(
-                    leader_url,
-                    ZONE,
-                    self.id,
-                    &self.address,
-                    learner,
-                    Some(self.tls.clone()),
-                    8,
-                )
-                .await
-                .unwrap();
-                if reply.success {
-                    return;
-                }
-                assert!(reply.catching_up && !learner, "{reply:?}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("member joins the active configuration");
-    }
-}
-
 fn upgrade_member(voter: bool) {
     let previous = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -191,17 +116,17 @@ fn upgrade_member(voter: bool) {
     };
     rt.block_on(async {
         let mut extra = if let Some(third) = &third {
-            let daemon = third.start(common::bin()).await;
-            third.join(&leader_url, true).await;
-            third.join(&leader_url, false).await;
+            let daemon = third.start(common::bin(), "personal", TIMEOUT).await;
+            third.join(&leader_url, ZONE, true, TIMEOUT).await;
+            third.join(&leader_url, ZONE, false, TIMEOUT).await;
             Some(daemon)
         } else {
             None
         };
-        let old = rolling.start(&previous).await;
-        rolling.join(&leader_url, true).await;
+        let old = rolling.start(&previous, "personal", TIMEOUT).await;
+        rolling.join(&leader_url, ZONE, true, TIMEOUT).await;
         if voter {
-            rolling.join(&leader_url, false).await;
+            rolling.join(&leader_url, ZONE, false, TIMEOUT).await;
         }
         let roster = node.membership().await.unwrap();
         assert!(roster.is_voter(41));
@@ -240,7 +165,7 @@ fn upgrade_member(voter: bool) {
             // Only the original voter and the current leader can acknowledge this entry.
             write_marker(&mut writer, "old-voter-majority").await;
             await_local_marker(&mut reader, "old-voter-majority").await;
-            extra = Some(third.start(common::bin()).await);
+            extra = Some(third.start(common::bin(), "personal", TIMEOUT).await);
             let mut recovered = client(&third.endpoint(), &config).await;
             await_local_marker(&mut recovered, "old-voter-majority").await;
         }
@@ -251,7 +176,7 @@ fn upgrade_member(voter: bool) {
             let mut remaining = client(&third.endpoint(), &config).await;
             await_local_marker(&mut remaining, expected).await;
         }
-        let current = rolling.start(common::bin()).await;
+        let current = rolling.start(common::bin(), "personal", TIMEOUT).await;
         let mut reader = client(&peer_url, &config).await;
         await_local_marker(&mut reader, expected).await;
         write_marker(&mut writer, "restarted").await;
