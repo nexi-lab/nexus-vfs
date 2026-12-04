@@ -1,0 +1,116 @@
+//! Ordinary mounted reads through the authenticated peer transport.
+mod common;
+
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+use std::sync::Arc;
+use std::time::Duration;
+
+use backends::storage::path_local::PathLocalBackend;
+use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+use kernel::kernel::{Kernel, OperationContext, ReadRequest};
+use kernel::meta_store::{FileMetadata, LocalMetaStore, MetaStore, DT_REG};
+use nexus_raft::blob_fetcher_handler::KernelBlobFetcher;
+use nexus_raft::transport::{generate_node_cert, generate_zone_ca};
+use nexus_raft::zone_manager::TlsFiles;
+use nexus_raft::ZoneManager;
+use transport::peer_blob::PeerBlobClient;
+
+#[test]
+fn one_byte_of_a_remote_file_can_be_read_across_the_message_size_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let endpoint = format!("127.0.0.1:{}", common::free_port());
+    let (ca, ca_key) = generate_zone_ca("root").unwrap();
+    common::write_tls_bundle(root, 1, &ca, &ca_key, "");
+    let tls = root.join("tls");
+    let manager = ZoneManager::with_node_id(
+        "peer-file-range",
+        1,
+        root.join("raft").to_str().unwrap(),
+        vec![],
+        &endpoint,
+        Some(TlsFiles {
+            cert_path: tls.join("node.pem"),
+            key_path: tls.join("node-key.pem"),
+            ca_path: tls.join("ca.pem"),
+            ca_key_path: None,
+            join_token_hash: None,
+        }),
+        Some(format!("https://{endpoint}")),
+        None,
+    )
+    .unwrap();
+    let zone = "library";
+    let replica = manager.create_zone(zone).unwrap();
+    assert!(replica.wait_for_leader(Duration::from_secs(15)));
+    let owner = Arc::new(Kernel::new());
+    let reader = Kernel::new();
+    let ctx = OperationContext::new("reader", zone, true, None, true);
+    let disk = root.join("books");
+    let local = Arc::new(PathLocalBackend::new(&disk, false).unwrap());
+    let metadata = Arc::new(LocalMetaStore::open(&root.join("files.redb")).unwrap());
+    owner
+        .mount(
+            "/",
+            MountOptions::new(&ctx, "path-local")
+                .with_zone(zone)
+                .with_backend(local)
+                .with_metastore(metadata.clone()),
+        )
+        .unwrap();
+    reader.vfs_router_arc().add_mount("/", zone, None, false);
+    reader.install_mount_metastore(Kernel::canonical_mount_key("/", zone), metadata.clone());
+    *manager.blob_fetcher_slot().write() = Some(Arc::new(KernelBlobFetcher::new(owner.clone())));
+    let (cert, key) = generate_node_cert(2, "root", &ca, &ca_key, &[], None).unwrap();
+    let peer = PeerBlobClient::new(reader.runtime().handle().clone());
+    peer.install_tls_config(lib::transport_primitives::TlsConfig {
+        ca_pem: ca,
+        cert_pem: cert,
+        key_pem: key,
+    });
+    reader.set_peer_client(Arc::new(peer));
+
+    for size in [1024_u64, contracts::MAX_GRPC_MESSAGE_BYTES as u64] {
+        let filename = format!("book-{size}");
+        let path = format!("/{filename}");
+        let mut file = File::create(disk.join(&filename)).unwrap();
+        file.seek(SeekFrom::Start(size - 1)).unwrap();
+        file.write_all(b"Z").unwrap();
+        drop(file);
+        metadata
+            .put(
+                &path,
+                FileMetadata {
+                    path: path.clone(),
+                    entry_type: DT_REG,
+                    size,
+                    zone_id: Some(zone.into()),
+                    content_id: Some(filename),
+                    last_writer_address: Some(endpoint.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let requests = [ReadRequest {
+            path,
+            offset: size - 1,
+            len: Some(1),
+            timeout_ms: 0,
+        }];
+        for (site, kernel) in [("origin", owner.as_ref()), ("peer", &reader)] {
+            let item = kernel
+                .sys_read(&requests, &ctx)
+                .pop()
+                .unwrap()
+                .unwrap_or_else(|error| {
+                    panic!("{site} one-byte read of {size}-byte file: {error}")
+                });
+            assert_eq!(
+                item.data.as_deref(),
+                Some(b"Z".as_slice()),
+                "{site}: {size}"
+            );
+        }
+    }
+}
