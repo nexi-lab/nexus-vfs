@@ -24,8 +24,9 @@ use super::proto::nexus::raft::{
     MintSessionAgentResponse, NodeInfo as ProtoNodeInfo, PrepareReplicaControlReaderRequest,
     PrepareReplicaControlReaderResponse, ProposeRequest, ProposeResponse, QueryRequest,
     QueryResponse, RaftCommand, RaftQueryResponse, RaftResponse, ReadBlobRequest, ReadBlobResponse,
-    ReadZoneBlobRequest, RegisterForeignCaRequest, RegisterForeignCaResponse, RemoveVoterRequest,
-    RemoveVoterResponse, RenewLocalNodeCertificateRequest, RenewLocalNodeCertificateResponse,
+    ReadZoneBlobRequest, ReadZoneFileRequest, ReadZoneFileResponse, RegisterForeignCaRequest,
+    RegisterForeignCaResponse, RemoveVoterRequest, RemoveVoterResponse,
+    RenewLocalNodeCertificateRequest, RenewLocalNodeCertificateResponse,
     RenewNodeCertificateRequest, RenewNodeCertificateResponse, RenewSessionAgentRequest,
     ReplicateEntriesRequest, ReplicateEntriesResponse, RevokeAgentCertRequest,
     RevokeAgentCertResponse, RevokeKeyRequest, RevokeKeyResponse, SearchCapabilities,
@@ -1045,26 +1046,40 @@ mod replica_join;
 mod snapshot_assembly;
 
 impl ZoneApiServiceImpl {
+    fn require_content_zone<T>(
+        &self,
+        request: &Request<T>,
+        zone_id: &str,
+    ) -> std::result::Result<(), Status> {
+        super::node_authority::authorize_data_zone(request.extensions(), &self.registry, zone_id)?;
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, zone_id)
+            .map_err(|_| Status::invalid_argument("invalid data zone"))?;
+        get_zone_node(&self.registry, zone_id)?;
+        Ok(())
+    }
+
+    async fn fetch_content(
+        &self,
+        zone_id: Option<&str>,
+        content_id: &str,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let fetcher = self
+            .blob_fetcher_slot
+            .as_ref()
+            .and_then(|slot| slot.read().as_ref().cloned())
+            .ok_or_else(|| "blob fetcher not installed".to_string())?;
+        match zone_id {
+            Some(zone) => fetcher.read_in_zone(zone, content_id).await,
+            None => fetcher.read(content_id).await,
+        }
+    }
+
     async fn blob_response(
         &self,
         zone_id: Option<&str>,
         content_id: &str,
     ) -> Response<ReadBlobResponse> {
-        let fetcher = self
-            .blob_fetcher_slot
-            .as_ref()
-            .and_then(|slot| slot.read().as_ref().cloned());
-        let Some(fetcher) = fetcher else {
-            return Response::new(ReadBlobResponse {
-                content: Vec::new(),
-                error: "blob fetcher not installed".to_string(),
-            });
-        };
-        let result = match zone_id {
-            Some(zone) => fetcher.read_in_zone(zone, content_id).await,
-            None => fetcher.read(content_id).await,
-        };
-        Response::new(match result {
+        Response::new(match self.fetch_content(zone_id, content_id).await {
             Ok(content) => ReadBlobResponse {
                 content,
                 error: String::new(),
@@ -1970,18 +1985,26 @@ impl ZoneApiService for ZoneApiServiceImpl {
         &self,
         request: Request<ReadZoneBlobRequest>,
     ) -> std::result::Result<Response<ReadBlobResponse>, Status> {
-        super::node_authority::authorize_data_zone(
-            request.extensions(),
-            &self.registry,
-            &request.get_ref().zone_id,
-        )?;
+        self.require_content_zone(&request, &request.get_ref().zone_id)?;
         let req = request.into_inner();
-        contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, &req.zone_id)
-            .map_err(|_| Status::invalid_argument("invalid data zone"))?;
-        get_zone_node(&self.registry, &req.zone_id)?;
         Ok(self
             .blob_response(Some(&req.zone_id), &req.content_id)
             .await)
+    }
+
+    async fn read_zone_file(
+        &self,
+        request: Request<ReadZoneFileRequest>,
+    ) -> std::result::Result<Response<ReadZoneFileResponse>, Status> {
+        self.require_content_zone(&request, &request.get_ref().zone_id)?;
+        let file = request.into_inner();
+        contracts::validate_zone_path(&file.path)
+            .map_err(|_| Status::invalid_argument("invalid zone file path"))?;
+        let content = self
+            .fetch_content(Some(&file.zone_id), &file.path)
+            .await
+            .map_err(Status::unavailable)?;
+        Ok(Response::new(ReadZoneFileResponse { content }))
     }
 
     /// Sign an agent identity cert on the CA holder (founder) for a remote
