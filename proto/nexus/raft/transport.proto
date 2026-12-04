@@ -162,6 +162,9 @@ service ZoneApiService {
   // The server authorizes the zone and uses its physical content namespace.
   rpc ReadZoneBlob(ReadZoneBlobRequest) returns (ReadBlobResponse);
 
+  // Read one regular file at its complete absolute path within the named zone.
+  rpc ReadZoneFile(ReadZoneFileRequest) returns (ReadZoneFileResponse);
+
   // MintAgent signs an agent identity cert (`nexus://agent/{subject_id}`) on the
   // CA holder (founder) for a caller on any cluster node — so an agent on a
   // joiner is provisioned without hand-carrying a private key. mTLS-gated to a
@@ -1080,6 +1083,15 @@ message ReadBlobRequest {
 message ReadZoneBlobRequest {
   string zone_id = 1;
   string content_id = 2;
+}
+
+message ReadZoneFileRequest {
+  string zone_id = 1;
+  string path = 2;
+}
+
+message ReadZoneFileResponse {
+  bytes content = 1;
 }
 
 // ReadBlobResponse returns either the blob bytes or a non-empty `error`.

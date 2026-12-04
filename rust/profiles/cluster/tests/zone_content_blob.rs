@@ -19,6 +19,7 @@ use nexus_cluster::zone_content::ZoneContentBlobFetcher;
 use nexus_raft::blob_fetcher_handler::KernelBlobFetcher;
 use nexus_raft::transport::proto::{
     zone_api_service_client::ZoneApiServiceClient, ReadBlobRequest, ReadZoneBlobRequest,
+    ReadZoneFileRequest,
 };
 use nexus_raft::transport::{
     generate_node_cert, generate_user_replica_cert, generate_user_runtime_cert, generate_zone_ca,
@@ -162,6 +163,23 @@ async fn scoped_blob_rpc_cannot_use_a_known_hash_or_forged_pointer_to_read_other
         .unwrap();
     let (cert, key) = generate_node_cert(2, "root", &ca, &ca_key, &[], None).unwrap();
     let mut client = connect(&address, &ca, cert, key).await;
+    let file = client
+        .read_zone_file(ReadZoneFileRequest {
+            zone_id: "agent-alice".into(),
+            path: "/memory.txt".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(file.content, private_bytes);
+    let raw_object = ReadZoneFileRequest {
+        zone_id: "agent-alice".into(),
+        path: private_hash.clone(),
+    };
+    assert_eq!(
+        client.read_zone_file(raw_object).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
     for address in [private_hash.as_str(), "/memory.txt"] {
         let response = client
             .read_zone_blob(request("agent-alice", address))
@@ -221,6 +239,17 @@ async fn scoped_blob_rpc_cannot_use_a_known_hash_or_forged_pointer_to_read_other
     let (cert, key) =
         generate_user_runtime_cert("charlie-runtime", "owner-charlie", 300, &ca, &ca_key).unwrap();
     let mut charlie = connect(&address, &ca, cert, key).await;
+    assert_eq!(
+        charlie
+            .read_zone_file(ReadZoneFileRequest {
+                zone_id: "agent-alice".into(),
+                path: "/memory.txt".into(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
     assert_eq!(
         charlie
             .read_zone_blob(request("agent-alice", &private_hash))
