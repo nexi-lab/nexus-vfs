@@ -3168,6 +3168,54 @@ mod tests {
     }
 
     #[test]
+    fn origin_reads_ordinary_file_from_the_mounted_zone_driver() {
+        use crate::core::meta_store::LocalMetaStore;
+
+        let k = Kernel::new();
+        let metadata: Arc<dyn crate::meta_store::MetaStore> =
+            Arc::new(LocalMetaStore::in_memory().unwrap());
+        let parent: Arc<dyn ObjectStore> = Arc::new(TestObjectStore::default());
+        let disk: Arc<dyn ObjectStore> = Arc::new(TestObjectStore::default());
+        k.vfs_router.add_federation_mount(
+            "/shared",
+            "root",
+            Some(parent),
+            "sharedzone",
+            "/",
+            false,
+        );
+        k.vfs_router
+            .install_metastore("/root/shared", metadata.clone());
+        k.add_mount(
+            "/shared/docs",
+            "sharedzone",
+            Some(disk),
+            Some(metadata),
+            None,
+            false,
+        )
+        .unwrap();
+
+        let path = "/shared/docs/note";
+        let ctx = OperationContext::new("test", "root", true, None, true);
+        let written = k
+            .sys_write_with_link_depth(path, &ctx, b"ordinary document", 0, 1)
+            .unwrap();
+        assert!(written.hit);
+        let local = k.sys_read_single(path, &ctx, 1, 0, 0).unwrap();
+        assert_eq!(local.data.as_deref(), Some(b"ordinary document".as_slice()));
+        let address = k.stream_address(path, "root");
+        let bytes = k.read_local_zone_content(&address.zone, &address.path);
+        assert_eq!(
+            bytes.as_deref(),
+            Ok(b"ordinary document".as_slice()),
+            "{} {}",
+            address.zone,
+            address.path
+        );
+    }
+
+    #[test]
     fn test_validate_path_fast() {
         assert!(validate_path_fast("/valid/path").is_ok());
         assert!(validate_path_fast("/").is_ok());
