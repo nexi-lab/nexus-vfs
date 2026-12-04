@@ -121,21 +121,14 @@ fn two_legacy_sources(colliding_handles: bool) {
     };
     let first = submit(Operation::ImportPage(pages[0].clone()));
     assert!(matches!(first, CommandResult::Success), "{first:?}");
+    let mut unchecked = pages.clone();
+    unchecked[1].source_root = pages[0].source_root;
+    assert!(matches!(
+        submit(Operation::ActivatePublication(import_manifest(&unchecked))),
+        CommandResult::Error(_)
+    ));
     let second = submit(Operation::ImportPage(pages[1].clone()));
     let selection = submit(Operation::ActivatePublication(manifest));
-    if !matches!(second, CommandResult::Success) {
-        assert!(
-            matches!(selection, CommandResult::Error(_)),
-            "{selection:?}"
-        );
-        assert!(!runtime
-            .block_on(node.read_linearizable(|state| state.raft_publication_active()))
-            .unwrap()
-            .unwrap());
-        for (writer, page) in [&cas_writer, &pas_writer].into_iter().zip(&pages) {
-            assert_eq!(read(writer, &page.key), page.bytes);
-        }
-    }
     assert!(
         matches!(second, CommandResult::Success),
         "second independently verified source: {second:?}, activation: {selection:?}"
@@ -148,15 +141,136 @@ fn two_legacy_sources(colliding_handles: bool) {
         .mount_subtree("root", "/archive", zone, "/", false)
         .unwrap();
     let mounted = mount_kernel(&manager, address, None);
-    for (page, original_id) in pages.iter().zip([cas_id, pas_id]) {
+    for (page, original_id) in pages.iter().zip([&cas_id, &pas_id]) {
         let path = format!("/archive{}", page.key);
         assert_eq!(read(&mounted, &path), page.bytes);
         assert_eq!(
             mounted.try_stat(&path, "root").unwrap().unwrap().content_id,
-            Some(original_id)
+            Some(original_id.clone())
         );
     }
+    let pinned = runtime
+        .block_on(node.read_linearizable(|sm| sm.selected_file_view()))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let stale = pinned.body_ref(&pas_path, pas_id.clone()).unwrap();
+    if colliding_handles {
+        assert!(pinned.file_body(&pas_id, 0, None).is_err());
+    }
+    let owner = *uuid::Uuid::now_v7().as_bytes();
+    assert!(matches!(
+        submit(Operation::OpenParticipant(owner)),
+        CommandResult::Success
+    ));
+    use crate::raft::file_versions::{journal::Change, FileAttributePatch};
+    let attribute = submit(Operation::PatchAttributes(
+        FileAttributePatch {
+            key: pas_path.clone(),
+            defaults: Vec::new(),
+            update: kernel::abc::meta_store::FileAttributeUpdate {
+                mime_type: Some("text/plain".into()),
+                ..Default::default()
+            },
+        },
+        Change::proposed(Some(owner)),
+    ));
+    assert!(
+        !matches!(attribute, CommandResult::Error(_)),
+        "{attribute:?}"
+    );
+    let target = format!("/archive{pas_path}");
+    let moved = mounted
+        .sys_rename("/archive/indexed", &target, &ctx)
+        .unwrap();
+    assert!(moved.hit && moved.success);
+    assert_eq!(read(&mounted, &target), b"file from CAS");
+    assert_eq!(
+        mounted.read_local_zone_content(zone, &pas_path).unwrap(),
+        b"file from CAS"
+    );
+    assert_eq!(
+        pinned.head_body(&pas_path, &pas_id).unwrap(),
+        b"file from PAS"
+    );
+
+    // Publish a partial update prepared against the destination before the rename.
+    let CommandResult::Value(index) = submit(Operation::Start(b"stale".to_vec())) else {
+        panic!("missing stage");
+    };
+    let update = submit(Operation::Publish {
+        key: pas_path.clone(),
+        attributes: pages[1].attributes.clone(),
+        stage: u64::from_be_bytes(index.try_into().unwrap()),
+        size: 5,
+        expected: Some(stale),
+        change: Change::proposed(None),
+    });
+    assert!(
+        matches!(update, CommandResult::Error(ref reason) if reason.contains("changed during partial write")),
+        "{update:?}"
+    );
+    use kernel::kernel::syscall::KernelSyscall;
+    assert!(
+        KernelSyscall::sys_write(&*mounted, &target, &ctx, b"X", 5)
+            .unwrap()
+            .hit
+    );
+    assert_eq!(read(&mounted, &target), b"file Xrom CAS");
+    assert!(
+        KernelSyscall::sys_write(&*mounted, &target, &ctx, b"new!", 0)
+            .unwrap()
+            .hit
+    );
+    assert!(
+        KernelSyscall::sys_write(&*mounted, &target, &ctx, b"X", 1)
+            .unwrap()
+            .hit
+    );
+    assert_eq!(read(&mounted, &target), b"nXw!");
+
+    use crate::raft::StateMachine;
+    let snapshot = runtime
+        .block_on(node.read_linearizable(|sm| sm.snapshot()))
+        .unwrap()
+        .unwrap();
+    drop(pinned);
     manager.shutdown();
+    let restored_disk = tempfile::tempdir().unwrap();
+    let db = crate::storage::RedbStore::open(restored_disk.path().join("restored.redb")).unwrap();
+    let mut restored = crate::raft::FullStateMachine::new(&db).unwrap();
+    restored.restore_snapshot(&snapshot).unwrap();
+    let cold = restored.selected_file_view().unwrap().unwrap();
+    let events = cold.journal_entries(&owner).unwrap();
+    let moved = events
+        .iter()
+        .find(|e| {
+            e.path == pas_path
+                && e.before
+                    .as_ref()
+                    .is_some_and(|v| v.imported == Some(pages[1].source_root))
+                && e.after
+                    .as_ref()
+                    .is_some_and(|v| v.imported == Some(pages[0].source_root))
+        })
+        .expect("rename recorded both versions at the destination");
+    for (image, expected) in [
+        (moved.before.as_ref().unwrap(), b"file from PAS"),
+        (moved.after.as_ref().unwrap(), b"file from CAS"),
+    ] {
+        let meta = FileMetadata::decode(&image[..]).unwrap();
+        assert_eq!(
+            cold.version_body(&meta.content_id, image.imported.as_ref(), 0, None)
+                .unwrap(),
+            expected
+        );
+    }
+    let current =
+        FileMetadata::decode(cold.metadata(&pas_path).unwrap().unwrap().as_slice()).unwrap();
+    assert_eq!(
+        cold.head_body(&pas_path, &current.content_id).unwrap(),
+        b"nXw!"
+    );
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Warm local apply time for an activation over many paths pointing to a prepared body.
-//! The setup transaction populates only the namespace. The object is imported by Raft apply.
+//! The setup creates namespace bindings. Raft apply prepares the shared body.
+use super::super::body;
 use crate::prelude::{Command, CommandResult, FullStateMachine, StateMachine};
 use crate::raft::file_versions::{ImportManifest, ImportPage, Operation};
 use crate::storage::RedbStore;
@@ -14,16 +15,16 @@ fn time_manifest_apply() {
         let db = RedbStore::open_temporary().unwrap();
         let mut state = FullStateMachine::new(&db).unwrap();
         state.prepare_format_fixture();
-        let root: [u8; 32] = Sha256::new()
-            .chain_update(b"nexus.file-import.page.v1")
-            .chain_update(0u64.to_be_bytes())
-            .chain_update([0u8; 32])
-            .finalize()
-            .into();
+        let root = ImportPage::commitment(0, &[0; 32], &[]);
         let mut manifest = ImportManifest::default();
         let txn = db.raw().begin_write().unwrap();
         let mut table = txn
             .open_table(redb::TableDefinition::<&[u8], &[u8]>::new("sm_metadata"))
+            .unwrap();
+        let mut bindings = txn
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                super::super::TABLE,
+            ))
             .unwrap();
         let mut first = None;
         for i in 0..names {
@@ -37,10 +38,14 @@ fn time_manifest_apply() {
             .encode_to_vec();
             manifest.add(path.as_bytes(), &attr, &root);
             table.insert(path.as_bytes(), attr.as_slice()).unwrap();
+            bindings
+                .insert(body::binding(&path).as_slice(), root.as_slice())
+                .unwrap();
             if first.is_none() {
                 first = Some((path, attr));
             }
         }
+        drop(bindings);
         drop(table);
         txn.commit().unwrap();
         let (key, attributes) = first.unwrap();
@@ -74,7 +79,7 @@ fn time_manifest_apply() {
 #[test]
 #[ignore = "private scale qualification with a reopened database"]
 fn time_distinct_objects_after_reopen() {
-    use super::super::{object, Object, TABLE};
+    use super::super::{Object, TABLE};
     for names in [10_000, 100_000] {
         let dir = tempfile::tempdir().unwrap();
         let db_file = dir.path().join("distinct.redb");
@@ -90,12 +95,7 @@ fn time_distinct_objects_after_reopen() {
                 .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(TABLE))
                 .unwrap();
             let mut manifest = ImportManifest::default();
-            let root: [u8; 32] = Sha256::new()
-                .chain_update(b"nexus.file-import.page.v1")
-                .chain_update(0u64.to_be_bytes())
-                .chain_update([0u8; 32])
-                .finalize()
-                .into();
+            let root = ImportPage::commitment(0, &[0; 32], &[]);
             for index in 0..names {
                 let path = format!("/dir/{index:08}");
                 let id = Sha256::digest(path.as_bytes())
@@ -105,10 +105,12 @@ fn time_distinct_objects_after_reopen() {
                 let body = Object::Published {
                     size: 0,
                     stage: index,
-                    source_root: Some(root),
                 };
                 objects
-                    .insert(object(&id).as_slice(), body.encode().unwrap().as_slice())
+                    .insert(
+                        body::imported(&id, &root).as_slice(),
+                        body.encode().unwrap().as_slice(),
+                    )
                     .unwrap();
                 let attr = FileMetadata {
                     path: path.clone(),
@@ -118,6 +120,9 @@ fn time_distinct_objects_after_reopen() {
                 }
                 .encode_to_vec();
                 namespace.insert(path.as_bytes(), attr.as_slice()).unwrap();
+                objects
+                    .insert(body::binding(&path).as_slice(), root.as_slice())
+                    .unwrap();
                 manifest.add(path.as_bytes(), &attr, &root);
             }
             drop(objects);
@@ -143,7 +148,7 @@ fn time_distinct_objects_after_reopen() {
 #[test]
 #[ignore = "private concurrent publication benchmark"]
 fn measure_quorum_reads_during_publication() {
-    use super::super::{object, Object, TABLE};
+    use super::super::{Object, TABLE};
     use crate::raft::{ZoneLoadPolicy, ZonePersistence};
     use crate::ZoneManager;
     use std::time::Duration;
@@ -187,12 +192,7 @@ fn measure_quorum_reads_during_publication() {
             .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(TABLE))
             .unwrap();
         let mut manifest = ImportManifest::default();
-        let root: [u8; 32] = Sha256::new()
-            .chain_update(b"nexus.file-import.page.v1")
-            .chain_update(0u64.to_be_bytes())
-            .chain_update([0u8; 32])
-            .finalize()
-            .into();
+        let root = ImportPage::commitment(0, &[0; 32], &[]);
         for index in 0..names {
             let path = format!("/dir/{index:08}");
             let id = Sha256::digest(path.as_bytes())
@@ -202,10 +202,12 @@ fn measure_quorum_reads_during_publication() {
             let body = Object::Published {
                 size: 0,
                 stage: index,
-                source_root: Some(root),
             };
             objects
-                .insert(object(&id).as_slice(), body.encode().unwrap().as_slice())
+                .insert(
+                    body::imported(&id, &root).as_slice(),
+                    body.encode().unwrap().as_slice(),
+                )
                 .unwrap();
             let attr = FileMetadata {
                 path: path.clone(),
@@ -215,6 +217,9 @@ fn measure_quorum_reads_during_publication() {
             }
             .encode_to_vec();
             namespace.insert(path.as_bytes(), attr.as_slice()).unwrap();
+            objects
+                .insert(body::binding(&path).as_slice(), root.as_slice())
+                .unwrap();
             manifest.add(path.as_bytes(), &attr, &root);
         }
         let directory = FileMetadata {

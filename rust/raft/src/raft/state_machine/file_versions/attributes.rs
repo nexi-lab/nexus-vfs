@@ -91,10 +91,11 @@ impl FullStateMachine {
             Ok(recorder) => recorder,
             Err(refused) => return Ok(refused),
         };
+        let root = super::body::bound(rows, key)?;
         let selected = if let Some(old) = previous.as_deref() {
             if row.entry_type == 0 {
                 let descriptor = rows
-                    .get(object(&row.content_id).as_slice())
+                    .get(super::body::scoped(&row.content_id, root.as_ref()).as_slice())
                     .map_err(failed)?
                     .map(|v| Object::decode(v.value()))
                     .transpose()?;
@@ -111,7 +112,6 @@ impl FullStateMachine {
                 Object::Published {
                     size: 0,
                     stage: index,
-                    source_root: None,
                 }
                 .encode()?
                 .as_slice(),
@@ -125,7 +125,13 @@ impl FullStateMachine {
             .insert(key.as_bytes(), selected.as_slice())
             .map_err(failed)?;
         if let Some(recorder) = recorder {
-            recorder.record(rows, index, previous.as_deref(), Some(&selected))?;
+            recorder.record(
+                rows,
+                index,
+                previous.as_deref(),
+                Some(&selected),
+                (root, root),
+            )?;
         }
         Ok(receipt)
     }

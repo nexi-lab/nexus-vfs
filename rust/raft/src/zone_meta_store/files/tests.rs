@@ -120,7 +120,6 @@ fn import_ordinary_file_fixture() {
         fs::create_dir(&raw_dir).unwrap();
     }
     let mut plan = vec![];
-    let mut objects = BTreeMap::new();
     for (i, s) in manifest.iter().enumerate() {
         let (handle, _) = &zones[&s.zone];
         let node = handle.consensus_node();
@@ -139,13 +138,6 @@ fn import_ordinary_file_fixture() {
             (&meta.path, &meta.content_id, meta.gen, meta.size),
             (&s.key, &s.id, s.gen, s.size as i64)
         );
-        if let Some(prior) = objects.insert((&s.zone, &s.id), (s.size, s.source_root, &s.sha256)) {
-            assert_eq!(
-                prior,
-                (s.size, s.source_root, &s.sha256),
-                "one old object ID identifies two different source bodies"
-            );
-        }
         let body = fs::read(dir.join("bodies").join(i.to_string())).unwrap();
         if body.len() as u64 != s.size || sha256(&body) != s.sha256 {
             assert_eq!(mode, "expect-corrupt");
@@ -158,8 +150,12 @@ fn import_ordinary_file_fixture() {
             manager.shutdown();
             return;
         }
-        if view.contains_object(&s.id).unwrap() {
-            assert_eq!(view.file_body(&s.id, 0, None).unwrap(), body);
+        if view.body_ref(&s.key, s.id.clone()).unwrap().imported == Some(s.source_root) {
+            assert_eq!(
+                view.version_body(&s.id, Some(&s.source_root), 0, None)
+                    .unwrap(),
+                body
+            );
             let mut expected = raw.clone();
             let mut supplement = StoredMetadata::default();
             for (observed, stored, extra) in [
@@ -205,6 +201,14 @@ fn import_ordinary_file_fixture() {
         let (_, files) = &zones[&s.zone];
         let body = fs::read(dir.join("bodies").join(i.to_string())).unwrap();
         assert_eq!(sha256(&body), s.sha256);
+        let read_import = || {
+            let (zone, _) = &zones[&s.zone];
+            let view = rt
+                .block_on(zone.consensus_node().read_linearizable(|sm| sm.file_view()))
+                .unwrap()
+                .unwrap();
+            view.version_body(&s.id, Some(&s.source_root), 0, None)
+        };
         let suffix_hashes = fs::read(dir.join("page-proofs").join(i.to_string())).unwrap();
         let pages = body.len().div_ceil(EXTENT).max(1);
         let mut reject = |input: ImportPage, expected: &str| {
@@ -281,7 +285,7 @@ fn import_ordinary_file_fixture() {
                 let mut altered_proof = input.clone();
                 altered_proof.next_page_hash[0] ^= 1;
                 reject(altered_proof, "source page commitment mismatch");
-                assert!(files.bytes(&s.id).is_err());
+                assert!(read_import().is_err());
                 fs::write(
                     dir.join("damaged-first.json"),
                     serde_json::to_vec(&stats()).unwrap(),
@@ -301,7 +305,7 @@ fn import_ordinary_file_fixture() {
                 CommandResult::Success
             ));
             if page + 1 < pages {
-                assert!(files.bytes(&s.id).is_err());
+                assert!(read_import().is_err());
                 if mode == "stop-after-stage" {
                     fs::write(
                         dir.join("staged.json"),
@@ -317,7 +321,7 @@ fn import_ordinary_file_fixture() {
         if let Some(worker) = observer {
             timings.push(serde_json::json!({"source_bytes":s.size,"page_bytes":EXTENT,"proposal_us":proposal_us,"same_zone_read_us":worker.join().unwrap()}));
         }
-        assert_eq!(files.bytes(&s.id).unwrap(), body);
+        assert_eq!(read_import().unwrap(), body);
         if mode == "stop-after-bind" {
             fs::write(
                 dir.join("paused.json"),
@@ -424,18 +428,18 @@ fn ordinary_offset_and_batch_write_preserve_versions_across_mount_aliases() {
     assert_eq!(before.metadata(file).unwrap().unwrap(), first_meta);
     assert_eq!(
         before
-            .content(first_meta.content_id.as_deref().unwrap())
+            .content(&first_meta.path, first_meta.content_id.as_deref().unwrap())
             .unwrap(),
         original
     );
     let after_meta = after.metadata(file).unwrap().unwrap();
     assert_eq!(after_meta.content_id, modified.content_id);
     assert!(before
-        .content(after_meta.content_id.as_deref().unwrap())
+        .content(&after_meta.path, after_meta.content_id.as_deref().unwrap())
         .is_err());
     assert_eq!(
         after
-            .content(after_meta.content_id.as_deref().unwrap())
+            .content(&after_meta.path, after_meta.content_id.as_deref().unwrap())
             .unwrap(),
         expected
     );
@@ -484,7 +488,9 @@ fn ordinary_offset_and_batch_write_preserve_versions_across_mount_aliases() {
         attributes: kernel_to_proto(&meta).unwrap(),
         stage,
         size: 13,
-        expected: first.content_id,
+        expected: first
+            .content_id
+            .map(|id| crate::raft::file_versions::BodyRef { id, imported: None }),
     });
     assert!(stale
         .unwrap_err()

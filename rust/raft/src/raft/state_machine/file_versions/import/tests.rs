@@ -578,3 +578,67 @@ fn format_declaration_excludes_file_keys_from_local_and_remote_ec_before_publica
         Some(b"metric".to_vec())
     );
 }
+
+#[test]
+fn a_native_delete_during_preparation_retires_the_binding_only_on_successful_selection() {
+    let db = RedbStore::open_temporary().unwrap();
+    let mut state = FullStateMachine::new(&db).unwrap();
+    state.prepare_format_fixture();
+    let key = "/retired";
+    let id = "ledger";
+    let attrs = FileMetadata {
+        path: key.into(),
+        content_id: id.into(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let root = ImportPage::commitment(0, &[0; 32], &[]);
+    for (index, command) in [
+        Command::SetMetadata {
+            key: key.into(),
+            value: attrs.clone(),
+        },
+        Command::FileVersion(Operation::ImportPage(ImportPage {
+            key: key.into(),
+            attributes: attrs,
+            created_at_ms: None,
+            modified_at_ms: None,
+            source_root: root,
+            offset: 0,
+            next_page_hash: [0; 32],
+            bytes: Vec::new(),
+        })),
+        Command::DeleteMetadata { key: key.into() },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(matches!(
+            state.apply(index as u64 + 1, &command).unwrap(),
+            CommandResult::Success
+        ));
+    }
+    let select = |digest| Command::FileVersion(Operation::ActivatePublication(digest));
+    assert!(matches!(
+        state.apply(4, &select([0; 32])).unwrap(),
+        CommandResult::Error(_)
+    ));
+    assert_eq!(
+        state
+            .file_view()
+            .unwrap()
+            .body_ref(key, id.into())
+            .unwrap()
+            .imported,
+        Some(root)
+    );
+    assert!(matches!(
+        state
+            .apply(5, &select(super::super::ImportManifest::default().digest()))
+            .unwrap(),
+        CommandResult::Success
+    ));
+    let view = state.selected_file_view().unwrap().unwrap();
+    assert!(view.metadata(key).unwrap().is_none());
+    assert_eq!(view.body_ref(key, id.into()).unwrap().imported, None);
+}
