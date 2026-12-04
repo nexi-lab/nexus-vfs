@@ -378,3 +378,31 @@ fn read_follows_the_current_content_id_on_the_same_disk() {
     router.install_metastore(&mount, store);
     assert_eq!(read(&kernel, &context).unwrap(), b"current revision");
 }
+
+#[test]
+fn explicitly_mounted_filesystem_enumerates_native_names_in_a_named_zone() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("guide.txt"), b"operator notes").unwrap();
+    let kernel = Kernel::new();
+    let backend = Arc::new(PathLocalBackend::new(tmp.path(), false).unwrap());
+    kernel.vfs_router_arc().add_federation_mount(
+        "/docs",
+        "root",
+        Some(backend),
+        "library",
+        "/",
+        true,
+    );
+    let listing = kernel
+        .sys_readdir_checked("/docs", "root", true, Default::default())
+        .unwrap();
+    assert_eq!(listing, vec![("/docs/guide.txt".to_string(), DT_REG)]);
+    assert_eq!(
+        kernel
+            .try_stat("/docs/guide.txt", "root")
+            .unwrap()
+            .unwrap()
+            .size,
+        14
+    );
+}

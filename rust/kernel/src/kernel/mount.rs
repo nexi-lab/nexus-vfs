@@ -51,20 +51,13 @@ impl Kernel {
             metastore,
             is_external,
         );
-        // Boot-order fix: on restart,
-        // `RaftDistributedCoordinator::replay_mounts_for_zone` runs
-        // before Python mounts root, so every federation mount it
-        // replays gets `backend=None`. Once root lands with its CAS
-        // backend, propagate it back into those stranded federation
-        // mounts so sys_write stops silently missing.
+        // Content mounts can be replayed before the host installs its storage.
         if mount_point == "/" && zone_id == contracts::ROOT_ZONE_ID {
             if let Some(ref root_backend) = backend {
-                // Federation marker: a stranded mount has a metastore (the
-                // replayed federation zone state) but no backend (root
-                // hadn't been mounted yet at replay time). Predicate kept
-                // here in the kernel — VFSRouter stays federation-agnostic.
                 let rebound = self.vfs_router.rebind_missing_backends(root_backend, |e| {
-                    e.backend.is_none() && e.metastore.is_some()
+                    e.backend_role == crate::vfs_router::BackendRole::ContentStorage
+                        && e.backend.is_none()
+                        && e.metastore.is_some()
                 });
                 if rebound > 0 {
                     tracing::info!(
@@ -125,7 +118,7 @@ impl Kernel {
 
     /// Check if a mount exists.
     pub fn has_mount(&self, mount_point: &str, zone_id: &str) -> bool {
-        self.vfs_router.has(mount_point, zone_id)
+        self.vfs_router.has_visible_mount(mount_point, zone_id)
     }
 
     /// List all mount points (zone-canonical keys, sorted).

@@ -50,7 +50,7 @@ impl Kernel {
         if let Some(stat) = self.zones_view_stat(path) {
             return Ok(StatTarget::Observed(Some(stat)));
         }
-        let Some(route) = self.vfs_router.route(path, zone) else {
+        let Some(route) = self.vfs_router.try_route(path, zone).map_err(store_error)? else {
             return self.unmounted_stat(path).map(StatTarget::Observed);
         };
         let route = self.capture_metastore_route(route);
@@ -176,8 +176,7 @@ impl Kernel {
             return self.stat_from_metadata(path, zone, route, *entry);
         }
         if let Some(result) = route
-            .backend
-            .as_ref()
+            .namespace_backend()
             .and_then(|b| b.reference_metadata(&route.backend_path))
         {
             if let Some(attrs) = observe_io(result)? {
@@ -193,7 +192,10 @@ impl Kernel {
         if matches!(lookup, StatLookup::Directory) {
             return Ok(Some(directory(path, &route, DT_DIR)));
         }
-        let local = match route.backend.as_ref().map(|b| b.stat(&route.backend_path)) {
+        let local = match route
+            .namespace_backend()
+            .map(|b| b.stat(&route.backend_path))
+        {
             Some(Ok(attrs)) => Some(attrs),
             Some(Err(StorageError::IOError(e))) => observe_io(Err(e))?,
             Some(Err(StorageError::NotFound(_) | StorageError::NotSupported(_))) | None => None,
@@ -240,8 +242,7 @@ impl Kernel {
             && has_local_content_origin(&entry, self.self_address.read().as_deref())
         {
             if let Some(metadata) = route
-                .backend
-                .as_ref()
+                .namespace_backend()
                 .and_then(|b| b.reference_metadata(&route.backend_path))
                 .map(observe_io)
                 .transpose()?

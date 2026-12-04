@@ -108,6 +108,7 @@ pub type ForeignCaVerifierSlot =
 
 #[derive(Clone)]
 pub(crate) struct VfsServiceImpl {
+    max_message_bytes: usize,
     pub(crate) kernel: Arc<Kernel>,
     pub(crate) auth: Arc<dyn AuthProvider>,
     runtime_scope: Option<Arc<RuntimeScope>>,
@@ -614,16 +615,15 @@ impl VfsServiceImpl {
     /// Test-only: a service whose data-plane gate is still CLOSED.
     #[cfg(test)]
     pub(crate) fn for_test_gated(kernel: Arc<Kernel>, ready: Arc<DataPlaneReady>) -> Self {
-        Self {
+        build_vfs_service(
             kernel,
-            auth: Arc::new(crate::auth::NoAuth),
-            runtime_scope: None,
-            foreign_ca_verifier: Arc::new(std::sync::OnceLock::new()),
+            Arc::new(crate::auth::NoAuth),
+            Default::default(),
             ready,
-            server_started_at: Instant::now(),
-            server_version: Arc::from("test"),
-            started_secs: Arc::new(AtomicU64::new(0)),
-        }
+            "test",
+            contracts::MAX_GRPC_MESSAGE_BYTES,
+            None,
+        )
     }
 }
 
@@ -1742,8 +1742,11 @@ impl NexusVfsService for VfsServiceImpl {
         // `authenticate` above now holds EVERY request until the data plane is
         // open, and a gate is only opened by a boot that has already enlisted
         // its services — so by the time dispatch runs, "not found" means it.
-        run_blocking(move || crate::call_dispatch::dispatch(&kernel, &ctx, &method, &payload))
-            .await?
+        let limit = self.max_message_bytes;
+        run_blocking(move || {
+            crate::call_dispatch::dispatch_with_limit(&kernel, &ctx, &method, &payload, limit)
+        })
+        .await?
     }
 }
 
@@ -1838,6 +1841,7 @@ pub fn build_vfs_routes(
             foreign_ca_verifier,
             ready,
             server_version,
+            max_message_bytes,
             None,
         ),
         max_message_bytes,
@@ -1861,6 +1865,7 @@ pub fn build_user_runtime_routes(
             foreign_ca_verifier,
             ready,
             server_version,
+            max_message_bytes,
             Some(Arc::new(scope)),
         ),
         max_message_bytes,
@@ -1883,6 +1888,7 @@ pub fn build_runtime_gateway_routes(
         foreign_ca_verifier,
         ready,
         server_version,
+        max_message_bytes,
         None,
     );
     vfs_routes(
@@ -1901,9 +1907,11 @@ pub(crate) fn build_vfs_service(
     foreign_ca_verifier: ForeignCaVerifierSlot,
     ready: Arc<DataPlaneReady>,
     server_version: &str,
+    max_message_bytes: usize,
     runtime_scope: Option<Arc<RuntimeScope>>,
 ) -> VfsServiceImpl {
     VfsServiceImpl {
+        max_message_bytes,
         kernel,
         auth,
         runtime_scope,

@@ -108,6 +108,7 @@ mod mount;
 mod observability;
 mod peer_content;
 mod plugins;
+mod readdir;
 mod rename_drain;
 mod stat;
 pub mod syscall;
@@ -2176,10 +2177,10 @@ impl Kernel {
         // A prior writer may have keyed data by a mount spelling. Refuse to
         // open a different log as empty; recovering those records needs an
         // explicit migration that preserves offsets and reader positions.
-        for (_, visible) in self
-            .vfs_router
-            .project_zone_path(&address.zone, &address.path)
-        {
+        for candidate in self.vfs_router.zone_routes(&address.zone, &address.path) {
+            let visible = candidate
+                .map_err(|e| KernelError::IOError(e.to_string()))?
+                .visible;
             if visible != address.path {
                 let prefix = crate::core::stream::wal::wal_stream_prefix(&visible);
                 let tail = store
