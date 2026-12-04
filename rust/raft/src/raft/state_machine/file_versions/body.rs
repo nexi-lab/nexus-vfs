@@ -70,16 +70,21 @@ pub(super) fn by_handle(
     if let Some(value) = rows.get(object(id).as_slice()).map_err(failed)? {
         return Object::decode(value.value()).map(Some);
     }
-    let mut matches = rows
+    let matches = rows
         .range(imported(id, &[0; 32]).as_slice()..=imported(id, &[255; 32]).as_slice())
         .map_err(failed)?;
-    let Some((_, value)) = matches.next().transpose().map_err(failed)? else {
-        return Ok(None);
-    };
-    if matches.next().transpose().map_err(failed)?.is_some() {
-        return Err(failed("content ID identifies multiple imported bodies"));
+    let mut published = None;
+    for row in matches {
+        let (_, value) = row.map_err(failed)?;
+        let descriptor = Object::decode(value.value())?;
+        if let Object::Published { .. } = descriptor {
+            if published.is_some() {
+                return Err(failed("content ID identifies multiple imported bodies"));
+            }
+            published = Some(descriptor);
+        }
     }
-    Object::decode(value.value()).map(Some)
+    Ok(published)
 }
 
 impl FileView {
