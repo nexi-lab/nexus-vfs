@@ -3647,6 +3647,7 @@ dependencies = [
  "gethostname",
  "kernel",
  "lib",
+ "lru 0.18.0",
  "mimalloc",
  "parking_lot",
  "pem",

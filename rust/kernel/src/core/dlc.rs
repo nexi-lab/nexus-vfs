@@ -22,6 +22,25 @@ use crate::kernel::{Kernel, KernelError};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+fn parent_mount_route(
+    kernel: &Kernel,
+    mount_point: &str,
+) -> Result<Option<crate::vfs_router::RouteResult>, KernelError> {
+    let parent = mount_point
+        .rfind('/')
+        .filter(|&i| i > 0)
+        .map_or("/", |i| &mount_point[..i]);
+    kernel
+        .vfs_router_arc()
+        .try_route(parent, contracts::ROOT_ZONE_ID)
+        .map_err(|error| {
+            KernelError::from_metastore(
+                &error,
+                format!("resolve parent of mount {mount_point}: {error}"),
+            )
+        })
+}
+
 /// Kernel primitive: driver mount lifecycle.
 ///
 /// `mount()` / `unmount()` thread mutations into the kernel's owned
@@ -126,12 +145,7 @@ impl DriverLifecycleCoordinator {
         // restart the parent store would replay a stale or missing
         // entry. Walk up to the parent path first so longest-prefix
         // routing skips this mount and finds the actual parent.
-        let parent_path = mount_point
-            .rfind('/')
-            .filter(|&i| i > 0)
-            .map(|i| mount_point[..i].to_string())
-            .unwrap_or_else(|| "/".to_string());
-        let route = kernel.vfs_router_arc().route(&parent_path, "root");
+        let route = parent_mount_route(kernel, mount_point)?;
         if route.is_none() && mount_point != "/" && !kernel.vfs_router_arc().is_empty() {
             // Fail closed (#4343): with EXISTING topology, a non-root
             // mount whose parent cannot be routed has nowhere to persist
@@ -149,6 +163,16 @@ impl DriverLifecycleCoordinator {
             )));
         }
         if let Some(parent_route) = route {
+            let router = kernel.vfs_router_arc();
+            let site = match router.mount_namespace.get() {
+                Some(ns) => ns
+                    .driver_site(&parent_route, mount_point, zone_id)
+                    .map_err(|e| {
+                        KernelError::from_metastore(&e, format!("mount {mount_point}: {e}"))
+                    })?
+                    .map(|site| (ns, site)),
+                None => None,
+            };
             // Cross-zone mounts are federation topology events: their
             // DT_MOUNT row should land in the parent zone's REPLICATED
             // metastore so raft replay and followers see it. If the
@@ -174,8 +198,7 @@ impl DriverLifecycleCoordinator {
                      durability; raft replay/followers will not see it (#44)",
                 );
             }
-            // RouteResult.mount_point is already a canonical key (e.g. "/root").
-            let persist = kernel.with_metastore(&parent_route.mount_point, |ms| {
+            let persist = kernel.with_metastore_route(&parent_route, |ms| {
                 // Idempotency (raft usage contract): the DT_MOUNT row is
                 // committed, replicated state. On resume it is already
                 // applied to the local state machine (replayed from disk),
@@ -190,7 +213,7 @@ impl DriverLifecycleCoordinator {
                 // the resuming node wire its local backend from committed
                 // state without blocking boot on consensus. Only a
                 // genuinely-new or re-pointed mount proposes.
-                if let Ok(Some(existing)) = ms.get(mount_point) {
+                if let Some(existing) = ms.get(mount_point)? {
                     if existing.entry_type == 2
                         && existing.target_zone_id.as_deref() == Some(zone_id)
                     {
@@ -249,6 +272,21 @@ impl DriverLifecycleCoordinator {
                     )));
                 }
             }
+            if let Some((ns, site)) = site {
+                let mut entry =
+                    crate::vfs_router::MountEntry::new(backend).with_is_external(is_external);
+                // A parent store is a view through the registering alias. Route that
+                // same zone through the spelling used by each subsequent request.
+                entry.metastore = metastore.filter(|store| {
+                    !parent_route
+                        .metastore
+                        .as_ref()
+                        .is_some_and(|parent| Arc::ptr_eq(parent, store))
+                });
+                return site.bind(ns, entry).map_err(|e| {
+                    KernelError::from_metastore(&e, format!("bind driver {mount_point}: {e}"))
+                });
+            }
         }
 
         // Apply-side cache coherence is the metastore impl's
@@ -301,16 +339,10 @@ impl DriverLifecycleCoordinator {
         //    being unmounted) and lands in the wrong state machine.
         //    Walk up to the parent path first so longest-prefix routing
         //    skips this mount and finds the actual parent.
-        let parent_path = mount_point
-            .rfind('/')
-            .filter(|&i| i > 0)
-            .map(|i| mount_point[..i].to_string())
-            .unwrap_or_else(|| "/".to_string());
-        let route = kernel.vfs_router_arc().route(&parent_path, "root");
+        let route = parent_mount_route(kernel, mount_point)?;
         let mut row_existed = false;
         if let Some(parent_route) = route {
-            let deleted =
-                kernel.with_metastore(&parent_route.mount_point, |ms| ms.delete(mount_point));
+            let deleted = kernel.with_metastore_route(&parent_route, |ms| ms.delete(mount_point));
             match deleted {
                 // Ok(false) = row already absent — idempotent, fine.
                 Some(Ok(existed)) => row_existed = existed,

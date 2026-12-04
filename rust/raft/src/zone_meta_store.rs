@@ -73,6 +73,8 @@ use lib::rt::block_on_via as bridge_block_on;
 use prost::Message;
 
 mod cache;
+mod views;
+pub(crate) use views::resident_view;
 mod conditional;
 mod protected;
 mod record_guard;
@@ -208,13 +210,14 @@ fn register_cache_invalidator(
 /// bind `Ready` and never take the resolve path.
 enum ZoneBinding {
     /// Already materialized.
-    Ready(ZoneConsensus<FullStateMachine>),
+    Ready(Arc<ZoneConsensus<FullStateMachine>>),
+    Resident(std::sync::Weak<views::MountedViews>),
     /// Resolve through the registry on first use — which materializes the
     /// zone if this is its first access since boot.
     Deferred {
         registry: Arc<crate::raft::ZoneRaftRegistry>,
         zone_id: String,
-        resolved: std::sync::OnceLock<ZoneConsensus<FullStateMachine>>,
+        resolved: std::sync::OnceLock<Arc<ZoneConsensus<FullStateMachine>>>,
     },
 }
 
@@ -251,10 +254,27 @@ impl ZoneMetaStore {
         mount_point: String,
         target_subtree: String,
     ) -> Self {
+        let node = Arc::new(node);
+        Self::bound(
+            &node,
+            ZoneBinding::Ready(node.clone()),
+            runtime,
+            mount_point,
+            target_subtree,
+        )
+    }
+
+    fn bound(
+        node: &ZoneConsensus<FullStateMachine>,
+        binding: ZoneBinding,
+        runtime: tokio::runtime::Handle,
+        mount_point: String,
+        target_subtree: String,
+    ) -> Self {
         let cache = Arc::new(MetadataCache::default());
-        let subscription = register_cache_invalidator(&node, &cache, &target_subtree);
+        let subscription = register_cache_invalidator(node, &cache, &target_subtree);
         Self {
-            binding: ZoneBinding::Ready(node),
+            binding,
             runtime,
             mount_point,
             target_subtree,
@@ -305,9 +325,14 @@ impl ZoneMetaStore {
     /// a read is a metastore whose cache raft can evict. An unresolvable zone
     /// is an I/O error rather than a silent empty read — the mount points at a
     /// zone this node cannot open.
-    fn node(&self) -> Result<&ZoneConsensus<FullStateMachine>, MetaStoreError> {
+    fn node(&self) -> Result<Arc<ZoneConsensus<FullStateMachine>>, MetaStoreError> {
         match &self.binding {
-            ZoneBinding::Ready(node) => Ok(node),
+            ZoneBinding::Ready(node) => Ok(node.clone()),
+            ZoneBinding::Resident(zone) => {
+                zone.upgrade().map(|z| z.node.clone()).ok_or_else(|| {
+                    MetaStoreError::Unavailable("the mounted zone instance has retired".into())
+                })
+            }
             ZoneBinding::Deferred {
                 registry,
                 zone_id,
@@ -326,7 +351,7 @@ impl ZoneMetaStore {
                                 "ZoneMetaStore: zone '{zone_id}' is not available on this node"
                             ))
                         })?;
-                    let _ = resolved.set(node);
+                    let _ = resolved.set(Arc::new(node));
                 }
                 let node = resolved.get().ok_or_else(|| {
                     MetaStoreError::IOError(format!(
@@ -336,7 +361,7 @@ impl ZoneMetaStore {
                 self.cache_subscription.get_or_init(|| {
                     register_cache_invalidator(node, &self.cache, &self.target_subtree)
                 });
-                Ok(node)
+                Ok(node.clone())
             }
         }
     }
@@ -402,7 +427,7 @@ impl ZoneMetaStore {
         &self,
         operation: &str,
         path: &str,
-    ) -> Result<&ZoneConsensus<FullStateMachine>, MetaStoreError> {
+    ) -> Result<Arc<ZoneConsensus<FullStateMachine>>, MetaStoreError> {
         let node = self.node()?;
         if node.own_writes_applied() {
             return Ok(node);
@@ -609,7 +634,7 @@ impl MetaStore for ZoneMetaStore {
         // Before the cache: a row cached before this node's own write may
         // still be there until the replica applies the write and evicts it.
         let node = self.own_writes_visible("get", path)?;
-        let image = self.image_clock(node);
+        let image = self.image_clock(&node);
         let suffix = mount_relative_path(path, &self.mount_point);
         self.cache.get_or_load(suffix, image, || {
             self.read_metadata_image(path)?
@@ -633,7 +658,7 @@ impl MetaStore for ZoneMetaStore {
             .iter()
             .map(|path| mount_relative_path(path, &self.mount_point));
         self.cache
-            .get_batch_or_load(suffixes, self.image_clock(node), || {
+            .get_batch_or_load(suffixes, self.image_clock(&node), || {
                 let keys = paths
                     .iter()
                     .map(|path| self.to_zone_key(path))
@@ -710,7 +735,8 @@ impl MetaStore for ZoneMetaStore {
     ) -> Result<Vec<kernel::abc::meta_store::StatLookup>, MetaStoreError> {
         use kernel::abc::meta_store::StatLookup;
         let keys: Vec<_> = paths.iter().map(|path| self.to_zone_key(path)).collect();
-        let read = self.node()?.read_linearizable(|state| {
+        let node = self.node()?;
+        let read = node.read_linearizable(|state| {
             keys.iter()
                 .map(|key| {
                     let storage_error =
@@ -748,9 +774,8 @@ impl MetaStore for ZoneMetaStore {
         self.own_writes_visible("list", prefix)?;
         let zone_prefix = self.to_zone_key(prefix);
         let key = zone_prefix.clone();
-        let fut = self
-            .node()?
-            .with_state_machine(move |sm: &FullStateMachine| sm.list_metadata(&key));
+        let node = self.node()?;
+        let fut = node.with_state_machine(move |sm: &FullStateMachine| sm.list_metadata(&key));
         let entries = bridge_block_on(&self.runtime, fut)
             .map_err(|e| MetaStoreError::IOError(format!("ZoneMetaStore.list({prefix}): {e}")))?;
         let mut out: Vec<KernelFileMetadata> = Vec::with_capacity(entries.len());
@@ -774,6 +799,7 @@ impl MetaStore for ZoneMetaStore {
         // resolved, and this reports the real identity.
         match &self.binding {
             ZoneBinding::Ready(node) => Some(node.coherence_id()),
+            ZoneBinding::Resident(zone) => zone.upgrade().map(|z| z.node.coherence_id()),
             ZoneBinding::Deferred { resolved, .. } => resolved.get().map(|n| n.coherence_id()),
         }
     }
@@ -813,9 +839,9 @@ impl MetaStore for ZoneMetaStore {
 
     fn get_stream_entry(&self, key: &str) -> Result<Option<Vec<u8>>, MetaStoreError> {
         let key_owned = key.to_string();
-        let fut = self
-            .node()?
-            .with_state_machine(move |sm: &FullStateMachine| sm.get_stream_entry(&key_owned));
+        let node = self.node()?;
+        let fut =
+            node.with_state_machine(move |sm: &FullStateMachine| sm.get_stream_entry(&key_owned));
         bridge_block_on(&self.runtime, fut).map_err(|e| {
             MetaStoreError::IOError(format!("ZoneMetaStore.get_stream_entry({key}): {e}"))
         })
@@ -823,9 +849,9 @@ impl MetaStore for ZoneMetaStore {
 
     fn stream_tail(&self, stream_prefix: &str) -> Result<u64, MetaStoreError> {
         let prefix_owned = stream_prefix.to_string();
-        let fut = self
-            .node()?
-            .with_state_machine(move |sm: &FullStateMachine| sm.stream_tail(&prefix_owned));
+        let node = self.node()?;
+        let fut =
+            node.with_state_machine(move |sm: &FullStateMachine| sm.stream_tail(&prefix_owned));
         bridge_block_on(&self.runtime, fut).map_err(|e| {
             MetaStoreError::IOError(format!("ZoneMetaStore.stream_tail({stream_prefix}): {e}"))
         })
@@ -866,9 +892,9 @@ impl MetaStore for ZoneMetaStore {
 
     fn stream_floor(&self, stream_prefix: &str) -> Result<u64, MetaStoreError> {
         let prefix_owned = stream_prefix.to_string();
-        let fut = self
-            .node()?
-            .with_state_machine(move |sm: &FullStateMachine| sm.stream_floor(&prefix_owned));
+        let node = self.node()?;
+        let fut =
+            node.with_state_machine(move |sm: &FullStateMachine| sm.stream_floor(&prefix_owned));
         bridge_block_on(&self.runtime, fut).map_err(|e| {
             MetaStoreError::IOError(format!("ZoneMetaStore.stream_floor({stream_prefix}): {e}"))
         })
@@ -903,9 +929,9 @@ impl MetaStore for ZoneMetaStore {
 
     fn stream_earliest(&self, stream_prefix: &str) -> Result<u64, MetaStoreError> {
         let prefix_owned = stream_prefix.to_string();
-        let fut = self
-            .node()?
-            .with_state_machine(move |sm: &FullStateMachine| sm.stream_earliest(&prefix_owned));
+        let node = self.node()?;
+        let fut =
+            node.with_state_machine(move |sm: &FullStateMachine| sm.stream_earliest(&prefix_owned));
         bridge_block_on(&self.runtime, fut).map_err(|e| {
             MetaStoreError::IOError(format!(
                 "ZoneMetaStore.stream_earliest({stream_prefix}): {e}"
