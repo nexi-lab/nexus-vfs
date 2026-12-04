@@ -368,4 +368,26 @@ async fn a_remounted_native_volume_recovers_its_discovered_and_written_files() {
             }
         }
     }
+
+    use nexus_raft::prelude::{FullStateMachine, RedbStore};
+    use nexus_raft::transport::proto::nexus::core::FileMetadata;
+    use prost::Message;
+    let db = RedbStore::open(data.join("library").join("sm")).unwrap();
+    let state = FullStateMachine::new(&db).unwrap();
+    let mut rows = Vec::new();
+    for (volume, slot) in [("a", 0), ("b", 1)] {
+        for (file, bytes) in [("stored", writes[slot]), ("ledger", originals[slot])] {
+            let key = format!("/volumes/{volume}/files/{file}");
+            let size = state
+                .get_metadata(&key)
+                .unwrap()
+                .map(|raw| FileMetadata::decode(raw.as_slice()).unwrap().size);
+            rows.push((key, size, bytes.len() as i64));
+        }
+    }
+    assert!(
+        rows.iter()
+            .all(|(_, size, expected)| *size == Some(*expected)),
+        "native file metadata after closing the last daemon: {rows:?}"
+    );
 }
