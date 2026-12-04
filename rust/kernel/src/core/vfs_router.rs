@@ -745,7 +745,11 @@ impl VFSRouter {
         projection::ZoneRoutes::new(self, zone, path)
     }
 
-    fn driver_paths(&self, zone: &str, path: &str) -> std::collections::BTreeSet<(String, String)> {
+    fn driver_paths(
+        &self,
+        zone: &str,
+        path: &str,
+    ) -> std::collections::BTreeSet<(bool, String, String)> {
         self.entries
             .iter()
             .filter_map(|entry| {
@@ -769,7 +773,10 @@ impl VFSRouter {
                 } else {
                     return None;
                 };
-                Some((lookup_zone, visible))
+                // A concrete attachment in the requested zone owns its address.
+                // A synthesized alias may project the same spelling onto a parent disk.
+                let projected = entry.target_zone_id.is_some() || entry.backend.is_none();
+                Some((projected, lookup_zone, visible))
             })
             .collect()
     }

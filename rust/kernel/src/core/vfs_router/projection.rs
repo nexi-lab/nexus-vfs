@@ -193,7 +193,7 @@ pub(crate) struct ZoneRoutes<'a> {
     router: &'a VFSRouter,
     zone: &'a str,
     key: &'a str,
-    pending: BTreeSet<(String, String)>,
+    pending: BTreeSet<(bool, String, String)>,
     visited: BTreeSet<(String, String)>,
     paths: Option<VisiblePaths>,
     fault: Option<MetaStoreError>,
@@ -225,12 +225,17 @@ impl Iterator for ZoneRoutes<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            while let Some((lookup_zone, visible)) = self.pending.pop_first().or_else(|| {
-                self.paths
-                    .as_mut()?
-                    .next()
-                    .map(|p| (contracts::ROOT_ZONE_ID.to_owned(), p))
-            }) {
+            while let Some((lookup_zone, visible)) = self
+                .pending
+                .pop_first()
+                .map(|(_, zone, path)| (zone, path))
+                .or_else(|| {
+                    self.paths
+                        .as_mut()?
+                        .next()
+                        .map(|p| (contracts::ROOT_ZONE_ID.to_owned(), p))
+                })
+            {
                 if !self.visited.insert((lookup_zone.clone(), visible.clone())) {
                     continue;
                 }
