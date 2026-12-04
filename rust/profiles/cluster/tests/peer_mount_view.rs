@@ -49,6 +49,58 @@ fn a_retired_disk_read_does_not_publish_into_the_remounted_namespace() {
     check_mount_replacement(true);
 }
 
+#[test]
+fn replacement_disk_exposes_its_own_size_after_an_earlier_discovery_committed() {
+    use nexus_raft::blob_fetcher::BlobFetcher;
+    let state = tempfile::tempdir().unwrap();
+    let db = state.path().join("metadata.redb");
+    let disks = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let path = "/shelf/ledger";
+    let before = b"old contents";
+    let after = b"contents on the replacement disk";
+    std::fs::write(disks[0].path().join("ledger"), before).unwrap();
+    std::fs::write(disks[1].path().join("ledger"), after).unwrap();
+    let size = {
+        let store = Arc::new(LocalMetaStore::open(&db).unwrap());
+        let kernel = Arc::new(Kernel::new());
+        let ctx = OperationContext::new("librarian", "root", true, None, true);
+        kernel
+            .mount(
+                "/",
+                MountOptions::new(&ctx, "memory").with_metastore(store.clone()),
+            )
+            .unwrap();
+        let attach = |disk: &std::path::Path| {
+            kernel
+                .mount(
+                    "/shelf",
+                    MountOptions::new(&ctx, "path-local")
+                        .with_backend(Arc::new(PathLocalBackend::new(disk, false).unwrap()))
+                        .with_metastore(store.clone()),
+                )
+                .unwrap()
+        };
+        attach(disks[0].path());
+        let peer = blob_fetcher_handler::KernelBlobFetcher::new(kernel.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_eq!(rt.block_on(peer.read(path)).unwrap(), before);
+        assert_eq!(store.get(path).unwrap().unwrap().size, before.len() as u64);
+        assert!(kernel.unlink("/shelf", &ctx, false).unwrap().hit);
+        attach(disks[1].path());
+        assert_eq!(rt.block_on(peer.read(path)).unwrap(), after);
+        kernel.try_stat(path, "root").unwrap().unwrap().size
+    };
+    let cold = LocalMetaStore::open(&db)
+        .unwrap()
+        .get(path)
+        .unwrap()
+        .unwrap();
+    assert_eq!((size, cold.size), (after.len() as u64, after.len() as u64));
+}
+
 fn check_mount_replacement(remount_disk: bool) {
     let kernel = Arc::new(Kernel::new());
     let ctx = OperationContext::new("librarian", "root", true, None, true);
