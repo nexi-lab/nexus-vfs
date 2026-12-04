@@ -500,6 +500,9 @@ pub mod symbols {
     /// `sys_stat` returns `None` for that path.  When present:
     /// returns `PluginResult::NotFound` for missing paths.
     pub const DRIVER_STAT: &str = "nexus_driver_stat";
+    /// Optional live attributes from the filesystem that owns path-addressed bytes.
+    /// Writes one ReferenceStatV1 to caller-owned memory on success.
+    pub const DRIVER_REFERENCE_STAT_V1: &str = "nexus_driver_reference_stat_v1";
     /// `fn(drv: *mut c_void)`
     pub const DRIVER_DESTROY: &str = "nexus_driver_destroy";
 }
@@ -652,6 +655,22 @@ pub type DriverStatFn = unsafe extern "C" fn(
     out_buf: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32;
+
+/// Attributes of a live filesystem reference. Byte flags must be 0 or 1.
+/// `mode` holds permission bits. The modification time is milliseconds since
+/// the Unix epoch and is meaningful when `has_modified_at` is 1.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReferenceStatV1 {
+    pub size: u64,
+    pub modified_at_ms: i64,
+    pub mode: u32,
+    pub is_dir: u8,
+    pub has_modified_at: u8,
+}
+
+pub type DriverReferenceStatV1Fn =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *mut ReferenceStatV1) -> i32;
 
 /// Type of the `nexus_driver_destroy` symbol.
 pub type DriverDestroyFn = unsafe extern "C" fn(drv: *mut c_void);
@@ -829,6 +848,7 @@ macro_rules! declare_driver_plugin {
         $(, delete_file: $delete_file:expr)?
         $(, rmdir: $rmdir:expr)?
         $(, stat: $stat:expr)?
+        $(, reference_stat: $reference_stat:expr)?
         $(,)?
     }) => {
         #[no_mangle]
@@ -1019,6 +1039,27 @@ macro_rules! declare_driver_plugin {
                         *out_buf = std::boxed::Box::into_raw(data) as *mut u8;
                         0
                     }
+                    Err(code) => code,
+                }
+            }
+        )?
+
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn nexus_driver_reference_stat_v1(
+                drv: *mut std::os::raw::c_void,
+                path: *const std::ffi::c_char,
+                out: *mut $crate::ReferenceStatV1,
+            ) -> i32 {
+                if drv.is_null() || path.is_null() || out.is_null() {
+                    return $crate::PluginResult::InvalidArgument as i32;
+                }
+                let Ok(path) = std::ffi::CStr::from_ptr(path).to_str() else {
+                    return $crate::PluginResult::InvalidArgument as i32;
+                };
+                let observe: fn(&$ty, &str) -> Result<$crate::ReferenceStatV1, i32> = $reference_stat;
+                match observe(&*(drv as *const $ty), path) {
+                    Ok(value) => { out.write(value); 0 }
                     Err(code) => code,
                 }
             }
