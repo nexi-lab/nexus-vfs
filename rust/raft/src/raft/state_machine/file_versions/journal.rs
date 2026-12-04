@@ -20,11 +20,34 @@ impl Change {
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct VersionImage {
+    metadata: Vec<u8>,
+    pub imported: Option<[u8; 32]>,
+}
+
+impl VersionImage {
+    fn capture(metadata: Option<&[u8]>, imported: Option<super::body::Root>) -> Option<Self> {
+        metadata.map(|raw| Self {
+            metadata: raw.to_vec(),
+            imported,
+        })
+    }
+}
+
+impl std::ops::Deref for VersionImage {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.metadata
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub event: Id,
     pub path: String,
-    pub before: Option<Vec<u8>>,
-    pub after: Option<Vec<u8>>,
+    pub before: Option<VersionImage>,
+    pub after: Option<VersionImage>,
 }
 
 fn participant(owner: &Id) -> Vec<u8> {
@@ -179,8 +202,9 @@ impl Recorder<'_> {
         index: u64,
         before: Option<&[u8]>,
         after: Option<&[u8]>,
+        roots: (Option<super::body::Root>, Option<super::body::Root>),
     ) -> Result<()> {
-        self.record_at(rows, index, 0, before, after)
+        self.record_at(rows, index, 0, before, after, roots)
     }
 
     fn record_at(
@@ -190,6 +214,7 @@ impl Recorder<'_> {
         ordinal: u64,
         before: Option<&[u8]>,
         after: Option<&[u8]>,
+        roots: (Option<super::body::Root>, Option<super::body::Root>),
     ) -> Result<()> {
         #[cfg(all(test, feature = "grpc", has_protos))]
         super::journal_tests::stop_child("after-selection", 71);
@@ -200,8 +225,8 @@ impl Recorder<'_> {
         let entry = Entry {
             event: self.event,
             path: self.path.to_owned(),
-            before: before.map(Vec::from),
-            after: after.map(Vec::from),
+            before: VersionImage::capture(before, roots.0),
+            after: VersionImage::capture(after, roots.1),
         };
         rows.insert(
             entry_key(&self.owner, index, ordinal).as_slice(),
@@ -246,17 +271,19 @@ pub(in crate::raft::state_machine) fn record_rename(
         [
             (
                 change.source.as_str(),
+                change.source.as_str(),
                 Some(change.original.as_slice()),
                 None,
             ),
             (
                 change.target.as_str(),
+                change.source.as_str(),
                 change.replacement.as_deref(),
                 Some(change.selected.as_slice()),
             ),
         ]
     });
-    for (ordinal, (path, before, after)) in deltas.enumerate() {
+    for (ordinal, (path, source, before, after)) in deltas.enumerate() {
         // Preserve proposal time and give every changed canonical name its own stable ID on all replicas.
         let digest = Sha256::new()
             .chain_update(event)
@@ -264,13 +291,26 @@ pub(in crate::raft::state_machine) fn record_rename(
             .finalize();
         let random = digest[..10].try_into().map_err(failed)?;
         let id = uuid::Builder::from_unix_timestamp_millis(milliseconds, random).into_uuid();
+        let before_root = super::body::bound(rows, path)?;
+        let after_root = if after.is_some() {
+            super::body::bound(rows, source)?
+        } else {
+            None
+        };
         Recorder {
             owner,
             key: binding(path),
             path,
             event: *id.as_bytes(),
         }
-        .record_at(rows, index, ordinal as u64, before, after)?;
+        .record_at(
+            rows,
+            index,
+            ordinal as u64,
+            before,
+            after,
+            (before_root, after_root),
+        )?;
     }
     Ok(None)
 }

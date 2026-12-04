@@ -59,7 +59,7 @@ impl FullStateMachine {
         txn: &redb::WriteTransaction,
         old_key: &str,
         new_key: &str,
-        mode: RenameMode<'_, '_>,
+        mut mode: RenameMode<'_, '_>,
     ) -> Result<CommandResult> {
         use kernel::abc::object_store::RenameOutcome;
         use kernel::meta_store::DT_DIR;
@@ -87,12 +87,14 @@ impl FullStateMachine {
         let rows = self.metadata_rename_rows(txn, old_key, &prefix)?;
         let replicated = matches!(mode, RenameMode::Replicated { .. });
         let is_pas = matches!(mode, RenameMode::Metadata { is_pas: true });
-        let journal = match mode {
+        let journal = match &mut mode {
             RenameMode::Replicated {
                 journal,
                 index,
                 event,
-            } if file_versions::journal::has_bindings(journal)? => Some((journal, index, event)),
+            } if file_versions::journal::has_bindings(journal)? => {
+                Some((&mut **journal, *index, *event))
+            }
             _ => None,
         };
         let mut outcome = CommandResult::Success;
@@ -189,6 +191,22 @@ impl FullStateMachine {
         }
         // All logical refusals precede mutation. Storage errors abort this redb
         // transaction together with the enclosing last-applied marker.
+        if let RenameMode::Replicated { journal: rows, .. } = &mut mode {
+            for change in &changes {
+                let moved = file_versions::body::take_binding(rows, &change.source)?;
+                let target = file_versions::body::binding(&change.target);
+                match moved {
+                    Some(root) => {
+                        rows.insert(target.as_slice(), root.as_slice())
+                            .map_err(|e| crate::raft::RaftError::Storage(e.to_string()))?;
+                    }
+                    None => {
+                        rows.remove(target.as_slice())
+                            .map_err(|e| crate::raft::RaftError::Storage(e.to_string()))?;
+                    }
+                }
+            }
+        }
         for MovedRow { source, target, .. } in &changes {
             let tracked = self.refresh_tracked_version(txn, source)?;
             if tracked && conditional_metadata::is_managed_key(target) {

@@ -24,7 +24,10 @@ fn ordinary_attribute_updates_capture_the_previous_image_once() {
     let row = WireMetadata::decode(events[1].after.as_deref().unwrap()).unwrap();
     assert_eq!(row.content_id, body);
     assert_eq!(row.mime_type, "text/plain");
-    assert_eq!(view.metadata("/archive/book").unwrap(), events[1].after);
+    assert_eq!(
+        view.metadata("/archive/book").unwrap().as_deref(),
+        events[1].after.as_deref()
+    );
     assert_eq!(view.file_body(&body, 0, None).unwrap(), b"v1");
     w.files.unlink_file("/left/book", Some(owner)).unwrap();
     assert!(set_mime(

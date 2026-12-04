@@ -199,7 +199,8 @@ fn opened_file_view_keeps_its_subtree_and_generation_across_remount() {
     assert_eq!(held.content_id, original.content_id);
     assert_eq!(held.gen, original.gen);
     assert_eq!(
-        view.content(held.content_id.as_deref().unwrap()).unwrap(),
+        view.content(public, held.content_id.as_deref().unwrap())
+            .unwrap(),
         b"first"
     );
     drop(view);
@@ -244,6 +245,7 @@ fn preparing_members_preserves_native_reads_until_publication() {
 }
 
 mod import_origin;
+mod import_reads;
 mod learner_snapshot;
 mod namespace;
 mod native_retirement;
@@ -373,14 +375,50 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         confirmed,
         &ctx,
     );
+    let indexed_disk = tempfile::tempdir().unwrap();
+    let (_, indexed) = import_origin::write_legacy_file(
+        &nodes[writer_index],
+        name,
+        &addresses[writer_index],
+        Arc::new(
+            backends::storage::cas_local::CasLocalBackend::new(indexed_disk.path(), false).unwrap(),
+        ),
+        "/indexed",
+        old_bytes,
+        &ctx,
+    );
     let node = nodes[writer_index].get_zone(name).unwrap().consensus_node();
     let runtime = nodes[writer_index].runtime_handle();
-    runtime.block_on(node.enable_file_format()).unwrap();
-    let manifest = import_origin::import_manifest(std::slice::from_ref(&imported));
-    for operation in [
-        Operation::ImportPage(imported),
-        Operation::ActivatePublication(manifest),
-    ] {
+    let started = Instant::now();
+    'prepare: loop {
+        for candidate in &nodes {
+            let member = candidate.get_zone(name).unwrap().consensus_node();
+            if member.is_leader() {
+                let prepared = candidate
+                    .runtime_handle()
+                    .block_on(member.enable_file_format());
+                if matches!(prepared, Ok(CommandResult::Success)) {
+                    break 'prepare;
+                }
+                assert!(
+                    started.elapsed() < DEADLINE,
+                    "reader preparation: {prepared:?}"
+                );
+            }
+        }
+        assert!(
+            started.elapsed() < DEADLINE,
+            "reader preparation did not commit"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let imports = [imported, indexed];
+    let manifest = import_origin::import_manifest(&imports);
+    for operation in imports
+        .into_iter()
+        .map(Operation::ImportPage)
+        .chain([Operation::ActivatePublication(manifest)])
+    {
         let receipt = runtime
             .block_on(node.propose(Command::FileVersion(operation)))
             .unwrap();
@@ -475,6 +513,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         std::thread::sleep(Duration::from_millis(50));
     };
     source_disk.close().unwrap();
+    indexed_disk.close().unwrap();
     let survivor = mount_kernel_with_backend(&nodes[leader], &addresses[leader], Some(cas.clone()));
     let legacy_path = format!("/legacy{key}");
     let selected = survivor.try_stat(&legacy_path, "root").unwrap().unwrap();
@@ -500,6 +539,15 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         confirmed
     );
     let read = |kernel: &Kernel, path| kernel.read(path, &ctx, 0, 0).unwrap().data.unwrap();
+    assert_eq!(read(&survivor, "/legacy/indexed"), old_bytes);
+    assert_eq!(
+        survivor
+            .try_stat("/legacy/indexed", "root")
+            .unwrap()
+            .unwrap()
+            .content_id,
+        Some(old.content_id.clone())
+    );
     assert_eq!(read(&survivor, left), first);
     assert_eq!(read(&survivor, right), b"second volume");
     assert_eq!(history(leader), acknowledged);

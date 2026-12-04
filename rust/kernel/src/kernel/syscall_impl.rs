@@ -648,7 +648,7 @@ impl Kernel {
                 .zip(self.self_address.read().as_deref())
                 .is_some_and(|(writer, me)| writer == me);
         let content = if let Some(view) = &mount.view {
-            content_id_opt.map(|id| view.content(id))
+            content_id_opt.map(|id| view.content(path, id))
         } else if federation_cache_substitution_read {
             self.federation_cache_arc()
                 .map(|b| b.read_content(path, ctx))

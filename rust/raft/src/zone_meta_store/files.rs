@@ -106,7 +106,14 @@ impl ReplicatedFiles {
                 .metadata(&attributes.path)?
                 .and_then(|m| m.content_id)
                 .ok_or_else(|| err("partial write requires a published file"))?;
-            merged = view.view.file_body(&old, 0, None).map_err(err)?;
+            let old = view
+                .view
+                .body_ref(&self.0.to_zone_key(&attributes.path), old)
+                .map_err(err)?;
+            merged = view
+                .view
+                .version_body(&old.id, old.imported.as_ref(), 0, None)
+                .map_err(err)?;
             let start = usize::try_from(offset).map_err(err)?;
             let end = start
                 .checked_add(input.len())
@@ -208,9 +215,9 @@ impl FileReadView for PublishedView {
             .map_err(err)
     }
 
-    fn content(&self, id: &str) -> Result<Vec<u8>, StorageError> {
+    fn content(&self, path: &str, id: &str) -> Result<Vec<u8>, StorageError> {
         self.view
-            .file_body(id, 0, None)
+            .head_body(&self.mount.to_zone_key(path), id)
             .map_err(|error| StorageError::IOError(std::io::Error::other(error)))
     }
 }

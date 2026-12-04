@@ -182,13 +182,13 @@ impl ZoneTransportService for LossyLink {
             .await
     }
 
-    async fn prepare_file_reader_v1(
+    async fn prepare_file_reader_v2(
         &self,
         request: Request<PrepareFileReaderRequest>,
     ) -> Result<Response<PrepareFileReaderResponse>, Status> {
         self.target
             .clone()
-            .prepare_file_reader_v1(request.into_inner())
+            .prepare_file_reader_v2(request.into_inner())
             .await
     }
 

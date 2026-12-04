@@ -4,10 +4,11 @@ use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 pub(super) const TABLE: &str = "sm_file_versions";
-pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v1";
-const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v1";
+pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v2";
+const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v2";
 pub mod journal;
 pub const PAGE: usize = 256 * 1024;
+pub(super) mod body;
 mod reclaim;
 
 #[cfg(all(feature = "grpc", has_protos))]
@@ -42,13 +43,11 @@ enum Object {
     Published {
         size: u64,
         stage: u64,
-        source_root: Option<[u8; 32]>,
     },
     Importing {
         stage: u64,
         prefix: u64,
         size: u64,
-        source_root: [u8; 32],
         next_page_hash: [u8; 32],
     },
 }
@@ -69,6 +68,8 @@ pub struct FileAttributePatch {
     pub update: kernel::abc::meta_store::FileAttributeUpdate,
 }
 
+pub use body::BodyRef;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Operation {
     Start(Vec<u8>),
@@ -82,7 +83,7 @@ pub enum Operation {
         attributes: Vec<u8>,
         stage: u64,
         size: u64,
-        expected: Option<String>,
+        expected: Option<BodyRef>,
         change: journal::Change,
     },
     ImportPage(ImportPage),
@@ -163,7 +164,9 @@ fn available_id(rows: &redb::Table<'_, &[u8], &[u8]>, stage: u64, index: u64) ->
     let base = object_id(stage, index);
     let mut id = base.clone();
     let mut suffix = 0u64;
-    while rows.get(object(&id).as_slice()).map_err(failed)?.is_some() {
+    while rows.get(object(&id).as_slice()).map_err(failed)?.is_some()
+        || body::has_import(rows, &id)?
+    {
         suffix = suffix
             .checked_add(1)
             .ok_or_else(|| failed("object ID exhausted"))?;
@@ -466,10 +469,11 @@ impl FullStateMachine {
                     {
                         return Ok(refuse("published target is not a regular file"));
                     }
-                    if expected
-                        .as_ref()
-                        .is_some_and(|id| old.as_ref().map(|m| &m.content_id) != Some(id))
-                    {
+                    let previous_root = body::bound(&rows, key)?;
+                    if expected.as_ref().is_some_and(|reference| {
+                        old.as_ref().map(|meta| &meta.content_id) != Some(&reference.id)
+                            || previous_root != reference.imported
+                    }) {
                         return Ok(refuse("file changed during partial write"));
                     }
                     let Some(generation) = old.as_ref().map_or(0, |m| m.gen).checked_add(1) else {
@@ -494,7 +498,6 @@ impl FullStateMachine {
                         Object::Published {
                             size: *size,
                             stage: *stage,
-                            source_root: None,
                         }
                         .encode()?
                         .as_slice(),
@@ -522,8 +525,17 @@ impl FullStateMachine {
                     metadata
                         .insert(key.as_bytes(), selected.as_slice())
                         .map_err(failed)?;
+                    if previous_root.is_some() {
+                        rows.remove(body::binding(key).as_slice()).map_err(failed)?;
+                    }
                     if let Some(recorder) = recorder {
-                        recorder.record(&mut rows, index, previous.as_deref(), Some(&selected))?;
+                        recorder.record(
+                            &mut rows,
+                            index,
+                            previous.as_deref(),
+                            Some(&selected),
+                            (previous_root, None),
+                        )?;
                     }
                     Ok(CommandResult::Value(
                         bincode::serialize(&Receipt { previous, selected }).map_err(failed)?,
@@ -548,8 +560,15 @@ impl FullStateMachine {
                         }
                         self.refresh_tracked_version(txn, key)?;
                         metadata.remove(key.as_bytes()).map_err(failed)?;
+                        let previous_root = body::take_binding(&mut rows, key)?;
                         if let Some(recorder) = recorder {
-                            recorder.record(&mut rows, index, Some(raw), None)?;
+                            recorder.record(
+                                &mut rows,
+                                index,
+                                Some(raw),
+                                None,
+                                (previous_root, None),
+                            )?;
                         }
                     }
                     Ok(CommandResult::Value(
@@ -637,7 +656,8 @@ impl FileView {
         for row in rows.iter().map_err(failed)? {
             let (key, value) = row.map_err(failed)?;
             match key.value().first() {
-                Some(b'o') => match Object::decode(value.value())? {
+                Some(b'h') => {}
+                Some(b'i' | b'o') => match Object::decode(value.value())? {
                     Object::Published { .. } => counts.0 += 1,
                     Object::Importing { .. } => counts.1 += 1,
                 },
@@ -651,19 +671,6 @@ impl FileView {
         Ok(counts)
     }
 
-    #[cfg(test)]
-    pub(crate) fn contains_object(&self, id: &str) -> Result<bool> {
-        let rows = self
-            .txn
-            .open_table(TableDefinition::<&[u8], &[u8]>::new(&self.table_name))
-            .map_err(failed)?;
-        let descriptor = rows
-            .get(object(id).as_slice())
-            .map_err(failed)?
-            .map(|v| Object::decode(v.value()))
-            .transpose()?;
-        Ok(matches!(descriptor, Some(Object::Published { .. })))
-    }
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn has_children(&self, path: &str) -> Result<bool> {
         super::has_metadata_children_in(&self.txn, &self.metadata, path)
@@ -682,43 +689,6 @@ impl FileView {
             .get(path.as_bytes())
             .map_err(failed)?
             .map(|value| value.value().to_vec()))
-    }
-
-    pub(crate) fn file_body(&self, id: &str, offset: u64, length: Option<u64>) -> Result<Vec<u8>> {
-        let rows = self
-            .txn
-            .open_table(TableDefinition::<&[u8], &[u8]>::new(&self.table_name))
-            .map_err(failed)?;
-        let descriptor = rows
-            .get(object(id).as_slice())
-            .map_err(failed)?
-            .map(|row| Object::decode(row.value()))
-            .transpose()?
-            .ok_or_else(|| failed("version absent"))?;
-        let Object::Published { size, stage, .. } = descriptor else {
-            return Err(failed("import incomplete"));
-        };
-        let mut cursor = offset.min(size);
-        let end = length.map_or(size, |len| cursor.saturating_add(len).min(size));
-        let mut data = Vec::new();
-        data.try_reserve_exact(usize::try_from(end - cursor).map_err(failed)?)
-            .map_err(failed)?;
-        while cursor < end {
-            let start = cursor / PAGE as u64 * PAGE as u64;
-            let value = rows
-                .get(page(stage, start).as_slice())
-                .map_err(failed)?
-                .ok_or_else(|| failed("published extent absent"))?;
-            let bytes = value.value();
-            if bytes.len() as u64 != (size - start).min(PAGE as u64) {
-                return Err(failed("invalid extent length"));
-            }
-            let skip = (cursor - start) as usize;
-            let take = (end - cursor).min((bytes.len() - skip) as u64) as usize;
-            data.extend_from_slice(&bytes[skip..skip + take]);
-            cursor += take as u64;
-        }
-        Ok(data)
     }
 }
 
