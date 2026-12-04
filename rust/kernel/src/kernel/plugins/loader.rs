@@ -26,7 +26,7 @@ use nexus_plugin_abi::grpc::{
 use nexus_plugin_abi::{
     signing::{PUBKEY_LENGTH, SIGNATURE_FILE_SUFFIX, SIGNATURE_LENGTH},
     DriverCreateFn, DriverDeleteFileFn, DriverDestroyFn, DriverReadFn, DriverReaddirFn,
-    DriverRmdirFn, DriverStatFn, DriverWriteFn, KernelHandle, NexusFreeFn,
+    DriverReferenceStatV1Fn, DriverRmdirFn, DriverStatFn, DriverWriteFn, KernelHandle, NexusFreeFn,
     NexusPluginDispatchContext, PluginGrpcServicesFn, PluginKind, PluginResult, ServiceCreateFn,
     ServiceDestroyFn, ServiceDispatchFn, ServiceDispatchV2Fn, PLUGIN_API_VERSION,
 };
@@ -652,6 +652,7 @@ pub(crate) struct DylibObjectStore {
     /// driver wrapping a real filesystem should export it;
     /// virtual-namespace drivers may legitimately not.
     stat_fn: Option<DriverStatFn>,
+    reference_stat_fn: Option<DriverReferenceStatV1Fn>,
     destroy_fn: DriverDestroyFn,
     /// The plugin's own `nexus_free` — frees read/readdir/stat output
     /// buffers on the plugin's allocator (never the host's). See
@@ -868,6 +869,48 @@ impl ObjectStore for DylibObjectStore {
                 self.drv_name
             )))),
         }
+    }
+
+    fn supports_reference_metadata(&self) -> bool {
+        self.reference_stat_fn.is_some()
+    }
+
+    fn reference_metadata(
+        &self,
+        path: &str,
+    ) -> Option<std::io::Result<crate::abc::object_store::ReferenceMetadata>> {
+        use std::io::{Error, ErrorKind};
+        let observe = self.reference_stat_fn?;
+        let path = match CString::new(path) {
+            Ok(path) => path,
+            Err(e) => return Some(Err(Error::new(ErrorKind::InvalidInput, e))),
+        };
+        let mut out = nexus_plugin_abi::ReferenceStatV1::default();
+        // The loaded driver owns the handle; the path and output live for the call.
+        let code = unsafe { observe(self.handle, path.as_ptr(), &mut out) };
+        Some(match code {
+            0 if out.is_dir <= 1 && out.has_modified_at <= 1 && out.mode <= 0o7777 => {
+                Ok(crate::abc::object_store::ReferenceMetadata {
+                    size: out.size,
+                    is_dir: out.is_dir == 1,
+                    mode: out.mode,
+                    modified_at_ms: (out.has_modified_at == 1).then_some(out.modified_at_ms),
+                })
+            }
+            0 => Err(Error::new(
+                ErrorKind::InvalidData,
+                "invalid reference attributes from driver",
+            )),
+            rc if rc == PluginResult::NotFound as i32 => Err(ErrorKind::NotFound.into()),
+            rc if rc == PluginResult::PermissionDenied as i32 => {
+                Err(ErrorKind::PermissionDenied.into())
+            }
+            rc if rc == PluginResult::InvalidArgument as i32 => Err(ErrorKind::InvalidInput.into()),
+            rc => Err(Error::other(format!(
+                "driver '{}' reference stat returned {rc}",
+                self.drv_name
+            ))),
+        })
     }
 
     fn stat(&self, path: &str) -> Result<BackendStat, StorageError> {
@@ -1195,6 +1238,15 @@ impl PluginLoader {
                 .ok()
                 .map(|sym| *sym)
         };
+        let reference_stat_fn = unsafe {
+            plugin
+                ._lib
+                .get::<DriverReferenceStatV1Fn>(
+                    nexus_plugin_abi::symbols::DRIVER_REFERENCE_STAT_V1.as_bytes(),
+                )
+                .ok()
+                .map(|symbol| *symbol)
+        };
         let destroy_fn: DriverDestroyFn = unsafe {
             *plugin
                 ._lib
@@ -1223,6 +1275,7 @@ impl PluginLoader {
             delete_file_fn,
             rmdir_fn,
             stat_fn,
+            reference_stat_fn,
             destroy_fn,
             free_fn,
         })
@@ -1833,6 +1886,7 @@ mod tests {
             delete_file_fn: None,
             rmdir_fn,
             stat_fn: None,
+            reference_stat_fn: None,
             destroy_fn: stub_destroy_noop,
             free_fn: stub_free_noop,
         }
