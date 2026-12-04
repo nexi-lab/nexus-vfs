@@ -514,9 +514,10 @@ fn format_declaration_excludes_file_keys_from_local_and_remote_ec_before_publica
         }
         .encode_to_vec(),
     };
+    let units = "settings/units";
     let register = Command::SetMetadata {
-        key: "worker/presence".into(),
-        value: b"present".to_vec(),
+        key: units.into(),
+        value: b"metric".to_vec(),
     };
     let delete = Command::DeleteMetadata {
         key: "/paper".into(),
@@ -525,7 +526,8 @@ fn format_declaration_excludes_file_keys_from_local_and_remote_ec_before_publica
         sm.apply(1, &file).unwrap(),
         CommandResult::Success
     ));
-    assert!(!sm.ec_state_snapshot().unwrap().is_empty());
+    let delayed = sm.ec_state_snapshot().unwrap();
+    assert!(matches!(&delayed[..], [Command::SetMetadata { key, .. }] if key == "/paper"));
     assert!(matches!(
         sm.apply(2, &Command::EnableFileFormat).unwrap(),
         CommandResult::Success
@@ -542,9 +544,7 @@ fn format_declaration_excludes_file_keys_from_local_and_remote_ec_before_publica
         CommandResult::Success
     ));
     let exported = sm.ec_state_snapshot().unwrap();
-    assert!(
-        matches!(&exported[..], [Command::SetMetadata { key, .. }] if key == "worker/presence")
-    );
+    assert!(matches!(&exported[..], [Command::SetMetadata { key, .. }] if key == units));
     let image = sm.snapshot().unwrap();
     let copy = RedbStore::open_temporary().unwrap();
     let mut restored = FullStateMachine::new(&copy).unwrap();
@@ -552,4 +552,29 @@ fn format_declaration_excludes_file_keys_from_local_and_remote_ec_before_publica
     assert!(restored.apply_local(&delete).is_err());
     assert!(restored.get_metadata("/paper").unwrap().is_some());
     assert!(!restored.raft_publication_active().unwrap());
+
+    // A previously exported file image can arrive after this zone has both
+    // selected Raft for pathnames and committed a deletion.
+    assert!(matches!(
+        restored.apply(3, &delete).unwrap(),
+        CommandResult::Success
+    ));
+    assert!(restored.get_metadata("/paper").unwrap().is_none());
+    for cmd in &delayed {
+        assert!(matches!(
+            restored.apply_ec_with_lww(cmd, 0).unwrap(),
+            CommandResult::Success
+        ));
+    }
+    assert!(restored.get_metadata("/paper").unwrap().is_none());
+    let recovered_db = RedbStore::open_temporary().unwrap();
+    let mut recovered = FullStateMachine::new(&recovered_db).unwrap();
+    recovered
+        .restore_snapshot(&restored.snapshot().unwrap())
+        .unwrap();
+    assert!(recovered.get_metadata("/paper").unwrap().is_none());
+    assert_eq!(
+        recovered.get_metadata(units).unwrap(),
+        Some(b"metric".to_vec())
+    );
 }
