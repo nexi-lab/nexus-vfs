@@ -192,3 +192,115 @@ pub(super) fn reclaim_next_provisional(manager: &ZoneManager, zone: &str) -> Opt
         Some((stage, size))
     })
 }
+
+#[test]
+#[ignore = "measure retained file bodies and encoded snapshots across mounted overwrites"]
+fn cold_snapshot_footprint_after_overwrite_and_unlink() {
+    let w = Workspace::new();
+    let ctx = OperationContext::new("owner", "root", true, None, true);
+    let original = b"original protected bytes";
+    let next = b"new protected contents";
+    let protected = "/left/protected";
+    assert!(w.caller.write(protected, &ctx, original, 0).unwrap().hit);
+    let owner = w.new_owner();
+    w.track(owner, protected, next);
+    let node = w.manager.get_zone("documents").unwrap().consensus_node();
+    let measure = |phase| {
+        let live = w
+            .manager
+            .runtime_handle()
+            .block_on(node.read_linearizable(|state| state.snapshot().unwrap()))
+            .unwrap();
+        let db = nexus_raft::storage::RedbStore::open_temporary().unwrap();
+        let mut cold = FullStateMachine::new(&db).unwrap();
+        cold.restore_snapshot(&live).unwrap();
+        let view = cold.published_file_view().unwrap().unwrap();
+        let (published, provisional, pages) = view.objects_and_stages().unwrap();
+        println!("FILE_FOOTPRINT {phase} snapshot_bytes={} published={published} provisional={provisional} pages={pages}", live.len());
+        let history = view.journal_entries(&owner).unwrap();
+        let [change] = history.as_slice() else {
+            panic!("expected one tracked write")
+        };
+        for (image, expected) in [
+            (change.before.as_ref().unwrap(), original.as_slice()),
+            (change.after.as_ref().unwrap(), next.as_slice()),
+        ] {
+            let metadata = FileMetadata::decode(&image[..]).unwrap();
+            assert_eq!(
+                view.version_body(&metadata.content_id, image.imported.as_ref(), 0, None)
+                    .unwrap(),
+                expected
+            );
+        }
+        view.metadata("/archive/transient").unwrap()
+    };
+
+    assert!(measure("before").is_none());
+    let mut bytes = vec![0; 2 * 1024 * 1024];
+    for version in 1..=8 {
+        bytes.fill(version);
+        assert!(
+            w.observer
+                .write("/right/transient", &ctx, &bytes, 0)
+                .unwrap()
+                .hit
+        );
+        if version == 1 || version == 8 {
+            let image = measure(if version == 1 { "first" } else { "eighth" }).unwrap();
+            assert_eq!(
+                FileMetadata::decode(image.as_slice()).unwrap().size,
+                bytes.len() as i64
+            );
+            let read = w.caller.read("/left/transient", &ctx, 0, 0).unwrap();
+            assert_eq!(read.data.as_deref(), Some(bytes.as_slice()));
+        }
+    }
+    assert!(w.caller.unlink("/left/transient", &ctx, false).unwrap().hit);
+    assert!(measure("unlinked").is_none());
+    assert_eq!(
+        w.observer
+            .read("/right/protected", &ctx, 0, 0)
+            .unwrap()
+            .data
+            .as_deref(),
+        Some(next.as_slice())
+    );
+}
+
+#[test]
+fn unencodable_attributes_leave_no_file_stage_or_namespace_change() {
+    use kernel::abc::object_store::FilePublisher;
+    let w = Workspace::new();
+    let ctx = OperationContext::new("owner", "root", true, None, true);
+    let path = "/left/document";
+    let original = b"previous version";
+    assert!(w.caller.write(path, &ctx, original, 0).unwrap().hit);
+    let proposed = vec![5; PAGE + 1];
+    for (key, offset, modified, created) in [
+        ("/left/new", 0, Some(i64::MAX), None),
+        (path, 1, None, Some(i64::MAX)),
+    ] {
+        let attributes = kernel::meta_store::FileMetadata {
+            path: key.into(),
+            modified_at_ms: modified,
+            created_at_ms: created,
+            ..Default::default()
+        };
+        let Err(error) = w.files.replace(attributes, &proposed, offset) else {
+            panic!("unencodable file attributes were accepted")
+        };
+        assert!(error.to_string().contains("time"), "{error}");
+    }
+    let state = w.cold_image();
+    let view = state.published_file_view().unwrap().unwrap();
+    assert!(view.metadata("/archive/new").unwrap().is_none());
+    assert_eq!(
+        w.observer
+            .read("/right/document", &ctx, 0, 0)
+            .unwrap()
+            .data
+            .as_deref(),
+        Some(original.as_slice())
+    );
+    assert_eq!(counts(&state), (1, 0, 1));
+}
