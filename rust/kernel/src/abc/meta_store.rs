@@ -115,21 +115,7 @@ pub enum StatLookup {
     Missing,
 }
 
-/// Why a metadata operation could not observe the required revision locally.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MetadataVisibility {
-    /// The read deadline expired before the authority could supply a current view.
-    ReadBarrierTimeout,
-    ReplicaBehind {
-        required: u64,
-        applied: u64,
-    },
-    /// A covering commit index is optional when talking to an older authority.
-    CommittedNotVisible {
-        committed: Option<u64>,
-        applied: u64,
-    },
-}
+pub use contracts::metadata_visibility::MetadataVisibility;
 
 #[derive(Clone, Debug)]
 pub struct VisibilityError {
