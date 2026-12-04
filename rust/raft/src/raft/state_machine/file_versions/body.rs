@@ -178,3 +178,6 @@ impl FileView {
         Ok(data)
     }
 }
+
+#[cfg(test)]
+mod qualification;
