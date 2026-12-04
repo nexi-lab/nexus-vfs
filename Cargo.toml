@@ -214,3 +214,6 @@ opt-level = "z"
 
 [profile.release.package.kernel]
 opt-level = "s"
+
+[profile.release.package.transport]
+opt-level = "s"
