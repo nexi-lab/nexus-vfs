@@ -1,4 +1,4 @@
-//! An existing learner returns after the owner's delete has left the EC log.
+//! Metadata deletion and independent writes across an EC learner's absence.
 #![cfg(all(feature = "grpc", has_protos))]
 
 mod common;
@@ -23,7 +23,15 @@ fn create(zone: &ZoneHandle, path: &str) -> u64 {
         .expect("EC write returns its sequence")
 }
 
-async fn missed_delete(compact: bool) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    Incremental,
+    CompactedDelete,
+    RestartedWriter,
+}
+
+async fn missed_delete(recovery: Recovery) -> bool {
+    let compact = recovery == Recovery::CompactedDelete;
     std::env::set_var("NEXUS_EC_WAL_RETENTION", if compact { "2" } else { "128" });
     let founder = Node::new();
     let returning = Node::new();
@@ -33,13 +41,31 @@ async fn missed_delete(compact: bool) -> bool {
     join_as_learner(&learner, &returning, &founder, &returning.endpoint()).await;
 
     let deleted = "/ordinary/deleted-while-offline";
-    create(&zone, deleted);
+    let original_seq = create(&zone, deleted);
     eventually("learner to observe the original file", || {
         has_key(&learner, deleted)
     })
     .await;
-    stop(learner).await;
-
+    drop(zone);
+    let independent = "/ordinary/created-on-the-learner";
+    let owner = if recovery == Recovery::RestartedWriter {
+        eventually(
+            "the acknowledged original create to leave the WAL",
+            || async { consensus(&owner).ec_wal_bounds().unwrap().0 > original_seq },
+        )
+        .await;
+        stop(owner).await;
+        create(&learner.get_zone(ZONE).unwrap(), independent);
+        assert!(has_key(&learner, independent).await);
+        stop(learner).await;
+        let owner = restart_member(&founder, vec![]).await;
+        assert!(!has_key(&owner, independent).await);
+        owner
+    } else {
+        stop(learner).await;
+        owner
+    };
+    let zone = owner.get_zone(ZONE).unwrap();
     let delete_seq = tokio::task::block_in_place(|| zone.delete_metadata(deleted, Consistency::Ec))
         .expect("owner accepts the EC delete")
         .expect("EC delete returns its sequence");
@@ -69,6 +95,13 @@ async fn missed_delete(compact: bool) -> bool {
         },
     )
     .await;
+    if recovery == Recovery::RestartedWriter {
+        eventually(
+            "both original disks to retain the learner's independent write",
+            || async { has_key(&learner, independent).await && has_key(&owner, independent).await },
+        )
+        .await;
+    }
     let retained = has_key(&learner, deleted).await;
     drop(zone);
     stop(learner).await;
@@ -78,12 +111,12 @@ async fn missed_delete(compact: bool) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_returning_learner_observes_an_offline_delete_after_compaction() {
-    assert!(
-        !missed_delete(false).await,
-        "incremental replay retained the deleted file"
-    );
-    assert!(
-        !missed_delete(true).await,
-        "snapshot catch-up retained the deleted file"
+    let incremental = missed_delete(Recovery::Incremental).await;
+    let compacted_delete = missed_delete(Recovery::CompactedDelete).await;
+    let restarted_writer = missed_delete(Recovery::RestartedWriter).await;
+    assert_eq!(
+        (incremental, compacted_delete, restarted_writer),
+        (false, false, false),
+        "deleted file still visible after incremental, compacted-delete or restarted-writer recovery"
     );
 }
