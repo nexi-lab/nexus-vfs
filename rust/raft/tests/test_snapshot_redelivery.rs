@@ -176,12 +176,30 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     let fs = Kernel::new();
     let ctx = OperationContext::new("test", "root", true, None, true);
     let view = ZoneMetaStore::new_arc(learner.clone(), runtime.clone(), "/shared".into());
+    // This disk stays attached to the same live learner across snapshot install.
+    // Its bytes and its Raft-backed metadata are independently observable.
+    let disk = TempDir::new().unwrap();
+    let file = "/shared/ledger";
+    let stored = disk.path().join("ledger");
     fs.mount(
         "/shared",
-        MountOptions::new(&ctx, "memory").with_metastore(view.clone()),
+        MountOptions::new(&ctx, "path-local")
+            .with_backend(std::sync::Arc::new(
+                backends::storage::path_local::PathLocalBackend::new(disk.path(), true).unwrap(),
+            ))
+            .with_metastore(view.clone()),
     )
     .unwrap();
     let published = ZoneMetaStore::new(leader.clone(), runtime, "/shared".into());
+    let original_body = b"before snapshot";
+    let updated_body = b"disk image while learner is behind";
+    let final_body = b"written through recovered mount";
+    assert!(fs.write(file, &ctx, original_body, 0).unwrap().hit);
+    assert_eq!(std::fs::read(&stored).unwrap(), original_body);
+    let mut row = published.get(file).unwrap().unwrap();
+    assert_eq!(row.size, original_body.len() as u64);
+    assert_eq!(fs.try_stat(file, "root").unwrap().unwrap().size, row.size);
+
     let marker = "/shared/implicit/marker";
     let removed = "/shared/removed";
     let resized = "/shared/resized";
@@ -209,6 +227,10 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     // ── Starved: heartbeats only, while the leader compacts past it. ──
     link.set(STARVE);
     let behind = learner.applied_index();
+    std::fs::write(&stored, updated_body).unwrap();
+    row.size = updated_body.len() as u64;
+    row.mime_type = Some("application/x-snapshot-ledger".into());
+    published.put(file, row).unwrap();
     assert!(published.delete(removed).unwrap());
     put_size(resized, 27);
     put_size(marker, 41);
@@ -384,6 +406,23 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
         refused.committed_not_visible_total
     );
     assert_eq!(view.get(via_learner).unwrap().unwrap().size, 17);
+    assert_eq!(
+        view.get(file).unwrap().unwrap().mime_type.as_deref(),
+        Some("application/x-snapshot-ledger")
+    );
+    assert_eq!(
+        fs.try_stat(file, "root").unwrap().unwrap().size,
+        updated_body.len() as u64
+    );
+    assert_eq!(
+        fs.read(file, &ctx, 0, 0).unwrap().data.as_deref(),
+        Some(updated_body.as_slice())
+    );
+    let written = fs.write(file, &ctx, final_body, 0).unwrap();
+    assert!(written.hit);
+    assert_eq!(written.size, final_body.len() as u64);
+    assert_eq!(std::fs::read(&stored).unwrap(), final_body);
+    assert_eq!(published.get(file).unwrap().unwrap().size, written.size);
     write(&leader, "/after").await;
     eventually("the leader sees the learner replicating again", || {
         learner_progress(&leader, learner_id).is_some_and(|peer| {
