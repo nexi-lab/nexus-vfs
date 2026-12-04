@@ -154,6 +154,7 @@ fn inspect_manifest(
     Ok(ManifestInspection::Complete(actual.digest()))
 }
 
+#[cfg(test)]
 impl super::FileView {
     /// Inspect the heads and their imported object descriptors in one immutable snapshot.
     pub(crate) fn inspect_manifest(&self) -> Result<ManifestInspection> {

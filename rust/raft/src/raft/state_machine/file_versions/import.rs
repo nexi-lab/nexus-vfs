@@ -22,7 +22,7 @@ impl ImportPage {
 
 /// Keep the source wire image, including unknown fields. Only the observed
 /// backing-file timestamp can supersede the raw inode's modification time.
-pub fn imported_attributes(
+fn imported_attributes(
     source: &[u8],
     created: Option<i64>,
     modified: Option<i64>,

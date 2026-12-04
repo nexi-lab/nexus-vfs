@@ -17,12 +17,8 @@ mod activation;
 mod attributes;
 #[cfg(all(feature = "grpc", has_protos))]
 mod namespace;
-#[cfg(all(feature = "grpc", has_protos))]
-pub use activation::ImportManifest;
-#[cfg(all(feature = "grpc", has_protos))]
-pub(crate) use activation::ManifestInspection;
-#[cfg(all(feature = "grpc", has_protos))]
-pub use import::imported_attributes;
+#[cfg(all(test, feature = "grpc", has_protos))]
+pub(crate) use activation::ImportManifest;
 #[cfg(all(feature = "grpc", has_protos))]
 mod import;
 
@@ -638,6 +634,7 @@ pub(crate) struct FileView {
 }
 
 impl FileView {
+    #[cfg(test)]
     pub(crate) fn journal_entries(&self, owner: &journal::Id) -> Result<Vec<journal::Entry>> {
         let rows = self
             .txn
