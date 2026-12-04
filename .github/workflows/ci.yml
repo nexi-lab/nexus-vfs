@@ -446,14 +446,15 @@ jobs:
           for _ in $(seq 1 60); do
             if [ -s "$RUNNER_TEMP/zone-data/tls/node.pem" ] && [ -s "$RUNNER_TEMP/zone-data/tls/ca.pem" ] \
               && grep -Fq 'session-mint allow-list bound' zoned.log \
+              && grep -Fq 'VFS data plane ready' zoned.log \
               && node -e "require('net').connect(22127,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))" \
               && node -e "require('net').connect(22128,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"; then
-              echo "cluster credentials, listeners and authoritative auth store are ready"
+              echo "cluster credentials, listeners, auth store and VFS data plane are ready"
               exit 0
             fi
             sleep 1
           done
-          echo '::error::the founder cluster auth store was not ready'; cat zoned.log; exit 1
+          echo '::error::the founder cluster did not finish startup'; cat zoned.log; exit 1
 
       - name: Session-mint gate
         working-directory: clients/node
