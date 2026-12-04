@@ -256,3 +256,71 @@ fn a_peer_looks_up_an_unlisted_name_only_on_a_mounted_filesystem() {
         assert_eq!(backend.0.load(Ordering::Relaxed), 2 * expected);
     }
 }
+
+#[test]
+fn native_names_are_scoped_to_their_byte_host_in_peer_and_batch_reads() {
+    use kernel::kernel::ReadRequest;
+    use kernel::meta_store::{FileMetadata, DT_REG};
+    use kernel::vfs_router::MountEntry;
+
+    let kernel = Kernel::new();
+    kernel.set_self_address("local:2126");
+    let ctx = OperationContext::new("librarian", "root", true, None, true);
+    let dir = tempfile::tempdir().unwrap();
+    let body = b"only on the local disk";
+    std::fs::write(dir.path().join("ledger"), body).unwrap();
+    let backend = Arc::new(PathLocalBackend::new(dir.path(), false).unwrap());
+    let store = Arc::new(LocalMetaStore::in_memory().unwrap());
+    let router = kernel.vfs_router_arc();
+    router.add(
+        "/shelf",
+        "root",
+        MountEntry::new(Some(backend)).with_target_zone("library"),
+    );
+    router.install_metastore("/root/shelf", store.clone());
+    for (name, writer) in [
+        ("local", Some("local:2126")),
+        ("foreign", Some("other:2126")),
+        ("legacy", None),
+    ] {
+        let path = format!("/shelf/{name}");
+        let row = FileMetadata {
+            path: path.clone(),
+            content_id: Some("ledger".into()),
+            entry_type: DT_REG,
+            size: body.len() as u64,
+            last_writer_address: writer.map(str::to_owned),
+            ..Default::default()
+        };
+        store.put(&path, row.clone()).unwrap();
+        let global = kernel.read_local_path_content(&path, &ctx);
+        let scoped = kernel.read_local_zone_content("library", &format!("/{name}"));
+        if name == "foreign" {
+            assert!(global.is_err());
+            assert!(scoped.is_err());
+        } else {
+            assert_eq!(global.unwrap().unwrap(), body);
+            assert_eq!(scoped.unwrap(), body);
+        }
+        assert_eq!(store.get(&path).unwrap(), Some(row));
+    }
+
+    for names in [["local", "foreign"], ["foreign", "local"]] {
+        let requests = names.map(|name| ReadRequest {
+            path: format!("/shelf/{name}"),
+            offset: 0,
+            len: None,
+            timeout_ms: 0,
+        });
+        for (name, result) in names.into_iter().zip(kernel.sys_read(&requests, &ctx)) {
+            if name == "local" {
+                assert_eq!(result.unwrap().data.unwrap(), body);
+            } else {
+                assert!(
+                    result.is_err(),
+                    "a local path cannot satisfy a foreign read"
+                );
+            }
+        }
+    }
+}
