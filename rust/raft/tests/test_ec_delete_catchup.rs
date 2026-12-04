@@ -5,8 +5,10 @@ mod common;
 #[path = "common/zone_cluster.rs"]
 mod zone_cluster;
 
+use kernel::meta_store::{FileMetadata as MountedMetadata, MetaStore};
 use nexus_raft::prelude::{Command, CommandResult, StateMachine};
 use nexus_raft::transport::proto::nexus::core::FileMetadata;
+use nexus_raft::zone_meta_store::ZoneMetaStore;
 use nexus_raft::{Consistency, ZoneHandle};
 use prost::Message;
 use zone_cluster::{
@@ -131,14 +133,16 @@ async fn delayed_ec_snapshot_preserves_a_later_committed_delete() {
     join_as_learner(&learner, &follower, &founder, &follower.endpoint()).await;
 
     let path = "/ordinary/committed-file";
-    let zone = owner.get_zone(ZONE).unwrap();
-    let file = FileMetadata {
+    let mount = |manager: &nexus_raft::ZoneManager| {
+        ZoneMetaStore::new(consensus(manager), manager.runtime_handle(), "/".into())
+    };
+    let store = mount(&owner);
+    let file = MountedMetadata {
         path: path.into(),
         version: 1,
         ..Default::default()
     };
-    tokio::task::block_in_place(|| zone.set_metadata(path, file.encode_to_vec(), Consistency::Sc))
-        .unwrap();
+    tokio::task::block_in_place(|| store.put(path, file)).unwrap();
     eventually("strong file to reach the learner", || {
         has_key(&learner, path)
     })
@@ -154,17 +158,21 @@ async fn delayed_ec_snapshot_preserves_a_later_committed_delete() {
         .iter()
         .any(|cmd| matches!(cmd, Command::SetMetadata { key, .. } if key == marker)));
 
-    tokio::task::block_in_place(|| zone.delete_metadata(path, Consistency::Sc)).unwrap();
+    assert!(tokio::task::block_in_place(|| store.delete(path)).unwrap());
     eventually("committed absence on both nodes", || async {
         !has_key(&owner, path).await && !has_key(&learner, path).await
     })
     .await;
-    drop(zone);
+    drop(store);
     stop(learner).await;
     stop(owner).await;
     let owner = restart_member(&founder, vec![]).await;
+    zone_cluster::await_leader(&owner, founder.id).await;
+    let store = mount(&owner);
     assert!(
-        !has_key(&owner, path).await,
+        tokio::task::block_in_place(|| store.get(path))
+            .unwrap()
+            .is_none(),
         "cold Raft recovery preserves the deletion"
     );
 
@@ -178,10 +186,16 @@ async fn delayed_ec_snapshot_preserves_a_later_committed_delete() {
         assert!(!matches!(result, CommandResult::Error(_)), "{result:?}");
     }
     assert!(has_key(&owner, marker).await);
-    let after_delivery = has_key(&owner, path).await;
+    let after_delivery = tokio::task::block_in_place(|| store.get(path))
+        .unwrap()
+        .is_some();
+    drop(store);
     stop(owner).await;
     let reopened = restart_member(&founder, vec![]).await;
-    let after_restart = has_key(&reopened, path).await;
+    zone_cluster::await_leader(&reopened, founder.id).await;
+    let after_restart = tokio::task::block_in_place(|| mount(&reopened).get(path))
+        .unwrap()
+        .is_some();
     assert!(has_key(&reopened, marker).await);
     stop(reopened).await;
     assert_eq!(
