@@ -41,8 +41,26 @@ impl ObjectStore for DiskRead {
 
 #[test]
 fn replacing_a_mount_view_during_a_peer_read_keeps_the_new_store_clean() {
+    check_mount_replacement(false);
+}
+
+#[test]
+fn a_retired_disk_read_does_not_publish_into_the_remounted_namespace() {
+    check_mount_replacement(true);
+}
+
+fn check_mount_replacement(remount_disk: bool) {
     let kernel = Arc::new(Kernel::new());
     let ctx = OperationContext::new("librarian", "root", true, None, true);
+    let state = tempfile::tempdir().unwrap();
+    let database = state.path().join("metadata.redb");
+    let original = Arc::new(LocalMetaStore::open(&database).unwrap());
+    kernel
+        .mount(
+            "/",
+            MountOptions::new(&ctx, "memory").with_metastore(original.clone()),
+        )
+        .unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("ledger"), b"old contents").unwrap();
     let (read, waiting) = mpsc::channel();
@@ -53,7 +71,7 @@ fn replacing_a_mount_view_during_a_peer_read_keeps_the_new_store_clean() {
             read,
             resume: Mutex::new(Some(gate)),
         }))
-        .with_metastore(Arc::new(LocalMetaStore::in_memory().unwrap()));
+        .with_metastore(original.clone());
     kernel.mount("/shelf", options).unwrap();
 
     let slot = blob_fetcher::new_blob_fetcher_slot();
@@ -70,27 +88,66 @@ fn replacing_a_mount_view_during_a_peer_read_keeps_the_new_store_clean() {
             .block_on(reader.read(path))
     });
     waiting.recv_timeout(Duration::from_secs(10)).unwrap();
-    let router = kernel.vfs_router_arc();
-    let key = router.route(path, "root").unwrap().mount_point;
-    let replacement = Arc::new(LocalMetaStore::in_memory().unwrap());
-    router.install_metastore(&key, replacement.clone());
+    let replacement_disk = tempfile::tempdir().unwrap();
+    let next_bytes = b"contents on the replacement disk";
+    let (replacement, expected): (_, &[u8]) = if remount_disk {
+        assert!(kernel.unlink("/shelf", &ctx, false).unwrap().hit);
+        std::fs::write(replacement_disk.path().join("ledger"), next_bytes).unwrap();
+        let options = MountOptions::new(&ctx, "path-local")
+            .with_backend(Arc::new(
+                PathLocalBackend::new(replacement_disk.path(), false).unwrap(),
+            ))
+            .with_metastore(original.clone());
+        kernel.mount("/shelf", options).unwrap();
+        (original.clone(), next_bytes)
+    } else {
+        let router = kernel.vfs_router_arc();
+        let key = router.route(path, "root").unwrap().mount_point;
+        let replacement = Arc::new(LocalMetaStore::in_memory().unwrap());
+        router.install_metastore(&key, replacement.clone());
+        (replacement, b"old contents")
+    };
+    assert!(replacement.get(path).unwrap().is_none());
     resume.send(()).unwrap();
     assert_eq!(request.join().unwrap().unwrap(), b"old contents");
-    assert!(
-        replacement.get(path).unwrap().is_none(),
-        "the earlier read populated the replacement store"
-    );
+    let after_resume = replacement.get(path).unwrap().map(|row| row.size);
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    assert_eq!(
-        runtime.block_on(handler.read(path)).unwrap(),
-        b"old contents"
-    );
+    assert_eq!(runtime.block_on(handler.read(path)).unwrap(), expected);
     let fresh = replacement.get(path).unwrap().unwrap();
-    assert_eq!((fresh.size, fresh.content_id.as_deref()), (12, None));
+    assert_eq!(fresh.content_id, None);
+    let mounted_size = kernel.try_stat(path, "root").unwrap().unwrap().size;
+    if remount_disk {
+        *slot.write() = None;
+        drop(handler);
+        drop(kernel);
+        drop(replacement);
+        drop(original);
+        let reopened = LocalMetaStore::open(&database).unwrap();
+        assert_eq!(
+            (
+                after_resume,
+                fresh.size,
+                mounted_size,
+                reopened.get(path).unwrap().unwrap().size
+            ),
+            (
+                None,
+                expected.len() as u64,
+                expected.len() as u64,
+                expected.len() as u64
+            ),
+            "row after retired read, row after fresh read, mounted Stat, cold row"
+        );
+    } else {
+        assert_eq!(
+            (after_resume, fresh.size, mounted_size),
+            (None, expected.len() as u64, expected.len() as u64)
+        );
+    }
 }
 
 /// A failed metadata read must stop the routed request before disk discovery.
