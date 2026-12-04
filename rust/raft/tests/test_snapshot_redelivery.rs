@@ -169,7 +169,7 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     use kernel::kernel::convenience::{KernelConvenience, MountOptions};
     use kernel::kernel::{Kernel, KernelError, OperationContext};
     use kernel::meta_store::{
-        FileMetadata, MetaStore, MetaStoreError, MetadataVisibility, VisibilityError, DT_REG,
+        FileMetadata, MetaStoreError, MetadataVisibility, VisibilityError, DT_REG,
     };
     use nexus_raft::zone_meta_store::ZoneMetaStore;
     let runtime = tokio::runtime::Handle::current();
@@ -190,7 +190,7 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
             .with_metastore(view.clone()),
     )
     .unwrap();
-    let published = ZoneMetaStore::new(leader.clone(), runtime, "/shared".into());
+    let published = ZoneMetaStore::new_arc(leader.clone(), runtime, "/shared".into());
     let original_body = b"before snapshot";
     let updated_body = b"disk image while learner is behind";
     let final_body = b"written through recovered mount";
@@ -333,6 +333,27 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
         after_batch.replica_behind_total,
         refused.replica_behind_total + 1
     );
+    // An admitted WAL append returns the offset assigned by the leader while
+    // the originating learner still cannot read that offset.
+    use kernel::core::stream::wal::WalStreamCore;
+    let stream = "/transcript";
+    let leader_wal = WalStreamCore::new(published.clone(), stream.into());
+    let learner_wal = WalStreamCore::new(view.clone(), stream.into());
+    assert_eq!(leader_wal.write_sync(b"existing frame").unwrap(), 0);
+    let frame = b"one append from the learner";
+    let offset = learner_wal.write_sync(frame).unwrap();
+    assert_eq!(offset, 1);
+    assert_eq!(
+        leader_wal.read_at(offset).unwrap().as_deref(),
+        Some(frame.as_slice())
+    );
+    assert_eq!(leader_wal.tail(), 2);
+    assert_eq!(learner_wal.read_at(offset).unwrap(), None);
+    let after_append = learner.replication();
+    assert_eq!(
+        after_append.committed_not_visible_total,
+        after_batch.committed_not_visible_total + 1
+    );
     // A caller already waiting for the write is released by the catch-up,
     // whichever of snapshot install or entry apply brings it.
     let parked = tokio::spawn({
@@ -398,12 +419,17 @@ async fn a_learner_that_misses_its_catch_up_snapshot_converges_without_restart()
     assert_eq!(rows[5].as_ref().unwrap().size, 27);
     let healed = learner.replication();
     assert_eq!(
+        learner_wal.read_at(offset).unwrap().as_deref(),
+        Some(frame.as_slice())
+    );
+    assert_eq!(learner_wal.tail(), 2);
+    assert_eq!(
         healed.replica_behind_total,
         after_batch.replica_behind_total
     );
     assert_eq!(
         healed.committed_not_visible_total,
-        refused.committed_not_visible_total
+        after_append.committed_not_visible_total
     );
     assert_eq!(view.get(via_learner).unwrap().unwrap().size, 17);
     assert_eq!(
