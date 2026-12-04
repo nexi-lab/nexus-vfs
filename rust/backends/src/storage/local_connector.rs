@@ -153,8 +153,19 @@ impl ObjectStore for LocalConnectorBackend {
     fn read_content(
         &self,
         content_id: &str,
-        _ctx: &kernel::kernel::OperationContext,
+        ctx: &kernel::kernel::OperationContext,
     ) -> Result<Vec<u8>, StorageError> {
+        Ok(self
+            .read_content_range(content_id, ctx, contracts::FileRange::WHOLE)?
+            .bytes)
+    }
+
+    fn read_content_range(
+        &self,
+        content_id: &str,
+        _ctx: &kernel::kernel::OperationContext,
+        range: contracts::FileRange,
+    ) -> Result<kernel::abc::object_store::ContentRead, StorageError> {
         if content_id.is_empty() {
             return Err(StorageError::IOError(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -162,13 +173,7 @@ impl ObjectStore for LocalConnectorBackend {
             )));
         }
         let file_path = self.resolve_path(content_id)?;
-        fs::read(&file_path).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                StorageError::NotFound(content_id.to_string())
-            } else {
-                StorageError::IOError(e)
-            }
-        })
+        super::local_file::read_range(&file_path, content_id, range)
     }
 
     fn delete_content(&self, _content_id: &str) -> Result<(), StorageError> {

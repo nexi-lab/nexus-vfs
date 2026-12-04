@@ -24,8 +24,8 @@ use super::proto::nexus::raft::{
     MintSessionAgentResponse, NodeInfo as ProtoNodeInfo, PrepareReplicaControlReaderRequest,
     PrepareReplicaControlReaderResponse, ProposeRequest, ProposeResponse, QueryRequest,
     QueryResponse, RaftCommand, RaftQueryResponse, RaftResponse, ReadBlobRequest, ReadBlobResponse,
-    ReadZoneBlobRequest, ReadZoneFileRequest, ReadZoneFileResponse, RegisterForeignCaRequest,
-    RegisterForeignCaResponse, RemoveVoterRequest, RemoveVoterResponse,
+    ReadZoneBlobRequest, ReadZoneFileRangeRequest, ReadZoneFileRangeResponse,
+    RegisterForeignCaRequest, RegisterForeignCaResponse, RemoveVoterRequest, RemoveVoterResponse,
     RenewLocalNodeCertificateRequest, RenewLocalNodeCertificateResponse,
     RenewNodeCertificateRequest, RenewNodeCertificateResponse, RenewSessionAgentRequest,
     ReplicateEntriesRequest, ReplicateEntriesResponse, RevokeAgentCertRequest,
@@ -1058,20 +1058,13 @@ impl ZoneApiServiceImpl {
         Ok(())
     }
 
-    async fn fetch_content(
+    fn content_fetcher(
         &self,
-        zone_id: Option<&str>,
-        content_id: &str,
-    ) -> std::result::Result<Vec<u8>, String> {
-        let fetcher = self
-            .blob_fetcher_slot
+    ) -> std::result::Result<std::sync::Arc<dyn crate::blob_fetcher::BlobFetcher>, String> {
+        self.blob_fetcher_slot
             .as_ref()
             .and_then(|slot| slot.read().as_ref().cloned())
-            .ok_or_else(|| "blob fetcher not installed".to_string())?;
-        match zone_id {
-            Some(zone) => fetcher.read_in_zone(zone, content_id).await,
-            None => fetcher.read(content_id).await,
-        }
+            .ok_or_else(|| "blob fetcher not installed".to_string())
     }
 
     async fn blob_response(
@@ -1079,7 +1072,12 @@ impl ZoneApiServiceImpl {
         zone_id: Option<&str>,
         content_id: &str,
     ) -> Response<ReadBlobResponse> {
-        Response::new(match self.fetch_content(zone_id, content_id).await {
+        let result = match (self.content_fetcher(), zone_id) {
+            (Ok(fetcher), Some(zone)) => fetcher.read_in_zone(zone, content_id).await,
+            (Ok(fetcher), None) => fetcher.read(content_id).await,
+            (Err(error), _) => Err(error),
+        };
+        Response::new(match result {
             Ok(content) => ReadBlobResponse {
                 content,
                 error: String::new(),
@@ -1992,19 +1990,32 @@ impl ZoneApiService for ZoneApiServiceImpl {
             .await)
     }
 
-    async fn read_zone_file(
+    async fn read_zone_file_range(
         &self,
-        request: Request<ReadZoneFileRequest>,
-    ) -> std::result::Result<Response<ReadZoneFileResponse>, Status> {
+        request: Request<ReadZoneFileRangeRequest>,
+    ) -> std::result::Result<Response<ReadZoneFileRangeResponse>, Status> {
         self.require_content_zone(&request, &request.get_ref().zone_id)?;
         let file = request.into_inner();
         contracts::validate_zone_path(&file.path)
             .map_err(|_| Status::invalid_argument("invalid zone file path"))?;
+        let limit = contracts::MAX_GRPC_MESSAGE_BYTES;
+        let range = contracts::FileRange {
+            offset: file.offset,
+            length: Some(file.length.unwrap_or(u64::MAX).min(limit as u64)),
+        };
         let content = self
-            .fetch_content(Some(&file.zone_id), &file.path)
+            .content_fetcher()
+            .map_err(Status::unavailable)?
+            .read_file_range(&file.zone_id, &file.path, range)
             .await
             .map_err(Status::unavailable)?;
-        Ok(Response::new(ReadZoneFileResponse { content }))
+        let reply = ReadZoneFileRangeResponse { content };
+        if prost::Message::encoded_len(&reply) > limit {
+            return Err(Status::out_of_range(
+                "file range exceeds the response size limit",
+            ));
+        }
+        Ok(Response::new(reply))
     }
 
     /// Sign an agent identity cert on the CA holder (founder) for a remote

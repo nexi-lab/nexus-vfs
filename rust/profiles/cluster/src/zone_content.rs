@@ -76,7 +76,28 @@ impl BlobFetcher for ZoneContentBlobFetcher {
         self.cluster.read(content_id).await
     }
 
-    async fn read_in_zone(&self, zone_id: &str, content_id: &str) -> Result<Vec<u8>, String> {
+    async fn read_in_zone(&self, zone: &str, content: &str) -> Result<Vec<u8>, String> {
+        self.read_bound(zone, content, None).await
+    }
+
+    async fn read_file_range(
+        &self,
+        zone: &str,
+        path: &str,
+        range: contracts::FileRange,
+    ) -> Result<Vec<u8>, String> {
+        contracts::validate_zone_path(path).map_err(|_| UNAVAILABLE)?;
+        self.read_bound(zone, path, Some(range)).await
+    }
+}
+
+impl ZoneContentBlobFetcher {
+    async fn read_bound(
+        &self,
+        zone_id: &str,
+        content_id: &str,
+        range: Option<contracts::FileRange>,
+    ) -> Result<Vec<u8>, String> {
         let binding = self
             .zones
             .read()
@@ -90,6 +111,9 @@ impl BlobFetcher for ZoneContentBlobFetcher {
             if let Some(read) =
                 ColdSegmentAddress::parse_read(&zone_id, &content_id).map_err(|_| UNAVAILABLE)?
             {
+                if range.is_some() {
+                    return Err(UNAVAILABLE);
+                }
                 let segment = &read.address;
                 if let Some(records) = binding.metadata.as_guarded_records() {
                     records
@@ -125,7 +149,8 @@ impl BlobFetcher for ZoneContentBlobFetcher {
                     .filter(|metadata| metadata.entry_type == DT_REG)
                     .ok_or(UNAVAILABLE)?;
                 let hash = metadata.content_id.ok_or(UNAVAILABLE)?;
-                binding.objects.read_file(&hash).map_err(|_| UNAVAILABLE)
+                let bytes = binding.objects.read_file(&hash).map_err(|_| UNAVAILABLE)?;
+                Ok(range.unwrap_or(contracts::FileRange::WHOLE).select(bytes))
             } else {
                 binding
                     .objects

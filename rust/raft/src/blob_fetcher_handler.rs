@@ -59,6 +59,20 @@ impl KernelBlobFetcher {
 
 #[tonic::async_trait]
 impl BlobFetcher for KernelBlobFetcher {
+    async fn read_file_range(
+        &self,
+        zone_id: &str,
+        path: &str,
+        range: contracts::FileRange,
+    ) -> Result<Vec<u8>, String> {
+        let kernel = Arc::clone(&self.kernel);
+        let zone = zone_id.to_owned();
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || kernel.read_local_zone_file_range(&zone, &path, range))
+            .await
+            .map_err(|error| format!("zone file worker: {error}"))?
+    }
+
     async fn read_in_zone(&self, zone_id: &str, content_id: &str) -> Result<Vec<u8>, String> {
         let kernel = Arc::clone(&self.kernel);
         let zone = zone_id.to_owned();

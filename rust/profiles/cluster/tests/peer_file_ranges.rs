@@ -75,6 +75,7 @@ fn one_byte_of_a_remote_file_can_be_read_across_the_message_size_limit() {
         let filename = format!("book-{size}");
         let path = format!("/{filename}");
         let mut file = File::create(disk.join(&filename)).unwrap();
+        file.write_all(b"ABC").unwrap();
         file.seek(SeekFrom::Start(size - 1)).unwrap();
         file.write_all(b"Z").unwrap();
         drop(file);
@@ -93,7 +94,7 @@ fn one_byte_of_a_remote_file_can_be_read_across_the_message_size_limit() {
             )
             .unwrap();
         let requests = [ReadRequest {
-            path,
+            path: path.clone(),
             offset: size - 1,
             len: Some(1),
             timeout_ms: 0,
@@ -111,6 +112,28 @@ fn one_byte_of_a_remote_file_can_be_read_across_the_message_size_limit() {
                 Some(b"Z".as_slice()),
                 "{site}: {size}"
             );
+            let ranges = [
+                (1, Some(2), b"BC".as_slice()),
+                (2, Some(0), b"".as_slice()),
+                (size - 1, None, b"Z".as_slice()),
+                (size, Some(u64::MAX), b"".as_slice()),
+                (u64::MAX, None, b"".as_slice()),
+            ];
+            let batch = ranges.map(|(offset, len, _)| ReadRequest {
+                path: path.clone(),
+                offset,
+                len,
+                timeout_ms: 0,
+            });
+            for (item, (offset, len, expected)) in
+                kernel.sys_read(&batch, &ctx).into_iter().zip(ranges)
+            {
+                assert_eq!(
+                    item.unwrap().data.as_deref(),
+                    Some(expected),
+                    "{site}, size={size}, offset={offset}, len={len:?}"
+                );
+            }
         }
     }
 }

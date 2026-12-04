@@ -25,13 +25,13 @@ use nexus_plugin_abi::grpc::{
 };
 use nexus_plugin_abi::{
     signing::{PUBKEY_LENGTH, SIGNATURE_FILE_SUFFIX, SIGNATURE_LENGTH},
-    DriverCreateFn, DriverDeleteFileFn, DriverDestroyFn, DriverReadFn, DriverReaddirFn,
-    DriverRmdirFn, DriverStatFn, DriverWriteFn, KernelHandle, NexusFreeFn,
+    DriverCreateFn, DriverDeleteFileFn, DriverDestroyFn, DriverReadFn, DriverReadRangeFn,
+    DriverReaddirFn, DriverRmdirFn, DriverStatFn, DriverWriteFn, KernelHandle, NexusFreeFn,
     NexusPluginDispatchContext, PluginGrpcServicesFn, PluginKind, PluginResult, ServiceCreateFn,
     ServiceDestroyFn, ServiceDispatchFn, ServiceDispatchV2Fn, PLUGIN_API_VERSION,
 };
 
-use crate::abc::object_store::{BackendStat, ObjectStore, StorageError, WriteResult};
+use crate::abc::object_store::{BackendStat, ContentRead, ObjectStore, StorageError, WriteResult};
 
 // ── Trusted plugin signing keys ─────────────────────────────────────
 //
@@ -615,6 +615,7 @@ pub(crate) struct DylibObjectStore {
     drv_name: String,
     handle: *mut c_void,
     read_fn: DriverReadFn,
+    read_range_fn: Option<DriverReadRangeFn>,
     write_fn: DriverWriteFn,
     /// `nexus_driver_readdir` symbol.  `<Self as ObjectStore>::list_dir`
     /// delegates here so the kernel's `sys_readdir` surfaces
@@ -744,8 +745,19 @@ impl ObjectStore for DylibObjectStore {
     fn read_content(
         &self,
         content_id: &str,
-        _ctx: &crate::kernel::OperationContext,
+        ctx: &crate::kernel::OperationContext,
     ) -> Result<Vec<u8>, StorageError> {
+        Ok(self
+            .read_content_range(content_id, ctx, contracts::FileRange::WHOLE)?
+            .bytes)
+    }
+
+    fn read_content_range(
+        &self,
+        content_id: &str,
+        _ctx: &crate::kernel::OperationContext,
+        range: contracts::FileRange,
+    ) -> Result<ContentRead, StorageError> {
         let path_c = CString::new(content_id).map_err(|_| {
             StorageError::IOError(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -755,14 +767,45 @@ impl ObjectStore for DylibObjectStore {
         let mut out_buf: *mut u8 = std::ptr::null_mut();
         let mut out_len: usize = 0;
 
-        let rc =
-            unsafe { (self.read_fn)(self.handle, path_c.as_ptr(), &mut out_buf, &mut out_len) };
+        let mut size = 0;
+        let native = self
+            .read_range_fn
+            .filter(|_| range != contracts::FileRange::WHOLE);
+        // Both functions allocate through this instance's plugin allocator.
+        let rc = unsafe {
+            match native {
+                Some(read) => read(
+                    self.handle,
+                    path_c.as_ptr(),
+                    range.offset,
+                    range.length.unwrap_or(u64::MAX),
+                    &mut out_buf,
+                    &mut out_len,
+                    &mut size,
+                ),
+                None => (self.read_fn)(self.handle, path_c.as_ptr(), &mut out_buf, &mut out_len),
+            }
+        };
 
         match rc {
             0 => {
-                // Plugin-allocated — copy out, free on the plugin's allocator.
-                let data = unsafe { take_plugin_buf(out_buf, out_len, self.free_fn) };
-                Ok(data)
+                let span = range.within(size);
+                if (out_buf.is_null() && out_len != 0)
+                    || (native.is_some() && out_len as u64 > span.end - span.start)
+                {
+                    if !out_buf.is_null() && out_len != 0 {
+                        unsafe { (self.free_fn)(out_buf, out_len) };
+                    }
+                    return Err(StorageError::IOError(std::io::Error::other(
+                        "invalid driver read result",
+                    )));
+                }
+                let bytes = unsafe { take_plugin_buf(out_buf, out_len, self.free_fn) };
+                if native.is_some() {
+                    Ok(ContentRead { bytes, size })
+                } else {
+                    Ok(ContentRead::from_bytes(bytes, range))
+                }
             }
             rc if rc == PluginResult::NotFound as i32 => {
                 Err(StorageError::NotFound(content_id.to_string()))
@@ -1188,6 +1231,13 @@ impl PluginLoader {
                 .ok()
                 .map(|sym| *sym)
         };
+        let read_range_fn = unsafe {
+            plugin
+                ._lib
+                .get::<DriverReadRangeFn>(nexus_plugin_abi::symbols::DRIVER_READ_RANGE.as_bytes())
+                .ok()
+                .map(|symbol| *symbol)
+        };
         let stat_fn: Option<DriverStatFn> = unsafe {
             plugin
                 ._lib
@@ -1218,6 +1268,7 @@ impl PluginLoader {
             drv_name: name.to_string(),
             handle,
             read_fn,
+            read_range_fn,
             write_fn,
             readdir_fn,
             delete_file_fn,
@@ -1828,6 +1879,7 @@ mod tests {
             // destroy_fn(null) which is a no-op stub.
             handle: std::ptr::null_mut(),
             read_fn: stub_read_noop,
+            read_range_fn: None,
             write_fn: stub_write_noop,
             readdir_fn: stub_readdir_noop,
             delete_file_fn: None,

@@ -163,7 +163,7 @@ service ZoneApiService {
   rpc ReadZoneBlob(ReadZoneBlobRequest) returns (ReadBlobResponse);
 
   // Read one regular file at its complete absolute path within the named zone.
-  rpc ReadZoneFile(ReadZoneFileRequest) returns (ReadZoneFileResponse);
+  rpc ReadZoneFileRange(ReadZoneFileRangeRequest) returns (ReadZoneFileRangeResponse);
 
   // MintAgent signs an agent identity cert (`nexus://agent/{subject_id}`) on the
   // CA holder (founder) for a caller on any cluster node — so an agent on a
@@ -1085,12 +1085,14 @@ message ReadZoneBlobRequest {
   string content_id = 2;
 }
 
-message ReadZoneFileRequest {
+message ReadZoneFileRangeRequest {
   string zone_id = 1;
   string path = 2;
+  uint64 offset = 3;
+  optional uint64 length = 4;
 }
 
-message ReadZoneFileResponse {
+message ReadZoneFileRangeResponse {
   bytes content = 1;
 }
 

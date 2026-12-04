@@ -439,6 +439,8 @@ pub mod symbols {
     pub const DRIVER_CREATE: &str = "nexus_driver_create";
     /// `fn(drv, path, out_buf, out_len) -> i32`
     pub const DRIVER_READ: &str = "nexus_driver_read";
+    /// Optional byte-range read, returning the size of the opened file.
+    pub const DRIVER_READ_RANGE: &str = "nexus_driver_read_range";
     /// `fn(drv, path, data, data_len) -> i32`
     pub const DRIVER_WRITE: &str = "nexus_driver_write";
     /// `fn(drv, path, out_buf, out_len) -> i32`
@@ -613,6 +615,19 @@ pub type DriverReadFn = unsafe extern "C" fn(
     path: *const c_char,
     out_buf: *mut *mut u8,
     out_len: *mut usize,
+) -> i32;
+
+/// Optional regular-file read. Return at most `limit` bytes starting at
+/// `offset` and the logical size observed on that same open. EOF is a
+/// successful empty read. Buffers follow the `nexus_driver_read` ownership rules.
+pub type DriverReadRangeFn = unsafe extern "C" fn(
+    drv: *mut c_void,
+    path: *const c_char,
+    offset: u64,
+    limit: u64,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+    out_size: *mut u64,
 ) -> i32;
 
 /// Type of the `nexus_driver_write` symbol.
@@ -829,6 +844,7 @@ macro_rules! declare_driver_plugin {
         $(, delete_file: $delete_file:expr)?
         $(, rmdir: $rmdir:expr)?
         $(, stat: $stat:expr)?
+        $(, read_range: $read_range:expr)?
         $(,)?
     }) => {
         #[no_mangle]
@@ -892,6 +908,36 @@ macro_rules! declare_driver_plugin {
                 Err(code) => code,
             }
         }
+
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn nexus_driver_read_range(
+                drv: *mut std::os::raw::c_void,
+                path: *const std::ffi::c_char,
+                offset: u64,
+                limit: u64,
+                out_buf: *mut *mut u8,
+                out_len: *mut usize,
+                out_size: *mut u64,
+            ) -> i32 {
+                let drv = &*(drv as *const $ty);
+                let path = match std::ffi::CStr::from_ptr(path).to_str() {
+                    Ok(s) => s,
+                    Err(_) => return $crate::PluginResult::InvalidArgument as i32,
+                };
+                let read_fn: fn(&$ty, &str, u64, u64) -> Result<(Vec<u8>, u64), i32> = $read_range;
+                match read_fn(drv, path, offset, limit) {
+                    Ok((bytes, size)) => {
+                        let bytes = bytes.into_boxed_slice();
+                        *out_size = size;
+                        *out_len = bytes.len();
+                        *out_buf = Box::into_raw(bytes) as *mut u8;
+                        0
+                    }
+                    Err(code) => code,
+                }
+            }
+        )?
 
         #[no_mangle]
         pub unsafe extern "C" fn nexus_driver_write(

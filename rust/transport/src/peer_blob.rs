@@ -25,7 +25,7 @@ use tokio::sync::Semaphore;
 
 use nexus_raft::transport::proto::nexus::raft::{
     zone_api_service_client::ZoneApiServiceClient, ReadBlobRequest, ReadZoneBlobRequest,
-    ReadZoneFileRequest,
+    ReadZoneFileRangeRequest,
 };
 
 /// Default per-peer permit count — caps outstanding RPCs per peer so one
@@ -44,7 +44,7 @@ use crate::peer_channels::{PeerChannels, TlsPolicy};
 enum ContentScope<'a> {
     Cluster,
     ZoneObject(&'a str),
-    ZoneFile(&'a str),
+    ZoneFile(&'a str, contracts::FileRange),
 }
 
 /// Shared peer-RPC client. Construct once per kernel, clone the `Arc` into
@@ -147,7 +147,7 @@ impl PeerBlobClient {
         scope: ContentScope<'_>,
         content_id: &str,
     ) -> Result<Vec<u8>, String> {
-        if let ContentScope::ZoneObject(zone_id) | ContentScope::ZoneFile(zone_id) = scope {
+        if let ContentScope::ZoneObject(zone_id) | ContentScope::ZoneFile(zone_id, _) = scope {
             contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, zone_id)
                 .map_err(|error| error.to_string())?;
         }
@@ -176,17 +176,29 @@ impl PeerBlobClient {
             .max_decoding_message_size(contracts::MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(contracts::MAX_GRPC_MESSAGE_BYTES);
         let (method, response) = match scope {
-            ContentScope::ZoneFile(zone_id) => {
-                let mut request = tonic::Request::new(ReadZoneFileRequest {
+            ContentScope::ZoneFile(zone_id, range) => {
+                let mut request = tonic::Request::new(ReadZoneFileRangeRequest {
                     zone_id: zone_id.to_owned(),
                     path: content_id.to_owned(),
+                    offset: range.offset,
+                    length: range.length,
                 });
                 request.set_timeout(self.timeout);
-                return client
-                    .read_zone_file(request)
+                let bytes = client
+                    .read_zone_file_range(request)
                     .await
-                    .map(|reply| reply.into_inner().content)
-                    .map_err(|error| format!("ReadZoneFile {address}: {error}"));
+                    .map_err(|error| format!("ReadZoneFileRange {address}: {error}"))?
+                    .into_inner()
+                    .content;
+                if range
+                    .length
+                    .is_some_and(|length| bytes.len() as u64 > length)
+                {
+                    return Err(format!(
+                        "ReadZoneFileRange {address}: reply exceeds requested length"
+                    ));
+                }
+                return Ok(bytes);
             }
             ContentScope::ZoneObject(zone_id) => {
                 let mut request = tonic::Request::new(ReadZoneBlobRequest {
@@ -282,8 +294,9 @@ impl kernel::hal::peer::PeerBlobClient for PeerBlobClient {
         addr: &str,
         zone: &str,
         path: &str,
+        range: contracts::FileRange,
     ) -> kernel::hal::peer::PeerBlobResult<Vec<u8>> {
-        self.fetch_scoped(addr, ContentScope::ZoneFile(zone), path)
+        self.fetch_scoped(addr, ContentScope::ZoneFile(zone, range), path)
     }
 
     fn install_tls(&self, ca_pem: &[u8], cert_pem: Option<&[u8]>, key_pem: Option<&[u8]>) {
