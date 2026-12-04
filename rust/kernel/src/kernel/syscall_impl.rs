@@ -134,21 +134,23 @@ fn materialize_reference_directory(
 /// Kept file-private; callers only see the final `Vec<Result<…>>`.
 /// `entry` is `None` when the metastore has no record yet; Phase B
 /// falls back to `sys_read_single` which retries the backend directly.
-///
-/// Fields are consumed by Task 4 coalescing; allow dead_code until then.
-#[allow(dead_code)]
 struct ResolvedRead {
     mount: ReadMount,
     entry: Option<FileMetadata>,
 }
 
-type ReadGroup = (String, String, usize, usize);
+type ReadGroup<'a> = (String, &'a str, Option<&'a str>, usize, usize);
 
 impl ResolvedRead {
-    fn group_key(&self, content_id: &str) -> ReadGroup {
+    fn group_key<'a>(&self, path: &'a str, content_id: &'a str) -> ReadGroup<'a> {
+        // A native object ID is a name on the serving host. Different visible
+        // paths may name different writers even in the same mount.
+        let host_relative = self.mount.view.is_none()
+            && super::peer_content::uses_host_relative_content(&self.mount.route);
         (
             self.mount.route.mount_point.clone(),
-            content_id.to_string(),
+            content_id,
+            host_relative.then_some(path),
             self.mount
                 .route
                 .metastore
@@ -586,6 +588,11 @@ impl Kernel {
                 }
                 Err(e) => return Err(e),
             }
+        }
+
+        if mount.view.is_none() && self.needs_recorded_byte_host(route, &entry) {
+            let address = super::StreamAddress::from_route(path, &ctx.zone_id, Some(route));
+            return self.try_remote_fetch(path, &address, &entry);
         }
 
         // A metadata-only discovery has no locally addressable object.
@@ -3544,12 +3551,12 @@ impl Kernel {
                     reject.push(i);
                     continue;
                 }
-                let cid = meta.content_id.clone().unwrap_or_default();
+                let cid = meta.content_id.as_deref().unwrap_or_default();
                 let blob_size = meta.size as usize;
                 if cid.is_empty() {
                     declared = declared.saturating_add(blob_size);
                 } else {
-                    let key = r.group_key(&cid);
+                    let key = r.group_key(&reqs[i].path, cid);
                     let prev = sizes.entry(key).or_insert(0);
                     if blob_size > *prev {
                         declared = declared.saturating_add(blob_size - *prev);
@@ -3598,7 +3605,10 @@ impl Kernel {
             {
                 singletons.push(i);
             } else {
-                groups.entry(r.group_key(cid)).or_default().push(i);
+                groups
+                    .entry(r.group_key(&reqs[i].path, cid))
+                    .or_default()
+                    .push(i);
             }
         }
 
@@ -3637,13 +3647,10 @@ impl Kernel {
                                 .expect("resolved set in Phase A")
                                 .mount;
                             let shared = self.sys_read_content_only(&req.path, ctx, lead_route);
-                            let lead_cid = shared.as_ref().ok().and_then(|r| r.content_id.clone());
                             for &i in indices.iter() {
-                                let consumer_route = resolved
-                                    .get(i)
-                                    .and_then(|o| o.as_ref())
-                                    .map(|r| &r.mount)
-                                    .expect("resolved set in Phase A");
+                                let consumer =
+                                    resolved[i].as_ref().expect("resolved set in Phase A");
+                                let consumer_route = &consumer.mount;
                                 // A path may have been enrolled since Phase A.
                                 // Recheck its own policy before sharing any bytes,
                                 // even when an ordinary path leads the group.
@@ -3664,10 +3671,18 @@ impl Kernel {
                                         continue;
                                     }
                                 };
-                                let consumer_cid =
-                                    fresh_meta.as_ref().and_then(|m| m.content_id.as_deref());
-                                let bytes_match = match (&lead_cid, consumer_cid) {
-                                    (Some(l), Some(c)) => l == c,
+                                let bytes_match = match (&shared, &fresh_meta) {
+                                    (Ok(read), Some(meta))
+                                        if read.content_id.is_some()
+                                            && read.content_id == meta.content_id =>
+                                    {
+                                        // For another offset of the same path, preserve the
+                                        // generation and writer of the observed read.
+                                        req.path != reqs[i].path
+                                            || (consumer.entry.as_ref() == Some(meta)
+                                                && read.gen == meta.gen
+                                                && read.entry_type == meta.entry_type)
+                                    }
                                     _ => false,
                                 };
                                 if bytes_match {

@@ -17,6 +17,10 @@ fn exposes_native_names(route: &RouteResult) -> bool {
             .is_some_and(|backend| backend.file_publisher().is_none())
 }
 
+pub(super) fn uses_host_relative_content(route: &RouteResult) -> bool {
+    exposes_native_names(route) || (route.backend.is_none() && route.target_zone_id.is_some())
+}
+
 /// A published version binds the directory row and its bytes to one quorum read.
 fn published_file(route: &RouteResult, path: &str) -> Result<Option<Vec<u8>>, String> {
     let Some(view) = super::file_mount::open_read_view(route).map_err(|error| error.to_string())?
@@ -39,6 +43,20 @@ fn published_file(route: &RouteResult, path: &str) -> Result<Option<Vec<u8>>, St
 }
 
 impl Kernel {
+    /// A path in a native filesystem identifies bytes only on its recorded host.
+    pub(super) fn needs_recorded_byte_host(
+        &self,
+        route: &RouteResult,
+        row: &crate::meta_store::FileMetadata,
+    ) -> bool {
+        row.entry_type == DT_REG
+            && uses_host_relative_content(route)
+            && !super::syscall_impl::has_local_content_origin(
+                row,
+                self.self_address.read().as_deref(),
+            )
+    }
+
     /// Resolve a global peer request against one local mount. A metadata
     /// failure is returned to the peer before trying another content source.
     pub fn read_local_path_content(
@@ -62,6 +80,12 @@ impl Kernel {
             .map_err(|error| error.to_string())?
             .flatten();
 
+        if row
+            .as_ref()
+            .is_some_and(|row| self.needs_recorded_byte_host(&route, row))
+        {
+            return Err(UNAVAILABLE.into());
+        }
         if row.is_none() && !exposes_native_names(&route) {
             return Ok(None);
         }
@@ -138,6 +162,13 @@ impl Kernel {
         }
         let store = route.metastore.as_ref().ok_or(UNAVAILABLE)?;
         let metadata = store.get(&visible).map_err(|_| UNAVAILABLE)?;
+        if segment.is_none()
+            && metadata
+                .as_ref()
+                .is_some_and(|row| self.needs_recorded_byte_host(&route, row))
+        {
+            return Err(UNAVAILABLE.into());
+        }
         let ctx = OperationContext::new("system", zone, true, None, true);
 
         let mut local_origin = metadata

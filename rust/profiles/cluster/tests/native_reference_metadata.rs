@@ -410,7 +410,7 @@ async fn inspect_cold_mount_authority_across_an_external_disk_swap() {
 async fn a_peer_with_a_local_namesake_keeps_the_origin_of_a_confirmed_file() {
     let origin = DiskHost::new();
     let peer = DiskHost::new();
-    let _origin_daemon = origin.boot().await;
+    let origin_daemon = origin.boot().await;
     let origin_addr = format!("127.0.0.1:{}", origin.port);
     let mut peer_daemon = peer.boot_with_peer(Some(&origin_addr)).await;
     peer_daemon
@@ -444,7 +444,7 @@ async fn a_peer_with_a_local_namesake_keeps_the_origin_of_a_confirmed_file() {
     })
     .await
     .expect("peer observed the original writer through replicated metadata");
-    let before = reader.read_file(path, "").await;
+    assert_eq!(reader.read_file(path, "").await.unwrap(), body);
     std::fs::write(peer.disk.join("ledger"), unrelated).unwrap();
     let row = rpc
         .stat(StatRequest {
@@ -455,14 +455,39 @@ async fn a_peer_with_a_local_namesake_keeps_the_origin_of_a_confirmed_file() {
         .unwrap()
         .into_inner();
     let after = reader.read_file(path, "").await;
-    eprintln!(
-        "peer before={before:?}, after={after:?}, native_bytes={}, stat_size={}, writer={}",
-        unrelated.len(),
-        row.size,
-        row.last_writer_address
-    );
     assert!(row.found && !row.is_error);
     assert_eq!(row.last_writer_address, origin_addr);
     assert_eq!(row.size, body.len() as i64);
     assert_eq!(after.expect("read confirmed file"), body);
+    use kernel::kernel::vfs_proto::{BatchReadItemRequest, BatchReadRequest};
+    let batch = rpc
+        .batch_read(BatchReadRequest {
+            items: vec![
+                BatchReadItemRequest {
+                    path: path.into(),
+                    offset: 1,
+                    length: Some(4),
+                },
+                BatchReadItemRequest {
+                    path: path.into(),
+                    offset: 7,
+                    length: Some(4),
+                },
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .results;
+    assert_eq!(batch.len(), 2);
+    assert!(!batch[0].is_error && !batch[1].is_error);
+    assert_eq!(batch[0].content, body[1..5]);
+    assert_eq!(batch[1].content, body[7..11]);
+    drop(origin_daemon);
+    assert!(
+        reader.read_file(path, "").await.is_err(),
+        "an offline byte host must not expose the namesake"
+    );
+    assert_eq!(std::fs::read(peer.disk.join("ledger")).unwrap(), unrelated);
 }
