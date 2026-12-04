@@ -237,6 +237,7 @@ fn preparing_members_preserves_native_reads_until_publication() {
 
 mod learner_snapshot;
 mod namespace;
+mod native_retirement;
 mod reclamation;
 mod rename;
 mod workspace;
