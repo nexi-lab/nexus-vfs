@@ -1,13 +1,12 @@
 use super::workspace::Workspace;
 use super::*;
-use crate::raft::StateMachine;
-use crate::storage::RedbStore;
 use kernel::meta_store::FileMetadata;
+use nexus_raft::raft::StateMachine;
 use prost::Message;
 
 #[test]
 fn mounted_rename_preserves_both_tracked_paths_and_the_replaced_body() {
-    use crate::transport::proto::nexus::core::FileMetadata as WireMetadata;
+    use nexus_raft::transport::proto::nexus::core::FileMetadata as WireMetadata;
     let workspace = Workspace::new();
     let ctx = OperationContext::new("owner", "root", true, None, true);
     let owner = workspace.new_owner();
@@ -21,7 +20,7 @@ fn mounted_rename_preserves_both_tracked_paths_and_the_replaced_body() {
         .map(|s| s.content_id);
     let dest = workspace.observer.read("/right/to", &ctx, 0, 0).unwrap();
     let restored = workspace.cold_image();
-    let view = restored.selected_file_view().unwrap().unwrap();
+    let view = restored.published_file_view().unwrap().unwrap();
     let history = view.journal_entries(&owner).unwrap();
     assert!(
         moved
@@ -106,7 +105,7 @@ fn directory_move_records_every_affected_path_and_releases_them_together() {
         }
     }
     let restored = w.cold_image();
-    let view = restored.selected_file_view().unwrap().unwrap();
+    let view = restored.published_file_view().unwrap().unwrap();
     let entries = view.journal_entries(&owner).unwrap();
     assert_eq!(
         entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
@@ -202,118 +201,11 @@ fn refused_rename_preserves_original_bytes_and_both_transaction_histories() {
         .sys_rename("/left/first", "/left/second", &ctx)
         .is_err());
     let cold = w.cold_image();
-    let v = cold.selected_file_view().unwrap().unwrap();
+    let v = cold.published_file_view().unwrap().unwrap();
     assert!(v.metadata("/archive/first").unwrap().is_some());
     assert!(v.metadata("/archive/second").unwrap().is_none());
     assert_eq!(v.journal_entries(&a).unwrap().len(), 1);
     assert_eq!(v.journal_entries(&b).unwrap().len(), 3);
-}
-
-fn move_command() -> Command {
-    Command::FileVersion(Operation::Rename {
-        from: "/archive/from".into(),
-        to: "/archive/to".into(),
-        event: [0, 0, 0, 0, 0, 17, 0x70, 0, 0x80, 0, 1, 2, 3, 4, 5, 6],
-    })
-}
-
-#[test]
-#[ignore = "subprocess for the committed rename interruption test"]
-fn interrupt_move() {
-    let db = RedbStore::open(std::env::var_os("NEXUS_TEST_FILE_JOURNAL_DB").unwrap()).unwrap();
-    let mut state = crate::raft::FullStateMachine::new(&db).unwrap();
-    let index = state.last_applied_index() + 1;
-    assert!(matches!(
-        state.apply(index, &move_command()).unwrap(),
-        CommandResult::Value(_)
-    ));
-    assert_eq!(
-        std::env::var("NEXUS_TEST_FILE_JOURNAL_STOP").unwrap(),
-        "rename-after-commit"
-    );
-    std::process::exit(73)
-}
-
-#[test]
-fn interrupted_rename_recovers_both_names_and_replays_the_same_two_events() {
-    use crate::transport::proto::nexus::core::FileMetadata as WireMetadata;
-    let w = Workspace::new();
-    let owner = w.new_owner();
-    let from = w.track(owner, "/left/from", b"source");
-    let to = w.track(owner, "/left/to", b"target");
-    let base = w.cold_image();
-    let image = base.snapshot().unwrap();
-    let previous_index = base.last_applied_index();
-    let mut final_events = None;
-    for (point, code, committed) in [
-        ("after-journal", 72, false),
-        ("rename-after-source-removal", 74, false),
-        ("rename-after-commit", 73, true),
-    ] {
-        let path = w.disk.path().join(format!("{point}.redb"));
-        {
-            let db = RedbStore::open(&path).unwrap();
-            crate::raft::FullStateMachine::new(&db)
-                .unwrap()
-                .restore_snapshot(&image)
-                .unwrap();
-        }
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "distributed_coordinator::tests::file_publication::rename::interrupt_move",
-            ])
-            .env("NEXUS_TEST_FILE_JOURNAL_DB", &path)
-            .env("NEXUS_TEST_FILE_JOURNAL_STOP", point)
-            .status()
-            .unwrap();
-        assert_eq!(child.code(), Some(code), "{point}");
-        let db = RedbStore::open(&path).unwrap();
-        let mut state = crate::raft::FullStateMachine::new(&db).unwrap();
-        let view = state.selected_file_view().unwrap().unwrap();
-        let identity = |name| {
-            view.metadata(name)
-                .unwrap()
-                .map(|raw| WireMetadata::decode(raw.as_slice()).unwrap().content_id)
-        };
-        assert_eq!(
-            identity("/archive/from"),
-            (!committed).then(|| from.clone())
-        );
-        assert_eq!(
-            identity("/archive/to"),
-            Some(if committed { from.clone() } else { to.clone() })
-        );
-        assert_eq!(
-            view.journal_entries(&owner).unwrap().len(),
-            if committed { 4 } else { 2 }
-        );
-        assert_eq!(view.file_body(&from, 0, None).unwrap(), b"source");
-        assert_eq!(view.file_body(&to, 0, None).unwrap(), b"target");
-        assert_eq!(
-            state.last_applied_index(),
-            previous_index + u64::from(committed)
-        );
-        drop(view);
-        for _ in 0..2 {
-            state.apply(previous_index + 1, &move_command()).unwrap();
-        }
-        let done = state.selected_file_view().unwrap().unwrap();
-        assert!(done.metadata("/archive/from").unwrap().is_none());
-        let target = done.metadata("/archive/to").unwrap().unwrap();
-        assert_eq!(
-            WireMetadata::decode(target.as_slice()).unwrap().content_id,
-            from
-        );
-        let history = done.journal_entries(&owner).unwrap();
-        assert_eq!(history.len(), 4);
-        if let Some(expected) = &final_events {
-            assert_eq!(&history, expected);
-        } else {
-            final_events = Some(history);
-        }
-    }
 }
 
 #[test]
@@ -327,7 +219,7 @@ fn mounted_rename_commits_one_entry_regardless_of_body_size() {
             .block_on(store.read_linearizable(|sm| {
                 (
                     sm.last_applied_index(),
-                    sm.selected_file_view()
+                    sm.published_file_view()
                         .unwrap()
                         .unwrap()
                         .objects_and_stages()
@@ -430,7 +322,7 @@ fn implicit_directory_rename_respects_the_reserved_destination_root() {
             .success
     );
     let state = w.cold_image();
-    let v = state.selected_file_view().unwrap().unwrap();
+    let v = state.published_file_view().unwrap().unwrap();
     let history = v.journal_entries(&to).unwrap();
     assert_eq!(
         history.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),

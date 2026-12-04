@@ -11,6 +11,7 @@ pub struct MembershipSubmission {
 }
 
 impl<S: StateMachine + 'static> ZoneConsensus<S> {
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn file_reader_prepared(&self) -> bool {
         self.file_reader_prepared.load(Ordering::Acquire)
     }

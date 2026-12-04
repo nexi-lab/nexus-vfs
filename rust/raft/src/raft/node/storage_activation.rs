@@ -62,6 +62,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     }
 
     pub(super) fn prepare_file_reader(&mut self) -> Result<()> {
+        crate::raft::state_machine::file_format::require_file_codec()?;
         if self.config.is_witness {
             return Err(RaftError::UnsupportedOperation(
                 "replicated file storage requires full members",

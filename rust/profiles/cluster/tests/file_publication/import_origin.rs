@@ -1,6 +1,6 @@
 use super::*;
-use crate::raft::file_versions::ImportPage;
 use kernel::kernel::convenience::MountOptions;
+use nexus_raft::raft::file_publication_trials::ImportPage;
 
 pub(super) fn write_legacy_file(
     manager: &ZoneManager,
@@ -60,7 +60,7 @@ pub(super) fn import_manifest(pages: &[ImportPage]) -> [u8; 32] {
 }
 
 fn two_legacy_sources(colliding_handles: bool) {
-    use crate::transport::proto::nexus::core::FileMetadata;
+    use nexus_raft::transport::proto::nexus::core::FileMetadata;
     use prost::Message;
     let database = tempfile::tempdir().unwrap();
     let pas_disk = tempfile::tempdir().unwrap();
@@ -150,7 +150,7 @@ fn two_legacy_sources(colliding_handles: bool) {
         );
     }
     let pinned = runtime
-        .block_on(node.read_linearizable(|sm| sm.selected_file_view()))
+        .block_on(node.read_linearizable(|sm| sm.published_file_view()))
         .unwrap()
         .unwrap()
         .unwrap();
@@ -163,7 +163,7 @@ fn two_legacy_sources(colliding_handles: bool) {
         submit(Operation::OpenParticipant(owner)),
         CommandResult::Success
     ));
-    use crate::raft::file_versions::{journal::Change, FileAttributePatch};
+    use nexus_raft::raft::file_publication_trials::{journal::Change, FileAttributePatch};
     let attribute = submit(Operation::PatchAttributes(
         FileAttributePatch {
             key: pas_path.clone(),
@@ -229,7 +229,7 @@ fn two_legacy_sources(colliding_handles: bool) {
     );
     assert_eq!(read(&mounted, &target), b"nXw!");
 
-    use crate::raft::StateMachine;
+    use nexus_raft::raft::StateMachine;
     let snapshot = runtime
         .block_on(node.read_linearizable(|sm| sm.snapshot()))
         .unwrap()
@@ -237,10 +237,11 @@ fn two_legacy_sources(colliding_handles: bool) {
     drop(pinned);
     manager.shutdown();
     let restored_disk = tempfile::tempdir().unwrap();
-    let db = crate::storage::RedbStore::open(restored_disk.path().join("restored.redb")).unwrap();
-    let mut restored = crate::raft::FullStateMachine::new(&db).unwrap();
+    let db =
+        nexus_raft::storage::RedbStore::open(restored_disk.path().join("restored.redb")).unwrap();
+    let mut restored = nexus_raft::raft::FullStateMachine::new(&db).unwrap();
     restored.restore_snapshot(&snapshot).unwrap();
-    let cold = restored.selected_file_view().unwrap().unwrap();
+    let cold = restored.published_file_view().unwrap().unwrap();
     let events = cold.journal_entries(&owner).unwrap();
     let moved = events
         .iter()

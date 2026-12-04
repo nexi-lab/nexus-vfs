@@ -10,7 +10,7 @@ use kernel::kernel::OperationContext;
 use kernel::meta_store::{FileMetadata, MetaStore, MetaStoreError};
 use std::sync::Arc;
 
-pub(crate) struct ReplicatedFiles(pub Arc<ZoneMetaStore>);
+pub struct ReplicatedFiles(pub Arc<ZoneMetaStore>);
 
 fn err(message: impl std::fmt::Display) -> MetaStoreError {
     MetaStoreError::IOError(message.to_string())
@@ -89,7 +89,7 @@ impl ReplicatedFiles {
         Ok(stage)
     }
 
-    pub(crate) fn replace_file(
+    pub fn replace_file(
         &self,
         mut attributes: FileMetadata,
         input: &[u8],
@@ -161,7 +161,7 @@ impl ReplicatedFiles {
         Ok(published)
     }
 
-    pub(crate) fn unlink_file(
+    pub fn unlink_file(
         &self,
         path: &str,
         transaction: Option<crate::raft::file_versions::journal::Id>,

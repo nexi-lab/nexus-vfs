@@ -1,5 +1,6 @@
 use super::*;
 use crate::raft::state_machine::StateMachine;
+use crate::raft::Command;
 use crate::storage::RedbStore;
 use crate::transport::proto::nexus::core::FileMetadata;
 use prost::Message;
@@ -11,15 +12,15 @@ const PARTICIPANT: journal::Id = [41; 16];
 const EVENT: journal::Id = [0, 0, 0, 0, 0, 5, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1];
 const PUBLISH_INDEX: u64 = 8;
 
-fn publication(stage: u64, bytes: &[u8], tracked: bool) -> Command {
+fn publication(path: &str, stage: u64, bytes: &[u8], tracked: bool) -> Command {
     Command::FileVersion(Operation::Publish {
         change: journal::Change {
             transaction: tracked.then_some(PARTICIPANT),
             event: EVENT,
         },
-        key: PATH.into(),
+        key: path.into(),
         attributes: FileMetadata {
-            path: PATH.into(),
+            path: path.into(),
             ..Default::default()
         }
         .encode_to_vec(),
@@ -43,7 +44,7 @@ pub(in crate::raft::state_machine) fn stop_child(point: &str, exit: i32) {
 }
 
 fn publish_replacement(state: &mut FullStateMachine) {
-    let command = publication(6, b"tracked replacement", true);
+    let command = publication(PATH, 6, b"tracked replacement", true);
     let outcome = state.apply(PUBLISH_INDEX, &command).unwrap();
     assert!(matches!(
         outcome,
@@ -88,7 +89,7 @@ fn interrupted_file_publication_preserves_journal_and_applied_index_together() {
                     )
                     .unwrap();
                 let outcome = state
-                    .apply(stage + 1, &publication(stage, bytes, false))
+                    .apply(stage + 1, &publication(PATH, stage, bytes, false))
                     .unwrap();
                 assert!(matches!(outcome, CommandResult::Value(_)));
             }
@@ -174,3 +175,5 @@ fn interrupted_file_publication_preserves_journal_and_applied_index_together() {
         assert_eq!(restored.last_applied_index(), PUBLISH_INDEX);
     }
 }
+
+mod rename;

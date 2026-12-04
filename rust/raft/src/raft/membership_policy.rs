@@ -43,7 +43,7 @@ impl MembershipPolicy {
                 && protocol == Some(super::storage_protocol::StorageProtocol::ReplicaControl);
             if protocol == Some(super::storage_protocol::StorageProtocol::Files) {
                 return if self == Self::Managed && file_reader {
-                    Ok(())
+                    super::state_machine::file_format::require_file_codec()
                 } else {
                     Err(RaftError::Config(
                         "file log requires prepared managed storage".into(),
@@ -65,6 +65,9 @@ impl MembershipPolicy {
         prepared: bool,
         enabled: bool,
     ) -> Result<()> {
+        if prepared || enabled {
+            super::state_machine::file_format::require_file_codec()?;
+        }
         if prepared && (witness || self != Self::Managed) {
             return Err(RaftError::Config(
                 "prepared file storage requires a full managed member".into(),

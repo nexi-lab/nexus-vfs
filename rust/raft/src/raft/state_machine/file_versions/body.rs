@@ -1,14 +1,8 @@
 //! Resolve a published file against its immutable body in the same redb read view.
 
+use super::BodyRef;
 use super::{failed, object, page, FileView, Object, Result, PAGE};
 use redb::{ReadableTable, TableDefinition};
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BodyRef {
-    pub id: String,
-    pub imported: Option<[u8; 32]>,
-}
 
 pub(super) type Root = [u8; 32];
 pub(super) const HEAD_PREFIX: &[u8] = b"h/";
@@ -89,7 +83,7 @@ pub(super) fn by_handle(
 }
 
 impl FileView {
-    pub(crate) fn file_body(&self, id: &str, offset: u64, length: Option<u64>) -> Result<Vec<u8>> {
+    pub fn file_body(&self, id: &str, offset: u64, length: Option<u64>) -> Result<Vec<u8>> {
         let rows = self
             .txn
             .open_table(TableDefinition::<&[u8], &[u8]>::new(&self.table_name))
@@ -98,7 +92,7 @@ impl FileView {
         Self::read_extents(&rows, descriptor, offset, length)
     }
 
-    pub(crate) fn body_ref(&self, path: &str, id: String) -> Result<BodyRef> {
+    pub fn body_ref(&self, path: &str, id: String) -> Result<BodyRef> {
         let rows = self
             .txn
             .open_table(TableDefinition::<&[u8], &[u8]>::new(&self.table_name))
@@ -109,7 +103,7 @@ impl FileView {
         })
     }
 
-    pub(crate) fn version_body(
+    pub fn version_body(
         &self,
         id: &str,
         root: Option<&Root>,
@@ -123,7 +117,7 @@ impl FileView {
         Self::read_bound(&rows, id, root, offset, length)
     }
 
-    pub(crate) fn head_body(&self, path: &str, id: &str) -> Result<Vec<u8>> {
+    pub fn head_body(&self, path: &str, id: &str) -> Result<Vec<u8>> {
         let rows = self
             .txn
             .open_table(TableDefinition::<&[u8], &[u8]>::new(&self.table_name))

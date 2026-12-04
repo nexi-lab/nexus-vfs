@@ -1,9 +1,9 @@
 use super::workspace::set_mime;
 use super::*;
-use crate::raft::{file_versions::journal::Entry, RaftStorage, ZonePersistence};
-use crate::zone_meta_store::files::ReplicatedFiles;
 use kernel::meta_store::FileMetadata;
-use raft::Storage;
+use nexus_raft::raft::file_publication_trials::RaftStorageTrait;
+use nexus_raft::raft::file_publication_trials::ReplicatedFiles;
+use nexus_raft::raft::{file_publication_trials::journal::Entry, RaftStorage, ZonePersistence};
 
 const ZONE: &str = "shared-files";
 const ALIAS: &str = "/docs";
@@ -17,7 +17,7 @@ fn local_history(manager: &ZoneManager, owner: [u8; 16]) -> Vec<Entry> {
     manager
         .runtime_handle()
         .block_on(node.with_state_machine(|sm| {
-            sm.selected_file_view()
+            sm.published_file_view()
                 .unwrap()
                 .unwrap()
                 .journal_entries(&owner)
@@ -52,10 +52,7 @@ fn learner_recovers_active_file_history_from_a_compacted_leader() {
             .args([
                 "--ignored",
                 "--exact",
-                concat!(
-                    "distributed_coordinator::tests::file_publication::learner_snapshot::",
-                    "late_learner_process"
-                ),
+                concat!("learner_snapshot::", "late_learner_process"),
                 "--nocapture",
             ])
             .env("NEXUS_SC_SNAPSHOT_THRESHOLD", "4")
@@ -207,7 +204,7 @@ fn late_learner_process() {
                 .is_learner(42));
             assert_eq!(local_history(&learner, owner), prefix);
             let view = learner.runtime_handle().block_on(
-                follower.with_state_machine(|sm| sm.selected_file_view().unwrap().unwrap()),
+                follower.with_state_machine(|sm| sm.published_file_view().unwrap().unwrap()),
             );
             assert_eq!(view.file_body(&old_id, 0, None).unwrap(), original);
             assert_eq!(view.file_body(&new_id, 0, None).unwrap(), active);
@@ -280,10 +277,10 @@ fn late_learner_process() {
     let replica = cold.get_zone(ZONE).unwrap().consensus_node();
     let view = cold
         .runtime_handle()
-        .block_on(replica.with_state_machine(|sm| sm.selected_file_view().unwrap().unwrap()));
+        .block_on(replica.with_state_machine(|sm| sm.published_file_view().unwrap().unwrap()));
     assert!(view.metadata("/records/moved-ledger").unwrap().is_none());
     let raw = view.metadata("/records/ledger").unwrap().unwrap();
-    let selected: crate::transport::proto::nexus::core::FileMetadata =
+    let selected: nexus_raft::transport::proto::nexus::core::FileMetadata =
         prost::Message::decode(raw.as_slice()).unwrap();
     assert_eq!(
         view.file_body(&selected.content_id, 0, None).unwrap(),
@@ -294,7 +291,7 @@ fn late_learner_process() {
         .metadata("/records/moved-ledger/notes/first")
         .unwrap()
         .unwrap();
-    let nested: crate::transport::proto::nexus::core::FileMetadata =
+    let nested: nexus_raft::transport::proto::nexus::core::FileMetadata =
         prost::Message::decode(raw.as_slice()).unwrap();
     assert_eq!(
         view.file_body(&nested.content_id, 0, None).unwrap(),

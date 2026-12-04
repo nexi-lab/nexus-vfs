@@ -2,22 +2,7 @@ use super::{failed, refuse, CommandResult, Result};
 use redb::ReadableTable;
 use serde::{Deserialize, Serialize};
 
-pub type Id = [u8; 16];
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Change {
-    pub transaction: Option<Id>,
-    pub event: Id,
-}
-
-impl Change {
-    pub fn proposed(transaction: Option<Id>) -> Self {
-        Self {
-            transaction,
-            event: *uuid::Uuid::now_v7().as_bytes(),
-        }
-    }
-}
+pub use super::super::file_format::{Change, Id};
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct VersionImage {
@@ -87,7 +72,10 @@ fn any_overlapping_owner(
 }
 
 #[cfg(all(feature = "grpc", has_protos))]
-pub(super) fn overlaps_binding(rows: &redb::Table<'_, &[u8], &[u8]>, path: &str) -> Result<bool> {
+pub(in crate::raft::state_machine) fn overlaps_binding(
+    rows: &redb::Table<'_, &[u8], &[u8]>,
+    path: &str,
+) -> Result<bool> {
     Ok(has_bindings(rows)? && any_overlapping_owner(rows, path, |_| true)?)
 }
 
@@ -315,7 +303,7 @@ pub(in crate::raft::state_machine) fn record_rename(
     Ok(None)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "file-publication-test-support"))]
 pub(super) fn entries(
     rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
     owner: &Id,

@@ -74,6 +74,8 @@ jobs:
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test owned_wal_storage
       - name: "CAS publication: Logical file size across CAS manifest and partial writes"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p backends --no-default-features --features driver-cas-local,driver-path-local,driver-local-connector --lib storage::cas_local::tests::manifest_shaped_content_keeps_its_logical_size_after_partial_writes
+      - name: "Mounted file publication, migration and majority recovery"
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_publication
       - name: "Secret file permissions: cargo test -p lib --features transport transport_primitives::secret_file --lib"
         run: cargo test -p lib --features transport transport_primitives::secret_file --lib
       - name: "Runtime observations: Real RPC instance, ownership, expiry and partial-directory journeys"
