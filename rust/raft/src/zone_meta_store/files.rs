@@ -96,6 +96,9 @@ impl ReplicatedFiles {
         offset: u64,
         transaction: Option<crate::raft::file_versions::journal::Id>,
     ) -> Result<FilePublication, MetaStoreError> {
+        let key = self.0.to_zone_key(&attributes.path);
+        let path = std::mem::replace(&mut attributes.path, key.clone());
+        let attributes = kernel_to_proto(&attributes)?;
         let mut merged;
         let mut expected = None;
         let bytes = if offset == 0 {
@@ -103,13 +106,10 @@ impl ReplicatedFiles {
         } else {
             let view = self.pinned_view()?.ok_or_else(publication_unavailable)?;
             let old = view
-                .metadata(&attributes.path)?
+                .metadata(&path)?
                 .and_then(|m| m.content_id)
                 .ok_or_else(|| err("partial write requires a published file"))?;
-            let old = view
-                .view
-                .body_ref(&self.0.to_zone_key(&attributes.path), old)
-                .map_err(err)?;
+            let old = view.view.body_ref(&key, old).map_err(err)?;
             merged = view
                 .view
                 .version_body(&old.id, old.imported.as_ref(), 0, None)
@@ -127,15 +127,12 @@ impl ReplicatedFiles {
             merged.as_slice()
         };
         let stage = self.stage(bytes)?;
-        let path = attributes.path.clone();
-        let key = self.0.to_zone_key(&path);
-        attributes.path = key.clone();
         let CommandResult::Value(raw) = self.submit(Operation::Publish {
             change: crate::raft::file_versions::journal::Change::proposed(transaction),
             key,
             stage,
             size: bytes.len() as u64,
-            attributes: kernel_to_proto(&attributes)?,
+            attributes,
             expected,
         })?
         else {
