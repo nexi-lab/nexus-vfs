@@ -180,3 +180,96 @@ async fn a_required_store_open_error_reaches_startup_and_the_same_store_can_resu
         b"retained"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_subtree_reopens_its_files_when_the_founder_switches_volumes() {
+    use kernel::kernel::vfs_proto::{nexus_vfs_service_client::NexusVfsServiceClient, StatRequest};
+    use nexus_raft::transport::call_discover_zones_rpc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let endpoint = format!("http://{addr}");
+    let a = b"confirmed on the original";
+    let b = b"from the replacement";
+    for (boot, volume) in ["a", "b", "a"].into_iter().enumerate() {
+        let subtree = format!("/volumes/{volume}");
+        let mount = format!("/shelf=library:{subtree}");
+        let mut daemon = Daemon::spawn(
+            &[
+                "--bind-addr",
+                &addr,
+                "--cluster-init",
+                "library",
+                "--cluster-init-mount",
+                "/vault=library",
+                "--cluster-init-mount",
+                &mount,
+            ],
+            &base_env(data.to_str().unwrap(), identity.to_str().unwrap(), &addr),
+        );
+        daemon.wait_ready(BUDGET).await.unwrap();
+        let exports = call_discover_zones_rpc(&endpoint, None, 5).await.unwrap();
+        assert!(
+            exports.iter().any(|m| m.mount_path == "/shelf"
+                && m.zone_id == "library"
+                && m.target_subtree == subtree),
+            "boot {boot} must publish {mount}: {exports:?}"
+        );
+        let mut fs = Vfs::dial_ready(port, BUDGET).await;
+        let mut rpc = NexusVfsServiceClient::connect(endpoint.clone())
+            .await
+            .unwrap();
+        let visible = "/shelf/ledger";
+        if boot < 2 {
+            let row = rpc
+                .stat(StatRequest {
+                    path: visible.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(
+                !row.is_error && !row.found,
+                "boot {boot} empty volume: {row:?}"
+            );
+            fs.write_file(visible, if boot == 0 { a } else { b }, "")
+                .await
+                .unwrap();
+        }
+        let mut expected = vec![
+            (
+                visible,
+                if volume == "a" {
+                    a.as_slice()
+                } else {
+                    b.as_slice()
+                },
+            ),
+            ("/vault/volumes/a/ledger", a.as_slice()),
+        ];
+        if boot >= 1 {
+            expected.push(("/vault/volumes/b/ledger", b.as_slice()));
+        }
+        for (path, bytes) in expected {
+            let row = rpc
+                .stat(StatRequest {
+                    path: path.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!row.is_error && row.found, "boot {boot} {path}: {row:?}");
+            assert_eq!(row.size as usize, bytes.len(), "boot {boot} Stat({path})");
+            assert_eq!(
+                fs.read_file(path, "").await.unwrap(),
+                bytes,
+                "boot {boot} Read({path})"
+            );
+        }
+    }
+}
