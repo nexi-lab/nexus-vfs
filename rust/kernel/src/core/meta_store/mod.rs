@@ -171,8 +171,23 @@ impl LocalMetaStore {
                 let Some(current) = current else {
                     return Ok(false);
                 };
-                if !is_mount_copy(&deserialize_metadata(current.value())?, zone) {
+                let row = deserialize_metadata(current.value())?;
+                if !is_mount_copy(&row, zone) {
                     return Ok(false);
+                }
+                if row
+                    != (FileMetadata {
+                        path: path.to_owned(),
+                        entry_type: DT_MOUNT,
+                        zone_id: row.zone_id.clone(),
+                        target_zone_id: row.target_zone_id.clone(),
+                        created_at_ms: row.created_at_ms,
+                        modified_at_ms: row.modified_at_ms,
+                        version: row.version,
+                        ..Default::default()
+                    })
+                {
+                    return Err(MetaStoreError::IOError(format!("local mount {path} has independent metadata; reconcile it with the root declaration")));
                 }
             }
             existed = table
@@ -206,6 +221,9 @@ impl LocalMetaStore {
                 }
                 keys
             };
+            if mounted_zone.is_some() && !keys.is_empty() {
+                return Err(MetaStoreError::IOError(format!("local mount {path} has file attributes; reconcile them with the root declaration")));
+            }
             for k in keys {
                 fm_table
                     .remove(k.as_str())
@@ -1019,6 +1037,34 @@ mod tests {
             store.retire_mount_copy(path, "library").unwrap();
             assert_eq!(store.get(path).unwrap(), retained.then_some(row));
         }
+    }
+
+    #[test]
+    fn adopting_a_mount_preserves_local_attributes_and_reports_a_conflict() {
+        let store = LocalMetaStore::in_memory().unwrap();
+        let path = "/shelf";
+        let mut row = FileMetadata {
+            path: path.into(),
+            entry_type: DT_MOUNT,
+            zone_id: Some("root".into()),
+            target_zone_id: Some("library".into()),
+            owner_id: Some("alice".into()),
+            ..Default::default()
+        };
+        store.put(path, row.clone()).unwrap();
+        assert!(store.retire_mount_copy(path, "library").is_err());
+        assert_eq!(store.get(path).unwrap(), Some(row.clone()));
+        row.owner_id = None;
+        store.put(path, row.clone()).unwrap();
+        store
+            .set_file_metadata(path, "note", "preserve".into())
+            .unwrap();
+        assert!(store.retire_mount_copy(path, "library").is_err());
+        assert_eq!(store.get(path).unwrap(), Some(row));
+        assert_eq!(
+            store.get_file_metadata(path, "note").unwrap().as_deref(),
+            Some("preserve")
+        );
     }
 
     #[test]
