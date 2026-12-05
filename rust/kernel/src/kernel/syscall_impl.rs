@@ -418,33 +418,13 @@ impl Kernel {
                         .map(|b| b.read_content(&route.backend_path, ctx)),
                 )? {
                     let size = data.len() as u64;
-                    // Lazy metadata materialization — single duality gate
-                    // inside the helper.  For a local-user ctx
-                    // (`propagates_cross_node = false`) this is a near-
-                    // zero-cost early return.  For a peer-served ctx (set
-                    // at the BlobFetcher entry) this proposes metadata
-                    // so the next cross-node read takes the fast
-                    // `try_remote_fetch` path with `last_writer_address`
-                    // pointing here.
-                    // Stamp `content_id = Some(backend_path)` so subsequent
-                    // metastore-hit reads (writer's own read, or peer-served
-                    // `try_remote_fetch` reads that route to this node)
-                    // successfully round-trip through `backend.read_content`
-                    // instead of dead-ending in the `content_id_opt.is_none()`
-                    // → try_remote_fetch → self → FileNotFound loop.  This is
-                    // the same content_id semantics `sys_read`'s
-                    // metastore-miss branch already uses at line ~231
-                    // (`b.read_content(&route.backend_path, ctx)`); stamping
-                    // it into metastore makes the warm path (metastore hit →
-                    // backend read via content_id) SSOT-symmetric with the
-                    // cold path (metastore miss → backend read via
-                    // backend_path).
+                    // Publish the object that served this read to subsequent readers.
                     if ctx.propagates_cross_node() {
                         Self::with_captured_metastore_route(route, |store| {
                             self.observe_backend_content(
                                 path,
                                 size,
-                                Some(route.backend_path.clone()),
+                                route.backend_path.clone(),
                                 &route.zone_id,
                                 ctx,
                                 store,
