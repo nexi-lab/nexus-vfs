@@ -184,6 +184,7 @@ impl KernelError {
                 })
             }
             crate::meta_store::MetaStoreError::Unavailable(_) => Self::WouldBlock(message),
+            crate::meta_store::MetaStoreError::NotCommitted(_) => Self::NotCommitted(message),
             crate::meta_store::MetaStoreError::OutcomeUnknown(_) => Self::OutcomeUnknown(message),
             _ => Self::IOError(message),
         }

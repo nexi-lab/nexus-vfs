@@ -151,6 +151,8 @@ pub enum MetaStoreError {
     /// Underlying I/O failure or a refused proposal. The operation defines
     /// the effect of this error (see [`MetaStore::append_stream_entry`]).
     IOError(String),
+    /// The requested mutation did not commit.
+    NotCommitted(String),
     /// A replicated write was sent and no answer came back: it may have
     /// committed, so a retry may apply it twice. A caller that must not
     /// duplicate the write reads the state back before retrying.
@@ -171,6 +173,7 @@ impl std::fmt::Display for MetaStoreError {
             Self::Unavailable(message) => f.write_str(message),
             Self::NotFound(key) => write!(f, "metastore key not found: {key}"),
             Self::IOError(msg) => write!(f, "metastore I/O error: {msg}"),
+            Self::NotCommitted(message) => f.write_str(message),
             Self::OutcomeUnknown(msg) => {
                 write!(
                     f,

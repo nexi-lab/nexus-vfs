@@ -400,6 +400,7 @@ impl WalStreamCore {
                     MetaStoreError::Visibility(error)
                 }
                 MetaStoreError::Unavailable(why) => MetaStoreError::Unavailable(at(why)),
+                MetaStoreError::NotCommitted(why) => MetaStoreError::NotCommitted(at(why)),
                 MetaStoreError::OutcomeUnknown(why) => MetaStoreError::OutcomeUnknown(at(why)),
                 MetaStoreError::IOError(why) => MetaStoreError::IOError(at(why)),
                 other @ MetaStoreError::NotFound(_) => {
@@ -804,9 +805,9 @@ impl StreamBackend for WalStreamCore {
                 Err(match e {
                     MetaStoreError::Visibility(error) => StreamError::MetadataVisibility(error),
                     MetaStoreError::OutcomeUnknown(why) => StreamError::OutcomeUnknown(why),
-                    MetaStoreError::IOError(why) | MetaStoreError::Unavailable(why) => {
-                        StreamError::NotReplicated(why)
-                    }
+                    MetaStoreError::NotCommitted(why)
+                    | MetaStoreError::IOError(why)
+                    | MetaStoreError::Unavailable(why) => StreamError::NotReplicated(why),
                     other @ MetaStoreError::NotFound(_) => {
                         StreamError::NotReplicated(other.to_string())
                     }
