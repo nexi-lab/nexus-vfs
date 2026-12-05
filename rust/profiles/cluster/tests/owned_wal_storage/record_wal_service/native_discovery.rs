@@ -140,6 +140,92 @@ fn an_explicit_volume_subtree_isolates_an_already_observed_old_disk() {
     replace_disk_under_one_store(false, "/volumes/replacement");
 }
 
+#[test]
+fn returning_to_a_disk_fences_its_previous_reader_and_recovers_its_current_discovery() {
+    use nexus_raft::prelude::{FullStateMachine, RedbStore, StateMachine};
+    use nexus_raft::transport::proto::nexus::core::FileMetadata;
+    use prost::Message;
+
+    let root = tempfile::tempdir().unwrap();
+    let a = Arc::new(NativeStore::open(&root.path().join("a")));
+    let b = Arc::new(NativeStore::open(&root.path().join("b")));
+    let original = b"original";
+    let returned = b"edited while unmounted";
+    let key = "/ledger";
+    a.write_content(original, "ledger", &service(), 0).unwrap();
+    b.write_content(b"second disk", "ledger", &service(), 0)
+        .unwrap();
+    let (fixture, store) = Fixture::open_with_components(root.path(), |s| s, a.clone());
+    let control = b"authored control";
+    KernelSyscall::sys_write(fixture.kernel.as_ref(), "/control", &service(), control, 0).unwrap();
+    let kernel = Arc::downgrade(&fixture.kernel);
+    let selected = a.clone();
+    *a.after_read.lock().unwrap() = Some(Box::new(move || {
+        let kernel = kernel.upgrade().unwrap();
+        let mount = |backend: Arc<dyn ObjectStore>| {
+            kernel
+                .mount(
+                    "/",
+                    MountOptions::new(&service(), "local")
+                        .with_backend(backend)
+                        .with_metastore(store.clone()),
+                )
+                .unwrap();
+        };
+        mount(b);
+        assert_eq!(
+            KernelSyscall::sys_read(kernel.as_ref(), key, &service(), 0, 0)
+                .unwrap()
+                .data
+                .unwrap(),
+            b"second disk"
+        );
+        selected
+            .write_content(returned, "ledger", &service(), 0)
+            .unwrap();
+        mount(selected);
+    }));
+    assert_eq!(
+        fixture.kernel.read_local_zone_content("root", key).unwrap(),
+        original
+    );
+    let after_old = fixture.store.get(key).unwrap().map(|r| r.size);
+    assert_eq!(
+        fixture.kernel.read_local_zone_content("root", key).unwrap(),
+        returned
+    );
+    let after_current = fixture.store.get(key).unwrap().map(|r| r.size);
+    let manager = &fixture._runtime.0;
+    let zone = manager.get_zone("root").unwrap();
+    let snapshot = manager
+        .runtime_handle()
+        .block_on(zone.consensus_node().read_linearizable(|sm| sm.snapshot()))
+        .unwrap()
+        .unwrap();
+    let recovered = root.path().join("restored");
+    {
+        let db = RedbStore::open(&recovered).unwrap();
+        FullStateMachine::new(&db)
+            .unwrap()
+            .restore_snapshot(&snapshot)
+            .unwrap();
+    }
+    let db = RedbStore::open(&recovered).unwrap();
+    let state = FullStateMachine::new(&db).unwrap();
+    let size = |path| {
+        state
+            .get_metadata(path)
+            .unwrap()
+            .map(|raw| FileMetadata::decode(raw.as_slice()).unwrap().size as u64)
+    };
+    assert_eq!(size("/control"), Some(control.len() as u64));
+    let current = Some(returned.len() as u64);
+    assert_eq!(
+        (after_old, after_current, size(key)),
+        (None, current, current)
+    );
+}
+
 fn replace_disk_under_one_store(during_read: bool, new_subtree: &str) {
     let root = tempfile::tempdir().unwrap();
     let old_disk = Arc::new(NativeStore::open(&root.path().join("old")));
