@@ -295,3 +295,69 @@ fn measure_native_catalog_after_external_file_turnover() {
         std::fs::metadata(file).unwrap().len()
     );
 }
+
+#[test]
+fn an_unreadable_mount_cannot_return_a_successful_partial_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let disk = home.path().join("disk");
+    let saved = home.path().join("saved");
+    let backend = PathLocalBackend::new(&disk, false).unwrap();
+    let store = Arc::new(LocalMetaStore::in_memory().unwrap());
+    let ctx = OperationContext::new("librarian", "root", true, None, true);
+    let kernel = Kernel::new();
+    kernel
+        .mount(
+            "/shelf",
+            MountOptions::new(&ctx, "path-local")
+                .with_metastore(store.clone())
+                .with_backend(Arc::new(backend)),
+        )
+        .unwrap();
+    assert!(kernel.write("/shelf/known", &ctx, b"known", 0).unwrap().hit);
+    let listing = || kernel.sys_readdir_checked("/shelf", "root", true, Default::default());
+    let peer_listing = || kernel.sys_readdir_peer_dispatch("/shelf", "root", true);
+    let before = listing().unwrap();
+    assert!(before.iter().any(|(name, _)| name == "/shelf/known"));
+    assert_eq!(peer_listing().unwrap(), before);
+    assert!(matches!(
+        kernel.sys_readdir_checked("/shelf/known", "root", true, Default::default()),
+        Err(kernel::kernel::KernelError::InvalidPath(_))
+    ));
+
+    // read_dir fails at the mount root on both Unix and Windows. The accepted
+    // VFS write still exists in the namespace while the disk is inaccessible.
+    std::fs::rename(&disk, &saved).unwrap();
+    let absent_disk = (listing(), peer_listing());
+    std::fs::write(&disk, b"not a directory").unwrap();
+    let client = listing();
+    let peer = peer_listing();
+    assert!(store.get("/shelf/known").unwrap().is_some());
+    std::fs::remove_file(&disk).unwrap();
+    std::fs::rename(saved, disk).unwrap();
+    assert_eq!(listing().unwrap(), before);
+    assert_eq!(peer_listing().unwrap(), before);
+    assert!(
+        client.is_err() && peer.is_err(),
+        "client={client:?}, peer={peer:?}"
+    );
+    assert!(
+        absent_disk.0.is_err() && absent_disk.1.is_err(),
+        "{absent_disk:?}"
+    );
+
+    let virtual_file = "/shelf/virtual/control";
+    store
+        .put(
+            virtual_file,
+            FileMetadata {
+                path: virtual_file.to_owned(),
+                entry_type: kernel::meta_store::DT_PIPE,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let entries = kernel
+        .sys_readdir_checked("/shelf/virtual", "root", true, Default::default())
+        .unwrap();
+    assert!(entries.iter().any(|(path, _)| path == virtual_file));
+}

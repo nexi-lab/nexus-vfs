@@ -2,6 +2,7 @@
 use super::syscall::ReaddirOpts;
 use super::syscall_impl::reference_file_metadata;
 use super::{validate_path_fast, Kernel, KernelError};
+use crate::abc::object_store::{ObjectStore, StorageError};
 use crate::meta_store::{DT_DIR, DT_MOUNT, DT_REG};
 use crate::vfs_router::{extract_zone_from_canonical, BackendRole};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +26,35 @@ fn below_boundary(path: &str, boundaries: &BTreeSet<String>) -> bool {
 fn record_error(slot: &mut Option<KernelError>, error: KernelError) {
     tracing::warn!(?error, "directory scan incomplete");
     slot.get_or_insert(error);
+}
+
+/// Native children supplement the authored namespace. Virtual directories
+/// may have no physical directory, but an installed backend must have a root.
+fn native_children(
+    backend: &dyn ObjectStore,
+    key: &str,
+    path: &str,
+) -> Result<Vec<String>, KernelError> {
+    use std::io::ErrorKind;
+
+    let cause = match backend.list_dir(key) {
+        Ok(names) => return Ok(names),
+        Err(StorageError::NotSupported(_)) => return Ok(Vec::new()),
+        Err(StorageError::NotFound(_)) => std::io::Error::from(ErrorKind::NotFound),
+        Err(StorageError::IOError(cause)) => cause,
+    };
+    match cause.kind() {
+        ErrorKind::NotFound if !key.is_empty() => Ok(Vec::new()),
+        ErrorKind::NotADirectory if !key.is_empty() => {
+            Err(KernelError::InvalidPath(format!("not a directory: {path}")))
+        }
+        ErrorKind::PermissionDenied => Err(KernelError::PermissionDenied(format!(
+            "list {path}: {cause}"
+        ))),
+        _ => Err(KernelError::BackendError(format!(
+            "list native directory {path}: {cause}"
+        ))),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -236,10 +266,12 @@ impl Kernel {
         }
 
         // List external names immediately and seed missing rows on opted-in mounts.
-        if let Some((backend, backend_entries)) = native_route
-            .and_then(|r| r.namespace_backend())
-            .and_then(|backend| Some((backend, backend.list_dir(&route.backend_path).ok()?)))
-        {
+        if let Some(backend) = native_route.and_then(|r| r.namespace_backend()) {
+            let backend_entries = native_children(backend, &route.backend_path, scan_root)
+                .unwrap_or_else(|cause| {
+                    record_error(error, cause);
+                    Vec::new()
+                });
             let armed = route.observer.is_armed();
             for name in backend_entries {
                 let is_dir = name.ends_with('/');
