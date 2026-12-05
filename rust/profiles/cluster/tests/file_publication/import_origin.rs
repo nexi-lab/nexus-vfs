@@ -124,11 +124,11 @@ fn two_legacy_sources(colliding_handles: bool) {
     let mut unchecked = pages.clone();
     unchecked[1].source_root = pages[0].source_root;
     assert!(matches!(
-        submit(Operation::ActivatePublication(import_manifest(&unchecked))),
+        submit(Operation::activate_publication(import_manifest(&unchecked))),
         CommandResult::Error(_)
     ));
     let second = submit(Operation::ImportPage(pages[1].clone()));
-    let selection = submit(Operation::ActivatePublication(manifest));
+    let selection = submit(Operation::activate_publication(manifest));
     assert!(
         matches!(second, CommandResult::Success),
         "second independently verified source: {second:?}, activation: {selection:?}"
@@ -263,6 +263,36 @@ fn two_legacy_sources(colliding_handles: bool) {
         .block_on(node.read_linearizable(|sm| sm.snapshot()))
         .unwrap()
         .unwrap();
+    // Restore both journal sides through the same live file owner after losing the source disks.
+    use nexus_raft::raft::file_publication_trials::ReplicatedFiles;
+    let files = ReplicatedFiles(Arc::new(ZoneMetaStore::new(
+        node.clone(),
+        runtime.clone(),
+        "/archive".into(),
+    )));
+    for (side, expected, root) in [
+        (VersionSide::Before, b"file from PAS", pages[1].source_root),
+        (VersionSide::After, b"file from CAS", pages[0].source_root),
+    ] {
+        let result = files
+            .restore_recorded_body(&target, owner, destination.clone(), side)
+            .unwrap();
+        assert_eq!(result.selected.gen, result.previous.unwrap().gen + 1);
+        assert_eq!(read(&mounted, &target), expected);
+        let committed = runtime
+            .block_on(node.read_linearizable(|sm| sm.published_file_view()))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let id = result.selected.content_id.unwrap();
+        assert_eq!(
+            committed.body_ref(&pas_path, id).unwrap().imported,
+            Some(root)
+        );
+        let (_, last) = committed.journal_records(&owner).unwrap().pop().unwrap();
+        assert_eq!(last.path, pas_path);
+        assert_eq!(last.after.unwrap().imported, Some(root));
+    }
     drop(pinned);
     manager.shutdown();
     let restored_disk = tempfile::tempdir().unwrap();
@@ -373,7 +403,7 @@ fn interrupted_source_import_preserves_the_replacement_at_its_original_handle() 
     );
     let manifest = import_manifest(std::slice::from_ref(&current));
     propose(Operation::ImportPage(current));
-    propose(Operation::ActivatePublication(manifest));
+    propose(Operation::activate_publication(manifest));
     let result = rt
         .block_on(node.propose(Command::FileVersion(Operation::ImportPage(delayed))))
         .unwrap();

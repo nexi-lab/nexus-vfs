@@ -1,3 +1,4 @@
+use super::super::file_format::FileActivation;
 use super::{
     body, failed, refuse, CommandResult, FullStateMachine, Object, Result, ZONE_PUBLICATION,
 };
@@ -36,10 +37,12 @@ impl FullStateMachine {
         &self,
         txn: &WriteTransaction,
         objects: &mut Table<'_, &[u8], &[u8]>,
-        expected: &[u8; 32],
+        activation: &FileActivation,
     ) -> Result<CommandResult> {
         if let Some(previous) = objects.get(ZONE_PUBLICATION).map_err(failed)? {
-            return Ok(if previous.value() == expected {
+            let previous: FileActivation =
+                bincode::deserialize(previous.value()).map_err(failed)?;
+            return Ok(if previous.manifest == activation.manifest {
                 CommandResult::Success
             } else {
                 refuse("publication already selects another manifest")
@@ -50,7 +53,7 @@ impl FullStateMachine {
             .map_err(failed)?;
         let mut retired = Vec::new();
         match inspect_manifest(&namespace, objects, |key| retired.push(key.to_vec()))? {
-            ManifestInspection::Complete(actual) if &actual == expected => {}
+            ManifestInspection::Complete(actual) if actual == activation.manifest => {}
             ManifestInspection::Complete(_) => return Ok(refuse("regular file inventory changed")),
             ManifestInspection::Incomplete(reason) => return Ok(refuse(reason)),
         }
@@ -58,7 +61,10 @@ impl FullStateMachine {
             objects.remove(key.as_slice()).map_err(failed)?;
         }
         objects
-            .insert(ZONE_PUBLICATION, expected.as_slice())
+            .insert(
+                ZONE_PUBLICATION,
+                bincode::serialize(activation).map_err(failed)?.as_slice(),
+            )
             .map_err(failed)?;
         Ok(CommandResult::Success)
     }

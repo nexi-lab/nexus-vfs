@@ -2,35 +2,10 @@ use super::{failed, refuse, CommandResult, Result};
 use redb::ReadableTable;
 use serde::{Deserialize, Serialize};
 
-pub use super::super::file_format::{Change, Id};
+pub use super::super::file_format::{Change, Id, JournalPosition, VersionImage, VersionSide};
 
-#[cfg(any(test, feature = "file-publication-test-support"))]
 mod history;
-#[cfg(any(test, feature = "file-publication-test-support"))]
-pub use history::{JournalPosition, VersionSide};
-
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub struct VersionImage {
-    metadata: Vec<u8>,
-    pub imported: Option<[u8; 32]>,
-}
-
-impl VersionImage {
-    fn capture(metadata: Option<&[u8]>, imported: Option<super::body::Root>) -> Option<Self> {
-        metadata.map(|raw| Self {
-            metadata: raw.to_vec(),
-            imported,
-        })
-    }
-}
-
-impl std::ops::Deref for VersionImage {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        &self.metadata
-    }
-}
+pub(super) use history::recorded_image;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {

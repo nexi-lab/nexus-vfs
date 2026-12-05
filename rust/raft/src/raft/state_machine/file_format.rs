@@ -5,8 +5,8 @@ use redb::{ReadableDatabase, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 pub(super) const TABLE: &str = "sm_file_versions";
-pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v2";
-pub(super) const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v2";
+pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v3";
+pub(super) const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v3";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImportPage {
     pub key: String,
@@ -34,6 +34,56 @@ pub struct FileAttributePatch {
 
 pub type Id = [u8; 16];
 
+/// An entry address in the owning zone's committed participant journal.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JournalPosition {
+    pub(super) lineage: Id,
+    pub(super) key: Vec<u8>,
+    pub(super) event: Id,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum VersionSide {
+    Before,
+    After,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VersionImage {
+    metadata: Vec<u8>,
+    pub imported: Option<[u8; 32]>,
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+impl VersionImage {
+    pub(super) fn new(metadata: Vec<u8>, imported: Option<[u8; 32]>) -> Self {
+        Self { metadata, imported }
+    }
+
+    pub(super) fn capture(metadata: Option<&[u8]>, imported: Option<[u8; 32]>) -> Option<Self> {
+        metadata.map(|raw| Self::new(raw.to_vec(), imported))
+    }
+}
+
+impl std::ops::Deref for VersionImage {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.metadata
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RestoreFile {
+    pub(super) key: String,
+    pub(super) participant: Id,
+    pub(super) position: JournalPosition,
+    pub(super) side: VersionSide,
+    pub(super) expected: VersionImage,
+    pub(super) modified_at_ms: i64,
+    pub(super) change: Change,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Change {
     pub transaction: Option<Id>,
@@ -48,6 +98,13 @@ impl Change {
             event: *uuid::Uuid::now_v7().as_bytes(),
         }
     }
+}
+
+/// One committed activation identifies the file namespace across its replicas and backups.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileActivation {
+    pub(super) manifest: [u8; 32],
+    pub(super) lineage: Id,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -67,7 +124,7 @@ pub enum Operation {
         change: Change,
     },
     ImportPage(ImportPage),
-    ActivatePublication([u8; 32]),
+    ActivatePublication(FileActivation),
     SetAttributes(FileAttributePatch),
     Unlink {
         key: String,
@@ -85,14 +142,28 @@ pub enum Operation {
         stage: u64,
         observed_size: u64,
     },
+    RestoreJournalBody(Box<RestoreFile>),
 }
 
 impl Operation {
+    #[cfg(all(
+        feature = "grpc",
+        has_protos,
+        any(test, feature = "file-publication-test-support")
+    ))]
+    pub fn activate_publication(manifest: [u8; 32]) -> Self {
+        Self::ActivatePublication(FileActivation {
+            manifest,
+            lineage: *uuid::Uuid::now_v7().as_bytes(),
+        })
+    }
+
     pub(crate) fn metadata_key(&self) -> Option<&str> {
         match self {
             Self::SetAttributes(patch) | Self::PatchAttributes(patch, _) => Some(&patch.key),
             Self::Publish { key, .. } | Self::Unlink { key, .. } => Some(key),
             Self::ImportPage(page) => Some(&page.key),
+            Self::RestoreJournalBody(restore) => Some(&restore.key),
             _ => None,
         }
     }

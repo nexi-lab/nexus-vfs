@@ -35,7 +35,7 @@ fn interrupted_rename_recovers_both_names_and_replays_the_same_two_events() {
     for (index, op) in [
         (
             1,
-            Operation::ActivatePublication(ImportManifest::default().digest()),
+            Operation::activate_publication(ImportManifest::default().digest()),
         ),
         (2, Operation::OpenParticipant(owner)),
     ] {

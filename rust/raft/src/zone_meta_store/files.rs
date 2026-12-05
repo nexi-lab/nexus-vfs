@@ -127,15 +127,18 @@ impl ReplicatedFiles {
             merged.as_slice()
         };
         let stage = self.stage(bytes)?;
-        let CommandResult::Value(raw) = self.submit(Operation::Publish {
+        self.publish(Operation::Publish {
             change: crate::raft::file_versions::journal::Change::proposed(transaction),
             key,
             stage,
             size: bytes.len() as u64,
             attributes,
             expected,
-        })?
-        else {
+        })
+    }
+
+    fn publish(&self, operation: Operation) -> Result<FilePublication, MetaStoreError> {
+        let CommandResult::Value(raw) = self.submit(operation)? else {
             return Err(MetaStoreError::OutcomeUnknown(
                 "publication result missing".into(),
             ));
@@ -156,6 +159,35 @@ impl ReplicatedFiles {
         };
 
         Ok(published)
+    }
+
+    /// Restore a recorded regular-file body as a new version of the live file.
+    #[cfg(feature = "file-publication-test-support")]
+    pub fn restore_recorded_body(
+        &self,
+        path: &str,
+        participant: crate::raft::file_versions::journal::Id,
+        position: crate::raft::file_versions::journal::JournalPosition,
+        side: crate::raft::file_versions::journal::VersionSide,
+    ) -> Result<FilePublication, MetaStoreError> {
+        let key = self.0.to_zone_key(path);
+        let pinned = self.pinned_view()?.ok_or_else(publication_unavailable)?;
+        let now = time::OffsetDateTime::now_utc()
+            .unix_timestamp_nanos()
+            .div_euclid(1_000_000);
+        let op = pinned
+            .view
+            .prepare_body_restore(
+                &key,
+                participant,
+                position,
+                side,
+                i64::try_from(now).map_err(err)?,
+            )
+            .map_err(err)?
+            .ok_or_else(|| MetaStoreError::NotFound(path.into()))?;
+        drop(pinned);
+        self.publish(op)
     }
 
     pub fn unlink_file(

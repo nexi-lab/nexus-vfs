@@ -32,7 +32,7 @@ fn existing_namespace_must_admit_its_children_before_file_activation() {
             CommandResult::Success
         ));
     }
-    let activate = Command::FileVersion(Operation::ActivatePublication(
+    let activate = Command::FileVersion(Operation::activate_publication(
         super::super::ImportManifest::default().digest(),
     ));
     assert!(matches!(
@@ -216,7 +216,7 @@ fn publication_authority_survives_snapshot_and_covers_ec_transfer() {
     let mut manifest = super::super::ImportManifest::default();
     manifest.add(b"/kept", &original, &root);
     let digest = manifest.digest();
-    let activate = Command::FileVersion(Operation::ActivatePublication(digest));
+    let activate = Command::FileVersion(Operation::activate_publication(digest));
     let import = Command::FileVersion(Operation::ImportPage(ImportPage {
         key: "/kept".into(),
         attributes: original.clone(),
@@ -265,7 +265,7 @@ fn publication_authority_survives_snapshot_and_covers_ec_transfer() {
         fresh
             .apply(
                 9,
-                &Command::FileVersion(Operation::ActivatePublication([0; 32]))
+                &Command::FileVersion(Operation::activate_publication([0; 32]))
             )
             .unwrap(),
         CommandResult::Error(_)
@@ -415,7 +415,7 @@ fn attributes_follow_committed_content_and_preserve_unknown_source_fields() {
     assert!(matches!(
         apply(
             &mut sm,
-            Command::FileVersion(Operation::ActivatePublication(manifest.digest()))
+            Command::FileVersion(Operation::activate_publication(manifest.digest()))
         ),
         CommandResult::Success
     ));
@@ -618,7 +618,7 @@ fn a_native_delete_during_preparation_retires_the_binding_only_on_successful_sel
             CommandResult::Success
         ));
     }
-    let select = |digest| Command::FileVersion(Operation::ActivatePublication(digest));
+    let select = |digest| Command::FileVersion(Operation::activate_publication(digest));
     assert!(matches!(
         state.apply(4, &select([0; 32])).unwrap(),
         CommandResult::Error(_)
