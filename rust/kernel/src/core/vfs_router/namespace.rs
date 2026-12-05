@@ -112,7 +112,6 @@ impl MountDeclarations {
 
 pub struct MountNamespace {
     pub(super) host: Arc<DriverHost>,
-    pub(super) install_export: parking_lot::Mutex<()>,
     pub(super) open_zone: Box<OpenZone>,
     pub(super) projection: Arc<super::MountProjection>,
     pub(super) open_storage: Box<OpenStorage>,
@@ -137,7 +136,6 @@ impl MountNamespace {
         Self {
             projection,
             host: Default::default(),
-            install_export: Default::default(),
             open_zone,
             open_storage,
         }

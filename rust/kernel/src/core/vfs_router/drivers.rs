@@ -5,17 +5,41 @@ use super::{
 };
 use crate::meta_store::MetaStoreError;
 use contracts::mount::MountDecl;
-use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use parking_lot::{Condvar, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
 #[derive(Default)]
-pub(super) struct DriverHost(Mutex<Vec<Weak<MountDeclarations>>>);
+pub(super) struct DriverHost {
+    declarations: Mutex<Vec<Weak<MountDeclarations>>>,
+    installing_exports: Mutex<BTreeSet<String>>,
+    export_finished: Condvar,
+}
+
+impl DriverHost {
+    /// Serialize potentially overlapping physical exports within one target zone.
+    fn begin_export(&self, zone: &str) {
+        let mut installing = self.installing_exports.lock();
+        self.export_finished
+            .wait_while(&mut installing, |zones| zones.contains(zone));
+        installing.insert(zone.to_owned());
+    }
+
+    fn end_export(&self, zone: &str) {
+        self.installing_exports.lock().remove(zone);
+        self.export_finished.notify_all();
+    }
+}
 
 impl Drop for DriverHost {
     fn drop(&mut self) {
         let host = self as *const Self;
-        for zone in self.0.get_mut().drain(..).filter_map(|zone| zone.upgrade()) {
+        for zone in self
+            .declarations
+            .get_mut()
+            .drain(..)
+            .filter_map(|zone| zone.upgrade())
+        {
             let mut detached = Vec::new();
             zone.drivers.bindings.lock().retain(|_, bindings| {
                 detached.extend(bindings.extract_if(.., |binding| binding.host.as_ptr() == host));
@@ -218,7 +242,7 @@ impl DriverSite {
                 local_declaration: target.is_none(),
             },
         );
-        let mut zones = namespace.host.0.lock();
+        let mut zones = namespace.host.declarations.lock();
         zones.retain(|zone| zone.strong_count() > 0);
         let zone = Arc::downgrade(&self.image);
         if !zones.iter().any(|existing| existing.ptr_eq(&zone)) {
@@ -327,7 +351,7 @@ impl DriverSite {
 pub(crate) struct DriverRegistration<'a> {
     namespace: &'a MountNamespace,
     site: Arc<DriverSite>,
-    target: Option<(Arc<MountDeclarations>, parking_lot::MutexGuard<'a, ()>)>,
+    target: Option<Arc<MountDeclarations>>,
 }
 
 impl Drop for DriverRegistration<'_> {
@@ -338,6 +362,9 @@ impl Drop for DriverRegistration<'_> {
             .opening
             .lock()
             .retain(|site| site.as_ptr() != Arc::as_ptr(&self.site));
+        if self.target.is_some() {
+            self.namespace.host.end_export(&self.site.zone);
+        }
     }
 }
 
@@ -345,8 +372,11 @@ impl<'a> DriverRegistration<'a> {
     fn new(
         namespace: &'a MountNamespace,
         site: DriverSite,
-        target: Option<(Arc<MountDeclarations>, parking_lot::MutexGuard<'a, ()>)>,
+        target: Option<Arc<MountDeclarations>>,
     ) -> Self {
+        if target.is_some() {
+            namespace.host.begin_export(&site.zone);
+        }
         let site = Arc::new(site);
         site.image
             .drivers
@@ -361,7 +391,7 @@ impl<'a> DriverRegistration<'a> {
     }
 
     pub(crate) fn check_new_declaration(&self) -> Result<(), MetaStoreError> {
-        if let Some((image, _)) = &self.target {
+        if let Some(image) = &self.target {
             super::exports::Exports::check_new(image, &self.namespace.host)?;
         }
         Ok(())
@@ -380,13 +410,8 @@ impl<'a> DriverRegistration<'a> {
         {
             return Err(self.site.changed());
         }
-        self.site.bind_with_rows(
-            rows,
-            self.namespace,
-            entry,
-            self.target.as_ref().map(|(image, _)| image),
-            subtree,
-        )
+        self.site
+            .bind_with_rows(rows, self.namespace, entry, self.target.as_ref(), subtree)
     }
 }
 
@@ -411,9 +436,7 @@ impl MountNamespace {
                     "driver target {zone} is unavailable"
                 )));
             };
-            // Only host-side installations compete for the same physical data
-            // path. A conflicting installation must fail before publishing a new alias.
-            Some((image, self.install_export.lock()))
+            Some(image)
         } else {
             None
         };
