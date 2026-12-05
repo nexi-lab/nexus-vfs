@@ -243,8 +243,15 @@ async fn file_membership_refuses_old_node_and_prepares_new_voter_on_its_own_disk
     let (old_address, stop, task) = serve_reader_only(service, &node_tls(&ca, &key, 7)).await;
     let leader_address = format!("https://{}", first.address);
     let before = leader.membership().await.unwrap();
-    let index = leader.last_index();
+    let first_refusal = leader.last_index() + 1;
     for as_learner in [true, false] {
+        if !as_learner {
+            // The zone can commit unrelated work while refusing a membership change.
+            leader
+                .propose(nexus_raft::raft::Command::Noop)
+                .await
+                .unwrap();
+        }
         let refused = call_join_zone_rpc(
             &leader_address,
             zone,
@@ -261,8 +268,14 @@ async fn file_membership_refuses_old_node_and_prepares_new_voter_on_its_own_disk
         let roster = leader.membership().await.unwrap();
         assert_eq!(roster.voters, before.voters);
         assert_eq!(roster.learners, before.learners);
-        assert_eq!(leader.last_index(), index);
+        let registered = leader
+            .with_state_machine(nexus_raft::raft::StateMachine::member_addresses)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(registered.iter().all(|(member, _)| *member != 7));
     }
+    let after_refusals = leader.last_index() + 1;
     stop.send(()).unwrap();
     task.await.unwrap();
 
@@ -308,10 +321,30 @@ async fn file_membership_refuses_old_node_and_prepares_new_voter_on_its_own_disk
     .unwrap();
     assert!(leader.membership().await.unwrap().is_voter(2));
     drop((control, clients, learner, leader));
-    for dir in [first.stop().await, second.stop().await] {
+    let founder = first.stop().await;
+    let follower = second.stop().await;
+    for dir in [&founder, &follower] {
         let store =
             nexus_raft::raft::RaftStorage::open(dir.path().join(zone).join("raft")).unwrap();
         assert!(store.file_reader_required().unwrap());
         assert!(!store.replica_control_reader_required().unwrap());
+    }
+    let log = nexus_raft::raft::RaftStorage::open(founder.path().join(zone).join("raft")).unwrap();
+    let entries = raft::Storage::entries(
+        &log,
+        first_refusal,
+        after_refusals,
+        None,
+        raft::GetEntriesContext::empty(false),
+    )
+    .unwrap();
+    assert!(!entries.is_empty(), "the unrelated proposal committed");
+    for entry in entries {
+        assert_eq!(
+            entry.get_entry_type(),
+            raft::eraftpb::EntryType::EntryNormal,
+            "a refused join appended a configuration change at {}",
+            entry.index
+        );
     }
 }
