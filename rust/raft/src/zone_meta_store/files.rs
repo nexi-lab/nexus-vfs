@@ -1,6 +1,6 @@
 use super::{bridge_block_on, kernel_to_proto, proposal_error, ZoneMetaStore};
 use crate::raft::{
-    file_versions::{Operation, Receipt, PAGE},
+    file_versions::{Operation, Receipt, MAX_STAGING_BYTES},
     Command, CommandResult,
 };
 use kernel::abc::object_store::{
@@ -66,14 +66,14 @@ impl ReplicatedFiles {
     }
 
     fn stage(&self, data: &[u8]) -> Result<u64, MetaStoreError> {
-        let mut pages = data.chunks(PAGE);
-        let first = pages.next().unwrap_or_default();
+        let mut extents = data.chunks(MAX_STAGING_BYTES);
+        let first = extents.next().unwrap_or_default();
         let CommandResult::Value(raw) = self.submit(Operation::Start(first.to_vec()))? else {
             return Err(err("stage receipt missing"));
         };
         let stage = u64::from_be_bytes(raw.try_into().map_err(|_| err("invalid stage receipt"))?);
         let mut offset = first.len() as u64;
-        for bytes in pages {
+        for bytes in extents {
             if !matches!(
                 self.submit(Operation::Extend {
                     stage,

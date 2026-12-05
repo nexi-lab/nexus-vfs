@@ -1,4 +1,5 @@
-use super::{kernel_to_proto, Operation, ReplicatedFiles, PAGE as EXTENT};
+use super::{kernel_to_proto, Operation, ReplicatedFiles};
+use crate::raft::file_versions::PAGE as EXTENT;
 use crate::{zone_meta_store::ZoneMetaStore, ZoneManager};
 use kernel::abc::meta_store::MetaStore;
 use kernel::abc::object_store::FilePublisher;
