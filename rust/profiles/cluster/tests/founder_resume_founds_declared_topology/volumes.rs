@@ -1,3 +1,4 @@
+use super::common::plugins::signed_connector;
 use super::{base_env, common, free_port, Daemon, Vfs, BUDGET};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -135,21 +136,90 @@ async fn a_declared_subtree_reopens_its_files_when_the_founder_switches_volumes(
     }
 }
 
-fn signed_connector(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-    let plugins = root.join("plugins");
-    let trust = root.join("trust");
-    std::fs::create_dir(&plugins).unwrap();
-    std::fs::create_dir(&trust).unwrap();
-    let library = std::path::PathBuf::from(std::env::var_os("NEXUS_TEST_LOCAL_CONNECTOR").unwrap());
-    let installed = plugins.join(library.file_name().unwrap());
-    std::fs::copy(&library, &installed).unwrap();
-    common::search_plugin::sign_plugin(&installed, &trust);
-    (plugins, trust)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a Nexus checkout or a built local connector"]
+async fn replacing_a_directory_at_an_unchanged_driver_path_refreshes_its_shared_index() {
+    use nexus_raft::prelude::{FullStateMachine, RedbStore};
+    use nexus_raft::transport::proto::nexus::core::FileMetadata;
+    use prost::Message;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (plugins, trust) = signed_connector(tmp.path());
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let mounted = tmp.path().join("mounted");
+    let disks = [tmp.path().join("a"), tmp.path().join("b")];
+    let contents: [&[u8]; 2] = [b"old contents", b"contents on the replacement disk"];
+    for (disk, bytes) in disks.iter().zip(contents) {
+        std::fs::create_dir(disk).unwrap();
+        std::fs::write(disk.join("ledger"), bytes).unwrap();
+    }
+
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let driver = format!(
+        "local-connector:library:/shelf/files:{}",
+        serde_json::json!({"local_root": mounted})
+    );
+    let args = [
+        "--bind-addr",
+        &addr,
+        "--plugin-dir",
+        plugins.to_str().unwrap(),
+        "--cluster-init",
+        "library",
+        "--cluster-init-mount",
+        "/shelf=library",
+        "--mount-driver",
+        &driver,
+    ];
+    let mut env = base_env(data.to_str().unwrap(), identity.to_str().unwrap(), &addr);
+    env.push(("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()));
+    let binary =
+        std::env::var("NEXUS_TEST_PREVIOUS_DAEMON").unwrap_or_else(|_| common::bin().to_owned());
+    let mut observed = Vec::new();
+    let control = b"written through VFS";
+    for (boot, disk) in [0, 1, 0].into_iter().enumerate() {
+        std::fs::rename(&disks[disk], &mounted).unwrap();
+        let listed = {
+            let mut daemon = Daemon::spawn_binary(&binary, &args, &env);
+            daemon.wait_ready(BUDGET).await.unwrap();
+            let mut fs = Vfs::dial_ready(port, BUDGET).await;
+            if boot == 0 {
+                fs.write_file("/shelf/control", control, "").await.unwrap();
+            }
+            assert_eq!(fs.read_file("/shelf/control", "").await.unwrap(), control);
+            let names = fs.readdir_names("/shelf/files", "").await.unwrap();
+            assert_eq!(
+                fs.read_file("/shelf/files/ledger", "").await.unwrap(),
+                contents[disk]
+            );
+            names
+                .iter()
+                .any(|name| name.rsplit('/').next() == Some("ledger"))
+        };
+        let db = RedbStore::open(data.join("library").join("sm")).unwrap();
+        let state = FullStateMachine::new(&db).unwrap();
+        let size = |key| {
+            state
+                .get_metadata(key)
+                .unwrap()
+                .map(|raw| FileMetadata::decode(raw.as_slice()).unwrap().size)
+        };
+        assert_eq!(size("/control"), Some(control.len() as i64), "boot {boot}");
+        observed.push((listed, size("/files/ledger")));
+        std::fs::rename(&mounted, &disks[disk]).unwrap();
+    }
+    let expected = [0, 1, 0].map(|disk| (true, Some(contents[disk].len() as i64)));
+    assert_eq!(
+        observed, expected,
+        "closed data-zone index over the A/B/A boots"
+    );
 }
 
 /// Cross-repository acceptance with the local-connector built by Nexus.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
+#[ignore = "requires a Nexus checkout or a built local connector"]
 async fn a_remounted_native_volume_recovers_its_discovered_and_written_files() {
     use kernel::kernel::vfs_proto::{nexus_vfs_service_client::NexusVfsServiceClient, StatRequest};
     let tmp = tempfile::tempdir().unwrap();
@@ -259,7 +329,7 @@ async fn a_remounted_native_volume_recovers_its_discovered_and_written_files() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
+#[ignore = "requires a Nexus checkout or a built local connector"]
 async fn a_cross_zone_disk_reopens_at_its_declared_subtree_after_daemon_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let (plugins, trust) = signed_connector(tmp.path());
