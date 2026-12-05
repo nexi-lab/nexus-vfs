@@ -50,6 +50,12 @@ fn image(content: &str) -> FileMetadata {
     }
 }
 
+#[path = "record_wal_service/native_store.rs"]
+mod native_store;
+
+#[path = "record_wal_service/native_discovery.rs"]
+mod native_discovery;
+
 #[path = "record_wal_service/global_fallback.rs"]
 mod global_fallback;
 
