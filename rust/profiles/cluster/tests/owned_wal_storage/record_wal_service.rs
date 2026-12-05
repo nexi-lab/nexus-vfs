@@ -40,6 +40,60 @@ impl Drop for Runtime {
     }
 }
 
+#[test]
+fn peer_discovery_reference_survives_raft_restart() {
+    use backends::storage::path_local::PathLocalBackend;
+    use nexus_raft::blob_fetcher::BlobFetcher;
+    use nexus_raft::blob_fetcher_handler::KernelBlobFetcher;
+
+    let state = tempfile::tempdir().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let path = "/ledger";
+    let bytes = b"native contents";
+    std::fs::write(disk.path().join("ledger"), bytes).unwrap();
+    let open = || {
+        let backend = Arc::new(PathLocalBackend::new(disk.path(), false).unwrap());
+        Fixture::open_with_components(state.path(), |s| s, backend).0
+    };
+
+    {
+        let fixture = open();
+        assert!(fixture.store.get(path).unwrap().is_none());
+        let fetcher = KernelBlobFetcher::new(fixture.kernel.clone());
+        assert_eq!(
+            fixture
+                ._runtime
+                .0
+                .runtime_handle()
+                .block_on(fetcher.read(path))
+                .unwrap(),
+            bytes
+        );
+    }
+    let restored = open();
+    let persisted = restored.store.get(path).unwrap().unwrap();
+    let fetcher = KernelBlobFetcher::new(restored.kernel.clone());
+    assert_eq!(
+        restored
+            ._runtime
+            .0
+            .runtime_handle()
+            .block_on(fetcher.read_in_zone("root", path))
+            .unwrap(),
+        bytes
+    );
+    assert_eq!(
+        restored
+            .kernel
+            .read(path, &service(), 0, 0)
+            .unwrap()
+            .data
+            .as_deref(),
+        Some(bytes.as_slice())
+    );
+    assert_eq!(persisted.content_id.as_deref(), Some("ledger"));
+}
+
 #[cfg(target_os = "linux")]
 fn image(content: &str) -> FileMetadata {
     FileMetadata {

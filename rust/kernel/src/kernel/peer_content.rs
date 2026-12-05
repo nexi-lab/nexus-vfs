@@ -29,7 +29,7 @@ impl Kernel {
             .map_err(|error| error.to_string())?
             .flatten();
 
-        let read = if let Some(backend) = route.backend.as_ref() {
+        let (read, object) = if let Some(backend) = route.backend.as_ref() {
             let object = match row
                 .as_ref()
                 .and_then(|row| row.content_id.as_deref())
@@ -39,12 +39,12 @@ impl Kernel {
                 None if route.is_cas => return Ok(None),
                 None => &route.backend_path,
             };
-            backend.read_content(object, ctx)
+            (backend.read_content(object, ctx), object)
         } else if route.target_zone_id.is_some() {
             let Some(cache) = self.federation_cache_arc() else {
                 return Ok(None);
             };
-            cache.read_content(path, ctx)
+            (cache.read_content(path, ctx), path)
         } else {
             return Ok(None);
         };
@@ -56,7 +56,7 @@ impl Kernel {
                 self.observe_backend_content(
                     path,
                     bytes.len() as u64,
-                    None,
+                    object.to_owned(),
                     &route.zone_id,
                     ctx,
                     store,
@@ -158,7 +158,7 @@ impl Kernel {
                 self.observe_backend_content(
                     &visible,
                     bytes.len() as u64,
-                    Some(object),
+                    object,
                     zone,
                     &observed,
                     store.as_ref(),
