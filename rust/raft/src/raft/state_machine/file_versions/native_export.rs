@@ -184,11 +184,16 @@ fn vacant(
     namespace: &impl ReadableTable<&'static [u8], &'static [u8]>,
     path: &str,
     directory: bool,
+    native_root: Option<&str>,
 ) -> Result<bool> {
     if namespace.get(path.as_bytes()).map_err(failed)?.is_some() {
         return Ok(false);
     }
-    super::namespace::can_place(namespace, path, directory)
+    super::namespace::can_place(namespace, path, directory, |ancestor, row| {
+        native_root.is_none_or(|root| {
+            ancestor.len() <= root.len() || !super::super::mount_projection::is_declaration(row)
+        })
+    })
 }
 
 impl FullStateMachine {
@@ -229,6 +234,7 @@ impl FullStateMachine {
                     .map_err(failed)?,
                 path,
                 directory,
+                None,
             )?
         {
             return Ok(refuse("native path is occupied or reserved"));
@@ -273,7 +279,7 @@ impl FullStateMachine {
         state(&rows, &export.key(SELECTED)?)
     }
 
-    /// The current source's catalog entry, in this same immutable database view.
+    /// Resolve the source's catalog entry and intervening mount declarations in one view.
     pub fn native_observation(
         &self,
         export: &NativeExport,
@@ -302,7 +308,12 @@ impl FullStateMachine {
             .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
             .map_err(failed)?;
         if self.protected_in_read(&txn, path)?
-            || !vacant(&namespace, path, entry == NativeEntry::Directory)?
+            || !vacant(
+                &namespace,
+                path,
+                entry == NativeEntry::Directory,
+                Some(&export.root),
+            )?
         {
             return Ok(None);
         }

@@ -105,7 +105,7 @@ fn inspect_manifest(
             ));
         };
         if (path == "/" && !super::namespace::can_have_children(file.entry_type))
-            || !super::namespace::can_traverse(namespace, path, &previous)?
+            || !super::namespace::can_traverse(namespace, path, &previous, |_, _| true)?
         {
             return Ok(ManifestInspection::Incomplete(
                 "a leaf occupies a directory in the namespace",
