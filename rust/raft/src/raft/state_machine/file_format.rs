@@ -203,9 +203,9 @@ impl Operation {
     #[cfg(feature = "consensus")]
     pub(crate) fn native_exporter(&self) -> Option<u64> {
         match self {
-            Self::ReclaimNative(export)
-            | Self::SelectNativeExport { export, .. }
-            | Self::ObserveNative { export, .. } => Some(export.member),
+            Self::SelectNativeExport { export, .. } | Self::ObserveNative { export, .. } => {
+                Some(export.member)
+            }
             _ => None,
         }
     }
