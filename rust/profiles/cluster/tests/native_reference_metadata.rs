@@ -606,4 +606,22 @@ async fn measure_native_catalog_on_an_online_peer() {
             );
         }
     }
+
+    let saved = origin.root.path().join("detached");
+    std::fs::rename(&origin.disk, &saved).unwrap();
+    let missing = writer.readdir_names(dir, "").await;
+    std::fs::write(&origin.disk, b"inaccessible directory").unwrap();
+    let unreadable = writer.readdir_names(dir, "").await;
+    std::fs::remove_file(&origin.disk).unwrap();
+    std::fs::rename(saved, &origin.disk).unwrap();
+    assert!(writer
+        .readdir_names(dir, "")
+        .await
+        .unwrap()
+        .iter()
+        .any(|entry| entry.ends_with("/control-2")));
+    assert!(
+        missing.is_err() && unreadable.is_err(),
+        "missing={missing:?}, unreadable={unreadable:?}"
+    );
 }
