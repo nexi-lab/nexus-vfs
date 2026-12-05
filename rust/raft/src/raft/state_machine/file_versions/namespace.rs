@@ -40,13 +40,20 @@ impl FullStateMachine {
         let namespace = txn
             .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
             .map_err(failed)?;
-        if !can_traverse(&namespace, path, "")? {
-            return Ok(false);
-        }
-        if children_allowed {
-            return Ok(true);
-        }
-        Ok(path != "/"
-            && !super::super::table_has_prefix(&namespace, format!("{path}/").as_bytes())?)
+        can_place(&namespace, path, children_allowed)
     }
+}
+
+pub(super) fn can_place(
+    namespace: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    path: &str,
+    children_allowed: bool,
+) -> Result<bool> {
+    if !can_traverse(namespace, path, "")? {
+        return Ok(false);
+    }
+    if children_allowed {
+        return Ok(true);
+    }
+    Ok(path != "/" && !super::super::table_has_prefix(namespace, format!("{path}/").as_bytes())?)
 }

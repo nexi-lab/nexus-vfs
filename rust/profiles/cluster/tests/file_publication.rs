@@ -264,6 +264,8 @@ mod import_reads;
 mod learner_snapshot;
 #[path = "file_publication/namespace.rs"]
 mod namespace;
+#[path = "file_publication/native_export.rs"]
+mod native_export;
 #[path = "file_publication/native_retirement.rs"]
 mod native_retirement;
 #[path = "file_publication/ordinary_history.rs"]

@@ -48,6 +48,9 @@ impl FullStateMachine {
                 refuse("publication already selects another manifest")
             });
         }
+        if super::native_export::has_attachment(objects)? {
+            return Ok(refuse("native exports are still attached"));
+        }
         let namespace = txn
             .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
             .map_err(failed)?;

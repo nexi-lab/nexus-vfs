@@ -1617,6 +1617,16 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// # Timeout
     /// Commit and local visibility share one 10-second deadline.
     pub async fn propose(&self, command: Command) -> Result<CommandResult> {
+        if let Command::FileVersion(op) = &command {
+            if op
+                .native_exporter()
+                .is_some_and(|member| member != self.id())
+            {
+                return Err(RaftError::Config(
+                    "native export belongs to another member".into(),
+                ));
+            }
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(PROPOSAL_TIMEOUT_SECS);
         match self.propose_as_leader(&command, deadline).await {
             Err(RaftError::NotLeader { .. }) => self.forward_to_leader(command, deadline).await,

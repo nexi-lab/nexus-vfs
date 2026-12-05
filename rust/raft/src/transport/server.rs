@@ -793,7 +793,7 @@ impl ZoneTransportServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for ZoneTransportServiceImpl {
-    async fn prepare_file_reader_v4(
+    async fn prepare_file_reader_v5(
         &self,
         request: Request<super::proto::PrepareFileReaderRequest>,
     ) -> std::result::Result<Response<super::proto::PrepareFileReaderResponse>, Status> {
@@ -1261,7 +1261,15 @@ impl ZoneApiService for ZoneApiServiceImpl {
         // raw_command is also reachable over the generic public Propose RPC.
         // A missing dedicated file RPC does not isolate an enum variant. Return
         // a definite refusal before either direct or forwarded submission.
-        if matches!(cmd, Command::FileVersion(_)) {
+        if let Command::FileVersion(operation) = &cmd {
+            if operation
+                .native_exporter()
+                .is_some_and(|origin| Some(origin) != caller)
+            {
+                return Err(Status::permission_denied(
+                    "native export belongs to another member",
+                ));
+            }
             if !req.forwarded || !caller.is_some_and(|id| node.is_replication_member(id)) {
                 return Err(Status::permission_denied(
                     "file proposals must be forwarded by a zone member",
@@ -3254,7 +3262,7 @@ impl WitnessServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for WitnessServiceImpl {
-    async fn prepare_file_reader_v4(
+    async fn prepare_file_reader_v5(
         &self,
         request: Request<super::proto::PrepareFileReaderRequest>,
     ) -> std::result::Result<Response<super::proto::PrepareFileReaderResponse>, Status> {
