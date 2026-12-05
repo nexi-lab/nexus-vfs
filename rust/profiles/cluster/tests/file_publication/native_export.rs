@@ -186,6 +186,32 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     assert!(
         rejected(observe(&export, &a2, "/shelf/implicit", 2)).contains("directory has children")
     );
+    // A declaration inside this disk routes its descendants to another mount.
+    let nested_mount = FileMetadata {
+        path: "/shelf/implicit".into(),
+        entry_type: i32::from(kernel::meta_store::DT_MOUNT),
+        target_zone_id: "reading-room".into(),
+        ..Default::default()
+    };
+    created(
+        members[leader]
+            .runtime_handle()
+            .block_on(handles[leader].propose(Command::SetMetadata {
+                key: nested_mount.path.clone(),
+                value: nested_mount.encode_to_vec(),
+            }))
+            .unwrap(),
+    );
+    assert_eq!(
+        members[origin]
+            .runtime_handle()
+            .block_on(
+                handles[origin].read_linearizable(|sm| sm.native_observation(&export, nested))
+            )
+            .unwrap()
+            .unwrap(),
+        None
+    );
 
     let other = NativeExport {
         member: handles[leader].id(),
@@ -254,6 +280,11 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     );
     assert_eq!(state.native_observation(&export, control).unwrap(), None);
     assert_eq!(state.get_metadata(control).unwrap(), Some(authored));
+    assert_eq!(
+        state.native_observation(&export, nested).unwrap(),
+        None,
+        "the parent disk must not serve a child through a nested mount"
+    );
 
     for (export, disk, expected) in [
         (&export, source.path(), updated.as_slice()),
