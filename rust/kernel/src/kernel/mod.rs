@@ -4834,7 +4834,7 @@ mod tests {
         use crate::hal::distributed_coordinator::{
             ClusterInfo, CoordinatorResult, DistributedCoordinator, ShareInfo,
         };
-        use crate::meta_store::{LocalMetaStore, MetaStore};
+        use crate::meta_store::LocalMetaStore;
         use tempfile::TempDir;
 
         /// Minimal `DistributedCoordinator` impl that reports
