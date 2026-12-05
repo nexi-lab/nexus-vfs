@@ -68,6 +68,9 @@ jobs:
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib federation::cold_segment
       - name: "CAS publication: Concurrent mounts retain complete storage pairs"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib kernel::mount::tests
+      - name: Retired native mounts reject discovery from in-flight peer reads
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib core::vfs_router::drivers::retirement_tests
       - name: "CAS publication: Batch write results and commit notifications on the native filesystem"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test batch_write_outcomes
       - name: "CAS publication: Durable CAS ObjectStore composition"
@@ -77,6 +80,7 @@ jobs:
       - name: "CAS publication: Logical file size across CAS manifest and partial writes"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p backends --no-default-features --features driver-cas-local,driver-path-local,driver-local-connector --lib storage::cas_local::tests::manifest_shaped_content_keeps_its_logical_size_after_partial_writes
       - name: "Mounted file publication, migration and majority recovery"
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_publication
       - name: "File format admission with a running rc.21 voter or learner"
         if: runner.os == 'Linux'

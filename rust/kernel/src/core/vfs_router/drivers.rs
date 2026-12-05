@@ -31,15 +31,47 @@ pub(super) struct Binding {
 }
 
 enum Attachment {
-    Local(Arc<MountEntry>),
+    Local(InstalledDriver),
     Export(super::exports::Export),
 }
 
 impl Binding {
-    fn local(&self) -> Option<&Arc<MountEntry>> {
+    fn local(&self) -> Option<&Arc<DriverStorage>> {
         match &self.attachment {
-            Attachment::Local(entry) => Some(entry),
+            Attachment::Local(driver) => Some(&driver.storage),
             Attachment::Export(_) => None,
+        }
+    }
+}
+
+/// The installed slot alone owns discovery. Concurrent reads share the storage
+/// and may finish after the slot has been replaced or withdrawn.
+pub(super) struct InstalledDriver {
+    _observer: super::MountObserver,
+    pub(super) storage: Arc<DriverStorage>,
+}
+
+pub(super) struct DriverStorage {
+    pub(super) observer: super::MountObserverRef,
+    pub(super) backend: Option<Arc<dyn super::ObjectStore>>,
+    metastore: Option<Arc<dyn crate::meta_store::MetaStore>>,
+    pub(super) is_external: bool,
+    pub(super) is_cas: bool,
+}
+
+impl InstalledDriver {
+    fn new(entry: MountEntry, scope: NativeMountScope) -> Self {
+        let observer = super::MountObserver::within(scope);
+        let storage = Arc::new(DriverStorage {
+            observer: observer.reference(),
+            backend: entry.backend,
+            metastore: entry.metastore,
+            is_external: entry.is_external,
+            is_cas: entry.is_cas,
+        });
+        Self {
+            _observer: observer,
+            storage,
         }
     }
 }
@@ -141,7 +173,7 @@ impl DriverSite {
     fn bind_at(
         &self,
         namespace: &MountNamespace,
-        mut entry: MountEntry,
+        entry: MountEntry,
         target: Option<&Arc<MountDeclarations>>,
         subtree: &str,
     ) -> Result<(), MetaStoreError> {
@@ -149,15 +181,18 @@ impl DriverSite {
         if rows.as_ref().expect("checked image")[&self.key].subtree != subtree {
             return Err(self.changed());
         }
-        entry.observer = super::MountObserver::within(NativeMountScope {
-            image: Arc::downgrade(target.unwrap_or(&self.image)),
-            root: if target.is_some() {
-                subtree.to_owned()
-            } else {
-                self.key.clone()
+        let driver = InstalledDriver::new(
+            entry,
+            NativeMountScope {
+                image: Arc::downgrade(target.unwrap_or(&self.image)),
+                root: if target.is_some() {
+                    subtree.to_owned()
+                } else {
+                    self.key.clone()
+                },
+                local_declaration: target.is_none(),
             },
-            local_declaration: target.is_none(),
-        });
+        );
         let mut zones = namespace.host.0.lock();
         zones.retain(|zone| zone.strong_count() > 0);
         let zone = Arc::downgrade(&self.image);
@@ -168,22 +203,22 @@ impl DriverSite {
         let mut table = self.image.drivers.0.lock();
         let at = table.entry(self.key.clone()).or_default();
         let previous = at.iter_mut().find(|bound| bound.host.ptr_eq(&host));
-        let entry = Arc::new(entry);
-        let attachment = match target {
+        let (attachment, retired) = match target {
             Some(image) => {
                 let previous = previous.as_ref().and_then(|bound| match &bound.attachment {
                     Attachment::Export(export) => Some(&export.entry),
                     Attachment::Local(_) => None,
                 });
-                Attachment::Export(super::exports::Export::install(
+                let (export, retired) = super::exports::Export::install(
                     image,
                     &namespace.host,
                     subtree,
-                    &entry,
+                    driver,
                     previous,
-                )?)
+                )?;
+                (Attachment::Export(export), retired)
             }
-            None => Attachment::Local(entry),
+            None => (Attachment::Local(driver), None),
         };
         let entry = Binding { host, attachment };
         let old = if let Some(bound) = previous {
@@ -195,7 +230,7 @@ impl DriverSite {
         drop(table);
         drop(zones);
         drop(rows);
-        drop(old);
+        drop((old, retired));
         Ok(())
     }
 
@@ -244,7 +279,7 @@ impl DriverSite {
         Ok(RouteResult {
             observer: binding
                 .as_ref()
-                .map(|entry| entry.observer.reference())
+                .map(|entry| entry.observer.clone())
                 .unwrap_or_default(),
             file_publication: None,
             driver_zone_path: Some(format!(
@@ -487,3 +522,6 @@ mod tests {
         assert!(image.drivers.0.lock().is_empty());
     }
 }
+
+#[cfg(test)]
+mod retirement_tests;
