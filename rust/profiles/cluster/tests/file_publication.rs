@@ -388,6 +388,32 @@ fn start_voting_zone(
     (nodes, addresses, writer_index)
 }
 
+fn enable_voting_file_format(nodes: &[Arc<ZoneManager>], name: &str) -> usize {
+    let started = Instant::now();
+    loop {
+        for (index, candidate) in nodes.iter().enumerate() {
+            let member = candidate.get_zone(name).unwrap().consensus_node();
+            if member.is_leader() {
+                let prepared = candidate
+                    .runtime_handle()
+                    .block_on(member.enable_file_format());
+                if matches!(prepared, Ok(CommandResult::Success)) {
+                    return index;
+                }
+                assert!(
+                    started.elapsed() < DEADLINE,
+                    "reader preparation: {prepared:?}"
+                );
+            }
+        }
+        assert!(
+            started.elapsed() < DEADLINE,
+            "reader preparation did not commit"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     let disks: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -427,29 +453,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     );
     let node = nodes[writer_index].get_zone(name).unwrap().consensus_node();
     let runtime = nodes[writer_index].runtime_handle();
-    let started = Instant::now();
-    'prepare: loop {
-        for candidate in &nodes {
-            let member = candidate.get_zone(name).unwrap().consensus_node();
-            if member.is_leader() {
-                let prepared = candidate
-                    .runtime_handle()
-                    .block_on(member.enable_file_format());
-                if matches!(prepared, Ok(CommandResult::Success)) {
-                    break 'prepare;
-                }
-                assert!(
-                    started.elapsed() < DEADLINE,
-                    "reader preparation: {prepared:?}"
-                );
-            }
-        }
-        assert!(
-            started.elapsed() < DEADLINE,
-            "reader preparation did not commit"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    enable_voting_file_format(&nodes, name);
     let imports = [imported, indexed];
     let manifest = import_origin::import_manifest(&imports);
     for operation in imports

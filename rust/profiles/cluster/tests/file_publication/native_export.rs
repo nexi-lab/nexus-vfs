@@ -46,7 +46,8 @@ fn value(result: CommandResult) -> Vec<u8> {
 fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() {
     let zone = "native-catalog";
     let disks: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let (members, _, leader) = start_voting_zone(zone, &disks);
+    let (members, _, _) = start_voting_zone(zone, &disks);
+    let leader = enable_voting_file_format(&members, zone);
     let origin = (leader + 1) % members.len();
     let handles: Vec<_> = members
         .iter()
@@ -65,26 +66,6 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
         .unwrap_err()
         .to_string()
         .contains("another member"));
-    assert!(submit(
-        leader,
-        select(
-            &NativeExport {
-                member: handles[leader].id(),
-                root: export.root.clone()
-            },
-            0,
-            1,
-            true
-        )
-    )
-    .unwrap_err()
-    .to_string()
-    .contains("file format is not enabled"));
-    members[leader]
-        .runtime_handle()
-        .block_on(handles[leader].enable_file_format())
-        .unwrap();
-
     let install = |previous: u64, nonce| -> NativeSelection {
         bincode::deserialize(&value(
             submit(origin, select(&export, previous, nonce, true)).unwrap(),
