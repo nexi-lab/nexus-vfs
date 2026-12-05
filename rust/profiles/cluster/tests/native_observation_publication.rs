@@ -231,3 +231,67 @@ fn queued_observation_cannot_register_after_the_same_disk_and_store_return() {
         current.len() as u64
     );
 }
+
+#[test]
+#[ignore = "measures cold native catalog retention after a completed periodic scan"]
+fn measure_native_catalog_after_external_file_turnover() {
+    let disk = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let file = db.path().join("catalog.redb");
+    let ctx = OperationContext::new("observer", "root", true, None, true);
+    let store = Arc::new(LocalMetaStore::open(&file).unwrap());
+    let kernel = Arc::new(Kernel::new());
+    kernel
+        .mount(
+            "/shelf",
+            MountOptions::new(&ctx, "path-local")
+                .with_metastore(store.clone())
+                .with_backend(Arc::new(PathLocalBackend::new(disk.path(), false).unwrap())),
+        )
+        .unwrap();
+    for n in 0..128 {
+        std::fs::write(disk.path().join(format!("entry-{n:04}")), b"x").unwrap();
+    }
+    kernel.arm_metadata_sync("/shelf", "root");
+    let names = || store.list("/shelf/").unwrap().len();
+    assert_eq!(names(), 128);
+    for n in 0..128 {
+        std::fs::remove_file(disk.path().join(format!("entry-{n:04}"))).unwrap();
+    }
+    // The second name is created after the first is observed. A later scan
+    // has therefore started after the first scan finished enumerating the disk.
+    for marker in ["sentinel", "checkpoint"] {
+        std::fs::write(disk.path().join(marker), marker).unwrap();
+        let path = format!("/shelf/{marker}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while store.get(&path).unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "periodic scan did not observe {marker}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let visible = kernel
+        .sys_readdir_checked("/shelf", "root", true, Default::default())
+        .unwrap();
+    assert!(visible.iter().any(|(p, _)| p.ends_with("/checkpoint")));
+    let listed_removed = visible.iter().filter(|(p, _)| p.contains("entry-")).count();
+    let stat_removed = kernel
+        .try_stat("/shelf/entry-0000", "root")
+        .unwrap()
+        .is_some();
+    let rows = names();
+    let live = std::fs::read_dir(disk.path()).unwrap().count();
+    println!("LOCAL_NATIVE_TURNOVER after_scan_catalog={rows} live_disk_files={live} listed_removed={listed_removed} stat_removed={stat_removed}");
+    kernel.release_metastores();
+    drop(kernel);
+    drop(store);
+    let cold = LocalMetaStore::open(&file).unwrap();
+    assert!(cold.get("/shelf/sentinel").unwrap().is_some());
+    println!(
+        "LOCAL_NATIVE_TURNOVER reopened_catalog={} database_bytes={}",
+        cold.list("/shelf/").unwrap().len(),
+        std::fs::metadata(file).unwrap().len()
+    );
+}

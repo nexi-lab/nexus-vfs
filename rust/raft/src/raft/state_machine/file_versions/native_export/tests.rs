@@ -148,3 +148,116 @@ fn reclaiming_the_last_export_row_fences_first_installations_after_snapshot() {
         CommandResult::Value(_)
     ));
 }
+
+fn reclaimed(result: CommandResult) -> u64 {
+    let CommandResult::Value(raw) = result else {
+        panic!("reclaim returned {result:?}")
+    };
+    u64::from_be_bytes(raw.try_into().unwrap())
+}
+
+fn measure_restored_export(
+    state: &FullStateMachine,
+    export: &NativeExport,
+    observed: usize,
+) -> (usize, usize) {
+    let snapshot = state.snapshot().unwrap();
+    let fresh = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&fresh).unwrap();
+    restored.restore_snapshot(&snapshot).unwrap();
+    let visible = (1..=observed)
+        .filter(|n| {
+            restored
+                .native_observation(export, &format!("/shelf/entry-{n:04}"))
+                .unwrap()
+                .is_some()
+        })
+        .count();
+    (visible, snapshot.len())
+}
+
+#[test]
+#[ignore = "measures the native catalog under file turnover"]
+fn measure_native_catalog_with_a_continuously_attached_disk() {
+    let disk = tempfile::tempdir().unwrap();
+    let export = NativeExport {
+        member: 1,
+        root: "/shelf".into(),
+    };
+    let db = RedbStore::open_temporary().unwrap();
+    let mut state = FullStateMachine::new(&db).unwrap();
+    state.prepare_format_fixture();
+    let mut index = 0;
+    let mut submit = |state: &mut FullStateMachine, operation| {
+        index += 1;
+        state
+            .apply(index, &Command::FileVersion(operation))
+            .unwrap()
+    };
+    let selected: NativeSelection = match submit(
+        &mut state,
+        Operation::SelectNativeExport {
+            export: export.clone(),
+            expected_revision: 0,
+            request: [1; 16],
+            attached: true,
+        },
+    ) {
+        CommandResult::Value(raw) => bincode::deserialize(&raw).unwrap(),
+        other => panic!("select: {other:?}"),
+    };
+    let checkpoints = [0, 32, 128, 512];
+    for count in 0..=512 {
+        if count > 0 {
+            let name = format!("entry-{count:04}");
+            let file = disk.path().join(&name);
+            std::fs::write(&file, b"x").unwrap();
+            let size = std::fs::metadata(&file).unwrap().len();
+            let result = submit(
+                &mut state,
+                Operation::ObserveNative {
+                    export: export.clone(),
+                    selected: selected.clone(),
+                    path: format!("/shelf/{name}"),
+                    entry: NativeEntry::File {
+                        backend_path: name,
+                        size,
+                    },
+                },
+            );
+            assert!(matches!(result, CommandResult::Success));
+            std::fs::remove_file(file).unwrap();
+        }
+        if checkpoints.contains(&count) {
+            let reclaimed = reclaimed(submit(&mut state, Operation::ReclaimNative(export.clone())));
+            let (stored, bytes) = measure_restored_export(&state, &export, count);
+            let live = std::fs::read_dir(disk.path()).unwrap().count();
+            assert_eq!(live, 0);
+            println!("NATIVE_FILE_TURNOVER observed={count} disk_entries={live} restored_catalog_entries={stored} reclaimed={reclaimed} snapshot_bytes={bytes}");
+        }
+    }
+    assert!(matches!(
+        submit(
+            &mut state,
+            Operation::SelectNativeExport {
+                export: export.clone(),
+                expected_revision: selected.revision,
+                request: [2; 16],
+                attached: false
+            }
+        ),
+        CommandResult::Value(_)
+    ));
+    let mut total_reclaimed = 0;
+    for _ in 0..=512 {
+        let count = reclaimed(submit(&mut state, Operation::ReclaimNative(export.clone())));
+        if count == 0 {
+            break;
+        }
+        total_reclaimed += count;
+        assert!(total_reclaimed <= 512);
+    }
+    let (remaining, bytes) = measure_restored_export(&state, &export, 512);
+    assert_eq!(remaining, 0);
+    println!("NATIVE_FILE_TURNOVER retired_reclaimed={total_reclaimed} snapshot_bytes={bytes}");
+}
