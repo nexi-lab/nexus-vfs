@@ -150,6 +150,29 @@ impl MountNamespace {
         self.walk_path(path, allow_open, |_, _| false)
     }
 
+    pub(crate) fn root_declaration_store(
+        &self,
+        path: &str,
+        installing_zone: Option<&str>,
+    ) -> Result<Option<Arc<dyn MetaStore>>, MetaStoreError> {
+        let root = contracts::ROOT_ZONE_ID;
+        if !installing_zone.is_some_and(|zone| zone != root) {
+            let ZoneImage::Ready(image) = (self.open_zone)(root, true)? else {
+                return Err(MetaStoreError::Unavailable(
+                    "root mount declarations are unavailable".into(),
+                ));
+            };
+            let guard = image.rows.read();
+            let rows = guard.as_ref().ok_or_else(|| {
+                MetaStoreError::Unavailable("root mount declarations are unavailable".into())
+            })?;
+            if !rows.contains_key(path) {
+                return Ok(None);
+            }
+        }
+        Ok(Some((self.open_storage)(root, "/", "/")?.metadata))
+    }
+
     pub(super) fn declares_mount(
         &self,
         path: &str,

@@ -2920,7 +2920,7 @@ impl Kernel {
             let store = route
                 .as_ref()
                 .and_then(|r| r.metastore.clone())
-                .or_else(|| self.metastore.read().clone());
+                .or_else(|| self.boot_metastore());
             let Some(store) = store else { break };
             if store.exists(parent).map_err(|e| {
                 KernelError::from_metastore(&e, format!("mkdir parent({parent}): {e}"))
@@ -3235,7 +3235,7 @@ impl Kernel {
         }
 
         // 2. Route all paths (single lock acquisition on mount table via read lock)
-        let global_store = self.metastore.read().clone();
+        let global_store = self.boot_metastore();
         let mut routes = Vec::with_capacity(n);
         for req in reqs {
             let route = self.vfs_router.route(&req.path, &ctx.zone_id);

@@ -1312,6 +1312,21 @@ fn attaching_a_disk_at_a_cross_zone_mount_reaches_the_declared_backend() {
     kernel
         .attach_backend("/bookshelf", &ctx, "books", "path-local", backend)
         .unwrap();
+    kernel
+        .vfs_router_arc()
+        .add_mount("/private", "root", None, false);
+    let private = kernel.attach_backend(
+        "/private/hidden",
+        &ctx,
+        "books",
+        "path-local",
+        Arc::new(PathLocalBackend::new(disk.path(), true).unwrap()),
+    );
+    assert!(private.is_err());
+    assert!(store(&manager, "root")
+        .get("/private/hidden")
+        .unwrap()
+        .is_none());
     let other_disk = tempfile::tempdir().unwrap();
     let other = Arc::new(PathLocalBackend::new(other_disk.path(), true).unwrap());
     assert!(kernel
