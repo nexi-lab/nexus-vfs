@@ -9,9 +9,12 @@ use serde::{Deserialize, Serialize};
 
 pub mod journal;
 pub const PAGE: usize = 256 * 1024;
+/// Maximum data admitted to one provisional write in this reader format.
+pub const MAX_STAGING_BYTES: usize = 4 * PAGE;
 pub(super) mod body;
 mod reclaim;
 mod restore;
+mod staging;
 
 mod activation;
 mod attributes;
@@ -231,53 +234,12 @@ impl FullStateMachine {
             Operation::ActivatePublication(activation) => {
                 self.activate_files(txn, &mut rows, activation)
             }
-            Operation::Start(bytes) => {
-                if bytes.len() > PAGE {
-                    return Ok(refuse("extent exceeds page size"));
-                }
-                let key = header(index);
-                if rows.get(key.as_slice()).map_err(failed)?.is_some() {
-                    return Err(failed("reused stage ID"));
-                }
-                rows.insert(
-                    key.as_slice(),
-                    encode_header(bytes.len() as u64, 0).as_slice(),
-                )
-                .map_err(failed)?;
-                if !bytes.is_empty() {
-                    rows.insert(page(index, 0).as_slice(), bytes.as_slice())
-                        .map_err(failed)?;
-                }
-                Ok(CommandResult::Value(index.to_be_bytes().to_vec()))
-            }
+            Operation::Start(bytes) => staging::write(&mut rows, index, None, bytes),
             Operation::Extend {
                 stage,
                 offset,
                 bytes,
-            } => {
-                let key = header(*stage);
-                let current = rows
-                    .get(key.as_slice())
-                    .map_err(failed)?
-                    .map(|v| decode_header(v.value()))
-                    .transpose()?;
-                if current != Some((*offset, 0))
-                    || *offset == 0
-                    || offset % PAGE as u64 != 0
-                    || bytes.is_empty()
-                    || bytes.len() > PAGE
-                {
-                    return Ok(refuse("extent does not extend this open version"));
-                }
-                let Some(end) = offset.checked_add(bytes.len() as u64) else {
-                    return Ok(refuse("file too large"));
-                };
-                rows.insert(page(*stage, *offset).as_slice(), bytes.as_slice())
-                    .map_err(failed)?;
-                rows.insert(key.as_slice(), encode_header(end, 0).as_slice())
-                    .map_err(failed)?;
-                Ok(CommandResult::Success)
-            }
+            } => staging::write(&mut rows, *stage, Some(*offset), bytes),
             Operation::Publish {
                 key,
                 attributes,

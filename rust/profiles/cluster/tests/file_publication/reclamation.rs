@@ -1,6 +1,6 @@
 use super::workspace::Workspace;
 use super::*;
-use nexus_raft::raft::file_publication_trials::{journal::Change, PAGE};
+use nexus_raft::raft::file_publication_trials::{journal::Change, MAX_STAGING_BYTES, PAGE};
 use nexus_raft::raft::{FullStateMachine, StateMachine};
 use nexus_raft::transport::proto::nexus::core::FileMetadata;
 use prost::Message;
@@ -42,6 +42,82 @@ fn counts(sm: &FullStateMachine) -> (usize, usize, usize) {
         .unwrap()
         .objects_and_stages()
         .unwrap()
+}
+
+#[test]
+fn bounded_extents_reopen_as_pages_and_publish_only_the_complete_prefix() {
+    let w = Workspace::new();
+    let contents: Vec<u8> = (0..MAX_STAGING_BYTES + PAGE + 17)
+        .map(|offset| ((offset / PAGE) * 11 + offset % 197) as u8)
+        .collect();
+    let extent = |op| w.apply(Command::FileVersion(op));
+    assert!(matches!(
+        extent(Operation::Start(contents.clone())),
+        CommandResult::Error(_)
+    ));
+    assert_eq!(counts(&w.cold_image()), (0, 0, 0));
+    let (first, tail) = contents.split_at(MAX_STAGING_BYTES);
+    let stage = begin(&w, first);
+    let append = |offset, bytes: &[u8]| {
+        extent(Operation::Extend {
+            stage,
+            offset,
+            bytes: bytes.to_vec(),
+        })
+    };
+    let offset = first.len() as u64;
+    for rejected in [
+        append(0, tail),
+        append(offset, &contents),
+        append(offset, &[]),
+    ] {
+        assert!(matches!(rejected, CommandResult::Error(_)));
+    }
+    assert!(matches!(
+        w.apply(publish(stage, contents.len() as u64)),
+        CommandResult::Error(_)
+    ));
+    assert!(matches!(append(offset, tail), CommandResult::Success));
+    assert!(matches!(append(offset, tail), CommandResult::Error(_)));
+    assert!(matches!(
+        append(contents.len() as u64, b"late"),
+        CommandResult::Error(_)
+    ));
+
+    let mut cold = w.cold_image();
+    let pages = contents.len().div_ceil(PAGE);
+    assert_eq!(counts(&cold), (0, 1, pages));
+    assert!(cold
+        .published_file_view()
+        .unwrap()
+        .unwrap()
+        .metadata("/archive/winner")
+        .unwrap()
+        .is_none());
+    let command = publish(stage, contents.len() as u64);
+    assert!(matches!(
+        cold.apply(cold.last_applied_index() + 1, &command).unwrap(),
+        CommandResult::Value(_)
+    ));
+    assert!(matches!(w.apply(command), CommandResult::Value(_)));
+    assert_eq!(counts(&cold), (1, 0, pages));
+    let view = cold.published_file_view().unwrap().unwrap();
+    let row = view.metadata("/archive/winner").unwrap().unwrap();
+    let metadata = FileMetadata::decode(row.as_slice()).unwrap();
+    assert_eq!(
+        view.file_body(&metadata.content_id, 0, None).unwrap(),
+        contents
+    );
+    let ctx = OperationContext::new("reader", "root", true, None, true);
+    let live = w.observer.read("/right/winner", &ctx, 0, 0).unwrap();
+    assert_eq!(live.data.as_deref(), Some(contents.as_slice()));
+    for boundary in [PAGE, MAX_STAGING_BYTES, contents.len() - 17] {
+        let offset = boundary - 3;
+        let range = view
+            .file_body(&metadata.content_id, offset as u64, Some(8))
+            .unwrap();
+        assert_eq!(range, contents[offset..offset + 8]);
+    }
 }
 
 #[test]

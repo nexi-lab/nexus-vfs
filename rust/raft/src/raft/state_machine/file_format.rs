@@ -5,8 +5,8 @@ use redb::{ReadableDatabase, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 pub(super) const TABLE: &str = "sm_file_versions";
-pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v4";
-pub(super) const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v4";
+pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v5";
+pub(super) const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v5";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImportPage {
     pub key: String,
