@@ -39,6 +39,13 @@ fn parent_mount_route(
         })
 }
 
+/// How to obtain zone storage when the mount has no existing view.
+pub(crate) enum MountZone<'a> {
+    Existing,
+    Create,
+    Join(&'a str),
+}
+
 /// Coordinates durable mount declarations and local routing entries.
 pub(crate) struct DriverLifecycleCoordinator;
 
@@ -63,6 +70,7 @@ impl DriverLifecycleCoordinator {
         metastore: Option<Arc<dyn crate::meta_store::MetaStore>>,
         raft_backend: Option<Box<dyn std::any::Any + Send + Sync>>,
         is_external: bool,
+        target: MountZone<'_>,
     ) -> Result<(), KernelError> {
         // Resolve the PARENT zone's metastore via longest-prefix routing
         // (e.g. `/corp` resolves up to the `/` root-zone mount) and write
@@ -100,19 +108,61 @@ impl DriverLifecycleCoordinator {
                  can be persisted"
             )));
         }
-        if let Some(parent_route) = route {
-            // The applied namespace stops at a native driver. Its physical
-            // subtree cannot host a visible child declaration in this format.
-            if parent_route.driver_zone_path.is_some() {
-                return Err(KernelError::InvalidPath(format!(
-                    "mount {mount_point}: the parent is inside a native filesystem"
+        if route
+            .as_ref()
+            .is_some_and(|parent| parent.driver_zone_path.is_some())
+        {
+            return Err(KernelError::InvalidPath(format!(
+                "mount {mount_point}: the parent is inside a native filesystem"
+            )));
+        }
+        let coordinator = kernel.distributed_coordinator();
+        let federation = coordinator.is_initialized(kernel) && !zone_id.is_empty();
+        let parent_zone = route
+            .as_ref()
+            .map_or(contracts::ROOT_ZONE_ID, |r| r.zone_id.as_str());
+        let inherited = || {
+            if mount_point != "/"
+                && backend.is_some()
+                && parent_zone == zone_id
+                && match target {
+                    MountZone::Existing => true,
+                    MountZone::Create => federation,
+                    MountZone::Join(_) => false,
+                }
+            {
+                route.as_ref()?.metastore.clone()
+            } else {
+                None
+            }
+        };
+        let metastore = match metastore.or_else(inherited) {
+            Some(store) => Some(store),
+            None if federation => {
+                match target {
+                    MountZone::Existing => Ok(()),
+                    MountZone::Create => coordinator.create_zone(kernel, zone_id),
+                    MountZone::Join(addr) => coordinator.join_cluster(kernel, zone_id, addr, false),
+                }
+                .map_err(KernelError::Federation)?;
+                Some(
+                    coordinator
+                        .metastore_for_zone(kernel, zone_id)
+                        .map_err(KernelError::Federation)?,
+                )
+            }
+            None if matches!(target, MountZone::Existing) && parent_zone != zone_id => {
+                return Err(KernelError::Federation(format!(
+                    "zone {zone_id} is unavailable for mount {mount_point}"
                 )));
             }
-
+            None => None,
+        };
+        if let Some(parent_route) = route.as_ref() {
             let router = kernel.vfs_router_arc();
             let site = match router.mount_namespace.get() {
                 Some(ns) => ns
-                    .driver_site(&parent_route, mount_point, zone_id)
+                    .driver_site(parent_route, mount_point, zone_id)
                     .map_err(|e| {
                         KernelError::from_metastore(&e, format!("mount {mount_point}: {e}"))
                     })?
@@ -144,7 +194,7 @@ impl DriverLifecycleCoordinator {
                      durability; raft replay/followers will not see it (#44)",
                 );
             }
-            let persist = kernel.with_metastore_route(&parent_route, |ms| {
+            let persist = kernel.with_metastore_route(parent_route, |ms| {
                 // Idempotency (raft usage contract): the DT_MOUNT row is
                 // committed, replicated state. On resume it is already
                 // applied to the local state machine (replayed from disk),
@@ -248,6 +298,9 @@ impl DriverLifecycleCoordinator {
             raft_backend,
             is_external,
         )?;
+        if federation && zone_id != parent_zone {
+            let _ = coordinator.wire_mount(kernel, parent_zone, mount_point, zone_id);
+        }
         // Metadata sync (for out-of-band backends) is armed separately by
         // `Kernel::arm_metadata_sync` — it needs the owning `Arc<Kernel>`
         // for the reconcile thread's callback, which `DLC.mount` (holding
@@ -411,7 +464,16 @@ mod metadata_sync_wiring_tests {
         // synchronous initial walk over list_dir/stat and proposes rows.
         kernel
             .dlc
-            .mount(&kernel, "/tasks", "root", Some(backend), None, None, false)
+            .mount(
+                &kernel,
+                "/tasks",
+                "root",
+                Some(backend),
+                None,
+                None,
+                false,
+                crate::dlc::MountZone::Create,
+            )
             .expect("mount connector");
         kernel.arm_metadata_sync("/tasks", "root");
         let observer = kernel.vfs_router.route("/tasks", "root").unwrap().observer;
@@ -491,6 +553,7 @@ mod metadata_sync_wiring_tests {
                 None,
                 None,
                 false,
+                crate::dlc::MountZone::Create,
             )
             .unwrap();
         kernel.arm_metadata_sync("/tasks", "root");
@@ -510,7 +573,16 @@ mod metadata_sync_wiring_tests {
         let backend: Arc<dyn ObjectStore> = Arc::new(TreeBackend);
         kernel
             .dlc
-            .mount(&kernel, "/tasks", "root", Some(backend), None, None, false)
+            .mount(
+                &kernel,
+                "/tasks",
+                "root",
+                Some(backend),
+                None,
+                None,
+                false,
+                crate::dlc::MountZone::Create,
+            )
             .expect("mount");
         // Deliberately NOT calling arm_metadata_sync.
         assert!(!kernel
@@ -614,7 +686,16 @@ mod metadata_sync_wiring_tests {
         });
         kernel
             .dlc
-            .mount(&kernel, "/tasks", "root", Some(backend), None, None, false)
+            .mount(
+                &kernel,
+                "/tasks",
+                "root",
+                Some(backend),
+                None,
+                None,
+                false,
+                crate::dlc::MountZone::Create,
+            )
             .unwrap();
         let old = kernel.vfs_router.route("/tasks", "root").unwrap();
         let arming = Arc::clone(&kernel);
@@ -635,6 +716,7 @@ mod metadata_sync_wiring_tests {
                 None,
                 None,
                 false,
+                crate::dlc::MountZone::Create,
             )
             .unwrap();
         kernel.arm_metadata_sync("/tasks", "root");
@@ -672,6 +754,7 @@ mod metadata_sync_wiring_tests {
                 None,
                 None,
                 false,
+                crate::dlc::MountZone::Create,
             )
             .unwrap();
         kernel.arm_metadata_sync("/tasks", "root");
@@ -715,6 +798,7 @@ mod metadata_sync_wiring_tests {
                 None,
                 None,
                 false,
+                crate::dlc::MountZone::Create,
             )
             .expect("mount");
         kernel.arm_metadata_sync("/tasks", "root");
@@ -773,6 +857,7 @@ mod metadata_sync_wiring_tests {
                 None,
                 None,
                 false,
+                crate::dlc::MountZone::Create,
             )
             .expect("mount federation-zone connector");
         kernel.arm_metadata_sync("/shared/cc-tasks/founder", "sharedzone");
@@ -828,6 +913,7 @@ mod metadata_sync_wiring_tests {
                 None,
                 None,
                 false,
+                crate::dlc::MountZone::Create,
             )
             .expect("mount");
         // Deliberately NOT armed.
@@ -1020,6 +1106,7 @@ mod dt_mount_idempotency_tests {
                 Some(store.clone() as Arc<dyn MetaStore>),
                 None,
                 false,
+                crate::dlc::MountZone::Create,
             )
             .expect("mount parent /shared");
 
@@ -1033,6 +1120,7 @@ mod dt_mount_idempotency_tests {
                 None,
                 None,
                 false,
+                crate::dlc::MountZone::Create,
             )
             .expect("resume install must not block on a leader");
 
@@ -1062,6 +1150,7 @@ mod dt_mount_idempotency_tests {
                 Some(store.clone() as Arc<dyn MetaStore>),
                 None,
                 false,
+                crate::dlc::MountZone::Create,
             )
             .expect("mount parent /shared");
 
@@ -1073,6 +1162,7 @@ mod dt_mount_idempotency_tests {
             None,
             None,
             false,
+            crate::dlc::MountZone::Create,
         );
         assert!(
             result.is_err(),

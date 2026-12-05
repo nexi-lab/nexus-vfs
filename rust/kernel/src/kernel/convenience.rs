@@ -383,16 +383,16 @@ impl Default for GrepOptions {
 /// )?;
 /// ```
 pub struct MountOptions<'a> {
-    ctx: &'a OperationContext,
-    backend_name: &'a str,
-    backend: Option<Arc<dyn ObjectStore>>,
-    metastore: Option<Arc<dyn MetaStore>>,
-    raft_backend: Option<Box<dyn Any + Send + Sync>>,
-    io_profile: &'a str,
-    zone_id: &'a str,
-    is_external: bool,
-    source: Option<&'a str>,
-    remote_metastore: Option<Arc<dyn MetaStore>>,
+    pub(super) ctx: &'a OperationContext,
+    pub(super) backend_name: &'a str,
+    pub(super) backend: Option<Arc<dyn ObjectStore>>,
+    pub(super) metastore: Option<Arc<dyn MetaStore>>,
+    pub(super) raft_backend: Option<Box<dyn Any + Send + Sync>>,
+    pub(super) io_profile: &'a str,
+    pub(super) zone_id: &'a str,
+    pub(super) is_external: bool,
+    pub(super) source: Option<&'a str>,
+    pub(super) remote_metastore: Option<Arc<dyn MetaStore>>,
 }
 
 impl<'a> MountOptions<'a> {
@@ -425,8 +425,8 @@ impl<'a> MountOptions<'a> {
         self
     }
 
-    /// Attach a per-mount metastore. Default = the kernel's global
-    /// metastore handles this mount.
+    /// Override metadata storage for this mount. A backend mounted within its
+    /// existing federated zone inherits the parent namespace view.
     pub fn with_metastore(mut self, metastore: Arc<dyn MetaStore>) -> Self {
         self.metastore = Some(metastore);
         self
