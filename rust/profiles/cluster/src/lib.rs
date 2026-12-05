@@ -3546,44 +3546,8 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     );
 
     // ── Driver-plugin mounts (§10) ───────────────────────────────────
-    // Parse `--mount-driver name:zone:vfs-path:config-json` and mount
-    // each entry through the kernel's normal mount surface.  Order
-    // contract:
-    //   1. `--plugin-dir` scan already loaded the dylibs above.
-    //   2. Federation static-topology bootstrap has staged the
-    //      declared zones + cross-zone mounts (`--cluster-init*`)
-    //      and `RaftDistributedCoordinator::install_with_kernel` has
-    //      just flipped `is_initialized` to true.  That gates the
-    //      `kernel.mount(..)` zone-create-on-mount path inside
-    //      `sys_setattr DT_MOUNT` — required when the operator names
-    //      a separate zone that doesn't yet exist.
-    //   3. PeerBlobClient is installed so cross-node fetches on
-    //      `last_writer_address` already-replicated bytes have a
-    //      transport to ride.
-    //   4. **Topology has fully converged** (the drain below).  Without
-    //      this gate, `--mount-driver`'s `dlc.mount` call runs while
-    //      the env-listed cross-zone mounts (e.g. `/shared=sharedzone`)
-    //      are still in `pending_mounts` — `vfs_router.route()` for the
-    //      driver's vfs-path then finds only `/` (root) as the parent,
-    //      so the DT_MOUNT entry lands in root's metastore (non-
-    //      federated, never replicated) instead of the operator-
-    //      specified target zone's state machine, and peers joining
-    //      later see `count=1` from `replay_mounts_for_zone` — only
-    //      the `/shared` mount itself, not the nested driver mount
-    //      operators installed under it.  The single sync drain
-    //      collapses the race deterministically.
-    //
-    // `vfs_path` must be non-`/` (the boot mount owns that point);
-    // `zone` is operator-supplied without further constraint — root
-    // is the single-canonical node-local case (same-zone routing
-    // keeps it strictly local), a separate raft zone is the case
-    // operators reach for when extending the mount across peers.
-
-    // Order step (4): drain pending mounts before any driver-mount
-    // runs.  `apply_topology_async` is idempotent + crash-safe; when
-    // `pending_mounts` is empty (no FEDERATION env, or topology
-    // already converged from a prior tick) this is a near-zero-cost
-    // no-op.
+    // Driver paths are resolved against the applied federation topology. Finish
+    // pending declarations before attaching plugins to the hosted zones.
     if !common.mount_drivers.is_empty() && !zm.pending_mounts().is_empty() {
         // Bounded retry: under contention the leader may not be elected
         // yet on the very first call.  Cap at 30 ticks of TOPOLOGY_TICK
@@ -3658,72 +3622,23 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                 )
             })?;
 
-        // Inherit the parent federation mount's `ZoneMetaStore` Arc so
-        // this driver mount sees the SAME path-translation anchor as
-        // every other surface on the same federated zone.
-        //
-        // Why: `coordinator.metastore_for_zone(zone)` (the auto-fallback
-        // `sys_setattr DT_MOUNT` would take on `(None, None)`) returns
-        // a fresh `ZoneMetaStore` rooted at canonical `/<zone_id>` — the
-        // raft-internal namespace.  But the federation mount (e.g.
-        // `/shared` → sharedzone) installed its own `ZoneMetaStore`
-        // rooted at the global path `/shared` via
-        // `wire_mount_core::install_metastore`.  Two different mount
-        // points = two different `to_zone_key` translations applied to
-        // the same state machine — writes through one anchor end up
-        // under keys reads through the other never look up.  The
-        // smoking-gun symptom: joiner serves bytes + `observe_backend_content`
-        // proposes metadata, raft replicates the entry, but founder's
-        // `vfs_stat` still reports `found=False` because its lookup
-        // translates the path differently from the writer's.
-        //
-        // The federation mount's metastore is the SSOT for the federated
-        // zone's namespace.  Look it up via `vfs_router.route()` against
-        // the parent directory (parent of `vfs_path`); the recursive
-        // descent (#48) routes through the federation mount and hands
-        // back its installed `metastore`.  Pass that exact `Arc` into
-        // `MountOptions.with_metastore` so `sys_setattr DT_MOUNT` takes
-        // the explicit-metastore branch and skips the auto-fallback
-        // entirely.
-        //
-        // Falls back to no override when the parent route has no
-        // metastore (driver mount under a non-federation parent, e.g.
-        // root with a `PathLocal` backend): `sys_setattr` will then take
-        // its `(None, _) => None` branch as before, which is correct —
-        // such mounts route to the kernel's global metastore where
-        // `to_zone_key` is a no-op.
-        let parent_metastore = {
-            let parent_dir = spec
-                .vfs_path
-                .rsplit_once('/')
-                .map(|(p, _)| p)
-                .unwrap_or("/");
-            let parent_dir = if parent_dir.is_empty() {
-                "/"
-            } else {
-                parent_dir
-            };
-            kernel
-                .vfs_router_arc()
-                .route(parent_dir, contracts::ROOT_ZONE_ID)
-                .and_then(|r| r.metastore)
-        };
-
-        let mut opts = MountOptions::new(&boot_ctx, &spec.name)
-            .with_backend(backend)
-            .with_zone(&spec.zone_id);
-        if let Some(ms) = parent_metastore {
-            opts = opts.with_metastore(ms);
-        }
-        kernel.mount(&spec.vfs_path, opts).map_err(|e| {
-            anyhow::anyhow!(
-                "mount driver '{}' at zone '{}' path '{}': {:?}",
-                spec.name,
-                spec.zone_id,
-                spec.vfs_path,
-                e,
+        kernel
+            .attach_backend(
+                &spec.vfs_path,
+                &boot_ctx,
+                &spec.zone_id,
+                &spec.name,
+                backend,
             )
-        })?;
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "mount driver '{}' at zone '{}' path '{}': {:?}",
+                    spec.name,
+                    spec.zone_id,
+                    spec.vfs_path,
+                    e,
+                )
+            })?;
         tracing::info!(
             driver = %spec.name,
             zone_id = %spec.zone_id,

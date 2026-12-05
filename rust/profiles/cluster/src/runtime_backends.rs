@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use kernel::hal::object_store_provider::{get_provider, ObjectStoreProviderArgs};
-use kernel::kernel::convenience::{KernelConvenience, MountOptions};
 use kernel::kernel::{Kernel, OperationContext};
 use serde::Deserialize;
 
@@ -96,25 +95,17 @@ impl RuntimeBackends {
             let backend = built
                 .backend
                 .context("runtime backend was not constructed")?;
-            let parent = mount
-                .path
-                .rsplit_once('/')
-                .map(|(parent, _)| parent)
-                .unwrap_or("/");
-            let parent = if parent.is_empty() { "/" } else { parent };
-            let parent_metastore = kernel
-                .vfs_router_arc()
-                .route(parent, contracts::ROOT_ZONE_ID)
-                .and_then(|route| route.metastore);
-            let mut options = MountOptions::new(&boot_ctx, &mount.backend_name)
-                .with_backend(backend)
-                .with_zone(contracts::ROOT_ZONE_ID);
-            if let Some(metastore) = parent_metastore {
-                options = options.with_metastore(metastore);
-            }
-            kernel.mount(&mount.path, options).map_err(|error| {
-                anyhow::anyhow!("install runtime backend at {}: {error:?}", mount.path)
-            })?;
+            kernel
+                .attach_backend(
+                    &mount.path,
+                    &boot_ctx,
+                    contracts::ROOT_ZONE_ID,
+                    &mount.backend_name,
+                    backend,
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!("install runtime backend at {}: {error:?}", mount.path)
+                })?;
             tracing::info!(path = %mount.path, backend_type = %mount.backend_type, "runtime backend installed");
             // Constructor parameters can contain a provider credential. They
             // are consumed by the live backend, never written to the metastore.

@@ -24,6 +24,61 @@ use crate::vfs_router::canonicalize_mount_path as canonicalize;
 use super::{Kernel, KernelError};
 
 impl Kernel {
+    /// Install an operator-provided backend in an existing zone.
+    pub fn attach_backend(
+        &self,
+        path: &str,
+        ctx: &super::OperationContext,
+        zone: &str,
+        name: &str,
+        backend: Arc<dyn crate::abc::object_store::ObjectStore>,
+    ) -> Result<super::SysSetAttrResult, KernelError> {
+        let opts = super::convenience::MountOptions::new(ctx, name)
+            .with_zone(zone)
+            .with_backend(backend);
+        self.install_mount(path, opts, crate::dlc::MountZone::Existing)
+    }
+
+    pub(super) fn install_mount(
+        &self,
+        path: &str,
+        opts: super::convenience::MountOptions<'_>,
+        target: crate::dlc::MountZone<'_>,
+    ) -> Result<super::SysSetAttrResult, KernelError> {
+        self.check_metadata_permission(path, crate::Permission::Write, opts.ctx)?;
+        self.dlc.mount(
+            self,
+            path,
+            opts.zone_id,
+            opts.backend,
+            opts.metastore,
+            opts.raft_backend,
+            opts.is_external,
+            target,
+        )?;
+        if let Some(remote) = opts.remote_metastore {
+            let key = crate::vfs_router::canonicalize_mount_path(path, opts.zone_id);
+            self.vfs_router.install_metastore(&key, remote);
+        }
+        let mut event = crate::core::dispatch::FileEvent::new(
+            crate::core::dispatch::FileEventType::Mount,
+            path,
+        );
+        event.zone_id = Some(opts.zone_id.to_owned());
+        self.dispatch_observers(&event);
+        Ok(super::SysSetAttrResult {
+            path: path.to_string(),
+            created: true,
+            entry_type: i32::from(crate::meta_store::DT_MOUNT),
+            backend_name: Some(opts.backend_name.to_owned()),
+            capacity: None,
+            updated: Vec::new(),
+            shm_path: None,
+            data_rd_fd: None,
+            space_rd_fd: None,
+        })
+    }
+
     // ── Mount-table primitives (composed by sys_setattr DT_MOUNT) ──────
 
     /// Add a mount: inserts a routing table entry + optional per-mount
