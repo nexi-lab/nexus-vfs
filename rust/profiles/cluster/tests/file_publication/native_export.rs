@@ -49,6 +49,7 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     let (members, _, _) = start_voting_zone(zone, &disks);
     let leader = enable_voting_file_format(&members, zone);
     let origin = (leader + 1) % members.len();
+    let survivor = (origin + 1) % members.len();
     let handles: Vec<_> = members
         .iter()
         .map(|m| m.get_zone(zone).unwrap().consensus_node())
@@ -152,7 +153,7 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     .contains("still attached"));
     let gc = || {
         u64::from_be_bytes(
-            value(submit(origin, Operation::ReclaimNative(export.clone())).unwrap())
+            value(submit(survivor, Operation::ReclaimNative(export.clone())).unwrap())
                 .try_into()
                 .unwrap(),
         )
@@ -208,11 +209,14 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     assert!(rejected(observe(&export, &a2, path, 100)).contains("selection changed"));
     assert_eq!(inspect(leader, &export), None);
     assert_eq!((gc(), gc()), (3, 0));
-    let vacant = members[leader]
-        .runtime_handle()
-        .block_on(handles[leader].read_linearizable(|sm| sm.native_selection(&export)))
-        .unwrap()
-        .unwrap();
+    let current_selection = || {
+        members[leader]
+            .runtime_handle()
+            .block_on(handles[leader].read_linearizable(|sm| sm.native_selection(&export)))
+            .unwrap()
+            .unwrap()
+    };
+    let vacant = current_selection();
     assert!(matches!(vacant, NativeExportState::Vacant(index) if index > detached.revision));
     assert!(rejected(select(&export, 0, 1, true)).contains("selection changed"));
     assert!(rejected(select(&export, detached.revision, 5, true)).contains("selection changed"));
@@ -220,7 +224,23 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     assert!(fresh.revision > vacant.revision());
     assert_eq!(inspect(leader, &export), None);
     assert_eq!(inspect(leader, &other), Some(file(path, 77)));
-    for manager in members {
-        manager.shutdown();
-    }
+    created(submit(origin, observe(&export, &fresh, path, 35)).unwrap());
+    assert_eq!(gc(), 0);
+    assert_eq!(inspect(leader, &export), Some(file(path, 35)));
+    assert!(submit(survivor, select(&export, fresh.revision, 6, false))
+        .unwrap_err()
+        .to_string()
+        .contains("another member"));
+    let retired: NativeSelection = bincode::deserialize(&value(
+        submit(origin, select(&export, fresh.revision, 6, false)).unwrap(),
+    ))
+    .unwrap();
+    members[origin].shutdown();
+    assert_eq!((gc(), gc()), (1, 0));
+    assert!(
+        matches!(current_selection(), NativeExportState::Vacant(index) if index > retired.revision)
+    );
+    assert_eq!(inspect(leader, &other), Some(file(path, 77)));
+    members[survivor].shutdown();
+    members[leader].shutdown();
 }
