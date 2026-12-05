@@ -8,7 +8,7 @@ pub(super) type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 // The legacy header would declare one metadata key containing one invalid UTF-8
 // byte. Every legacy reader rejects it before it can install a partial image.
 const SENTINEL: &[u8] = b"\x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\xff";
-const FILE_VERSION: u8 = 2;
+const FILE_VERSION: u8 = 3;
 
 pub(super) fn storage_error(error: impl std::fmt::Display) -> RaftError {
     RaftError::Storage(format!("file snapshot: {error}"))
@@ -107,7 +107,7 @@ mod tests {
             state
                 .apply(
                     1,
-                    &Command::FileVersion(Operation::ActivatePublication(digest))
+                    &Command::FileVersion(Operation::activate_publication(digest))
                 )
                 .unwrap(),
             CommandResult::Success
@@ -124,7 +124,7 @@ mod tests {
         assert_eq!(expected.len(), 4);
         let truncated = &image[..image.len() - 1];
         assert!(state.restore_snapshot(truncated).is_err());
-        for version in [1, FILE_VERSION + 1] {
+        for version in [1, 2, FILE_VERSION + 1] {
             let mut unsupported = image.clone();
             unsupported[SENTINEL.len()] = version;
             assert!(state.restore_snapshot(&unsupported).is_err());
