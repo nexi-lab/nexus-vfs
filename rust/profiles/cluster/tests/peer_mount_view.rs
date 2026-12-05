@@ -8,6 +8,52 @@ use nexus_raft::{blob_fetcher, blob_fetcher_handler};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+#[tokio::test]
+async fn peer_discovery_remains_readable_after_reopening_the_catalog() {
+    use nexus_raft::blob_fetcher::BlobFetcher;
+    use nexus_raft::blob_fetcher_handler::KernelBlobFetcher;
+
+    let disk = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let database = state.path().join("catalog.redb");
+    let path = "/shelf/books/ledger";
+    let payload = b"ledger on the mounted disk";
+    std::fs::create_dir(disk.path().join("books")).unwrap();
+    std::fs::write(disk.path().join("books/ledger"), payload).unwrap();
+    let ctx = OperationContext::new("reader", "root", true, None, true);
+    let mount = || {
+        let store = Arc::new(LocalMetaStore::open(&database).unwrap());
+        let kernel = Arc::new(Kernel::new());
+        kernel
+            .mount(
+                "/shelf",
+                MountOptions::new(&ctx, "path-local")
+                    .with_metastore(store.clone())
+                    .with_backend(Arc::new(PathLocalBackend::new(disk.path(), false).unwrap())),
+            )
+            .unwrap();
+        (store, kernel)
+    };
+    {
+        let (store, kernel) = mount();
+        assert!(store.get(path).unwrap().is_none());
+        assert_eq!(
+            KernelBlobFetcher::new(kernel).read(path).await.unwrap(),
+            payload
+        );
+    }
+
+    let (store, kernel) = mount();
+    let fetcher = KernelBlobFetcher::new(kernel.clone());
+    assert_eq!(fetcher.read_in_zone("root", path).await.unwrap(), payload);
+    assert_eq!(
+        kernel.read(path, &ctx, 0, 0).unwrap().data.as_deref(),
+        Some(payload.as_slice())
+    );
+    let row = store.get(path).unwrap().unwrap();
+    assert_eq!(row.content_id.as_deref(), Some("books/ledger"));
+}
+
 struct DiskRead {
     disk: PathLocalBackend,
     read: mpsc::Sender<()>,
@@ -90,7 +136,10 @@ fn replacing_a_mount_view_during_a_peer_read_keeps_the_new_store_clean() {
         b"old contents"
     );
     let fresh = replacement.get(path).unwrap().unwrap();
-    assert_eq!((fresh.size, fresh.content_id.as_deref()), (12, None));
+    assert_eq!(
+        (fresh.size, fresh.content_id.as_deref()),
+        (12, Some("ledger"))
+    );
 }
 
 /// A failed metadata read must stop the routed request before disk discovery.
