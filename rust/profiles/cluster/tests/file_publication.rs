@@ -258,6 +258,8 @@ mod namespace;
 mod native_retirement;
 #[path = "file_publication/ordinary_history.rs"]
 mod ordinary_history;
+#[path = "file_publication/overwrite_latency.rs"]
+mod overwrite_latency;
 #[path = "file_publication/reclamation.rs"]
 mod reclamation;
 #[path = "file_publication/recorded_restore.rs"]
