@@ -732,8 +732,8 @@ enum Cmd {
         /// looking for zones (presence of `<zone>/raft/raft.redb`).
         #[arg(long)]
         data_dir: PathBuf,
-        /// Restrict the audit to a single zone id — defaults to all
-        /// zones found on disk.
+        /// Inspect this zone. A live audit queries its current status directly.
+        /// Omitting the selector audits the zones discovered in the data directory.
         #[arg(long)]
         zone: Option<String>,
         /// Audit the running daemon's replication (peer progress, replica
@@ -2974,13 +2974,31 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                     .map_err(|e| anyhow::anyhow!("resume re-assert founder topology: {}", e))?;
             }
 
+            // Publications repair paths for existing memberships. A peer publishing
+            // another zone does not select this node as a new member on restart.
+            // Old stores can predate saved intents; their hosted catalog still counts.
+            let mut resumed_roles: std::collections::BTreeMap<_, _> = zm
+                .registry()
+                .list_zones()
+                .into_iter()
+                .map(|zone| (zone, nexus_raft::identity::IdentityZoneRole::Learner))
+                .collect();
+            for intent in &identity_zones {
+                resumed_roles.insert(intent.zone_id.clone(), intent.as_role);
+            }
+            resumed_roles.remove(contracts::ROOT_ZONE_ID);
+            resumed_roles.remove(contracts::CONTROL_ZONE_ID);
+            let resumed_intent: Vec<_> = resumed_roles
+                .into_iter()
+                .map(|(zone_id, as_role)| nexus_raft::identity::IdentityZone { zone_id, as_role })
+                .collect();
             let reconciled = reconcile_federation_from_peers(
                 zm.clone(),
                 node_id,
                 self_address.clone(),
                 common.data_dir.clone(),
                 resume_peers,
-                &identity_zones,
+                &resumed_intent,
             )
             .await?;
             tracing::info!(
@@ -3068,16 +3086,19 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         let is_founder = common.data_dir.join("tls").join("ca-key.pem").exists();
         let zm_cz = zm.clone();
         let self_addr_cz = self_address.clone();
-        let peers_cz = cli_peer_addrs.clone();
         let control_zone = contracts::CONTROL_ZONE_ID.to_string();
         tokio::task::spawn_blocking(move || {
-            let peers: &[NodeAddress] = if is_founder { &[] } else { &peers_cz };
+            let peers = if is_founder {
+                Vec::new()
+            } else {
+                zm_cz.seed_peers()
+            };
             nexus_raft::distributed_coordinator::bootstrap_or_join_zone(
                 zm_cz.as_ref(),
                 &control_zone,
                 node_id,
                 &self_addr_cz,
-                peers,
+                &peers,
                 /* bootstrap_new */ is_founder,
                 /* max_attempts  */
                 (!is_founder).then_some(nexus_raft::distributed_coordinator::BOUNDED_JOIN_ATTEMPTS),

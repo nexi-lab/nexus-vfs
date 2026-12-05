@@ -510,9 +510,13 @@ whichever content_id its backends understand. That indirection names strictly
 more than the writer's own address could, and it keeps a backend-internal
 identifier from crossing a node boundary.
 
-**The A2A mailbox plane is EC, not SC.** Mailbox writes select
-`Consistency::Ec` (local-apply + async replicate + LWW) rather than raft
-consensus, so cross-machine mailbox traffic does not pay WAN consensus latency.
+**Zone-backed A2A mailboxes.** The mounted metadata store proposes directory
+updates and WAL stream appends through Raft. A mailbox append needs a
+committing majority. Callers of the Rust zone API can explicitly select
+`Consistency::Ec` for ordinary metadata sets and deletes. Those calls
+acknowledge a local write and replicate it asynchronously.
+[Mounted metadata and streams](../rust/raft/src/zone_meta_store.rs) ·
+[Rust zone API](../rust/raft/src/zone_handle.rs).
 
 #### CAS Semantics in Federation
 

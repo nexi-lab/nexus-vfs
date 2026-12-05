@@ -311,7 +311,7 @@ fn directory(path: &str, route: &RouteResult, kind: u8) -> StatResult {
         ..Default::default()
     })
 }
-fn resolve_miss(store: &dyn MetaStore, path: &str) -> Result<StatLookup, KernelError> {
+pub(super) fn resolve_miss(store: &dyn MetaStore, path: &str) -> Result<StatLookup, KernelError> {
     let mut results = store.resolve_stat_misses(&[path]).map_err(store_error)?;
     if results.len() != 1 {
         return Err(incomplete());

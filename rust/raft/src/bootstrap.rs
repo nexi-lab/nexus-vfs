@@ -740,7 +740,7 @@ mod tests {
                 );
                 assert!(
                     mounts.is_empty(),
-                    "DT_MOUNT entries replay via raft state, not boot dispatch"
+                    "a joiner discovers published mounts from its peers"
                 );
             }
             other => panic!("expected JoinFederationZones, got {other:?}"),

@@ -1461,6 +1461,9 @@ impl Kernel {
         ctx: &OperationContext,
         recursive: bool,
     ) -> Result<SysUnlinkResult, KernelError> {
+        use crate::abc::meta_store::StatLookup;
+        use crate::abc::object_store::StorageError;
+
         let miss = |et: u8| {
             Ok(SysUnlinkResult {
                 hit: false,
@@ -1549,7 +1552,19 @@ impl Kernel {
                     None => return miss(0),
                 }
             } else {
-                read_metadata(route.metastore.as_deref(), path)?
+                let store = route.metastore.as_deref();
+                match (store, read_metadata(store, path)?) {
+                    (Some(store), None) => match super::stat::resolve_miss(store, path)? {
+                        StatLookup::Entry(entry) => Some(*entry),
+                        StatLookup::Directory => Some(FileMetadata {
+                            path: path.to_string(),
+                            entry_type: DT_DIR,
+                            ..Default::default()
+                        }),
+                        StatLookup::Missing => None,
+                    },
+                    (_, entry) => entry,
+                }
             };
 
             match meta {
@@ -1623,7 +1638,21 @@ impl Kernel {
                         // `rmdir` is the tool: it tolerates a missing row, and it is
                         // where the non-empty refusal lives, so `recursive` keeps meaning
                         // what it means everywhere else.
-                        if matches!(backend.stat(&route.backend_path), Ok(s) if s.is_dir) {
+                        let is_dir = match backend.stat(&route.backend_path) {
+                            Ok(stat) => stat.is_dir,
+                            Err(StorageError::NotFound(_) | StorageError::NotSupported(_)) => false,
+                            Err(StorageError::IOError(error))
+                                if error.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                false
+                            }
+                            Err(error) => {
+                                return Err(KernelError::BackendError(format!(
+                                    "stat before unlink({path}): {error:?}"
+                                )))
+                            }
+                        };
+                        if is_dir {
                             let removed = self.rmdir(path, ctx, recursive)?;
                             return Ok(SysUnlinkResult {
                                 hit: removed.hit,
@@ -1648,22 +1677,13 @@ impl Kernel {
                                     size: 0,
                                 });
                             }
-                            Err(crate::abc::object_store::StorageError::NotFound(_)) => {
-                                // backend agrees the file isn't there
-                                // — genuine miss, fall through.
-                            }
-                            Err(crate::abc::object_store::StorageError::NotSupported(_)) => {
-                                // backend doesn't support delete_file
-                                // (CAS / remote / api connectors) —
-                                // legacy miss behaviour.
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    path = %path,
-                                    error = ?e,
-                                    "sys_unlink: backend.delete_file failed on metastore-miss \
-                                     fall-through; surfacing as miss",
-                                );
+                            Err(StorageError::NotFound(_) | StorageError::NotSupported(_)) => {}
+                            Err(StorageError::IOError(error))
+                                if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                return Err(KernelError::BackendError(format!(
+                                    "unlink({path}): {error:?}"
+                                )))
                             }
                         }
                     }
@@ -1795,7 +1815,9 @@ impl Kernel {
             self.lock_manager
                 .blocking_acquire(path, LockMode::Write, self.vfs_lock_timeout_ms());
         if lock_handle == 0 {
-            return miss(entry.entry_type);
+            return Err(KernelError::WouldBlock(format!(
+                "timed out acquiring write lock for {path}"
+            )));
         }
 
         // 6. Atomic metastore delete + dcache evict (metadata-first ordering).
@@ -1805,6 +1827,7 @@ impl Kernel {
         // from a failed backend delete are collected by a background GC sweep.
         // The inverse ordering (backend-first) risks deleting bytes while leaving
         // live metadata if the metastore call fails — unrecoverable data loss.
+        let entry_type = entry.entry_type;
         let removed = match file_owner {
             Some(files) => files.unlink(path),
             None => match route.metastore.as_deref() {
@@ -1820,7 +1843,7 @@ impl Kernel {
                 self.lock_manager.do_release(lock_handle);
                 other
                     .map_err(|e| KernelError::from_metastore(&e, format!("unlink({path}): {e}")))?;
-                return miss(DT_REG);
+                return miss(entry_type);
             }
         };
         if file_owner.is_none() {

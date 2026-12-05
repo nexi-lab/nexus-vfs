@@ -75,9 +75,9 @@ async fn mount_via_a_follower_of_the_parent_succeeds_with_real_facts() {
         .await
         .expect("founder founds the target zone");
     founder
-        .wait_for_log("ZoneRuntimeService live", BUDGET)
+        .wait_ready(BUDGET)
         .await
-        .expect("typed surface wired on the founder");
+        .expect("both declared mounts applied before the joiner discovers them");
 
     // Joiner: enrolls, joins both zones (parent as learner — never its
     // leader; the founder holds the vote).

@@ -18,6 +18,11 @@ syntax = "proto3";
 
 package nexus.grpc.vfs;
 
+// A FAILED_PRECONDITION from a mutation carries nexus-zone-precondition
+// in the gRPC trailers. "refused" is a definitive refusal of this request.
+// "in-flight" means to query or retry the same operation. "recovery-required"
+// means the recorded intent needs operator reconciliation before execution.
+// Older servers can return FAILED_PRECONDITION without a disposition.
 service ZoneRuntimeService {
   // Create a new tenant/data zone. Idempotent per operation_id; the same
   // request replays the original receipt, a different one is refused.
@@ -25,7 +30,8 @@ service ZoneRuntimeService {
 
   // Join an existing zone: request membership through the node's seed
   // addresses. JOINED means this node's applied ConfState names it as the
-  // requested learner or voter. No leader admitting it is UNAVAILABLE: the
+  // requested learner or voter on a new execution. A replay returns the
+  // evidence recorded by the original execution. No leader admitting it is UNAVAILABLE: the
   // operation stays PENDING with no replica left behind, and a retry of the
   // same operation_id drives it again. NEVER bootstraps a founder — a join
   // can never degrade into a create (R9).
@@ -71,16 +77,18 @@ message ZoneCreateRequest {
   string auth_token = 1;
   ZoneMutationHeader mutation = 2;
   string zone_id = 3;
-  reserved 4;
-  reserved "peers";
+  // The address book identifies a historical request for receipt replay.
+  // New operations use node configuration and must leave this field empty.
+  repeated string peers = 4 [deprecated = true];
 }
 
 message ZoneJoinRequest {
   string auth_token = 1;
   ZoneMutationHeader mutation = 2;
   string zone_id = 3;
-  reserved 4;
-  reserved "peers";
+  // The address book identifies a historical request for receipt replay.
+  // New operations use node configuration and must leave this field empty.
+  repeated string peers = 4 [deprecated = true];
   bool learner = 5;
 }
 

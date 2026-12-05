@@ -22,7 +22,7 @@ use nexus_raft::transport::proto::nexus::raft::{
     StepMessageRequest, StepMessageResponse,
 };
 use protobuf::Message as _;
-use raft::eraftpb::MessageType;
+use raft_proto::eraftpb::MessageType;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
 
@@ -95,7 +95,7 @@ impl LossyLink {
         &self,
         request: Request<StepMessageRequest>,
     ) -> Result<Response<StepMessageResponse>, Status> {
-        let message = raft::eraftpb::Message::parse_from_bytes(&request.get_ref().message)
+        let message = raft_proto::eraftpb::Message::parse_from_bytes(&request.get_ref().message)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         match (self.mode.load(Ordering::SeqCst), message.get_msg_type()) {
             (STARVE, MessageType::MsgAppend) => {
