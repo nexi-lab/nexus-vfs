@@ -17,7 +17,7 @@ impl Drop for DriverHost {
         let host = self as *const Self;
         for zone in self.0.get_mut().drain(..).filter_map(|zone| zone.upgrade()) {
             let mut detached = Vec::new();
-            zone.drivers.0.lock().retain(|_, bindings| {
+            zone.drivers.bindings.lock().retain(|_, bindings| {
                 detached.extend(bindings.extract_if(.., |binding| binding.host.as_ptr() == host));
                 !bindings.is_empty()
             });
@@ -77,15 +77,27 @@ impl InstalledDriver {
 }
 
 #[derive(Default)]
-pub(super) struct ZoneDrivers(Mutex<BTreeMap<String, Vec<Binding>>>);
+pub(super) struct ZoneDrivers {
+    bindings: Mutex<BTreeMap<String, Vec<Binding>>>,
+    /// Sites whose host-side open has started but has not yet installed a driver.
+    opening: Mutex<Vec<Weak<DriverSite>>>,
+}
 
 impl ZoneDrivers {
     pub(super) fn take(&self) -> BTreeMap<String, Vec<Binding>> {
-        std::mem::take(&mut *self.0.lock())
+        self.opening.lock().clear();
+        std::mem::take(&mut *self.bindings.lock())
     }
 
-    pub(super) fn remove(&self, key: &str) -> Option<Vec<Binding>> {
-        self.0.lock().remove(key)
+    pub(super) fn remove(&self, key: &str, previous: Option<&MountDecl>) -> Option<Vec<Binding>> {
+        if let Some(previous) = previous {
+            self.opening.lock().retain(|opening| {
+                opening
+                    .upgrade()
+                    .is_some_and(|site| site.key != key || site.zone != previous.zone)
+            });
+        }
+        self.bindings.lock().remove(key)
     }
 
     pub(super) fn remove_changed(
@@ -93,7 +105,9 @@ impl ZoneDrivers {
         old: Option<&BTreeMap<String, MountDecl>>,
         next: &BTreeMap<String, MountDecl>,
     ) -> Vec<Vec<Binding>> {
-        self.0
+        // A replacement image may skip a withdrawal and recreation of an identical row.
+        self.opening.lock().clear();
+        self.bindings
             .lock()
             .extract_if(.., |key, _| {
                 old.and_then(|old| old.get(key)) != next.get(key)
@@ -170,6 +184,7 @@ impl DriverSite {
         self.bind_at(namespace, entry, None, "/")
     }
 
+    #[cfg(test)]
     fn bind_at(
         &self,
         namespace: &MountNamespace,
@@ -177,7 +192,17 @@ impl DriverSite {
         target: Option<&Arc<MountDeclarations>>,
         subtree: &str,
     ) -> Result<(), MetaStoreError> {
-        let rows = self.check_row()?;
+        self.bind_with_rows(self.check_row()?, namespace, entry, target, subtree)
+    }
+
+    fn bind_with_rows(
+        &self,
+        rows: super::namespace::MountRows<'_>,
+        namespace: &MountNamespace,
+        entry: MountEntry,
+        target: Option<&Arc<MountDeclarations>>,
+        subtree: &str,
+    ) -> Result<(), MetaStoreError> {
         if rows.as_ref().expect("checked image")[&self.key].subtree != subtree {
             return Err(self.changed());
         }
@@ -200,7 +225,7 @@ impl DriverSite {
             zones.push(zone);
         }
         let host = Arc::downgrade(&namespace.host);
-        let mut table = self.image.drivers.0.lock();
+        let mut table = self.image.drivers.bindings.lock();
         let at = table.entry(self.key.clone()).or_default();
         let previous = at.iter_mut().find(|bound| bound.host.ptr_eq(&host));
         let (attachment, retired) = match target {
@@ -244,7 +269,7 @@ impl DriverSite {
         let binding = self
             .image
             .drivers
-            .0
+            .bindings
             .lock()
             .get(&self.key)
             .and_then(|bindings| {
@@ -301,11 +326,40 @@ impl DriverSite {
 
 pub(crate) struct DriverRegistration<'a> {
     namespace: &'a MountNamespace,
-    site: DriverSite,
+    site: Arc<DriverSite>,
     target: Option<(Arc<MountDeclarations>, parking_lot::MutexGuard<'a, ()>)>,
 }
 
-impl DriverRegistration<'_> {
+impl Drop for DriverRegistration<'_> {
+    fn drop(&mut self) {
+        self.site
+            .image
+            .drivers
+            .opening
+            .lock()
+            .retain(|site| site.as_ptr() != Arc::as_ptr(&self.site));
+    }
+}
+
+impl<'a> DriverRegistration<'a> {
+    fn new(
+        namespace: &'a MountNamespace,
+        site: DriverSite,
+        target: Option<(Arc<MountDeclarations>, parking_lot::MutexGuard<'a, ()>)>,
+    ) -> Self {
+        let site = Arc::new(site);
+        site.image
+            .drivers
+            .opening
+            .lock()
+            .push(Arc::downgrade(&site));
+        Self {
+            namespace,
+            site,
+            target,
+        }
+    }
+
     pub(crate) fn check_new_declaration(&self) -> Result<(), MetaStoreError> {
         if let Some((image, _)) = &self.target {
             super::exports::Exports::check_new(image, &self.namespace.host)?;
@@ -314,7 +368,20 @@ impl DriverRegistration<'_> {
     }
 
     pub(crate) fn bind(self, entry: MountEntry, subtree: &str) -> Result<(), MetaStoreError> {
-        self.site.bind_at(
+        let rows = self.site.check_row()?;
+        if !self
+            .site
+            .image
+            .drivers
+            .opening
+            .lock()
+            .iter()
+            .any(|site| site.as_ptr() == Arc::as_ptr(&self.site))
+        {
+            return Err(self.site.changed());
+        }
+        self.site.bind_with_rows(
+            rows,
             self.namespace,
             entry,
             self.target.as_ref().map(|(image, _)| image),
@@ -350,11 +417,7 @@ impl MountNamespace {
         } else {
             None
         };
-        Ok(Some(DriverRegistration {
-            namespace: self,
-            site,
-            target,
-        }))
+        Ok(Some(DriverRegistration::new(self, site, target)))
     }
 
     fn driver_site(
@@ -418,7 +481,7 @@ mod tests {
         );
         let attach = || {
             site.bind(&host, MountEntry::new(None)).unwrap();
-            Arc::downgrade(image.drivers.0.lock()["/shelf"][0].local().unwrap())
+            Arc::downgrade(image.drivers.bindings.lock()["/shelf"][0].local().unwrap())
         };
         let initial = attach();
         image.replace(row.clone());
@@ -514,12 +577,12 @@ mod tests {
         let last = new_host();
         site.bind(&first, MountEntry::new(None)).unwrap();
         site.bind(&last, MountEntry::new(None)).unwrap();
-        let weak = Arc::downgrade(image.drivers.0.lock()["/shelf"][0].local().unwrap());
+        let weak = Arc::downgrade(image.drivers.bindings.lock()["/shelf"][0].local().unwrap());
         drop(first);
         assert!(weak.upgrade().is_none());
-        assert_eq!(image.drivers.0.lock()["/shelf"].len(), 1);
+        assert_eq!(image.drivers.bindings.lock()["/shelf"].len(), 1);
         drop(last);
-        assert!(image.drivers.0.lock().is_empty());
+        assert!(image.drivers.bindings.lock().is_empty());
     }
 }
 

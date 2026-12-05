@@ -4,6 +4,8 @@
 //! Does not claim scoped admission, cold content retention or runtime handoff.
 
 mod common;
+#[path = "nested_zone_views/driver_registration.rs"]
+mod driver_registration;
 
 use kernel::kernel::syscall::ReaddirOpts;
 use kernel::kernel::Kernel;

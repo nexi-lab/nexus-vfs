@@ -95,12 +95,13 @@ impl MountDeclarations {
         let Some(rows) = guard.as_mut() else {
             return false;
         };
-        let changed = match target {
-            Some(decl) => rows.insert(path.to_owned(), decl.clone()).as_ref() != target,
-            None => rows.remove(path).is_some(),
+        let previous = match target {
+            Some(decl) => rows.insert(path.to_owned(), decl.clone()),
+            None => rows.remove(path),
         };
+        let changed = previous.as_ref() != target;
         if changed {
-            let bindings = self.drivers.remove(path);
+            let bindings = self.drivers.remove(path, previous.as_ref());
             self.changed();
             drop(guard);
             drop(bindings);
