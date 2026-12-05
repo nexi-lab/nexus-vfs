@@ -441,7 +441,7 @@ impl RaftClient {
         }
         let reply = self
             .inner_mut()?
-            .prepare_file_reader_v5(super::proto::PrepareFileReaderRequest {
+            .prepare_file_reader_v6(super::proto::PrepareFileReaderRequest {
                 zone_id: zone_id.to_owned(),
             })
             .await?

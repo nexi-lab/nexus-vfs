@@ -22,6 +22,7 @@ pub(super) mod namespace;
 pub use activation::ImportManifest;
 mod import;
 mod native_export;
+pub use native_export::NativeExportState;
 
 #[derive(Serialize, Deserialize)]
 enum Object {
@@ -218,7 +219,7 @@ impl FullStateMachine {
             _ => {}
         }
         match op {
-            Operation::ReclaimNative(export) => native_export::reclaim(&mut rows, export),
+            Operation::ReclaimNative(export) => native_export::reclaim(&mut rows, index, export),
             Operation::ObserveNative {
                 export,
                 selected,
@@ -227,14 +228,14 @@ impl FullStateMachine {
             } => self.observe_native(txn, &mut rows, export, selected, path, entry),
             Operation::SelectNativeExport {
                 export,
-                previous,
+                expected_revision,
                 request,
                 attached,
             } => native_export::select(
                 &mut rows,
                 index,
                 export,
-                previous.as_ref(),
+                *expected_revision,
                 *request,
                 *attached,
             ),

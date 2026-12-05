@@ -10,6 +10,36 @@ pub(super) const PREFIX: &[u8] = b"native/";
 const SELECTED: &[u8] = b"native/selected/";
 const ENTRIES: &[u8] = b"native/entries/";
 const RECLAIM_BATCH: usize = 64;
+const VACANCY_REVISION: &[u8] = b"native/vacancy";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NativeExportState {
+    Vacant(u64),
+    Selected(NativeSelection),
+}
+
+impl NativeExportState {
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::Vacant(revision) => *revision,
+            Self::Selected(selection) => selection.revision,
+        }
+    }
+}
+
+fn state(
+    rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    key: &[u8],
+) -> Result<NativeExportState> {
+    if let Some(selected) = selection(rows, key)? {
+        return Ok(NativeExportState::Selected(selected));
+    }
+    let revision = match rows.get(VACANCY_REVISION).map_err(failed)? {
+        Some(row) => u64::from_be_bytes(row.value().try_into().map_err(failed)?),
+        None => 0,
+    };
+    Ok(NativeExportState::Vacant(revision))
+}
 
 fn valid_path(path: &str) -> bool {
     contracts::validate_zone_path(path).is_ok()
@@ -62,7 +92,7 @@ pub(super) fn select(
     rows: &mut Table<'_, &[u8], &[u8]>,
     index: u64,
     export: &NativeExport,
-    previous: Option<&NativeSelection>,
+    expected_revision: u64,
     request: Id,
     attached: bool,
 ) -> Result<CommandResult> {
@@ -72,18 +102,20 @@ pub(super) fn select(
     if request == [0; 16] {
         return Ok(refuse("native selection requires a request ID"));
     }
-    let current = selection(rows, &key)?;
-    if let Some(selected) = current.as_ref().filter(|s| s.request == request) {
-        return Ok(if selected.attached == attached {
-            CommandResult::Value(bincode::serialize(selected).map_err(failed)?)
-        } else {
-            refuse("native selection request changed")
-        });
+    let current = state(rows, &key)?;
+    if let NativeExportState::Selected(selected) = &current {
+        if selected.request == request {
+            return Ok(if selected.attached == attached {
+                CommandResult::Value(bincode::serialize(selected).map_err(failed)?)
+            } else {
+                refuse("native selection request changed")
+            });
+        }
     }
-    if current.as_ref() != previous {
+    if current.revision() != expected_revision {
         return Ok(refuse("native export selection changed"));
     }
-    if !attached && !current.is_some_and(|s| s.attached) {
+    if !attached && !matches!(current, NativeExportState::Selected(s) if s.attached) {
         return Ok(refuse("no native export is attached"));
     }
     let value = bincode::serialize(&NativeSelection {
@@ -117,6 +149,7 @@ pub(super) fn has_attachment(
 
 pub(super) fn reclaim(
     rows: &mut Table<'_, &[u8], &[u8]>,
+    index: u64,
     export: &NativeExport,
 ) -> Result<CommandResult> {
     let Ok(key) = export.key(SELECTED) else {
@@ -135,6 +168,13 @@ pub(super) fn reclaim(
         .collect::<Result<Vec<_>>>()?;
     for key in &retired {
         rows.remove(key.as_slice()).map_err(failed)?;
+    }
+    if !current.attached && !table_has_prefix(rows, &start)? {
+        // A missing root compares against this zone-wide revision. Older
+        // first-time installations still lose their comparison after GC.
+        rows.remove(key.as_slice()).map_err(failed)?;
+        rows.insert(VACANCY_REVISION, index.to_be_bytes().as_slice())
+            .map_err(failed)?;
     }
     Ok(CommandResult::Value(
         (retired.len() as u64).to_be_bytes().to_vec(),
@@ -224,14 +264,14 @@ impl FullStateMachine {
 }
 
 impl FullStateMachine {
-    pub fn native_selection(&self, export: &NativeExport) -> Result<Option<NativeSelection>> {
+    pub fn native_selection(&self, export: &NativeExport) -> Result<NativeExportState> {
         let txn = self.file_versions.raw_db().begin_read().map_err(failed)?;
         let rows = txn
             .open_table(TableDefinition::<&[u8], &[u8]>::new(
                 self.file_versions.name(),
             ))
             .map_err(failed)?;
-        selection(&rows, &export.key(SELECTED)?)
+        state(&rows, &export.key(SELECTED)?)
     }
 
     /// The current source's catalog entry, in this same immutable database view.
@@ -272,72 +312,4 @@ impl FullStateMachine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::Operation;
-    use super::*;
-    use crate::raft::{Command, StateMachine};
-    use crate::storage::RedbStore;
-
-    #[test]
-    fn observed_and_absent_reserved_names_share_the_namespace_policy() {
-        let db = RedbStore::open_temporary().unwrap();
-        let mut sm = FullStateMachine::new(&db).unwrap();
-        sm.prepare_format_fixture();
-        let export = NativeExport {
-            member: 1,
-            root: "/".into(),
-        };
-        let op = |op| Command::FileVersion(op);
-        let selected = op(Operation::SelectNativeExport {
-            export: export.clone(),
-            previous: None,
-            request: [1; 16],
-            attached: true,
-        });
-        let CommandResult::Value(raw) = sm.apply(1, &selected).unwrap() else {
-            panic!("selection refused")
-        };
-        let selected: NativeSelection = bincode::deserialize(&raw).unwrap();
-        let observe = |name: &str| {
-            op(Operation::ObserveNative {
-                export: export.clone(),
-                selected: selected.clone(),
-                path: name.into(),
-                entry: NativeEntry::Directory,
-            })
-        };
-        assert!(matches!(
-            sm.apply(2, &observe("/already")).unwrap(),
-            CommandResult::Success
-        ));
-        for (index, name) in [(3, "/already"), (4, "/empty")] {
-            let guard = Command::AdoptProtectedMetadata {
-                key: name.into(),
-                expected_image: None,
-                incarnation: [2; 16],
-            };
-            assert!(matches!(
-                sm.apply(index, &guard).unwrap(),
-                CommandResult::ProtectedMetadata { protected: true }
-            ));
-        }
-        for (index, name) in [
-            (5, "/empty"),
-            (6, "/already"),
-            (7, contracts::MANAGED_CONTENT_ROOT),
-            (8, "/__sys__/locks"),
-        ] {
-            assert!(
-                matches!(
-                    sm.apply(index, &observe(name)).unwrap(),
-                    CommandResult::Error(_)
-                ),
-                "{name}"
-            );
-            assert_eq!(sm.get_metadata(name).unwrap(), None);
-        }
-        assert_eq!(sm.native_observation(&export, "/already").unwrap(), None);
-        assert_eq!(sm.native_observation(&export, "/empty").unwrap(), None);
-        assert_eq!(sm.native_selection(&export).unwrap(), Some(selected));
-    }
-}
+mod tests;
