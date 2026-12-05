@@ -52,6 +52,10 @@ pub enum RaftError {
     #[error("proposal outcome unknown: {0}")]
     ProposalOutcomeUnknown(String),
 
+    /// A quorum-backed read could not obtain a confirmed view within its deadline.
+    #[error("read barrier timed out")]
+    ReadBarrierTimeout,
+
     /// Proposal timed out waiting for consensus.
     #[error("proposal timed out after {0} seconds")]
     Timeout(u64),

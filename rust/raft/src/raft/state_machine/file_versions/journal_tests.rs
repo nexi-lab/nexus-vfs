@@ -93,6 +93,9 @@ fn check_journal_position(markers: [u8; 2], independent_activation: bool) {
                 matches!(state.apply(5, &Command::FileVersion(foreign)).unwrap(), CommandResult::Error(reason) if reason == "recorded file image is absent")
             );
             assert_eq!(read_body_and_journal(&state).0, body);
+            assert!(journal::FileHistory(view)
+                .changes_after(Some(previous), std::num::NonZeroU8::MIN)
+                .is_err());
         }
         let retried = Operation::activate_publication(ImportManifest::default().digest());
         assert!(matches!(
@@ -222,6 +225,25 @@ fn interrupted_file_publication_preserves_journal_and_applied_index_together() {
             }
         );
         assert_eq!(journal.len(), usize::from(committed));
+        let history = journal::FileHistory(state.selected_file_view().unwrap().unwrap());
+        let changes = history
+            .changes_after(None, std::num::NonZeroU8::MAX)
+            .unwrap();
+        assert_eq!(changes.len(), 2 + usize::from(committed));
+        for ((position, _), expected) in changes.iter().zip([
+            b"initial".as_slice(),
+            b"independent",
+            b"tracked replacement",
+        ]) {
+            assert_eq!(
+                history
+                    .body(PATH, position, journal::VersionSide::After, 0, None)
+                    .unwrap()
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        drop(history);
         assert_eq!(
             bytes,
             if committed {

@@ -569,6 +569,20 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     advisory_handle: Option<Arc<parking_lot::Mutex<super::state_machine::LockState>>>,
 }
 
+#[cfg(all(feature = "grpc", has_protos))]
+impl ZoneConsensus<super::FullStateMachine> {
+    pub(crate) async fn confirmed_file_view(
+        &self,
+    ) -> Result<Option<super::file_versions::FileView>> {
+        tokio::time::timeout(
+            REPLICA_READ_BUDGET,
+            self.read_linearizable(|state| state.selected_file_view()),
+        )
+        .await
+        .map_err(|_| RaftError::ReadBarrierTimeout)??
+    }
+}
+
 impl<S: StateMachine + 'static> Clone for ZoneConsensus<S> {
     fn clone(&self) -> Self {
         Self {

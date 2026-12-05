@@ -49,6 +49,14 @@ impl ZoneHandle {
         &self.zone_id
     }
 
+    /// Open a stable history view of an activated file namespace at a confirmed read index.
+    pub async fn file_history(&self) -> Result<Option<crate::raft::FileHistory>> {
+        self.node
+            .confirmed_file_view()
+            .await
+            .map(|view| view.map(crate::raft::FileHistory))
+    }
+
     pub fn consensus_node(&self) -> ZoneConsensus<FullStateMachine> {
         self.node.clone()
     }

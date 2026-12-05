@@ -22,7 +22,7 @@ impl FullStateMachine {
         rows: &mut Table<'_, &[u8], &[u8]>,
         index: u64,
         patch: &FileAttributePatch,
-        change: Option<&journal::Change>,
+        change: &journal::Change,
     ) -> Result<CommandResult> {
         let FileAttributePatch {
             key,
@@ -87,7 +87,8 @@ impl FullStateMachine {
         if existed && changed.is_empty() {
             return Ok(receipt);
         }
-        let recorder = match journal::admit(rows, key, change)? {
+        let recorder = match journal::admit(rows, key, change, journal::FileChangeKind::Attributes)?
+        {
             Ok(recorder) => recorder,
             Err(refused) => return Ok(refused),
         };
@@ -124,15 +125,13 @@ impl FullStateMachine {
             .map_err(failed)?
             .insert(key.as_bytes(), selected.as_slice())
             .map_err(failed)?;
-        if let Some(recorder) = recorder {
-            recorder.record(
-                rows,
-                index,
-                previous.as_deref(),
-                Some(&selected),
-                (root, root),
-            )?;
-        }
+        recorder.record(
+            rows,
+            index,
+            previous.as_deref(),
+            Some(&selected),
+            (root, root),
+        )?;
         Ok(receipt)
     }
 }

@@ -125,7 +125,7 @@ impl FullStateMachine {
         index: u64,
         key: &str,
         selection: FileSelection,
-        recorder: Option<journal::Recorder<'_>>,
+        recorder: journal::Recorder<'_>,
     ) -> Result<CommandResult> {
         let FileSelection {
             receipt,
@@ -146,15 +146,13 @@ impl FullStateMachine {
                 rows.remove(binding.as_slice()).map_err(failed)?;
             }
         }
-        if let Some(recorder) = recorder {
-            recorder.record(
-                rows,
-                index,
-                receipt.previous.as_deref(),
-                Some(&receipt.selected),
-                (previous_root, selected_root),
-            )?;
-        }
+        recorder.record(
+            rows,
+            index,
+            receipt.previous.as_deref(),
+            Some(&receipt.selected),
+            (previous_root, selected_root),
+        )?;
         Ok(CommandResult::Value(
             bincode::serialize(&receipt).map_err(failed)?,
         ))
@@ -210,15 +208,6 @@ impl FullStateMachine {
             _ if !active => return Ok(refuse("replicated file publication is not active")),
             _ => {}
         }
-        let recorder = match op {
-            Operation::Publish { key, change, .. } | Operation::Unlink { key, change } => {
-                match journal::admit(&rows, key, Some(change))? {
-                    Ok(recorder) => recorder,
-                    Err(refused) => return Ok(refused),
-                }
-            }
-            _ => None,
-        };
         match op {
             Operation::RestoreJournalBody(restore) => {
                 self.restore_journal_body(txn, &mut rows, index, restore)
@@ -295,8 +284,13 @@ impl FullStateMachine {
                 stage,
                 size,
                 expected,
-                ..
+                change,
             } => {
+                let recorder =
+                    match journal::admit(&rows, key, change, journal::FileChangeKind::Write)? {
+                        Ok(recorder) => recorder,
+                        Err(refused) => return Ok(refused),
+                    };
                 use crate::transport::proto::nexus::core::FileMetadata;
                 use prost::Message;
                 let mut selected = match FileMetadata::decode(attributes.as_slice()) {
@@ -394,7 +388,12 @@ impl FullStateMachine {
                     recorder,
                 )
             }
-            Operation::Unlink { key, .. } => {
+            Operation::Unlink { key, change } => {
+                let recorder =
+                    match journal::admit(&rows, key, change, journal::FileChangeKind::Unlink)? {
+                        Ok(recorder) => recorder,
+                        Err(refused) => return Ok(refused),
+                    };
                 use crate::transport::proto::nexus::core::FileMetadata;
                 use prost::Message;
                 let def = TableDefinition::<&[u8], &[u8]>::new(self.metadata.name());
@@ -411,25 +410,13 @@ impl FullStateMachine {
                     self.refresh_tracked_version(txn, key)?;
                     metadata.remove(key.as_bytes()).map_err(failed)?;
                     let previous_root = body::take_binding(&mut rows, key)?;
-                    if let Some(recorder) = recorder {
-                        recorder.record(
-                            &mut rows,
-                            index,
-                            Some(raw),
-                            None,
-                            (previous_root, None),
-                        )?;
-                    }
+                    recorder.record(&mut rows, index, Some(raw), None, (previous_root, None))?;
                 }
                 Ok(CommandResult::Value(
                     bincode::serialize(&previous).map_err(failed)?,
                 ))
             }
-            Operation::SetAttributes(patch) | Operation::PatchAttributes(patch, _) => {
-                let change = match op {
-                    Operation::PatchAttributes(_, change) => Some(change),
-                    _ => None,
-                };
+            Operation::SetAttributes(patch, change) => {
                 self.set_file_attributes_in_txn(txn, &mut rows, index, patch, change)
             }
             Operation::ImportPage(input) => self.import_page(txn, &mut rows, index, input),

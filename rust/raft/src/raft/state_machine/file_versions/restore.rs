@@ -33,9 +33,9 @@ impl FullStateMachine {
         {
             return Ok(refuse("restore target is not a regular file"));
         }
-        let Some(image) = journal::recorded_image(
+        let Some(image) = journal::recorded_file(
             rows,
-            &restore.participant,
+            Some(&restore.participant),
             key,
             &restore.position,
             restore.side,
@@ -43,10 +43,7 @@ impl FullStateMachine {
         else {
             return Ok(refuse("recorded file image is absent"));
         };
-        let old = FileMetadata::decode(&image[..]).map_err(failed)?;
-        if old.path != *key || old.entry_type != kernel::meta_store::DT_REG as i32 {
-            return Ok(refuse("recorded image is not the target file"));
-        }
+        let old = image.metadata;
         let object_key = body::scoped(&old.content_id, image.imported.as_ref());
         let descriptor = rows
             .get(object_key.as_slice())
@@ -60,7 +57,15 @@ impl FullStateMachine {
         let Ok(modified_at) = format_timestamp_ms(Some(restore.modified_at_ms)) else {
             return Ok(refuse("invalid restore time"));
         };
-        let recorder = match journal::admit(rows, key, Some(&restore.change))? {
+        let recorder = match journal::admit(
+            rows,
+            key,
+            &restore.change,
+            journal::FileChangeKind::Restore {
+                source: restore.position.clone(),
+                side: restore.side,
+            },
+        )? {
             Ok(recorder) => recorder,
             Err(refused) => return Ok(refused),
         };

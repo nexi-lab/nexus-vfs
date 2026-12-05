@@ -64,6 +64,10 @@ mod zone_registry;
 #[cfg(feature = "consensus")]
 pub use apply_observer::ApplySubscription;
 pub use error::{RaftError, Result};
+#[cfg(all(feature = "grpc", has_protos))]
+pub use file_versions::journal::{
+    Entry as FileChange, FileChangeKind, FileHistory, JournalPosition, VersionSide,
+};
 pub use replication_log::ReplicationLog;
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use state_machine::file_versions;

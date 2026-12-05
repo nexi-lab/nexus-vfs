@@ -722,7 +722,7 @@ impl MetaStore for ZoneMetaStore {
         let key = self.to_zone_key(&defaults.path);
         defaults.path = key.clone();
         use crate::raft::file_versions::{journal::Change, FileAttributePatch, Operation};
-        let op = Operation::PatchAttributes(
+        let op = Operation::SetAttributes(
             FileAttributePatch {
                 key,
                 defaults: kernel_to_proto(&defaults)?,

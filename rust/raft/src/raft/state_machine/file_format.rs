@@ -5,8 +5,8 @@ use redb::{ReadableDatabase, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 pub(super) const TABLE: &str = "sm_file_versions";
-pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v3";
-pub(super) const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v3";
+pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v4";
+pub(super) const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v4";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImportPage {
     pub key: String,
@@ -34,15 +34,23 @@ pub struct FileAttributePatch {
 
 pub type Id = [u8; 16];
 
-/// An entry address in the owning zone's committed participant journal.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A committed change in one file namespace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalPosition {
     pub(super) lineage: Id,
-    pub(super) key: Vec<u8>,
+    pub(super) slot: [u8; 16],
     pub(super) event: Id,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[cfg(all(feature = "grpc", has_protos))]
+impl JournalPosition {
+    /// Whether two positions from the same history belong to one committed mutation.
+    pub fn same_mutation(&self, other: &Self) -> bool {
+        self.lineage == other.lineage && self.slot[..8] == other.slot[..8]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VersionSide {
     Before,
     After,
@@ -125,7 +133,7 @@ pub enum Operation {
     },
     ImportPage(ImportPage),
     ActivatePublication(FileActivation),
-    SetAttributes(FileAttributePatch),
+    SetAttributes(FileAttributePatch, Change),
     Unlink {
         key: String,
         change: Change,
@@ -137,7 +145,6 @@ pub enum Operation {
         to: String,
         event: Id,
     },
-    PatchAttributes(FileAttributePatch, Change),
     ReclaimStage {
         stage: u64,
         observed_size: u64,
@@ -160,7 +167,7 @@ impl Operation {
 
     pub(crate) fn metadata_key(&self) -> Option<&str> {
         match self {
-            Self::SetAttributes(patch) | Self::PatchAttributes(patch, _) => Some(&patch.key),
+            Self::SetAttributes(patch, _) => Some(&patch.key),
             Self::Publish { key, .. } | Self::Unlink { key, .. } => Some(key),
             Self::ImportPage(page) => Some(&page.key),
             Self::RestoreJournalBody(restore) => Some(&restore.key),

@@ -5,10 +5,30 @@ use serde::{Deserialize, Serialize};
 pub use super::super::file_format::{Change, Id, JournalPosition, VersionImage, VersionSide};
 
 mod history;
-pub(super) use history::recorded_image;
+pub(super) use history::recorded_file;
+pub use history::FileHistory;
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum FileChangeKind {
+    Write,
+    Attributes,
+    Unlink,
+    MoveFrom {
+        to: String,
+    },
+    MoveTo {
+        from: String,
+    },
+    Restore {
+        source: JournalPosition,
+        side: VersionSide,
+    },
+}
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
+    pub kind: FileChangeKind,
+    pub participant: Option<Id>,
     pub event: Id,
     pub path: String,
     pub before: Option<VersionImage>,
@@ -99,14 +119,32 @@ fn valid_event(id: &Id) -> bool {
     id[6] >> 4 == 7 && id[8] >> 6 == 2
 }
 
-const ENTRY_PREFIX: &[u8] = b"journal/entry/";
+const RECORD_PREFIX: &[u8] = b"journal/change/";
+type Slot = [u8; 16];
 
-fn entry_key(owner: &Id, index: u64, ordinal: u64) -> Vec<u8> {
-    let mut key = [ENTRY_PREFIX, owner, &index.to_be_bytes()].concat();
-    if ordinal != 0 {
-        key.extend_from_slice(&ordinal.to_be_bytes());
-    }
-    key
+fn slot(index: u64, ordinal: u64) -> Slot {
+    let mut slot = [0; 16];
+    slot[..8].copy_from_slice(&index.to_be_bytes());
+    slot[8..].copy_from_slice(&ordinal.to_be_bytes());
+    slot
+}
+
+fn record_key(slot: &Slot) -> Vec<u8> {
+    [RECORD_PREFIX, slot].concat()
+}
+
+fn participant_key(owner: &Id, slot: &Slot) -> Vec<u8> {
+    [b"journal/member/".as_slice(), owner, slot].concat()
+}
+
+fn read_record(
+    rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    slot: &Slot,
+) -> Result<Option<Entry>> {
+    rows.get(record_key(slot).as_slice())
+        .map_err(failed)?
+        .map(|raw| bincode::deserialize(raw.value()).map_err(failed))
+        .transpose()
 }
 
 fn bound_owner(rows: &redb::Table<'_, &[u8], &[u8]>, key: &[u8]) -> Result<Option<Id>> {
@@ -133,8 +171,8 @@ pub(super) fn open(rows: &mut redb::Table<'_, &[u8], &[u8]>, owner: &Id) -> Resu
 }
 
 pub(super) struct Recorder<'a> {
-    owner: Id,
-    key: Vec<u8>,
+    kind: FileChangeKind,
+    owner: Option<Id>,
     path: &'a str,
     event: Id,
 }
@@ -142,27 +180,22 @@ pub(super) struct Recorder<'a> {
 pub(super) fn admit<'a>(
     rows: &redb::Table<'_, &[u8], &[u8]>,
     path: &'a str,
-    change: Option<&Change>,
-) -> Result<Admission<Option<Recorder<'a>>>> {
-    let owner = match mutation_owner(rows, &[path], change.and_then(|c| c.transaction))? {
-        Ok(Some(owner)) => owner,
-        Ok(None) => return Ok(Ok(None)),
+    change: &Change,
+    kind: FileChangeKind,
+) -> Result<Admission<Recorder<'a>>> {
+    let owner = match mutation_owner(rows, &[path], change.transaction)? {
+        Ok(owner) => owner,
         Err(refused) => return Ok(Err(refused)),
     };
-    let Some(change) = change else {
-        return Ok(Err(refuse(
-            "tracked attribute change requires a snapshot event",
-        )));
-    };
     if !valid_event(&change.event) {
-        return Ok(Err(refuse("invalid snapshot event ID")));
+        return Ok(Err(refuse("invalid file change event ID")));
     }
-    Ok(Ok(Some(Recorder {
+    Ok(Ok(Recorder {
+        kind,
         owner,
-        key: binding(path),
         path,
         event: change.event,
-    })))
+    }))
 }
 
 impl Recorder<'_> {
@@ -188,18 +221,26 @@ impl Recorder<'_> {
     ) -> Result<()> {
         #[cfg(all(test, feature = "grpc", has_protos))]
         super::journal_tests::stop_child("after-selection", 71);
-        if rows.get(self.key.as_slice()).map_err(failed)?.is_none() {
-            rows.insert(self.key.as_slice(), self.owner.as_slice())
+        let slot = slot(index, ordinal);
+        if let Some(owner) = self.owner {
+            let key = binding(self.path);
+            if rows.get(key.as_slice()).map_err(failed)?.is_none() {
+                rows.insert(key.as_slice(), owner.as_slice())
+                    .map_err(failed)?;
+            }
+            rows.insert(participant_key(&owner, &slot).as_slice(), &[][..])
                 .map_err(failed)?;
         }
         let entry = Entry {
+            kind: self.kind,
+            participant: self.owner,
             event: self.event,
             path: self.path.to_owned(),
             before: VersionImage::capture(before, roots.0),
             after: VersionImage::capture(after, roots.1),
         };
         rows.insert(
-            entry_key(&self.owner, index, ordinal).as_slice(),
+            record_key(&slot).as_slice(),
             bincode::serialize(&entry).map_err(failed)?.as_slice(),
         )
         .map_err(failed)?;
@@ -227,12 +268,11 @@ pub(in crate::raft::state_machine) fn record_rename(
 ) -> Result<Option<CommandResult>> {
     use sha2::{Digest, Sha256};
     let owner = match mutation_owner(rows, &roots, None)? {
-        Ok(Some(owner)) => owner,
-        Ok(None) => return Ok(None),
+        Ok(owner) => owner,
         Err(refused) => return Ok(Some(refused)),
     };
     if !valid_event(event) {
-        return Ok(Some(refuse("invalid snapshot event ID")));
+        return Ok(Some(refuse("invalid file change event ID")));
     }
     let mut timestamp = [0u8; 8];
     timestamp[2..].copy_from_slice(&event[..6]);
@@ -242,18 +282,24 @@ pub(in crate::raft::state_machine) fn record_rename(
             (
                 change.source.as_str(),
                 change.source.as_str(),
+                FileChangeKind::MoveFrom {
+                    to: change.target.clone(),
+                },
                 Some(change.original.as_slice()),
                 None,
             ),
             (
                 change.target.as_str(),
                 change.source.as_str(),
+                FileChangeKind::MoveTo {
+                    from: change.source.clone(),
+                },
                 change.replacement.as_deref(),
                 Some(change.selected.as_slice()),
             ),
         ]
     });
-    for (ordinal, (path, source, before, after)) in deltas.enumerate() {
+    for (ordinal, (path, source, kind, before, after)) in deltas.enumerate() {
         // Preserve proposal time and give every changed canonical name its own stable ID on all replicas.
         let digest = Sha256::new()
             .chain_update(event)
@@ -268,8 +314,8 @@ pub(in crate::raft::state_machine) fn record_rename(
             None
         };
         Recorder {
+            kind,
             owner,
-            key: binding(path),
             path,
             event: *id.as_bytes(),
         }
@@ -296,15 +342,20 @@ pub(super) fn entries(
 fn read_entries<T, C: FromIterator<T>>(
     rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
     owner: &Id,
-    select: impl Fn(&[u8], Entry) -> T,
+    select: impl Fn(Slot, Entry) -> T,
 ) -> Result<C> {
-    rows.range(entry_key(owner, 0, 0).as_slice()..=entry_key(owner, u64::MAX, u64::MAX).as_slice())
+    let start = participant_key(owner, &[0; 16]);
+    let end = participant_key(owner, &[255; 16]);
+    let prefix_len = start.len() - 16;
+    rows.range(start.as_slice()..=end.as_slice())
         .map_err(failed)?
         .map(|row| {
-            let (key, value) = row.map_err(failed)?;
-            bincode::deserialize(value.value())
-                .map(|entry| select(key.value(), entry))
-                .map_err(failed)
+            let (key, _) = row.map_err(failed)?;
+            let slot = key.value()[prefix_len..].try_into().map_err(failed)?;
+            let entry = read_record(rows, &slot)?
+                .filter(|entry| entry.participant.as_ref() == Some(owner))
+                .ok_or_else(|| failed("snapshot index has no matching file change"))?;
+            Ok(select(slot, entry))
         })
         .collect()
 }
