@@ -1237,6 +1237,68 @@ fn native_metadata_observation_follows_the_driver_after_an_alias_is_removed() {
 }
 
 #[test]
+#[ignore = "measures local and zone-addressed access to externally changed files"]
+fn measure_native_catalog_through_serving_calls() {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::KernelConvenience;
+    use kernel::kernel::OperationContext;
+
+    let state = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(state.path());
+    let disk = tempfile::tempdir().unwrap();
+    let native = disk.path().join("ledger");
+    let mount = "/old/shelf";
+    let path = "/old/shelf/ledger";
+    let key = "/shelf/ledger";
+    let ctx = OperationContext::new("librarian", "root", true, None, true);
+    kernel
+        .attach_backend(
+            mount,
+            &ctx,
+            "library",
+            "path-local",
+            Arc::new(PathLocalBackend::new(disk.path(), false).unwrap()),
+        )
+        .unwrap();
+    kernel.arm_metadata_sync(mount, "library");
+    let catalog = store(&manager, "library");
+    for payload in [b"first".as_slice(), b"a longer external replacement"] {
+        std::fs::write(&native, payload).unwrap();
+        let entries = kernel
+            .sys_readdir_checked(mount, "root", true, ReaddirOpts::default())
+            .unwrap();
+        assert!(entries.iter().any(|(name, _)| name == path));
+        assert_eq!(
+            kernel.try_stat(path, "root").unwrap().unwrap().size,
+            payload.len() as u64
+        );
+        assert_eq!(
+            kernel.read(path, &ctx, 0, 0).unwrap().data.as_deref(),
+            Some(payload)
+        );
+        assert_eq!(
+            kernel.read_local_zone_content("library", key).unwrap(),
+            payload
+        );
+        let catalog_size = catalog.get(key).unwrap().map(|entry| entry.size);
+        println!(
+            "NATIVE_SERVING_CALLS disk_bytes={} catalog_size={catalog_size:?}",
+            payload.len()
+        );
+    }
+    std::fs::remove_file(native).unwrap();
+    let listed = kernel
+        .sys_readdir_checked(mount, "root", true, ReaddirOpts::default())
+        .unwrap();
+    let deleted_listed = listed.iter().any(|(name, _)| name == path);
+    let deleted_stat = kernel.try_stat(path, "root").unwrap().is_some();
+    let deleted_peer_read = kernel.read_local_zone_content("library", key).is_ok();
+    println!("NATIVE_SERVING_CALLS after_delete listed={deleted_listed} stat={deleted_stat} peer_read={deleted_peer_read}");
+    assert!(!deleted_listed && !deleted_stat && !deleted_peer_read);
+    manager.shutdown();
+}
+
+#[test]
 fn hidden_declarations_are_neither_armed_nor_acknowledged_as_visible_mounts() {
     use backends::storage::path_local::PathLocalBackend;
     use kernel::kernel::convenience::{KernelConvenience, MountOptions};

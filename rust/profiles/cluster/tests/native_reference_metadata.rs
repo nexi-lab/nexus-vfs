@@ -513,3 +513,97 @@ async fn a_peer_with_a_local_namesake_keeps_the_origin_of_a_confirmed_file() {
     );
     assert_eq!(std::fs::read(peer.disk.join("ledger")).unwrap(), unrelated);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measures externally discovered files through two signed connector daemons"]
+async fn measure_native_catalog_on_an_online_peer() {
+    let origin = DiskHost::new();
+    let peer = DiskHost::new();
+    let _origin_daemon = origin.boot().await;
+    let origin_addr = format!("127.0.0.1:{}", origin.port);
+    let mut peer_daemon = peer.boot_with_peer(Some(&origin_addr)).await;
+    peer_daemon
+        .wait_for_log("mounted driver plugin", BUDGET)
+        .await
+        .unwrap();
+    let mut writer = Vfs::dial_ready(origin.port, BUDGET).await;
+    let mut reader = Vfs::dial_ready(peer.port, BUDGET).await;
+    let mut peer_rpc = NexusVfsServiceClient::connect(peer.endpoint())
+        .await
+        .unwrap();
+    let mut origin_rpc = NexusVfsServiceClient::connect(origin.endpoint())
+        .await
+        .unwrap();
+    let dir = "/agents/files";
+    let path = "/agents/files/external";
+    let disk = origin.disk.join("external");
+
+    for (phase, payload) in [Some(b"first".as_slice()), Some(b"external rewrite"), None]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(bytes) = payload {
+            std::fs::write(&disk, bytes).unwrap();
+        } else {
+            std::fs::remove_file(&disk).unwrap();
+        }
+        let contains_file = |entries: Vec<String>| {
+            entries
+                .iter()
+                .any(|entry| entry.rsplit('/').next() == Some("external"))
+        };
+        assert_eq!(
+            contains_file(writer.readdir_names(dir, "").await.unwrap()),
+            payload.is_some()
+        );
+        let source_stat = origin_rpc
+            .stat(StatRequest {
+                path: path.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!source_stat.is_error);
+        assert_eq!(
+            source_stat.found.then_some(source_stat.size),
+            payload.map(|bytes| bytes.len() as i64)
+        );
+        let source_read = writer.read_file(path, "").await;
+        assert_eq!(source_read.as_deref().ok(), payload);
+
+        // A write through the same zone after the origin has listed and read
+        // the disk provides a positive lower bound on the peer's applied state.
+        let fence = format!("{dir}/control-{phase}");
+        writer
+            .write_file(&fence, b"through Nexus", "")
+            .await
+            .unwrap();
+        wait_for_writer(&mut peer_rpc, &fence, &origin_addr).await;
+        assert_eq!(
+            reader.read_file(&fence, "").await.unwrap(),
+            b"through Nexus"
+        );
+        let listed = reader.readdir_names(dir, "").await.map(contains_file);
+        let stat = peer_rpc
+            .stat(StatRequest {
+                path: path.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let body = reader.read_file(path, "").await;
+        println!(
+            "NATIVE_PEER_TURNOVER phase={phase} listed={listed:?} stat_error={} found={} size={} read={:?}",
+            stat.is_error, stat.found, stat.size, body.as_ref().map(Vec::len)
+        );
+        if let Ok(bytes) = body {
+            assert_eq!(
+                Some(bytes.as_slice()),
+                payload,
+                "peer served incorrect bytes in phase {phase}"
+            );
+        }
+    }
+}
