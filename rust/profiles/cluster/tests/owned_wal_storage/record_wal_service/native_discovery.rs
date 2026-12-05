@@ -1,6 +1,7 @@
 //! Peer reads crossing a remount keep their captured file and storage.
 use super::native_store::NativeStore;
 use super::{service, Fixture};
+use backends::storage::path_local::PathLocalBackend;
 use kernel::abc::object_store::ObjectStore;
 use kernel::kernel::convenience::{KernelConvenience, MountOptions};
 use kernel::kernel::syscall::KernelSyscall;
@@ -121,27 +122,41 @@ fn captured_peer_read(scoped: bool, replace: bool) {
 
 #[test]
 fn remount_during_discovery_keeps_only_the_new_disk_image_after_reopen() {
-    replace_disk_under_one_store(true);
+    replace_disk_under_one_store(true, "/");
 }
 
 #[test]
 fn remount_after_discovery_keeps_only_the_new_disk_image_after_reopen() {
-    replace_disk_under_one_store(false);
+    replace_disk_under_one_store(false, "/");
 }
 
-fn replace_disk_under_one_store(during_read: bool) {
+#[test]
+fn an_explicit_volume_subtree_isolates_a_captured_old_disk_reader() {
+    replace_disk_under_one_store(true, "/volumes/replacement");
+}
+
+#[test]
+fn an_explicit_volume_subtree_isolates_an_already_observed_old_disk() {
+    replace_disk_under_one_store(false, "/volumes/replacement");
+}
+
+fn replace_disk_under_one_store(during_read: bool, new_subtree: &str) {
     let root = tempfile::tempdir().unwrap();
     let old_disk = Arc::new(NativeStore::open(&root.path().join("old")));
-    let new_disk = Arc::new(NativeStore::open(&root.path().join("new")));
+    let new_root = root.path().join("new");
+    let new_disk = Arc::new(PathLocalBackend::new(&new_root, true).unwrap());
     let old = b"old contents";
     let new = b"current disk with a longer entry";
-    for (disk, bytes) in [(&old_disk, old.as_slice()), (&new_disk, new.as_slice())] {
-        disk.write_content(bytes, "entry", &service(), 0).unwrap();
-    }
+    old_disk.write_content(old, "entry", &service(), 0).unwrap();
+    std::fs::write(new_root.join("entry"), new).unwrap();
     let fixture = Fixture::open_with_components(root.path(), |store| store, old_disk.clone()).0;
     const KEY: &str = "/entry";
     let kernel = Arc::downgrade(&fixture.kernel);
-    let store = fixture.store.clone();
+    let store = if new_subtree == "/" {
+        Arc::clone(&fixture.store)
+    } else {
+        Arc::new(fixture._runtime.store("/", new_subtree))
+    };
     let replace = move || {
         kernel
             .upgrade()
@@ -175,7 +190,7 @@ fn replace_disk_under_one_store(during_read: bool) {
     drop(fixture);
     let restart = super::Runtime::open(&root.path().join("state"));
     let durable_size = restart
-        .store("/", "/")
+        .store("/", new_subtree)
         .get(KEY)
         .unwrap()
         .map(|row| row.size);
