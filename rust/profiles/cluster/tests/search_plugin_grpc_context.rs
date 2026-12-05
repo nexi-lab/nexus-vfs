@@ -3,7 +3,8 @@
 
 mod common;
 
-use common::search_plugin::{mtls_client as client, sign_plugin, signed_plugin};
+use common::plugins::sign_plugin;
+use common::search_plugin::{mtls_client as client, signed_plugin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;

@@ -19,15 +19,8 @@ impl DiskHost {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let disk = root.path().join("disk");
-        let plugins = root.path().join("plugins");
-        let trust = root.path().join("trust");
-        for path in [&plugins, &trust, &disk] {
-            std::fs::create_dir(path).unwrap();
-        }
-        let library = PathBuf::from(std::env::var_os("NEXUS_TEST_LOCAL_CONNECTOR").unwrap());
-        let installed = plugins.join(library.file_name().unwrap());
-        std::fs::copy(library, &installed).unwrap();
-        common::search_plugin::sign_plugin(&installed, &trust);
+        std::fs::create_dir(&disk).unwrap();
+        common::plugins::signed_connector(root.path());
         Self {
             root,
             disk,
@@ -90,7 +83,7 @@ impl DiskHost {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
+#[ignore = "requires a Nexus checkout or a built local connector"]
 async fn stat_and_read_agree_after_replacing_an_offline_disk_at_the_same_location() {
     let host = DiskHost::new();
     let saved = host.root.path().join("saved");
@@ -150,7 +143,7 @@ async fn stat_and_read_agree_after_replacing_an_offline_disk_at_the_same_locatio
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
+#[ignore = "requires a Nexus checkout or a built local connector"]
 async fn point_batch_and_listing_observe_changes_to_the_referenced_file() {
     use kernel::kernel::vfs_proto::BatchStatRequest;
 
@@ -431,7 +424,7 @@ async fn wait_for_writer(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
+#[ignore = "requires a Nexus checkout or a built local connector"]
 async fn a_peer_with_a_local_namesake_keeps_the_origin_of_a_confirmed_file() {
     let origin = DiskHost::new();
     let peer = DiskHost::new();
