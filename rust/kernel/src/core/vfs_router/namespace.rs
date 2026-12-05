@@ -30,6 +30,7 @@ type OpenZone = dyn Fn(&str, bool) -> Result<ZoneImage, MetaStoreError> + Send +
 pub struct MountDeclarations {
     pub(super) rows: RwLock<Option<Declarations>>,
     pub(super) drivers: ZoneDrivers,
+    pub(super) exports: super::exports::Exports,
     pub(super) store_identity: Option<usize>,
     generation: AtomicU64,
     projection: Arc<super::MountProjection>,
@@ -40,6 +41,7 @@ impl MountDeclarations {
         Self {
             rows: Default::default(),
             drivers: Default::default(),
+            exports: Default::default(),
             store_identity: None,
             generation: Default::default(),
             projection,
@@ -69,9 +71,10 @@ impl MountDeclarations {
         let mut guard = self.rows.write();
         let retired = guard.take();
         let bindings = self.drivers.take();
+        let exports = self.exports.take();
         self.changed();
         drop(guard);
-        drop((retired, bindings));
+        drop((retired, bindings, exports));
     }
 
     pub fn replace(&self, rows: Declarations) {
@@ -108,6 +111,7 @@ impl MountDeclarations {
 
 pub struct MountNamespace {
     pub(super) host: Arc<DriverHost>,
+    pub(super) install_export: parking_lot::Mutex<()>,
     pub(super) open_zone: Box<OpenZone>,
     pub(super) projection: Arc<super::MountProjection>,
     pub(super) open_storage: Box<OpenStorage>,
@@ -116,7 +120,11 @@ pub struct MountNamespace {
 pub(super) enum Resolution {
     Local,
     Driver(DriverSite),
-    Federation { surface: String, target: MountDecl },
+    Federation {
+        surface: String,
+        target: MountDecl,
+        export: Option<super::exports::MountedExport>,
+    },
 }
 
 impl MountNamespace {
@@ -128,6 +136,7 @@ impl MountNamespace {
         Self {
             projection,
             host: Default::default(),
+            install_export: Default::default(),
             open_zone,
             open_storage,
         }
@@ -139,6 +148,29 @@ impl MountNamespace {
         allow_open: bool,
     ) -> Result<Resolution, MetaStoreError> {
         self.walk_path(path, allow_open, |_, _| false)
+    }
+
+    pub(crate) fn root_declaration_store(
+        &self,
+        path: &str,
+        installing_zone: Option<&str>,
+    ) -> Result<Option<Arc<dyn MetaStore>>, MetaStoreError> {
+        let root = contracts::ROOT_ZONE_ID;
+        if !installing_zone.is_some_and(|zone| zone != root) {
+            let ZoneImage::Ready(image) = (self.open_zone)(root, true)? else {
+                return Err(MetaStoreError::Unavailable(
+                    "root mount declarations are unavailable".into(),
+                ));
+            };
+            let guard = image.rows.read();
+            let rows = guard.as_ref().ok_or_else(|| {
+                MetaStoreError::Unavailable("root mount declarations are unavailable".into())
+            })?;
+            if !rows.contains_key(path) {
+                return Ok(None);
+            }
+        }
+        Ok(Some((self.open_storage)(root, "/", "/")?.metadata))
     }
 
     pub(super) fn declares_mount(
@@ -163,7 +195,7 @@ impl MountNamespace {
         let mut zone = contracts::ROOT_ZONE_ID.to_owned();
         let mut key = String::from("/");
         let mut visible = String::new();
-        let mut selection = Resolution::Local;
+        let mut selection = None;
         let mut components = path.split('/').filter(|c| !c.is_empty());
         let mut redirects = BTreeSet::new();
         loop {
@@ -187,7 +219,7 @@ impl MountNamespace {
                         contracts::ROOT_ZONE_ID
                     };
                     if found(surface, lookup_zone) {
-                        return Ok(selection);
+                        return Ok(Resolution::Local);
                     }
                     if target.zone == zone {
                         return Ok(Resolution::Driver(DriverSite {
@@ -204,14 +236,18 @@ impl MountNamespace {
                     }
                     zone.clone_from(&target.zone);
                     key.clone_from(&target.subtree);
-                    selection = Resolution::Federation {
-                        surface: surface.to_owned(),
-                        target: target.clone(),
-                    };
+                    selection = Some((surface.to_owned(), target.clone()));
                     break;
                 }
                 let Some(component) = components.next() else {
-                    return Ok(selection);
+                    return Ok(match selection {
+                        Some((surface, target)) => Resolution::Federation {
+                            surface,
+                            target,
+                            export: image.exports.find(&self.host, &key, image.store_identity),
+                        },
+                        None => Resolution::Local,
+                    });
                 };
                 redirects.clear();
                 visible.push('/');

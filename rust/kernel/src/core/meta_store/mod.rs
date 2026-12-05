@@ -111,6 +111,12 @@ pub struct LocalMetaStore {
     cache_coherence: parking_lot::RwLock<()>,
 }
 
+fn is_mount_copy(row: &FileMetadata, zone: &str) -> bool {
+    row.entry_type == DT_MOUNT
+        && row.zone_id.as_deref() == Some(contracts::ROOT_ZONE_ID)
+        && row.target_zone_id.as_deref() == Some(zone)
+}
+
 impl LocalMetaStore {
     /// Open or create a redb database at the given path.
     pub fn open(path: &Path) -> Result<Self, MetaStoreError> {
@@ -134,6 +140,99 @@ impl LocalMetaStore {
         let db = lib::redb_storage::create_in_memory()
             .map_err(|e| MetaStoreError::IOError(format!("redb in-memory open: {e}")))?;
         Self::from_database(db, Path::new("in-memory"))
+    }
+
+    /// Retire the boot filesystem's routing pointer once the root zone owns it.
+    pub(crate) fn retire_mount_copy(&self, path: &str, zone: &str) -> Result<(), MetaStoreError> {
+        if self.get(path)?.is_some_and(|row| is_mount_copy(&row, zone)) {
+            self.delete_row(path, Some(zone))?;
+        }
+        Ok(())
+    }
+
+    fn delete_row(&self, path: &str, mounted_zone: Option<&str>) -> Result<bool, MetaStoreError> {
+        let _coherence = self.cache_coherence.write();
+        // Readers cannot refill this entry while the delete is in flight.
+        // If the commit fails, a subsequent cache miss reloads the stored row.
+        self.cache.remove(path);
+        let txn = self
+            .db
+            .begin_write()
+            .map_err(|e| MetaStoreError::IOError(format!("redb write txn: {e}")))?;
+        let existed;
+        {
+            let mut table = txn
+                .open_table(METADATA_TABLE)
+                .map_err(|e| MetaStoreError::IOError(format!("redb open_table: {e}")))?;
+            if let Some(zone) = mounted_zone {
+                let current = table
+                    .get(path)
+                    .map_err(|e| MetaStoreError::IOError(format!("read mount {path}: {e}")))?;
+                let Some(current) = current else {
+                    return Ok(false);
+                };
+                let row = deserialize_metadata(current.value())?;
+                if !is_mount_copy(&row, zone) {
+                    return Ok(false);
+                }
+                if row
+                    != (FileMetadata {
+                        path: path.to_owned(),
+                        entry_type: DT_MOUNT,
+                        zone_id: row.zone_id.clone(),
+                        target_zone_id: row.target_zone_id.clone(),
+                        created_at_ms: row.created_at_ms,
+                        modified_at_ms: row.modified_at_ms,
+                        version: row.version,
+                        ..Default::default()
+                    })
+                {
+                    return Err(MetaStoreError::IOError(format!("local mount {path} has independent metadata; reconcile it with the root declaration")));
+                }
+            }
+            existed = table
+                .remove(path)
+                .map_err(|e| MetaStoreError::IOError(format!("redb remove: {e}")))?
+                .is_some();
+        }
+        // Drop any auxiliary file_metadata entries for this path in the
+        // same txn via a range scan on the "path\0..." prefix. The upper
+        // bound bumps the path's final byte (path + '\u{1}'), which is
+        // strictly greater than any "path\0...suffix" key — the
+        // alternative "start + '\u{1}'" left the range as
+        // [path\0, path\0\u{1}) and missed every real "path\0key" entry
+        // because letters sort after '\u{1}'.
+        {
+            let mut fm_table = txn
+                .open_table(FILE_METADATA_TABLE)
+                .map_err(|e| MetaStoreError::IOError(format!("redb open fm table: {e}")))?;
+            let start = fm_composite_key(path, "");
+            let mut end = path.to_string();
+            end.push('\u{1}');
+            let keys: Vec<String> = {
+                let iter = fm_table
+                    .range(start.as_str()..end.as_str())
+                    .map_err(|e| MetaStoreError::IOError(format!("redb fm range: {e}")))?;
+                let mut keys = Vec::new();
+                for entry in iter {
+                    let (k, _) =
+                        entry.map_err(|e| MetaStoreError::IOError(format!("redb fm iter: {e}")))?;
+                    keys.push(k.value().to_string());
+                }
+                keys
+            };
+            if mounted_zone.is_some() && !keys.is_empty() {
+                return Err(MetaStoreError::IOError(format!("local mount {path} has file attributes; reconcile them with the root declaration")));
+            }
+            for k in keys {
+                fm_table
+                    .remove(k.as_str())
+                    .map_err(|e| MetaStoreError::IOError(format!("redb fm remove: {e}")))?;
+            }
+        }
+        txn.commit()
+            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
+        Ok(existed)
     }
 
     /// A successful write updates the cache under the same lock as the commit.
@@ -498,59 +597,7 @@ impl MetaStore for LocalMetaStore {
     }
 
     fn delete(&self, path: &str) -> Result<bool, MetaStoreError> {
-        let _coherence = self.cache_coherence.write();
-        // Readers cannot refill this entry while the delete is in flight.
-        // If the commit fails, a subsequent cache miss reloads the stored row.
-        self.cache.remove(path);
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|e| MetaStoreError::IOError(format!("redb write txn: {e}")))?;
-        let existed;
-        {
-            let mut table = txn
-                .open_table(METADATA_TABLE)
-                .map_err(|e| MetaStoreError::IOError(format!("redb open_table: {e}")))?;
-            existed = table
-                .remove(path)
-                .map_err(|e| MetaStoreError::IOError(format!("redb remove: {e}")))?
-                .is_some();
-        }
-        // Drop any auxiliary file_metadata entries for this path in the
-        // same txn via a range scan on the "path\0..." prefix. The upper
-        // bound bumps the path's final byte (path + '\u{1}'), which is
-        // strictly greater than any "path\0...suffix" key — the
-        // alternative "start + '\u{1}'" left the range as
-        // [path\0, path\0\u{1}) and missed every real "path\0key" entry
-        // because letters sort after '\u{1}'.
-        {
-            let mut fm_table = txn
-                .open_table(FILE_METADATA_TABLE)
-                .map_err(|e| MetaStoreError::IOError(format!("redb open fm table: {e}")))?;
-            let start = fm_composite_key(path, "");
-            let mut end = path.to_string();
-            end.push('\u{1}');
-            let keys: Vec<String> = {
-                let iter = fm_table
-                    .range(start.as_str()..end.as_str())
-                    .map_err(|e| MetaStoreError::IOError(format!("redb fm range: {e}")))?;
-                let mut keys = Vec::new();
-                for entry in iter {
-                    let (k, _) =
-                        entry.map_err(|e| MetaStoreError::IOError(format!("redb fm iter: {e}")))?;
-                    keys.push(k.value().to_string());
-                }
-                keys
-            };
-            for k in keys {
-                fm_table
-                    .remove(k.as_str())
-                    .map_err(|e| MetaStoreError::IOError(format!("redb fm remove: {e}")))?;
-            }
-        }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
-        Ok(existed)
+        self.delete_row(path, None)
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<FileMetadata>, MetaStoreError> {
@@ -968,6 +1015,57 @@ impl MetaStore for LocalMetaStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retiring_a_root_mount_copy_preserves_different_local_records() {
+        let store = LocalMetaStore::in_memory().unwrap();
+        let path = "/shelf";
+        for (entry_type, owner, target, retained) in [
+            (DT_REG, "root", "library", true),
+            (DT_MOUNT, "root", "archive", true),
+            (DT_MOUNT, "other", "library", true),
+            (DT_MOUNT, "root", "library", false),
+        ] {
+            let row = FileMetadata {
+                path: path.into(),
+                entry_type,
+                zone_id: Some(owner.into()),
+                target_zone_id: Some(target.into()),
+                ..Default::default()
+            };
+            store.put(path, row.clone()).unwrap();
+            store.retire_mount_copy(path, "library").unwrap();
+            assert_eq!(store.get(path).unwrap(), retained.then_some(row));
+        }
+    }
+
+    #[test]
+    fn adopting_a_mount_preserves_local_attributes_and_reports_a_conflict() {
+        let store = LocalMetaStore::in_memory().unwrap();
+        let path = "/shelf";
+        let mut row = FileMetadata {
+            path: path.into(),
+            entry_type: DT_MOUNT,
+            zone_id: Some("root".into()),
+            target_zone_id: Some("library".into()),
+            owner_id: Some("alice".into()),
+            ..Default::default()
+        };
+        store.put(path, row.clone()).unwrap();
+        assert!(store.retire_mount_copy(path, "library").is_err());
+        assert_eq!(store.get(path).unwrap(), Some(row.clone()));
+        row.owner_id = None;
+        store.put(path, row.clone()).unwrap();
+        store
+            .set_file_metadata(path, "note", "preserve".into())
+            .unwrap();
+        assert!(store.retire_mount_copy(path, "library").is_err());
+        assert_eq!(store.get(path).unwrap(), Some(row));
+        assert_eq!(
+            store.get_file_metadata(path, "note").unwrap().as_deref(),
+            Some("preserve")
+        );
+    }
 
     #[test]
     fn a_version_zero_directory_is_occupied() {

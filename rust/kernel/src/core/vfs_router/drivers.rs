@@ -1,4 +1,4 @@
-//! Local driver attachments to same-zone mount declarations.
+//! Physical attachments owned by the applied mount declaration and its local host.
 use super::{
     canonicalize_mount_path, zone_relative_path, BackendRole, MountDeclarations, MountEntry,
     MountNamespace, RouteResult, VFSRouter, ZoneImage,
@@ -27,7 +27,21 @@ impl Drop for DriverHost {
 
 pub(super) struct Binding {
     host: Weak<DriverHost>,
-    entry: Arc<MountEntry>,
+    attachment: Attachment,
+}
+
+enum Attachment {
+    Local(Arc<MountEntry>),
+    Export(super::exports::Export),
+}
+
+impl Binding {
+    fn local(&self) -> Option<&Arc<MountEntry>> {
+        match &self.attachment {
+            Attachment::Local(entry) => Some(entry),
+            Attachment::Export(_) => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -61,6 +75,7 @@ impl ZoneDrivers {
 pub(crate) struct NativeMountScope {
     image: Weak<MountDeclarations>,
     root: String,
+    local_declaration: bool,
 }
 
 impl NativeMountScope {
@@ -72,7 +87,10 @@ impl NativeMountScope {
         let Some(rows) = guard.as_ref() else {
             return false;
         };
-        if rows.get(&self.root).is_none_or(|decl| decl.zone != zone) {
+        if self.local_declaration && rows.get(&self.root).is_none_or(|decl| decl.zone != zone) {
+            return false;
+        }
+        if !self.local_declaration && rows.contains_key(&self.root) {
             return false;
         }
         let mut key = self.root.trim_end_matches('/').to_owned();
@@ -115,15 +133,30 @@ impl DriverSite {
         }
     }
 
-    pub(crate) fn bind(
+    #[cfg(test)]
+    fn bind(&self, namespace: &MountNamespace, entry: MountEntry) -> Result<(), MetaStoreError> {
+        self.bind_at(namespace, entry, None, "/")
+    }
+
+    fn bind_at(
         &self,
         namespace: &MountNamespace,
         mut entry: MountEntry,
+        target: Option<&Arc<MountDeclarations>>,
+        subtree: &str,
     ) -> Result<(), MetaStoreError> {
         let rows = self.check_row()?;
+        if rows.as_ref().expect("checked image")[&self.key].subtree != subtree {
+            return Err(self.changed());
+        }
         entry.observer = super::MountObserver::within(NativeMountScope {
-            image: Arc::downgrade(&self.image),
-            root: self.key.clone(),
+            image: Arc::downgrade(target.unwrap_or(&self.image)),
+            root: if target.is_some() {
+                subtree.to_owned()
+            } else {
+                self.key.clone()
+            },
+            local_declaration: target.is_none(),
         });
         let mut zones = namespace.host.0.lock();
         zones.retain(|zone| zone.strong_count() > 0);
@@ -134,11 +167,26 @@ impl DriverSite {
         let host = Arc::downgrade(&namespace.host);
         let mut table = self.image.drivers.0.lock();
         let at = table.entry(self.key.clone()).or_default();
-        let entry = Binding {
-            host,
-            entry: Arc::new(entry),
+        let previous = at.iter_mut().find(|bound| bound.host.ptr_eq(&host));
+        let entry = Arc::new(entry);
+        let attachment = match target {
+            Some(image) => {
+                let previous = previous.as_ref().and_then(|bound| match &bound.attachment {
+                    Attachment::Export(export) => Some(&export.entry),
+                    Attachment::Local(_) => None,
+                });
+                Attachment::Export(super::exports::Export::install(
+                    image,
+                    &namespace.host,
+                    subtree,
+                    &entry,
+                    previous,
+                )?)
+            }
+            None => Attachment::Local(entry),
         };
-        let old = if let Some(bound) = at.iter_mut().find(|bound| bound.host.ptr_eq(&entry.host)) {
+        let entry = Binding { host, attachment };
+        let old = if let Some(bound) = previous {
             Some(std::mem::replace(bound, entry))
         } else {
             at.push(entry);
@@ -169,7 +217,8 @@ impl DriverSite {
                     .iter()
                     .find(|b| b.host.as_ptr() == Arc::as_ptr(&namespace.host))
             })
-            .map(|b| Arc::clone(&b.entry));
+            .and_then(Binding::local)
+            .cloned();
         drop(rows);
         // Standalone host mounts can be installed before the group publishes its declarations.
         if binding.is_none() {
@@ -215,14 +264,71 @@ impl DriverSite {
     }
 }
 
+pub(crate) struct DriverRegistration<'a> {
+    namespace: &'a MountNamespace,
+    site: DriverSite,
+    target: Option<(Arc<MountDeclarations>, parking_lot::MutexGuard<'a, ()>)>,
+}
+
+impl DriverRegistration<'_> {
+    pub(crate) fn check_new_declaration(&self) -> Result<(), MetaStoreError> {
+        if let Some((image, _)) = &self.target {
+            super::exports::Exports::check_new(image, &self.namespace.host)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bind(self, entry: MountEntry, subtree: &str) -> Result<(), MetaStoreError> {
+        self.site.bind_at(
+            self.namespace,
+            entry,
+            self.target.as_ref().map(|(image, _)| image),
+            subtree,
+        )
+    }
+}
+
 impl MountNamespace {
-    pub(crate) fn driver_site(
+    pub(crate) fn driver_registration(
+        &self,
+        parent: &RouteResult,
+        path: &str,
+        zone: &str,
+    ) -> Result<Option<DriverRegistration<'_>>, MetaStoreError> {
+        let Some(site) = self.driver_site(parent, path, zone)? else {
+            if parent.zone_id != zone && path != "/" {
+                return Err(MetaStoreError::Unavailable(format!(
+                    "the parent of {path} has no applied mount declarations for a cross-zone disk"
+                )));
+            }
+            return Ok(None);
+        };
+        let target = if zone != parent.zone_id {
+            let ZoneImage::Ready(image) = (self.open_zone)(zone, true)? else {
+                return Err(MetaStoreError::Unavailable(format!(
+                    "driver target {zone} is unavailable"
+                )));
+            };
+            // Only host-side installations compete for the same physical data
+            // path. A conflicting installation must fail before publishing a new alias.
+            Some((image, self.install_export.lock()))
+        } else {
+            None
+        };
+        Ok(Some(DriverRegistration {
+            namespace: self,
+            site,
+            target,
+        }))
+    }
+
+    fn driver_site(
         &self,
         parent: &RouteResult,
         path: &str,
         zone: &str,
     ) -> Result<Option<DriverSite>, MetaStoreError> {
-        if path == "/" || parent.zone_id != zone {
+        if path == "/" {
             return Ok(None);
         }
         let Some(store) = &parent.metastore else {
@@ -231,14 +337,16 @@ impl MountNamespace {
         if store.coherence_key().is_none() {
             return Ok(None);
         }
-        let ZoneImage::Ready(image) = (self.open_zone)(zone, true)? else {
+        let ZoneImage::Ready(image) = (self.open_zone)(&parent.zone_id, true)? else {
             return Err(MetaStoreError::Unavailable(format!(
-                "driver parent {zone} is unavailable"
+                "driver parent {} is unavailable",
+                parent.zone_id
             )));
         };
         if image.store_identity != store.coherence_key() {
             return Err(MetaStoreError::Unavailable(format!(
-                "driver parent {zone} changed during registration"
+                "driver parent {} changed during registration",
+                parent.zone_id
             )));
         }
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
@@ -275,7 +383,7 @@ mod tests {
         );
         let attach = || {
             site.bind(&host, MountEntry::new(None)).unwrap();
-            Arc::downgrade(&image.drivers.0.lock()["/shelf"][0].entry)
+            Arc::downgrade(image.drivers.0.lock()["/shelf"][0].local().unwrap())
         };
         let initial = attach();
         image.replace(row.clone());
@@ -291,6 +399,60 @@ mod tests {
         image.retired();
         assert!(next.upgrade().is_none());
         assert!(site.bind(&host, MountEntry::new(None)).is_err());
+    }
+
+    #[test]
+    fn a_cross_zone_disk_retires_with_either_image_and_checks_the_exact_subtree() {
+        let parent = Arc::new(MountDeclarations::default());
+        let data = Arc::new(MountDeclarations::default());
+        let host = MountNamespace::new(
+            Default::default(),
+            Box::new(|_, _| unreachable!()),
+            Box::new(|_, _, _| unreachable!()),
+        );
+        let at = |path: &str| DriverSite {
+            image: parent.clone(),
+            zone: "library".into(),
+            key: path.into(),
+            surface: path.into(),
+        };
+        parent.replace(BTreeMap::from([
+            ("/shelf".into(), MountDecl::subtree_of("library", "/vol/a")),
+            ("/other".into(), MountDecl::subtree_of("library", "/vol/a")),
+            (
+                "/inside".into(),
+                MountDecl::subtree_of("library", "/vol/a/b"),
+            ),
+            (
+                "/second".into(),
+                MountDecl::subtree_of("library", "/vol/ab"),
+            ),
+        ]));
+        data.replace(Default::default());
+        let bind =
+            |path, subtree| at(path).bind_at(&host, MountEntry::new(None), Some(&data), subtree);
+        let captured = |key| {
+            data.exports
+                .find(&host.host, key, None)
+                .map(|disk| Arc::downgrade(&disk.entry))
+        };
+        assert!(bind("/shelf", "/changed").is_err());
+        bind("/shelf", "/vol/a").unwrap();
+        let old = captured("/vol/a/file").unwrap();
+        assert!(bind("/other", "/vol/a").is_err());
+        assert!(bind("/inside", "/vol/a/b").is_err());
+        bind("/second", "/vol/ab").unwrap();
+        let sibling = captured("/vol/ab/file").unwrap();
+        bind("/shelf", "/vol/a").unwrap();
+        assert!(old.upgrade().is_none());
+        let current = captured("/vol/a/file").unwrap();
+        parent.update("/shelf", None);
+        assert!(current.upgrade().is_none());
+        assert!(captured("/vol/a/file").is_none());
+        assert!(sibling.upgrade().is_some());
+        data.retired();
+        assert!(sibling.upgrade().is_none());
+        assert!(bind("/second", "/vol/ab").is_err());
     }
 
     #[test]
@@ -317,7 +479,7 @@ mod tests {
         let last = new_host();
         site.bind(&first, MountEntry::new(None)).unwrap();
         site.bind(&last, MountEntry::new(None)).unwrap();
-        let weak = Arc::downgrade(&image.drivers.0.lock()["/shelf"][0].entry);
+        let weak = Arc::downgrade(image.drivers.0.lock()["/shelf"][0].local().unwrap());
         drop(first);
         assert!(weak.upgrade().is_none());
         assert_eq!(image.drivers.0.lock()["/shelf"].len(), 1);

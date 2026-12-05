@@ -135,25 +135,30 @@ async fn a_declared_subtree_reopens_its_files_when_the_founder_switches_volumes(
     }
 }
 
-/// Cross-repository acceptance with the local-connector built by Nexus.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
-async fn a_remounted_native_volume_recovers_its_discovered_and_written_files() {
-    use kernel::kernel::vfs_proto::{nexus_vfs_service_client::NexusVfsServiceClient, StatRequest};
-    let tmp = tempfile::tempdir().unwrap();
-    let plugins = tmp.path().join("plugins");
-    let trust = tmp.path().join("trust");
-    let data = tmp.path().join("data");
-    let id = tmp.path().join("identity");
-    let disks = [tmp.path().join("disk-a"), tmp.path().join("disk-b")];
-    let originals: [&[u8]; 2] = [b"old contents", b"contents on the replacement disk"];
-    let writes: [&[u8]; 2] = [b"first writer", b"replacement writer"];
+fn signed_connector(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let plugins = root.join("plugins");
+    let trust = root.join("trust");
     std::fs::create_dir(&plugins).unwrap();
     std::fs::create_dir(&trust).unwrap();
     let library = std::path::PathBuf::from(std::env::var_os("NEXUS_TEST_LOCAL_CONNECTOR").unwrap());
     let installed = plugins.join(library.file_name().unwrap());
     std::fs::copy(&library, &installed).unwrap();
     common::search_plugin::sign_plugin(&installed, &trust);
+    (plugins, trust)
+}
+
+/// Cross-repository acceptance with the local-connector built by Nexus.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
+async fn a_remounted_native_volume_recovers_its_discovered_and_written_files() {
+    use kernel::kernel::vfs_proto::{nexus_vfs_service_client::NexusVfsServiceClient, StatRequest};
+    let tmp = tempfile::tempdir().unwrap();
+    let (plugins, trust) = signed_connector(tmp.path());
+    let data = tmp.path().join("data");
+    let id = tmp.path().join("identity");
+    let disks = [tmp.path().join("disk-a"), tmp.path().join("disk-b")];
+    let originals: [&[u8]; 2] = [b"old contents", b"contents on the replacement disk"];
+    let writes: [&[u8]; 2] = [b"first writer", b"replacement writer"];
     for (disk, original) in disks.iter().zip(originals) {
         std::fs::create_dir(disk).unwrap();
         std::fs::write(disk.join("ledger"), original).unwrap();
@@ -250,5 +255,122 @@ async fn a_remounted_native_volume_recovers_its_discovered_and_written_files() {
         rows.iter()
             .all(|(_, size, expected)| *size == Some(*expected)),
         "native file metadata after closing the last daemon: {rows:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
+async fn a_cross_zone_disk_reopens_at_its_declared_subtree_after_daemon_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (plugins, trust) = signed_connector(tmp.path());
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let disk = tmp.path().join("disk");
+    // Earlier daemons wrote this cross-zone pointer into the boot filesystem.
+    // Its old copy must not keep an unmounted public name alive.
+    {
+        use kernel::meta_store::{FileMetadata, LocalMetaStore, MetaStore, DT_MOUNT};
+        std::fs::create_dir(&data).unwrap();
+        let local = LocalMetaStore::open(&data.join("metastore.redb")).unwrap();
+        local
+            .put(
+                "/shelf",
+                FileMetadata {
+                    path: "/shelf".into(),
+                    entry_type: DT_MOUNT,
+                    version: 1,
+                    zone_id: Some("root".into()),
+                    target_zone_id: Some("library".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    std::fs::create_dir(&disk).unwrap();
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let driver = format!(
+        "local-connector:library:/shelf:{}",
+        serde_json::json!({"local_root": disk})
+    );
+    let mut env = base_env(data.to_str().unwrap(), identity.to_str().unwrap(), &addr);
+    env.push(("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()));
+    let content = b"written to the mounted disk through another alias";
+    for boot in 0..2 {
+        let mut daemon = Daemon::spawn(
+            &[
+                "--bind-addr",
+                &addr,
+                "--plugin-dir",
+                plugins.to_str().unwrap(),
+                "--cluster-init",
+                "library",
+                "--cluster-init-mount",
+                "/vault=library",
+                "--cluster-init-subtree",
+                "/shelf=library:/volumes/a",
+                "--mount-driver",
+                &driver,
+            ],
+            &env,
+        );
+        daemon.wait_ready(BUDGET).await.unwrap();
+        let mut fs = Vfs::dial_ready(port, BUDGET).await;
+        if boot == 0 {
+            fs.write_file("/local-only", b"boot disk", "")
+                .await
+                .unwrap();
+            fs.write_file("/vault/volumes/a/entry", content, "")
+                .await
+                .unwrap();
+        }
+        for public in ["/shelf/entry", "/vault/volumes/a/entry"] {
+            assert_eq!(
+                fs.read_file(public, "").await.unwrap(),
+                content,
+                "boot {boot} on {public}"
+            );
+        }
+        assert_eq!(std::fs::read(disk.join("entry")).unwrap(), content);
+        assert_eq!(fs.read_file("/local-only", "").await.unwrap(), b"boot disk");
+        if boot == 1 {
+            assert_eq!(fs.delete("/shelf", false, "").await.unwrap().0, Some(true));
+            use kernel::kernel::vfs_proto::{
+                nexus_vfs_service_client::NexusVfsServiceClient, StatRequest,
+            };
+            let mut rpc = NexusVfsServiceClient::connect(format!("http://{addr}"))
+                .await
+                .unwrap();
+            let stat = rpc
+                .stat(StatRequest {
+                    path: "/shelf".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!stat.is_error && !stat.found, "{stat:?}");
+        }
+    }
+    use nexus_raft::prelude::{FullStateMachine, RedbStore};
+    use nexus_raft::transport::proto::nexus::core::FileMetadata;
+    use prost::Message;
+    {
+        use kernel::meta_store::{LocalMetaStore, MetaStore};
+        let local = LocalMetaStore::open(&data.join("metastore.redb")).unwrap();
+        assert!(local.get("/shelf").unwrap().is_none());
+        assert!(local.get("/local-only").unwrap().is_some());
+    }
+    let root = RedbStore::open(data.join("root").join("sm")).unwrap();
+    let topology = FullStateMachine::new(&root).unwrap();
+    assert!(topology.get_metadata("/shelf").unwrap().is_none());
+    assert!(topology.get_metadata("/vault").unwrap().is_some());
+    assert!(topology.get_metadata("/local-only").unwrap().is_none());
+    let closed = RedbStore::open(data.join("library").join("sm")).unwrap();
+    let state = FullStateMachine::new(&closed).unwrap();
+    let row = state.get_metadata("/volumes/a/entry").unwrap().unwrap();
+    assert_eq!(
+        FileMetadata::decode(row.as_slice()).unwrap().size,
+        content.len() as i64
     );
 }
