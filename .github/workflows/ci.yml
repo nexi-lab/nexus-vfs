@@ -75,7 +75,8 @@ jobs:
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib core::vfs_router::drivers::retirement_tests
       - name: Driver registration across a committed mount change
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views driver_registration:: -- --test-threads=1
+        run: |
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views driver_registration:: -- --test-threads=1
       - name: "CAS publication: Batch write results and commit notifications on the native filesystem"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test batch_write_outcomes
       - name: "CAS publication: Durable CAS ObjectStore composition"
