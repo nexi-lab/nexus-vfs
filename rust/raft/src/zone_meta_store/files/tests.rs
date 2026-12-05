@@ -213,10 +213,10 @@ fn import_ordinary_file_fixture() {
         let pages = body.len().div_ceil(EXTENT).max(1);
         let mut reject = |input: ImportPage, expected: &str| {
             let counts = stats();
-            let err = files
-                .submit(Operation::ImportPage(input))
-                .unwrap_err()
-                .to_string();
+            let CommandResult::Error(err) = files.propose(Operation::ImportPage(input)).unwrap()
+            else {
+                panic!("invalid import page was accepted");
+            };
             assert!(err.contains(expected), "{err}");
             assert_eq!(counts, stats());
             refused.push(expected.to_string());
@@ -296,12 +296,12 @@ fn import_ordinary_file_fixture() {
             }
             let started = std::time::Instant::now();
             assert!(matches!(
-                files.submit(Operation::ImportPage(input.clone())).unwrap(),
+                files.propose(Operation::ImportPage(input.clone())).unwrap(),
                 CommandResult::Success
             ));
             proposal_us.push(started.elapsed().as_micros());
             assert!(matches!(
-                files.submit(Operation::ImportPage(input)).unwrap(),
+                files.propose(Operation::ImportPage(input)).unwrap(),
                 CommandResult::Success
             ));
             if page + 1 < pages {
@@ -378,11 +378,14 @@ fn ordinary_offset_and_batch_write_preserve_versions_across_mount_aliases() {
         .block_on(zone.consensus_node().enable_file_format())
         .unwrap();
     assert!(files.stage(b"before-publication").is_err());
-    files
-        .submit(Operation::activate_publication(
-            crate::raft::file_versions::ImportManifest::default().digest(),
-        ))
-        .unwrap();
+    assert!(matches!(
+        files
+            .propose(Operation::activate_publication(
+                crate::raft::file_versions::ImportManifest::default().digest(),
+            ))
+            .unwrap(),
+        crate::raft::CommandResult::Success
+    ));
     for (mount, backend) in [
         ("/files", files.clone()),
         ("/alias", Arc::new(ReplicatedFiles(bind("/alias")))),
@@ -482,7 +485,7 @@ fn ordinary_offset_and_batch_write_preserve_versions_across_mount_aliases() {
     let key = files.0.to_zone_key(file);
     let mut meta = current.clone();
     meta.path = key.clone();
-    let stale = files.submit(Operation::Publish {
+    let stale = files.publish(Operation::Publish {
         change: crate::raft::file_versions::journal::Change::proposed(None),
         key,
         attributes: kernel_to_proto(&meta).unwrap(),
@@ -492,10 +495,9 @@ fn ordinary_offset_and_batch_write_preserve_versions_across_mount_aliases() {
             .content_id
             .map(|id| crate::raft::file_versions::BodyRef { id, imported: None }),
     });
-    assert!(stale
-        .unwrap_err()
-        .to_string()
-        .contains("file changed during partial write"));
+    assert!(
+        matches!(stale, Err(ref e) if e.to_string().contains("file changed during partial write"))
+    );
     assert_eq!(files.0.get(file).unwrap().unwrap(), current);
     assert_eq!(read(alias), expected);
 

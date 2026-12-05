@@ -1,7 +1,7 @@
-use super::{bridge_block_on, kernel_to_proto, proposal_error, ZoneMetaStore};
+use super::{bridge_block_on, kernel_to_proto, ZoneMetaStore};
 use crate::raft::{
     file_versions::{Operation, Receipt, PAGE},
-    Command, CommandResult,
+    Command, CommandResult, RaftError,
 };
 use kernel::abc::object_store::{
     FilePublication, FilePublisher, FileReadView, ObjectStore, StorageError, WriteResult,
@@ -9,6 +9,8 @@ use kernel::abc::object_store::{
 use kernel::kernel::OperationContext;
 use kernel::meta_store::{FileMetadata, MetaStore, MetaStoreError};
 use std::sync::Arc;
+
+pub(super) mod receipts;
 
 pub struct ReplicatedFiles(pub Arc<ZoneMetaStore>);
 
@@ -21,16 +23,15 @@ fn publication_unavailable() -> MetaStoreError {
 }
 
 impl ReplicatedFiles {
-    fn submit(&self, op: Operation) -> Result<CommandResult, MetaStoreError> {
-        let result = bridge_block_on(
+    fn propose(&self, operation: Operation) -> Result<CommandResult, RaftError> {
+        let node = self
+            .0
+            .node()
+            .map_err(|error| RaftError::ProposalRejected(error.to_string()))?;
+        bridge_block_on(
             &self.0.runtime,
-            self.0.node()?.propose(Command::FileVersion(op)),
+            node.propose(Command::FileVersion(operation)),
         )
-        .map_err(|e| proposal_error("file publication", &e))?;
-        match result {
-            CommandResult::Error(reason) => Err(err(reason)),
-            other => Ok(other),
-        }
     }
 
     fn bytes(&self, id: &str) -> Result<Vec<u8>, MetaStoreError> {
@@ -68,21 +69,28 @@ impl ReplicatedFiles {
     fn stage(&self, data: &[u8]) -> Result<u64, MetaStoreError> {
         let mut pages = data.chunks(PAGE);
         let first = pages.next().unwrap_or_default();
-        let CommandResult::Value(raw) = self.submit(Operation::Start(first.to_vec()))? else {
-            return Err(err("stage receipt missing"));
+        let CommandResult::Value(raw) =
+            receipts::provisional(self.propose(Operation::Start(first.to_vec())))?
+        else {
+            return Err(MetaStoreError::NotCommitted("stage receipt missing".into()));
         };
-        let stage = u64::from_be_bytes(raw.try_into().map_err(|_| err("invalid stage receipt"))?);
+        let stage = u64::from_be_bytes(
+            raw.try_into()
+                .map_err(|_| MetaStoreError::NotCommitted("invalid stage receipt".into()))?,
+        );
         let mut offset = first.len() as u64;
         for bytes in pages {
             if !matches!(
-                self.submit(Operation::Extend {
+                receipts::provisional(self.propose(Operation::Extend {
                     stage,
                     offset,
                     bytes: bytes.to_vec()
-                })?,
+                }))?,
                 CommandResult::Success
             ) {
-                return Err(err("missing extent acknowledgement"));
+                return Err(MetaStoreError::NotCommitted(
+                    "missing extent acknowledgement".into(),
+                ));
             }
             offset += bytes.len() as u64;
         }
@@ -138,27 +146,34 @@ impl ReplicatedFiles {
     }
 
     fn publish(&self, operation: Operation) -> Result<FilePublication, MetaStoreError> {
-        let CommandResult::Value(raw) = self.submit(operation)? else {
-            return Err(MetaStoreError::OutcomeUnknown(
-                "publication result missing".into(),
-            ));
-        };
-        let receipt: Receipt = bincode::deserialize(&raw)
-            .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?;
-        let published = FilePublication {
-            previous: receipt
-                .previous
-                .as_deref()
-                .map(|b| self.0.decode_metadata(b))
-                .transpose()
-                .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?,
-            selected: self
-                .0
-                .decode_metadata(&receipt.selected)
-                .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?,
-        };
+        receipts::namespace(
+            "file publication",
+            self.propose(operation),
+            |bytes| {
+                let receipt: Receipt = receipts::decode(bytes)?;
+                let selected = self.decode_row(&receipt.selected)?;
+                if selected.content_id.as_deref().is_none_or(str::is_empty) {
+                    return Err(MetaStoreError::OutcomeUnknown(
+                        "published file has no content identity".into(),
+                    ));
+                }
+                Ok(FilePublication {
+                    previous: receipt
+                        .previous
+                        .as_deref()
+                        .map(|raw| self.decode_row(raw))
+                        .transpose()?,
+                    selected,
+                })
+            },
+            |_| true,
+        )
+    }
 
-        Ok(published)
+    fn decode_row(&self, bytes: &[u8]) -> Result<FileMetadata, MetaStoreError> {
+        self.0
+            .decode_metadata(bytes)
+            .map_err(|error| MetaStoreError::OutcomeUnknown(error.to_string()))
     }
 
     /// Restore a recorded regular-file body as a new version of the live file.
@@ -196,22 +211,21 @@ impl ReplicatedFiles {
         transaction: Option<crate::raft::file_versions::journal::Id>,
     ) -> Result<Option<FileMetadata>, MetaStoreError> {
         let key = self.0.to_zone_key(path);
-        let CommandResult::Value(raw) = self.submit(Operation::Unlink {
-            key,
-            change: crate::raft::file_versions::journal::Change::proposed(transaction),
-        })?
-        else {
-            return Err(MetaStoreError::OutcomeUnknown(
-                "unlink receipt missing".into(),
-            ));
-        };
-        let previous: Option<Vec<u8>> = bincode::deserialize(&raw)
-            .map_err(|error| MetaStoreError::OutcomeUnknown(error.to_string()))?;
-        previous
-            .as_deref()
-            .map(|row| self.0.decode_metadata(row))
-            .transpose()
-            .map_err(|error| MetaStoreError::OutcomeUnknown(error.to_string()))
+        receipts::namespace(
+            "file unlink",
+            self.propose(Operation::Unlink {
+                key,
+                change: crate::raft::file_versions::journal::Change::proposed(transaction),
+            }),
+            |bytes| {
+                let previous: Option<Vec<u8>> = receipts::decode(bytes)?;
+                previous
+                    .as_deref()
+                    .map(|row| self.decode_row(row))
+                    .transpose()
+            },
+            Option::is_some,
+        )
     }
 }
 
@@ -258,28 +272,25 @@ impl FilePublisher for ReplicatedFiles {
         to: &str,
     ) -> Result<kernel::abc::object_store::RenameOutcome<FileMetadata>, MetaStoreError> {
         use kernel::abc::object_store::RenameOutcome;
-        let result = self.submit(Operation::Rename {
-            from: self.0.to_zone_key(from),
-            to: self.0.to_zone_key(to),
-            event: *uuid::Uuid::now_v7().as_bytes(),
-        })?;
-        let CommandResult::Value(raw) = result else {
-            return Err(MetaStoreError::OutcomeUnknown(
-                "rename receipt missing".into(),
-            ));
-        };
-        let result: RenameOutcome<Vec<u8>> = bincode::deserialize(&raw)
-            .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?;
-        Ok(match result {
-            RenameOutcome::Moved(row) => RenameOutcome::Moved(
-                row.as_deref()
-                    .map(|r| self.0.decode_metadata(r))
-                    .transpose()
-                    .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string()))?,
-            ),
-            RenameOutcome::Missing => RenameOutcome::Missing,
-            RenameOutcome::DestinationConflict => RenameOutcome::DestinationConflict,
-        })
+        receipts::namespace(
+            "file rename",
+            self.propose(Operation::Rename {
+                from: self.0.to_zone_key(from),
+                to: self.0.to_zone_key(to),
+                event: *uuid::Uuid::now_v7().as_bytes(),
+            }),
+            |bytes| {
+                let result: RenameOutcome<Vec<u8>> = receipts::decode(bytes)?;
+                Ok(match result {
+                    RenameOutcome::Moved(row) => RenameOutcome::Moved(
+                        row.as_deref().map(|raw| self.decode_row(raw)).transpose()?,
+                    ),
+                    RenameOutcome::Missing => RenameOutcome::Missing,
+                    RenameOutcome::DestinationConflict => RenameOutcome::DestinationConflict,
+                })
+            },
+            |outcome| matches!(outcome, RenameOutcome::Moved(_)),
+        )
     }
     fn selected(&self) -> Result<bool, MetaStoreError> {
         self.0.selects_file_publication(self.0.node()?.as_ref())
