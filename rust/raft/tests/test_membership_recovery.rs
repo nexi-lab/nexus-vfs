@@ -473,3 +473,43 @@ async fn unjournaled_joint_requires_an_authoritative_starting_membership() {
     })
     .await;
 }
+
+#[test]
+fn full_member_needs_the_file_codec_to_reopen_prepared_storage() {
+    for prepared in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let log = RaftStorage::open(directory.path()).unwrap();
+        log.set_conf_state(&ConfState {
+            voters: vec![1],
+            ..Default::default()
+        })
+        .unwrap();
+        if prepared {
+            log.prepare_file_reader().unwrap();
+        }
+        let before = log.initial_state_impl().unwrap();
+        let store = RedbStore::open(directory.path().join("application.redb")).unwrap();
+        let app = FullStateMachine::new(&store).unwrap();
+        let config = RaftConfig {
+            id: 1,
+            skip_bootstrap: true,
+            ..Default::default()
+        };
+        let boot = ZoneConsensus::new(config, log, app, None);
+        if prepared && !cfg!(all(feature = "grpc", has_protos)) {
+            assert!(
+                matches!(&boot, Err(nexus_raft::raft::RaftError::Config(reason))
+                if reason.contains("file metadata codec")),
+                "prepared storage opened without its file codec"
+            );
+        } else {
+            assert!(boot.is_ok(), "{:?}", boot.as_ref().err());
+        }
+        drop(boot);
+        let reopened = RaftStorage::open(directory.path()).unwrap();
+        assert_eq!(reopened.file_reader_required().unwrap(), prepared);
+        let after = reopened.initial_state_impl().unwrap();
+        assert_eq!(after.conf_state, before.conf_state);
+        assert_eq!(after.hard_state, before.hard_state);
+    }
+}

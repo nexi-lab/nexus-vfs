@@ -997,7 +997,6 @@ mod tests {
         assert_eq!(store.get("/shelf").unwrap(), Some(directory));
     }
 
-
     /// EVERY field survives the stored encoding — the anti-drift guard.
     ///
     /// Weaker than it was, on purpose: the encoding is now derived, so this can

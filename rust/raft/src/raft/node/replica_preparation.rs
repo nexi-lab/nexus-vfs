@@ -32,6 +32,7 @@ pub enum ReplicaPreparationError {
 
 enum ReaderPreparation {
     ReplicaControl,
+    #[cfg(any(test, feature = "file-publication-test-support"))]
     Files,
 }
 
@@ -62,7 +63,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         Ok(rx.await.map_err(|_| RaftError::ChannelClosed)??)
     }
 
-    pub(crate) async fn enable_file_format(&self) -> Result<super::CommandResult> {
+    #[cfg(any(test, feature = "file-publication-test-support"))]
+    pub async fn enable_file_format(&self) -> Result<super::CommandResult> {
         if self
             .file_format_active
             .load(std::sync::atomic::Ordering::Acquire)
@@ -137,6 +139,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                             .prepare_replica_control_transport(&context.zone_id)
                             .await
                     }
+                    #[cfg(any(test, feature = "file-publication-test-support"))]
                     ReaderPreparation::Files => client.prepare_file_reader(&context.zone_id).await,
                 }
                 .map_err(|error| ReplicaPreparationError::Member {
@@ -147,6 +150,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         }
         match reader {
             ReaderPreparation::ReplicaControl => self.prepare_replica_control_reader().await?,
+            #[cfg(any(test, feature = "file-publication-test-support"))]
             ReaderPreparation::Files => self.prepare_file_reader().await?,
         }
         Ok(observed)

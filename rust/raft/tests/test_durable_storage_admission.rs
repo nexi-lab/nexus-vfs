@@ -266,12 +266,14 @@ fn replica_format_fixtures_for_previous_reader() {
             install_snapshot(&path, &destination.join(snapshot_name), &snapshot);
         }
     }
-    reader_floor_fixtures(&destination);
+    reader_floor_fixtures(&destination, false);
+    reader_floor_fixtures(&destination, true);
 }
 
-fn reader_floor_fixtures(destination: &Path) {
-    for name in ["reader-prepared", "reader-compacted", "reader-snapshot"] {
-        let directory = destination.join(name);
+fn reader_floor_fixtures(destination: &Path, files: bool) {
+    let prefix = if files { "file-reader" } else { "reader" };
+    for phase in ["prepared", "compacted", "snapshot"] {
+        let directory = destination.join(format!("{prefix}-{phase}"));
         std::fs::create_dir_all(&directory).unwrap();
         let storage = RaftStorage::open(&directory).unwrap();
         let mut snapshot = Snapshot::default();
@@ -279,7 +281,12 @@ fn reader_floor_fixtures(destination: &Path) {
         snapshot.mut_metadata().term = 2;
         let donor = RedbStore::open_temporary().unwrap();
         let mut full = FullStateMachine::new(&donor).unwrap();
-        full.apply(3, &nexus_raft::raft::Command::Noop).unwrap();
+        let command = if files {
+            nexus_raft::raft::Command::EnableFileFormat
+        } else {
+            nexus_raft::raft::Command::Noop
+        };
+        full.apply(3, &command).unwrap();
         snapshot.data = full.snapshot().unwrap().into();
         snapshot.mut_metadata().mut_conf_state().voters = vec![1, 2];
         storage
@@ -304,20 +311,24 @@ fn reader_floor_fixtures(destination: &Path) {
                 ..Default::default()
             })
             .unwrap();
-        storage.prepare_replica_control_reader().unwrap();
-        if name == "reader-compacted" {
+        if files {
+            storage.prepare_file_reader().unwrap();
+        } else {
+            storage.prepare_replica_control_reader().unwrap();
+        }
+        if phase == "compacted" {
             storage.store_snapshot(&snapshot).unwrap();
             storage.compact(4).unwrap();
-        } else if name == "reader-snapshot" {
+        } else if phase == "snapshot" {
             storage.apply_snapshot(&snapshot).unwrap();
         }
         drop(storage);
 
-        // Real current driver boot uses this same retained storage for both
-        // business and witness state machines, including snapshot-only history.
+        // A file-serving zone needs full members, including after log compaction.
         for witness in [false, true] {
             let storage = RaftStorage::open(&directory).unwrap();
-            assert!(storage.replica_control_reader_required().unwrap());
+            assert_eq!(storage.file_reader_required().unwrap(), files);
+            assert_eq!(storage.replica_control_reader_required().unwrap(), !files);
             let config = RaftConfig {
                 id: 1,
                 is_witness: witness,
@@ -329,8 +340,15 @@ fn reader_floor_fixtures(destination: &Path) {
                     .unwrap();
             if witness {
                 let state = WitnessStateMachine::new(&state_store).unwrap();
-                let (node, _driver) = ZoneConsensus::new(config, storage, state, None).unwrap();
-                assert!(node.is_witness());
+                let boot = ZoneConsensus::new(config, storage, state, None);
+                if files {
+                    assert!(
+                        matches!(boot, Err(nexus_raft::raft::RaftError::Config(reason))
+                        if reason == "prepared file storage requires a full managed member")
+                    );
+                } else {
+                    assert!(boot.unwrap().0.is_witness());
+                }
             } else {
                 let state = FullStateMachine::new(&state_store).unwrap();
                 let (node, _driver) = ZoneConsensus::new(config, storage, state, None).unwrap();

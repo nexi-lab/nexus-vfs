@@ -4,7 +4,7 @@ use kernel::meta_store::{DT_DIR, DT_EXTERNAL_STORAGE, DT_MOUNT};
 use prost::Message;
 use redb::{ReadableTable, TableDefinition, WriteTransaction};
 
-pub(super) fn can_have_children(kind: i32) -> bool {
+pub(in crate::raft::state_machine) fn can_have_children(kind: i32) -> bool {
     [DT_DIR, DT_MOUNT, DT_EXTERNAL_STORAGE]
         .iter()
         .any(|k| i32::from(*k) == kind)

@@ -8,12 +8,13 @@ pub(super) type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 // The legacy header would declare one metadata key containing one invalid UTF-8
 // byte. Every legacy reader rejects it before it can install a partial image.
 const SENTINEL: &[u8] = b"\x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\xff";
-const FILE_VERSION: u8 = 1;
+const FILE_VERSION: u8 = 2;
 
 pub(super) fn storage_error(error: impl std::fmt::Display) -> RaftError {
     RaftError::Storage(format!("file snapshot: {error}"))
 }
 
+#[cfg(feature = "consensus")]
 pub(crate) fn file_snapshot_image(image: &[u8]) -> bool {
     image.starts_with(SENTINEL)
 }
@@ -23,6 +24,7 @@ impl Snapshot {
         if self.file_versions.is_empty() {
             return Ok(bincode::serialize(self)?);
         }
+        super::file_format::require_file_codec()?;
         let mut image = SENTINEL.to_vec();
         image.push(FILE_VERSION);
         bincode::serialize_into(&mut image, &(self, &self.file_versions))?;
@@ -33,6 +35,7 @@ impl Snapshot {
         let Some(versioned) = image.strip_prefix(SENTINEL) else {
             return Ok(bincode::deserialize(image)?);
         };
+        super::file_format::require_file_codec()?;
         let Some((&FILE_VERSION, contents)) = versioned.split_first() else {
             return Err(storage_error("unsupported file snapshot version"));
         };
@@ -41,11 +44,7 @@ impl Snapshot {
             .with_limit(contents.len() as u64)
             .reject_trailing_bytes()
             .deserialize(contents)?;
-        if rows
-            .get(super::file_versions::FILE_FORMAT)
-            .map(Vec::as_slice)
-            != Some([1u8].as_slice())
-        {
+        if rows.get(super::file_format::FILE_FORMAT).map(Vec::as_slice) != Some([1u8].as_slice()) {
             return Err(storage_error(
                 "file snapshot has no supported format declaration",
             ));
@@ -58,10 +57,38 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raft::state_machine::{
-        file_versions::Operation, Command, CommandResult, FullStateMachine, StateMachine,
-    };
+    #[cfg(all(feature = "grpc", has_protos))]
+    use crate::raft::state_machine::{file_versions::Operation, CommandResult};
+    use crate::raft::state_machine::{Command, FullStateMachine, StateMachine};
     use crate::storage::RedbStore;
+
+    #[cfg(not(all(feature = "grpc", has_protos)))]
+    #[test]
+    fn incompatible_file_snapshot_and_log_preserve_the_application() {
+        let store = RedbStore::open_temporary().unwrap();
+        let mut state = FullStateMachine::new(&store).unwrap();
+        state.apply(1, &Command::Noop).unwrap();
+        let before = state.snapshot().unwrap();
+        let snapshot = Snapshot::decode(&before).unwrap();
+        let rows = Rows::from([(super::super::file_format::FILE_FORMAT.to_vec(), vec![1])]);
+        let mut image = SENTINEL.to_vec();
+        image.push(FILE_VERSION);
+        bincode::serialize_into(&mut image, &(snapshot, rows)).unwrap();
+        for error in [
+            state.restore_snapshot(&image).unwrap_err(),
+            state.apply(2, &Command::EnableFileFormat).unwrap_err(),
+            state
+                .apply(
+                    2,
+                    &Command::FileVersion(super::super::file_format::Operation::Start(vec![42])),
+                )
+                .unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("file metadata codec"));
+            assert_eq!(state.last_applied_index(), 1);
+            assert_eq!(state.snapshot().unwrap(), before);
+        }
+    }
 
     #[test]
     #[cfg(all(feature = "grpc", has_protos))]
@@ -97,9 +124,11 @@ mod tests {
         assert_eq!(expected.len(), 4);
         let truncated = &image[..image.len() - 1];
         assert!(state.restore_snapshot(truncated).is_err());
-        let mut unsupported = image.clone();
-        unsupported[SENTINEL.len()] += 1;
-        assert!(state.restore_snapshot(&unsupported).is_err());
+        for version in [1, FILE_VERSION + 1] {
+            let mut unsupported = image.clone();
+            unsupported[SENTINEL.len()] = version;
+            assert!(state.restore_snapshot(&unsupported).is_err());
+        }
         assert_eq!(
             Snapshot::decode(&state.snapshot().unwrap())
                 .unwrap()

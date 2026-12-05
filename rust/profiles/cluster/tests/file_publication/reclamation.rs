@@ -1,8 +1,8 @@
 use super::workspace::Workspace;
 use super::*;
-use crate::raft::file_versions::{journal::Change, PAGE};
-use crate::raft::{FullStateMachine, StateMachine};
-use crate::transport::proto::nexus::core::FileMetadata;
+use nexus_raft::raft::file_publication_trials::{journal::Change, PAGE};
+use nexus_raft::raft::{FullStateMachine, StateMachine};
+use nexus_raft::transport::proto::nexus::core::FileMetadata;
 use prost::Message;
 
 fn begin(w: &Workspace, bytes: &[u8]) -> u64 {
@@ -37,7 +37,7 @@ fn publish(stage: u64, size: u64) -> Command {
 }
 
 fn counts(sm: &FullStateMachine) -> (usize, usize, usize) {
-    sm.selected_file_view()
+    sm.published_file_view()
         .unwrap()
         .unwrap()
         .objects_and_stages()
@@ -111,7 +111,7 @@ fn unpublished_stage_fences_a_delayed_writer_and_resumes_from_a_cold_snapshot() 
         assert_eq!(counts(&restored), expected);
         assert_eq!(counts(&w.cold_image()), expected);
     }
-    let view = restored.selected_file_view().unwrap().unwrap();
+    let view = restored.published_file_view().unwrap().unwrap();
     assert!(view.metadata("/archive/winner").unwrap().is_none());
     assert_eq!(view.file_body(&predecessor, 0, None).unwrap(), b"first");
     assert_eq!(view.file_body(&successor, 0, None).unwrap(), b"second");
@@ -155,7 +155,7 @@ fn four_refused_mounted_writes_release_only_their_provisional_pages() {
             .is_err());
     }
     let old = w.cold_image();
-    let snapshot = old.selected_file_view().unwrap().unwrap();
+    let snapshot = old.published_file_view().unwrap().unwrap();
     assert_eq!(counts(&old), (1, 4, 9));
     let mut cursor = None;
     for _ in 0..4 {
@@ -170,7 +170,7 @@ fn four_refused_mounted_writes_release_only_their_provisional_pages() {
     assert!(snapshot.next_provisional_stage(cursor).unwrap().is_none());
     let restored = w.cold_image();
     assert_eq!(counts(&restored), (1, 0, 1));
-    let view = restored.selected_file_view().unwrap().unwrap();
+    let view = restored.published_file_view().unwrap().unwrap();
     assert_eq!(view.file_body(&original, 0, None).unwrap(), b"kept");
     assert_eq!(view.journal_entries(&owner).unwrap().len(), 1);
     assert!(view.metadata("/archive/guard/child").unwrap().is_none());
@@ -180,7 +180,7 @@ pub(super) fn reclaim_next_provisional(manager: &ZoneManager, zone: &str) -> Opt
     let node = manager.get_zone(zone).unwrap().consensus_node();
     manager.runtime_handle().block_on(async {
         let snapshot = node
-            .read_linearizable(|state| state.selected_file_view().unwrap().unwrap())
+            .read_linearizable(|state| state.published_file_view().unwrap().unwrap())
             .await
             .unwrap();
         let (stage, size) = snapshot.next_provisional_stage(None).unwrap()?;

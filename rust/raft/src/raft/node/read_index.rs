@@ -171,7 +171,9 @@ mod tests {
     use super::*;
     use crate::raft::node::{test_cluster::*, RaftMsg};
     use raft::eraftpb::{Message, MessageType};
+    #[cfg(all(feature = "grpc", has_protos))]
     use std::future::Future;
+    #[cfg(all(feature = "grpc", has_protos))]
     use std::pin::Pin;
     use std::task::Poll;
     use std::time::Duration;

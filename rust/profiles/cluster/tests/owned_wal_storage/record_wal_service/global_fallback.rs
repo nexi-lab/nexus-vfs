@@ -279,8 +279,7 @@ fn kernel_native_copy_requires_captured_destination_store_before_content_io() {
     assert_eq!(replacement.get("/ordinary").unwrap().unwrap(), b_image);
 }
 
-#[test]
-fn kernel_global_fallback_observes_captured_native_store_after_replacement() {
+fn check_peer_observation(replace_store: bool, replace_mount: bool) {
     let a_dir = tempfile::tempdir().unwrap();
     let b_dir = tempfile::tempdir().unwrap();
     let a_path = a_dir.path().join("metadata.redb");
@@ -333,15 +332,19 @@ fn kernel_global_fallback_observes_captured_native_store_after_replacement() {
     let replacement_backend = b_backend.clone();
     *a_backend.after_read.lock().unwrap() = Some(Box::new(move || {
         let kernel = weak.upgrade().unwrap();
-        kernel
-            .set_metastore_path(replacement_path.to_str().unwrap())
-            .unwrap();
-        kernel
-            .mount(
-                "/",
-                MountOptions::new(&service(), "local").with_backend(replacement_backend),
-            )
-            .unwrap();
+        if replace_store {
+            kernel
+                .set_metastore_path(replacement_path.to_str().unwrap())
+                .unwrap();
+        }
+        if replace_mount {
+            kernel
+                .mount(
+                    "/",
+                    MountOptions::new(&service(), "local").with_backend(replacement_backend),
+                )
+                .unwrap();
+        }
     }));
     let mut peer = service();
     peer.propagates_cross_node = true;
@@ -353,18 +356,57 @@ fn kernel_global_fallback_observes_captured_native_store_after_replacement() {
     );
     assert!(a_backend.after_read.lock().unwrap().is_none());
     assert_eq!(b_backend.reads.load(Ordering::SeqCst), b_reads);
+    let (live_backend, fresh_bytes): (_, &[u8]) = if replace_mount {
+        (&b_backend, b"new mount bytes")
+    } else {
+        (&a_backend, b"original mount bytes")
+    };
+    live_backend
+        .write_content(fresh_bytes, "fresh", &service(), 0)
+        .unwrap();
+    assert_eq!(
+        KernelSyscall::sys_read(a.as_ref(), "/fresh", &peer, 0, 0)
+            .unwrap()
+            .data
+            .as_deref(),
+        Some(fresh_bytes)
+    );
     a.release_metastores();
-    // Reopening the actual files also proves the old global snapshot drained.
+
     let original = LocalMetaStore::open(&a_path).unwrap();
     let replacement = LocalMetaStore::open(&b_path).unwrap();
     assert!(replacement.get("/raw").unwrap().is_none());
     assert_eq!(replacement.get("/ordinary").unwrap().unwrap(), b_image);
-    let observed = original.get("/raw").unwrap().unwrap();
-    assert_eq!(observed.content_id.as_deref(), Some("raw"));
-    assert_eq!(
-        a_backend
-            .read_content(observed.content_id.as_deref().unwrap(), &service())
-            .unwrap(),
-        b"native original A bytes"
-    );
+    let old = original.get("/raw").unwrap();
+    if replace_store || replace_mount {
+        assert!(
+            old.is_none(),
+            "retired observation persisted: replace_store={replace_store}, replace_mount={replace_mount}"
+        );
+    } else {
+        let observed = old.expect("unchanged route records the original peer read");
+        assert_eq!(observed.content_id.as_deref(), Some("raw"));
+        assert_eq!(observed.size, b"native original A bytes".len() as u64);
+    }
+    let (live, other) = if replace_store {
+        (&replacement, &original)
+    } else {
+        (&original, &replacement)
+    };
+    let fresh = live
+        .get("/fresh")
+        .unwrap()
+        .expect("live route observes the new peer read");
+    assert_eq!(fresh.content_id.as_deref(), Some("fresh"));
+    assert_eq!(fresh.size, fresh_bytes.len() as u64);
+    assert!(other.get("/fresh").unwrap().is_none());
+}
+
+#[test]
+fn peer_discovery_uses_the_live_global_store_and_mount() {
+    for replace_store in [false, true] {
+        for replace_mount in [false, true] {
+            check_peer_observation(replace_store, replace_mount);
+        }
+    }
 }

@@ -1,10 +1,10 @@
 use super::*;
-use crate::raft::StateMachine;
-use crate::storage::RedbStore;
-use crate::zone_meta_store::files::ReplicatedFiles;
 use kernel::meta_store::FileMetadata;
+use nexus_raft::raft::file_publication_trials::ReplicatedFiles;
+use nexus_raft::raft::StateMachine;
+use nexus_raft::storage::RedbStore;
 
-use crate::raft::file_versions::journal::Id;
+use nexus_raft::raft::file_publication_trials::journal::Id;
 
 pub(super) struct Workspace {
     pub(super) manager: Arc<ZoneManager>,
@@ -78,7 +78,7 @@ impl Workspace {
             .unwrap()
     }
 
-    pub(super) fn cold_image(&self) -> crate::raft::FullStateMachine {
+    pub(super) fn cold_image(&self) -> nexus_raft::raft::FullStateMachine {
         let node = self.manager.get_zone("documents").unwrap().consensus_node();
         let snapshot = self
             .manager
@@ -86,7 +86,7 @@ impl Workspace {
             .block_on(node.read_linearizable(|s| s.snapshot().unwrap()))
             .unwrap();
         let db = RedbStore::open(self.disk.path().join(uuid::Uuid::now_v7().to_string())).unwrap();
-        let mut restored = crate::raft::FullStateMachine::new(&db).unwrap();
+        let mut restored = nexus_raft::raft::FullStateMachine::new(&db).unwrap();
         restored.restore_snapshot(&snapshot).unwrap();
         restored
     }

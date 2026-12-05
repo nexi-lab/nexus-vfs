@@ -421,7 +421,9 @@ pub enum RaftMsg {
     ///
     /// Wait for a quorum round issued after admission and for the local
     /// state machine to apply through its confirmed index.
-    ReadIndex { tx: oneshot::Sender<Result<()>> },
+    ReadIndex {
+        tx: oneshot::Sender<Result<()>>,
+    },
     /// ReadIndex without the apply wait: resolve `tx` with the leader's
     /// commit index once raft-rs confirms it.
     LeaderCommit {
@@ -1989,6 +1991,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         rx.await.map_err(|_| RaftError::ChannelClosed)?
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn prepare_file_reader(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx
@@ -2018,6 +2021,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// reader floor. The response does not acknowledge persistence or commit of
     /// the Raft message. Cancellation leaves normal Raft retransmission intact.
     #[cfg(any(all(feature = "grpc", has_protos), test))]
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn step_transport(
         &self,
         msg: Message,

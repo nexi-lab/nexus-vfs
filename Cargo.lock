@@ -2679,6 +2679,7 @@ dependencies = [
  "axum",
  "backends",
  "base64 0.22.1",
+ "bincode",
  "clap",
  "contracts",
  "ed25519-dalek",
@@ -2719,6 +2720,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "transport",
+ "uuid",
  "x509-parser",
 ]
 
@@ -3638,7 +3640,6 @@ name = "raft"
 version = "0.1.0"
 dependencies = [
  "a2a",
- "backends",
  "base64 0.22.1",
  "bincode",
  "blake3",

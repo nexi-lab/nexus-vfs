@@ -1,5 +1,5 @@
 use super::{
-    failed, object, page, refuse, CommandResult, FullStateMachine, ImportPage, Object, Result, PAGE,
+    body, failed, page, refuse, CommandResult, FullStateMachine, ImportPage, Object, Result, PAGE,
 };
 use crate::metadata_time::{format_timestamp_ms, parse_timestamp_ms};
 use crate::transport::proto::nexus::core::FileMetadata;
@@ -22,7 +22,7 @@ impl ImportPage {
 
 /// Keep the source wire image, including unknown fields. Only the observed
 /// backing-file timestamp can supersede the raw inode's modification time.
-pub fn imported_attributes(
+fn imported_attributes(
     source: &[u8],
     created: Option<i64>,
     modified: Option<i64>,
@@ -86,7 +86,7 @@ impl FullStateMachine {
                 Err(error) => return Ok(refuse(&error.to_string())),
             };
         let current = self.metadata_in_txn(txn, &input.key)?;
-        let supplement_metadata = || -> Result<()> {
+        let bind_head = |rows: &mut Table<'_, &[u8], &[u8]>| -> Result<()> {
             if current.as_deref() != Some(normalized.as_slice()) {
                 self.refresh_tracked_version(txn, &input.key)?;
                 let mut metadata = txn
@@ -96,10 +96,15 @@ impl FullStateMachine {
                     .insert(input.key.as_bytes(), normalized.as_slice())
                     .map_err(failed)?;
             }
+            rows.insert(
+                body::binding(&input.key).as_slice(),
+                input.source_root.as_slice(),
+            )
+            .map_err(failed)?;
             Ok(())
         };
         let end = start + input.bytes.len() as u64;
-        let name = object(&meta.content_id);
+        let name = body::imported(&meta.content_id, &input.source_root);
         let descriptor = rows
             .get(name.as_slice())
             .map_err(failed)?
@@ -108,13 +113,11 @@ impl FullStateMachine {
         if let Some(Object::Published {
             size: stored,
             stage,
-            source_root,
         }) = descriptor
         {
             if (current.as_deref() != Some(normalized.as_slice())
                 && current.as_deref() != Some(input.attributes.as_slice()))
                 || stored != size
-                || source_root != Some(input.source_root)
             {
                 return Ok(refuse("published object differs from source"));
             }
@@ -127,7 +130,7 @@ impl FullStateMachine {
                 return Ok(refuse("source extent changed"));
             }
             if end == size {
-                supplement_metadata()?;
+                bind_head(rows)?;
             }
             return Ok(CommandResult::Success);
         }
@@ -140,11 +143,8 @@ impl FullStateMachine {
                 stage,
                 prefix,
                 size: stored,
-                source_root,
                 next_page_hash,
-            }) if stored == size && source_root == input.source_root => {
-                (stage, prefix, next_page_hash)
-            }
+            }) if stored == size => (stage, prefix, next_page_hash),
             _ => return Ok(refuse("source body changed")),
         };
         if start < prefix {
@@ -166,18 +166,14 @@ impl FullStateMachine {
             return Ok(refuse("source page commitment mismatch"));
         }
         let next = if end == size {
-            supplement_metadata()?;
-            Object::Published {
-                size,
-                stage,
-                source_root: Some(input.source_root),
-            }
+            bind_head(rows)?;
+            Object::Published { size, stage }
         } else {
             Object::Importing {
                 size,
                 stage,
                 prefix: end,
-                source_root: input.source_root,
+
                 next_page_hash: input.next_page_hash,
             }
         };

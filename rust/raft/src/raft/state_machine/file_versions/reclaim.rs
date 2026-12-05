@@ -54,10 +54,10 @@ pub(super) fn unpublished(
     Ok(CommandResult::Success)
 }
 
-#[cfg(test)]
+#[cfg(feature = "file-publication-test-support")]
 impl super::FileView {
     /// Inspect the next provisional header in this snapshot without reading page bodies.
-    pub(crate) fn next_provisional_stage(&self, after: Option<u64>) -> Result<Option<(u64, u64)>> {
+    pub fn next_provisional_stage(&self, after: Option<u64>) -> Result<Option<(u64, u64)>> {
         use redb::TableDefinition;
         use std::ops::Bound::{Excluded, Included};
         let rows = self

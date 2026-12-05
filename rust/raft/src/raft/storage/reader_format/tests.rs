@@ -132,39 +132,45 @@ fn ordinary_snapshot_and_compaction_keep_the_original_index_encoding() {
 
 #[test]
 fn unknown_reader_format_cannot_be_reopened_or_replaced_by_snapshot() {
-    let directory = tempfile::tempdir().unwrap();
-    let storage = RaftStorage::open(directory.path()).unwrap();
-    storage.append(&entries(1, 4)).unwrap();
-    let unknown = [b"NXRIDX02".as_slice(), &1u64.to_be_bytes()].concat();
-    storage.state.set(KEY_FIRST_INDEX, &unknown).unwrap();
-    let before = (rows(&storage.state), rows(&storage.entries));
-    for result in [
-        storage.prepare_replica_control_reader(),
-        storage.apply_snapshot(&snapshot(8)),
-        storage.compact(3),
+    let index = 1u64.to_be_bytes();
+    for unknown in [
+        [b"NXRIDX02".as_slice(), &index].concat(),
+        [b"NXRFMT01".as_slice(), &[FILE_BODIES], &index].concat(),
     ] {
-        assert!(result
-            .unwrap_err()
+        let directory = tempfile::tempdir().unwrap();
+        let storage = RaftStorage::open(directory.path()).unwrap();
+        storage.append(&entries(1, 4)).unwrap();
+        storage.state.set(KEY_FIRST_INDEX, &unknown).unwrap();
+        let before = (rows(&storage.state), rows(&storage.entries));
+        for result in [
+            storage.prepare_replica_control_reader(),
+            storage.prepare_file_reader(),
+            storage.apply_snapshot(&snapshot(8)),
+            storage.compact(3),
+        ] {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported Raft log-boundary format"));
+            assert_eq!((rows(&storage.state), rows(&storage.entries)), before);
+        }
+        drop(storage);
+        let error = match RaftStorage::open(directory.path()) {
+            Ok(_) => panic!("an unknown reader format was admitted"),
+            Err(error) => error,
+        };
+        assert!(error
             .to_string()
             .contains("unsupported Raft log-boundary format"));
-        assert_eq!((rows(&storage.state), rows(&storage.entries)), before);
+        let store = RedbStore::open(directory.path().join("raft.redb")).unwrap();
+        assert_eq!(
+            (
+                rows(&store.tree(TREE_STATE).unwrap()),
+                rows(&store.tree(TREE_ENTRIES).unwrap())
+            ),
+            before
+        );
     }
-    drop(storage);
-    let error = match RaftStorage::open(directory.path()) {
-        Ok(_) => panic!("an unknown reader format was admitted"),
-        Err(error) => error,
-    };
-    assert!(error
-        .to_string()
-        .contains("unsupported Raft log-boundary format"));
-    let store = RedbStore::open(directory.path().join("raft.redb")).unwrap();
-    assert_eq!(
-        (
-            rows(&store.tree(TREE_STATE).unwrap()),
-            rows(&store.tree(TREE_ENTRIES).unwrap())
-        ),
-        before
-    );
 }
 
 #[test]

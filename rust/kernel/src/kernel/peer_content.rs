@@ -33,7 +33,7 @@ fn published_file(route: &RouteResult, path: &str) -> Result<Option<Vec<u8>>, St
         .as_deref()
         .filter(|id| !id.is_empty())
         .ok_or(UNAVAILABLE)?;
-    view.content(object)
+    view.content(path, object)
         .map(Some)
         .map_err(|_| UNAVAILABLE.to_owned())
 }
