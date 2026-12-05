@@ -18,7 +18,17 @@ use std::time::{Duration, Instant};
 const DEADLINE: Duration = Duration::from_secs(30);
 
 fn start(id: u64, data: &Path, addr: &str, tls: Option<TlsFiles>) -> Arc<ZoneManager> {
-    let public = tls.as_ref().map(|_| format!("https://{addr}"));
+    start_at(id, data, addr, tls, addr)
+}
+
+fn start_at(
+    id: u64,
+    data: &Path,
+    addr: &str,
+    tls: Option<TlsFiles>,
+    advertised: &str,
+) -> Arc<ZoneManager> {
+    let public = tls.as_ref().map(|_| format!("https://{advertised}"));
     let manager = ZoneManager::with_node_id(
         "file-publication",
         id,
@@ -260,6 +270,8 @@ mod native_retirement;
 mod ordinary_history;
 #[path = "file_publication/overwrite_latency.rs"]
 mod overwrite_latency;
+#[path = "file_publication/publication_visibility.rs"]
+mod publication_visibility;
 #[path = "file_publication/reclamation.rs"]
 mod reclamation;
 #[path = "file_publication/recorded_restore.rs"]

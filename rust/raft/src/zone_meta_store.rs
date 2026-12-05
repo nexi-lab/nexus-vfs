@@ -730,16 +730,12 @@ impl MetaStore for ZoneMetaStore {
             },
             Change::proposed(None),
         );
-        match bridge_block_on(&self.runtime, node.propose(Command::FileVersion(op)))
-            .map_err(|e| proposal_error("file attributes", &e))?
-        {
-            CommandResult::Value(raw) => bincode::deserialize(&raw)
-                .map_err(|e| MetaStoreError::OutcomeUnknown(e.to_string())),
-            CommandResult::Error(reason) => Err(MetaStoreError::IOError(reason)),
-            _ => Err(MetaStoreError::OutcomeUnknown(
-                "file attribute receipt is missing".into(),
-            )),
-        }
+        files::receipts::namespace(
+            "file attributes",
+            bridge_block_on(&self.runtime, node.propose(Command::FileVersion(op))),
+            files::receipts::decode,
+            |_| true,
+        )
     }
 
     fn get_batch(
