@@ -164,6 +164,21 @@ Creates a **new independent zone**.  Permissions (read-only vs read-write) live 
 
 A founder can publish a specific subtree with `--cluster-init-subtree /shelf=library:/volumes/a`. The mount record carries both the zone and its source path. On restart, changing the source to `library:/volumes/b` selects B. Switching back exposes the zone files already stored under A. To adopt populated data, use its existing path relative to the zone root. The daemon reads this option from its command line so a binary that predates it rejects the configuration on startup. To roll back, use the earlier binary and its original mount arguments. Existing files retain their paths within the zone.
 
+#### Qualifying a native source replacement
+
+Changing the directory behind a connector can leave its entire configuration identical. A peer can finish reading directory A after the mount has selected B and returned to A. The old read may return its captured bytes. Publishing a new shared index row requires the data zone to compare the selection revision captured by that read with the current selection, check the destination and its reservations, and commit the result together. A successful create must survive snapshot transfer and reopen. A previously published row also needs provenance so a later selection can replace its observations while preserving files authored through the VFS.
+
+The storage comparison can be exercised independently with the `reselecting_the_same_owner_image` test in `test_protected_zone_metadata`. Protected records already compare a revision during apply and preserve it in the snapshot. Their permanent per-file enrollment in a fixed-local zone also changes who may write that file. Shared native directory discovery needs to admit previously unknown names in a managed zone and preserve ordinary file writes.
+
+The process tests build the local connector from a Nexus checkout and load it through the daemon's signature check. With Rust and protoc installed, set `NEXUS_TEST_NEXUS_SOURCE` to the absolute path of that checkout and run the following in the Nexus VFS checkout. To qualify a previously built connector, supply its absolute library path in `NEXUS_TEST_LOCAL_CONNECTOR`.
+
+```sh
+cargo test --locked -p nexus-cluster --features driver-cas-local --test founder_resume_founds_declared_topology volumes:: -- --ignored
+cargo test --locked -p nexus-cluster --features driver-cas-local --test owned_wal_storage returning_to_a_disk
+```
+
+The first suite starts fresh daemons, swaps directories and inspects the closed zone database. The second holds a peer read across A → B → A, compares both read results and opens a separate database restored from the data zone's snapshot.
+
 ### 6.3 Peer Discovery: No Custom DNS
 
 Standard OS DNS + bootstrap + Raft membership exchange covers all scenarios.

@@ -1,3 +1,4 @@
+use super::common::plugins::signed_connector;
 use super::{base_env, common, free_port, Daemon, Vfs, BUDGET};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -136,7 +137,7 @@ async fn a_declared_subtree_reopens_its_files_when_the_founder_switches_volumes(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
+#[ignore = "requires a Nexus checkout or a built local connector"]
 async fn replacing_a_directory_at_an_unchanged_driver_path_refreshes_its_shared_index() {
     use nexus_raft::prelude::{FullStateMachine, RedbStore};
     use nexus_raft::transport::proto::nexus::core::FileMetadata;
@@ -216,21 +217,9 @@ async fn replacing_a_directory_at_an_unchanged_driver_path_refreshes_its_shared_
     );
 }
 
-fn signed_connector(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-    let plugins = root.join("plugins");
-    let trust = root.join("trust");
-    std::fs::create_dir(&plugins).unwrap();
-    std::fs::create_dir(&trust).unwrap();
-    let library = std::path::PathBuf::from(std::env::var_os("NEXUS_TEST_LOCAL_CONNECTOR").unwrap());
-    let installed = plugins.join(library.file_name().unwrap());
-    std::fs::copy(&library, &installed).unwrap();
-    common::search_plugin::sign_plugin(&installed, &trust);
-    (plugins, trust)
-}
-
 /// Cross-repository acceptance with the local-connector built by Nexus.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
+#[ignore = "requires a Nexus checkout or a built local connector"]
 async fn a_remounted_native_volume_recovers_its_discovered_and_written_files() {
     use kernel::kernel::vfs_proto::{nexus_vfs_service_client::NexusVfsServiceClient, StatRequest};
     let tmp = tempfile::tempdir().unwrap();
@@ -340,7 +329,7 @@ async fn a_remounted_native_volume_recovers_its_discovered_and_written_files() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "supply the Nexus local-connector cdylib as NEXUS_TEST_LOCAL_CONNECTOR"]
+#[ignore = "requires a Nexus checkout or a built local connector"]
 async fn a_cross_zone_disk_reopens_at_its_declared_subtree_after_daemon_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let (plugins, trust) = signed_connector(tmp.path());

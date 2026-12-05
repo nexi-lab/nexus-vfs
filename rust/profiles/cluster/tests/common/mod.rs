@@ -9,6 +9,7 @@
 
 #![allow(dead_code)] // each test file uses a different subset
 
+pub mod plugins;
 pub mod search_plugin;
 
 use std::process::{Child, Command, Stdio};
