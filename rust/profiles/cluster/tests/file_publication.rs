@@ -256,6 +256,10 @@ mod learner_snapshot;
 mod namespace;
 #[path = "file_publication/native_retirement.rs"]
 mod native_retirement;
+#[path = "file_publication/ordinary_history.rs"]
+mod ordinary_history;
+#[path = "file_publication/overwrite_latency.rs"]
+mod overwrite_latency;
 #[path = "file_publication/reclamation.rs"]
 mod reclamation;
 #[path = "file_publication/recorded_restore.rs"]
@@ -457,6 +461,19 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         .write(right, &ctx, b"before tracking", 0)
         .unwrap()
         .content_id;
+    let owner_history = |i: usize| {
+        let zone = nodes[i].get_zone(name).unwrap();
+        nodes[i].runtime_handle().block_on(zone.file_history())
+    };
+    let published = owner_history(writer_index).unwrap().unwrap();
+    let plain = published
+        .changes_after(None, std::num::NonZeroU8::MAX)
+        .unwrap()
+        .into_iter()
+        .find(|(_, change)| change.path == "/volumes/second/ledger")
+        .unwrap()
+        .0;
+    drop(published);
     let transaction = *uuid::Uuid::now_v7().as_bytes();
     let file_view = |member: usize| {
         let store = nodes[member].get_zone(name).unwrap().consensus_node();
@@ -660,6 +677,26 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         "/right".into(),
         "/volumes/second".into(),
     )));
+    for i in [leader, peer] {
+        let history = owner_history(i).unwrap().unwrap();
+        assert_eq!(
+            history
+                .body(
+                    "/volumes/second/ledger",
+                    &plain,
+                    VersionSide::After,
+                    0,
+                    None
+                )
+                .unwrap()
+                .as_deref(),
+            Some(b"before tracking".as_slice())
+        );
+        let resumed = history
+            .changes_after(Some(&plain), std::num::NonZeroU8::MIN)
+            .unwrap();
+        assert_eq!(resumed[0].0, record);
+    }
     let recovered = owner
         .restore_recorded_body(right, transaction, record.clone(), VersionSide::Before)
         .unwrap();
@@ -672,6 +709,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         Duration::from_millis(200)
     )
     .is_err());
+    assert!(owner_history(leader).is_err());
     let minority_restore =
         owner.restore_recorded_body(right, transaction, record, VersionSide::After);
     assert!(

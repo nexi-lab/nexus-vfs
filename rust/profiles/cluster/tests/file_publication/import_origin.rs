@@ -164,7 +164,7 @@ fn two_legacy_sources(colliding_handles: bool) {
         CommandResult::Success
     ));
     use nexus_raft::raft::file_publication_trials::{journal::Change, FileAttributePatch};
-    let attribute = submit(Operation::PatchAttributes(
+    let attribute = submit(Operation::SetAttributes(
         FileAttributePatch {
             key: pas_path.clone(),
             defaults: Vec::new(),

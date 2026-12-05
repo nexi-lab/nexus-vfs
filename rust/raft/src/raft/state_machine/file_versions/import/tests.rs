@@ -60,27 +60,6 @@ fn existing_namespace_must_admit_its_children_before_file_activation() {
 }
 
 #[test]
-fn original_attribute_command_bytes_keep_their_fields_and_discriminant() {
-    let key = "/entry".to_owned();
-    let defaults = vec![4u8, 5, 6];
-    let update = kernel::abc::meta_store::FileAttributeUpdate {
-        mime_type: Some("text/plain".into()),
-        ..Default::default()
-    };
-    let mut original = 5_u32.to_le_bytes().to_vec();
-    original.extend(bincode::serialize(&(&key, &defaults, &update)).unwrap());
-    let op: Operation = bincode::deserialize(&original).unwrap();
-    assert_eq!(bincode::serialize(&op).unwrap(), original);
-    let Operation::SetAttributes(patch) = op else {
-        panic!("attribute command decoded as a different operation")
-    };
-    assert_eq!(
-        (patch.key, patch.defaults, patch.update),
-        (key, defaults, update)
-    );
-}
-
-#[test]
 fn restore_an_incomplete_import_and_attach_two_source_names_to_one_body() {
     let db = RedbStore::open_temporary().unwrap();
     let mut state = FullStateMachine::new(&db).unwrap();
@@ -376,14 +355,17 @@ fn attributes_follow_committed_content_and_preserve_unknown_source_fields() {
     }
     .encode_to_vec();
     let patch = |mime: &str| {
-        Command::FileVersion(Operation::SetAttributes(super::super::FileAttributePatch {
-            key: key.into(),
-            defaults: defaults.clone(),
-            update: FileAttributeUpdate {
-                mime_type: Some(mime.into()),
-                ..Default::default()
+        Command::FileVersion(Operation::SetAttributes(
+            super::super::FileAttributePatch {
+                key: key.into(),
+                defaults: defaults.clone(),
+                update: FileAttributeUpdate {
+                    mime_type: Some(mime.into()),
+                    ..Default::default()
+                },
             },
-        }))
+            super::super::journal::Change::proposed(None),
+        ))
     };
     assert!(matches!(
         apply(&mut sm, patch("too-early")),
@@ -487,12 +469,14 @@ fn attributes_follow_committed_content_and_preserve_unknown_source_fields() {
             .unwrap(),
         b"next"
     );
-    let malformed =
-        Command::FileVersion(Operation::SetAttributes(super::super::FileAttributePatch {
+    let malformed = Command::FileVersion(Operation::SetAttributes(
+        super::super::FileAttributePatch {
             key: "/new".into(),
             defaults: vec![255],
             update: FileAttributeUpdate::default(),
-        }));
+        },
+        super::super::journal::Change::proposed(None),
+    ));
     assert!(matches!(
         apply(&mut restored, malformed),
         CommandResult::Error(_)

@@ -47,18 +47,18 @@ impl ReplicatedFiles {
 
     fn pinned_view(&self) -> Result<Option<PublishedView>, MetaStoreError> {
         let node = self.0.node()?;
-        let view = bridge_block_on(&self.0.runtime, async {
-            tokio::time::timeout(
-                crate::raft::REPLICA_READ_BUDGET,
-                node.read_linearizable(|state| state.selected_file_view()),
-            )
-            .await
-        })
-        .map_err(|_| super::read_barrier_timeout("file namespace read barrier timed out"))?
-        .map_err(|error| {
-            MetaStoreError::Unavailable(format!("file namespace read barrier: {error}"))
-        })?
-        .map_err(err)?;
+        let view =
+            bridge_block_on(&self.0.runtime, node.confirmed_file_view()).map_err(|error| {
+                match error {
+                    crate::raft::RaftError::ReadBarrierTimeout => {
+                        super::read_barrier_timeout("file namespace read barrier timed out")
+                    }
+                    crate::raft::RaftError::Storage(_) => err(error),
+                    _ => {
+                        MetaStoreError::Unavailable(format!("file namespace read barrier: {error}"))
+                    }
+                }
+            })?;
         Ok(view.map(|view| PublishedView {
             mount: self.0.clone(),
             view,
