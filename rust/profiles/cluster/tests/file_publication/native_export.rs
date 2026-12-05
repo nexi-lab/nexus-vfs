@@ -15,9 +15,9 @@ fn select(export: &NativeExport, expected_revision: u64, nonce: u8, attached: bo
     }
 }
 
-fn file(path: &str, size: u64) -> NativeEntry {
+fn file(backend_path: &str, size: u64) -> NativeEntry {
     NativeEntry::File {
-        backend_path: path.trim_start_matches('/').into(),
+        backend_path: backend_path.into(),
         size,
     }
 }
@@ -27,8 +27,62 @@ fn observe(export: &NativeExport, selected: &NativeSelection, path: &str, size: 
         export: export.clone(),
         selected: selected.clone(),
         path: path.into(),
-        entry: file(path, size),
+        entry: file(
+            path.strip_prefix(&export.root)
+                .unwrap_or(path)
+                .trim_start_matches('/'),
+            size,
+        ),
     }
+}
+
+/// Capture a real disk observation through the mounted kernel before submitting it to Raft.
+fn disk_observation(
+    disk: &Path,
+    export: &NativeExport,
+    selected: &NativeSelection,
+    path: &str,
+    discover: impl FnOnce(&Arc<Kernel>),
+) -> Operation {
+    use kernel::kernel::convenience::MountOptions;
+    use kernel::meta_store::{LocalMetaStore, MetaStore};
+
+    let kernel = Arc::new(Kernel::new());
+    let store = Arc::new(LocalMetaStore::in_memory().unwrap());
+    let ctx = OperationContext::new("reader", "root", true, None, true);
+    kernel
+        .mount(
+            &export.root,
+            MountOptions::new(&ctx, "path-local")
+                .with_backend(Arc::new(PathLocalBackend::new(disk, false).unwrap()))
+                .with_metastore(store.clone()),
+        )
+        .unwrap();
+    discover(&kernel);
+    let row = store.get(path).unwrap().unwrap();
+    Operation::ObserveNative {
+        export: export.clone(),
+        selected: selected.clone(),
+        path: row.path,
+        entry: NativeEntry::File {
+            backend_path: row
+                .content_id
+                .expect("mounted discovery needs a disk reference"),
+            size: row.size,
+        },
+    }
+}
+
+fn check_peer_read(kernel: &Kernel, path: &str, bytes: &[u8]) {
+    let mut ctx = OperationContext::new("peer", "root", true, None, true);
+    ctx.propagates_cross_node = true;
+    assert_eq!(
+        kernel
+            .read_local_path_content(path, &ctx)
+            .unwrap()
+            .as_deref(),
+        Some(bytes)
+    );
 }
 
 fn created(result: CommandResult) {
@@ -76,7 +130,14 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     let path = "/shelf/日记 1";
     let a = install(0, 1);
     assert_eq!(install(0, 1), a);
-    created(submit(origin, observe(&export, &a, path, 8)).unwrap());
+    let source = tempfile::tempdir().unwrap();
+    let leaf = "日记 1";
+    let original = b"original";
+    std::fs::write(source.path().join(leaf), original).unwrap();
+    let first = disk_observation(source.path(), &export, &a, path, |kernel| {
+        check_peer_read(kernel, path, original)
+    });
+    created(submit(origin, first.clone()).unwrap());
     for index in 0..65 {
         let child = format!("/shelf/old-{index}");
         created(submit(origin, observe(&export, &a, &child, index)).unwrap());
@@ -99,17 +160,22 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
         Err(error) => error.to_string(),
         other => panic!("expected a refusal, got {other:?}"),
     };
-    assert!(rejected(observe(&export, &a, path, 8)).contains("selection changed"));
+    assert!(rejected(first.clone()).contains("selection changed"));
     assert!(rejected(select(&export, a.revision, 2, true)).contains("selection changed"));
     assert!(rejected(observe(&export, &a2, "/shelf-neighbor/escape", 1))
         .contains("outside native export"));
-    created(submit(origin, observe(&export, &a2, path, 22)).unwrap());
+    let updated = b"edited while unmounted";
+    std::fs::write(source.path().join(leaf), updated).unwrap();
+    let current = disk_observation(source.path(), &export, &a2, path, |kernel| {
+        check_peer_read(kernel, path, updated)
+    });
+    created(submit(origin, current).unwrap());
     assert_eq!(
         bincode::deserialize::<NativeEntry>(&value(
             submit(origin, observe(&export, &a2, path, 4)).unwrap()
         ))
         .unwrap(),
-        file(path, 22)
+        file(leaf, 22)
     );
     assert!(
         rejected(observe(&export, &a2, &format!("{path}/child"), 1)).contains("parent is a file")
@@ -126,9 +192,15 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     };
     let second: NativeSelection =
         bincode::deserialize(&value(submit(leader, select(&other, 0, 1, true)).unwrap())).unwrap();
-    created(submit(leader, observe(&other, &second, path, 77)).unwrap());
-    assert_eq!(inspect(leader, &export), Some(file(path, 22)));
-    assert_eq!(inspect(leader, &other), Some(file(path, 77)));
+    let second_disk = tempfile::tempdir().unwrap();
+    let separate = [b'z'; 77];
+    std::fs::write(second_disk.path().join(leaf), separate).unwrap();
+    let scan = disk_observation(second_disk.path(), &other, &second, path, |kernel| {
+        kernel.arm_metadata_sync(&other.root, "root");
+    });
+    created(submit(leader, scan).unwrap());
+    assert_eq!(inspect(leader, &export), Some(file(leaf, 22)));
+    assert_eq!(inspect(leader, &other), Some(file(leaf, 77)));
 
     let control = "/shelf/authored";
     created(submit(origin, observe(&export, &a2, control, 7)).unwrap());
@@ -179,26 +251,32 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
         state.native_selection(&export).unwrap(),
         NativeExportState::Selected(a2.clone())
     );
-    assert_eq!(
-        state.native_observation(&export, path).unwrap(),
-        Some(file(path, 22))
-    );
-    assert_eq!(
-        state.native_observation(&other, path).unwrap(),
-        Some(file(path, 77))
-    );
     assert_eq!(state.native_observation(&export, control).unwrap(), None);
     assert_eq!(state.get_metadata(control).unwrap(), Some(authored));
 
+    for (export, disk, expected) in [
+        (&export, source.path(), updated.as_slice()),
+        (&other, second_disk.path(), separate.as_slice()),
+    ] {
+        let Some(NativeEntry::File { backend_path, size }) =
+            state.native_observation(export, path).unwrap()
+        else {
+            panic!("missing restored native file");
+        };
+        let backend = PathLocalBackend::new(disk, false).unwrap();
+        let ctx = OperationContext::new("reader", "root", true, None, true);
+        assert_eq!(backend.read_content(&backend_path, &ctx).unwrap(), expected);
+        assert_eq!(size, expected.len() as u64);
+    }
     let next = state.last_applied_index() + 1;
     assert!(
-        matches!(state.apply(next, &Command::FileVersion(observe(&export, &a, path, 8))).unwrap(),
+        matches!(state.apply(next, &Command::FileVersion(first)).unwrap(),
         CommandResult::Error(reason) if reason.contains("selection changed"))
     );
     assert_eq!(state.last_applied_index(), next);
     assert_eq!(
         state.native_observation(&export, path).unwrap(),
-        Some(file(path, 22))
+        Some(file(leaf, 22))
     );
 
     let detached: NativeSelection = bincode::deserialize(&value(
@@ -223,10 +301,10 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     let fresh = install(vacant.revision(), 5);
     assert!(fresh.revision > vacant.revision());
     assert_eq!(inspect(leader, &export), None);
-    assert_eq!(inspect(leader, &other), Some(file(path, 77)));
+    assert_eq!(inspect(leader, &other), Some(file(leaf, 77)));
     created(submit(origin, observe(&export, &fresh, path, 35)).unwrap());
     assert_eq!(gc(), 0);
-    assert_eq!(inspect(leader, &export), Some(file(path, 35)));
+    assert_eq!(inspect(leader, &export), Some(file(leaf, 35)));
     assert!(submit(survivor, select(&export, fresh.revision, 6, false))
         .unwrap_err()
         .to_string()
@@ -240,7 +318,7 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     assert!(
         matches!(current_selection(), NativeExportState::Vacant(index) if index > retired.revision)
     );
-    assert_eq!(inspect(leader, &other), Some(file(path, 77)));
+    assert_eq!(inspect(leader, &other), Some(file(leaf, 77)));
     members[survivor].shutdown();
     members[leader].shutdown();
 }
