@@ -182,3 +182,18 @@ async fn test_named_zone_still_accepts_non_empty_peers() {
          got: {err}",
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_learner_requires_a_peer_before_creating_any_zone_state() {
+    let dir = TempDir::new().unwrap();
+    let (manager, address) = make_node(91, dir.path());
+    let worker = manager.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        bootstrap_or_join_zone(&worker, "team", 91, &address, &[], false, Some(1), true)
+    })
+    .await
+    .unwrap();
+    assert!(result.unwrap_err().contains("learner"));
+    assert!(!manager.hosts_zone("team"));
+    assert!(!dir.path().join("team").exists());
+}
