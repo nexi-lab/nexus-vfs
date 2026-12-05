@@ -168,3 +168,49 @@ fn an_export_open_cannot_attach_through_a_withdrawn_and_recreated_alias() {
     );
     manager.shutdown();
 }
+
+#[test]
+fn an_opening_export_allows_a_disk_in_an_independent_zone_to_attach() {
+    let state = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(state.path());
+    let ctx = OperationContext::new("owner", "root", true, None, true);
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    std::fs::write(second.path().join("ledger"), b"books").unwrap();
+    let (library, waiting, release) = OpeningDisk::paused(first.path());
+    let books = Arc::new(PathLocalBackend::new(second.path(), false).unwrap());
+    let competing = books.clone();
+    let (done, finished) = mpsc::channel();
+    std::thread::scope(|threads| {
+        let opening =
+            threads.spawn(|| kernel.attach_backend("/old", &ctx, "library", "path-local", library));
+        waiting.recv_timeout(Duration::from_secs(30)).unwrap();
+        let conflicting = threads.spawn(|| {
+            kernel.attach_backend("/competing", &ctx, "library", "path-local", competing)
+        });
+        let independent = threads.spawn(|| {
+            let result = kernel.attach_backend("/separate", &ctx, "books", "path-local", books);
+            done.send(()).unwrap();
+            result
+        });
+        let completed_while_open = finished.recv_timeout(Duration::from_secs(10)).is_ok();
+        release.send(()).unwrap();
+        opening.join().unwrap().unwrap();
+        independent.join().unwrap().unwrap();
+        assert!(conflicting.join().unwrap().is_err());
+        assert!(store(&manager, "root").get("/competing").unwrap().is_none());
+        assert_eq!(
+            kernel
+                .read("/separate/ledger", &ctx, 0, 0)
+                .unwrap()
+                .data
+                .unwrap(),
+            b"books"
+        );
+        assert!(
+            completed_while_open,
+            "the library disk blocked the books mount"
+        );
+    });
+    manager.shutdown();
+}
