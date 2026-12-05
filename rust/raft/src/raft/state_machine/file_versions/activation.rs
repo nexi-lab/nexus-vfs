@@ -48,6 +48,9 @@ impl FullStateMachine {
                 refuse("publication already selects another manifest")
             });
         }
+        if super::native_export::has_attachment(objects)? {
+            return Ok(refuse("native exports are still attached"));
+        }
         let namespace = txn
             .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
             .map_err(failed)?;
@@ -102,7 +105,7 @@ fn inspect_manifest(
             ));
         };
         if (path == "/" && !super::namespace::can_have_children(file.entry_type))
-            || !super::namespace::can_traverse(namespace, path, &previous)?
+            || !super::namespace::can_traverse(namespace, path, &previous, |_, _| true)?
         {
             return Ok(ManifestInspection::Incomplete(
                 "a leaf occupies a directory in the namespace",

@@ -5,19 +5,43 @@ use super::{
 };
 use crate::meta_store::MetaStoreError;
 use contracts::mount::MountDecl;
-use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use parking_lot::{Condvar, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
 #[derive(Default)]
-pub(super) struct DriverHost(Mutex<Vec<Weak<MountDeclarations>>>);
+pub(super) struct DriverHost {
+    declarations: Mutex<Vec<Weak<MountDeclarations>>>,
+    installing_exports: Mutex<BTreeSet<String>>,
+    export_finished: Condvar,
+}
+
+impl DriverHost {
+    /// Serialize potentially overlapping physical exports within one target zone.
+    fn begin_export(&self, zone: &str) {
+        let mut installing = self.installing_exports.lock();
+        self.export_finished
+            .wait_while(&mut installing, |zones| zones.contains(zone));
+        installing.insert(zone.to_owned());
+    }
+
+    fn end_export(&self, zone: &str) {
+        self.installing_exports.lock().remove(zone);
+        self.export_finished.notify_all();
+    }
+}
 
 impl Drop for DriverHost {
     fn drop(&mut self) {
         let host = self as *const Self;
-        for zone in self.0.get_mut().drain(..).filter_map(|zone| zone.upgrade()) {
+        for zone in self
+            .declarations
+            .get_mut()
+            .drain(..)
+            .filter_map(|zone| zone.upgrade())
+        {
             let mut detached = Vec::new();
-            zone.drivers.0.lock().retain(|_, bindings| {
+            zone.drivers.bindings.lock().retain(|_, bindings| {
                 detached.extend(bindings.extract_if(.., |binding| binding.host.as_ptr() == host));
                 !bindings.is_empty()
             });
@@ -31,29 +55,73 @@ pub(super) struct Binding {
 }
 
 enum Attachment {
-    Local(Arc<MountEntry>),
+    Local(InstalledDriver),
     Export(super::exports::Export),
 }
 
 impl Binding {
-    fn local(&self) -> Option<&Arc<MountEntry>> {
+    fn local(&self) -> Option<&Arc<DriverStorage>> {
         match &self.attachment {
-            Attachment::Local(entry) => Some(entry),
+            Attachment::Local(driver) => Some(&driver.storage),
             Attachment::Export(_) => None,
         }
     }
 }
 
+/// The installed slot alone owns discovery. Concurrent reads share the storage
+/// and may finish after the slot has been replaced or withdrawn.
+pub(super) struct InstalledDriver {
+    _observer: super::MountObserver,
+    pub(super) storage: Arc<DriverStorage>,
+}
+
+pub(super) struct DriverStorage {
+    pub(super) observer: super::MountObserverRef,
+    pub(super) backend: Option<Arc<dyn super::ObjectStore>>,
+    metastore: Option<Arc<dyn crate::meta_store::MetaStore>>,
+    pub(super) is_external: bool,
+    pub(super) is_cas: bool,
+}
+
+impl InstalledDriver {
+    fn new(entry: MountEntry, scope: NativeMountScope) -> Self {
+        let observer = super::MountObserver::within(scope);
+        let storage = Arc::new(DriverStorage {
+            observer: observer.reference(),
+            backend: entry.backend,
+            metastore: entry.metastore,
+            is_external: entry.is_external,
+            is_cas: entry.is_cas,
+        });
+        Self {
+            _observer: observer,
+            storage,
+        }
+    }
+}
+
 #[derive(Default)]
-pub(super) struct ZoneDrivers(Mutex<BTreeMap<String, Vec<Binding>>>);
+pub(super) struct ZoneDrivers {
+    bindings: Mutex<BTreeMap<String, Vec<Binding>>>,
+    /// Sites whose host-side open has started but has not yet installed a driver.
+    opening: Mutex<Vec<Weak<DriverSite>>>,
+}
 
 impl ZoneDrivers {
     pub(super) fn take(&self) -> BTreeMap<String, Vec<Binding>> {
-        std::mem::take(&mut *self.0.lock())
+        self.opening.lock().clear();
+        std::mem::take(&mut *self.bindings.lock())
     }
 
-    pub(super) fn remove(&self, key: &str) -> Option<Vec<Binding>> {
-        self.0.lock().remove(key)
+    pub(super) fn remove(&self, key: &str, previous: Option<&MountDecl>) -> Option<Vec<Binding>> {
+        if let Some(previous) = previous {
+            self.opening.lock().retain(|opening| {
+                opening
+                    .upgrade()
+                    .is_some_and(|site| site.key != key || site.zone != previous.zone)
+            });
+        }
+        self.bindings.lock().remove(key)
     }
 
     pub(super) fn remove_changed(
@@ -61,7 +129,9 @@ impl ZoneDrivers {
         old: Option<&BTreeMap<String, MountDecl>>,
         next: &BTreeMap<String, MountDecl>,
     ) -> Vec<Vec<Binding>> {
-        self.0
+        // A replacement image may skip a withdrawal and recreation of an identical row.
+        self.opening.lock().clear();
+        self.bindings
             .lock()
             .extract_if(.., |key, _| {
                 old.and_then(|old| old.get(key)) != next.get(key)
@@ -138,52 +208,66 @@ impl DriverSite {
         self.bind_at(namespace, entry, None, "/")
     }
 
+    #[cfg(test)]
     fn bind_at(
         &self,
         namespace: &MountNamespace,
-        mut entry: MountEntry,
+        entry: MountEntry,
         target: Option<&Arc<MountDeclarations>>,
         subtree: &str,
     ) -> Result<(), MetaStoreError> {
-        let rows = self.check_row()?;
+        self.bind_with_rows(self.check_row()?, namespace, entry, target, subtree)
+    }
+
+    fn bind_with_rows(
+        &self,
+        rows: super::namespace::MountRows<'_>,
+        namespace: &MountNamespace,
+        entry: MountEntry,
+        target: Option<&Arc<MountDeclarations>>,
+        subtree: &str,
+    ) -> Result<(), MetaStoreError> {
         if rows.as_ref().expect("checked image")[&self.key].subtree != subtree {
             return Err(self.changed());
         }
-        entry.observer = super::MountObserver::within(NativeMountScope {
-            image: Arc::downgrade(target.unwrap_or(&self.image)),
-            root: if target.is_some() {
-                subtree.to_owned()
-            } else {
-                self.key.clone()
+        let driver = InstalledDriver::new(
+            entry,
+            NativeMountScope {
+                image: Arc::downgrade(target.unwrap_or(&self.image)),
+                root: if target.is_some() {
+                    subtree.to_owned()
+                } else {
+                    self.key.clone()
+                },
+                local_declaration: target.is_none(),
             },
-            local_declaration: target.is_none(),
-        });
-        let mut zones = namespace.host.0.lock();
+        );
+        let mut zones = namespace.host.declarations.lock();
         zones.retain(|zone| zone.strong_count() > 0);
         let zone = Arc::downgrade(&self.image);
         if !zones.iter().any(|existing| existing.ptr_eq(&zone)) {
             zones.push(zone);
         }
         let host = Arc::downgrade(&namespace.host);
-        let mut table = self.image.drivers.0.lock();
+        let mut table = self.image.drivers.bindings.lock();
         let at = table.entry(self.key.clone()).or_default();
         let previous = at.iter_mut().find(|bound| bound.host.ptr_eq(&host));
-        let entry = Arc::new(entry);
-        let attachment = match target {
+        let (attachment, retired) = match target {
             Some(image) => {
                 let previous = previous.as_ref().and_then(|bound| match &bound.attachment {
                     Attachment::Export(export) => Some(&export.entry),
                     Attachment::Local(_) => None,
                 });
-                Attachment::Export(super::exports::Export::install(
+                let (export, retired) = super::exports::Export::install(
                     image,
                     &namespace.host,
                     subtree,
-                    &entry,
+                    driver,
                     previous,
-                )?)
+                )?;
+                (Attachment::Export(export), retired)
             }
-            None => Attachment::Local(entry),
+            None => (Attachment::Local(driver), None),
         };
         let entry = Binding { host, attachment };
         let old = if let Some(bound) = previous {
@@ -195,7 +279,7 @@ impl DriverSite {
         drop(table);
         drop(zones);
         drop(rows);
-        drop(old);
+        drop((old, retired));
         Ok(())
     }
 
@@ -209,7 +293,7 @@ impl DriverSite {
         let binding = self
             .image
             .drivers
-            .0
+            .bindings
             .lock()
             .get(&self.key)
             .and_then(|bindings| {
@@ -244,7 +328,7 @@ impl DriverSite {
         Ok(RouteResult {
             observer: binding
                 .as_ref()
-                .map(|entry| entry.observer.reference())
+                .map(|entry| entry.observer.clone())
                 .unwrap_or_default(),
             file_publication: None,
             driver_zone_path: Some(format!(
@@ -266,25 +350,68 @@ impl DriverSite {
 
 pub(crate) struct DriverRegistration<'a> {
     namespace: &'a MountNamespace,
-    site: DriverSite,
-    target: Option<(Arc<MountDeclarations>, parking_lot::MutexGuard<'a, ()>)>,
+    site: Arc<DriverSite>,
+    target: Option<Arc<MountDeclarations>>,
 }
 
-impl DriverRegistration<'_> {
+impl Drop for DriverRegistration<'_> {
+    fn drop(&mut self) {
+        self.site
+            .image
+            .drivers
+            .opening
+            .lock()
+            .retain(|site| site.as_ptr() != Arc::as_ptr(&self.site));
+        if self.target.is_some() {
+            self.namespace.host.end_export(&self.site.zone);
+        }
+    }
+}
+
+impl<'a> DriverRegistration<'a> {
+    fn new(
+        namespace: &'a MountNamespace,
+        site: DriverSite,
+        target: Option<Arc<MountDeclarations>>,
+    ) -> Self {
+        if target.is_some() {
+            namespace.host.begin_export(&site.zone);
+        }
+        let site = Arc::new(site);
+        site.image
+            .drivers
+            .opening
+            .lock()
+            .push(Arc::downgrade(&site));
+        Self {
+            namespace,
+            site,
+            target,
+        }
+    }
+
     pub(crate) fn check_new_declaration(&self) -> Result<(), MetaStoreError> {
-        if let Some((image, _)) = &self.target {
+        if let Some(image) = &self.target {
             super::exports::Exports::check_new(image, &self.namespace.host)?;
         }
         Ok(())
     }
 
     pub(crate) fn bind(self, entry: MountEntry, subtree: &str) -> Result<(), MetaStoreError> {
-        self.site.bind_at(
-            self.namespace,
-            entry,
-            self.target.as_ref().map(|(image, _)| image),
-            subtree,
-        )
+        let rows = self.site.check_row()?;
+        if !self
+            .site
+            .image
+            .drivers
+            .opening
+            .lock()
+            .iter()
+            .any(|site| site.as_ptr() == Arc::as_ptr(&self.site))
+        {
+            return Err(self.site.changed());
+        }
+        self.site
+            .bind_with_rows(rows, self.namespace, entry, self.target.as_ref(), subtree)
     }
 }
 
@@ -309,17 +436,11 @@ impl MountNamespace {
                     "driver target {zone} is unavailable"
                 )));
             };
-            // Only host-side installations compete for the same physical data
-            // path. A conflicting installation must fail before publishing a new alias.
-            Some((image, self.install_export.lock()))
+            Some(image)
         } else {
             None
         };
-        Ok(Some(DriverRegistration {
-            namespace: self,
-            site,
-            target,
-        }))
+        Ok(Some(DriverRegistration::new(self, site, target)))
     }
 
     fn driver_site(
@@ -383,7 +504,7 @@ mod tests {
         );
         let attach = || {
             site.bind(&host, MountEntry::new(None)).unwrap();
-            Arc::downgrade(image.drivers.0.lock()["/shelf"][0].local().unwrap())
+            Arc::downgrade(image.drivers.bindings.lock()["/shelf"][0].local().unwrap())
         };
         let initial = attach();
         image.replace(row.clone());
@@ -479,11 +600,14 @@ mod tests {
         let last = new_host();
         site.bind(&first, MountEntry::new(None)).unwrap();
         site.bind(&last, MountEntry::new(None)).unwrap();
-        let weak = Arc::downgrade(image.drivers.0.lock()["/shelf"][0].local().unwrap());
+        let weak = Arc::downgrade(image.drivers.bindings.lock()["/shelf"][0].local().unwrap());
         drop(first);
         assert!(weak.upgrade().is_none());
-        assert_eq!(image.drivers.0.lock()["/shelf"].len(), 1);
+        assert_eq!(image.drivers.bindings.lock()["/shelf"].len(), 1);
         drop(last);
-        assert!(image.drivers.0.lock().is_empty());
+        assert!(image.drivers.bindings.lock().is_empty());
     }
 }
+
+#[cfg(test)]
+mod retirement_tests;

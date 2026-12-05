@@ -170,6 +170,16 @@ Changing the directory behind a connector can leave its entire configuration ide
 
 The storage comparison can be exercised independently with the `reselecting_the_same_owner_image` test in `test_protected_zone_metadata`. Protected records already compare a revision during apply and preserve it in the snapshot. Their permanent per-file enrollment in a fixed-local zone also changes who may write that file. Shared native directory discovery needs to admit previously unknown names in a managed zone and preserve ordinary file writes.
 
+The data-zone qualification exercises an installation independently of the public mount. Its address is the exporting member and a canonical root within that data zone. A committed selection has an applied revision and a caller-generated operation ID. Repeating the current selection returns its receipt. A change compares the previous selection during apply. A retired installation retains its revision until its last catalog rows are reclaimed. Removing that selection advances a single data-zone revision for vacant roots in the same transaction. A first-time installation compares the revision it read for the empty root. An unrelated retirement can require the current mount operation to read again. A superseded mount drops its request. Existing installations continue to compare their own revisions. A lost transport reply can be reconciled by reading the current selection through the leader.
+
+Each discovery names that selection and a child. The data zone accepts directories or a file’s backend-relative name and size. It checks the selection, the authored namespace, and path reservations in the same transaction that inserts the catalog entry. A second discovery returns the existing entry. Files from two exporters at the same zone path have separate source records. Each selection has its own key range, so switching the source immediately hides the old range. A reclamation command releases at most 64 old entries per commit; repeating it advances from the first remaining key. After a retired root is fully reclaimed, even a delayed first-time installation must obtain a fresh revision before it can select that root. A zone with no remaining exports retains one eight-byte vacancy revision.
+
+The qualification uses the v6 file-reader handshake, durable log boundary and snapshot format. Only a zone whose complete membership qualified for this format can accept these commands. An attached native source prevents the zone from activating replicated-body publication. The mounted reader still needs to resolve a single file and its matching byte source when several exports provide the same path. Mount installation, cleanup scheduling and conversion of a populated native source remain open.
+
+```sh
+cargo test --locked -p nexus-cluster --test file_publication native_export_reselection
+```
+
 The process tests build the local connector from a Nexus checkout and load it through the daemon's signature check. With Rust and protoc installed, set `NEXUS_TEST_NEXUS_SOURCE` to the absolute path of that checkout and run the following in the Nexus VFS checkout. To qualify a previously built connector, supply its absolute library path in `NEXUS_TEST_LOCAL_CONNECTOR`.
 
 ```sh

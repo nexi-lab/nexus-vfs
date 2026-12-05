@@ -114,7 +114,7 @@ impl Kernel {
                 self.observe_backend_content_in_store(
                     path,
                     bytes.len() as u64,
-                    None,
+                    object.to_owned(),
                     &route,
                     ctx,
                     store,
@@ -225,7 +225,7 @@ impl Kernel {
             self.observe_backend_content_in_store(
                 &visible,
                 bytes.len() as u64,
-                Some(object),
+                object,
                 &route,
                 &observed,
                 store.as_ref(),

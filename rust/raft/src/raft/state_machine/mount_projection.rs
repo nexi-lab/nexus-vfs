@@ -15,11 +15,13 @@ pub(crate) enum MountUpdate<'a> {
 
 pub(crate) type MountSink = Arc<dyn Fn(MountUpdate<'_>) + Send + Sync>;
 
+pub(super) fn is_declaration(row: &FileMetadata) -> bool {
+    row.entry_type == i32::from(kernel::meta_store::DT_MOUNT) && !row.target_zone_id.is_empty()
+}
+
 pub(super) fn decode(value: &[u8]) -> std::result::Result<Option<MountDecl>, prost::DecodeError> {
     let row = FileMetadata::decode(value)?;
-    Ok((row.entry_type == i32::from(kernel::meta_store::DT_MOUNT)
-        && !row.target_zone_id.is_empty())
-    .then(|| MountDecl {
+    Ok(is_declaration(&row).then(|| MountDecl {
         zone: row.target_zone_id,
         subtree: crate::zone_meta_store::subtree_or_whole_zone(&row.target_subtree),
     }))

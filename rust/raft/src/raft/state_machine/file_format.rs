@@ -5,8 +5,8 @@ use redb::{ReadableDatabase, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 pub(super) const TABLE: &str = "sm_file_versions";
-pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v4";
-pub(super) const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v4";
+pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v6";
+pub(super) const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v6";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImportPage {
     pub key: String,
@@ -108,6 +108,28 @@ impl Change {
     }
 }
 
+/// One member's export at a canonical path within this data zone.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NativeExport {
+    pub member: u64,
+    pub root: String,
+}
+
+/// Facts reported by a native filesystem. The enclosing export identifies their source.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum NativeEntry {
+    Directory,
+    File { backend_path: String, size: u64 },
+}
+
+/// The applied selection identifies one installation, even when its directory is reused.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NativeSelection {
+    pub revision: u64,
+    pub request: Id,
+    pub attached: bool,
+}
+
 /// One committed activation identifies the file namespace across its replicas and backups.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileActivation {
@@ -150,6 +172,19 @@ pub enum Operation {
         observed_size: u64,
     },
     RestoreJournalBody(Box<RestoreFile>),
+    SelectNativeExport {
+        export: NativeExport,
+        expected_revision: u64,
+        request: Id,
+        attached: bool,
+    },
+    ReclaimNative(NativeExport),
+    ObserveNative {
+        export: NativeExport,
+        selected: NativeSelection,
+        path: String,
+        entry: NativeEntry,
+    },
 }
 
 impl Operation {
@@ -163,6 +198,16 @@ impl Operation {
             manifest,
             lineage: *uuid::Uuid::now_v7().as_bytes(),
         })
+    }
+
+    #[cfg(feature = "consensus")]
+    pub(crate) fn native_exporter(&self) -> Option<u64> {
+        match self {
+            Self::SelectNativeExport { export, .. } | Self::ObserveNative { export, .. } => {
+                Some(export.member)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn metadata_key(&self) -> Option<&str> {

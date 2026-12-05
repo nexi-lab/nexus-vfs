@@ -1,7 +1,9 @@
 #[cfg(test)]
 use super::file_format::TABLE;
 use super::file_format::{failed, FILE_FORMAT, ZONE_PUBLICATION};
-pub use super::file_format::{BodyRef, FileAttributePatch, ImportPage, Operation};
+pub use super::file_format::{
+    BodyRef, FileAttributePatch, ImportPage, NativeEntry, NativeExport, NativeSelection, Operation,
+};
 use super::{CommandResult, FullStateMachine};
 use crate::raft::Result;
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
@@ -19,6 +21,9 @@ pub(super) mod namespace;
 #[cfg(any(test, feature = "file-publication-test-support"))]
 pub use activation::ImportManifest;
 mod import;
+mod native_export;
+#[cfg(feature = "file-publication-test-support")]
+pub use native_export::NativeExportState;
 
 #[derive(Serialize, Deserialize)]
 enum Object {
@@ -200,7 +205,13 @@ impl FullStateMachine {
         }
         let active = rows.get(ZONE_PUBLICATION).map_err(failed)?.is_some();
         match op {
-            Operation::ActivatePublication(_) => {}
+            Operation::ActivatePublication(_) | Operation::ReclaimNative(_) => {}
+            Operation::SelectNativeExport { .. } | Operation::ObserveNative { .. } if active => {
+                return Ok(refuse(
+                    "native discovery has closed for replicated publication",
+                ));
+            }
+            Operation::SelectNativeExport { .. } | Operation::ObserveNative { .. } => {}
             Operation::ImportPage(_) if active => {
                 return Ok(refuse("file import has already closed"))
             }
@@ -209,6 +220,26 @@ impl FullStateMachine {
             _ => {}
         }
         match op {
+            Operation::ReclaimNative(export) => native_export::reclaim(&mut rows, index, export),
+            Operation::ObserveNative {
+                export,
+                selected,
+                path,
+                entry,
+            } => self.observe_native(txn, &mut rows, export, selected, path, entry),
+            Operation::SelectNativeExport {
+                export,
+                expected_revision,
+                request,
+                attached,
+            } => native_export::select(
+                &mut rows,
+                index,
+                export,
+                *expected_revision,
+                *request,
+                *attached,
+            ),
             Operation::RestoreJournalBody(restore) => {
                 self.restore_journal_body(txn, &mut rows, index, restore)
             }
@@ -478,7 +509,8 @@ impl FileView {
                 Some(b'v') => counts.1 += 1,
                 Some(b'p') => counts.2 += 1,
                 _ if matches!(key.value(), FILE_FORMAT | ZONE_PUBLICATION) => {}
-                _ if key.value().starts_with(b"journal/") => {}
+                _ if key.value().starts_with(b"journal/")
+                    || key.value().starts_with(b"native/") => {}
                 _ => return Err(failed("unknown file row")),
             }
         }

@@ -95,12 +95,13 @@ impl MountDeclarations {
         let Some(rows) = guard.as_mut() else {
             return false;
         };
-        let changed = match target {
-            Some(decl) => rows.insert(path.to_owned(), decl.clone()).as_ref() != target,
-            None => rows.remove(path).is_some(),
+        let previous = match target {
+            Some(decl) => rows.insert(path.to_owned(), decl.clone()),
+            None => rows.remove(path),
         };
+        let changed = previous.as_ref() != target;
         if changed {
-            let bindings = self.drivers.remove(path);
+            let bindings = self.drivers.remove(path, previous.as_ref());
             self.changed();
             drop(guard);
             drop(bindings);
@@ -111,7 +112,6 @@ impl MountDeclarations {
 
 pub struct MountNamespace {
     pub(super) host: Arc<DriverHost>,
-    pub(super) install_export: parking_lot::Mutex<()>,
     pub(super) open_zone: Box<OpenZone>,
     pub(super) projection: Arc<super::MountProjection>,
     pub(super) open_storage: Box<OpenStorage>,
@@ -136,7 +136,6 @@ impl MountNamespace {
         Self {
             projection,
             host: Default::default(),
-            install_export: Default::default(),
             open_zone,
             open_storage,
         }

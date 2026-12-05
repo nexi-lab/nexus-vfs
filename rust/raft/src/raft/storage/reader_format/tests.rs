@@ -138,6 +138,8 @@ fn unknown_reader_format_cannot_be_reopened_or_replaced_by_snapshot() {
         [b"NXRFMT01".as_slice(), &[FILE_BODIES], &index].concat(),
         [b"NXRFMT02".as_slice(), &[FILE_BODIES], &index].concat(),
         [b"NXRFMT03".as_slice(), &[FILE_BODIES], &index].concat(),
+        [b"NXRFMT04".as_slice(), &[FILE_BODIES], &index].concat(),
+        [b"NXRFMT05".as_slice(), &[FILE_BODIES], &index].concat(),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let storage = RaftStorage::open(directory.path()).unwrap();

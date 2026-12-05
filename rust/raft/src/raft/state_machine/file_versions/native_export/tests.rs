@@ -1,0 +1,150 @@
+use super::super::Operation;
+use super::*;
+use crate::raft::{Command, StateMachine};
+use crate::storage::RedbStore;
+
+#[test]
+fn observed_and_absent_reserved_names_share_the_namespace_policy() {
+    let db = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&db).unwrap();
+    sm.prepare_format_fixture();
+    let export = NativeExport {
+        member: 1,
+        root: "/".into(),
+    };
+    let op = |op| Command::FileVersion(op);
+    let selected = op(Operation::SelectNativeExport {
+        export: export.clone(),
+        expected_revision: 0,
+        request: [1; 16],
+        attached: true,
+    });
+    let CommandResult::Value(raw) = sm.apply(1, &selected).unwrap() else {
+        panic!("selection refused")
+    };
+    let selected: NativeSelection = bincode::deserialize(&raw).unwrap();
+    let observe = |name: &str| {
+        op(Operation::ObserveNative {
+            export: export.clone(),
+            selected: selected.clone(),
+            path: name.into(),
+            entry: NativeEntry::Directory,
+        })
+    };
+    assert!(matches!(
+        sm.apply(2, &observe("/already")).unwrap(),
+        CommandResult::Success
+    ));
+    for (index, name) in [(3, "/already"), (4, "/empty")] {
+        let guard = Command::AdoptProtectedMetadata {
+            key: name.into(),
+            expected_image: None,
+            incarnation: [2; 16],
+        };
+        assert!(matches!(
+            sm.apply(index, &guard).unwrap(),
+            CommandResult::ProtectedMetadata { protected: true }
+        ));
+    }
+    for (index, name) in [
+        (5, "/empty"),
+        (6, "/already"),
+        (7, contracts::MANAGED_CONTENT_ROOT),
+        (8, "/__sys__/locks"),
+    ] {
+        assert!(
+            matches!(
+                sm.apply(index, &observe(name)).unwrap(),
+                CommandResult::Error(_)
+            ),
+            "{name}"
+        );
+        assert_eq!(sm.get_metadata(name).unwrap(), None);
+    }
+    assert_eq!(sm.native_observation(&export, "/already").unwrap(), None);
+    assert_eq!(sm.native_observation(&export, "/empty").unwrap(), None);
+    assert_eq!(
+        sm.native_selection(&export).unwrap(),
+        NativeExportState::Selected(selected)
+    );
+}
+#[test]
+fn reclaiming_the_last_export_row_fences_first_installations_after_snapshot() {
+    let db = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&db).unwrap();
+    sm.prepare_format_fixture();
+    let mut index = 0;
+    let transition = |export: &NativeExport, expected_revision, request, attached| {
+        Command::FileVersion(Operation::SelectNativeExport {
+            export: export.clone(),
+            expected_revision,
+            request: [request; 16],
+            attached,
+        })
+    };
+    for n in 0..32 {
+        let export = NativeExport {
+            member: 1,
+            root: format!("/retired-{n}"),
+        };
+        let vacant = sm.native_selection(&export).unwrap();
+        assert_eq!(vacant, NativeExportState::Vacant(index));
+        index += 1;
+        assert!(matches!(
+            sm.apply(index, &transition(&export, vacant.revision(), 1, true))
+                .unwrap(),
+            CommandResult::Value(_)
+        ));
+        assert!(matches!(
+            sm.apply(index + 1, &transition(&export, index, 2, false))
+                .unwrap(),
+            CommandResult::Value(_)
+        ));
+        index += 2;
+        let reclaim = Command::FileVersion(Operation::ReclaimNative(export.clone()));
+        assert!(
+            matches!(sm.apply(index,&reclaim).unwrap(), CommandResult::Value(count) if count == 0u64.to_be_bytes())
+        );
+    }
+    let restored = RedbStore::open_temporary().unwrap();
+    let mut recovered = FullStateMachine::new(&restored).unwrap();
+    recovered.restore_snapshot(&sm.snapshot().unwrap()).unwrap();
+    {
+        let txn = restored.raw().begin_read().unwrap();
+        let rows = txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(
+                recovered.file_versions.name(),
+            ))
+            .unwrap();
+        assert!(!table_has_prefix(&rows, SELECTED).unwrap());
+        assert!(!table_has_prefix(&rows, ENTRIES).unwrap());
+        assert_eq!(
+            rows.get(VACANCY_REVISION).unwrap().unwrap().value(),
+            index.to_be_bytes()
+        );
+    }
+    for name in ["/retired-0", "/new-root"] {
+        let export = NativeExport {
+            member: 1,
+            root: name.into(),
+        };
+        assert!(matches!(
+            recovered
+                .apply(index + 1, &transition(&export, 0, 1, true))
+                .unwrap(),
+            CommandResult::Error(_)
+        ));
+        index += 1;
+    }
+    let fresh = NativeExport {
+        member: 2,
+        root: "/new-root".into(),
+    };
+    let vacant = recovered.native_selection(&fresh).unwrap();
+    assert!(matches!(
+        recovered
+            .apply(index + 1, &transition(&fresh, vacant.revision(), 3, true))
+            .unwrap(),
+        CommandResult::Value(_)
+    ));
+}
