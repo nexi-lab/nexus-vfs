@@ -37,23 +37,43 @@ fn native_children(
 ) -> Result<Vec<String>, KernelError> {
     use std::io::ErrorKind;
 
-    let cause = match backend.list_dir(key) {
+    let failure = |error: StorageError| match error {
+        StorageError::IOError(e) if e.kind() == ErrorKind::PermissionDenied => {
+            KernelError::PermissionDenied(format!("list {path}: {e}"))
+        }
+        e => KernelError::BackendError(format!("list native directory {path}: {e:?}")),
+    };
+    let child_kind = match backend.list_dir(key) {
         Ok(names) => return Ok(names),
         Err(StorageError::NotSupported(_)) => return Ok(Vec::new()),
-        Err(StorageError::NotFound(_)) => std::io::Error::from(ErrorKind::NotFound),
-        Err(StorageError::IOError(cause)) => cause,
-    };
-    match cause.kind() {
-        ErrorKind::NotFound if !key.is_empty() => Ok(Vec::new()),
-        ErrorKind::NotADirectory if !key.is_empty() => {
-            Err(KernelError::InvalidPath(format!("not a directory: {path}")))
+        Err(StorageError::NotFound(_)) if !key.is_empty() => ErrorKind::NotFound,
+        Err(StorageError::IOError(e))
+            if !key.is_empty() && e.kind() == ErrorKind::NotADirectory =>
+        {
+            ErrorKind::NotADirectory
         }
-        ErrorKind::PermissionDenied => Err(KernelError::PermissionDenied(format!(
-            "list {path}: {cause}"
-        ))),
-        _ => Err(KernelError::BackendError(format!(
-            "list native directory {path}: {cause}"
-        ))),
+        Err(error) => return Err(failure(error)),
+    };
+
+    // A missing child and a missing mount can produce the same lookup error.
+    // Only a reachable root can corroborate a negative child lookup.
+    match backend.stat("") {
+        Ok(root) if root.is_dir => {}
+        Ok(_) => {
+            return Err(KernelError::BackendError(format!(
+                "mount root for {path} is not a directory"
+            )))
+        }
+        // Some virtual backends can list their root but only stat leaves.
+        Err(StorageError::NotSupported(_) | StorageError::NotFound(_)) => {
+            backend.list_dir("").map_err(failure)?;
+        }
+        Err(error) => return Err(failure(error)),
+    }
+    if child_kind == ErrorKind::NotFound {
+        Ok(Vec::new())
+    } else {
+        Err(KernelError::InvalidPath(format!("not a directory: {path}")))
     }
 }
 

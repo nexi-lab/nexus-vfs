@@ -132,6 +132,7 @@ jobs:
           git init --quiet "$NEXUS_TEST_NEXUS_SOURCE"
           git -C "$NEXUS_TEST_NEXUS_SOURCE" fetch --depth=1 https://github.com/nexi-lab/nexus.git "$NEXUS_CONNECTOR_REV"
           git -C "$NEXUS_TEST_NEXUS_SOURCE" checkout --quiet --detach FETCH_HEAD
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata a_missing_disk_refuses_root_and_nested_directory_listings -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test founder_resume_founds_declared_topology volumes:: -- --ignored
 
   durable-runtime-build:
