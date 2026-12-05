@@ -73,6 +73,9 @@ jobs:
       - name: Retired native mounts reject discovery from in-flight peer reads
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib core::vfs_router::drivers::retirement_tests
+      - name: Native directory enumeration reports disk failures
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test native_observation_publication an_unreadable_mount_cannot_return_a_successful_partial_directory -- --exact
       - name: Driver registration across a committed mount change
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: |
