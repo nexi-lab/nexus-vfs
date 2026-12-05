@@ -501,22 +501,24 @@ fn mount_registry_tracks_nested_aliases_and_explicit_zone_bindings() {
 #[test]
 fn native_driver_uses_the_same_disk_through_a_surviving_zone_alias() {
     use backends::storage::path_local::PathLocalBackend;
-    use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+    use kernel::kernel::convenience::KernelConvenience;
 
     let dir = tempfile::tempdir().unwrap();
     let (manager, kernel) = mounted_library(dir.path());
     let disk = tempfile::tempdir().unwrap();
     let backend = Arc::new(PathLocalBackend::new(disk.path(), false).unwrap());
     let ctx = kernel::kernel::OperationContext::new("system", "root", true, None, true);
-    let parent = kernel.vfs_router_arc().route("/old", "root").unwrap();
+    let unknown = "unprovisioned";
+    assert!(!manager.hosts_zone(unknown));
+    let refused = kernel.attach_backend("/old/shelf", &ctx, unknown, "path-local", backend.clone());
+    assert!(matches!(
+        refused,
+        Err(kernel::kernel::KernelError::Federation(_))
+    ));
+    assert!(!manager.hosts_zone(unknown));
+    assert!(store(&manager, "library").get("/shelf").unwrap().is_none());
     kernel
-        .mount(
-            "/old/shelf",
-            MountOptions::new(&ctx, "path-local")
-                .with_backend(backend)
-                .with_zone("library")
-                .with_metastore(parent.metastore.unwrap()),
-        )
+        .attach_backend("/old/shelf", &ctx, "library", "path-local", backend)
         .unwrap();
     let old = "/old/shelf/yearbook";
     let surviving = "/current/shelf/yearbook";
@@ -647,18 +649,12 @@ fn mounting_through_a_nested_alias_persists_in_its_parent_zone() {
     let disk = tempfile::tempdir().unwrap();
     let backend = Arc::new(PathLocalBackend::new(disk.path(), false).unwrap());
     let ctx = kernel::kernel::OperationContext::new("system", "root", true, None, true);
-    let parent = kernel
-        .vfs_router_arc()
-        .route("/current/manual", "root")
-        .unwrap();
-    assert_eq!(parent.zone_id, "books");
     kernel
         .mount(
             "/current/manual/shelf",
             MountOptions::new(&ctx, "path-local")
                 .with_backend(backend)
-                .with_zone("books")
-                .with_metastore(parent.metastore.unwrap()),
+                .with_zone("books"),
         )
         .unwrap();
     let backing = store(&manager, "books");
@@ -668,6 +664,35 @@ fn mounting_through_a_nested_alias_persists_in_its_parent_zone() {
         .expect("committed driver declaration");
     assert_eq!(declaration.entry_type, DT_MOUNT);
     assert_eq!(declaration.target_zone_id.as_deref(), Some("books"));
+    let bytes = b"from the mounted disk";
+    assert!(
+        kernel
+            .write("/current/manual/shelf/index", &ctx, bytes, 0)
+            .unwrap()
+            .hit
+    );
+    assert_eq!(std::fs::read(disk.path().join("index")).unwrap(), bytes);
+    let row = backing
+        .get("/editions/shelf/index")
+        .unwrap()
+        .expect("file registered at its zone key");
+    assert_eq!(row.size, bytes.len() as u64);
+    for alias in ["/old/manual/shelf/index", "/current/manual/shelf/index"] {
+        assert!(
+            backing.get(alias).unwrap().is_none(),
+            "{alias} leaked into the data zone"
+        );
+        assert_eq!(
+            kernel.read(alias, &ctx, 0, 0).unwrap().data.as_deref(),
+            Some(bytes.as_slice())
+        );
+    }
+    assert_eq!(
+        kernel
+            .read_local_zone_content("books", "/editions/shelf/index")
+            .unwrap(),
+        bytes
+    );
     assert!(kernel.has_mount("/old/manual/shelf", "books"));
     kernel.unlink("/current/manual/shelf", &ctx, false).unwrap();
     assert!(backing.get("/editions/shelf").unwrap().is_none());
