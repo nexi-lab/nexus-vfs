@@ -1,9 +1,9 @@
 //! Local filesystems exposed through a declaration in another zone.
 //! The declaring row owns the binding. The target image indexes it by data path.
-use super::drivers::DriverHost;
+use super::drivers::{DriverHost, DriverStorage, InstalledDriver};
 use super::{
-    canonicalize_mount_path, project_zone_key, BackendRole, MountDeclarations, MountEntry,
-    MountNamespace, RouteResult,
+    canonicalize_mount_path, project_zone_key, BackendRole, MountDeclarations, MountNamespace,
+    RouteResult,
 };
 use crate::meta_store::MetaStoreError;
 use contracts::mount::MountDecl;
@@ -11,7 +11,7 @@ use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, Weak};
 
-type Disks = BTreeMap<String, Arc<MountEntry>>;
+type Disks = BTreeMap<String, InstalledDriver>;
 #[derive(Default)]
 pub(super) struct Exports(OnceLock<RwLock<BTreeMap<usize, Disks>>>);
 
@@ -19,7 +19,7 @@ pub(super) struct Export {
     image: Weak<MountDeclarations>,
     host: usize,
     subtree: String,
-    pub(super) entry: Weak<MountEntry>,
+    pub(super) entry: Weak<DriverStorage>,
 }
 
 impl Export {
@@ -27,22 +27,25 @@ impl Export {
         image: &Arc<MountDeclarations>,
         host: &Arc<DriverHost>,
         subtree: &str,
-        entry: &Arc<MountEntry>,
-        previous: Option<&Weak<MountEntry>>,
-    ) -> Result<Self, MetaStoreError> {
+        driver: InstalledDriver,
+        previous: Option<&Weak<DriverStorage>>,
+    ) -> Result<(Self, Option<InstalledDriver>), MetaStoreError> {
         let host = Arc::as_ptr(host) as usize;
-        image
+        let entry = Arc::downgrade(&driver.storage);
+        let retired = image
             .exports
             .with_slot(image, host, subtree, previous, |disks| {
-                disks.insert(subtree.to_owned(), Arc::clone(entry))
+                disks.insert(subtree.to_owned(), driver)
             })?;
-        let entry = Arc::downgrade(entry);
-        Ok(Self {
-            image: Arc::downgrade(image),
-            host,
-            subtree: subtree.to_owned(),
-            entry,
-        })
+        Ok((
+            Self {
+                image: Arc::downgrade(image),
+                host,
+                subtree: subtree.to_owned(),
+                entry,
+            },
+            retired,
+        ))
     }
 }
 
@@ -60,7 +63,7 @@ impl Drop for Export {
         };
         let removed = if disks
             .get(&self.subtree)
-            .is_some_and(|entry| Arc::as_ptr(entry) == self.entry.as_ptr())
+            .is_some_and(|entry| Arc::as_ptr(&entry.storage) == self.entry.as_ptr())
         {
             disks.remove(&self.subtree)
         } else {
@@ -75,14 +78,14 @@ impl Drop for Export {
 }
 
 impl Exports {
-    fn with_slot(
+    fn with_slot<T>(
         &self,
         image: &MountDeclarations,
         host: usize,
         subtree: &str,
-        previous: Option<&Weak<MountEntry>>,
-        write: impl FnOnce(&mut Disks) -> Option<Arc<MountEntry>>,
-    ) -> Result<(), MetaStoreError> {
+        previous: Option<&Weak<DriverStorage>>,
+        write: impl FnOnce(&mut Disks) -> T,
+    ) -> Result<T, MetaStoreError> {
         // Another mount may be attaching the reverse pair of zones. Never wait
         // for a second image lock while registering in the declaring image.
         let guard = image
@@ -102,21 +105,18 @@ impl Exports {
         for (root, current) in disks.iter() {
             if (project_zone_key("/", root, subtree).is_some()
                 || project_zone_key("/", subtree, root).is_some())
-                && !previous.is_some_and(|old| old.as_ptr() == Arc::as_ptr(current))
+                && !previous.is_some_and(|old| old.as_ptr() == Arc::as_ptr(&current.storage))
             {
                 return Err(MetaStoreError::IOError(format!(
                     "local filesystem at {root} already covers part of {subtree}"
                 )));
             }
         }
-        let old = write(disks);
+        let result = write(disks);
         if disks.is_empty() {
             index.remove(&host);
         }
-        drop(index);
-        drop(guard);
-        drop(old);
-        Ok(())
+        Ok(result)
     }
 
     pub(super) fn check_new(
@@ -125,7 +125,7 @@ impl Exports {
     ) -> Result<(), MetaStoreError> {
         image
             .exports
-            .with_slot(image, Arc::as_ptr(host) as usize, "/", None, |_| None)
+            .with_slot(image, Arc::as_ptr(host) as usize, "/", None, |_| ())
     }
     pub(super) fn take(&self) -> Option<BTreeMap<usize, Disks>> {
         Some(std::mem::take(&mut *self.0.get()?.write()))
@@ -141,11 +141,11 @@ impl Exports {
         let disks = index.get(&(Arc::as_ptr(host) as usize))?;
         let mut prefix = key;
         loop {
-            if let Some(entry) = disks.get(prefix).cloned() {
+            if let Some(driver) = disks.get(prefix) {
                 return Some(MountedExport {
                     subtree: prefix.to_owned(),
                     key: key.to_owned(),
-                    entry,
+                    entry: Arc::clone(&driver.storage),
                     identity,
                 });
             }
@@ -162,7 +162,7 @@ impl Exports {
 pub(super) struct MountedExport {
     subtree: String,
     key: String,
-    pub(super) entry: Arc<MountEntry>,
+    pub(super) entry: Arc<DriverStorage>,
     identity: Option<usize>,
 }
 
@@ -186,7 +186,7 @@ impl MountedExport {
             .strip_prefix(&self.subtree)
             .expect("matched subtree");
         Ok(RouteResult {
-            observer: self.entry.observer.reference(),
+            observer: self.entry.observer.clone(),
             backend_role: BackendRole::MountedFilesystem,
             mount_point: canonicalize_mount_path(mount.as_deref().unwrap_or(surface), &target.zone),
             backend_path: relative.trim_start_matches('/').to_owned(),
