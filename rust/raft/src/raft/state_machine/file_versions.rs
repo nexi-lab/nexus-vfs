@@ -11,6 +11,7 @@ pub mod journal;
 pub const PAGE: usize = 256 * 1024;
 pub(super) mod body;
 mod reclaim;
+mod restore;
 
 mod activation;
 mod attributes;
@@ -95,7 +96,70 @@ fn available_id(rows: &redb::Table<'_, &[u8], &[u8]>, stage: u64, index: u64) ->
     Ok(id)
 }
 
+struct FileSelection {
+    receipt: Receipt,
+    previous_root: Option<body::Root>,
+    selected_root: Option<body::Root>,
+}
+
+fn advance_file_version(
+    selected: &mut crate::transport::proto::nexus::core::FileMetadata,
+    previous: Option<&crate::transport::proto::nexus::core::FileMetadata>,
+) -> std::result::Result<(), CommandResult> {
+    selected.gen = previous
+        .map_or(0, |m| m.gen)
+        .checked_add(1)
+        .ok_or_else(|| refuse("file generation exhausted"))?;
+    selected.version = previous
+        .map_or(0, |m| m.version as u32)
+        .checked_add(1)
+        .ok_or_else(|| refuse("file version exhausted"))? as i32;
+    Ok(())
+}
+
 impl FullStateMachine {
+    fn commit_file_selection(
+        &self,
+        txn: &redb::WriteTransaction,
+        rows: &mut redb::Table<'_, &[u8], &[u8]>,
+        index: u64,
+        key: &str,
+        selection: FileSelection,
+        recorder: Option<journal::Recorder<'_>>,
+    ) -> Result<CommandResult> {
+        let FileSelection {
+            receipt,
+            previous_root,
+            selected_root,
+        } = selection;
+        self.refresh_tracked_version(txn, key)?;
+        txn.open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
+            .map_err(failed)?
+            .insert(key.as_bytes(), receipt.selected.as_slice())
+            .map_err(failed)?;
+        if previous_root != selected_root {
+            let binding = body::binding(key);
+            if let Some(root) = selected_root {
+                rows.insert(binding.as_slice(), root.as_slice())
+                    .map_err(failed)?;
+            } else {
+                rows.remove(binding.as_slice()).map_err(failed)?;
+            }
+        }
+        if let Some(recorder) = recorder {
+            recorder.record(
+                rows,
+                index,
+                receipt.previous.as_deref(),
+                Some(&receipt.selected),
+                (previous_root, selected_root),
+            )?;
+        }
+        Ok(CommandResult::Value(
+            bincode::serialize(&receipt).map_err(failed)?,
+        ))
+    }
+
     pub(crate) fn raft_publication_active(&self) -> Result<bool> {
         Ok(self.file_versions.get(ZONE_PUBLICATION)?.is_some())
     }
@@ -156,6 +220,9 @@ impl FullStateMachine {
             _ => None,
         };
         match op {
+            Operation::RestoreJournalBody(restore) => {
+                self.restore_journal_body(txn, &mut rows, index, restore)
+            }
             Operation::ReclaimStage {
                 stage,
                 observed_size,
@@ -172,7 +239,9 @@ impl FullStateMachine {
                 },
             ),
             Operation::CommitParticipant(owner) => journal::commit(&mut rows, owner),
-            Operation::ActivatePublication(digest) => self.activate_files(txn, &mut rows, digest),
+            Operation::ActivatePublication(activation) => {
+                self.activate_files(txn, &mut rows, activation)
+            }
             Operation::Start(bytes) => {
                 if bytes.len() > PAGE {
                     return Ok(refuse("extent exceeds page size"));
@@ -276,15 +345,9 @@ impl FullStateMachine {
                 }) {
                     return Ok(refuse("file changed during partial write"));
                 }
-                let Some(generation) = old.as_ref().map_or(0, |m| m.gen).checked_add(1) else {
-                    return Ok(refuse("file generation exhausted"));
-                };
-                let previous_version = old.as_ref().map_or(0, |m| m.version as u32);
-                let Some(version) = previous_version.checked_add(1) else {
-                    return Ok(refuse("file version exhausted"));
-                };
-                selected.gen = generation;
-                selected.version = version as i32;
+                if let Err(refused) = advance_file_version(&mut selected, old.as_ref()) {
+                    return Ok(refused);
+                }
                 selected.size = *size as i64;
                 selected.content_id = available_id(&rows, *stage, index)?;
                 if let Some(m) = &old {
@@ -318,28 +381,18 @@ impl FullStateMachine {
                     }
                     _ => selected.encode_to_vec(),
                 };
-                self.refresh_tracked_version(txn, key)?;
-                let mut metadata = txn
-                    .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
-                    .map_err(failed)?;
-                metadata
-                    .insert(key.as_bytes(), selected.as_slice())
-                    .map_err(failed)?;
-                if previous_root.is_some() {
-                    rows.remove(body::binding(key).as_slice()).map_err(failed)?;
-                }
-                if let Some(recorder) = recorder {
-                    recorder.record(
-                        &mut rows,
-                        index,
-                        previous.as_deref(),
-                        Some(&selected),
-                        (previous_root, None),
-                    )?;
-                }
-                Ok(CommandResult::Value(
-                    bincode::serialize(&Receipt { previous, selected }).map_err(failed)?,
-                ))
+                self.commit_file_selection(
+                    txn,
+                    &mut rows,
+                    index,
+                    key,
+                    FileSelection {
+                        receipt: Receipt { previous, selected },
+                        previous_root,
+                        selected_root: None,
+                    },
+                    recorder,
+                )
             }
             Operation::Unlink { key, .. } => {
                 use crate::transport::proto::nexus::core::FileMetadata;

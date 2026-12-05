@@ -198,7 +198,7 @@ async fn file_format_qualification_precedes_the_first_file_entry() {
         .await
         .unwrap();
     let first = handle.last_index();
-    let publish = Command::FileVersion(Operation::ActivatePublication(
+    let publish = Command::FileVersion(Operation::activate_publication(
         ImportManifest::default().digest(),
     ));
     assert!(handle

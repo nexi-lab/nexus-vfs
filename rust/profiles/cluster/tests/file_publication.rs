@@ -86,7 +86,7 @@ fn try_select_empty_zone(manager: &ZoneManager, name: &str) -> nexus_raft::raft:
         let consensus = zone.consensus_node();
         consensus.enable_file_format().await?;
         let receipt = consensus
-            .propose(Command::FileVersion(Operation::ActivatePublication(
+            .propose(Command::FileVersion(Operation::activate_publication(
                 ImportManifest::default().digest(),
             )))
             .await?;
@@ -258,6 +258,8 @@ mod namespace;
 mod native_retirement;
 #[path = "file_publication/reclamation.rs"]
 mod reclamation;
+#[path = "file_publication/recorded_restore.rs"]
+mod recorded_restore;
 #[path = "file_publication/rename.rs"]
 mod rename;
 #[path = "file_publication/workspace.rs"]
@@ -427,7 +429,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     for operation in imports
         .into_iter()
         .map(Operation::ImportPage)
-        .chain([Operation::ActivatePublication(manifest)])
+        .chain([Operation::activate_publication(manifest)])
     {
         let receipt = runtime
             .block_on(node.propose(Command::FileVersion(operation)))
@@ -456,7 +458,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         .unwrap()
         .content_id;
     let transaction = *uuid::Uuid::now_v7().as_bytes();
-    let history = |member: usize| {
+    let file_view = |member: usize| {
         let store = nodes[member].get_zone(name).unwrap().consensus_node();
         nodes[member]
             .runtime_handle()
@@ -464,9 +466,8 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
                 store.read_linearizable(|state| state.published_file_view().unwrap().unwrap()),
             )
             .unwrap()
-            .journal_entries(&transaction)
-            .unwrap()
     };
+    let history = |member| file_view(member).journal_entries(&transaction).unwrap();
     let store = nodes[writer_index].get_zone(name).unwrap().consensus_node();
     let runtime = nodes[writer_index].runtime_handle();
     assert!(matches!(
@@ -494,6 +495,11 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         )
         .unwrap();
     assert_eq!(tracked.previous.unwrap().content_id, initial);
+    let [(record, _)] = file_view(writer_index)
+        .journal_records(&transaction)
+        .unwrap()
+        .try_into()
+        .unwrap();
     let acknowledged = history(writer_index);
     assert_eq!(acknowledged.len(), 1);
     let refused = vec![11; 5 * nexus_raft::raft::file_publication_trials::PAGE + 17];
@@ -647,12 +653,31 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         assert_eq!(sibling.content.as_slice(), b"majority rewrite");
     });
 
+    use nexus_raft::raft::file_publication_trials::{journal::VersionSide, ReplicatedFiles};
+    let owner = ReplicatedFiles(Arc::new(ZoneMetaStore::new_with_subtree(
+        nodes[leader].get_zone(name).unwrap().consensus_node(),
+        nodes[leader].runtime_handle(),
+        "/right".into(),
+        "/volumes/second".into(),
+    )));
+    let recovered = owner
+        .restore_recorded_body(right, transaction, record.clone(), VersionSide::Before)
+        .unwrap();
+    assert_eq!(recovered.selected.content_id, initial);
+    assert_eq!(read(&survivor, right), b"before tracking");
+    assert_eq!(read(&fresh, right), b"before tracking");
     nodes[peer].shutdown();
     assert!(TcpStream::connect_timeout(
         &addresses[peer].parse().unwrap(),
         Duration::from_millis(200)
     )
     .is_err());
+    let minority_restore =
+        owner.restore_recorded_body(right, transaction, record, VersionSide::After);
+    assert!(
+        minority_restore.is_err(),
+        "a minority cannot select a historical body"
+    );
     let minority = mount_kernel(&nodes[leader], &addresses[leader], None);
     assert!(matches!(
         minority.sys_readdir_checked("/left", "root", true, Default::default()),
@@ -752,7 +777,7 @@ fn running_native_mount_switches_only_after_its_manifest_commits() {
     let mut manifest = ImportManifest::default();
     manifest.add(key.as_bytes(), &raw, &source_root);
     assert!(matches!(
-        propose(Operation::ActivatePublication(manifest.digest())),
+        propose(Operation::activate_publication(manifest.digest())),
         CommandResult::Success
     ));
     std::fs::write(&physical, retired).unwrap();

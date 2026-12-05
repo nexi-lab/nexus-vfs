@@ -37,10 +37,13 @@ fn read_body_and_journal(state: &FullStateMachine) -> (Vec<u8>, Vec<journal::Ent
     (body, view.journal_entries(&PARTICIPANT).unwrap())
 }
 
-#[test]
-fn journal_position_checks_the_recorded_event_before_reading_its_body() {
+fn check_journal_position(markers: [u8; 2], independent_activation: bool) {
+    let activate = Operation::activate_publication(ImportManifest::default().digest());
     let mut previous: Option<journal::JournalPosition> = None;
-    for (marker, body) in [(1, b"first".as_slice()), (2, b"other".as_slice())] {
+    for (marker, body) in markers
+        .into_iter()
+        .zip([b"first".as_slice(), b"other".as_slice()])
+    {
         let db = RedbStore::open_temporary().unwrap();
         let mut state = FullStateMachine::new(&db).unwrap();
         state.prepare_format_fixture();
@@ -50,9 +53,11 @@ fn journal_position_checks_the_recorded_event_before_reading_its_body() {
         };
         change.event[15] = marker;
         for (offset, command) in [
-            Command::FileVersion(Operation::ActivatePublication(
-                ImportManifest::default().digest(),
-            )),
+            Command::FileVersion(if independent_activation {
+                Operation::activate_publication(ImportManifest::default().digest())
+            } else {
+                activate.clone()
+            }),
             Command::FileVersion(Operation::OpenParticipant(PARTICIPANT)),
             Command::FileVersion(Operation::Start(body.to_vec())),
             publish,
@@ -74,7 +79,27 @@ fn journal_position_checks_the_recorded_event_before_reading_its_body() {
                 .journal_body(&PARTICIPANT, PATH, previous, journal::VersionSide::After)
                 .unwrap()
                 .is_none());
+            let foreign = view
+                .prepare_body_restore(
+                    PATH,
+                    PARTICIPANT,
+                    previous.clone(),
+                    journal::VersionSide::After,
+                    1000,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(state.apply(5, &Command::FileVersion(foreign)).unwrap(), CommandResult::Error(reason) if reason == "recorded file image is absent")
+            );
+            assert_eq!(read_body_and_journal(&state).0, body);
         }
+        let retried = Operation::activate_publication(ImportManifest::default().digest());
+        assert!(matches!(
+            state.apply(6, &Command::FileVersion(retried)).unwrap(),
+            CommandResult::Success
+        ));
+        let view = state.selected_file_view().unwrap().unwrap();
         assert_eq!(
             view.journal_body(&PARTICIPANT, PATH, &position, journal::VersionSide::After)
                 .unwrap()
@@ -87,6 +112,16 @@ fn journal_position_checks_the_recorded_event_before_reading_its_body() {
             .is_none());
         previous = Some(position);
     }
+}
+
+#[test]
+fn journal_position_checks_the_recorded_event_before_reading_its_body() {
+    check_journal_position([1, 2], false);
+}
+
+#[test]
+fn independent_file_namespaces_refuse_an_identical_journal_event_and_position() {
+    check_journal_position([1, 1], true);
 }
 
 pub(in crate::raft::state_machine) fn stop_child(point: &str, exit: i32) {
@@ -128,7 +163,7 @@ fn interrupted_file_publication_preserves_journal_and_applied_index_together() {
             let db = RedbStore::open(&path).unwrap();
             let mut state = FullStateMachine::new(&db).unwrap();
             state.prepare_format_fixture();
-            let activation = Operation::ActivatePublication(ImportManifest::default().digest());
+            let activation = Operation::activate_publication(ImportManifest::default().digest());
             assert!(matches!(
                 state.apply(1, &Command::FileVersion(activation)).unwrap(),
                 CommandResult::Success
@@ -229,3 +264,4 @@ fn interrupted_file_publication_preserves_journal_and_applied_index_together() {
 }
 
 mod rename;
+mod restore;

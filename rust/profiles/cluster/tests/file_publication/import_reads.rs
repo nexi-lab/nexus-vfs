@@ -26,7 +26,7 @@ fn measure_mounted_imported_and_generated_reads() {
     let manifest = import_origin::import_manifest(std::slice::from_ref(&page));
     for op in [
         Operation::ImportPage(page),
-        Operation::ActivatePublication(manifest),
+        Operation::activate_publication(manifest),
     ] {
         assert!(matches!(
             rt.block_on(node.propose(Command::FileVersion(op))).unwrap(),

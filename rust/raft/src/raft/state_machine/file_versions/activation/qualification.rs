@@ -63,7 +63,7 @@ fn time_manifest_apply() {
             state.apply(1, &prep).unwrap(),
             CommandResult::Success
         ));
-        let cmd = Command::FileVersion(Operation::ActivatePublication(manifest.digest()));
+        let cmd = Command::FileVersion(Operation::activate_publication(manifest.digest()));
         let started = Instant::now();
         assert!(matches!(
             state.apply(2, &cmd).unwrap(),
@@ -132,7 +132,7 @@ fn time_distinct_objects_after_reopen() {
         };
         let db = RedbStore::open(&db_file).unwrap();
         let mut state = FullStateMachine::new(&db).unwrap();
-        let command = Command::FileVersion(Operation::ActivatePublication(digest));
+        let command = Command::FileVersion(Operation::activate_publication(digest));
         let started = Instant::now();
         assert!(matches!(
             state.apply(1, &command).unwrap(),
@@ -325,7 +325,7 @@ fn measure_quorum_reads_during_publication() {
             } else if phase == "selection" {
                 tokio::time::sleep_until(start + Duration::from_millis(400)).await;
                 let entered = Instant::now();
-                let cmd = Command::FileVersion(Operation::ActivatePublication(digest));
+                let cmd = Command::FileVersion(Operation::activate_publication(digest));
                 assert!(matches!(
                     node.propose(cmd).await.unwrap(),
                     CommandResult::Success

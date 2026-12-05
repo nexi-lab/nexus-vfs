@@ -379,7 +379,7 @@ fn ordinary_offset_and_batch_write_preserve_versions_across_mount_aliases() {
         .unwrap();
     assert!(files.stage(b"before-publication").is_err());
     files
-        .submit(Operation::ActivatePublication(
+        .submit(Operation::activate_publication(
             crate::raft::file_versions::ImportManifest::default().digest(),
         ))
         .unwrap();
