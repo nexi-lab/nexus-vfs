@@ -1,10 +1,10 @@
 use super::*;
 use std::sync::Barrier;
 
-const BYTES: usize = 8 * 1024 * 1024;
-const WRITES: usize = 4;
-const SMALL: &[u8] = b"unrelated";
-const INTERVAL: Duration = Duration::from_millis(10);
+pub(super) const BYTES: usize = 8 * 1024 * 1024;
+pub(super) const WRITES: usize = 4;
+pub(super) const SMALL: &[u8] = b"unrelated";
+pub(super) const INTERVAL: Duration = Duration::from_millis(10);
 
 fn sample_stat(kernel: &Kernel) -> u128 {
     let start = Instant::now();
@@ -48,6 +48,35 @@ fn unrelated_stat_in_another_zone_during_mounted_overwrites() {
     measure_mounted_overwrites("index");
 }
 
+pub(super) struct WriteWindow {
+    pub start: Instant,
+    pub end: Instant,
+    pub content_id: String,
+}
+
+pub(super) fn timed_overwrites(
+    caller: &Kernel,
+    ctx: &OperationContext,
+    payloads: &[Vec<u8>; 2],
+) -> Vec<WriteWindow> {
+    (0..WRITES)
+        .map(|n| {
+            let started = Instant::now();
+            let result = caller
+                .write("/left/large", ctx, &payloads[n % 2], 0)
+                .unwrap();
+            let end = Instant::now();
+            assert!(result.hit);
+            assert_eq!(result.size, BYTES as u64);
+            WriteWindow {
+                start: started,
+                end,
+                content_id: result.content_id.unwrap(),
+            }
+        })
+        .collect()
+}
+
 fn measure_mounted_overwrites(query_zone: &str) {
     let disk = tempfile::tempdir().unwrap();
     let address = "127.0.0.1:0";
@@ -84,17 +113,8 @@ fn measure_mounted_overwrites(query_zone: &str) {
     let barrier = Barrier::new(2);
     let (intervals, samples) = std::thread::scope(|workers| {
         let writer = workers.spawn(|| {
-            let mut intervals = Vec::new();
             barrier.wait();
-            for n in 0..WRITES {
-                let started = Instant::now();
-                let result = caller
-                    .write("/left/large", &ctx, &payloads[n % 2], 0)
-                    .unwrap();
-                intervals.push((started, Instant::now()));
-                assert!(result.hit);
-            }
-            intervals
+            timed_overwrites(&caller, &ctx, &payloads)
         });
         barrier.wait();
         let mut samples = Vec::new();
@@ -110,15 +130,15 @@ fn measure_mounted_overwrites(query_zone: &str) {
         .filter(|(started, _)| {
             intervals
                 .iter()
-                .any(|(begin, end)| begin <= started && started < end)
+                .any(|w| w.start <= *started && *started < w.end)
         })
         .map(|(_, duration)| duration)
         .collect();
     report("overwriting", &mut overlapping);
-    for (start, end) in intervals {
+    for window in intervals {
         println!(
             "MOUNTED_OVERWRITE bytes={BYTES} elapsed_us={}",
-            (end - start).as_micros()
+            (window.end - window.start).as_micros()
         );
     }
     measure_idle(&observer, "idle_after");

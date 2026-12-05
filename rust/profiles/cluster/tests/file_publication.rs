@@ -272,6 +272,8 @@ mod ordinary_history;
 mod overwrite_latency;
 #[path = "file_publication/publication_visibility.rs"]
 mod publication_visibility;
+#[path = "file_publication/read_barrier_latency.rs"]
+mod read_barrier_latency;
 #[path = "file_publication/reclamation.rs"]
 mod reclamation;
 #[path = "file_publication/recorded_restore.rs"]
@@ -309,9 +311,11 @@ fn member_credentials(name: &str, disks: &[tempfile::TempDir]) -> Vec<TlsFiles> 
         .collect()
 }
 
-#[test]
-fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
-    let listeners: Vec<_> = (0..3)
+fn start_voting_zone(
+    name: &str,
+    disks: &[tempfile::TempDir],
+) -> (Vec<Arc<ZoneManager>>, Vec<String>, usize) {
+    let listeners: Vec<_> = (0..disks.len())
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
     let addresses: Vec<_> = listeners
@@ -319,9 +323,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         .map(|l| l.local_addr().unwrap().to_string())
         .collect();
     drop(listeners);
-    let disks: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let name = "shared-storage";
-    let credentials = member_credentials(name, &disks);
+    let credentials = member_credentials(name, disks);
     let nodes: Vec<_> = disks
         .iter()
         .enumerate()
@@ -340,7 +342,6 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         .runtime_handle()
         .block_on(storage.consensus_node().campaign())
         .unwrap();
-    let endpoint = |i: usize| format!("https://{}", addresses[i]);
     for i in 1..nodes.len() {
         let seeds: Vec<_> = (0..i)
             .map(|peer| {
@@ -363,6 +364,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         .iter()
         .map(|n| n.get_zone(name).unwrap().consensus_node())
         .collect();
+    let members: Vec<_> = (41..41 + disks.len() as u64).collect();
     let started = Instant::now();
     let writer_index = loop {
         if let Some(i) = replicas.iter().position(|n| n.is_leader()) {
@@ -370,9 +372,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
             if replicas.iter().all(|n| {
                 let mut voters = n.voters();
                 voters.sort_unstable();
-                voters == [41, 42, 43]
-                    && n.leader_id() == Some(leader.id())
-                    && n.term() == leader.term()
+                voters == members && n.leader_id() == Some(leader.id()) && n.term() == leader.term()
             }) {
                 break i;
             }
@@ -383,7 +383,15 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
         );
         std::thread::sleep(Duration::from_millis(50));
     };
-    drop(replicas);
+    (nodes, addresses, writer_index)
+}
+
+#[test]
+fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
+    let disks: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let name = "shared-storage";
+    let (nodes, addresses, writer_index) = start_voting_zone(name, &disks);
+    let endpoint = |i: usize| format!("https://{}", addresses[i]);
     let ctx = OperationContext::new("reader", "root", true, None, true);
     let cas_disk = tempfile::tempdir().unwrap();
     let cas = Arc::new(
