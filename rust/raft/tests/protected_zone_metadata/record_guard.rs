@@ -35,6 +35,95 @@ pub(super) fn admit(store: &ZoneMetaStore) -> Vec<u8> {
 }
 
 #[test]
+fn reselecting_the_same_owner_image_fences_delayed_creates_after_snapshot() {
+    use nexus_raft::raft::GuardedRecordMutation;
+    use nexus_raft::transport::proto::nexus::core::FileMetadata as WireMetadata;
+    use prost::Message as _;
+
+    const SELECTION: &str = "/source";
+    const ENTRY: &str = "/index/ledger";
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(&tmp.path().join("source"));
+    let store = runtime.store("/", "/");
+    store.put(SELECTION, image("disk-a")).unwrap();
+    let original = protected(&store, SELECTION).unwrap();
+    store
+        .bind_record_guard(ENTRY, None, SELECTION, &original.version)
+        .unwrap();
+    let select = |disk, expected: &[u8]| {
+        let result = store
+            .replace_if_version(SELECTION, image(disk), Some(expected))
+            .unwrap();
+        let ConditionalMetadataResult::Committed { version } = result else {
+            panic!("selection did not commit: {result:?}")
+        };
+        version
+    };
+    let b = select("disk-b", &original.version);
+    let current = select("disk-a", &b);
+    assert_eq!(store.get(SELECTION).unwrap().unwrap(), original.metadata);
+    assert_ne!(current, original.version);
+    assert!(store
+        .replace_guarded_record(ENTRY, image("old"), None, &original.version)
+        .is_err());
+    assert!(store.get(ENTRY).unwrap().is_none());
+    let zone = runtime.0.get_zone("root").unwrap();
+    let snapshot = runtime
+        .0
+        .runtime_handle()
+        .block_on(zone.consensus_node().read_linearizable(|sm| sm.snapshot()))
+        .unwrap()
+        .unwrap();
+
+    let restored = tmp.path().join("restored");
+    let db = RedbStore::open(&restored).unwrap();
+    let mut replica = FullStateMachine::new(&db).unwrap();
+    replica.restore_snapshot(&snapshot).unwrap();
+    let create = |guard_version: Vec<u8>, size| Command::GuardedRecord {
+        guard_version,
+        mutation: GuardedRecordMutation::ReplaceMetadata {
+            key: ENTRY.into(),
+            value: WireMetadata {
+                path: ENTRY.into(),
+                size,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            expected: None,
+            incarnation: [9; 16],
+        },
+    };
+    let old = create(original.version, 8);
+    let visible = create(current, 22);
+    let index = replica.last_applied_index();
+    assert!(matches!(
+        replica.apply(index + 1, &old).unwrap(),
+        CommandResult::Error(_)
+    ));
+    assert!(replica.get_metadata(ENTRY).unwrap().is_none());
+    assert!(matches!(
+        replica.apply(index + 2, &visible).unwrap(),
+        CommandResult::ConditionalMetadata {
+            committed: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        replica.apply(index + 3, &visible).unwrap(),
+        CommandResult::ConditionalMetadata {
+            committed: false,
+            ..
+        }
+    ));
+    drop((replica, db));
+    let db = RedbStore::open(restored).unwrap();
+    let replica = FullStateMachine::new(&db).unwrap();
+    let row = replica.get_metadata(ENTRY).unwrap().unwrap();
+    assert_eq!(WireMetadata::decode(row.as_slice()).unwrap().size, 22);
+    assert_eq!(replica.last_applied_index(), index + 3);
+}
+
+#[test]
 fn prepared_history_completion_and_ack_cannot_commit_after_retirement() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = Runtime::open(directory.path());
