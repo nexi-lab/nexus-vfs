@@ -1298,3 +1298,79 @@ fn hidden_declarations_are_neither_armed_nor_acknowledged_as_visible_mounts() {
     assert!(store(&manager, "books").get("/ledger").unwrap().is_none());
     manager.shutdown();
 }
+
+#[test]
+fn attaching_a_disk_at_a_cross_zone_mount_reaches_the_declared_backend() {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::KernelConvenience;
+
+    let data = tempfile::tempdir().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(data.path());
+    let ctx = kernel::kernel::OperationContext::new("owner", "root", true, None, true);
+    let backend = Arc::new(PathLocalBackend::new(disk.path(), true).unwrap());
+    kernel
+        .attach_backend("/bookshelf", &ctx, "books", "path-local", backend)
+        .unwrap();
+    let other_disk = tempfile::tempdir().unwrap();
+    let other = Arc::new(PathLocalBackend::new(other_disk.path(), true).unwrap());
+    assert!(kernel
+        .attach_backend("/competing", &ctx, "books", "path-local", other)
+        .is_err());
+    assert!(store(&manager, "root").get("/competing").unwrap().is_none());
+    manager.mount("root", "/another", "books", true).unwrap();
+    let bytes = b"stored on the declared physical disk";
+    assert!(kernel.write("/another/entry", &ctx, bytes, 0).unwrap().hit);
+    assert_eq!(std::fs::read(disk.path().join("entry")).unwrap(), bytes);
+    assert_eq!(
+        store(&manager, "books")
+            .get("/entry")
+            .unwrap()
+            .unwrap()
+            .size,
+        bytes.len() as u64
+    );
+    assert!(store(&manager, "root").get("/entry").unwrap().is_none());
+    for path in ["/another/entry", "/bookshelf/entry"] {
+        assert_eq!(
+            kernel.read(path, &ctx, 0, 0).unwrap().data.as_deref(),
+            Some(bytes.as_slice())
+        );
+    }
+    assert_eq!(
+        kernel.read_local_zone_content("books", "/entry").unwrap(),
+        bytes
+    );
+
+    // An alias of a subtree starts inside the disk. A sibling kernel shares
+    // the Raft groups but does not have this kernel's local disk.
+    std::fs::create_dir_all(disk.path().join("editions")).unwrap();
+    assert!(
+        kernel
+            .write("/old/manual/note", &ctx, bytes, 0)
+            .unwrap()
+            .hit
+    );
+    assert_eq!(
+        std::fs::read(disk.path().join("editions/note")).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        kernel
+            .read_local_zone_content("books", "/editions/note")
+            .unwrap(),
+        bytes
+    );
+    let sibling = build_kernel(&manager, &address());
+    assert!(sibling.read_local_zone_content("books", "/entry").is_err());
+
+    // Retargeting the declaration retires its disk for all remaining spellings,
+    // including a fresh read addressed only by zone and canonical file key.
+    manager.unmount("root", "/bookshelf").unwrap();
+    manager
+        .mount("root", "/bookshelf", "library", true)
+        .unwrap();
+    assert!(kernel.read_local_zone_content("books", "/entry").is_err());
+    assert_eq!(std::fs::read(disk.path().join("entry")).unwrap(), bytes);
+    manager.shutdown();
+}

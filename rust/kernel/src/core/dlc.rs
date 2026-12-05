@@ -121,6 +121,8 @@ impl DriverLifecycleCoordinator {
         let parent_zone = route
             .as_ref()
             .map_or(contracts::ROOT_ZONE_ID, |r| r.zone_id.as_str());
+        let native_target =
+            backend.is_some() && metastore.is_none() && !matches!(target, MountZone::Join(_));
         let inherited = || {
             if mount_point != "/"
                 && backend.is_some()
@@ -161,13 +163,12 @@ impl DriverLifecycleCoordinator {
         if let Some(parent_route) = route.as_ref() {
             let router = kernel.vfs_router_arc();
             let site = match router.mount_namespace.get() {
-                Some(ns) => ns
-                    .driver_site(parent_route, mount_point, zone_id)
+                Some(ns) if parent_zone == zone_id || native_target => ns
+                    .driver_registration(parent_route, mount_point, zone_id)
                     .map_err(|e| {
                         KernelError::from_metastore(&e, format!("mount {mount_point}: {e}"))
-                    })?
-                    .map(|site| (ns, site)),
-                None => None,
+                    })?,
+                _ => None,
             };
             // Cross-zone mounts are federation topology events: their
             // DT_MOUNT row should land in the parent zone's REPLICATED
@@ -213,8 +214,11 @@ impl DriverLifecycleCoordinator {
                     if existing.entry_type == 2
                         && existing.target_zone_id.as_deref() == Some(zone_id)
                     {
-                        return Ok(());
+                        return Ok(existing.target_subtree);
                     }
+                }
+                if let Some(driver) = site.as_ref() {
+                    driver.check_new_declaration()?;
                 }
                 let meta = crate::meta_store::FileMetadata {
                     path: mount_point.to_string(),
@@ -235,10 +239,10 @@ impl DriverLifecycleCoordinator {
                     link_target: None,
                     owner_id: None,
                 };
-                ms.put(mount_point, meta)
+                ms.put(mount_point, meta).map(|()| None)
             });
-            match persist {
-                Some(Ok(())) => {}
+            let subtree = match persist {
+                Some(Ok(subtree)) => subtree,
                 Some(Err(e)) => {
                     // Fail closed (#4343): installing a route whose DT_MOUNT
                     // entry never persisted means the mount silently vanishes
@@ -267,21 +271,24 @@ impl DriverLifecycleCoordinator {
                         parent_route.mount_point
                     )));
                 }
-            }
-            if let Some((ns, site)) = site {
+            };
+            if let Some(driver) = site {
                 let mut entry =
                     crate::vfs_router::MountEntry::new(backend).with_is_external(is_external);
                 // A parent store is a view through the registering alias. Route that
                 // same zone through the spelling used by each subsequent request.
                 entry.metastore = metastore.filter(|store| {
-                    !parent_route
-                        .metastore
-                        .as_ref()
-                        .is_some_and(|parent| Arc::ptr_eq(parent, store))
+                    parent_zone == zone_id
+                        && !parent_route
+                            .metastore
+                            .as_ref()
+                            .is_some_and(|parent| Arc::ptr_eq(parent, store))
                 });
-                return site.bind(ns, entry).map_err(|e| {
-                    KernelError::from_metastore(&e, format!("bind driver {mount_point}: {e}"))
-                });
+                return driver
+                    .bind(entry, subtree.as_deref().unwrap_or("/"))
+                    .map_err(|e| {
+                        KernelError::from_metastore(&e, format!("bind driver {mount_point}: {e}"))
+                    });
             }
         }
 

@@ -17,6 +17,7 @@
 //! invisible in practice.
 
 mod drivers;
+mod exports;
 pub(super) use drivers::NativeMountScope;
 mod namespace;
 mod projection;
@@ -999,13 +1000,22 @@ impl VFSRouter {
                 Ok(namespace::Resolution::Driver(site)) if site.zone == zone_id => {
                     site.route(self, ns, path).map(Some)
                 }
+                Ok(namespace::Resolution::Federation {
+                    surface,
+                    target,
+                    export: Some(disk),
+                }) if target.zone == zone_id => disk.route(ns, &surface, target).map(Some),
                 _ => Ok(local),
             };
         }
         match ns.resolve(path, allow_open)? {
             namespace::Resolution::Driver(site) => site.route(self, ns, path).map(Some),
             namespace::Resolution::Local => Ok(self.route_matching(path, zone_id, true)),
-            namespace::Resolution::Federation { surface, target } => {
+            namespace::Resolution::Federation {
+                surface,
+                target,
+                export,
+            } => {
                 let local = self.route_matching(path, zone_id, true);
                 let mount_point = canonicalize_mount_path(&surface, zone_id);
                 if local
@@ -1014,11 +1024,14 @@ impl VFSRouter {
                 {
                     return Ok(local);
                 }
+                if let Some(disk) = export {
+                    return disk.route(ns, &surface, target).map(Some);
+                }
                 let storage = (ns.open_storage)(&target.zone, &surface, &target.subtree)?;
+                let backend_path = zone_relative_path(path, &surface, Some(&target.subtree));
                 let backend = self
                     .get("/", contracts::ROOT_ZONE_ID)
                     .and_then(|root| root.backend.clone());
-                let backend_path = zone_relative_path(path, &surface, Some(&target.subtree));
                 let metastore = storage.metadata;
                 Ok(Some(RouteResult {
                     observer: Default::default(),
