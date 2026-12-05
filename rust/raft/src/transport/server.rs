@@ -793,7 +793,7 @@ impl ZoneTransportServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for ZoneTransportServiceImpl {
-    async fn prepare_file_reader_v4(
+    async fn prepare_file_reader_v5(
         &self,
         request: Request<super::proto::PrepareFileReaderRequest>,
     ) -> std::result::Result<Response<super::proto::PrepareFileReaderResponse>, Status> {
@@ -3254,7 +3254,7 @@ impl WitnessServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for WitnessServiceImpl {
-    async fn prepare_file_reader_v4(
+    async fn prepare_file_reader_v5(
         &self,
         request: Request<super::proto::PrepareFileReaderRequest>,
     ) -> std::result::Result<Response<super::proto::PrepareFileReaderResponse>, Status> {
