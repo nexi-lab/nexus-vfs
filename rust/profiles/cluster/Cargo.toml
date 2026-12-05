@@ -161,6 +161,9 @@ sha2 = { version = "0.11", optional = true }
 x509-parser = "0.18"
 
 [dev-dependencies]
+# Decode consensus messages in the snapshot-redelivery test link.
+protobuf = "2.28"
+raft-proto = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
 rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
 # Backdated revocation lists for the confined runtime's freshness tests.
 time = "0.3"
