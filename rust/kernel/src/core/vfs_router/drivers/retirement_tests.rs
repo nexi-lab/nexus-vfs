@@ -195,3 +195,36 @@ fn peer_read_across_change(cross_zone: bool, change: Change) {
     assert!(stored.get(OTHER).unwrap().is_none());
     assert_eq!(stored.get(PATH).unwrap().unwrap().size, latest.len() as u64);
 }
+
+#[test]
+fn a_snapshot_with_an_identical_row_requires_a_new_driver_open() {
+    let image = Arc::new(MountDeclarations::default());
+    let rows = BTreeMap::from([(SURFACE.into(), MountDecl::whole_zone("root"))]);
+    image.replace(rows.clone());
+    let host = MountNamespace::new(
+        Default::default(),
+        Box::new(|_, _| unreachable!()),
+        Box::new(|_, _, _| unreachable!()),
+    );
+    let open = || {
+        DriverRegistration::new(
+            &host,
+            DriverSite {
+                image: image.clone(),
+                zone: "root".into(),
+                key: SURFACE.into(),
+                surface: SURFACE.into(),
+            },
+            None,
+        )
+    };
+    let old = open();
+    image.replace(rows);
+    let fresh = open();
+    assert!(matches!(
+        old.bind(MountEntry::new(None), "/"),
+        Err(MetaStoreError::Unavailable(_))
+    ));
+    fresh.bind(MountEntry::new(None), "/").unwrap();
+    assert!(image.drivers.opening.lock().is_empty());
+}
