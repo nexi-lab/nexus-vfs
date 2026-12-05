@@ -314,6 +314,23 @@ fn an_unreadable_mount_cannot_return_a_successful_partial_directory() {
         )
         .unwrap();
     assert!(kernel.write("/shelf/known", &ctx, b"known", 0).unwrap().hit);
+    let virtual_file = "/shelf/virtual/control";
+    store
+        .put(
+            virtual_file,
+            FileMetadata {
+                path: virtual_file.to_owned(),
+                entry_type: kernel::meta_store::DT_PIPE,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let virtual_listing = || {
+        (
+            kernel.sys_readdir_checked("/shelf/virtual", "root", true, Default::default()),
+            kernel.sys_readdir_peer_dispatch("/shelf/virtual", "root", true),
+        )
+    };
     let listing = || kernel.sys_readdir_checked("/shelf", "root", true, Default::default());
     let peer_listing = || kernel.sys_readdir_peer_dispatch("/shelf", "root", true);
     let before = listing().unwrap();
@@ -328,9 +345,11 @@ fn an_unreadable_mount_cannot_return_a_successful_partial_directory() {
     // VFS write still exists in the namespace while the disk is inaccessible.
     std::fs::rename(&disk, &saved).unwrap();
     let absent_disk = (listing(), peer_listing());
+    let absent_nested = virtual_listing();
     std::fs::write(&disk, b"not a directory").unwrap();
     let client = listing();
     let peer = peer_listing();
+    let replaced_nested = virtual_listing();
     assert!(store.get("/shelf/known").unwrap().is_some());
     std::fs::remove_file(&disk).unwrap();
     std::fs::rename(saved, disk).unwrap();
@@ -345,19 +364,22 @@ fn an_unreadable_mount_cannot_return_a_successful_partial_directory() {
         "{absent_disk:?}"
     );
 
-    let virtual_file = "/shelf/virtual/control";
-    store
-        .put(
-            virtual_file,
-            FileMetadata {
-                path: virtual_file.to_owned(),
-                entry_type: kernel::meta_store::DT_PIPE,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let entries = kernel
-        .sys_readdir_checked("/shelf/virtual", "root", true, Default::default())
-        .unwrap();
+    assert!(
+        absent_nested.0.is_err() && absent_nested.1.is_err(),
+        "nested listing while the disk was absent: {absent_nested:?}"
+    );
+    assert!(
+        matches!(
+            replaced_nested,
+            (
+                Err(kernel::kernel::KernelError::BackendError(_)),
+                Err(kernel::kernel::KernelError::BackendError(_))
+            )
+        ),
+        "nested listing while the disk root was a file: {replaced_nested:?}"
+    );
+    let (entries, peer_entries) = virtual_listing();
+    let entries = entries.unwrap();
+    assert_eq!(entries, peer_entries.unwrap());
     assert!(entries.iter().any(|(path, _)| path == virtual_file));
 }

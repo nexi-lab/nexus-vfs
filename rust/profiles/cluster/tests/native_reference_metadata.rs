@@ -606,22 +606,55 @@ async fn measure_native_catalog_on_an_online_peer() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a Nexus checkout or a built local connector"]
+async fn a_missing_disk_refuses_root_and_nested_directory_listings() {
+    let origin = DiskHost::new();
+    let _daemon = origin.boot().await;
+    let mut writer = Vfs::dial_ready(origin.port, BUDGET).await;
+    let dir = "/agents/files";
+    let authored = format!("{dir}/control");
+    writer
+        .write_file(&authored, b"through Nexus", "")
+        .await
+        .unwrap();
+    let virtual_dir = format!("{dir}/virtual");
+    let stream = format!("{virtual_dir}/inbox");
+    writer.create_stream(&stream, "").await.unwrap();
+    assert!(!origin.disk.join("virtual").exists());
+    assert!(writer
+        .readdir_names(&virtual_dir, "")
+        .await
+        .unwrap()
+        .contains(&stream));
 
     let saved = origin.root.path().join("detached");
     std::fs::rename(&origin.disk, &saved).unwrap();
     let missing = writer.readdir_names(dir, "").await;
+    let missing_nested = writer.readdir_names(&virtual_dir, "").await;
     std::fs::write(&origin.disk, b"inaccessible directory").unwrap();
     let unreadable = writer.readdir_names(dir, "").await;
+    let unreadable_nested = writer.readdir_names(&virtual_dir, "").await;
     std::fs::remove_file(&origin.disk).unwrap();
     std::fs::rename(saved, &origin.disk).unwrap();
     assert!(writer
         .readdir_names(dir, "")
         .await
         .unwrap()
-        .iter()
-        .any(|entry| entry.ends_with("/control-2")));
+        .contains(&authored));
     assert!(
         missing.is_err() && unreadable.is_err(),
         "missing={missing:?}, unreadable={unreadable:?}"
     );
+    assert!(
+        missing_nested.is_err() && unreadable_nested.is_err(),
+        "missing_nested={missing_nested:?}, unreadable_nested={unreadable_nested:?}"
+    );
+    assert!(writer
+        .readdir_names(&virtual_dir, "")
+        .await
+        .unwrap()
+        .contains(&stream));
 }
