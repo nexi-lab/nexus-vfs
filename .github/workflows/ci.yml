@@ -66,6 +66,8 @@ jobs:
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib core::cas::transport::tests::invalid_content_ids_are_refused_before_filesystem_access
       - name: "CAS publication: Cold peer reads retain their owning zone"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib federation::cold_segment
+      - name: Peer file discovery and readback after catalog reopen
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test peer_mount_view
       - name: "CAS publication: Concurrent mounts retain complete storage pairs"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib kernel::mount::tests
       - name: Retired native mounts reject discovery from in-flight peer reads

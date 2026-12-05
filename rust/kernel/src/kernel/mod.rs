@@ -1180,7 +1180,7 @@ impl Kernel {
         &self,
         path: &str,
         size: u64,
-        content_id: Option<String>,
+        backend_object: String,
         route: &crate::vfs_router::RouteResult,
         ctx: &OperationContext,
         store: &dyn crate::meta_store::MetaStore,
@@ -1191,7 +1191,7 @@ impl Kernel {
             crate::meta_store::DT_REG,
             &route.zone_id,
             size,
-            content_id,
+            Some(backend_object),
         );
         if let Some(crate::meta_store::MetadataInsert::Created) = route.observer.publish(store, row)
         {
