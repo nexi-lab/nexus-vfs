@@ -6,7 +6,6 @@ use super::{
 };
 use redb::{ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction};
 
-pub(super) const PREFIX: &[u8] = b"native/";
 const SELECTED: &[u8] = b"native/selected/";
 const ENTRIES: &[u8] = b"native/entries/";
 const RECLAIM_BATCH: usize = 64;
