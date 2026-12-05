@@ -2,7 +2,7 @@
 
 use super::*;
 
-const FILE_FORMAT: &[u8; 8] = b"NXRFMT03";
+const FILE_FORMAT: &[u8; 8] = b"NXRFMT04";
 pub(super) const REPLICA_CONTROL: u8 = 1;
 const FILE_BODIES: u8 = 2;
 const BOTH: u8 = REPLICA_CONTROL | FILE_BODIES;
