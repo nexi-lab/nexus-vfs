@@ -3,7 +3,8 @@
 use super::{FullStateMachine, Result};
 
 pub use super::file_versions::{
-    journal, FileAttributePatch, FileView, ImportManifest, ImportPage, Operation, PAGE,
+    journal, FileAttributePatch, FileView, ImportManifest, ImportPage, NativeEntry, NativeExport,
+    NativeSelection, Operation, PAGE,
 };
 pub use crate::zone_meta_store::files::ReplicatedFiles;
 pub use raft::Storage as RaftStorageTrait;
