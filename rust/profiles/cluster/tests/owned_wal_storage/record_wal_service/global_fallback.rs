@@ -1,63 +1,14 @@
 //! Preserve captured native metadata, including absence, across actual I/O.
 
+use super::native_store::NativeStore;
 use super::service;
-use backends::storage::path_local::PathLocalBackend;
-use kernel::abc::object_store::{ObjectStore, StorageError, WriteResult};
+use kernel::abc::object_store::ObjectStore;
 use kernel::kernel::convenience::{KernelConvenience, MountOptions};
 use kernel::kernel::syscall::KernelSyscall;
-use kernel::kernel::{Kernel, OperationContext, ReadRequest};
+use kernel::kernel::{Kernel, ReadRequest};
 use kernel::meta_store::{FileMetadata, LocalMetaStore, MetaStore};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-
-struct NativeStore {
-    inner: PathLocalBackend,
-    reads: AtomicUsize,
-    writes: AtomicUsize,
-    after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-impl NativeStore {
-    fn open(path: &std::path::Path) -> Self {
-        Self {
-            inner: PathLocalBackend::new(path, true).unwrap(),
-            reads: AtomicUsize::new(0),
-            writes: AtomicUsize::new(0),
-            after_read: Mutex::new(None),
-        }
-    }
-}
-
-impl ObjectStore for NativeStore {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn write_content(
-        &self,
-        content: &[u8],
-        content_id: &str,
-        ctx: &OperationContext,
-        offset: u64,
-    ) -> Result<WriteResult, StorageError> {
-        self.writes.fetch_add(1, Ordering::SeqCst);
-        self.inner.write_content(content, content_id, ctx, offset)
-    }
-
-    fn read_content(
-        &self,
-        content_id: &str,
-        ctx: &OperationContext,
-    ) -> Result<Vec<u8>, StorageError> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        let result = self.inner.read_content(content_id, ctx)?;
-        let callback = self.after_read.lock().unwrap().take();
-        if let Some(callback) = callback {
-            callback();
-        }
-        Ok(result)
-    }
-}
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 fn seed_replacement(path: &std::path::Path, backend: Arc<NativeStore>) -> FileMetadata {
     let kernel = Kernel::new();
