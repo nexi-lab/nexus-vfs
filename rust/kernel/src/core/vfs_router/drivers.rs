@@ -296,6 +296,11 @@ impl MountNamespace {
         zone: &str,
     ) -> Result<Option<DriverRegistration<'_>>, MetaStoreError> {
         let Some(site) = self.driver_site(parent, path, zone)? else {
+            if parent.zone_id != zone && path != "/" {
+                return Err(MetaStoreError::Unavailable(format!(
+                    "the parent of {path} has no applied mount declarations for a cross-zone disk"
+                )));
+            }
             return Ok(None);
         };
         let target = if zone != parent.zone_id {

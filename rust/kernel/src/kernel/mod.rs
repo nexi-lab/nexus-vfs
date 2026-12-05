@@ -22,9 +22,9 @@
 use crate::dispatch::{NativeHookRegistry, ObserverRegistry, Trie};
 use crate::file_watch::FileWatchRegistry;
 use crate::lock_manager::LockManager;
-use crate::meta_store::LocalMetaStore;
 #[cfg(test)]
 use crate::meta_store::DT_REG;
+use crate::meta_store::{LocalMetaStore, MetaStore};
 use crate::meta_store::{DT_DIR, DT_LINK, DT_MOUNT, DT_PIPE, DT_STREAM};
 use crate::vfs_router::VFSRouter;
 use dashmap::DashMap;
@@ -609,7 +609,7 @@ pub struct Kernel {
     // the setter paths (``set_metastore_path`` / ``release_metastores``)
     // don't need ``&mut self`` — lets the host hold an ``Arc<Kernel>``
     // for the apply-side federation-mount callback.
-    metastore: parking_lot::RwLock<Option<Arc<dyn crate::meta_store::MetaStore>>>,
+    metastore: parking_lot::RwLock<Option<Arc<LocalMetaStore>>>,
     // VFS lock timeout for blocking acquire (ms) — ``AtomicU64`` so
     // ``set_vfs_lock_timeout`` stays ``&self``; reads are lock-free.
     vfs_lock_timeout_ms: AtomicU64,
@@ -992,6 +992,22 @@ impl Kernel {
 
     // ── MetaStore wiring ──────────────────────────────────────────────
 
+    fn boot_metastore(&self) -> Option<Arc<dyn crate::meta_store::MetaStore>> {
+        self.metastore
+            .read()
+            .clone()
+            .map(|store| store as Arc<dyn crate::meta_store::MetaStore>)
+    }
+
+    pub(crate) fn retire_mount_copy(&self, path: &str, zone: &str) -> Result<(), KernelError> {
+        if let Some(store) = self.metastore.read().clone() {
+            store.retire_mount_copy(path, zone).map_err(|e| {
+                KernelError::from_metastore(&e, format!("retire mount {path}: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
     /// Wire LocalMetaStore by path — Rust kernel opens redb directly.
     /// Only metastore wiring method.
     pub fn set_metastore_path(&self, path: &str) -> Result<(), KernelError> {
@@ -1071,7 +1087,7 @@ impl Kernel {
         mut route: crate::vfs_router::RouteResult,
     ) -> crate::vfs_router::RouteResult {
         if route.metastore.is_none() {
-            route.metastore = self.metastore.read().clone();
+            route.metastore = self.boot_metastore();
         }
         route
     }
@@ -4818,7 +4834,7 @@ mod tests {
         use crate::hal::distributed_coordinator::{
             ClusterInfo, CoordinatorResult, DistributedCoordinator, ShareInfo,
         };
-        use crate::meta_store::LocalMetaStore;
+        use crate::meta_store::{LocalMetaStore, MetaStore};
         use tempfile::TempDir;
 
         /// Minimal `DistributedCoordinator` impl that reports
