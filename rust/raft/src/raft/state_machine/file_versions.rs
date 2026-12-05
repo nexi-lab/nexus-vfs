@@ -22,6 +22,7 @@ pub(super) mod namespace;
 pub use activation::ImportManifest;
 mod import;
 mod native_export;
+#[cfg(feature = "file-publication-test-support")]
 pub use native_export::NativeExportState;
 
 #[derive(Serialize, Deserialize)]
@@ -509,7 +510,7 @@ impl FileView {
                 Some(b'p') => counts.2 += 1,
                 _ if matches!(key.value(), FILE_FORMAT | ZONE_PUBLICATION) => {}
                 _ if key.value().starts_with(b"journal/")
-                    || key.value().starts_with(native_export::PREFIX) => {}
+                    || key.value().starts_with(b"native/") => {}
                 _ => return Err(failed("unknown file row")),
             }
         }
