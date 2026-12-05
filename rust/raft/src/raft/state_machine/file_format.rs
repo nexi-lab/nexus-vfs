@@ -5,8 +5,8 @@ use redb::{ReadableDatabase, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 pub(super) const TABLE: &str = "sm_file_versions";
-pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v5";
-pub(super) const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v5";
+pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v6";
+pub(super) const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v6";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImportPage {
     pub key: String,
@@ -174,7 +174,7 @@ pub enum Operation {
     RestoreJournalBody(Box<RestoreFile>),
     SelectNativeExport {
         export: NativeExport,
-        previous: Option<NativeSelection>,
+        expected_revision: u64,
         request: Id,
         attached: bool,
     },

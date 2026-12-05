@@ -1,18 +1,15 @@
 use super::*;
 use nexus_raft::prelude::{FullStateMachine, RedbStore, StateMachine};
-use nexus_raft::raft::file_publication_trials::{NativeEntry, NativeExport, NativeSelection};
+use nexus_raft::raft::file_publication_trials::{
+    NativeEntry, NativeExport, NativeExportState, NativeSelection,
+};
 use nexus_raft::transport::proto::nexus::core::FileMetadata;
 use prost::Message;
 
-fn select(
-    export: &NativeExport,
-    previous: Option<&NativeSelection>,
-    nonce: u8,
-    attached: bool,
-) -> Operation {
+fn select(export: &NativeExport, expected_revision: u64, nonce: u8, attached: bool) -> Operation {
     Operation::SelectNativeExport {
         export: export.clone(),
-        previous: previous.cloned(),
+        expected_revision,
         request: [nonce; 16],
         attached,
     }
@@ -64,7 +61,7 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
             .runtime_handle()
             .block_on(handles[i].propose(Command::FileVersion(op)))
     };
-    assert!(submit(leader, select(&export, None, 1, true))
+    assert!(submit(leader, select(&export, 0, 1, true))
         .unwrap_err()
         .to_string()
         .contains("another member"));
@@ -75,7 +72,7 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
                 member: handles[leader].id(),
                 root: export.root.clone()
             },
-            None,
+            0,
             1,
             true
         )
@@ -88,22 +85,22 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
         .block_on(handles[leader].enable_file_format())
         .unwrap();
 
-    let install = |prev: Option<&NativeSelection>, nonce| -> NativeSelection {
+    let install = |previous: u64, nonce| -> NativeSelection {
         bincode::deserialize(&value(
-            submit(origin, select(&export, prev, nonce, true)).unwrap(),
+            submit(origin, select(&export, previous, nonce, true)).unwrap(),
         ))
         .unwrap()
     };
     let path = "/shelf/日记 1";
-    let a = install(None, 1);
-    assert_eq!(install(None, 1), a);
+    let a = install(0, 1);
+    assert_eq!(install(0, 1), a);
     created(submit(origin, observe(&export, &a, path, 8)).unwrap());
     for index in 0..65 {
         let child = format!("/shelf/old-{index}");
         created(submit(origin, observe(&export, &a, &child, index)).unwrap());
     }
-    let b = install(Some(&a), 2);
-    let a2 = install(Some(&b), 3);
+    let b = install(a.revision, 2);
+    let a2 = install(b.revision, 3);
     assert!(a.revision < b.revision && b.revision < a2.revision);
 
     let inspect = |i: usize, src: &NativeExport| {
@@ -121,7 +118,7 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
         other => panic!("expected a refusal, got {other:?}"),
     };
     assert!(rejected(observe(&export, &a, path, 8)).contains("selection changed"));
-    assert!(rejected(select(&export, Some(&a), 2, true)).contains("selection changed"));
+    assert!(rejected(select(&export, a.revision, 2, true)).contains("selection changed"));
     assert!(rejected(observe(&export, &a2, "/shelf-neighbor/escape", 1))
         .contains("outside native export"));
     created(submit(origin, observe(&export, &a2, path, 22)).unwrap());
@@ -145,10 +142,8 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
         member: handles[leader].id(),
         root: export.root.clone(),
     };
-    let second: NativeSelection = bincode::deserialize(&value(
-        submit(leader, select(&other, None, 1, true)).unwrap(),
-    ))
-    .unwrap();
+    let second: NativeSelection =
+        bincode::deserialize(&value(submit(leader, select(&other, 0, 1, true)).unwrap())).unwrap();
     created(submit(leader, observe(&other, &second, path, 77)).unwrap());
     assert_eq!(inspect(leader, &export), Some(file(path, 22)));
     assert_eq!(inspect(leader, &other), Some(file(path, 77)));
@@ -198,7 +193,10 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     }
     let db = RedbStore::open(&database).unwrap();
     let mut state = FullStateMachine::new(&db).unwrap();
-    assert_eq!(state.native_selection(&export).unwrap(), Some(a2.clone()));
+    assert_eq!(
+        state.native_selection(&export).unwrap(),
+        NativeExportState::Selected(a2.clone())
+    );
     assert_eq!(
         state.native_observation(&export, path).unwrap(),
         Some(file(path, 22))
@@ -222,13 +220,24 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     );
 
     let detached: NativeSelection = bincode::deserialize(&value(
-        submit(origin, select(&export, Some(&a2), 4, false)).unwrap(),
+        submit(origin, select(&export, a2.revision, 4, false)).unwrap(),
     ))
     .unwrap();
     assert!(!detached.attached);
     assert!(rejected(observe(&export, &a2, path, 100)).contains("selection changed"));
     assert_eq!(inspect(leader, &export), None);
     assert_eq!((gc(), gc()), (3, 0));
+    let vacant = members[leader]
+        .runtime_handle()
+        .block_on(handles[leader].read_linearizable(|sm| sm.native_selection(&export)))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(vacant, NativeExportState::Vacant(index) if index > detached.revision));
+    assert!(rejected(select(&export, 0, 1, true)).contains("selection changed"));
+    assert!(rejected(select(&export, detached.revision, 5, true)).contains("selection changed"));
+    let fresh = install(vacant.revision(), 5);
+    assert!(fresh.revision > vacant.revision());
+    assert_eq!(inspect(leader, &export), None);
     assert_eq!(inspect(leader, &other), Some(file(path, 77)));
     for manager in members {
         manager.shutdown();
