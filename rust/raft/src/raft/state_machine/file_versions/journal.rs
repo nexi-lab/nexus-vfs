@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 
 pub use super::super::file_format::{Change, Id};
 
+#[cfg(any(test, feature = "file-publication-test-support"))]
+mod history;
+#[cfg(any(test, feature = "file-publication-test-support"))]
+pub use history::{JournalPosition, VersionSide};
+
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct VersionImage {
     metadata: Vec<u8>,
@@ -119,8 +124,10 @@ fn valid_event(id: &Id) -> bool {
     id[6] >> 4 == 7 && id[8] >> 6 == 2
 }
 
+const ENTRY_PREFIX: &[u8] = b"journal/entry/";
+
 fn entry_key(owner: &Id, index: u64, ordinal: u64) -> Vec<u8> {
-    let mut key = [b"journal/entry/".as_slice(), owner, &index.to_be_bytes()].concat();
+    let mut key = [ENTRY_PREFIX, owner, &index.to_be_bytes()].concat();
     if ordinal != 0 {
         key.extend_from_slice(&ordinal.to_be_bytes());
     }
@@ -308,20 +315,20 @@ pub(super) fn entries(
     rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
     owner: &Id,
 ) -> Result<Vec<Entry>> {
-    read_entries(rows, owner, |entry| entry)
+    read_entries(rows, owner, |_, entry| entry)
 }
 
 fn read_entries<T, C: FromIterator<T>>(
     rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
     owner: &Id,
-    select: impl Fn(Entry) -> T,
+    select: impl Fn(&[u8], Entry) -> T,
 ) -> Result<C> {
     rows.range(entry_key(owner, 0, 0).as_slice()..=entry_key(owner, u64::MAX, u64::MAX).as_slice())
         .map_err(failed)?
         .map(|row| {
-            let (_, value) = row.map_err(failed)?;
+            let (key, value) = row.map_err(failed)?;
             bincode::deserialize(value.value())
-                .map(&select)
+                .map(|entry| select(key.value(), entry))
                 .map_err(failed)
         })
         .collect()
@@ -340,7 +347,7 @@ pub(super) fn commit(
         Some(false) => return Ok(CommandResult::Success),
         Some(true) => {}
     }
-    let paths: std::collections::BTreeSet<_> = read_entries(rows, owner, |entry| entry.path)?;
+    let paths: std::collections::BTreeSet<_> = read_entries(rows, owner, |_, entry| entry.path)?;
     for path in paths {
         let key = binding(&path);
         if !rows

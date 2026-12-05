@@ -37,6 +37,58 @@ fn read_body_and_journal(state: &FullStateMachine) -> (Vec<u8>, Vec<journal::Ent
     (body, view.journal_entries(&PARTICIPANT).unwrap())
 }
 
+#[test]
+fn journal_position_checks_the_recorded_event_before_reading_its_body() {
+    let mut previous: Option<journal::JournalPosition> = None;
+    for (marker, body) in [(1, b"first".as_slice()), (2, b"other".as_slice())] {
+        let db = RedbStore::open_temporary().unwrap();
+        let mut state = FullStateMachine::new(&db).unwrap();
+        state.prepare_format_fixture();
+        let mut publish = publication(PATH, 3, body, true);
+        let Command::FileVersion(Operation::Publish { change, .. }) = &mut publish else {
+            unreachable!()
+        };
+        change.event[15] = marker;
+        for (offset, command) in [
+            Command::FileVersion(Operation::ActivatePublication(
+                ImportManifest::default().digest(),
+            )),
+            Command::FileVersion(Operation::OpenParticipant(PARTICIPANT)),
+            Command::FileVersion(Operation::Start(body.to_vec())),
+            publish,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let result = state.apply(offset as u64 + 1, command).unwrap();
+            assert!(!matches!(result, CommandResult::Error(_)), "{result:?}");
+        }
+        let view = state.selected_file_view().unwrap().unwrap();
+        let [(position, _)] = view
+            .journal_records(&PARTICIPANT)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        if let Some(previous) = &previous {
+            assert!(view
+                .journal_body(&PARTICIPANT, PATH, previous, journal::VersionSide::After)
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(
+            view.journal_body(&PARTICIPANT, PATH, &position, journal::VersionSide::After)
+                .unwrap()
+                .as_deref(),
+            Some(body)
+        );
+        assert!(view
+            .journal_body(&PARTICIPANT, PATH, &position, journal::VersionSide::Before)
+            .unwrap()
+            .is_none());
+        previous = Some(position);
+    }
+}
+
 pub(in crate::raft::state_machine) fn stop_child(point: &str, exit: i32) {
     if std::env::var("NEXUS_TEST_FILE_JOURNAL_STOP").as_deref() == Ok(point) {
         std::process::exit(exit);

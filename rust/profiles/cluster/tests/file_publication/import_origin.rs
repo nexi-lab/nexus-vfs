@@ -184,6 +184,35 @@ fn two_legacy_sources(colliding_handles: bool) {
         .sys_rename("/archive/indexed", &target, &ctx)
         .unwrap();
     assert!(moved.hit && moved.success);
+    let after_rename = runtime
+        .block_on(node.read_linearizable(|state| state.published_file_view()))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let records = after_rename.journal_records(&owner).unwrap();
+    drop(after_rename);
+    let (destination, moved) = records
+        .iter()
+        .find(|(_, entry)| {
+            entry.path == pas_path
+                && entry
+                    .before
+                    .as_ref()
+                    .is_some_and(|image| image.imported == Some(pages[1].source_root))
+                && entry
+                    .after
+                    .as_ref()
+                    .is_some_and(|image| image.imported == Some(pages[0].source_root))
+        })
+        .expect("rename recorded both destination images");
+    let (source, _) = records
+        .iter()
+        .find(|(_, entry)| entry.path == "/indexed" && entry.after.is_none())
+        .expect("rename recorded the removed source");
+    assert!(pinned
+        .journal_body(&owner, &pas_path, destination, VersionSide::Before)
+        .unwrap()
+        .is_none());
     assert_eq!(read(&mounted, &target), b"file from CAS");
     assert_eq!(
         mounted.read_local_zone_content(zone, &pas_path).unwrap(),
@@ -242,30 +271,31 @@ fn two_legacy_sources(colliding_handles: bool) {
     let mut restored = nexus_raft::raft::FullStateMachine::new(&db).unwrap();
     restored.restore_snapshot(&snapshot).unwrap();
     let cold = restored.published_file_view().unwrap().unwrap();
-    let events = cold.journal_entries(&owner).unwrap();
-    let moved = events
-        .iter()
-        .find(|e| {
-            e.path == pas_path
-                && e.before
-                    .as_ref()
-                    .is_some_and(|v| v.imported == Some(pages[1].source_root))
-                && e.after
-                    .as_ref()
-                    .is_some_and(|v| v.imported == Some(pages[0].source_root))
-        })
-        .expect("rename recorded both versions at the destination");
-    for (image, expected) in [
-        (moved.before.as_ref().unwrap(), b"file from PAS"),
-        (moved.after.as_ref().unwrap(), b"file from CAS"),
+    use nexus_raft::raft::file_publication_trials::journal::VersionSide;
+    for (side, expected) in [
+        (VersionSide::Before, b"file from PAS"),
+        (VersionSide::After, b"file from CAS"),
     ] {
-        let meta = FileMetadata::decode(&image[..]).unwrap();
         assert_eq!(
-            cold.version_body(&meta.content_id, image.imported.as_ref(), 0, None)
-                .unwrap(),
-            expected
+            cold.journal_body(&owner, &pas_path, destination, side)
+                .unwrap()
+                .as_deref(),
+            Some(expected.as_slice())
         );
     }
+    assert!(cold
+        .journal_body(&[0; 16], &pas_path, destination, VersionSide::Before)
+        .unwrap()
+        .is_none());
+    assert!(cold
+        .journal_body(&owner, "/indexed", destination, VersionSide::Before)
+        .unwrap()
+        .is_none());
+    assert!(cold
+        .journal_body(&owner, "/indexed", source, VersionSide::After)
+        .unwrap()
+        .is_none());
+    assert!(cold.journal_entries(&owner).unwrap().contains(moved));
     let current =
         FileMetadata::decode(cold.metadata(&pas_path).unwrap().unwrap().as_slice()).unwrap();
     assert_eq!(

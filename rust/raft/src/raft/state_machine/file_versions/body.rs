@@ -131,7 +131,7 @@ impl FileView {
         Self::read_bound(&rows, id, root.as_ref(), 0, None)
     }
 
-    fn read_bound(
+    pub(super) fn read_bound(
         rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
         id: &str,
         root: Option<&Root>,
