@@ -1184,7 +1184,7 @@ impl Kernel {
         &self,
         path: &str,
         size: u64,
-        content_id: Option<String>,
+        backend_object: String,
         zone_id: &str,
         ctx: &OperationContext,
         store: &dyn crate::meta_store::MetaStore,
@@ -1200,7 +1200,7 @@ impl Kernel {
             crate::meta_store::DT_REG,
             zone_id,
             size,
-            content_id,
+            Some(backend_object),
             store,
         ) {
             self.dispatch_mutation(
