@@ -162,6 +162,7 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     };
     assert!(rejected(first.clone()).contains("selection changed"));
     assert!(rejected(select(&export, a.revision, 2, true)).contains("selection changed"));
+    assert!(rejected(select(&export, a.revision, 9, false)).contains("selection changed"));
     assert!(rejected(observe(&export, &a2, "/shelf-neighbor/escape", 1))
         .contains("outside native export"));
     let updated = b"edited while unmounted";
@@ -279,10 +280,11 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
         Some(file(leaf, 22))
     );
 
-    let detached: NativeSelection = bincode::deserialize(&value(
-        submit(origin, select(&export, a2.revision, 4, false)).unwrap(),
-    ))
-    .unwrap();
+    let withdraw = select(&export, a2.revision, 4, false);
+    let first_receipt = value(submit(origin, withdraw.clone()).unwrap());
+    let recovered_receipt = value(submit(origin, withdraw.clone()).unwrap());
+    assert_eq!(first_receipt, recovered_receipt);
+    let detached: NativeSelection = bincode::deserialize(&recovered_receipt).unwrap();
     assert!(!detached.attached);
     assert!(rejected(observe(&export, &a2, path, 100)).contains("selection changed"));
     assert_eq!(inspect(leader, &export), None);
@@ -300,6 +302,7 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     assert!(rejected(select(&export, detached.revision, 5, true)).contains("selection changed"));
     let fresh = install(vacant.revision(), 5);
     assert!(fresh.revision > vacant.revision());
+    assert!(rejected(withdraw).contains("selection changed"));
     assert_eq!(inspect(leader, &export), None);
     assert_eq!(inspect(leader, &other), Some(file(leaf, 77)));
     created(submit(origin, observe(&export, &fresh, path, 35)).unwrap());
