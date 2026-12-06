@@ -19,7 +19,7 @@ fn routes(id: u64, members: &[(u64, u64, &str)]) -> SharedPeerMap {
     Arc::new(std::sync::RwLock::new(peers))
 }
 
-async fn leader(
+pub(super) async fn settled_leader(
     first: &RunningNode,
     zone: &str,
     members: &[u64],
@@ -108,7 +108,7 @@ async fn all_configured_learners_prepare_but_unconfigured_routes_do_not() {
     let second = RunningNode::start(2, node_tls(&ca, &key, 2)).await;
     let third = RunningNode::start(3, node_tls(&ca, &key, 3)).await;
     let zone = "member-preparation";
-    let mut node = leader(&first, zone, &[2, 3]).await;
+    let mut node = settled_leader(&first, zone, &[2, 3]).await;
     let second_node = second
         .registry
         .create_zone(zone, &tokio::runtime::Handle::current())
@@ -162,7 +162,7 @@ async fn configured_identity_controls_dial_even_when_route_carries_another_node_
     let second = RunningNode::start(2, node_tls(&ca, &key, 2)).await;
     let third = RunningNode::start(3, node_tls(&ca, &key, 3)).await;
     let zone = "identity-preparation";
-    let mut node = leader(&first, zone, &[2]).await;
+    let mut node = settled_leader(&first, zone, &[2]).await;
     second
         .registry
         .create_zone(zone, &tokio::runtime::Handle::current())
@@ -214,7 +214,7 @@ async fn qualified_members_activate_and_replicate_native_identity_before_voter_p
     let zone = "activated-members";
     let runtime = tokio::runtime::Handle::current();
     let peer = second.registry.join_zone(zone, false, &runtime).unwrap();
-    let mut node = leader(&first, zone, &[2]).await;
+    let mut node = settled_leader(&first, zone, &[2]).await;
     assert!(first.registry.learn_peer_address(zone, 2, &second.address));
     node.set_forward_ctx(
         pool(node_tls(&ca, &key, 1)),

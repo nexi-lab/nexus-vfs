@@ -225,11 +225,7 @@ async fn file_membership_refuses_old_node_and_prepares_new_voter_on_its_own_disk
     let first = RunningNode::start(1, node_tls(&ca, &key, 1)).await;
     let second = RunningNode::start(2, node_tls(&ca, &key, 2)).await;
     let zone = "file-membership";
-    let leader = first
-        .registry
-        .create_zone(zone, &tokio::runtime::Handle::current())
-        .unwrap();
-    leader.campaign().await.unwrap();
+    let leader = super::member_preparation::settled_leader(&first, zone, &[]).await;
     let clients = pool(node_tls(&ca, &key, 2));
     let mut control = clients
         .get_node(&NodeAddress::new(1, format!("https://{}", first.address)))
