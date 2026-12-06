@@ -147,18 +147,21 @@ impl Kernel {
             None => None,
         };
         if let Some(rows) = rows {
-            if recursive {
-                boundaries.extend(
-                    rows.iter()
-                        .filter(|row| {
-                            row.entry_type == DT_MOUNT
-                                && row.path.starts_with(&global_prefix)
-                                && row.path != scan_root
-                                && row.path != global_prefix
-                        })
-                        .map(|row| row.path.clone()),
-                );
+            boundaries.extend(
+                rows.iter()
+                    .filter(|row| {
+                        row.entry_type == DT_MOUNT
+                            && row.path.starts_with(&global_prefix)
+                            && row.path != scan_root
+                            && row.path != global_prefix
+                    })
+                    .map(|row| row.path.clone()),
+            );
+            let mut backend_key = route.backend_path.clone();
+            if !backend_key.is_empty() {
+                backend_key.push('/');
             }
+            let key_prefix = backend_key.len();
             let parent_depth = global_prefix.matches('/').count();
             let local_address = self.self_address.read().clone();
             let has_local_references = native_route
@@ -174,34 +177,23 @@ impl Kernel {
                 {
                     continue;
                 }
-                // A stored generation describes the last Nexus write; it
-                // does not prove that its reference still exists on disk.
-                // Do not delete the row (or propose a Raft mutation) merely
-                // because a shell removed the file. Revalidate the read view.
-                let child_route = (has_local_references && meta.entry_type == DT_REG)
-                    .then(|| self.vfs_router.route(&meta.path, &route.zone_id))
-                    .flatten();
-                let entry_type = if let Some(child_route) = child_route {
+                // Names, rows and their native types belong to this captured mount.
+                // Routing a row again could select a replacement disk mid-enumeration.
+                let entry_type = if has_local_references && meta.entry_type == DT_REG {
+                    backend_key.truncate(key_prefix);
+                    backend_key.push_str(&meta.path[global_prefix.len()..]);
                     let local_origin = super::syscall_impl::has_local_content_origin(
                         &meta,
                         local_address.as_deref(),
                     );
-                    match native_lookup::file_attributes(&child_route, &meta, local_origin) {
-                        Some(Ok(metadata)) => {
-                            if metadata.basic().is_dir {
-                                DT_DIR
-                            } else {
-                                DT_REG
-                            }
-                        }
-                        Some(Err(cause)) if native_lookup::is_missing(&cause) => {
-                            continue;
-                        }
+                    match native_lookup::file_attributes(route, &backend_key, &meta, local_origin) {
+                        Some(Ok(attrs)) if attrs.basic().is_dir => DT_DIR,
+                        Some(Ok(_)) | None => meta.entry_type,
+                        Some(Err(cause)) if native_lookup::is_missing(&cause) => continue,
                         Some(Err(cause)) => {
                             record_error(error, native_lookup::failure(&meta.path, cause));
                             continue;
                         }
-                        None => meta.entry_type,
                     }
                 } else {
                     meta.entry_type
@@ -305,6 +297,9 @@ impl Kernel {
                 seen.entry(child_path)
                     .or_insert((etype, Some(route.zone_id.clone())));
             }
+        }
+        if !recursive {
+            return BTreeSet::new();
         }
         let mut nearest = BTreeSet::new();
         for child in &boundaries {

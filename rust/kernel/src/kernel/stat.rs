@@ -237,7 +237,9 @@ impl Kernel {
         // A replicated inode can name another node's bytes. That node's
         // durable metadata remains authoritative over this node's filesystem.
         let local_origin = has_local_content_origin(&entry, self.self_address.read().as_deref());
-        if let Some(observation) = file_attributes(&route, &entry, local_origin) {
+        if let Some(observation) =
+            file_attributes(&route, &route.backend_path, &entry, local_origin)
+        {
             let Some(attrs) =
                 super::native_lookup::optional(route.namespace_backend(), path, Some(observation))?
             else {
