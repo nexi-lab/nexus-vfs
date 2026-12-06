@@ -464,18 +464,14 @@ impl CommonArgs {
         Ok(())
     }
 
-    fn inspection_root<'a>(
-        &'a self,
-        flat: Option<&'a std::path::Path>,
-    ) -> Result<&'a std::path::Path> {
+    fn inspection_root(&self) -> Result<&std::path::Path> {
         if let Some(home) = self.node_home.as_deref() {
             anyhow::ensure!(
-                flat.is_none() && nexus_raft::node_storage::host_directory(home)? != home,
+                nexus_raft::node_storage::host_directory(home)? != home,
                 "--node-home requires an existing managed node"
             );
-            return Ok(home);
         }
-        flat.context("specify --data-dir or --node-home")
+        Ok(self.replicas())
     }
 
     fn replicas(&self) -> &std::path::Path {
@@ -779,11 +775,6 @@ enum Cmd {
     /// replica lag exist only in its memory, so each zone is read through its
     /// `ZoneStatus` (run in the daemon's environment, as this node).
     Doctor {
-        /// Path to the daemon's data directory (the one passed to
-        /// `--data-dir` at boot).  The doctor walks its subdirectories
-        /// looking for zones (presence of `<zone>/raft/raft.redb`).
-        #[arg(long, required_unless_present = "node_home")]
-        data_dir: Option<PathBuf>,
         /// Inspect this zone. A live audit queries its current status directly.
         /// Omitting the selector audits the zones discovered in the data directory.
         #[arg(long)]
@@ -805,9 +796,6 @@ enum Cmd {
     /// leaves the node rejoining its OLD cluster with stale identity. Offline:
     /// run with the daemon stopped. Prints what it would remove unless `--yes`.
     Reset {
-        /// The daemon's data directory (same value passed to `--data-dir`).
-        #[arg(long, required_unless_present = "node_home")]
-        data_dir: Option<PathBuf>,
         /// Identity directory holding `identity.json`. Defaults to the platform
         /// user-data path (`%LOCALAPPDATA%\Nexus` / `~/Library/Application
         /// Support/Nexus` / `$XDG_DATA_HOME/nexus`) — the same location the
@@ -1192,6 +1180,15 @@ where
         // build-time mismatch rather than operator input.
         Err(e) => e.exit(),
     };
+    if matches!(args.cmd, Some(Cmd::Doctor { .. } | Cmd::Reset { .. }))
+        && args.common.node_home.is_none()
+    {
+        let selected = matches.subcommand().map(|(_, sub)| sub).unwrap_or(&matches);
+        anyhow::ensure!(
+            selected.value_source("data_dir") == Some(clap::parser::ValueSource::CommandLine),
+            "specify --data-dir or --node-home"
+        );
+    }
     anyhow::ensure!(
         !(args.common.node_home.is_some() && matches!(args.cmd, Some(Cmd::ServeUser { .. }))),
         "--node-home selects cluster storage; serve-user takes its confined --data-dir"
@@ -1308,21 +1305,14 @@ where
                 Some(Cmd::Auth { action }) => run_auth(args.common, action).await,
                 Some(Cmd::ForeignCa { action }) => run_foreign_ca(args.common, action).await,
                 Some(Cmd::Doctor {
-                    data_dir,
-                    zone,
-                    live: false,
-                    ..
-                }) => doctor::run(
-                    args.common.inspection_root(data_dir.as_deref())?,
-                    zone.as_deref(),
-                ),
+                    zone, live: false, ..
+                }) => doctor::run(args.common.inspection_root()?, zone.as_deref()),
                 Some(Cmd::Doctor {
-                    data_dir,
                     zone,
                     live: true,
                     stall_secs,
                 }) => {
-                    let data_dir = args.common.inspection_root(data_dir.as_deref())?;
+                    let data_dir = args.common.inspection_root()?;
                     let host = nexus_raft::node_storage::host_directory(data_dir)?;
                     let (endpoint, tls) = local_daemon_dial(&args.common, &host)?;
                     doctor::run_live(
@@ -1334,15 +1324,9 @@ where
                     )
                     .await
                 }
-                Some(Cmd::Reset {
-                    data_dir,
-                    identity_dir,
-                    yes,
-                }) => run_reset(
-                    args.common.inspection_root(data_dir.as_deref())?,
-                    identity_dir.as_deref(),
-                    yes,
-                ),
+                Some(Cmd::Reset { identity_dir, yes }) => {
+                    run_reset(args.common.inspection_root()?, identity_dir.as_deref(), yes)
+                }
                 Some(Cmd::Join {
                     peer_addr,
                     remote_zone_id,
