@@ -3,7 +3,9 @@ use crate::auth::AuthCredentials;
 use crate::grpc::{run_blocking, stat_status, wait_for_data_plane, VfsServiceImpl};
 use crate::peer_identity::{classify_current_peer_cert, with_leaf_der};
 use kernel::abc::meta_store::NativeMountReceipt;
-use kernel::kernel::{vfs_proto::NativeSourceRequest, Kernel, KernelError, OperationContext};
+use kernel::kernel::{
+    vfs_proto::NativeSourceRequest, Kernel, KernelError, NativeSourcePath, OperationContext,
+};
 use std::num::NonZeroU64;
 use tonic::{Request, Status};
 
@@ -14,12 +16,7 @@ impl VfsServiceImpl {
         observe: F,
     ) -> Result<T, Status>
     where
-        F: FnOnce(
-                &Kernel,
-                &NativeSourceRequest,
-                NativeMountReceipt,
-                &OperationContext,
-            ) -> Result<T, KernelError>
+        F: FnOnce(&Kernel, NativeSourcePath<'_>, &OperationContext) -> Result<T, KernelError>
             + Send
             + 'static,
         T: Send + 'static,
@@ -99,9 +96,17 @@ impl VfsServiceImpl {
                 .ok_or_else(|| Status::invalid_argument("invalid revision"))?,
         };
         let kernel = self.kernel.clone();
-        let result = run_blocking(move || observe(&kernel, &body, receipt, &ctx))
-            .await?
-            .map_err(stat_status)?;
+        let result = run_blocking(move || {
+            let source = NativeSourcePath {
+                zone: &body.zone,
+                key: &body.zone_path,
+                relative: &body.relative_path,
+                receipt,
+            };
+            observe(&kernel, source, &ctx)
+        })
+        .await?
+        .map_err(stat_status)?;
         if !zone.is_replication_member(node.node_id)
             || !zone.is_replication_member(zone.config().id)
         {

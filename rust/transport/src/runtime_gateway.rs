@@ -29,6 +29,9 @@ macro_rules! gateway_methods {
     ($($method:ident: $request:ty => $response:ty),+ $(,)?) => {
         #[tonic::async_trait]
         impl NexusVfsService for UserRuntimeGateway {
+            async fn read_native_file(&self, _: Request<NativeFileReadRequest>) -> Result<Response<NativeFileReadResponse>, Status> {
+                Err(Status::unimplemented("native file relay requires a cluster data-zone endpoint"))
+            }
             async fn stat_native_file(&self, _: Request<NativeSourceRequest>) -> Result<Response<StatResponse>, Status> {
                 Err(Status::unimplemented("native file relay requires a cluster data-zone endpoint"))
             }

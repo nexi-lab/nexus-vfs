@@ -47,6 +47,12 @@ pub struct WriteResult {
     pub size: u64,
 }
 
+/// A byte interval and the logical size of its source at read time.
+pub struct ContentRead {
+    pub bytes: Vec<u8>,
+    pub size: u64,
+}
+
 /// Backend-side metadata snapshot for a single path.
 ///
 /// Returned by [`ObjectStore::stat`] so the kernel's `sys_stat` can
@@ -258,6 +264,23 @@ pub trait ObjectStore: Send + Sync {
         content_id: &str,
         ctx: &crate::kernel::OperationContext,
     ) -> Result<Vec<u8>, StorageError>;
+
+    /// Bounded reads must be satisfied by the source without loading the entire object.
+    fn read_content_range(
+        &self,
+        content_id: &str,
+        ctx: &crate::kernel::OperationContext,
+        range: contracts::FileRange,
+    ) -> Result<ContentRead, StorageError> {
+        if range != contracts::FileRange::WHOLE {
+            return Err(StorageError::NotSupported("bounded file read"));
+        }
+        let bytes = self.read_content(content_id, ctx)?;
+        Ok(ContentRead {
+            size: bytes.len() as u64,
+            bytes,
+        })
+    }
 
     /// Delete content by identifier.
     fn delete_content(&self, content_id: &str) -> Result<(), StorageError> {

@@ -60,21 +60,15 @@ impl Kernel {
     /// Returns direct child components so the caller can project them under its own mount.
     pub fn selected_native_directory(
         &self,
-        zone: &str,
-        key: &str,
-        relative: &str,
-        expected: crate::abc::meta_store::NativeMountReceipt,
+        source: super::super::NativeSourcePath<'_>,
         ctx: &OperationContext,
     ) -> Result<PeerDirectory, KernelError> {
         let (visible, route, local) = self.selected_native_route(
-            zone,
-            key,
-            relative,
-            expected,
+            source,
             ctx,
             crate::abc::meta_store::NativeLookup::Directory,
         )?;
-        self.local_native_directory(&visible, relative, expected, &local, &route)
+        self.local_native_directory(&visible, source.relative, source.receipt, &local, &route)
     }
 
     /// Read an ingress or projected route whose parent permission has been checked.
