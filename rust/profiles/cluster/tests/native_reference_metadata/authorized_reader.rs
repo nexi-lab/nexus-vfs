@@ -44,6 +44,9 @@ pub(super) struct EnrolledDisk {
 const DIRECTORY: &str = "/agents/files";
 const REPORT: &str = "/agents/files/report";
 
+#[path = "authorized_reader/shared_file_stat.rs"]
+mod shared_file_stat;
+
 #[path = "authorized_reader/selected_file.rs"]
 mod selected_file;
 
