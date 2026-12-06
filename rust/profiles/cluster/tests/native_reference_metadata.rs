@@ -162,6 +162,10 @@ mod remote_directory;
 #[path = "native_reference_metadata/authorized_reader.rs"]
 mod authorized_reader;
 
+#[cfg(feature = "http-api")]
+#[path = "native_reference_metadata/range_timing.rs"]
+mod range_timing;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a Nexus checkout or a built local connector"]
 async fn stat_and_read_agree_after_replacing_an_offline_disk_at_the_same_location() {
