@@ -872,7 +872,7 @@ impl ObjectStore for DylibObjectStore {
     }
 
     fn supports_reference_metadata(&self) -> bool {
-        self.reference_stat_fn.is_some()
+        self.reference_stat_fn.is_some() || self.stat_fn.is_some()
     }
 
     fn reference_metadata(

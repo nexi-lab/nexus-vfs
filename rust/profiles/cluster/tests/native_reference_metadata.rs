@@ -677,4 +677,14 @@ async fn an_unreachable_native_disk_refuses_file_and_directory_lookups() {
         .await
         .unwrap()
         .contains(&stream));
+    let control = origin.disk.join("control");
+    let changed = b"external replacement contents";
+    std::fs::write(&control, changed).unwrap();
+    let observed = writer.stat(&authored, "").await.unwrap();
+    assert!(observed.found && !observed.is_error);
+    assert_eq!(observed.size, changed.len() as i64);
+    std::fs::remove_file(control).unwrap();
+    let deleted = writer.stat(&authored, "").await.unwrap();
+    assert!(!deleted.found && !deleted.is_error);
+    assert!(!writer.readdir_names(dir, "").await.unwrap().contains(&authored));
 }

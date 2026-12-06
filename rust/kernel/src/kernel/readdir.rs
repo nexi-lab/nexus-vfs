@@ -1,6 +1,6 @@
 //! Directory enumeration over mounted namespace owners.
+use super::native_lookup;
 use super::syscall::ReaddirOpts;
-use super::syscall_impl::reference_file_metadata;
 use super::{validate_path_fast, Kernel, KernelError};
 use crate::meta_store::{DT_DIR, DT_MOUNT, DT_REG};
 use crate::vfs_router::{extract_zone_from_canonical, BackendRole};
@@ -186,18 +186,22 @@ impl Kernel {
                         &meta,
                         local_address.as_deref(),
                     );
-                    match reference_file_metadata(&child_route, &meta, local_origin) {
+                    match native_lookup::file_attributes(&child_route, &meta, local_origin) {
                         Some(Ok(metadata)) => {
-                            if metadata.is_dir {
+                            if metadata.basic().is_dir {
                                 DT_DIR
                             } else {
                                 DT_REG
                             }
                         }
-                        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Some(Err(cause)) if native_lookup::is_missing(&cause) => {
                             continue;
                         }
-                        _ => meta.entry_type,
+                        Some(Err(cause)) => {
+                            record_error(error, native_lookup::failure(&meta.path, cause));
+                            continue;
+                        }
+                        None => meta.entry_type,
                     }
                 } else {
                     meta.entry_type

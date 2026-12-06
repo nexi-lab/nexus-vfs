@@ -67,22 +67,6 @@ pub(super) fn has_local_content_origin(entry: &FileMetadata, local_address: Opti
         .is_none_or(|writer| Some(writer) == local_address)
 }
 
-pub(super) fn reference_file_metadata(
-    route: &crate::vfs_router::RouteResult,
-    entry: &FileMetadata,
-    local_origin: bool,
-) -> Option<std::io::Result<crate::abc::object_store::ReferenceMetadata>> {
-    if entry.entry_type != DT_REG
-        || entry.content_id.as_deref() != Some(route.backend_path.as_str())
-        || !local_origin
-    {
-        return None;
-    }
-    route
-        .namespace_backend()?
-        .reference_metadata(&route.backend_path)
-}
-
 fn materialize_reference_directory(
     route: &crate::vfs_router::RouteResult,
     parents: bool,
