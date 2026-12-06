@@ -5,8 +5,8 @@ use redb::{ReadableDatabase, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 pub(super) const TABLE: &str = "sm_file_versions";
-pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v6";
-pub(super) const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v6";
+pub(super) const FILE_FORMAT: &[u8] = b"format/file-reader-v7";
+pub(super) const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v7";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImportPage {
     pub key: String,
@@ -232,15 +232,21 @@ impl FullStateMachine {
                 self.file_versions.name(),
             ))
             .map_err(failed)?;
-        let record = table.get(FILE_FORMAT).map_err(failed)?;
-        match record.as_ref().map(|row| row.value()) {
-            Some([1]) => {
-                require_file_codec()?;
-                Ok(true)
-            }
-            None if redb::ReadableTableMetadata::is_empty(&table).map_err(failed)? => Ok(false),
-            _ => Err(failed("file data has no supported format declaration")),
+        file_format_enabled_in(&table)
+    }
+}
+
+pub(super) fn file_format_enabled_in(
+    table: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<bool> {
+    let record = table.get(FILE_FORMAT).map_err(failed)?;
+    match record.as_ref().map(|row| row.value()) {
+        Some([1]) => {
+            require_file_codec()?;
+            Ok(true)
         }
+        None if redb::ReadableTableMetadata::is_empty(table).map_err(failed)? => Ok(false),
+        _ => Err(failed("file data has no supported format declaration")),
     }
 }
 

@@ -108,6 +108,13 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
         .iter()
         .map(|m| m.get_zone(zone).unwrap().consensus_node())
         .collect();
+    let sources = |root: &str| {
+        members[survivor]
+            .runtime_handle()
+            .block_on(handles[survivor].native_sources_at(root))
+            .unwrap()
+    };
+    assert!(sources("/shelf").is_empty());
     let export = NativeExport {
         member: handles[origin].id(),
         root: "/shelf".into(),
@@ -130,6 +137,10 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     let path = "/shelf/日记 1";
     let a = install(0, 1);
     assert_eq!(install(0, 1), a);
+    assert_eq!(
+        sources("/shelf"),
+        std::collections::BTreeMap::from([(export.member, a.revision)])
+    );
     let source = tempfile::tempdir().unwrap();
     let leaf = "日记 1";
     let original = b"original";
@@ -213,12 +224,23 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
         None
     );
 
+    // The parent finished a disk scan before the nested mount committed.
+    // Deliver its observation through the follower after the namespace changed.
+    let late = "/shelf/implicit/late";
+    assert!(rejected(observe(&export, &a2, late, 11)).contains("occupied or reserved"));
+
     let other = NativeExport {
         member: handles[leader].id(),
         root: export.root.clone(),
     };
     let second: NativeSelection =
         bincode::deserialize(&value(submit(leader, select(&other, 0, 1, true)).unwrap())).unwrap();
+    let both = std::collections::BTreeMap::from([
+        (export.member, a2.revision),
+        (other.member, second.revision),
+    ]);
+    assert_eq!(sources("/shelf"), both);
+    assert!(sources("/shelf-neighbor").is_empty());
     let second_disk = tempfile::tempdir().unwrap();
     let separate = [b'z'; 77];
     std::fs::write(second_disk.path().join(leaf), separate).unwrap();
@@ -274,6 +296,7 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     }
     let db = RedbStore::open(&database).unwrap();
     let mut state = FullStateMachine::new(&db).unwrap();
+    assert_eq!(state.applied_native_sources("/shelf").unwrap(), both);
     assert_eq!(
         state.native_selection(&export).unwrap(),
         NativeExportState::Selected(a2.clone())
@@ -311,12 +334,34 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
         Some(file(leaf, 22))
     );
 
+    // Removing the boundary on the restored copy cannot reveal a row from
+    // the delayed scan. The file observed before the mount is the control.
+    created(
+        state
+            .apply(
+                next + 1,
+                &Command::DeleteMetadata {
+                    key: nested_mount.path,
+                },
+            )
+            .unwrap(),
+    );
+    assert_eq!(state.native_observation(&export, late).unwrap(), None);
+    assert_eq!(
+        state.native_observation(&export, nested).unwrap(),
+        Some(file("implicit/child", 1))
+    );
+
     let withdraw = select(&export, a2.revision, 4, false);
     let first_receipt = value(submit(origin, withdraw.clone()).unwrap());
     let recovered_receipt = value(submit(origin, withdraw.clone()).unwrap());
     assert_eq!(first_receipt, recovered_receipt);
     let detached: NativeSelection = bincode::deserialize(&recovered_receipt).unwrap();
     assert!(!detached.attached);
+    assert_eq!(
+        sources("/shelf"),
+        std::collections::BTreeMap::from([(other.member, second.revision)])
+    );
     assert!(rejected(observe(&export, &a2, path, 100)).contains("selection changed"));
     assert_eq!(inspect(leader, &export), None);
     assert_eq!((gc(), gc()), (3, 0));
@@ -354,5 +399,12 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     );
     assert_eq!(inspect(leader, &other), Some(file(leaf, 77)));
     members[survivor].shutdown();
+    assert!(
+        members[leader]
+            .runtime_handle()
+            .block_on(handles[leader].native_sources_at("/shelf"))
+            .is_err(),
+        "the sole survivor cannot certify current installations"
+    );
     members[leader].shutdown();
 }

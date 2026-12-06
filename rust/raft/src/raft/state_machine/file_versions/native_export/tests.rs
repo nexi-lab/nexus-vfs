@@ -4,6 +4,65 @@ use crate::raft::{Command, StateMachine};
 use crate::storage::RedbStore;
 
 #[test]
+fn source_lookup_is_scoped_to_one_exact_root_and_restores_with_the_zone() {
+    use std::collections::BTreeMap;
+    let db = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&db).unwrap();
+    assert!(matches!(
+        sm.applied_native_sources("/books"),
+        Err(crate::raft::RaftError::UnsupportedOperation(_))
+    ));
+    sm.prepare_format_fixture();
+    let mut index = 0;
+    let mut select =
+        |sm: &mut FullStateMachine, member, root: &str, expected_revision, attached| {
+            index += 1;
+            let cmd = Command::FileVersion(Operation::SelectNativeExport {
+                export: NativeExport {
+                    member,
+                    root: root.into(),
+                },
+                expected_revision,
+                attached,
+                request: [index as u8; 16],
+            });
+            assert!(matches!(
+                sm.apply(index, &cmd).unwrap(),
+                CommandResult::Value(_)
+            ));
+        };
+    for (member, name) in [
+        (1, "/"),
+        (2, "/books"),
+        (3, "/bookshelf"),
+        (4, "/books/日本語"),
+        (5, "/books"),
+    ] {
+        select(&mut sm, member, name, 0, true);
+    }
+    let before = sm.snapshot().unwrap();
+    let book_sources = BTreeMap::from([(2, 2), (5, 5)]);
+    assert_eq!(sm.applied_native_sources("/books").unwrap(), book_sources);
+    assert_eq!(
+        sm.applied_native_sources("/").unwrap(),
+        BTreeMap::from([(1, 1)])
+    );
+    assert_eq!(
+        sm.applied_native_sources("/books/日本語").unwrap(),
+        BTreeMap::from([(4, 4)])
+    );
+    assert!(sm.applied_native_sources("/book").unwrap().is_empty());
+    assert!(sm.applied_native_sources("/books/../shelf").is_err());
+    select(&mut sm, 2, "/books", 2, false);
+    assert_eq!(
+        sm.applied_native_sources("/books").unwrap(),
+        BTreeMap::from([(5, 5)])
+    );
+    sm.restore_snapshot(&before).unwrap();
+    assert_eq!(sm.applied_native_sources("/books").unwrap(), book_sources);
+}
+
+#[test]
 fn observed_and_absent_reserved_names_share_the_namespace_policy() {
     let db = RedbStore::open_temporary().unwrap();
     let mut sm = FullStateMachine::new(&db).unwrap();
