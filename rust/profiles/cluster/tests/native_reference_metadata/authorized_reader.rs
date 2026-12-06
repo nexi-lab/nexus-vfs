@@ -1,6 +1,7 @@
 use super::{common, Daemon, DiskHost, Vfs, BUDGET};
 use kernel::kernel::vfs_proto::{
-    BatchReadItemRequest, BatchReadRequest, BatchStatRequest, ReadRequest,
+    BatchReadItemRequest, BatchReadRequest, BatchStatRequest, ReadRequest, ReaddirRequest,
+    ReaddirResponse,
 };
 use lib::transport_primitives::{
     create_node_channel, local_node_identity, ClientConfig, TlsConfig, TransportError,
@@ -201,7 +202,9 @@ pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [En
     ]
 }
 
-pub(super) fn verify_registrations(disks: [EnrolledDisk; 2]) {
+pub(super) fn verify_registrations(
+    disks: [EnrolledDisk; 2],
+) -> std::collections::BTreeMap<u64, kernel::abc::meta_store::NativeMountReceipt> {
     let members = disks.each_ref().map(|disk| disk.member.get());
     let [left, right] = disks.map(|disk| {
         drop(disk.daemon);
@@ -214,7 +217,81 @@ pub(super) fn verify_registrations(disks: [EnrolledDisk; 2]) {
     assert_eq!(left, right);
     assert_eq!(left.len(), members.len());
     for member in members {
-        assert!(left.get(&member).is_some_and(|rev| *rev > 0));
+        assert!(left.contains_key(&member));
+    }
+    left
+}
+
+async fn list(client: &mut Vfs, path: &str, from_peer: bool) -> ReaddirResponse {
+    client
+        .rpc()
+        .readdir(ReaddirRequest {
+            path: path.to_owned(),
+            from_peer,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires two enrolled members and a signed native connector"]
+async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_and_unavailable() {
+    let empty = "/agents/files/empty";
+    let missing = "/agents/files/missing";
+    let hidden = "/agents/files/private";
+    let mut disks = enroll_reader(true, &[DIRECTORY, REPORT, empty, missing]).await;
+    let mut observed = std::collections::BTreeMap::new();
+    for disk in &mut disks {
+        std::fs::create_dir(disk.host.disk.join("empty")).unwrap();
+        std::fs::create_dir(disk.host.disk.join("private")).unwrap();
+        let until = Instant::now() + BUDGET;
+        let root = loop {
+            let root = list(&mut disk.client, DIRECTORY, true).await;
+            if root.entries.iter().any(|entry| entry.name == REPORT)
+                && root.entries.iter().any(|entry| entry.name == empty)
+            {
+                break root;
+            }
+            assert!(Instant::now() < until, "granted root: {root:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(!root.is_error);
+        assert!(!root.entries.iter().any(|entry| entry.name == hidden));
+        let root = root.native_directory.expect("registered local source");
+        assert!(root.present && root.relative_path.is_empty());
+        for (path, expected, relative) in [(empty, true, "empty"), (missing, false, "missing")] {
+            let reply = list(&mut disk.client, path, true).await;
+            assert!(!reply.is_error && reply.entries.is_empty(), "{reply:?}");
+            let observation = reply.native_directory.unwrap();
+            assert_eq!(observation.present, expected);
+            assert_eq!(observation.relative_path, relative);
+            assert_eq!(observation.installation, root.installation);
+            assert_eq!(observation.revision, root.revision);
+        }
+        let denied = list(&mut disk.client, hidden, true).await;
+        assert!(denied.is_error && denied.native_directory.is_none() && denied.entries.is_empty());
+        let ordinary = list(&mut disk.client, DIRECTORY, false).await;
+        assert!(!ordinary.is_error && ordinary.native_directory.is_none());
+        let parked = disk.host.root.path().join("parked");
+        std::fs::rename(&disk.host.disk, &parked).unwrap();
+        let unavailable = list(&mut disk.client, missing, true).await;
+        assert!(
+            unavailable.is_error && unavailable.native_directory.is_none(),
+            "{unavailable:?}"
+        );
+        std::fs::rename(parked, &disk.host.disk).unwrap();
+        observed.insert(disk.member.get(), root);
+    }
+    let committed = verify_registrations(disks);
+    for (member, source) in &committed {
+        let obs = &observed[member];
+        assert_eq!(obs.installation.as_slice(), source.installation);
+        assert_eq!(obs.revision, source.revision.get());
+        assert!(committed
+            .iter()
+            .all(|(other, s)| other == member || obs.installation.as_slice() != s.installation));
     }
 }
 
@@ -244,6 +321,10 @@ async fn check_authorized_reader(qualify_sources: bool) {
                     "granted native directory at {port}: {listing:?}"
                 );
                 tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if !qualify_sources {
+                let reply = list(client, dir, true).await;
+                assert!(!reply.is_error && reply.native_directory.is_none());
             }
             let stat = client.stat(path, "").await.unwrap();
             assert!(stat.found && !stat.is_error);

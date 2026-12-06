@@ -7,7 +7,7 @@ use std::num::NonZeroU64;
 use std::sync::{mpsc, Arc, OnceLock, Weak};
 use std::time::Duration;
 
-use crate::abc::meta_store::NativeMountRegistration;
+use crate::abc::meta_store::{NativeMountReceipt, NativeMountRegistration};
 use crate::abc::object_store::ObjectStore;
 use crate::kernel::Kernel;
 use crate::meta_store::{MetaStore, MetadataInsert, DT_DIR, DT_REG};
@@ -24,7 +24,10 @@ struct LocalScan {
 
 enum Observation {
     Local(Arc<LocalScan>),
-    Zone(OnceLock<NonZeroU64>),
+    Zone {
+        selected: OnceLock<NativeMountReceipt>,
+        backend_root: String,
+    },
 }
 
 struct Registration {
@@ -46,6 +49,13 @@ impl Default for ObserverSlot {
             scope: None,
         }
     }
+}
+
+/// A captured path expressed relative to the root registered by this driver.
+pub(crate) struct ConfirmedNativePath<'a> {
+    pub receipt: NativeMountReceipt,
+    pub backend_root: &'a str,
+    pub relative: &'a str,
 }
 
 /// Owned by a single installation of a native filesystem.
@@ -94,7 +104,10 @@ pub(crate) fn arm(kernel: &Arc<Kernel>, route: crate::vfs_router::RouteResult, m
     let source = Arc::clone(&store).native_mount_registration(&surface);
     let zone = route.zone_id;
     let observation = if source.is_some() {
-        Observation::Zone(OnceLock::new())
+        Observation::Zone {
+            selected: OnceLock::new(),
+            backend_root: root.clone(),
+        }
     } else {
         Observation::Local(Arc::new(LocalScan {
             kernel: Arc::downgrade(kernel),
@@ -152,7 +165,7 @@ impl MountObserverRef {
             return true;
         };
         let Some(Registration {
-            observation: Observation::Zone(selected),
+            observation: Observation::Zone { selected, .. },
             ..
         }) = slot.registration.get()
         else {
@@ -162,10 +175,10 @@ impl MountObserverRef {
             return true;
         }
         match source.confirm(&slot.lifetime) {
-            Ok(Some(revision)) => {
+            Ok(Some(receipt)) => {
                 if !slot.lifetime.is_retired() {
-                    let _ = selected.set(revision);
-                    tracing::info!(zone, mount, %revision, "native mount registration confirmed");
+                    let _ = selected.set(receipt);
+                    tracing::info!(zone, mount, revision = %receipt.revision, "native mount registration confirmed");
                 }
                 true
             }
@@ -180,13 +193,38 @@ impl MountObserverRef {
     /// Revision committed for this captured installation while it remains mounted.
     pub fn confirmed_revision(&self) -> Option<NonZeroU64> {
         let slot = self.0.upgrade()?;
-        let Observation::Zone(selected) = &slot.registration.get()?.observation else {
+        let Observation::Zone { selected, .. } = &slot.registration.get()?.observation else {
             return None;
         };
         selected
             .get()
-            .copied()
+            .map(|receipt| receipt.revision)
             .filter(|_| !slot.lifetime.is_retired())
+    }
+
+    /// Identify the disk and its relative key from the same slot that supplied the driver.
+    pub(crate) fn confirmed_path<'a>(&self, key: &'a str) -> Option<ConfirmedNativePath<'a>> {
+        let slot = self.0.upgrade()?;
+        let Observation::Zone {
+            selected,
+            backend_root,
+        } = &slot.registration.get()?.observation
+        else {
+            return None;
+        };
+        let receipt = *selected.get()?;
+        let relative = if backend_root.is_empty() {
+            key
+        } else if key == backend_root {
+            ""
+        } else {
+            key.strip_prefix(backend_root)?.strip_prefix('/')?
+        };
+        (!slot.lifetime.is_retired()).then(|| ConfirmedNativePath {
+            receipt,
+            backend_root: &key[..backend_root.len()],
+            relative,
+        })
     }
 
     pub(crate) fn publish(
@@ -198,7 +236,7 @@ impl MountObserverRef {
         if slot
             .registration
             .get()
-            .is_some_and(|reg| matches!(reg.observation, Observation::Zone(_)))
+            .is_some_and(|reg| matches!(reg.observation, Observation::Zone { .. }))
         {
             return None;
         }

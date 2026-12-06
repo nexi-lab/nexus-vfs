@@ -1,9 +1,10 @@
 //! Directory enumeration over mounted namespace owners.
 use super::native_lookup;
 use super::syscall::ReaddirOpts;
-use super::{validate_path_fast, Kernel, KernelError};
+use super::{validate_path_fast, Kernel, KernelError, OperationContext};
 use crate::meta_store::{DT_DIR, DT_MOUNT, DT_REG};
 use crate::vfs_router::{extract_zone_from_canonical, BackendRole, RouteResult};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Entries = BTreeMap<String, (u8, Option<String>)>;
@@ -27,17 +28,35 @@ fn record_error(slot: &mut Option<KernelError>, error: KernelError) {
     slot.get_or_insert(error);
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum DirectoryScan {
-    Client(ReaddirOpts),
-    Peer,
+/// One native directory observed during a peer's authorized one-level listing.
+pub struct NativeDirectoryObservation {
+    pub receipt: crate::abc::meta_store::NativeMountReceipt,
+    pub relative_path: String,
+    pub present: bool,
 }
 
-impl DirectoryScan {
+pub struct PeerDirectory {
+    pub entries: Vec<(String, u8)>,
+    pub native: Option<NativeDirectoryObservation>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PeerRequest<'a> {
+    ctx: &'a OperationContext,
+    native: &'a OnceCell<NativeDirectoryObservation>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DirectoryScan<'a> {
+    Client(ReaddirOpts),
+    Peer(Option<PeerRequest<'a>>),
+}
+
+impl DirectoryScan<'_> {
     fn options(self) -> ReaddirOpts {
         match self {
             Self::Client(opts) => opts,
-            Self::Peer => ReaddirOpts::default(),
+            Self::Peer(_) => ReaddirOpts::default(),
         }
     }
 }
@@ -49,6 +68,50 @@ enum Step {
 }
 
 impl Kernel {
+    /// Serve one captured local level. Collected entries also include visible VFS metadata.
+    pub fn peer_directory(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+    ) -> Result<PeerDirectory, KernelError> {
+        let native = OnceCell::new();
+        let entries = self.try_directory_entries(
+            path,
+            &ctx.zone_id,
+            ctx.is_admin,
+            DirectoryScan::Peer(Some(PeerRequest {
+                ctx,
+                native: &native,
+            })),
+        )?;
+        Ok(PeerDirectory {
+            entries,
+            native: native.into_inner(),
+        })
+    }
+
+    fn peer_child_read(
+        &self,
+        path: &str,
+        parent: &RouteResult,
+        ctx: &OperationContext,
+    ) -> Result<(), KernelError> {
+        let child = self
+            .vfs_router
+            .try_route(path, &ctx.zone_id)
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
+            .ok_or_else(|| {
+                KernelError::WouldBlock("directory mount changed during listing".into())
+            })?;
+        if child.zone_id != parent.zone_id
+            && extract_zone_from_canonical(&child.mount_point).1 != path
+        {
+            // A new parent binding must not use grants from its replacement to disclose old names.
+            self.check_metadata_permission_at(path, Some(parent), crate::Permission::Read, ctx)?;
+        }
+        self.check_metadata_permission_at(path, Some(&child), crate::Permission::Read, ctx)
+    }
+
     /// The directories a row at `path` implies, as segments relative to a listing
     /// rooted at `global_prefix`: under `/agents/`, a row at
     /// `/agents/deep/conversations/x` implies `deep`, and recursively also
@@ -97,7 +160,7 @@ impl Kernel {
         &self,
         route: &RouteResult,
         scan_root: &str,
-        scan: DirectoryScan,
+        scan: DirectoryScan<'_>,
         seen: &mut Entries,
         native: &BTreeSet<String>,
         error: &mut Option<KernelError>,
@@ -132,7 +195,7 @@ impl Kernel {
         };
         let native_route = view.is_none().then_some(route);
         let remote_zone = native_route.and_then(RouteResult::remote_filesystem_zone);
-        if remote_zone.is_some() && matches!(scan, DirectoryScan::Peer) {
+        if remote_zone.is_some() && matches!(scan, DirectoryScan::Peer(_)) {
             record_error(
                 error,
                 KernelError::Federation(format!(
@@ -243,12 +306,34 @@ impl Kernel {
 
         // List external names immediately and seed missing rows on opted-in mounts.
         if let Some(backend) = native_route.and_then(|r| r.namespace_backend()) {
-            let backend_entries =
-                super::native_lookup::children(backend, &route.backend_path, scan_root)
-                    .unwrap_or_else(|cause| {
-                        record_error(error, cause);
-                        Vec::new()
+            use native_lookup::DirectoryChildren;
+            let selected = match scan {
+                DirectoryScan::Peer(Some(peer)) => route
+                    .observer
+                    .confirmed_path(&route.backend_path)
+                    .map(|source| (source, peer.native)),
+                _ => None,
+            };
+            let root = selected.as_ref().map(|(source, _)| source.backend_root);
+            let children = native_lookup::children(backend, &route.backend_path, scan_root, root);
+            let (backend_entries, present) = match children {
+                Ok(DirectoryChildren::Present(names)) => (names, Some(true)),
+                Ok(DirectoryChildren::Missing) => (Vec::new(), Some(false)),
+                Ok(DirectoryChildren::Unsupported) => (Vec::new(), None),
+                Err(cause) => {
+                    record_error(error, cause);
+                    (Vec::new(), None)
+                }
+            };
+            if let (Some((source, slot)), Some(present)) = (selected, present) {
+                if route.observer.confirmed_revision() == Some(source.receipt.revision) {
+                    let _ = slot.set(NativeDirectoryObservation {
+                        receipt: source.receipt,
+                        relative_path: source.relative.to_owned(),
+                        present,
                     });
+                }
+            }
             let armed = route.observer.is_armed();
             for name in backend_entries {
                 let is_dir = name.ends_with('/');
@@ -296,6 +381,19 @@ impl Kernel {
                     .or_insert((etype, Some(route.zone_id.clone())));
             }
         }
+        if let DirectoryScan::Peer(Some(peer)) = scan {
+            seen.retain(|path, _| {
+                let permission = self.peer_child_read(path, route, peer.ctx);
+                match permission {
+                    Ok(()) => true,
+                    Err(KernelError::PermissionDenied(_)) => false,
+                    Err(cause) => {
+                        record_error(error, cause);
+                        false
+                    }
+                }
+            });
+        }
         if !recursive {
             return BTreeSet::new();
         }
@@ -313,7 +411,7 @@ impl Kernel {
         path: &str,
         zone: &str,
         is_admin: bool,
-        scan: DirectoryScan,
+        scan: DirectoryScan<'_>,
     ) -> Result<Vec<(String, u8)>, KernelError> {
         let mut error = None;
         let entries = self.directory_entries(path, zone, is_admin, scan, &mut error);
@@ -325,7 +423,7 @@ impl Kernel {
         path: &str,
         zone: &str,
         is_admin: bool,
-        scan: DirectoryScan,
+        scan: DirectoryScan<'_>,
         error: &mut Option<KernelError>,
     ) -> Vec<(String, u8)> {
         let opts = scan.options();
@@ -355,13 +453,24 @@ impl Kernel {
                 Step::Scan(path) => path,
             };
             let route = match self.vfs_router.try_route(&surface, zone) {
-                Ok(Some(route)) => route,
-                Ok(None) => continue,
+                Ok(route) => route,
                 Err(e) => {
                     record_error(error, KernelError::from_metastore(&e, e.to_string()));
                     continue;
                 }
             };
+            if let DirectoryScan::Peer(Some(peer)) = scan {
+                if let Err(cause) = self.check_metadata_permission_at(
+                    &surface,
+                    route.as_ref(),
+                    crate::Permission::Read,
+                    peer.ctx,
+                ) {
+                    record_error(error, cause);
+                    continue;
+                }
+            }
+            let Some(route) = route else { continue };
             if surface != root && extract_zone_from_canonical(&route.mount_point).1 != surface {
                 let e = crate::meta_store::MetaStoreError::Unavailable(format!(
                     "mount at {surface} is unavailable"

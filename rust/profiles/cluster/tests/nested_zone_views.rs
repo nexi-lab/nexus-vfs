@@ -1249,8 +1249,15 @@ fn native_disk_and_registered_source_follow_the_driver_after_an_alias_is_removed
         std::thread::sleep(Duration::from_millis(50));
     };
     let sources = || runtime.block_on(node.native_sources_at("/shelf")).unwrap();
-    let expected = std::collections::BTreeMap::from([(node.id(), revision.get())]);
-    assert_eq!(sources(), expected);
+    let expected = sources();
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[&node.id()].revision, revision);
+    let receipt = |path: &str| kernel.peer_directory(path, &ctx).unwrap().native.unwrap();
+    std::fs::create_dir(disk.path().join("empty")).unwrap();
+    let initial = receipt("/old/shelf/empty");
+    assert_eq!(initial.receipt, expected[&node.id()]);
+    assert_eq!(initial.relative_path, "empty");
+    assert!(initial.present);
     let read = |path| kernel.read(path, &ctx, 0, 0).unwrap().data.unwrap();
     assert_eq!(read("/old/shelf/inventory"), b"initial");
     manager.mount("root", "/current", "library", true).unwrap();
@@ -1288,6 +1295,10 @@ fn native_disk_and_registered_source_follow_the_driver_after_an_alias_is_removed
         Some(revision)
     );
     assert_eq!(sources(), expected);
+    let alias = receipt("/current/shelf/empty");
+    assert_eq!(alias.receipt, initial.receipt);
+    assert_eq!(alias.relative_path, initial.relative_path);
+    assert!(alias.present);
     let books = store(&manager, "library");
     let root = store(&manager, "root");
     for name in ["inventory", "yearbook", "periodical"] {

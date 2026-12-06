@@ -3707,7 +3707,7 @@ impl Kernel {
         zone_id: &str,
         is_admin: bool,
     ) -> Result<Vec<(String, u8)>, KernelError> {
-        self.try_directory_entries(parent_path, zone_id, is_admin, DirectoryScan::Peer)
+        self.try_directory_entries(parent_path, zone_id, is_admin, DirectoryScan::Peer(None))
     }
 
     pub fn sys_readdir(

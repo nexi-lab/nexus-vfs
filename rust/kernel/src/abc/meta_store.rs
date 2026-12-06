@@ -207,13 +207,20 @@ impl NativeMountLifetime {
     }
 }
 
+/// Identity of an attached native filesystem returned by its committed selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeMountReceipt {
+    pub installation: [u8; 16],
+    pub revision: std::num::NonZeroU64,
+}
+
 /// One installation's conditional registration, retried with the same identity.
 pub trait NativeMountRegistration: Send + Sync {
-    /// Return the committed revision, or None while source selection is unavailable.
+    /// Return the committed selection, or None while source selection is unavailable.
     fn confirm(
         &self,
         source: &NativeMountLifetime,
-    ) -> Result<Option<std::num::NonZeroU64>, MetaStoreError>;
+    ) -> Result<Option<NativeMountReceipt>, MetaStoreError>;
 }
 
 /// Result of a `put_if_version` optimistic-concurrency check.

@@ -59,6 +59,22 @@ fn root_key(prefix: &[u8], root: &str) -> Result<Vec<u8>> {
     Ok(key)
 }
 
+impl NativeSelection {
+    pub fn attached_receipt(&self) -> Result<Option<kernel::abc::meta_store::NativeMountReceipt>> {
+        let revision = std::num::NonZeroU64::new(self.revision)
+            .ok_or_else(|| failed("invalid native selection revision"))?;
+        if self.request == [0; 16] {
+            return Err(failed("invalid native installation ID"));
+        }
+        Ok(self
+            .attached
+            .then_some(kernel::abc::meta_store::NativeMountReceipt {
+                installation: self.request,
+                revision,
+            }))
+    }
+}
+
 impl NativeExport {
     fn key(&self, prefix: &[u8]) -> Result<Vec<u8>> {
         if self.member == 0 {
@@ -279,8 +295,11 @@ impl FullStateMachine {
 }
 
 impl FullStateMachine {
-    /// Read the installed member IDs and their revisions at an exact root in this applied image.
-    pub fn applied_native_sources(&self, root: &str) -> Result<BTreeMap<u64, u64>> {
+    /// Installed members and their committed selections at this exact root in one applied image.
+    pub fn applied_native_sources(
+        &self,
+        root: &str,
+    ) -> Result<BTreeMap<u64, kernel::abc::meta_store::NativeMountReceipt>> {
         let prefix = root_key(SELECTED, root)?;
         let txn = self.file_versions.raw_db().begin_read().map_err(failed)?;
         let rows = txn
@@ -301,11 +320,11 @@ impl FullStateMachine {
             };
             let member = u64::from_be_bytes(member.try_into().map_err(failed)?);
             let selected: NativeSelection = bincode::deserialize(raw.value()).map_err(failed)?;
-            if member == 0 || selected.revision == 0 || selected.request == [0; 16] {
+            if member == 0 {
                 return Err(failed("invalid native selection"));
             }
-            if selected.attached {
-                sources.insert(member, selected.revision);
+            if let Some(receipt) = selected.attached_receipt()? {
+                sources.insert(member, receipt);
             }
         }
         Ok(sources)

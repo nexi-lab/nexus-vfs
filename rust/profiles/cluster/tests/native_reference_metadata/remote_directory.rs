@@ -329,7 +329,7 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
             1,
             "only the configured member exports this root"
         );
-        let revision = sources[&member];
+        let revision = sources[&member].revision.get();
         assert!(
             previous.is_none_or(|old| old < revision),
             "boot {boot}: {previous:?} -> {revision}"
@@ -353,7 +353,7 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
             .applied_native_sources(root)
             .unwrap()
             .get(&member)
-            .copied(),
+            .map(|selected| selected.revision.get()),
         previous,
         "starting without the disk does not withdraw or replace an existing source"
     );

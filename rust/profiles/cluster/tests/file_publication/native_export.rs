@@ -139,7 +139,7 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     assert_eq!(install(0, 1), a);
     assert_eq!(
         sources("/shelf"),
-        std::collections::BTreeMap::from([(export.member, a.revision)])
+        std::collections::BTreeMap::from([(export.member, a.attached_receipt().unwrap().unwrap())])
     );
     let source = tempfile::tempdir().unwrap();
     let leaf = "日记 1";
@@ -236,8 +236,8 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     let second: NativeSelection =
         bincode::deserialize(&value(submit(leader, select(&other, 0, 1, true)).unwrap())).unwrap();
     let both = std::collections::BTreeMap::from([
-        (export.member, a2.revision),
-        (other.member, second.revision),
+        (export.member, a2.attached_receipt().unwrap().unwrap()),
+        (other.member, second.attached_receipt().unwrap().unwrap()),
     ]);
     assert_eq!(sources("/shelf"), both);
     assert!(sources("/shelf-neighbor").is_empty());
@@ -360,7 +360,10 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     assert!(!detached.attached);
     assert_eq!(
         sources("/shelf"),
-        std::collections::BTreeMap::from([(other.member, second.revision)])
+        std::collections::BTreeMap::from([(
+            other.member,
+            second.attached_receipt().unwrap().unwrap()
+        )])
     );
     assert!(rejected(observe(&export, &a2, path, 100)).contains("selection changed"));
     assert_eq!(inspect(leader, &export), None);
