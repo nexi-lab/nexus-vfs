@@ -118,6 +118,19 @@ pub enum StatLookup {
     Missing,
 }
 
+/// A name missing from the local projection can belong to the committed namespace
+/// or to a set of registered, independently observed filesystems.
+pub enum SharedStatLookup {
+    Namespace(StatLookup),
+    Native(NativeReadSources),
+}
+
+impl From<StatLookup> for SharedStatLookup {
+    fn from(lookup: StatLookup) -> Self {
+        Self::Namespace(lookup)
+    }
+}
+
 pub use contracts::metadata_visibility::MetadataVisibility;
 
 #[derive(Clone, Debug)]
@@ -399,6 +412,16 @@ pub trait MetaStore: Send + Sync {
                 })
             })
             .collect()
+    }
+
+    /// Resolve namespace and file ownership for a group. A distributed store
+    /// reads both from the same quorum-confirmed state machine view.
+    fn resolve_shared_stat_misses(
+        &self,
+        paths: &[&str],
+    ) -> Result<Vec<SharedStatLookup>, MetaStoreError> {
+        self.resolve_stat_misses(paths)
+            .map(|rows| rows.into_iter().map(SharedStatLookup::Namespace).collect())
     }
 
     /// Batch delete: remove metadata for multiple paths.

@@ -855,14 +855,15 @@ impl NexusVfsService for VfsServiceImpl {
 
     async fn stat(&self, req: Request<StatRequest>) -> Result<Response<StatResponse>, Status> {
         let peer_probe = req.metadata().contains_key(PEER_STAT);
-        let (mut ctx, req) = match self.authenticate(req).await {
+        let mut ctx = match self.request_context(&req).await {
             Ok(v) => v,
             Err(s) => return Ok(Response::new(error_stat(s))),
         };
-        if !req.zone_id.is_empty() {
-            ctx.zone_id = req.zone_id;
+        let body = req.get_ref();
+        if !body.zone_id.is_empty() {
+            ctx.zone_id.clone_from(&body.zone_id);
         }
-        if let Err(status) = self.authorize_path(&req.path, Permission::Read, &ctx) {
+        if let Err(status) = self.authorize_path(&body.path, Permission::Read, &ctx) {
             return Ok(Response::new(error_stat(status)));
         }
         let observation = if peer_probe {
@@ -871,9 +872,21 @@ impl NexusVfsService for VfsServiceImpl {
                     "peer Stat requires a node identity",
                 ));
             }
-            self.kernel.stat_for_peer(&req.path, &ctx.zone_id)
+            self.kernel
+                .stat_for_peer(&body.path, &ctx.zone_id)
+                .map(stat_response)
+        } else if self.peer_mounts.get().is_some() {
+            self.shared_stats(&req, std::slice::from_ref(&body.path), &ctx)
+                .await
+                .and_then(|mut stats| {
+                    stats
+                        .pop()
+                        .ok_or_else(|| KernelError::IOError("missing Stat response".into()))
+                })
         } else {
-            self.kernel.try_stat(&req.path, &ctx.zone_id)
+            self.kernel
+                .try_stat(&body.path, &ctx.zone_id)
+                .map(stat_response)
         };
         let stat = match observation {
             Ok(stat) => stat,
@@ -888,7 +901,7 @@ impl NexusVfsService for VfsServiceImpl {
                 }));
             }
         };
-        Ok(Response::new(stat_response(stat)))
+        Ok(Response::new(stat))
     }
 
     async fn inspect_target(
@@ -1680,48 +1693,45 @@ impl NexusVfsService for VfsServiceImpl {
         &self,
         req: Request<BatchStatRequest>,
     ) -> Result<Response<BatchStatResponse>, Status> {
-        let (mut ctx, req) = match self.authenticate(req).await {
-            Ok(v) => v,
-            Err(s) => return Err(s),
-        };
-        if !req.zone_id.is_empty() {
-            ctx.zone_id = req.zone_id;
+        let mut ctx = self.request_context(&req).await?;
+        let body = req.get_ref();
+        if !body.zone_id.is_empty() {
+            ctx.zone_id.clone_from(&body.zone_id);
         }
-        // BatchStat has no per-item error field. Refuse the whole request before
-        // reading metadata if any path is unauthorized.
-        for path in &req.paths {
+        for path in &body.paths {
             self.authorize_path(path, Permission::Read, &ctx)?;
         }
-
-        let results = self
-            .kernel
-            .try_stat_batch(&req.paths, &ctx.zone_id)
-            .map_err(stat_status)?;
-        let mapped: Vec<BatchStatItem> = results
+        let results = if self.peer_mounts.get().is_some() {
+            self.shared_stats(&req, &body.paths, &ctx)
+                .await
+                .map_err(stat_status)?
+        } else {
+            self.kernel
+                .try_stat_batch(&body.paths, &ctx.zone_id)
+                .map_err(stat_status)?
+                .into_iter()
+                .map(stat_response)
+                .collect()
+        };
+        let mapped = results
             .into_iter()
-            .map(|opt| match opt {
-                Some(s) => BatchStatItem {
-                    found: true,
-                    path: s.path,
-                    size: s.size as i64,
-                    content_id: s.content_id.unwrap_or_default(),
-                    mime_type: s.mime_type,
-                    is_directory: s.is_directory,
-                    entry_type: s.entry_type as i32,
-                    mode: s.mode,
-                    version: s.version,
-                    gen: s.gen,
-                    zone_id: s.zone_id.unwrap_or_default(),
-                    created_at_ms: s.created_at_ms,
-                    modified_at_ms: s.modified_at_ms,
-                    last_writer_address: s.last_writer_address.unwrap_or_default(),
-                    link_target: s.link_target.unwrap_or_default(),
-                    owner_id: s.owner_id.unwrap_or_default(),
-                },
-                None => BatchStatItem {
-                    found: false,
-                    ..Default::default()
-                },
+            .map(|s| BatchStatItem {
+                found: s.found,
+                path: s.path,
+                size: s.size,
+                content_id: s.content_id,
+                mime_type: s.mime_type,
+                is_directory: s.is_directory,
+                entry_type: s.entry_type,
+                mode: s.mode,
+                version: s.version,
+                gen: s.gen,
+                zone_id: s.zone_id,
+                created_at_ms: s.created_at_ms,
+                modified_at_ms: s.modified_at_ms,
+                last_writer_address: s.last_writer_address,
+                link_target: s.link_target,
+                owner_id: s.owner_id,
             })
             .collect();
         Ok(Response::new(BatchStatResponse { results: mapped }))
@@ -1994,7 +2004,7 @@ fn vfs_routes<T: NexusVfsService>(svc: T, max_message_bytes: usize) -> tonic::se
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
-fn stat_response(stat: Option<kernel::kernel::StatResult>) -> StatResponse {
+pub(crate) fn stat_response(stat: Option<kernel::kernel::StatResult>) -> StatResponse {
     match stat {
         Some(s) => StatResponse {
             found: true,

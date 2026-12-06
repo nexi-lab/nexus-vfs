@@ -684,6 +684,44 @@ pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Result<Vec<u8>, Meta
     Ok(proto.encode_to_vec())
 }
 
+impl ZoneMetaStore {
+    fn resolve_stats<T: From<kernel::abc::meta_store::StatLookup> + Send>(
+        &self,
+        paths: &[&str],
+        missing: impl Fn(&ZoneConsensus<FullStateMachine>, &FullStateMachine, &str) -> crate::raft::Result<T>
+            + Send
+            + Sync,
+    ) -> Result<Vec<T>, MetaStoreError> {
+        use kernel::abc::meta_store::StatLookup;
+        let keys: Vec<_> = paths.iter().map(|path| self.to_zone_key(path)).collect();
+        let node = self.node()?;
+        let read = node.read_linearizable(|state| {
+            keys.iter()
+                .map(|key| {
+                    let storage_error =
+                        |e: crate::raft::RaftError| MetaStoreError::IOError(e.to_string());
+                    if let Some(bytes) = state.get_metadata(key).map_err(storage_error)? {
+                        return self
+                            .decode_metadata(&bytes)
+                            .map(Box::new)
+                            .map(StatLookup::Entry)
+                            .map(T::from);
+                    }
+                    if state.has_metadata_children(key).map_err(storage_error)? {
+                        return Ok(T::from(StatLookup::Directory));
+                    }
+                    missing(&node, state, key).map_err(storage_error)
+                })
+                .collect()
+        });
+        bridge_block_on(&self.runtime, async {
+            tokio::time::timeout(crate::raft::REPLICA_READ_BUDGET, read).await
+        })
+        .map_err(|_| read_barrier_timeout("zone Stat read barrier timed out"))?
+        .map_err(|e| MetaStoreError::Unavailable(format!("zone Stat read barrier: {e}")))?
+    }
+}
+
 impl MetaStore for ZoneMetaStore {
     fn native_read_sources(
         &self,
@@ -843,35 +881,32 @@ impl MetaStore for ZoneMetaStore {
         &self,
         paths: &[&str],
     ) -> Result<Vec<kernel::abc::meta_store::StatLookup>, MetaStoreError> {
-        use kernel::abc::meta_store::StatLookup;
-        let keys: Vec<_> = paths.iter().map(|path| self.to_zone_key(path)).collect();
-        let node = self.node()?;
-        let read = node.read_linearizable(|state| {
-            keys.iter()
-                .map(|key| {
-                    let storage_error =
-                        |e: crate::raft::RaftError| MetaStoreError::IOError(e.to_string());
-                    if let Some(bytes) = state.get_metadata(key).map_err(storage_error)? {
-                        return self
-                            .decode_metadata(&bytes)
-                            .map(Box::new)
-                            .map(StatLookup::Entry);
-                    }
-                    Ok(
-                        if state.has_metadata_children(key).map_err(storage_error)? {
-                            StatLookup::Directory
-                        } else {
-                            StatLookup::Missing
-                        },
-                    )
-                })
-                .collect()
-        });
-        bridge_block_on(&self.runtime, async {
-            tokio::time::timeout(crate::raft::REPLICA_READ_BUDGET, read).await
+        self.resolve_stats(paths, |_, _, _| {
+            Ok(kernel::abc::meta_store::StatLookup::Missing)
         })
-        .map_err(|_| read_barrier_timeout("zone Stat read barrier timed out"))?
-        .map_err(|e| MetaStoreError::Unavailable(format!("zone Stat read barrier: {e}")))?
+    }
+
+    fn resolve_shared_stat_misses(
+        &self,
+        paths: &[&str],
+    ) -> Result<Vec<kernel::abc::meta_store::SharedStatLookup>, MetaStoreError> {
+        use kernel::abc::meta_store::{
+            NativeLookup, NativeReadSources, SharedStatLookup, StatLookup,
+        };
+        self.resolve_stats(paths, |node, state, key| {
+            if node.file_reader_prepared() {
+                if let Some(selected) =
+                    node.applied_native_sources_covering(state, key, NativeLookup::File)?
+                {
+                    return Ok(SharedStatLookup::Native(NativeReadSources {
+                        local_member: node.config().id,
+                        zone_path: key.into(),
+                        selected,
+                    }));
+                }
+            }
+            Ok(SharedStatLookup::Namespace(StatLookup::Missing))
+        })
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<KernelFileMetadata>, MetaStoreError> {
