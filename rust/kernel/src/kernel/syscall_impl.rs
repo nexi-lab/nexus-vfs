@@ -201,6 +201,38 @@ fn slice_read_result(
     Ok(result)
 }
 
+mod shared_read;
+pub use shared_read::PreparedRead;
+
+type SelectNative<'a, T> = &'a dyn Fn(&str, String, crate::abc::meta_store::NativeReadSources) -> T;
+
+#[derive(Clone, Copy)]
+struct ReadCursor {
+    hops: u8,
+    timeout_ms: u64,
+    range: contracts::FileRange,
+    batch: bool,
+}
+
+impl ReadCursor {
+    fn follow(self, path: &str) -> Result<Self, KernelError> {
+        let hops = self.hops.checked_sub(1).ok_or_else(|| {
+            KernelError::PermissionDenied(format!("DT_LINK chain rejected (ELOOP) at {path}"))
+        })?;
+        Ok(Self { hops, ..self })
+    }
+}
+
+fn finish_read_range(
+    result: SysReadResult,
+    range: contracts::FileRange,
+) -> Result<SysReadResult, KernelError> {
+    if matches!(result.entry_type, DT_PIPE | DT_STREAM) {
+        return Ok(result);
+    }
+    slice_read_result(Ok(result), range)
+}
+
 impl Kernel {
     /// Unified sys_read — accepts single or batch requests.
     ///
@@ -219,7 +251,7 @@ impl Kernel {
             let req = &reqs[0];
             return vec![self.read_one(&req.path, ctx, req.timeout_ms, req.range())];
         }
-        self.sys_read_batch_impl(reqs, ctx)
+        self.sys_read_batch_impl(reqs, ctx, None)
     }
 
     pub(super) fn read_one(
@@ -229,11 +261,17 @@ impl Kernel {
         timeout_ms: u64,
         range: contracts::FileRange,
     ) -> Result<SysReadResult, KernelError> {
-        let result = self.sys_read_single(path, ctx, 1, timeout_ms, range.offset)?;
-        if matches!(result.entry_type, DT_PIPE | DT_STREAM) {
-            return Ok(result);
-        }
-        slice_read_result(Ok(result), range)
+        self.read_path(
+            path,
+            ctx,
+            ReadCursor {
+                hops: 1,
+                timeout_ms,
+                range,
+                batch: false,
+            },
+            None,
+        )
     }
 
     /// Full single-read with auth + hooks + DT_LINK follow.
@@ -245,6 +283,29 @@ impl Kernel {
         timeout_ms: u64,
         offset: u64,
     ) -> Result<SysReadResult, KernelError> {
+        self.read_path(
+            path,
+            ctx,
+            ReadCursor {
+                hops: max_link_hops,
+                timeout_ms,
+                range: contracts::FileRange {
+                    offset,
+                    length: None,
+                },
+                batch: false,
+            },
+            None,
+        )
+    }
+
+    fn read_path<T: From<SysReadResult>>(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        cursor: ReadCursor,
+        native: Option<SelectNative<'_, T>>,
+    ) -> Result<T, KernelError> {
         let not_found = || KernelError::FileNotFound(path.to_string());
 
         // 1. Validate
@@ -263,25 +324,13 @@ impl Kernel {
         // not exist yet. Re-enter the gated syscall with the SAME identity so
         // both the caller's spelling and the target get permission/hooks.
         if let Some(target) = self.directory_link_target(path, &ctx.zone_id)? {
-            if max_link_hops == 0 {
-                return Err(KernelError::PermissionDenied(format!(
-                    "DT_LINK chain rejected (ELOOP) at {path}"
-                )));
-            }
-            return self.sys_read_single(&target, ctx, max_link_hops - 1, timeout_ms, offset);
+            return self.read_path(&target, ctx, cursor.follow(path)?, native);
         }
 
         let route = route?;
         self.check_unscoped_content_io(path, &route)?;
         let view = open_read_view(&route)?;
-        self.sys_read_from_route(
-            path,
-            ctx,
-            max_link_hops,
-            timeout_ms,
-            offset,
-            &ReadMount { route, view },
-        )
+        self.sys_read_from_route(path, ctx, cursor, &ReadMount { route, view }, native)
     }
 
     /// Capture the namespace and disk used for both the permission check and I/O.
@@ -316,7 +365,18 @@ impl Kernel {
         if let Some(target) = self.directory_link_target(path, &ctx.zone_id)? {
             return self.sys_read_single(&target, ctx, 0, 5000, 0);
         }
-        self.sys_read_from_route(path, ctx, 1, 5000, 0, mount)
+        self.sys_read_from_route(
+            path,
+            ctx,
+            ReadCursor {
+                hops: 1,
+                timeout_ms: 5000,
+                range: contracts::FileRange::WHOLE,
+                batch: true,
+            },
+            mount,
+            None,
+        )
     }
 
     /// Gated DT_STREAM offset read (blocking when `timeout_ms > 0`).
@@ -366,26 +426,78 @@ impl Kernel {
     }
 
     /// Read using one captured metadata/backend pair, including policy checks.
-    fn sys_read_from_route(
+    fn sys_read_from_route<T: From<SysReadResult>>(
         &self,
         path: &str,
         ctx: &OperationContext,
-        max_link_hops: u8,
-        timeout_ms: u64,
-        offset: u64,
+        cursor: ReadCursor,
         mount: &ReadMount,
+        native: Option<SelectNative<'_, T>>,
+    ) -> Result<T, KernelError> {
+        use crate::abc::meta_store::{SharedStatLookup, StatLookup};
+
+        let route = &mount.route;
+        self.check_unscoped_content_io(path, route)?;
+        let mut entry = mount.metadata(path)?;
+        if entry.is_none() && mount.view.is_none() {
+            if let (Some(select), Some(store)) = (native, route.metastore.as_deref()) {
+                let lookup = store
+                    .resolve_shared_stat_misses(&[path])
+                    .map_err(|err| KernelError::from_metastore(&err, err.to_string()))?;
+                match super::stat::one_lookup(lookup)? {
+                    SharedStatLookup::Native(sources) => {
+                        self.check_metadata_permission_at(
+                            path,
+                            Some(route),
+                            Permission::Read,
+                            ctx,
+                        )?;
+                        return Ok(select(path, route.zone_id.clone(), sources));
+                    }
+                    SharedStatLookup::Namespace(StatLookup::Entry(row)) => entry = Some(*row),
+                    SharedStatLookup::Namespace(StatLookup::Directory) => {
+                        return Err(KernelError::InvalidPath(format!(
+                            "cannot read directory {path}"
+                        )));
+                    }
+                    SharedStatLookup::Namespace(StatLookup::Missing) => {}
+                }
+            }
+        }
+        if let Some(target) = entry
+            .as_ref()
+            .map(|row| Self::dt_link_target(path, row))
+            .transpose()?
+            .flatten()
+        {
+            return self.read_path(target, ctx, cursor.follow(path)?, native);
+        }
+        if cursor.batch
+            && entry
+                .as_ref()
+                .is_some_and(|row| matches!(row.entry_type, DT_PIPE | DT_STREAM))
+        {
+            return Err(KernelError::IOError(format!(
+                "batch read does not support pipes/streams: {path}"
+            )));
+        }
+        let read = self.read_file_contents(path, ctx, cursor, mount, entry)?;
+        finish_read_range(read, cursor.range).map(T::from)
+    }
+
+    fn read_file_contents(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        cursor: ReadCursor,
+        mount: &ReadMount,
+        entry: Option<FileMetadata>,
     ) -> Result<SysReadResult, KernelError> {
+        let timeout_ms = cursor.timeout_ms;
+        let offset = cursor.range.offset;
         let route = &mount.route;
         let not_found = || KernelError::FileNotFound(path.to_string());
-        self.check_unscoped_content_io(path, route)?;
-
-        // 3. MetaStore lookup. The metastore impl serves cache hits from
-        // its own internal `DashMap` projection (see
-        // `LocalMetaStore.cache` / `RemoteMetaStore.cache` /
-        // `ZoneMetaStore.cache`), so this is the same hot-path cost as
-        // the legacy `dcache.get_entry` lookup — relocated inside
-        // `MetaStore::get` instead of a kernel-global side cache.
-        let entry: FileMetadata = match mount.metadata(path)? {
+        let entry = match entry {
             Some(meta) => meta,
             None => {
                 // A CAS file's content address comes from its metadata. The
@@ -425,32 +537,9 @@ impl Kernel {
                         stream_next_offset: None,
                     });
                 }
-                // Local backend miss on a metastore-miss path → the entry
-                // does not exist here.  No peer fan-out: under the
-                // ObserverBackend contract the metastore is authoritative
-                // for cross-node existence (each backed node eagerly
-                // syncs its own contents into it), so a genuine miss is a
-                // genuine miss.  Deterministic routing to a known writer
-                // still happens on the metastore-HIT path via
-                // `try_remote_fetch(last_writer_address)` — this branch is
-                // only reached when no row exists at all.
                 return Err(not_found());
             }
         };
-
-        // 3a. DT_LINK transparent follow
-        // (KERNEL-ARCHITECTURE.html "DT_LINK — Path-Internal Symlink").
-        // DT_LINK target requires its own §13 permission gate +
-        // §11 native PRE-read hook. Always enters via `sys_read_single`
-        // so auth fires on the target path.
-        if let Some(target) = Self::dt_link_target(path, &entry)? {
-            if max_link_hops == 0 {
-                return Err(KernelError::PermissionDenied(format!(
-                    "DT_LINK chain rejected (ELOOP) at {path}"
-                )));
-            }
-            return self.sys_read_single(target, ctx, max_link_hops - 1, timeout_ms, offset);
-        }
 
         // DT_PIPE — Rust IPC registry: nowait pop, then optional blocking wait.
         if entry.entry_type == DT_PIPE {
@@ -3380,14 +3469,14 @@ impl Kernel {
     ///
     /// Called by `sys_read` when `reqs.len() > 1`. Uses
     /// `read_batch_max_aggregate_bytes` from kernel config as the DoS cap.
-    fn sys_read_batch_impl(
+    fn sys_read_batch_impl<T: From<SysReadResult>>(
         &self,
         reqs: &[crate::kernel::ReadRequest],
         ctx: &OperationContext,
-    ) -> Vec<Result<SysReadResult, KernelError>> {
+        native: Option<SelectNative<'_, T>>,
+    ) -> Vec<Result<T, KernelError>> {
         let n = reqs.len();
-        let mut results: Vec<Option<Result<SysReadResult, KernelError>>> =
-            (0..n).map(|_| None).collect();
+        let mut results: Vec<Option<Result<T, KernelError>>> = (0..n).map(|_| None).collect();
         let mut resolved: Vec<Option<ResolvedRead>> = (0..n).map(|_| None).collect();
 
         let mut views = BatchFileViews::default();
@@ -3396,6 +3485,10 @@ impl Kernel {
             // 1. Path validation
             if let Err(e) = validate_path_fast(&req.path) {
                 results[i] = Some(Err(e));
+                continue;
+            }
+            if self.trie.lookup(&req.path).is_some() {
+                results[i] = Some(Err(KernelError::FileNotFound(req.path.clone())));
                 continue;
             }
             let lookup = self.read_route(&req.path, ctx);
@@ -3459,12 +3552,17 @@ impl Kernel {
                             gen: m.gen,
                             entry_type: m.entry_type,
                             stream_next_offset: None,
-                        }));
+                        }
+                        .into()));
                         continue;
                     }
                 }
             }
             resolved[i] = Some(ResolvedRead { mount, entry });
+        }
+
+        if let Some(select) = native {
+            self.prepare_registered_batch_misses(reqs, ctx, &mut resolved, &mut results, select);
         }
 
         // Aggregate-bytes cap from kernel config.
@@ -3664,7 +3762,7 @@ impl Kernel {
             .collect();
 
         for (i, r) in scattered {
-            results[i] = Some(r);
+            results[i] = Some(r.map(T::from));
         }
 
         results.into_iter().map(|o| o.unwrap()).collect()

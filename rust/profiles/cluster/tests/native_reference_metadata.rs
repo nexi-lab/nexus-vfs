@@ -5,6 +5,7 @@ use common::{free_port_pair, Daemon, Vfs, LOG_FILTER};
 use kernel::kernel::vfs_proto::{
     nexus_vfs_service_client::NexusVfsServiceClient, ReaddirRequest, ReaddirResponse, StatRequest,
 };
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use std::path::{Path, PathBuf};
@@ -29,10 +30,15 @@ struct DiskHost {
     root: tempfile::TempDir,
     disk: PathBuf,
     port: u16,
+    ip: IpAddr,
 }
 
 impl DiskHost {
     fn new() -> Self {
+        Self::on(Ipv4Addr::LOCALHOST.into())
+    }
+
+    fn on(ip: IpAddr) -> Self {
         let root = tempfile::tempdir().unwrap();
         let disk = root.path().join("disk");
         std::fs::create_dir(&disk).unwrap();
@@ -41,6 +47,7 @@ impl DiskHost {
             root,
             disk,
             port: free_port_pair(),
+            ip,
         }
     }
 
@@ -95,33 +102,50 @@ impl DiskHost {
     fn start(&self, founder: Option<&str>, settings: &[(&str, &str)]) -> Daemon {
         start_host(
             self.root.path(),
-            self.port,
+            self.address(),
             Some(&self.disk),
             founder,
             settings,
         )
     }
 
-    fn endpoint(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+    fn address(&self) -> SocketAddr {
+        SocketAddr::new(self.ip, self.port)
     }
+
+    fn endpoint(&self) -> String {
+        format!("http://{}", self.address())
+    }
+}
+
+fn with_host_env<T>(
+    root: &Path,
+    address: SocketAddr,
+    action: impl FnOnce(&[(&str, &str)]) -> T,
+) -> T {
+    let data = root.join("data");
+    let identity = root.join("identity");
+    let address = address.to_string();
+    action(&[
+        ("NEXUS_DATA_DIR", data.to_str().unwrap()),
+        ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
+        ("NEXUS_BIND_ADDR", &address),
+        ("NEXUS_ADVERTISE_ADDR", &address),
+    ])
 }
 
 fn start_host(
     root: &Path,
-    port: u16,
+    addr: SocketAddr,
     disk: Option<&Path>,
     founder: Option<&str>,
     settings: &[(&str, &str)],
 ) -> Daemon {
-    let data = root.join("data");
-    let identity = root.join("identity");
     let plugins = root.join("plugins");
     let trust = root.join("trust");
-    let addr = format!("127.0.0.1:{port}");
     let connector;
     let binary = std::env::var("NEXUS_TEST_DAEMON").unwrap_or_else(|_| common::bin().to_owned());
-    let mut args = vec!["--bind-addr", &addr];
+    let mut args = Vec::new();
     if let Some(disk) = disk {
         connector = format!(
             "local-connector:library:/agents/files:{}",
@@ -134,17 +158,7 @@ fn start_host(
             &connector,
         ]);
     }
-    let mut env = vec![
-        ("NEXUS_DATA_DIR", data.to_str().unwrap()),
-        ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
-        ("NEXUS_ADVERTISE_ADDR", &addr),
-        ("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()),
-        ("RUST_LOG", LOG_FILTER),
-    ];
-    env.extend_from_slice(settings);
-    if let Some(peer) = founder {
-        env.push(("NEXUS_PEERS", peer));
-    } else {
+    if founder.is_none() {
         args.extend([
             "--cluster-init",
             "library",
@@ -152,7 +166,18 @@ fn start_host(
             "/shared=library",
         ]);
     }
-    Daemon::spawn_binary(&binary, &args, &env)
+    with_host_env(root, addr, |base| {
+        let mut env = base.to_vec();
+        env.extend([
+            ("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()),
+            ("RUST_LOG", LOG_FILTER),
+        ]);
+        env.extend_from_slice(settings);
+        if let Some(peer) = founder {
+            env.push(("NEXUS_PEERS", peer));
+        }
+        Daemon::spawn_binary(&binary, &args, &env)
+    })
 }
 
 #[path = "native_reference_metadata/remote_directory.rs"]
@@ -161,6 +186,14 @@ mod remote_directory;
 #[cfg(feature = "http-api")]
 #[path = "native_reference_metadata/authorized_reader.rs"]
 mod authorized_reader;
+
+#[cfg(feature = "http-api")]
+#[path = "native_reference_metadata/range_timing.rs"]
+mod range_timing;
+
+#[cfg(feature = "http-api")]
+#[path = "native_reference_metadata/two_hosts.rs"]
+mod two_hosts;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a Nexus checkout or a built local connector"]

@@ -116,6 +116,7 @@ pub use readdir::{NativeDirectoryObservation, PeerDirectory, SelectedDirectory};
 mod rename_drain;
 mod stat;
 pub use stat::PreparedStat;
+pub use syscall_impl::PreparedRead;
 pub mod syscall;
 pub mod syscall_async;
 mod syscall_impl;

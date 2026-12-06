@@ -702,27 +702,30 @@ impl NexusVfsService for VfsServiceImpl {
     }
 
     async fn read(&self, req: Request<ReadRequest>) -> Result<Response<ReadResponse>, Status> {
-        let (ctx, req) = match self.authenticate(req).await {
-            Ok(v) => v,
+        let ctx = match self.request_context(&req).await {
+            Ok(ctx) => ctx,
             Err(s) => return Ok(Response::new(error_read(s))),
         };
-        // No federation guard: KernelSyscall::sys_read consults ctx.zone_perms via
-        // the permission gate (kernel::dispatch.rs:101). The same SSOT runs
-        // whether the call entered via typed Read or generic Call.
-        //
-        // Honor the kernel's read-timeout contract: `timeout_ms == 0` is
-        // O_NONBLOCK (return immediately; empty pipe yields b""), non-zero
-        // blocks DT_PIPE/DT_STREAM reads up to N ms. Regular-file reads
-        // ignore this — the VFS read lock uses `vfs_lock_timeout_ms()`.
-        let timeout_ms = req.timeout_ms;
-        // Offload: DT_PIPE/DT_STREAM reads block up to timeout_ms
-        let kernel = self.kernel.clone();
-        let path = req.path;
-        let offset = req.offset;
-        let read_res = run_blocking(move || {
-            KernelSyscall::sys_read(&*kernel, &path, &ctx, timeout_ms, offset)
-        })
-        .await?;
+        let body = req.get_ref();
+        let (timeout_ms, offset) = (body.timeout_ms, body.offset);
+        let read_res = if self.peer_mounts.get().is_some() {
+            self.shared_file_read(
+                &req,
+                &body.path,
+                &ctx,
+                timeout_ms,
+                contracts::FileRange {
+                    offset,
+                    length: None,
+                },
+            )
+            .await
+        } else {
+            let kernel = self.kernel.clone();
+            let path = req.into_inner().path;
+            run_blocking(move || KernelSyscall::sys_read(&*kernel, &path, &ctx, timeout_ms, offset))
+                .await?
+        };
         match read_res {
             Ok(result) => {
                 let bytes = result.data.unwrap_or_default();
@@ -1630,16 +1633,9 @@ impl NexusVfsService for VfsServiceImpl {
         &self,
         req: Request<BatchReadRequest>,
     ) -> Result<Response<BatchReadResponse>, Status> {
-        let (ctx, req) = match self.authenticate(req).await {
-            Ok(v) => v,
-            Err(s) => return Err(s),
-        };
-        // No federation guard: read_batch composes per-item sys_read on the
-        // KernelConvenience SSOT, which honors ctx.zone_perms in the
-        // permission gate (kernel::dispatch.rs:101).
-
-        let rust_reqs: Vec<kernel::kernel::ReadRequest> = req
-            .items
+        let ctx = self.request_context(&req).await?;
+        let mut req = req;
+        let rust_reqs: Vec<_> = std::mem::take(&mut req.get_mut().items)
             .into_iter()
             .map(|it| kernel::kernel::ReadRequest {
                 path: it.path,
@@ -1648,10 +1644,12 @@ impl NexusVfsService for VfsServiceImpl {
                 timeout_ms: 5000,
             })
             .collect();
-
-        // Offload: batch read may block on DT_PIPE/DT_STREAM items
-        let kernel = self.kernel.clone();
-        let results = run_blocking(move || kernel.sys_read(&rust_reqs, &ctx)).await?;
+        let results = if self.peer_mounts.get().is_some() {
+            self.shared_batch_reads(&req, rust_reqs, &ctx).await?
+        } else {
+            let kernel = self.kernel.clone();
+            run_blocking(move || kernel.sys_read(&rust_reqs, &ctx)).await?
+        };
 
         let max_agg = self.kernel.read_batch_max_aggregate_bytes();
         let mut total = 0usize;
