@@ -102,6 +102,13 @@ fn check_root(backend: &dyn ObjectStore) -> Result<(), StorageError> {
     }
 }
 
+fn root_failure(path: &str, cause: StorageError) -> KernelError {
+    failure(
+        &format!("at {path} could not reach the mounted directory root"),
+        cause,
+    )
+}
+
 pub(super) fn missing<T>(
     source: Option<&dyn ObjectStore>,
     path: &str,
@@ -109,7 +116,7 @@ pub(super) fn missing<T>(
     if let Some(source) = source {
         match check_root(source) {
             Ok(()) | Err(StorageError::NotSupported(_)) => {}
-            Err(e) => return Err(failure(path, e)),
+            Err(e) => return Err(root_failure(path, e)),
         }
     }
     Ok(None)
@@ -144,7 +151,7 @@ pub(super) fn children(
         }
         Err(e) => return Err(failure(path, e)),
     };
-    check_root(backend).map_err(|e| failure(path, e))?;
+    check_root(backend).map_err(|e| root_failure(path, e))?;
     if child_kind == ErrorKind::NotFound {
         Ok(Vec::new())
     } else {

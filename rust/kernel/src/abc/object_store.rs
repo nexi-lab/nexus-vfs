@@ -357,7 +357,8 @@ pub trait ObjectStore: Send + Sync {
         None
     }
 
-    /// Whether directory entries backed by path references have live attributes.
+    /// Whether this store supplies live file attributes for path references
+    /// through `reference_metadata` or basic `stat`.
     fn supports_reference_metadata(&self) -> bool {
         self.resolve_physical_path("").is_some()
     }
@@ -366,8 +367,8 @@ pub trait ObjectStore: Send + Sync {
     ///
     /// The default observes the path used by the descriptor cache. Filesystem
     /// drivers can supply the observation through their own mount. Other
-    /// backends return `None` and retain their metastore semantics. `Some(Err(NotFound))` means an externally deleted
-    /// reference, which must not be presented as a live regular file.
+    /// backends return `None`. A failed path lookup establishes absence only
+    /// when the mounted filesystem can still reach its root.
     fn reference_metadata(&self, path: &str) -> Option<io::Result<ReferenceMetadata>> {
         self.resolve_physical_path(path)
             .map(|physical| std::fs::metadata(physical).map(ReferenceMetadata::from))
