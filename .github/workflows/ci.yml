@@ -92,7 +92,7 @@ jobs:
         run: cargo --config .github/ci/functional-tests.toml test --locked -p backends --no-default-features --features driver-cas-local,driver-path-local,driver-local-connector --lib storage::cas_local::tests::manifest_shaped_content_keeps_its_logical_size_after_partial_writes
       - name: "Mounted file publication, migration and majority recovery"
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_publication
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_publication --test three_voter_survives_founder_loss
       - name: "File format admission with a running rc.21 voter or learner"
         if: runner.os == 'Linux'
         env:
