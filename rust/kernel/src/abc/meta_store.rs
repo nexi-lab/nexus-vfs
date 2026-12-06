@@ -193,6 +193,10 @@ impl NativeMountLifetime {
         }
     }
 
+    pub fn is_retired(&self) -> bool {
+        *self.retired.read()
+    }
+
     pub(crate) fn retire(&self) {
         *self.retired.write() = true;
     }
@@ -201,6 +205,15 @@ impl NativeMountLifetime {
         let retired = self.retired.read();
         (!*retired).then_some(retired)
     }
+}
+
+/// One installation's conditional registration, retried with the same identity.
+pub trait NativeMountRegistration: Send + Sync {
+    /// Return the committed revision, or None while source selection is unavailable.
+    fn confirm(
+        &self,
+        source: &NativeMountLifetime,
+    ) -> Result<Option<std::num::NonZeroU64>, MetaStoreError>;
 }
 
 /// Result of a `put_if_version` optimistic-concurrency check.
@@ -286,6 +299,14 @@ pub trait MetaStore: Send + Sync {
 
     /// Put metadata at a path (insert or update).
     fn put(&self, path: &str, metadata: FileMetadata) -> Result<(), MetaStoreError>;
+
+    /// Distributed stores register the installed root with its owning zone.
+    fn native_mount_registration(
+        self: std::sync::Arc<Self>,
+        _path: &str,
+    ) -> Option<Box<dyn NativeMountRegistration>> {
+        None
+    }
 
     /// Publish a discovery from its captured source only while it is admitted
     /// and the row is absent. Return the existing type if the row is occupied.

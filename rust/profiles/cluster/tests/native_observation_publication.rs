@@ -11,6 +11,10 @@ type ReadGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 enum PauseAt {
     Read,
+    Registration {
+        receipts: std::sync::mpsc::Sender<Option<std::num::NonZeroU64>>,
+        lose_first: bool,
+    },
     List(&'static str),
     Insert(std::sync::mpsc::Sender<MetadataInsert>),
 }
@@ -32,7 +36,18 @@ impl PausedStore {
     }
 }
 
+#[path = "native_observation_publication/registration.rs"]
+mod registration;
+
 impl MetaStore for PausedStore {
+    fn native_mount_registration(
+        self: Arc<Self>,
+        path: &str,
+    ) -> Option<Box<dyn kernel::abc::meta_store::NativeMountRegistration>> {
+        let inner = self.inner.clone().native_mount_registration(path)?;
+        Some(Box::new(registration::Controlled::new(self, inner)))
+    }
+
     fn get(&self, path: &str) -> StoreResult<Option<FileMetadata>> {
         let row = self.inner.get(path)?;
         if matches!(self.at, PauseAt::Read) && row.is_none() && path.ends_with("/ledger") {

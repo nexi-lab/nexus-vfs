@@ -195,14 +195,19 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
     let host = DiskHost::new();
     let data = host.root.path().join("data");
     {
-        let mut bootstrap = start_host(
-            host.root.path(),
-            host.port,
-            None,
-            None,
-            &[("NEXUS_NO_TLS", "true"), ("NEXUS_INSECURE_NO_AUTH", "true")],
+        let mut bootstrap = host.boot().await;
+        bootstrap
+            .wait_for_log("mounted driver plugin", BUDGET)
+            .await
+            .unwrap();
+    }
+    {
+        let db = RedbStore::open(data.join("library/sm")).unwrap();
+        let state = FullStateMachine::new(&db).unwrap();
+        assert!(
+            !state.file_format_enabled().unwrap(),
+            "opening a disk cannot activate a reader format"
         );
-        bootstrap.wait_ready(BUDGET).await.unwrap();
     }
     let member = u64::from_be_bytes(
         std::fs::read(data.join(".node_id"))
@@ -236,16 +241,31 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
     .unwrap();
     let root = "/agents/files";
     let path = format!("{root}/control");
-    let control = b"ordinary mounted write";
-    let mut revisions = Vec::new();
-    for boot in 0..2 {
+    let original = b"ordinary mounted write";
+    let replacement = b"replacement disk bytes";
+    let mut previous = None;
+    for boot in 0..3 {
+        if boot == 2 {
+            std::fs::rename(&host.disk, host.root.path().join("first-disk")).unwrap();
+            std::fs::create_dir(&host.disk).unwrap();
+            std::fs::write(host.disk.join("control"), replacement).unwrap();
+        }
+        let expected = if boot == 2 {
+            replacement.as_slice()
+        } else {
+            original.as_slice()
+        };
         {
-            let _server = host.boot().await;
+            let mut server = host.boot().await;
             let mut fs = Vfs::dial_ready(host.port, BUDGET).await;
             if boot == 0 {
-                fs.write_file(&path, control, "").await.unwrap();
+                fs.write_file(&path, original, "").await.unwrap();
             }
-            assert_eq!(fs.read_file(&path, "").await.unwrap(), control);
+            assert_eq!(fs.read_file(&path, "").await.unwrap(), expected);
+            server
+                .wait_for_log("native mount registration confirmed", BUDGET)
+                .await
+                .unwrap();
         }
         let db = RedbStore::open(data.join("library/sm")).unwrap();
         let state = FullStateMachine::new(&db).unwrap();
@@ -255,18 +275,42 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
             .expect("authored file in the library data zone");
         assert_eq!(
             FileMetadata::decode(row.as_slice()).unwrap().size,
-            control.len() as i64
+            original.len() as i64
         );
-        assert_eq!(std::fs::read(host.disk.join("control")).unwrap(), control);
+        assert_eq!(std::fs::read(host.disk.join("control")).unwrap(), expected);
         assert!(state.file_format_enabled().unwrap());
-        revisions.push(
-            state
-                .applied_native_sources(root)
-                .unwrap()
-                .get(&member)
-                .copied(),
+        let sources = state.applied_native_sources(root).unwrap();
+        assert_eq!(
+            sources.len(),
+            1,
+            "only the configured member exports this root"
         );
+        let revision = sources[&member];
+        assert!(
+            previous.is_none_or(|old| old < revision),
+            "boot {boot}: {previous:?} -> {revision}"
+        );
+        previous = Some(revision);
     }
-    assert!(revisions.iter().all(Option::is_some),
-        "prepared zone served the authored control on both boots; local installation revisions: {revisions:?}");
+    {
+        let mut diskless = start_host(
+            host.root.path(),
+            host.port,
+            None,
+            None,
+            &[("NEXUS_NO_TLS", "true"), ("NEXUS_INSECURE_NO_AUTH", "true")],
+        );
+        diskless.wait_ready(BUDGET).await.unwrap();
+    }
+    let db = RedbStore::open(data.join("library/sm")).unwrap();
+    let state = FullStateMachine::new(&db).unwrap();
+    assert_eq!(
+        state
+            .applied_native_sources(root)
+            .unwrap()
+            .get(&member)
+            .copied(),
+        previous,
+        "starting without the disk does not withdraw or replace an existing source"
+    );
 }

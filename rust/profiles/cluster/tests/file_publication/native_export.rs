@@ -414,3 +414,106 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     );
     members[leader].shutdown();
 }
+
+#[test]
+fn an_empty_native_mount_armed_without_quorum_registers_after_a_voter_returns() {
+    use kernel::kernel::convenience::MountOptions;
+    let zone = "native-quorum";
+    let databases: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (members, addresses, _) = start_voting_zone(zone, &databases);
+    let leader = enable_voting_file_format(&members, zone);
+    let source = (leader + 1) % members.len();
+    let mut members: Vec<_> = members.into_iter().map(Some).collect();
+    let local = members[source].take().unwrap();
+    let node = local.get_zone(zone).unwrap().consensus_node();
+    let runtime = local.runtime_handle();
+    let root = "/external";
+    assert!(runtime
+        .block_on(node.native_sources_at(root))
+        .unwrap()
+        .is_empty());
+    for peer in members.into_iter().flatten() {
+        peer.shutdown();
+    }
+
+    let kernel = Arc::new(Kernel::new());
+    let disk = tempfile::tempdir().unwrap();
+    let ctx = OperationContext::new("operator", "root", true, None, true);
+    kernel
+        .mount(
+            "/",
+            MountOptions::new(&ctx, "root").with_metastore(Arc::new(
+                kernel::meta_store::LocalMetaStore::in_memory().unwrap(),
+            )),
+        )
+        .unwrap();
+    kernel
+        .mount(
+            root,
+            MountOptions::new(&ctx, "path-local")
+                .with_backend(Arc::new(PathLocalBackend::new(disk.path(), false).unwrap()))
+                .with_metastore(Arc::new(ZoneMetaStore::new(
+                    node.clone(),
+                    runtime.clone(),
+                    "/".into(),
+                ))),
+        )
+        .unwrap();
+    let (armed, completed) = std::sync::mpsc::channel();
+    let observer = Arc::clone(&kernel);
+    let arming = std::thread::spawn(move || {
+        observer.arm_metadata_sync(root, "root");
+        armed.send(()).unwrap();
+    });
+    completed
+        .recv_timeout(Duration::from_secs(3))
+        .expect("local arm must not wait for a quorum");
+    arming.join().unwrap();
+    let unavailable = runtime.block_on(node.native_sources_at(root));
+    assert!(
+        matches!(
+            unavailable,
+            Err(nexus_raft::raft::RaftError::ReadBarrierTimeout)
+        ),
+        "{unavailable:?}"
+    );
+    assert!(runtime
+        .block_on(node.with_state_machine(|s| s.applied_native_sources(root)))
+        .unwrap()
+        .is_empty());
+
+    let peer = start(
+        41 + leader as u64,
+        databases[leader].path(),
+        &addresses[leader],
+        Some(member_tls_paths(databases[leader].path())),
+    );
+    let recovered = peer.get_zone(zone).unwrap().consensus_node();
+    let deadline = Instant::now() + DEADLINE;
+    let selected = loop {
+        if let Ok(sources) = peer
+            .runtime_handle()
+            .block_on(recovered.native_sources_at(root))
+        {
+            if !sources.is_empty() {
+                break sources;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "another voter did not see the installed source"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(
+        selected.keys().copied().collect::<Vec<_>>(),
+        [node.config().id]
+    );
+    assert_eq!(
+        runtime.block_on(node.native_sources_at(root)).unwrap(),
+        selected
+    );
+    drop(kernel);
+    peer.shutdown();
+    local.shutdown();
+}
