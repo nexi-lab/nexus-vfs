@@ -429,6 +429,11 @@ message ReaddirRequest {
   // path-sorted, so a limit takes the lexicographically-first N
   // deterministically. Maps to `ReaddirOpts::limit`.
   uint32 limit = 6;
+
+  // In a peer lookup, request a disk observation for this exact suffix of the
+  // selected export. An explicitly empty suffix selects its root. Older servers
+  // omit the observation. A caller must require it before using this as a source.
+  optional string native_relative_path = 7;
 }
 
 message ReaddirEntry {
@@ -438,14 +443,13 @@ message ReaddirEntry {
 
 // The local disk observed by a one-level peer listing. Receivers must compare
 // the installation and revision with the selected export for the authenticated
-// member, and the relative path with the requested subtree. Entries in the
+// member. The serving disk matched the request's relative path. Entries in the
 // response also include authorized names from VFS metadata. The observation
 // describes the directory itself. It does not identify the origin of each entry.
 message NativeDirectoryObservation {
   bytes installation = 1;  // 16-byte ID of the committed attachment
   uint64 revision = 2;
-  string relative_path = 3;  // empty at the selected export's root
-  bool present = 4;  // false only after the live disk confirmed a missing child
+  bool present = 3;  // false only after the live disk confirmed a missing child
 }
 
 message ReaddirResponse {

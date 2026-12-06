@@ -273,8 +273,7 @@ impl FederationClient {
             // The receiver enumerates one level locally. The caller merges the
             // result at its mount and owns recursive traversal.
             from_peer: true,
-            recursive: false,
-            limit: 0,
+            ..Default::default()
         });
         request.set_timeout(self.timeout);
         let resp = client

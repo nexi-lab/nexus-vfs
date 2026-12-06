@@ -958,23 +958,33 @@ impl NexusVfsService for VfsServiceImpl {
             ctx.zone_id = req.zone_id;
         }
         let zone_id = ctx.zone_id.as_str();
-        let scan = if req.from_peer {
-            // A peer probes this node's local namespace one level at a time.
+        let expected = req.native_relative_path.as_deref();
+        if expected.is_some() && !req.from_peer {
+            return Ok(Response::new(error_readdir(Status::invalid_argument(
+                "native directory observation requires a peer listing",
+            ))));
+        }
+        let scan = if let Some(relative) = expected {
             self.kernel
-                .peer_directory(&req.path, &ctx)
+                .peer_directory(&req.path, relative, &ctx)
                 .map(|scan| (scan.entries, scan.native))
         } else {
             if let Err(status) = self.authorize_path(&req.path, Permission::Read, &ctx) {
                 return Ok(Response::new(error_readdir(status)));
             }
-            let opts = kernel::kernel::syscall::ReaddirOpts {
-                recursive: req.recursive,
-                // Apply the cap after authorization so hidden names cannot fill a page.
-                limit: None,
-            };
-            self.kernel
-                .sys_readdir_checked(&req.path, zone_id, ctx.is_admin, opts)
-                .map(|entries| (entries, None))
+            if req.from_peer {
+                self.kernel
+                    .sys_readdir_peer_dispatch(&req.path, zone_id, ctx.is_admin)
+            } else {
+                let opts = kernel::kernel::syscall::ReaddirOpts {
+                    recursive: req.recursive,
+                    // Apply the cap after authorization so hidden names cannot fill a page.
+                    limit: None,
+                };
+                self.kernel
+                    .sys_readdir_checked(&req.path, zone_id, ctx.is_admin, opts)
+            }
+            .map(|entries| (entries, None))
         };
         let (entries, native) = match scan {
             Ok(entries) => entries,
@@ -989,7 +999,7 @@ impl NexusVfsService for VfsServiceImpl {
         };
         let mut mapped = Vec::new();
         for (name, dt) in entries {
-            if !req.from_peer {
+            if expected.is_none() {
                 match self.authorize_path(&name, Permission::Read, &ctx) {
                     Ok(()) => {}
                     Err(status) if status.code() == tonic::Code::PermissionDenied => continue,
@@ -1009,7 +1019,6 @@ impl NexusVfsService for VfsServiceImpl {
                 kernel::kernel::vfs_proto::NativeDirectoryObservation {
                     installation: dir.receipt.installation.to_vec(),
                     revision: dir.receipt.revision.get(),
-                    relative_path: dir.relative_path,
                     present: dir.present,
                 }
             }),

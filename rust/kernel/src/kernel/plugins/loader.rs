@@ -1939,6 +1939,28 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_driver_listing_without_stat_cannot_identify_a_native_directory() {
+        use crate::kernel::native_lookup::{children, DirectoryChildren};
+        unsafe extern "C" fn empty(
+            _: *mut std::os::raw::c_void,
+            _: *const std::ffi::c_char,
+            _: *mut *mut u8,
+            _: *mut usize,
+        ) -> i32 {
+            0
+        }
+        let mut store = build_stub_store_with_rmdir(None);
+        store.readdir_fn = empty;
+        assert!(matches!(
+            children(&store, "empty", "/books/empty", Some("")),
+            Ok(DirectoryChildren::Unsupported)
+        ));
+        assert!(
+            matches!(children(&store, "empty", "/books/empty", None), Ok(DirectoryChildren::Present(names)) if names.is_empty())
+        );
+    }
+
+    #[test]
     fn dylib_rmdir_passes_recursive_flag_through_to_driver() {
         // v5 ABI pin: when the driver exports nexus_driver_rmdir,
         // DylibObjectStore::rmdir(_, recursive=true) reaches the
