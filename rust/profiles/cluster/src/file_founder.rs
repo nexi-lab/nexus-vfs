@@ -15,8 +15,12 @@ pub(super) async fn run(common: &CommonArgs, zone: &str) -> Result<()> {
             && common.cluster_init_subtree.is_empty() && common.mount_drivers.is_empty() && !common.force,
         "init-file-zone creates one new data zone; specify serving topology when starting the daemon"
     );
-    let (node_id, publication) =
-        nexus_raft::raft::prepare_file_founder(&common.data_dir, zone).await?;
+    let (node_id, publication) = nexus_raft::raft::prepare_file_founder(
+        common.replicas(),
+        zone,
+        common.root_path.as_deref(),
+    )
+    .await?;
     println!(
         "{}",
         serde_json::json!({
