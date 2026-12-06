@@ -101,9 +101,11 @@ fn upgrade_member(voter: bool) {
             None
         };
         let old = rolling.start(&previous, "personal", TIMEOUT).await;
+        assert_previous_file_query_unsupported(&rolling).await;
         rolling.join(&leader_url, ZONE, true, TIMEOUT).await;
         let mut writer = client(&leader_url, &config).await;
         let mut reader = client(&peer_url, &config).await;
+        assert_eq!(writer.get_file_publication().await.unwrap(), None);
         write_marker(&mut writer, "before-upgrade").await;
         await_local_marker(&mut reader, "before-upgrade").await;
         let peers = RaftClientPool::with_config(config.clone());
@@ -218,6 +220,34 @@ fn reopen(
 }
 
 type RunningMember<'a> = (&'a Member, Arc<ZoneManager>);
+
+async fn assert_previous_file_query_unsupported(member: &Member) {
+    let config = ClientConfig {
+        tls: lib::transport_primitives::SharedTlsConfig::new(Some(member.tls.clone())),
+        ..Default::default()
+    };
+    let mut previous = RaftApiClient::connect(&member.endpoint(), config)
+        .await
+        .unwrap()
+        .with_zone_id("personal".into());
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let info = previous.get_cluster_info().await.unwrap();
+            assert_eq!(info.node_id, member.id);
+            if info.is_leader {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("released personal zone elects its sole voter");
+    let error = previous.get_file_publication().await.unwrap_err();
+    assert!(
+        matches!(error, TransportError::Rpc(ref reason) if reason.contains("Unknown query type")),
+        "{error}"
+    );
+}
 
 async fn assert_refuses_released_member(manager: &ZoneManager, old: &Member) {
     let node = manager.get_zone(ZONE).unwrap().consensus_node();
@@ -356,6 +386,11 @@ fn activate(manager: &ZoneManager, write_url: &str, read_url: &str, config: &Cli
             .unwrap()
             .unwrap());
         let mut writer = client(write_url, config).await;
+        assert_eq!(
+            writer.get_file_publication().await.unwrap(),
+            None,
+            "enabling the reader format alone must not select file bodies"
+        );
         let mut reader = client(read_url, config).await;
         write_marker(&mut writer, "after-activation").await;
         await_local_marker(&mut reader, "after-activation").await;

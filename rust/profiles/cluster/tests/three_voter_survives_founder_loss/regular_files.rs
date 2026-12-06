@@ -9,7 +9,7 @@ use nexus_raft::{
         file_publication_trials::{ImportManifest, Operation},
         Command, CommandResult,
     },
-    transport::{generate_zone_ca, ClientConfig},
+    transport::{generate_zone_ca, ClientConfig, RaftApiClient},
 };
 
 #[path = "../common/raft_member.rs"]
@@ -17,6 +17,42 @@ mod raft_member;
 use raft_member::Member;
 
 const FILE: &str = "/agents/ordinary-file";
+
+async fn control(member: &Member, config: &ClientConfig) -> RaftApiClient {
+    RaftApiClient::connect(&member.endpoint(), config.clone())
+        .await
+        .unwrap()
+        .with_zone_id(ZONE.into())
+}
+
+async fn check_default_query_on_follower(member: &Member) {
+    use nexus_raft::transport::proto::{
+        raft_query, zone_api_service_client::ZoneApiServiceClient, QueryRequest, RaftQuery,
+    };
+    let config = lib::transport_primitives::ClientConfig {
+        tls: Some(member.tls.clone()),
+        ..Default::default()
+    };
+    let channel = lib::transport_primitives::create_channel(&member.endpoint(), &config)
+        .await
+        .unwrap();
+    let reply = ZoneApiServiceClient::new(channel)
+        .query(QueryRequest {
+            zone_id: ZONE.into(),
+            query: Some(RaftQuery {
+                query: Some(raft_query::Query::GetFilePublication(Default::default())),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!reply.success && reply.result.is_none(), "{reply:?}");
+    assert!(
+        reply.leader_address.is_some(),
+        "follower must direct the query to the leader"
+    );
+}
 
 fn select_files(founder: &Member) {
     let manager = founder.open_manager();
@@ -106,7 +142,7 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     drop(a.start(&binary, ZONE, BUDGET).await);
     tokio::task::block_in_place(|| select_files(&a));
     let agent = a.mint_agent("file-reader");
-    let writer = a.start(&binary, ZONE, BUDGET).await;
+    let founder = a.start(&binary, ZONE, BUDGET).await;
     let left = b.discover(&binary, &a, BUDGET).await;
     let right = c.discover(&binary, &a, BUDGET).await;
     let all = [&a, &b, &c].map(Member::endpoint);
@@ -116,12 +152,25 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
         ..Default::default()
     };
     let original = await_endpoints(expected, all.to_vec(), config.clone()).await;
-    assert_eq!(original.leader, a.id);
-    let pair = vec![b.endpoint(), c.endpoint()];
+    let mut live = [(&a, founder), (&b, left), (&c, right)];
+    let writer_index = live
+        .iter()
+        .position(|(member, _)| member.id == original.leader)
+        .unwrap();
+    live.rotate_left(writer_index);
+    let [(writing, writer), (left_member, left), (right_member, right)] = live;
+    check_default_query_on_follower(left_member).await;
+    let published = control(writing, &config)
+        .await
+        .get_file_publication()
+        .await
+        .unwrap()
+        .expect("selected zone has a publication lineage");
+    let pair = vec![left_member.endpoint(), right_member.endpoint()];
     let check_majority =
         || await_endpoints(all.iter().cloned().collect(), pair.clone(), config.clone());
 
-    let mut origin = a.connect_agent(&agent, BUDGET).await;
+    let mut origin = writing.connect_agent(&agent, BUDGET).await;
     let first = write(&mut origin, b"superseded").await;
     let bytes = (0..131_073).map(|v| (v % 251) as u8).collect::<Vec<_>>();
     let ack = write(&mut origin, &bytes).await;
@@ -131,23 +180,46 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     let warm = check_majority().await;
     assert_eq!(warm.members, original.members);
     assert!(warm.term > original.term);
+    let elected = if warm.leader == left_member.id {
+        left_member
+    } else {
+        right_member
+    };
+    assert_eq!(
+        control(elected, &config)
+            .await
+            .get_file_publication()
+            .await
+            .unwrap(),
+        Some(published)
+    );
 
-    let mut reader = b.connect_agent(&agent, BUDGET).await;
-    let mut peer = c.connect_agent(&agent, BUDGET).await;
+    let mut reader = left_member.connect_agent(&agent, BUDGET).await;
+    let mut peer = right_member.connect_agent(&agent, BUDGET).await;
     tokio::join!(
         verify(&mut reader, &ack, &bytes),
         verify(&mut peer, &ack, &bytes)
     );
     drop((left, right, reader, peer));
-    let (_left, _right) = tokio::join!(
-        b.discover(&binary, &a, BUDGET),
-        c.discover(&binary, &a, BUDGET)
+    let (left, right) = tokio::join!(
+        left_member.discover(&binary, writing, BUDGET),
+        right_member.discover(&binary, writing, BUDGET)
     );
     let cold = check_majority().await;
     assert_eq!(cold.members, original.members);
     assert!(cold.term > warm.term);
-    let mut reader = b.connect_agent(&agent, BUDGET).await;
-    let mut peer = c.connect_agent(&agent, BUDGET).await;
+    let elected = if cold.leader == left_member.id {
+        left_member
+    } else {
+        right_member
+    };
+    let mut leader = control(elected, &config).await;
+    assert_eq!(
+        leader.get_file_publication().await.unwrap(),
+        Some(published)
+    );
+    let mut reader = left_member.connect_agent(&agent, BUDGET).await;
+    let mut peer = right_member.connect_agent(&agent, BUDGET).await;
     tokio::join!(
         verify(&mut reader, &ack, &bytes),
         verify(&mut peer, &ack, &bytes)
@@ -156,4 +228,16 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     let next_ack = write(&mut peer, next).await;
     assert!(next_ack.gen > ack.gen);
     verify(&mut reader, &next_ack, next).await;
+
+    let (_survivor, offline) = if cold.leader == left_member.id {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    drop(offline);
+    assert!(
+        leader.get_file_publication().await.is_err(),
+        "isolated member certified its local selection"
+    );
+    assert_eq!(leader.get_cluster_info().await.unwrap().node_id, elected.id);
 }

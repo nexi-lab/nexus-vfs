@@ -13,7 +13,7 @@ fn namespace_lineage(rows: &impl ReadableTable<&'static [u8], &'static [u8]>) ->
         .get(ZONE_PUBLICATION)
         .map_err(failed)?
         .ok_or_else(|| failed("file publication is inactive"))?;
-    let activation: FileActivation = bincode::deserialize(row.value()).map_err(failed)?;
+    let activation = FileActivation::decode(row.value())?;
     Ok(activation.lineage)
 }
 

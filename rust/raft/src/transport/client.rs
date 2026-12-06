@@ -865,6 +865,34 @@ impl RaftApiClient {
         self.query(query, read_from_leader).await
     }
 
+    /// Read the data zone's selected publication lineage at its elected leader.
+    /// Only an explicit response from a supporting server can establish absence.
+    pub async fn get_file_publication(&mut self) -> Result<Option<uuid::Uuid>> {
+        let query = RaftQuery {
+            query: Some(ProtoQueryVariant::GetFilePublication(Default::default())),
+        };
+        let reply = self.query(query, true).await?;
+        if !reply.success {
+            return Err(TransportError::Rpc(reply.error.unwrap_or_else(|| {
+                "data zone did not confirm file publication".into()
+            })));
+        }
+        use super::proto::nexus::raft::raft_query_response::Result as QueryValue;
+        match reply.result.filter(|r| r.success).and_then(|r| r.result) {
+            Some(QueryValue::FilePublication(publication)) => publication
+                .lineage
+                .map(|bytes| {
+                    uuid::Uuid::from_slice(&bytes).map_err(|e| {
+                        TransportError::Rpc(format!("invalid file publication lineage: {e}"))
+                    })
+                })
+                .transpose(),
+            _ => Err(TransportError::Rpc(
+                "missing file publication result".into(),
+            )),
+        }
+    }
+
     /// Get lock information.
     pub async fn get_lock_info(
         &mut self,
