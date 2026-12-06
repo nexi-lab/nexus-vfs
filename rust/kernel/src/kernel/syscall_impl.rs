@@ -257,7 +257,8 @@ impl Kernel {
         }
 
         let route = self.read_route(path, ctx);
-        self.apply_read_hooks(path, route.as_ref().ok(), ctx)?;
+        self.check_permission_with_route(path, route.as_ref().ok(), Permission::Read, ctx)?;
+        self.dispatch_read_hook(path, ctx)?;
 
         // Directory links are namespace aliases, including when the leaf does
         // not exist yet. Re-enter the gated syscall with the SAME identity so

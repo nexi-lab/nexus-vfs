@@ -46,10 +46,9 @@ impl Kernel {
     pub(super) fn apply_read_hooks(
         &self,
         path: &str,
-        route: Option<&RouteResult>,
         ctx: &OperationContext,
     ) -> Result<(), KernelError> {
-        self.check_permission_with_route(path, route, Permission::Read, ctx)?;
+        self.check_permission(path, Permission::Read, ctx)?;
         self.dispatch_read_hook(path, ctx)
     }
 
