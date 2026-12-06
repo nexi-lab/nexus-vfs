@@ -15,6 +15,9 @@ pub(super) async fn run(common: &CommonArgs, zone: &str) -> Result<()> {
             && common.cluster_init_subtree.is_empty() && common.mount_drivers.is_empty() && !common.force,
         "init-file-zone creates one new data zone; specify serving topology when starting the daemon"
     );
+    if common.root_path.is_some() {
+        common.refuse_root_fs_inside_zone_storage()?;
+    }
     let (node_id, publication) = nexus_raft::raft::prepare_file_founder(
         common.replicas(),
         zone,

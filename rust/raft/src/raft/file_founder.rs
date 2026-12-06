@@ -40,7 +40,7 @@ impl FreshNode {
         }
         let staged = staging::Staging::acquire(&parent, &destination).map_err(storage)?;
         let data = staged.data.join(name);
-        std::fs::create_dir(&data).map_err(storage)?;
+        staging::create_private(&data).map_err(storage)?;
         let node_id = crate::node_storage::initialize_private(&data).map_err(storage)?;
         if let Some(mount) = mount {
             crate::node_mount::validate(&destination, Some(&data), mount).map_err(storage)?;
@@ -56,6 +56,9 @@ impl FreshNode {
     fn install(self) -> Result<u64> {
         let root = self.data.as_path();
         let destination = self.destination.as_path();
+        #[cfg(unix)]
+        lib::file_durability::sync_directory(root)
+            .map_err(|e| RaftError::Storage(e.to_string()))?;
         lib::file_durability::install_new_directory(root, destination)
             .map_err(|e| RaftError::Storage(e.to_string()))?;
 
@@ -68,7 +71,7 @@ impl FreshNode {
             })
             .map_err(|e| {
                 RaftError::Storage(format!(
-                    "founder installed at '{}', parent synchronization failed: {e}",
+                    "node installed at '{}', parent synchronization failed: {e}",
                     destination.display()
                 ))
             })?;
