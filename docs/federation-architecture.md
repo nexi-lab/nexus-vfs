@@ -177,7 +177,20 @@ cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster -
 cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss acknowledged_regular_file
 ```
 
-The clean-install operator entry point for selecting replicated file bodies is still under design. An existing `ZoneCreate` receipt confirms zone creation. A caller that requires replicated bodies also needs positive confirmation of the selection from the data zone before publishing the mount. Older servers accept unknown protobuf fields on `ZoneCreate` and can return `CREATED` for the ordinary zone.
+An operator can query the data zone's current selection using the existing Node-authenticated `nexus.raft.ZoneApiService/Query` RPC. Its elected leader uses a quorum read. A follower returns its known leader address when available. A successful `filePublication` result carries the selected 16-byte lineage, or omits it if the zone has no selection. A client reconciling a mount can compare the lineage across elections and restarts. Unsupported queries, unavailable majorities and missing result envelopes provide no confirmation.
+
+From a Nexus VFS checkout, this example queries the `library` zone. Supply the TLS files for a member of the zone and the leader's host and port.
+
+```sh
+grpcurl -import-path proto -proto nexus/raft/transport.proto -authority nexus-node \
+  -cacert "$CA_CERT" -cert "$NODE_CERT" -key "$NODE_KEY" \
+  -d '{"zoneId":"library","query":{"getFilePublication":{}}}' \
+  "$ZONE_LEADER" nexus.raft.ZoneApiService/Query
+```
+
+The lineage identifies the publication selected in that zone. It cannot certify the contents of a disk behind a mount. In particular, an ordinary file created directly on an attached disk can be readable through the VFS while the data-zone import inventory is empty. A driver attached at a parent-owned alias can leave the target zone with no corresponding mount row either. Initial provisioning must establish that it owns a fresh zone before exposing its mount. Adopting an existing mount requires identifying the physical sources and verifying their contents.
+
+The clean-install operator entry point for selecting replicated file bodies is still under design. An existing `ZoneCreate` receipt confirms zone creation. Older servers accept unknown protobuf fields on `ZoneCreate` and can return `CREATED` for an ordinary zone. A replayed `ZoneMount` receipt describes the original operation even after a later unmount.
 
 #### Qualifying a native source replacement
 

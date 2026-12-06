@@ -95,7 +95,17 @@ message RaftQuery {
     GetMetadata get_metadata = 1;
     ListMetadata list_metadata = 2;
     GetLockInfo get_lock_info = 3;
+    GetFilePublication get_file_publication = 4;
   }
+}
+
+// Quorum read of the selected regular-file publication in the addressed data zone.
+message GetFilePublication {}
+
+// An absent lineage in this explicit result means no publication is selected.
+// A selected lineage is the 16-byte identifier recorded by the data zone.
+message FilePublicationResult {
+  optional bytes lineage = 1;
 }
 
 // GetMetadata queries metadata for a single file.
@@ -129,6 +139,7 @@ message RaftQueryResponse {
     GetMetadataResult get_metadata_result = 3;
     ListMetadataResult list_metadata_result = 4;
     LockInfoResult lock_info_result = 5;
+    FilePublicationResult file_publication = 6;
   }
 }
 

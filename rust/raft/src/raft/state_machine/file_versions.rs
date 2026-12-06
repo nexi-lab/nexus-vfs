@@ -167,6 +167,14 @@ impl FullStateMachine {
         Ok(self.file_versions.get(ZONE_PUBLICATION)?.is_some())
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn file_publication_lineage(&self) -> Result<Option<[u8; 16]>> {
+        self.file_versions
+            .get(ZONE_PUBLICATION)?
+            .map(|row| super::file_format::FileActivation::decode(&row).map(|s| s.lineage))
+            .transpose()
+    }
+
     #[cfg(test)]
     fn prepare_format_fixture(&self) {
         let txn = self.file_versions.raw_db().begin_write().unwrap();

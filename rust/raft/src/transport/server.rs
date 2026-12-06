@@ -1372,7 +1372,14 @@ impl ZoneApiService for ZoneApiServiceImpl {
             req.read_from_leader
         );
 
-        if req.read_from_leader && !node.is_leader() {
+        // Provisioning uses this result as evidence of the owning zone's current
+        // selection. Even clients that omit the generic read flag need a quorum.
+        let leader_read = req.read_from_leader
+            || matches!(
+                req.query.as_ref().and_then(|q| q.query.as_ref()),
+                Some(ProtoQueryVariant::GetFilePublication(_))
+            );
+        if leader_read && !node.is_leader() {
             let peers = self.registry.get_peers(&req.zone_id).unwrap_or_default();
             let leader_addr = node
                 .leader_id()
@@ -1399,6 +1406,21 @@ impl ZoneApiService for ZoneApiServiceImpl {
         };
 
         let evaluate = |sm: &FullStateMachine| match proto_query.query {
+            Some(ProtoQueryVariant::GetFilePublication(_)) => match sm.file_publication_lineage() {
+                Ok(lineage) => RaftQueryResponse {
+                    success: true,
+                    result: Some(ProtoQueryResultVariant::FilePublication(
+                        super::proto::nexus::raft::FilePublicationResult {
+                            lineage: lineage.map(Vec::from),
+                        },
+                    )),
+                    ..Default::default()
+                },
+                Err(error) => RaftQueryResponse {
+                    error: Some(error.to_string()),
+                    ..Default::default()
+                },
+            },
             Some(ProtoQueryVariant::GetMetadata(gm)) => match sm.get_metadata(&gm.path) {
                 Ok(Some(data)) => {
                     let metadata =
@@ -1496,7 +1518,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
             },
         };
 
-        let query_result = if req.read_from_leader {
+        let query_result = if leader_read {
             tokio::time::timeout(
                 crate::raft::REPLICA_READ_BUDGET,
                 node.read_linearizable(evaluate),
