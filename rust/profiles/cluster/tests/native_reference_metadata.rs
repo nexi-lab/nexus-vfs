@@ -5,6 +5,7 @@ use common::{free_port_pair, Daemon, Vfs, LOG_FILTER};
 use kernel::kernel::vfs_proto::{
     nexus_vfs_service_client::NexusVfsServiceClient, ReaddirRequest, ReaddirResponse, StatRequest,
 };
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use std::path::{Path, PathBuf};
@@ -29,10 +30,15 @@ struct DiskHost {
     root: tempfile::TempDir,
     disk: PathBuf,
     port: u16,
+    ip: IpAddr,
 }
 
 impl DiskHost {
     fn new() -> Self {
+        Self::on(Ipv4Addr::LOCALHOST.into())
+    }
+
+    fn on(ip: IpAddr) -> Self {
         let root = tempfile::tempdir().unwrap();
         let disk = root.path().join("disk");
         std::fs::create_dir(&disk).unwrap();
@@ -41,6 +47,7 @@ impl DiskHost {
             root,
             disk,
             port: free_port_pair(),
+            ip,
         }
     }
 
@@ -95,21 +102,25 @@ impl DiskHost {
     fn start(&self, founder: Option<&str>, settings: &[(&str, &str)]) -> Daemon {
         start_host(
             self.root.path(),
-            self.port,
+            self.address(),
             Some(&self.disk),
             founder,
             settings,
         )
     }
 
+    fn address(&self) -> SocketAddr {
+        SocketAddr::new(self.ip, self.port)
+    }
+
     fn endpoint(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        format!("http://{}", self.address())
     }
 }
 
 fn start_host(
     root: &Path,
-    port: u16,
+    addr: SocketAddr,
     disk: Option<&Path>,
     founder: Option<&str>,
     settings: &[(&str, &str)],
@@ -118,7 +129,7 @@ fn start_host(
     let identity = root.join("identity");
     let plugins = root.join("plugins");
     let trust = root.join("trust");
-    let addr = format!("127.0.0.1:{port}");
+    let addr = addr.to_string();
     let connector;
     let binary = std::env::var("NEXUS_TEST_DAEMON").unwrap_or_else(|_| common::bin().to_owned());
     let mut args = vec!["--bind-addr", &addr];
@@ -165,6 +176,10 @@ mod authorized_reader;
 #[cfg(feature = "http-api")]
 #[path = "native_reference_metadata/range_timing.rs"]
 mod range_timing;
+
+#[cfg(feature = "http-api")]
+#[path = "native_reference_metadata/two_hosts.rs"]
+mod two_hosts;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a Nexus checkout or a built local connector"]

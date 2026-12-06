@@ -35,7 +35,7 @@ async fn consumer_without_a_disk(addr: &str) -> (tempfile::TempDir, Daemon, u16)
     let port = free_port_pair();
     let mut consumer = start_host(
         clean_home.path(),
-        port,
+        std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         None,
         Some(addr),
         &[("NEXUS_NO_TLS", "true"), ("NEXUS_INSECURE_NO_AUTH", "true")],
@@ -170,7 +170,7 @@ async fn both_exporters_can_list_and_read_distinct_files_at_the_same_mount() {
     assert!(!second.disk.join("left/note").exists());
 }
 
-async fn read_both_disks(
+pub(super) async fn read_both_disks(
     left: &mut Vfs,
     right: &mut Vfs,
     root: &str,
@@ -210,7 +210,7 @@ async fn read_both_disks(
 
 /// A single batch contains one file from each disk. Responses retain input order.
 #[cfg(feature = "http-api")]
-async fn check_point_observations(
+pub(super) async fn check_point_observations(
     client: &mut Vfs,
     files: [(&str, &[u8]); 2],
 ) -> Result<(), String> {
@@ -433,7 +433,7 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
     {
         let mut diskless = start_host(
             host.root.path(),
-            host.port,
+            host.address(),
             None,
             None,
             &[("NEXUS_NO_TLS", "true"), ("NEXUS_INSECURE_NO_AUTH", "true")],
