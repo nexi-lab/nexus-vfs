@@ -686,5 +686,9 @@ async fn an_unreachable_native_disk_refuses_file_and_directory_lookups() {
     std::fs::remove_file(control).unwrap();
     let deleted = writer.stat(&authored, "").await.unwrap();
     assert!(!deleted.found && !deleted.is_error);
-    assert!(!writer.readdir_names(dir, "").await.unwrap().contains(&authored));
+    assert!(!writer
+        .readdir_names(dir, "")
+        .await
+        .unwrap()
+        .contains(&authored));
 }
