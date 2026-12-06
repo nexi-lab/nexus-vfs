@@ -2,7 +2,22 @@ use super::{common, DiskHost, Vfs, BUDGET};
 use kernel::kernel::vfs_proto::{
     BatchReadItemRequest, BatchReadRequest, BatchStatRequest, ReadRequest,
 };
+use lib::transport_primitives::{
+    create_node_channel, local_node_identity, ClientConfig, TlsConfig, TransportError,
+};
+use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
+
+async fn selected_client(
+    port: u16,
+    member: NonZeroU64,
+    config: &ClientConfig,
+) -> Result<Vfs, TransportError> {
+    let endpoint = format!("https://127.0.0.1:{port}");
+    create_node_channel(&endpoint, config, member)
+        .await
+        .map(Vfs::from_channel)
+}
 
 /// Supply each endpoint explicitly. The same agent and grants must work on the
 /// selected member even when another member exports a namesake at the same path.
@@ -72,8 +87,31 @@ async fn one_authorized_reader_can_select_between_live_native_sources() {
     assert!(ok, "mint policy administrator: {error}");
     let dir = "/agents/files";
     let path = "/agents/files/report";
-    let mut a = Vfs::connect_as_agent(first.port, &grant, BUDGET).await;
-    let mut b = Vfs::connect_as_agent(second.port, &grant, BUDGET).await;
+    // In this routing fixture the original enrollment certificates supply
+    // the expected IDs independently of either endpoint's RPC responses.
+    let [left_id, right_id] = [&first, &second].map(|host| {
+        let cert = std::fs::read(host.root.path().join("data/tls/node.pem")).unwrap();
+        NonZeroU64::new(local_node_identity(&cert, &grant.ca_pem).unwrap().node_id).unwrap()
+    });
+    assert_ne!(left_id, right_id);
+    let config = ClientConfig {
+        tls: Some(TlsConfig {
+            ca_pem: grant.ca_pem,
+            cert_pem: grant.cert_pem,
+            key_pem: grant.key_pem,
+        }),
+        ..Default::default()
+    };
+    let mut a = selected_client(first.port, left_id, &config).await.unwrap();
+    let mut b = selected_client(second.port, right_id, &config)
+        .await
+        .unwrap();
+    assert!(selected_client(first.port, right_id, &config)
+        .await
+        .is_err());
+    assert!(selected_client(second.port, left_id, &config)
+        .await
+        .is_err());
     for (host, client) in [(&first, &mut a), (&second, &mut b)] {
         std::fs::write(host.disk.join("report"), b"before grant").unwrap();
         let denied = client.stat(path, "").await.unwrap();
