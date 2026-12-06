@@ -18,7 +18,6 @@ mod restore;
 mod activation;
 mod attributes;
 pub(super) mod namespace;
-#[cfg(any(test, feature = "file-publication-test-support"))]
 pub use activation::ImportManifest;
 mod import;
 mod native_export;

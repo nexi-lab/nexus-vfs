@@ -49,6 +49,8 @@ mod storage_protocol;
 #[cfg(all(feature = "grpc", has_protos))]
 pub mod zone_persistence;
 
+#[cfg(all(feature = "grpc", has_protos))]
+mod file_founder;
 mod membership_policy;
 #[cfg(feature = "consensus")]
 pub mod message_bound;
@@ -60,6 +62,8 @@ pub(crate) mod proposal;
 mod storage;
 #[cfg(all(feature = "grpc", has_protos))]
 mod zone_registry;
+#[cfg(all(feature = "grpc", has_protos))]
+pub use file_founder::prepare_file_founder;
 
 #[cfg(feature = "consensus")]
 pub use apply_observer::ApplySubscription;

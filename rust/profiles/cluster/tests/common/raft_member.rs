@@ -19,7 +19,10 @@ pub struct Member {
 
 impl Member {
     pub fn new(root: &Path, id: u64, ca: &[u8], ca_key: &[u8]) -> Self {
-        let data = root.join(format!("member-{id}"));
+        Self::with_data(root, root.join(format!("member-{id}")), id, ca, ca_key)
+    }
+
+    pub fn with_data(root: &Path, data: PathBuf, id: u64, ca: &[u8], ca_key: &[u8]) -> Self {
         write_tls_bundle(&data, id, ca, ca_key, "");
         let tls = data.join("tls");
         Self {

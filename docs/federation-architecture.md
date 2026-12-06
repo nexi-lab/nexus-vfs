@@ -190,7 +190,16 @@ grpcurl -import-path proto -proto nexus/raft/transport.proto -authority nexus-no
 
 The lineage identifies the publication selected in that zone. It cannot certify the contents of a disk behind a mount. In particular, an ordinary file created directly on an attached disk can be readable through the VFS while the data-zone import inventory is empty. A driver attached at a parent-owned alias can leave the target zone with no corresponding mount row either. Initial provisioning must establish that it owns a fresh zone before exposing its mount. Adopting an existing mount requires identifying the physical sources and verifying their contents.
 
-The clean-install operator entry point for selecting replicated file bodies is still under design. An existing `ZoneCreate` receipt confirms zone creation. Older servers accept unknown protobuf fields on `ZoneCreate` and can return `CREATED` for an ordinary zone. A replayed `ZoneMount` receipt describes the original operation even after a later unmount.
+To found a separate node with replicated regular-file bodies, choose a new data directory and a fresh identity directory. The following commands first create the single-voter data zone, then start the daemon and publish it at `/shared`.
+
+```sh
+nexusd-cluster --data-dir ./file-node --identity-dir ./file-identity init-file-zone library
+nexusd-cluster --data-dir ./file-node --identity-dir ./file-identity --cluster-init library --cluster-init-mount /shared=library
+```
+
+The initializer prints the node ID, zone name and publication lineage as JSON. It commits the reader format and file publication on a private Raft group before exclusively installing the complete data directory. A single voter has one physical copy. Admit additional data-bearing voters to cover loss of that machine. `init-file-zone` requires an absent destination even when an existing directory is empty. After an interrupted initialization with no destination, rerun the same command. An installation that already has a destination can inspect its selection with the authenticated query above. The initializer uses an OS lock and a private, reusable staging slot beside the destination. The filesystem must support locking, hard links and exclusive directory rename.
+
+Existing mount reconciliation and populated-volume migration remain under design. An existing `ZoneCreate` receipt confirms zone creation. Older servers accept unknown protobuf fields on `ZoneCreate` and can return `CREATED` for an ordinary zone. A replayed `ZoneMount` receipt describes the original operation even after a later unmount.
 
 #### Qualifying a native source replacement
 

@@ -1,16 +1,10 @@
 //! Ordinary authenticated file I/O after losing the writing daemon, then
-//! restarting its surviving majority from disk. The fixture selects an empty
-//! publication on the founder through Raft before admitting the other members.
+//! restarting its surviving majority from disk. The initializer creates the founder
+//! before the same executable serves its zone and admits the other members.
 //! Set `NEXUS_BENCH_CLUSTER_BINARY` to exercise a separately built daemon.
 use super::{await_endpoints, common, BUDGET, ZONE};
 use kernel::kernel::vfs_proto::{ReadRequest, WriteRequest, WriteResponse};
-use nexus_raft::{
-    raft::{
-        file_publication_trials::{ImportManifest, Operation},
-        Command, CommandResult,
-    },
-    transport::{generate_zone_ca, ClientConfig, RaftApiClient},
-};
+use nexus_raft::transport::{generate_zone_ca, ClientConfig, RaftApiClient};
 
 #[path = "../common/raft_member.rs"]
 mod raft_member;
@@ -52,25 +46,6 @@ async fn check_default_query_on_follower(member: &Member) {
         reply.leader_address.is_some(),
         "follower must direct the query to the leader"
     );
-}
-
-fn select_files(founder: &Member) {
-    let manager = founder.open_manager();
-    let zone = manager.get_zone(ZONE).unwrap();
-    assert!(zone.wait_for_leader(BUDGET));
-    let node = zone.consensus_node();
-    manager.runtime_handle().block_on(async {
-        assert!(matches!(
-            node.enable_file_format().await.unwrap(),
-            CommandResult::Success
-        ));
-        let select = Operation::activate_publication(ImportManifest::default().digest());
-        assert!(matches!(
-            node.propose(Command::FileVersion(select)).await.unwrap(),
-            CommandResult::Success
-        ));
-    });
-    manager.shutdown();
 }
 
 async fn write(client: &mut common::Vfs, bytes: &[u8]) -> WriteResponse {
@@ -135,12 +110,32 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     let binary =
         std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into());
     let (ca, key) = generate_zone_ca("root").unwrap();
-    let [a, b, c] = [1, 2, 3].map(|id| Member::new(tmp.path(), id, &ca, &key));
+    let data = tmp.path().join("founder");
+    let init = std::process::Command::new(&binary)
+        .arg("--identity-dir")
+        .arg(tmp.path().join("founder-identity"))
+        .arg("--data-dir")
+        .arg(&data)
+        .args(["init-file-zone", ZONE])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&init.stdout).unwrap();
+    let node_id = nexus_raft::distributed_coordinator::read_node_id(&data)
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt["node_id"], node_id.to_string());
+    let original_lineage = uuid::Uuid::parse_str(receipt["publication"].as_str().unwrap()).unwrap();
+    let a = Member::with_data(tmp.path(), data, node_id, &ca, &key);
+    let [b, c] = [2, 3].map(|id| Member::new(tmp.path(), id, &ca, &key));
     for member in [&b, &c] {
         common::declare_voter(&member.identity, ZONE);
     }
     drop(a.start(&binary, ZONE, BUDGET).await);
-    tokio::task::block_in_place(|| select_files(&a));
     let agent = a.mint_agent("file-reader");
     let founder = a.start(&binary, ZONE, BUDGET).await;
     let left = b.discover(&binary, &a, BUDGET).await;
@@ -166,6 +161,7 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
         .await
         .unwrap()
         .expect("selected zone has a publication lineage");
+    assert_eq!(published, original_lineage);
     let pair = vec![left_member.endpoint(), right_member.endpoint()];
     let check_majority =
         || await_endpoints(all.iter().cloned().collect(), pair.clone(), config.clone());

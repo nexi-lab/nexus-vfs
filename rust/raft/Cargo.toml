@@ -33,6 +33,7 @@ kernel = { workspace = true }
 # Issue #1330: Replaced sled 0.34 with redb for reliability + maintenance.
 redb = "4"
 tempfile = "3"
+same-file = "1"
 lib = { workspace = true, features = ["redb-storage"] }
 
 # Raft consensus (tikv/raft-rs)
