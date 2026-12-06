@@ -10,12 +10,12 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 #[test]
-fn unscoped_live_peer_read_registers_the_captured_file() {
+fn unscoped_peer_read_serves_external_bytes_without_creating_a_zone_file() {
     captured_peer_read(false, false);
 }
 
 #[test]
-fn scoped_live_peer_read_registers_the_captured_file() {
+fn scoped_peer_read_serves_external_bytes_without_creating_a_zone_file() {
     captured_peer_read(true, false);
 }
 
@@ -40,6 +40,10 @@ fn captured_peer_read(scoped: bool, replace: bool) {
         .write_content(b"untracked original A bytes", "raw", &service(), 0)
         .unwrap();
     let path = format!("/{}", raw.content_id);
+    let replacement = b"external B bytes at the same path";
+    b_backend
+        .write_content(replacement, &raw.content_id, &service(), 0)
+        .unwrap();
     assert!(a.store.get(&path).unwrap().is_none());
     assert!(b.store.get(&path).unwrap().is_none());
     KernelSyscall::sys_write(
@@ -76,17 +80,19 @@ fn captured_peer_read(scoped: bool, replace: bool) {
             )
             .unwrap();
     }));
-    // Use the actual peer-served duality flag; local reads skip observation.
     let mut peer = service();
     peer.propagates_cross_node = true;
-    let bytes = if scoped {
-        a.kernel.read_local_zone_content("root", &path).unwrap()
-    } else {
-        KernelSyscall::sys_read(a.kernel.as_ref(), &path, &peer, 0, 0)
-            .unwrap()
-            .data
-            .unwrap()
+    let read = || {
+        if scoped {
+            a.kernel.read_local_zone_content("root", &path).unwrap()
+        } else {
+            KernelSyscall::sys_read(a.kernel.as_ref(), &path, &peer, 0, 0)
+                .unwrap()
+                .data
+                .unwrap()
+        }
     };
+    let bytes = read();
     assert_eq!(bytes, b"untracked original A bytes");
     assert!(
         a_backend.after_read.lock().unwrap().is_none(),
@@ -99,34 +105,19 @@ fn captured_peer_read(scoped: bool, replace: bool) {
     assert_eq!(b.store.get("/ordinary").unwrap().unwrap(), b_image);
     assert_eq!(b_backend.reads.load(Ordering::SeqCst), b_reads);
     assert_eq!(b_backend.writes.load(Ordering::SeqCst), b_writes);
-    if replace {
-        assert!(
-            a.store.get(&path).unwrap().is_none(),
-            "retired A registered a discovered file"
-        );
-        return;
-    }
-    let observed = a
-        .store
-        .get(&path)
-        .unwrap()
-        .expect("peer read did not observe its captured store A");
-    assert_eq!(observed.size, b"untracked original A bytes".len() as u64);
-    assert_eq!(
-        a_backend
-            .read_content(observed.content_id.as_deref().unwrap(), &service())
-            .unwrap(),
-        b"untracked original A bytes"
-    );
+    let expected: &[u8] = if replace { replacement } else { &bytes };
+    assert_eq!(read(), expected);
+    assert!(a.store.get(&path).unwrap().is_none());
+    assert!(b.store.get(&path).unwrap().is_none());
 }
 
 #[test]
-fn remount_during_discovery_keeps_only_the_new_disk_image_after_reopen() {
+fn remount_during_a_read_serves_the_replacement_disk_after_reopen() {
     replace_disk_under_one_store(true, "/");
 }
 
 #[test]
-fn remount_after_discovery_keeps_only_the_new_disk_image_after_reopen() {
+fn remount_after_a_read_serves_the_replacement_disk_after_reopen() {
     replace_disk_under_one_store(false, "/");
 }
 
@@ -141,7 +132,7 @@ fn an_explicit_volume_subtree_isolates_an_already_observed_old_disk() {
 }
 
 #[test]
-fn returning_to_a_disk_fences_its_previous_reader_and_recovers_its_current_discovery() {
+fn returning_to_a_disk_serves_its_edits_and_snapshots_only_authored_files() {
     use nexus_raft::prelude::{FullStateMachine, RedbStore, StateMachine};
     use nexus_raft::transport::proto::nexus::core::FileMetadata;
     use prost::Message;
@@ -195,6 +186,13 @@ fn returning_to_a_disk_fences_its_previous_reader_and_recovers_its_current_disco
         returned
     );
     let after_current = fixture.store.get(key).unwrap().map(|r| r.size);
+    assert_eq!(
+        KernelSyscall::sys_read(fixture.kernel.as_ref(), "/control", &service(), 0, 0)
+            .unwrap()
+            .data
+            .as_deref(),
+        Some(control.as_slice())
+    );
     let manager = &fixture._runtime.0;
     let zone = manager.get_zone("root").unwrap();
     let snapshot = manager
@@ -219,11 +217,7 @@ fn returning_to_a_disk_fences_its_previous_reader_and_recovers_its_current_disco
             .map(|raw| FileMetadata::decode(raw.as_slice()).unwrap().size as u64)
     };
     assert_eq!(size("/control"), Some(control.len() as u64));
-    let current = Some(returned.len() as u64);
-    assert_eq!(
-        (after_old, after_current, size(key)),
-        (None, current, current)
-    );
+    assert_eq!((after_old, after_current, size(key)), (None, None, None));
 }
 
 fn replace_disk_under_one_store(during_read: bool, new_subtree: &str) {
@@ -268,20 +262,41 @@ fn replace_disk_under_one_store(during_read: bool, new_subtree: &str) {
         fixture.kernel.read_local_zone_content("root", KEY).unwrap(),
         new
     );
-    let mounted_size = fixture
-        .kernel
-        .try_stat(KEY, "root")
-        .unwrap()
-        .map(|row| row.size);
-    drop(fixture);
-    let restart = super::Runtime::open(&root.path().join("state"));
-    let durable_size = restart
-        .store("/", new_subtree)
-        .get(KEY)
-        .unwrap()
-        .map(|row| row.size);
     assert_eq!(
-        (mounted_size, durable_size),
-        (Some(new.len() as u64), Some(new.len() as u64))
+        fixture.kernel.try_stat(KEY, "root").unwrap().unwrap().size,
+        new.len() as u64
     );
+    drop(fixture);
+
+    let edited = b"replacement edited while stopped";
+    std::fs::write(new_root.join("entry"), edited).unwrap();
+    let restart = super::Runtime::open(&root.path().join("state"));
+    let store = Arc::new(restart.store("/", new_subtree));
+    assert!(store.get(KEY).unwrap().is_none());
+    assert!(restart.store("/", "/").get(KEY).unwrap().is_none());
+    let kernel = kernel::kernel::Kernel::new();
+    kernel
+        .mount(
+            "/",
+            MountOptions::new(&service(), "local")
+                .with_backend(Arc::new(PathLocalBackend::new(&new_root, true).unwrap()))
+                .with_metastore(store.clone()),
+        )
+        .unwrap();
+    assert_eq!(
+        KernelSyscall::sys_read(&kernel, KEY, &service(), 0, 0)
+            .unwrap()
+            .data
+            .as_deref(),
+        Some(edited.as_slice())
+    );
+    assert_eq!(kernel.read_local_zone_content("root", KEY).unwrap(), edited);
+    assert_eq!(
+        kernel.try_stat(KEY, "root").unwrap().unwrap().size,
+        edited.len() as u64
+    );
+    std::fs::remove_file(new_root.join("entry")).unwrap();
+    assert!(kernel.try_stat(KEY, "root").unwrap().is_none());
+    assert!(kernel.read_local_zone_content("root", KEY).is_err());
+    assert!(store.get(KEY).unwrap().is_none());
 }
