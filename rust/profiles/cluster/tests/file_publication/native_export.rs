@@ -399,12 +399,18 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     );
     assert_eq!(inspect(leader, &other), Some(file(leaf, 77)));
     members[survivor].shutdown();
+    let minority = members[leader]
+        .runtime_handle()
+        .block_on(async {
+            tokio::time::timeout(DEADLINE, handles[leader].native_sources_at("/shelf")).await
+        })
+        .expect("source discovery exceeded the test deadline");
     assert!(
-        members[leader]
-            .runtime_handle()
-            .block_on(handles[leader].native_sources_at("/shelf"))
-            .is_err(),
-        "the sole survivor cannot certify current installations"
+        matches!(
+            minority,
+            Err(nexus_raft::raft::RaftError::ReadBarrierTimeout)
+        ),
+        "{minority:?}"
     );
     members[leader].shutdown();
 }

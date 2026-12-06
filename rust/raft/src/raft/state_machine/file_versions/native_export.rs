@@ -363,14 +363,5 @@ impl FullStateMachine {
     }
 }
 
-#[cfg(feature = "consensus")]
-impl crate::raft::ZoneConsensus<FullStateMachine> {
-    /// Return the current installations at this canonical data-zone root after a quorum read barrier.
-    pub async fn native_sources_at(&self, root: &str) -> Result<BTreeMap<u64, u64>> {
-        self.read_linearizable(|sm| sm.applied_native_sources(root))
-            .await?
-    }
-}
-
 #[cfg(test)]
 mod tests;

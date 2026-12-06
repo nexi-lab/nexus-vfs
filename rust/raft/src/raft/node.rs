@@ -574,12 +574,26 @@ impl ZoneConsensus<super::FullStateMachine> {
     pub(crate) async fn confirmed_file_view(
         &self,
     ) -> Result<Option<super::file_versions::FileView>> {
-        tokio::time::timeout(
-            REPLICA_READ_BUDGET,
-            self.read_linearizable(|state| state.selected_file_view()),
-        )
-        .await
-        .map_err(|_| RaftError::ReadBarrierTimeout)??
+        self.confirmed_file_read(|state| state.selected_file_view())
+            .await
+    }
+
+    /// Read the member IDs and installation revisions at this exact canonical data-zone root.
+    pub async fn native_sources_at(
+        &self,
+        root: &str,
+    ) -> Result<std::collections::BTreeMap<u64, u64>> {
+        self.confirmed_file_read(|state| state.applied_native_sources(root))
+            .await
+    }
+
+    async fn confirmed_file_read<R>(
+        &self,
+        read: impl FnOnce(&super::FullStateMachine) -> Result<R>,
+    ) -> Result<R> {
+        tokio::time::timeout(REPLICA_READ_BUDGET, self.read_linearizable(read))
+            .await
+            .map_err(|_| RaftError::ReadBarrierTimeout)??
     }
 }
 
