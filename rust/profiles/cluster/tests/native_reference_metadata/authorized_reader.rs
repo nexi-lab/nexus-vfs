@@ -259,6 +259,7 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
             "/shared/agents/files/nested",
             "/shared/agents/files/nested/from-left",
             "/shared/agents/files/nested/from-right",
+            "/agents/files/type-conflict",
         ],
     )
     .await;
@@ -418,6 +419,28 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
         .entries
         .iter()
         .any(|e| e.name == distinct[1]));
+    std::fs::write(disks[0].host.disk.join("type-conflict"), b"file").unwrap();
+    std::fs::create_dir(disks[1].host.disk.join("type-conflict")).unwrap();
+    for disk in &mut disks {
+        let conflict = list(&mut disk.client, DIRECTORY, None).await;
+        assert!(
+            conflict.is_error && conflict.entries.is_empty(),
+            "conflicting kinds: {conflict:?}"
+        );
+    }
+    std::fs::remove_dir(disks[1].host.disk.join("type-conflict")).unwrap();
+    for disk in &mut disks {
+        let restored = list(&mut disk.client, DIRECTORY, None).await;
+        assert!(
+            !restored.is_error
+                && restored
+                    .entries
+                    .iter()
+                    .any(|e| e.name == "/agents/files/type-conflict"
+                        && e.entry_type == u32::from(kernel::meta_store::DT_REG)),
+            "resolved conflict: {restored:?}"
+        );
+    }
     let committed = verify_registrations(disks);
     for (member, source) in &committed {
         let obs = &observed[member];
