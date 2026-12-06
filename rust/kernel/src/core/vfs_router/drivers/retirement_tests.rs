@@ -193,7 +193,7 @@ fn peer_read_across_change(cross_zone: bool, change: Change) {
     }
     let stored = LocalMetaStore::open(&db).unwrap();
     assert!(stored.get(OTHER).unwrap().is_none());
-    assert_eq!(stored.get(PATH).unwrap().unwrap().size, latest.len() as u64);
+    assert!(stored.get(PATH).unwrap().is_none());
 }
 
 #[test]

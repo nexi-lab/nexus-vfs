@@ -18,7 +18,6 @@
 
 mod drivers;
 mod exports;
-pub(super) use drivers::NativeMountScope;
 mod namespace;
 mod projection;
 mod scopes;

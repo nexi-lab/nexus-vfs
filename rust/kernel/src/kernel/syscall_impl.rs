@@ -514,20 +514,6 @@ impl Kernel {
                         .namespace_backend()
                         .map(|b| b.read_content(&route.backend_path, ctx)),
                 )? {
-                    let size = data.len() as u64;
-                    // Publish the object that served this read to subsequent readers.
-                    if ctx.propagates_cross_node() {
-                        Self::with_captured_metastore_route(route, |store| {
-                            self.observe_backend_content_in_store(
-                                path,
-                                size,
-                                route.backend_path.clone(),
-                                route,
-                                ctx,
-                                store,
-                            );
-                        });
-                    }
                     return Ok(SysReadResult {
                         data: Some(data),
                         post_hook_needed: self.read_hook_count.load(Ordering::Relaxed) > 0,
