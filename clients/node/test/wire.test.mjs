@@ -44,6 +44,24 @@ test('the Call RPC serializers round-trip', () => {
   assert.equal(Buffer.from(decoded.payload).toString(), '{"a":1}')
 })
 
+test('a root peer lookup and a missing directory retain their wire presence', () => {
+  const { Readdir } = definition()['nexus.grpc.vfs.NexusVFSService']
+  const req = { path: '/books', from_peer: true }
+  const roundTrip = value => Readdir.requestDeserialize(Readdir.requestSerialize(value))
+  assert.equal(roundTrip(req)._native_relative_path, undefined)
+  const root = roundTrip({ ...req, native_relative_path: '' })
+  assert.equal(root._native_relative_path, 'native_relative_path')
+  assert.equal(root.native_relative_path, '')
+
+  const decode = value => Readdir.responseDeserialize(Readdir.responseSerialize(value))
+  assert.equal(decode({ entries: [] }).native_directory, null)
+  const receipt = { installation: Buffer.alloc(16, 3), revision: '9007199254740993', present: false }
+  const observed = decode({ entries: [], native_directory: receipt }).native_directory
+  assert.deepEqual(observed.installation, receipt.installation)
+  assert.equal(observed.revision, receipt.revision)
+  assert.equal(observed.present, false)
+})
+
 test('the typed content RPCs carry bytes intact', () => {
   const service = definition()['nexus.grpc.vfs.NexusVFSService']
   const bytes = Buffer.from([0x00, 0x01, 0xfe, 0xff, 0x80])
