@@ -57,12 +57,84 @@ fn source_lookup_is_scoped_to_one_exact_root_and_restores_with_the_zone() {
     );
     assert!(sm.applied_native_sources("/book").unwrap().is_empty());
     assert!(sm.applied_native_sources("/books/../shelf").is_err());
+    let covering = |sm: &FullStateMachine, path: &str| {
+        sm.native_sources_covering(Some("library"), path)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(covering(&sm, "/books/title").members, book_sources);
+    assert_eq!(covering(&sm, "/book").root, "/");
+    assert_eq!(covering(&sm, "/bookshelf/title").root, "/bookshelf");
+    assert_eq!(
+        covering(&sm, "/books/日本語/title").members,
+        BTreeMap::from([(4, installed(4))])
+    );
+    assert!(sm
+        .native_sources_covering(Some("library"), "/books/../shelf")
+        .is_err());
     select(&mut sm, 2, "/books", 2, false);
     assert_eq!(
         sm.applied_native_sources("/books").unwrap(),
         BTreeMap::from([(5, installed(5))])
     );
+    assert_eq!(
+        covering(&sm, "/books/title").members,
+        BTreeMap::from([(5, installed(5))])
+    );
+    use crate::transport::proto::nexus::core::FileMetadata;
+    use prost::Message;
+    let mounted = FileMetadata {
+        entry_type: i32::from(kernel::meta_store::DT_MOUNT),
+        target_zone_id: "other".into(),
+        ..Default::default()
+    };
+    let command = Command::SetMetadata {
+        key: "/books".into(),
+        value: mounted.encode_to_vec(),
+    };
+    assert!(matches!(
+        sm.apply(7, &command).unwrap(),
+        CommandResult::Success
+    ));
+    for covered in ["/books", "/books/title", "/books/日本語/title"] {
+        assert!(
+            sm.native_sources_covering(Some("library"), covered)
+                .unwrap()
+                .is_none(),
+            "{covered}"
+        );
+    }
+    let driver = FileMetadata {
+        target_zone_id: "library".into(),
+        ..mounted
+    };
+    for (index, site) in [(8, "/books"), (9, "/books/offline")] {
+        assert!(matches!(
+            sm.apply(
+                index,
+                &Command::SetMetadata {
+                    key: site.into(),
+                    value: driver.encode_to_vec(),
+                }
+            )
+            .unwrap(),
+            CommandResult::Success
+        ));
+    }
+    assert_eq!(
+        covering(&sm, "/books/title").members,
+        BTreeMap::from([(5, installed(5))])
+    );
+    assert!(sm
+        .native_sources_covering(Some("library"), "/books/offline/a")
+        .unwrap()
+        .is_none());
+    assert!(sm
+        .native_sources_covering(None, "/books/title")
+        .unwrap()
+        .is_none());
     sm.restore_snapshot(&before).unwrap();
+    assert_eq!(covering(&sm, "/books/title").members, book_sources);
     assert_eq!(sm.applied_native_sources("/books").unwrap(), book_sources);
 }
 

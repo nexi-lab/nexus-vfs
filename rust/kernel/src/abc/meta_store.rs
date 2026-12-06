@@ -214,6 +214,20 @@ pub struct NativeMountReceipt {
     pub revision: std::num::NonZeroU64,
 }
 
+/// Installations registered at one native root in the same committed view.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeSources {
+    pub root: String,
+    pub members: std::collections::BTreeMap<u64, NativeMountReceipt>,
+}
+
+/// A visible lookup projected into its data zone by the mount that owns the mapping.
+pub struct NativeReadSources {
+    pub local_member: u64,
+    pub zone_path: String,
+    pub selected: NativeSources,
+}
+
 /// One installation's conditional registration, retried with the same identity.
 pub trait NativeMountRegistration: Send + Sync {
     /// Return the committed selection, or None while source selection is unavailable.
@@ -306,6 +320,14 @@ pub trait MetaStore: Send + Sync {
 
     /// Put metadata at a path (insert or update).
     fn put(&self, path: &str, metadata: FileMetadata) -> Result<(), MetaStoreError>;
+
+    /// Resolve one visible path through this mount to the data zone's native installations.
+    fn native_read_sources(
+        &self,
+        _path: &str,
+    ) -> Result<Option<NativeReadSources>, MetaStoreError> {
+        Ok(None)
+    }
 
     /// Distributed stores register the installed root with its owning zone.
     fn native_mount_registration(

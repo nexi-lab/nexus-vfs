@@ -138,6 +138,14 @@ fn replaced_mount_cannot_reclaim_its_subtree_after_the_new_owner_loses_a_reply()
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(first.confirmed_revision(), None);
+    let projected = store
+        .native_read_sources("/shelf/part/title")
+        .unwrap()
+        .unwrap();
+    assert_eq!(projected.zone_path, "/library/books/part/title");
+    assert_eq!(projected.selected.root, "/library/books");
+    assert_eq!(projected.local_member, 41);
+    assert_eq!(projected.selected.members[&41].revision, selected);
     assert!(runtime
         .block_on(node.native_sources_at("/shelf"))
         .unwrap()
