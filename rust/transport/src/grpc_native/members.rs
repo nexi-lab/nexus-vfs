@@ -24,6 +24,7 @@ struct SourceSet {
     deadline: Instant,
 }
 
+#[derive(Clone)]
 pub(super) struct NativeMember {
     set: Arc<SourceSet>,
     id: u64,
@@ -39,6 +40,19 @@ impl NativeMember {
             relative: &self.set.relative,
             receipt: self.receipt,
         }
+    }
+
+    pub(super) fn deadline(&self) -> Instant {
+        self.set.deadline
+    }
+
+    pub(super) fn check_membership(&self) -> Result<(), KernelError> {
+        self.set
+            .registry
+            .get_node(&self.set.zone)
+            .filter(|node| node.is_replication_member(self.id))
+            .map(|_| ())
+            .ok_or_else(|| unavailable("selected disk owner is outside the data zone"))
     }
 
     pub(super) async fn peer_request(

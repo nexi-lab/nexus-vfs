@@ -702,27 +702,30 @@ impl NexusVfsService for VfsServiceImpl {
     }
 
     async fn read(&self, req: Request<ReadRequest>) -> Result<Response<ReadResponse>, Status> {
-        let (ctx, req) = match self.authenticate(req).await {
-            Ok(v) => v,
+        let ctx = match self.request_context(&req).await {
+            Ok(ctx) => ctx,
             Err(s) => return Ok(Response::new(error_read(s))),
         };
-        // No federation guard: KernelSyscall::sys_read consults ctx.zone_perms via
-        // the permission gate (kernel::dispatch.rs:101). The same SSOT runs
-        // whether the call entered via typed Read or generic Call.
-        //
-        // Honor the kernel's read-timeout contract: `timeout_ms == 0` is
-        // O_NONBLOCK (return immediately; empty pipe yields b""), non-zero
-        // blocks DT_PIPE/DT_STREAM reads up to N ms. Regular-file reads
-        // ignore this — the VFS read lock uses `vfs_lock_timeout_ms()`.
-        let timeout_ms = req.timeout_ms;
-        // Offload: DT_PIPE/DT_STREAM reads block up to timeout_ms
-        let kernel = self.kernel.clone();
-        let path = req.path;
-        let offset = req.offset;
-        let read_res = run_blocking(move || {
-            KernelSyscall::sys_read(&*kernel, &path, &ctx, timeout_ms, offset)
-        })
-        .await?;
+        let body = req.get_ref();
+        let (timeout_ms, offset) = (body.timeout_ms, body.offset);
+        let read_res = if self.peer_mounts.get().is_some() {
+            self.shared_file_read(
+                &req,
+                &body.path,
+                &ctx,
+                timeout_ms,
+                contracts::FileRange {
+                    offset,
+                    length: None,
+                },
+            )
+            .await
+        } else {
+            let kernel = self.kernel.clone();
+            let path = req.into_inner().path;
+            run_blocking(move || KernelSyscall::sys_read(&*kernel, &path, &ctx, timeout_ms, offset))
+                .await?
+        };
         match read_res {
             Ok(result) => {
                 let bytes = result.data.unwrap_or_default();

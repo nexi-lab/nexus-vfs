@@ -1,10 +1,15 @@
 //! Resolve ordinary metadata requests against the installations owning external files.
-use super::{observation_error, unavailable};
+use super::{members::NativeMember, observation_error, unavailable};
 use crate::grpc::{run_blocking, stat_response, AuthedRequest, VfsServiceImpl};
 use kernel::abc::meta_store::{FileMetadata, NativeReadSources, DT_DIR};
-use kernel::kernel::vfs_proto::StatResponse;
-use kernel::kernel::{KernelError, OperationContext, PreparedStat};
+use kernel::kernel::vfs_proto::{NativeFileReadRequest, StatResponse};
+use kernel::kernel::{KernelError, OperationContext, PreparedRead, PreparedStat, SysReadResult};
 use tonic::Request;
+
+struct ObservedFile {
+    stat: StatResponse,
+    member: Option<NativeMember>,
+}
 
 impl VfsServiceImpl {
     pub(crate) async fn shared_stats<T: AuthedRequest>(
@@ -25,33 +30,35 @@ impl VfsServiceImpl {
             results.push(match stat {
                 PreparedStat::Observed(stat) => stat_response(stat),
                 PreparedStat::Native { zone, sources } => {
-                    self.native_file_stat(path, &zone, sources, ctx, cert.as_deref())
+                    self.observe_native_file(path, &zone, sources, ctx, cert.as_deref())
                         .await?
+                        .stat
                 }
             });
         }
         Ok(results)
     }
 
-    async fn native_file_stat(
+    async fn observe_native_file(
         &self,
         path: &str,
         zone: &str,
         sources: NativeReadSources,
         ctx: &OperationContext,
         certificate: Option<&[u8]>,
-    ) -> Result<StatResponse, KernelError> {
+    ) -> Result<ObservedFile, KernelError> {
         let observations = self
             .observe_members(zone, sources, certificate, |member| async move {
                 if member.local {
                     let kernel = self.kernel.clone();
                     let context = ctx.clone();
+                    let selected = member.clone();
                     let stat = run_blocking(move || {
-                        kernel.stat_selected_native_file(member.source(), &context)
+                        kernel.stat_selected_native_file(selected.source(), &context)
                     })
                     .await
                     .map_err(unavailable)??;
-                    return Ok(stat_response(stat));
+                    return Ok((stat_response(stat), member));
                 }
                 let (mut client, request) = member.peer_request().await?;
                 let response = client
@@ -69,30 +76,145 @@ impl VfsServiceImpl {
                         "selected disk returned invalid file attributes",
                     ));
                 }
-                Ok(response)
+                Ok((response, member))
             })
             .await?;
-        let mut found = observations.into_iter().filter(|s| s.found);
-        let Some(mut first) = found.next() else {
-            return Ok(stat_response(None));
+        let mut found = observations.into_iter().filter(|(s, _)| s.found);
+        let Some((mut first, member)) = found.next() else {
+            return Ok(ObservedFile {
+                stat: stat_response(None),
+                member: None,
+            });
         };
-        if let Some(second) = found.next() {
-            if !(first.is_directory && second.is_directory && found.all(|s| s.is_directory)) {
+        if let Some((second, _)) = found.next() {
+            if !(first.is_directory && second.is_directory && found.all(|(s, _)| s.is_directory)) {
                 return Err(KernelError::InvalidPath(format!(
                     "multiple native entries at {path}"
                 )));
             }
-            return Ok(stat_response(Some(
-                FileMetadata {
-                    path: path.into(),
-                    zone_id: Some(zone.into()),
-                    entry_type: DT_DIR,
-                    ..Default::default()
-                }
-                .into(),
-            )));
+            return Ok(ObservedFile {
+                stat: stat_response(Some(
+                    FileMetadata {
+                        path: path.into(),
+                        zone_id: Some(zone.into()),
+                        entry_type: DT_DIR,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                member: None,
+            });
         }
         first.path = path.into();
-        Ok(first)
+        Ok(ObservedFile {
+            stat: first,
+            member: Some(member),
+        })
+    }
+
+    pub(crate) async fn shared_file_read<T: AuthedRequest>(
+        &self,
+        request: &Request<T>,
+        path: &str,
+        ctx: &OperationContext,
+        timeout_ms: u64,
+        range: contracts::FileRange,
+    ) -> Result<SysReadResult, KernelError> {
+        let kernel = self.kernel.clone();
+        let input = path.to_owned();
+        let caller = ctx.clone();
+        let prepared =
+            run_blocking(move || kernel.prepare_shared_read(&input, &caller, timeout_ms, range))
+                .await
+                .map_err(unavailable)??;
+        let (zone, sources, post_hook_needed) = match prepared {
+            PreparedRead::Ready(read) => return Ok(read),
+            PreparedRead::Native {
+                zone,
+                sources,
+                post_hook_needed,
+            } => (zone, sources, post_hook_needed),
+        };
+        let certificate = self.native_agent_certificate(request, ctx);
+        let observed = self
+            .observe_native_file(path, &zone, sources, ctx, certificate.as_deref())
+            .await?;
+        if !observed.stat.found {
+            return Err(KernelError::FileNotFound(path.into()));
+        }
+        if observed.stat.entry_type != i32::from(kernel::meta_store::DT_REG) {
+            return Err(KernelError::InvalidPath(format!(
+                "expected a regular file at {path}"
+            )));
+        }
+        let member = observed
+            .member
+            .ok_or_else(|| unavailable("file has no selected member"))?;
+        let cap = self.max_message_bytes.min(u32::MAX as usize) as u64;
+        let requested = range.within(observed.stat.size as u64);
+        if requested.end - requested.start > cap {
+            return Err(KernelError::IOError(
+                "file range exceeds the transport limit".into(),
+            ));
+        }
+        // The selected source may have changed since Stat. Its open file determines EOF.
+        let length = range.length.unwrap_or(cap).min(cap) as u32;
+        member.check_membership()?;
+        let fetch = async {
+            if member.local {
+                let selected = member.clone();
+                let kernel = self.kernel.clone();
+                let context = ctx.clone();
+                let read = run_blocking(move || {
+                    kernel.read_selected_native_file(
+                        selected.source(),
+                        &context,
+                        range.offset,
+                        length,
+                    )
+                })
+                .await
+                .map_err(unavailable)??;
+                return read
+                    .map(|r| (r.bytes, r.size))
+                    .ok_or_else(|| KernelError::FileNotFound(path.into()));
+            }
+            let (mut client, source) = member.peer_request().await?;
+            let request = source.map(|source| NativeFileReadRequest {
+                source: Some(source),
+                offset: range.offset,
+                length,
+            });
+            let r = client
+                .read_native_file(request)
+                .await
+                .map_err(|error| {
+                    if error.code() == tonic::Code::NotFound {
+                        KernelError::FileNotFound(path.into())
+                    } else {
+                        observation_error(error)
+                    }
+                })?
+                .into_inner();
+            Ok((r.content, r.file_size))
+        };
+        let (content, size) = tokio::time::timeout_at(member.deadline(), fetch)
+            .await
+            .map_err(|_| unavailable("native file read deadline expired"))??;
+        member.check_membership()?;
+        let span = range.within(size);
+        if content.len() as u64 != span.end - span.start {
+            return Err(unavailable(
+                "selected disk did not return the full requested range",
+            ));
+        }
+        Ok(SysReadResult {
+            data: Some(content),
+            entry_type: kernel::meta_store::DT_REG,
+            post_hook_needed,
+            content_id: None,
+            gen: 0,
+            stream_next_offset: None,
+        })
     }
 }
