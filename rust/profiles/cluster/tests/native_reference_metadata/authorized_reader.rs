@@ -211,7 +211,16 @@ pub(super) fn verify_registrations(
             nexus_raft::prelude::RedbStore::open(disk.host.root.path().join("data/library/sm"))
                 .unwrap();
         let state = nexus_raft::prelude::FullStateMachine::new(&db).unwrap();
-        state.applied_native_sources(DIRECTORY).unwrap()
+        let exact = state.applied_native_sources(DIRECTORY).unwrap();
+        for path in [DIRECTORY, "/agents/files/left-note"] {
+            let covering = state
+                .native_sources_covering(Some("library"), path)
+                .unwrap()
+                .unwrap();
+            assert_eq!(covering.root, DIRECTORY);
+            assert_eq!(covering.members, exact);
+        }
+        exact
     });
     assert_eq!(left, right);
     assert_eq!(left.len(), members.len());
@@ -227,7 +236,49 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
     let empty = "/agents/files/empty";
     let missing = "/agents/files/missing";
     let hidden = "/agents/files/private";
-    let mut disks = enroll_reader(true, &[DIRECTORY, REPORT, empty, missing]).await;
+    let distinct = ["/agents/files/left-only", "/agents/files/right-only"];
+    let nested = [
+        "/agents/files/nested/from-left",
+        "/agents/files/nested/from-right",
+    ];
+    let mut disks = enroll_reader(
+        true,
+        &[
+            "/agents",
+            DIRECTORY,
+            REPORT,
+            empty,
+            missing,
+            distinct[0],
+            distinct[1],
+            "/agents/files/nested",
+            nested[0],
+            nested[1],
+            "/shared/agents",
+            "/shared/agents/files",
+            "/shared/agents/files/nested",
+            "/shared/agents/files/nested/from-left",
+            "/shared/agents/files/nested/from-right",
+        ],
+    )
+    .await;
+    for (disk, file) in disks.iter().zip(nested) {
+        std::fs::create_dir(disk.host.disk.join("nested")).unwrap();
+        std::fs::write(
+            disk.host
+                .disk
+                .join(file.strip_prefix("/agents/files/").unwrap()),
+            b"nested",
+        )
+        .unwrap();
+    }
+    for (disk, name) in disks.iter().zip(distinct) {
+        std::fs::write(
+            disk.host.disk.join(name.rsplit('/').next().unwrap()),
+            b"native",
+        )
+        .unwrap();
+    }
     let mut observed = std::collections::BTreeMap::new();
     for disk in &mut disks {
         std::fs::create_dir(disk.host.disk.join("empty")).unwrap();
@@ -248,6 +299,17 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
         std::fs::remove_dir(disk.host.disk.join("missing")).unwrap();
         assert!(!root.is_error);
         assert!(!root.entries.iter().any(|entry| entry.name == hidden));
+        let client_relay = disk
+            .client
+            .rpc()
+            .observe_native_directory(kernel::kernel::vfs_proto::NativeDirectoryRequest {
+                zone: "library".into(),
+                zone_path: DIRECTORY.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(client_relay.code(), tonic::Code::PermissionDenied);
         let root = root.native_directory.expect("registered local source");
         assert!(root.present);
         for (path, expected, relative) in [(empty, true, "empty"), (missing, false, "missing")] {
@@ -269,7 +331,10 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
             contracts::RpcErrorCode::PermissionError as i32
         );
         let ordinary = list(&mut disk.client, DIRECTORY, None).await;
-        assert!(!ordinary.is_error && ordinary.native_directory.is_none());
+        assert!(
+            !ordinary.is_error && ordinary.native_directory.is_none(),
+            "ordinary root: {ordinary:?}"
+        );
         let parked = disk.host.root.path().join("parked");
         std::fs::rename(&disk.host.disk, &parked).unwrap();
         let unavailable = list(&mut disk.client, missing, Some("missing")).await;
@@ -286,6 +351,73 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
         std::fs::rename(parked, &disk.host.disk).unwrap();
         observed.insert(disk.member.get(), root);
     }
+    for disk in &mut disks {
+        let until = Instant::now() + BUDGET;
+        loop {
+            let listing = list(&mut disk.client, DIRECTORY, None).await;
+            let names: Vec<_> = listing
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect();
+            if distinct.iter().all(|name| names.contains(name)) {
+                assert!(!listing.is_error && listing.native_directory.is_none());
+                assert!(!names.contains(&hidden));
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "ordinary merged directory: {listing:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    for disk in &mut disks {
+        for (start, expected) in [
+            (DIRECTORY, nested),
+            (
+                "/shared/agents",
+                [
+                    "/shared/agents/files/nested/from-left",
+                    "/shared/agents/files/nested/from-right",
+                ],
+            ),
+        ] {
+            let listing = disk
+                .client
+                .rpc()
+                .readdir(kernel::kernel::vfs_proto::ReaddirRequest {
+                    path: start.to_owned(),
+                    recursive: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+            assert!(
+                !listing.is_error && expected.iter().all(|p| names.contains(p)),
+                "recursive {start}: {listing:?}"
+            );
+            assert!(!names.iter().any(|path| path.ends_with("/private")));
+            if start == "/shared/agents" {
+                assert!(!names.contains(&"/shared/agents/files/report"));
+            }
+        }
+    }
+    let parked = disks[1].host.root.path().join("parked-peer");
+    std::fs::rename(&disks[1].host.disk, &parked).unwrap();
+    let partial = list(&mut disks[0].client, DIRECTORY, None).await;
+    std::fs::rename(parked, &disks[1].host.disk).unwrap();
+    assert!(
+        partial.is_error && partial.entries.is_empty(),
+        "offline source returned a partial directory: {partial:?}"
+    );
+    assert!(list(&mut disks[0].client, DIRECTORY, None)
+        .await
+        .entries
+        .iter()
+        .any(|e| e.name == distinct[1]));
     let committed = verify_registrations(disks);
     for (member, source) in &committed {
         let obs = &observed[member];

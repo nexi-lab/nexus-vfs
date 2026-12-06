@@ -23,6 +23,11 @@ fn below_boundary(path: &str, boundaries: &BTreeSet<String>) -> bool {
     false
 }
 
+fn visible_owner(owner: Option<&str>, zone: &str, is_admin: bool) -> bool {
+    let owner = owner.unwrap_or(contracts::ROOT_ZONE_ID);
+    is_admin || zone == contracts::ROOT_ZONE_ID || owner == contracts::ROOT_ZONE_ID || owner == zone
+}
+
 fn record_error(slot: &mut Option<KernelError>, error: KernelError) {
     tracing::warn!(?error, "directory scan incomplete");
     slot.get_or_insert(error);
@@ -63,59 +68,11 @@ impl DirectoryScan<'_> {
 
 type Source = (bool, String, String);
 enum Step {
-    Scan(String),
+    Scan { path: String, mount_boundary: bool },
     Leave(Source),
 }
 
 impl Kernel {
-    /// Serve one captured local level. Collected entries also include visible VFS metadata.
-    pub fn peer_directory(
-        &self,
-        path: &str,
-        relative_path: &str,
-        ctx: &OperationContext,
-    ) -> Result<PeerDirectory, KernelError> {
-        let native = OnceCell::new();
-        let entries = self.try_directory_entries(
-            path,
-            &ctx.zone_id,
-            ctx.is_admin,
-            DirectoryScan::Peer(Some(PeerRequest {
-                ctx,
-                relative_path,
-                native: &native,
-            })),
-        )?;
-        Ok(PeerDirectory {
-            entries,
-            native: native.into_inner().ok_or_else(|| KernelError::WouldBlock(
-                format!("no confirmed native directory observation for {path} at the requested export path")
-            ))?,
-        })
-    }
-
-    fn peer_child_read(
-        &self,
-        path: &str,
-        parent: &RouteResult,
-        ctx: &OperationContext,
-    ) -> Result<(), KernelError> {
-        let child = self
-            .vfs_router
-            .try_route(path, &ctx.zone_id)
-            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
-            .ok_or_else(|| {
-                KernelError::WouldBlock("directory mount changed during listing".into())
-            })?;
-        if child.zone_id != parent.zone_id
-            && extract_zone_from_canonical(&child.mount_point).1 != path
-        {
-            // A new parent binding must not use grants from its replacement to disclose old names.
-            self.check_metadata_permission_at(path, Some(parent), crate::Permission::Read, ctx)?;
-        }
-        self.check_metadata_permission_at(path, Some(&child), crate::Permission::Read, ctx)
-    }
-
     /// The directories a row at `path` implies, as segments relative to a listing
     /// rooted at `global_prefix`: under `/agents/`, a row at
     /// `/agents/deep/conversations/x` implies `deep`, and recursively also
@@ -430,90 +387,26 @@ impl Kernel {
         scan: DirectoryScan<'_>,
         error: &mut Option<KernelError>,
     ) -> Vec<(String, u8)> {
-        let opts = scan.options();
-        if let Err(e) = validate_path_fast(path) {
-            record_error(error, e);
-            return Vec::new();
-        }
-        let root = path.trim_end_matches('/');
-        let root = if root.is_empty() { "/" } else { root };
-        let native = if opts.recursive {
-            self.vfs_router
-                .child_mounts_under(root, zone)
-                .into_iter()
-                .collect()
-        } else {
-            BTreeSet::new()
+        let mut walk = match DirectoryWalk::new(self, path, zone, scan.options()) {
+            Ok(walk) => walk,
+            Err(cause) => {
+                record_error(error, cause);
+                return Vec::new();
+            }
         };
-        let mut result = Entries::new();
-        let mut active = BTreeSet::new();
-        let mut pending = vec![Step::Scan(root.to_owned())];
-        while let Some(step) = pending.pop() {
-            let surface = match step {
-                Step::Leave(id) => {
-                    active.remove(&id);
-                    continue;
-                }
-                Step::Scan(path) => path,
-            };
-            let route = match self.vfs_router.try_route(&surface, zone) {
-                Ok(route) => route,
-                Err(e) => {
-                    record_error(error, KernelError::from_metastore(&e, e.to_string()));
-                    continue;
-                }
-            };
-            if let DirectoryScan::Peer(Some(peer)) = scan {
-                if let Err(cause) = self.check_metadata_permission_at(
-                    &surface,
-                    route.as_ref(),
-                    crate::Permission::Read,
-                    peer.ctx,
-                ) {
-                    record_error(error, cause);
-                    continue;
-                }
+        while let Some(next) = walk.next(self, zone) {
+            match next {
+                Ok((surface, route)) => walk.scan_local(self, &surface, &route, scan, error),
+                Err(cause) => record_error(error, cause),
             }
-            let Some(route) = route else { continue };
-            if surface != root && extract_zone_from_canonical(&route.mount_point).1 != surface {
-                let e = crate::meta_store::MetaStoreError::Unavailable(format!(
-                    "mount at {surface} is unavailable"
-                ));
-                record_error(error, KernelError::from_metastore(&e, e.to_string()));
-                continue;
-            }
-            if opts.recursive {
-                let federated = route.backend_role == BackendRole::ContentStorage;
-                let owner = if federated {
-                    &route.zone_id
-                } else {
-                    &route.mount_point
-                };
-                let id = (federated, owner.clone(), route.backend_path.clone());
-                if !active.insert(id.clone()) {
-                    record_error(
-                        error,
-                        KernelError::InvalidPath(format!("mount cycle at {surface}")),
-                    );
-                    continue;
-                }
-                pending.push(Step::Leave(id));
-            }
-            let children =
-                self.scan_mount_into(&route, &surface, scan, &mut result, &native, error);
-            pending.extend(children.into_iter().rev().map(Step::Scan));
         }
-        result
-            .into_iter()
-            .filter(|(_, (_, owner))| {
-                let owner = owner.as_deref().unwrap_or(contracts::ROOT_ZONE_ID);
-                is_admin
-                    || zone == contracts::ROOT_ZONE_ID
-                    || owner == contracts::ROOT_ZONE_ID
-                    || owner == zone
-            })
-            .map(|(path, (kind, _))| (path, kind))
-            .take(opts.limit.unwrap_or(usize::MAX))
+        walk.visible(zone, is_admin)
+            .take(scan.options().limit.unwrap_or(usize::MAX))
             .collect()
     }
 }
+
+mod native;
+mod walk;
+use walk::DirectoryWalk;
+pub use walk::SelectedDirectory;

@@ -1094,7 +1094,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// Replication membership mirrored from the same authoritative tracker.
     /// This point read keeps network ingress independent of the actor channel.
     #[cfg(all(feature = "grpc", has_protos))]
-    pub(crate) fn is_replication_member(&self, node_id: u64) -> bool {
+    pub fn is_replication_member(&self, node_id: u64) -> bool {
         !self.msg_tx.is_closed()
             && self
                 .cached_membership

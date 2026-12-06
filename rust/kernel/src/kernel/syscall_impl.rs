@@ -3732,20 +3732,19 @@ impl Kernel {
             DirectoryScan::Client(opts),
         )?;
         if entries.is_empty() {
-            // Empty enumeration is ambiguous — resolve existence via the one
-            // authority. Only reached on an empty result, so the common
-            // non-empty listing keeps its exact cost.
-            match self.try_stat(parent_path, zone_id)? {
-                None => return Err(KernelError::FileNotFound(parent_path.to_string())),
-                Some(s) if !s.is_directory => {
-                    return Err(KernelError::InvalidPath(format!(
-                        "not a directory: {parent_path}"
-                    )))
-                }
-                Some(_) => {}
-            }
+            self.check_empty_directory(parent_path, zone_id)?;
         }
         Ok(entries)
+    }
+
+    pub(super) fn check_empty_directory(&self, path: &str, zone: &str) -> Result<(), KernelError> {
+        match self.try_stat(path, zone)? {
+            None => Err(KernelError::FileNotFound(path.to_owned())),
+            Some(s) if !s.is_directory => {
+                Err(KernelError::InvalidPath(format!("not a directory: {path}")))
+            }
+            Some(_) => Ok(()),
+        }
     }
 
     /// Paginated readdir: returns a page of children with cursor-based

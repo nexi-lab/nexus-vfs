@@ -47,7 +47,7 @@ pub struct FederationClient {
     // The host owns shutdown. Peer pools may outlive a registry/service field
     // during teardown and must never become a runtime's final async owner.
     runtime: tokio::runtime::Handle,
-    channels: PeerChannels,
+    pub(crate) channels: PeerChannels,
     timeout: Duration,
 }
 
