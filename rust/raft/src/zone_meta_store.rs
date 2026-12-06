@@ -688,8 +688,9 @@ impl MetaStore for ZoneMetaStore {
     fn native_read_sources(
         &self,
         path: &str,
+        lookup: kernel::abc::meta_store::NativeLookup,
     ) -> Result<Option<kernel::abc::meta_store::NativeReadSources>, MetaStoreError> {
-        native::read_sources(self, path)
+        native::read_sources(self, path, lookup)
     }
 
     fn native_mount_registration(

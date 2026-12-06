@@ -349,6 +349,7 @@ impl FullStateMachine {
         &self,
         owner_zone: Option<&str>,
         path: &str,
+        lookup: kernel::abc::meta_store::NativeLookup,
     ) -> Result<Option<kernel::abc::meta_store::NativeSources>> {
         use crate::transport::proto::nexus::core::FileMetadata;
         use prost::Message;
@@ -371,6 +372,7 @@ impl FullStateMachine {
             .txn
             .open_table(TableDefinition::<&[u8], &[u8]>::new(&view.metadata))
             .map_err(failed)?;
+        let file = lookup == kernel::abc::meta_store::NativeLookup::File;
         // A child registration left behind below an intervening declaration
         // cannot become an ingress route back into the parent zone.
         let parts = std::iter::once("/")
@@ -379,6 +381,9 @@ impl FullStateMachine {
         let mut driver = None;
         for prefix in parts {
             if let Some(row) = namespace.get(prefix.as_bytes()).map_err(failed)? {
+                if file && prefix == path {
+                    return Ok(None);
+                }
                 let meta = FileMetadata::decode(row.value()).map_err(failed)?;
                 if super::super::mount_projection::is_declaration(&meta) {
                     if Some(meta.target_zone_id.as_str()) != owner_zone {
@@ -397,6 +402,13 @@ impl FullStateMachine {
         loop {
             let members = attached_sources(&rows, &selection_prefix(SELECTED, candidate))?;
             if !members.is_empty() {
+                // Mount roots and implicit VFS directories already own their names.
+                if file
+                    && (candidate == path
+                        || table_has_prefix(&namespace, format!("{path}/").as_bytes())?)
+                {
+                    return Ok(None);
+                }
                 return Ok(Some(kernel::abc::meta_store::NativeSources {
                     root: candidate.to_owned(),
                     members,

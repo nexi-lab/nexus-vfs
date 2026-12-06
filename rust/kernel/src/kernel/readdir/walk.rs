@@ -195,7 +195,9 @@ impl AuthorizedWalk {
             let selected = route
                 .metastore
                 .as_deref()
-                .map(|ms| ms.native_read_sources(&path))
+                .map(|ms| {
+                    ms.native_read_sources(&path, crate::abc::meta_store::NativeLookup::Directory)
+                })
                 .transpose()
                 .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
                 .flatten();

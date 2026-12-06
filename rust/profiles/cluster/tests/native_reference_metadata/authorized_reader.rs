@@ -38,10 +38,14 @@ pub(super) struct EnrolledDisk {
     pub(super) host: DiskHost,
     pub(super) client: Vfs,
     member: NonZeroU64,
+    agent_der: Vec<u8>,
 }
 
 const DIRECTORY: &str = "/agents/files";
 const REPORT: &str = "/agents/files/report";
+
+#[path = "authorized_reader/source_stat.rs"]
+mod source_stat;
 
 /// Both endpoints authenticate the same agent. Grants are applied through the founder.
 pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [EnrolledDisk; 2] {
@@ -138,6 +142,8 @@ pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [En
         NonZeroU64::new(local_node_identity(&cert, &grant.ca_pem).unwrap().node_id).unwrap()
     });
     assert_ne!(left_id, right_id);
+    let agent_der =
+        lib::transport_primitives::first_certificate_der(&grant.cert_pem, "reader").unwrap();
     let config = ClientConfig {
         tls: Some(TlsConfig {
             ca_pem: grant.ca_pem,
@@ -191,12 +197,14 @@ pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [En
             host: first,
             client: a,
             member: left_id,
+            agent_der: agent_der.clone(),
         },
         EnrolledDisk {
             daemon: peer,
             host: second,
             client: b,
             member: right_id,
+            agent_der,
         },
     ]
 }
@@ -214,7 +222,11 @@ pub(super) fn verify_registrations(
         let exact = state.applied_native_sources(DIRECTORY).unwrap();
         for path in [DIRECTORY, "/agents/files/left-note"] {
             let covering = state
-                .native_sources_covering(Some("library"), path)
+                .native_sources_covering(
+                    Some("library"),
+                    path,
+                    kernel::abc::meta_store::NativeLookup::Directory,
+                )
                 .unwrap()
                 .unwrap();
             assert_eq!(covering.root, DIRECTORY);
@@ -303,7 +315,7 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
         let client_relay = disk
             .client
             .rpc()
-            .observe_native_directory(kernel::kernel::vfs_proto::NativeDirectoryRequest {
+            .observe_native_directory(kernel::kernel::vfs_proto::NativeSourceRequest {
                 zone: "library".into(),
                 zone_path: DIRECTORY.into(),
                 ..Default::default()

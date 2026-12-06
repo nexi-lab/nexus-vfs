@@ -59,7 +59,10 @@ service NexusVFSService {
 
   // A data-zone Node relays an authenticated agent's one-level native lookup.
   // The recipient validates the caller and the selected disk for this lookup.
-  rpc ObserveNativeDirectory(NativeDirectoryRequest) returns (ReaddirResponse);
+  rpc ObserveNativeDirectory(NativeSourceRequest) returns (ReaddirResponse);
+  // Point lookup on one specified disk. A successful reply confirms the requested
+  // installation and revision. found=false requires a reachable source root.
+  rpc StatNativeFile(NativeSourceRequest) returns (StatResponse);
 
   // Vectored stat — single redb txn on the optimized KernelConvenience
   // override. Per-path not-found is in-band (`found = false`).
@@ -441,7 +444,7 @@ message ReaddirRequest {
   optional string native_relative_path = 7;
 }
 
-message NativeDirectoryRequest {
+message NativeSourceRequest {
   string zone = 1;
   string zone_path = 2;
   bytes installation = 3;

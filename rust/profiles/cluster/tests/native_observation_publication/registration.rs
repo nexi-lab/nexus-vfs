@@ -139,7 +139,10 @@ fn replaced_mount_cannot_reclaim_its_subtree_after_the_new_owner_loses_a_reply()
     }
     assert_eq!(first.confirmed_revision(), None);
     let projected = store
-        .native_read_sources("/shelf/part/title")
+        .native_read_sources(
+            "/shelf/part/title",
+            kernel::abc::meta_store::NativeLookup::File,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(projected.zone_path, "/library/books/part/title");

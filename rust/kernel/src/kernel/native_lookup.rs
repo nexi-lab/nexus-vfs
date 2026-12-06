@@ -1,5 +1,6 @@
 //! Live file and directory observations from the filesystem captured by a mount.
-use super::{KernelError, StatResult};
+use super::{validate_path_fast, Kernel, KernelError, OperationContext, StatResult};
+use crate::abc::meta_store::{NativeLookup, NativeMountReceipt};
 use crate::abc::object_store::{BackendStat, ObjectStore, ReferenceMetadata, StorageError};
 use crate::meta_store::{FileMetadata, DT_DIR, DT_REG};
 use crate::vfs_router::RouteResult;
@@ -31,6 +32,17 @@ impl FileAttributes {
                 is_dir: stat.is_dir,
             },
         }
+    }
+
+    pub(super) fn into_stat(self, path: &str, zone: &str) -> StatResult {
+        let mut stat = StatResult::from(FileMetadata {
+            path: path.into(),
+            zone_id: Some(zone.into()),
+            entry_type: if self.basic().is_dir { DT_DIR } else { DT_REG },
+            ..Default::default()
+        });
+        self.apply(&mut stat);
+        stat
     }
 
     pub(super) fn apply(self, stat: &mut StatResult) {
@@ -84,12 +96,19 @@ pub(super) fn is_missing(error: &StorageError) -> bool {
         || matches!(error, StorageError::IOError(e) if e.kind() == ErrorKind::NotFound)
 }
 
+fn stat_root(backend: &dyn ObjectStore, root: &str) -> Result<(), StorageError> {
+    if backend.stat(root)?.is_dir {
+        Ok(())
+    } else {
+        Err(StorageError::IOError(ErrorKind::NotADirectory.into()))
+    }
+}
+
 /// Object-only stores have no directory root. Hierarchical stores must be
 /// able to reach theirs before a failed child lookup can establish absence.
 fn check_root(backend: &dyn ObjectStore, root: &str) -> Result<(), StorageError> {
-    match backend.stat(root) {
-        Ok(root) if root.is_dir => Ok(()),
-        Ok(_) => Err(StorageError::IOError(ErrorKind::NotADirectory.into())),
+    match stat_root(backend, root) {
+        Ok(()) => Ok(()),
         Err(stat @ (StorageError::NotSupported(_) | StorageError::NotFound(_))) => {
             // A virtual filesystem may only stat leaves. If it cannot list
             // the root either, keep any concrete failure from stat.
@@ -169,14 +188,8 @@ pub(super) fn children(
         return Err(failure(path, problem));
     }
     if selected_root.is_some() {
-        match backend.stat(root) {
-            Ok(stat) if stat.is_dir => {}
-            Ok(_) => {
-                return Err(root_failure(
-                    path,
-                    StorageError::IOError(ErrorKind::NotADirectory.into()),
-                ))
-            }
+        match stat_root(backend, root) {
+            Ok(()) => {}
             Err(StorageError::NotSupported(_)) => return Ok(DirectoryChildren::Unsupported),
             Err(e) => return Err(root_failure(path, e)),
         }
@@ -187,5 +200,104 @@ pub(super) fn children(
         Ok(DirectoryChildren::Missing)
     } else {
         Err(KernelError::InvalidPath(format!("not a directory: {path}")))
+    }
+}
+
+impl Kernel {
+    /// Resolve the committed disk and check the original agent on this member's projection.
+    pub(super) fn selected_native_route(
+        &self,
+        zone: &str,
+        key: &str,
+        relative: &str,
+        expected: NativeMountReceipt,
+        ctx: &OperationContext,
+        lookup: NativeLookup,
+    ) -> Result<(String, RouteResult, OperationContext), KernelError> {
+        validate_path_fast(key)?;
+        for projection in self.vfs_router.zone_routes(zone, key) {
+            let projection =
+                projection.map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+            let route = &projection.route;
+            if !route
+                .observer
+                .confirmed_path(&route.backend_path)
+                .is_some_and(|p| p.relative == relative && p.receipt == expected)
+            {
+                continue;
+            }
+            let mut local = ctx.clone();
+            local.zone_id = projection.lookup_zone;
+            self.check_metadata_permission_at(
+                &projection.visible,
+                Some(route),
+                crate::Permission::Read,
+                &local,
+            )?;
+            let current = route
+                .metastore
+                .as_deref()
+                .map(|m| m.native_read_sources(&projection.visible, lookup))
+                .transpose()
+                .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
+                .flatten();
+            if !current.is_some_and(|s| {
+                s.zone_path == key && s.selected.members.get(&s.local_member) == Some(&expected)
+            }) {
+                return Err(KernelError::WouldBlock(
+                    "native source selection changed".into(),
+                ));
+            }
+            return Ok((projection.visible, projection.route, local));
+        }
+        Err(KernelError::WouldBlock(
+            "selected native installation is unavailable".into(),
+        ))
+    }
+
+    /// Inspect only the selected installation. Missing requires a reachable disk root.
+    pub fn stat_selected_native_file(
+        &self,
+        zone: &str,
+        key: &str,
+        relative: &str,
+        expected: NativeMountReceipt,
+        ctx: &OperationContext,
+    ) -> Result<Option<StatResult>, KernelError> {
+        let (_, route, _) =
+            self.selected_native_route(zone, key, relative, expected, ctx, NativeLookup::File)?;
+        let selection = route
+            .observer
+            .confirmed_path(&route.backend_path)
+            .filter(|s| s.receipt == expected && s.relative == relative)
+            .ok_or_else(|| KernelError::WouldBlock("native installation changed".into()))?;
+        let backend = route
+            .namespace_backend()
+            .ok_or_else(|| KernelError::WouldBlock("native disk unavailable".into()))?;
+        let attrs = match backend.reference_metadata(&route.backend_path) {
+            Some(result) => result
+                .map(FileAttributes::Full)
+                .map_err(StorageError::IOError),
+            None => backend.stat(&route.backend_path).map(FileAttributes::Basic),
+        };
+        let stat = match attrs {
+            Ok(attrs) => Some(attrs.into_stat(key, zone)),
+            Err(e) if is_missing(&e) => {
+                stat_root(backend, selection.backend_root).map_err(|e| {
+                    if matches!(&e, StorageError::IOError(error) if error.kind() == ErrorKind::PermissionDenied) {
+                        return failure(key, e);
+                    }
+                    KernelError::WouldBlock(format!("cannot confirm the selected disk root for {key}: {e:?}"))
+                })?;
+                None
+            }
+            Err(e) => return Err(failure(key, e)),
+        };
+        if route.observer.confirmed_revision() != Some(expected.revision) {
+            return Err(KernelError::WouldBlock(
+                "native installation changed".into(),
+            ));
+        }
+        Ok(stat)
     }
 }
