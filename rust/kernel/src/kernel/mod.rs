@@ -115,6 +115,7 @@ mod readdir;
 pub use readdir::{NativeDirectoryObservation, PeerDirectory, SelectedDirectory};
 mod rename_drain;
 mod stat;
+pub use stat::PreparedStat;
 pub mod syscall;
 pub mod syscall_async;
 mod syscall_impl;
@@ -319,6 +320,15 @@ pub struct ReadRequest {
     pub offset: u64,
     pub len: Option<u64>,
     pub timeout_ms: u64,
+}
+
+impl ReadRequest {
+    fn range(&self) -> contracts::FileRange {
+        contracts::FileRange {
+            offset: self.offset,
+            length: self.len,
+        }
+    }
 }
 
 /// Per-request entry for `Kernel::sys_write` (batch variant).

@@ -4,7 +4,8 @@ use super::native_lookup::{file_attributes, FileAttributes};
 use super::syscall_impl::has_local_content_origin;
 use super::{validate_path_fast, Kernel, KernelError, StatResult};
 use crate::abc::meta_store::{
-    FileMetadata, MetaStore, MetaStoreError, StatLookup, DT_DIR, DT_MOUNT, DT_STREAM,
+    FileMetadata, MetaStore, MetaStoreError, NativeReadSources, SharedStatLookup, StatLookup,
+    DT_DIR, DT_MOUNT, DT_STREAM,
 };
 use crate::vfs_router::RouteResult;
 use std::io;
@@ -21,6 +22,22 @@ fn observe_io<T>(observation: io::Result<T>) -> Result<Option<T>, KernelError> {
 }
 fn store_error(e: MetaStoreError) -> KernelError {
     KernelError::from_metastore(&e, e.to_string())
+}
+
+/// An ordinary Stat either has an authoritative answer or needs live observations
+/// from the installations selected by the owning zone.
+pub enum PreparedStat {
+    Observed(Option<StatResult>),
+    Native {
+        zone: String,
+        sources: NativeReadSources,
+    },
+}
+
+impl From<Option<StatResult>> for PreparedStat {
+    fn from(stat: Option<StatResult>) -> Self {
+        Self::Observed(stat)
+    }
 }
 
 impl Kernel {
@@ -50,36 +67,45 @@ impl Kernel {
     }
 
     pub fn try_stat(&self, path: &str, zone: &str) -> Result<Option<StatResult>, KernelError> {
-        self.observe_stat(path, zone, true)
+        self.observe_stat(path, zone, namespace_stats, |p, route, lookup| {
+            self.finish_stat(p, zone, route, lookup, true)
+        })
     }
 
     /// A peer probe observes this host without forwarding to another peer.
     pub fn stat_for_peer(&self, path: &str, zone: &str) -> Result<Option<StatResult>, KernelError> {
-        self.observe_stat(path, zone, false)
+        self.observe_stat(path, zone, namespace_stats, |p, route, lookup| {
+            self.finish_stat(p, zone, route, lookup, false)
+        })
     }
 
-    fn observe_stat(
+    fn observe_stat<L: From<StatLookup>, T: From<Option<StatResult>>>(
         &self,
         path: &str,
         zone: &str,
-        fan_out: bool,
-    ) -> Result<Option<StatResult>, KernelError> {
+        lookup_misses: impl Fn(&dyn MetaStore, &[&str]) -> Result<Vec<L>, MetaStoreError>,
+        finish: impl Fn(&str, RouteResult, L) -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
         let route = match self.stat_target(path, zone)? {
-            StatTarget::Observed(result) => return Ok(result),
+            StatTarget::Observed(result) => return Ok(result.into()),
             StatTarget::Mount(route) => route,
         };
         if let Some(view) = open_read_view(&route)? {
-            return self.stat_in_file_view(path, zone, route, view.as_ref());
+            return self
+                .stat_in_file_view(path, zone, route, view.as_ref())
+                .map(T::from);
         }
         let lookup = if let Some(store) = route.metastore.as_ref() {
             if let Some(entry) = store.get(path).map_err(store_error)? {
-                return self.stat_from_metadata(path, zone, route, entry);
+                return self
+                    .stat_from_metadata(path, zone, route, entry)
+                    .map(T::from);
             }
-            resolve_miss(store.as_ref(), path)?
+            one_lookup(lookup_misses(store.as_ref(), &[path]).map_err(store_error)?)?
         } else {
-            StatLookup::Missing
+            StatLookup::Missing.into()
         };
-        self.finish_stat(path, zone, route, lookup, fan_out)
+        finish(path, route, lookup)
     }
 
     pub fn try_stat_batch(
@@ -87,23 +113,69 @@ impl Kernel {
         paths: &[String],
         zone: &str,
     ) -> Result<Vec<Option<StatResult>>, KernelError> {
+        self.observe_stat_batch(paths, zone, namespace_stats, |p, route, lookup| {
+            self.finish_stat(p, zone, route, lookup, true)
+        })
+    }
+
+    /// Preserve the ordinary mount and inode fast paths. Only a namespace miss
+    /// can require a confirmed selection and work on another member.
+    pub fn prepare_shared_stats(
+        &self,
+        paths: &[String],
+        ctx: &super::OperationContext,
+    ) -> Result<Vec<PreparedStat>, KernelError> {
+        let finish = |path: &str, route: RouteResult, lookup| match lookup {
+            SharedStatLookup::Native(sources) => {
+                self.check_metadata_permission_at(
+                    path,
+                    Some(&route),
+                    crate::Permission::Read,
+                    ctx,
+                )?;
+                Ok(PreparedStat::Native {
+                    zone: route.zone_id,
+                    sources,
+                })
+            }
+            SharedStatLookup::Namespace(lookup) => self
+                .finish_stat(path, &ctx.zone_id, route, lookup, true)
+                .map(PreparedStat::Observed),
+        };
+        let misses =
+            |store: &dyn MetaStore, paths: &[&str]| store.resolve_shared_stat_misses(paths);
+        if let [path] = paths {
+            return self
+                .observe_stat(path, &ctx.zone_id, misses, finish)
+                .map(|s| vec![s]);
+        }
+        self.observe_stat_batch(paths, &ctx.zone_id, misses, finish)
+    }
+
+    fn observe_stat_batch<L: From<StatLookup>, T: From<Option<StatResult>>>(
+        &self,
+        paths: &[String],
+        zone: &str,
+        lookup_misses: impl Fn(&dyn MetaStore, &[&str]) -> Result<Vec<L>, MetaStoreError>,
+        finish: impl Fn(&str, RouteResult, L) -> Result<T, KernelError>,
+    ) -> Result<Vec<T>, KernelError> {
         use std::borrow::Cow;
         use std::collections::BTreeMap;
-        let mut results: Vec<_> = (0..paths.len()).map(|_| None).collect();
+        let mut results: Vec<_> = (0..paths.len()).map(|_| T::from(None)).collect();
         let mut groups = BTreeMap::new();
         let mut views = BatchFileViews::default();
         for (index, path) in paths.iter().enumerate() {
             match self.stat_target(path, zone)? {
-                StatTarget::Observed(result) => results[index] = result,
+                StatTarget::Observed(result) => results[index] = result.into(),
                 StatTarget::Mount(route) => {
                     if let Some(view) = views.get(&route)? {
-                        results[index] =
-                            self.stat_in_file_view(path, zone, route, view.as_ref())?;
+                        results[index] = self
+                            .stat_in_file_view(path, zone, route, view.as_ref())?
+                            .into();
                         continue;
                     }
                     let Some(store) = route.metastore.clone() else {
-                        results[index] =
-                            self.finish_stat(path, zone, route, StatLookup::Missing, true)?;
+                        results[index] = finish(path, route, StatLookup::Missing.into())?;
                         continue;
                     };
                     let group = groups
@@ -127,7 +199,9 @@ impl Kernel {
             for ((i, route), row) in group.into_iter().zip(rows) {
                 match row {
                     Some(entry) => {
-                        results[i] = self.stat_from_metadata(&paths[i], zone, route, entry)?
+                        results[i] = self
+                            .stat_from_metadata(&paths[i], zone, route, entry)?
+                            .into()
                     }
                     None => misses.push((i, route)),
                 }
@@ -136,12 +210,12 @@ impl Kernel {
                 continue;
             }
             let keys: Vec<_> = misses.iter().map(|(i, _)| paths[*i].as_str()).collect();
-            let observations = store.resolve_stat_misses(&keys).map_err(store_error)?;
+            let observations = lookup_misses(store.as_ref(), &keys).map_err(store_error)?;
             if observations.len() != misses.len() {
                 return Err(incomplete());
             }
             for ((i, route), lookup) in misses.into_iter().zip(observations) {
-                results[i] = self.finish_stat(&paths[i], zone, route, lookup, true)?;
+                results[i] = finish(&paths[i], route, lookup)?;
             }
         }
         Ok(results)
@@ -301,7 +375,17 @@ fn directory(path: &str, route: &RouteResult, kind: u8) -> StatResult {
     })
 }
 pub(super) fn resolve_miss(store: &dyn MetaStore, path: &str) -> Result<StatLookup, KernelError> {
-    let mut results = store.resolve_stat_misses(&[path]).map_err(store_error)?;
+    one_lookup(namespace_stats(store, &[path]).map_err(store_error)?)
+}
+
+fn namespace_stats(
+    store: &dyn MetaStore,
+    paths: &[&str],
+) -> Result<Vec<StatLookup>, MetaStoreError> {
+    store.resolve_stat_misses(paths)
+}
+
+fn one_lookup<T>(mut results: Vec<T>) -> Result<T, KernelError> {
     if results.len() != 1 {
         return Err(incomplete());
     }
