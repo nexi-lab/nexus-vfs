@@ -322,6 +322,15 @@ pub struct ReadRequest {
     pub timeout_ms: u64,
 }
 
+impl ReadRequest {
+    fn range(&self) -> contracts::FileRange {
+        contracts::FileRange {
+            offset: self.offset,
+            length: self.len,
+        }
+    }
+}
+
 /// Per-request entry for `Kernel::sys_write` (batch variant).
 pub struct WriteRequest {
     pub path: String,

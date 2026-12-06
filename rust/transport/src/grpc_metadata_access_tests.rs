@@ -455,6 +455,37 @@ async fn file_reads_preserve_the_metadata_refusal_with_local_bytes_present() {
 }
 
 #[tokio::test]
+async fn ordinary_file_read_honors_offsets_over_tcp() {
+    use kernel::kernel::vfs_proto::ReadRequest;
+
+    let (service, grants) = fixture();
+    let path = "/docs/b-own.txt";
+    grants.lock().unwrap().insert(path.into());
+    let (mut client, stop, server) = serve(service).await;
+    for (offset, expected) in [
+        (0, &b"secret"[..]),
+        (1, b"ecret"),
+        (6, b""),
+        (u64::MAX, b""),
+    ] {
+        let read = client
+            .read(ReadRequest {
+                path: path.into(),
+                offset,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!read.is_error);
+        assert_eq!(read.content, expected, "offset={offset}");
+        assert_eq!(read.size, expected.len() as i64);
+    }
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn file_writes_over_tcp_return_the_refused_revision_lookup() {
     use kernel::kernel::convenience::{KernelConvenience, MountOptions};
     use kernel::kernel::vfs_proto::{BatchWriteItemRequest, BatchWriteRequest, WriteRequest};
