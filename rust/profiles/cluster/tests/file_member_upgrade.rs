@@ -247,6 +247,15 @@ async fn assert_previous_file_query_unsupported(member: &Member) {
         matches!(error, TransportError::Rpc(ref reason) if reason.contains("Unknown query type")),
         "{error}"
     );
+    let binary =
+        std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into());
+    let failed = member.confirm_publication(&binary, ZONE, uuid::Uuid::now_v7());
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("Unknown query"),
+        "{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
 }
 
 async fn assert_refuses_released_member(manager: &ZoneManager, old: &Member) {
