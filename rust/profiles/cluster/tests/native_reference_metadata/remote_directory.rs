@@ -154,35 +154,108 @@ async fn both_exporters_can_list_and_read_distinct_files_at_the_same_mount() {
         );
     }
 
+    read_both_disks(
+        &mut left,
+        &mut right,
+        root,
+        [left_dir, right_dir],
+        [
+            (&left_file, left_bytes.as_slice()),
+            (&right_file, right_bytes.as_slice()),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(!first.disk.join("right/note").exists());
+    assert!(!second.disk.join("left/note").exists());
+}
+
+async fn read_both_disks(
+    left: &mut Vfs,
+    right: &mut Vfs,
+    root: &str,
+    entries: [&str; 2],
+    files: [(&str, &[u8]); 2],
+) -> Result<(), String> {
+    let [(left_file, left_bytes), (right_file, right_bytes)] = files;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let (a, b) = tokio::join!(left.readdir_names(root, ""), right.readdir_names(root, ""));
         let (from_right, from_left) = tokio::join!(
-            left.read_file(&right_file, ""),
-            right.read_file(&left_file, "")
+            left.read_file(right_file, ""),
+            right.read_file(left_file, "")
         );
         let complete = |names: &Result<Vec<String>, String>| {
             names.as_ref().is_ok_and(|items| {
-                [left_dir, right_dir]
+                entries
                     .iter()
                     .all(|dir| items.iter().any(|name| name == dir))
             })
         };
         if complete(&a)
             && complete(&b)
-            && from_right.as_deref() == Ok(right_bytes.as_slice())
-            && from_left.as_deref() == Ok(left_bytes.as_slice())
+            && from_right.as_deref() == Ok(right_bytes)
+            && from_left.as_deref() == Ok(left_bytes)
         {
-            break;
+            return Ok(());
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "left list={a:?}, read={from_right:?}; right list={b:?}, read={from_left:?}"
-        );
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "left list={a:?}, read={from_right:?}; right list={b:?}, read={from_left:?}"
+            ));
+        }
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     }
-    assert!(!first.disk.join("right/note").exists());
-    assert!(!second.disk.join("left/note").exists());
+}
+
+/// An agent enters through its ordinary local endpoint on each side. The
+/// two grants and the certificate are identical for direct and remote reads.
+#[cfg(feature = "http-api")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires two enrolled exporters and a signed native connector"]
+async fn an_authorized_agent_reads_both_registered_native_disks_from_either_endpoint() {
+    let root = "/agents/files";
+    let left_path = "/agents/files/left-note";
+    let right_path = "/agents/files/right-note";
+    let [mut left, mut right] =
+        super::authorized_reader::enroll_reader(true, &[root, left_path, right_path]).await;
+    let left_bytes = b"left disk";
+    let right_bytes = b"right disk";
+    for (member, name, path, bytes) in [
+        (&mut left, "left-note", left_path, left_bytes.as_slice()),
+        (&mut right, "right-note", right_path, right_bytes.as_slice()),
+    ] {
+        std::fs::write(member.host.disk.join(name), bytes).unwrap();
+        let deadline = tokio::time::Instant::now() + BUDGET;
+        loop {
+            let read = member.client.read_file(path, "").await;
+            let names = member.client.readdir_names(root, "").await;
+            if read.as_deref() == Ok(bytes)
+                && names
+                    .as_ref()
+                    .is_ok_and(|names| names.iter().any(|name| name == path))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "direct {path}: {read:?}, {names:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    let observed = read_both_disks(
+        &mut left.client,
+        &mut right.client,
+        root,
+        [left_path, right_path],
+        [(left_path, left_bytes), (right_path, right_bytes)],
+    )
+    .await;
+    assert!(!left.host.disk.join("right-note").exists());
+    assert!(!right.host.disk.join("left-note").exists());
+    super::authorized_reader::verify_registrations([left, right]);
+    observed.expect("bilateral reads with confirmed registrations and direct grants");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
