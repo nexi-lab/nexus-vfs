@@ -4,16 +4,15 @@ mod common;
 #[path = "common/raft_member.rs"]
 mod raft_member;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use common::free_port;
+use common::Daemon;
 use nexus_raft::raft::{RaftError, RaftStorage, StateMachine};
 use nexus_raft::transport::{
     generate_zone_ca,
     proto::nexus::{core::FileMetadata, raft::raft_query_response},
     ClientConfig, NodeAddress, RaftApiClient, RaftClientPool, TransportError,
 };
-use nexus_raft::zone_manager::TlsFiles;
 use nexus_raft::ZoneManager;
 use raft_member::Member;
 
@@ -78,61 +77,31 @@ fn released_voter_must_upgrade_before_file_format_publication() {
 fn upgrade_member(voter: bool) {
     let previous = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
     let root = tempfile::tempdir().unwrap();
-    let leader_dir = root.path().join("leader");
     let (ca, key) = generate_zone_ca("root").unwrap();
-    common::write_tls_bundle(&leader_dir, 41, &ca, &key, "");
-    // Preparation visits replica IDs in order. The current follower prepares
-    // its disk before the released voter refuses the new wire method.
+    let founder = Member::new(root.path(), 41, &ca, &key);
+    // Prepare the auxiliary voter before the released member refuses the protocol.
     let rolling = Member::new(root.path(), 43, &ca, &key);
     let third = voter.then(|| Member::new(root.path(), 42, &ca, &key));
-    let tls_dir = leader_dir.join("tls");
-    let leader_addr = format!("127.0.0.1:{}", free_port());
-    let leader_url = format!("https://{leader_addr}");
+    let leader_url = founder.endpoint();
     let peer_url = rolling.endpoint();
-    let leader = ZoneManager::with_node_id(
-        "leader",
-        41,
-        leader_dir.to_str().unwrap(),
-        vec![],
-        &leader_addr,
-        Some(TlsFiles {
-            cert_path: tls_dir.join("node.pem"),
-            key_path: tls_dir.join("node-key.pem"),
-            ca_path: tls_dir.join("ca.pem"),
-            ca_key_path: None,
-            join_token_hash: None,
-        }),
-        Some(leader_url.clone()),
-        None,
-    )
-    .unwrap();
+    let leader = founder.open_manager();
     let group = leader.create_zone(ZONE).unwrap();
     assert!(group.wait_for_leader(TIMEOUT));
-    let node = group.consensus_node();
     let rt = leader.runtime_handle();
     let config = ClientConfig {
         tls: leader.registry().shared_tls(),
         ..Default::default()
     };
-    rt.block_on(async {
-        let mut extra = if let Some(third) = &third {
+    let (current, extra) = rt.block_on(async {
+        let auxiliary = if let Some(third) = &third {
             let daemon = third.start(common::bin(), "personal", TIMEOUT).await;
             third.join(&leader_url, ZONE, true, TIMEOUT).await;
-            third.join(&leader_url, ZONE, false, TIMEOUT).await;
             Some(daemon)
         } else {
             None
         };
         let old = rolling.start(&previous, "personal", TIMEOUT).await;
         rolling.join(&leader_url, ZONE, true, TIMEOUT).await;
-        if voter {
-            rolling.join(&leader_url, ZONE, false, TIMEOUT).await;
-        }
-        let roster = node.membership().await.unwrap();
-        assert!(roster.is_voter(41));
-        assert_eq!(roster.is_learner(rolling.id), !voter);
-        assert_eq!(roster.is_voter(rolling.id), voter);
-        assert_eq!(roster.is_voter(42), voter);
         let mut writer = client(&leader_url, &config).await;
         let mut reader = client(&peer_url, &config).await;
         write_marker(&mut writer, "before-upgrade").await;
@@ -144,25 +113,44 @@ fn upgrade_member(voter: bool) {
             .unwrap();
         assert!(matches!(peer.prepare_file_reader(ZONE).await,
             Err(TransportError::Status(status)) if status.code() == tonic::Code::Unimplemented));
-        let error = node.enable_file_format().await.unwrap_err();
-        assert!(
-            matches!(error, RaftError::ProposalRejected(ref why) if why.contains(&format!("member {}", rolling.id))),
-            "{error}"
-        );
-        assert!(!node
-            .read_linearizable(|state| state.file_format_enabled())
-            .await
-            .unwrap()
-            .unwrap());
+        assert_refuses_released_member(&leader, &rolling).await;
         write_marker(&mut writer, "after-refusal").await;
         await_local_marker(&mut reader, "after-refusal").await;
         let mut expected = "after-refusal";
-        if let Some(third) = &third {
-            drop(extra.take());
+        let mut extra = None;
+        if let (Some(third), Some(auxiliary)) = (&third, auxiliary) {
+            // Reopen the same learner before promotion so its coordinator can
+            // be exercised even if a subsequent election makes it leader.
+            let auxiliary = tokio::task::block_in_place(|| {
+                reopen(third, auxiliary, &config, "after-refusal")
+            });
+            let all = [&founder, third, &rolling];
+            third.join(&leader_url, ZONE, false, TIMEOUT).await;
+            let (leader_now, _, _) = elected(&all, &config).await;
+            rolling.join(&leader_now.endpoint(), ZONE, false, TIMEOUT).await;
+            let (leader_now, _, mut active) = elected(&all, &config).await;
+            let roster = active.get_cluster_info().await.unwrap().config.unwrap();
+            let mut voters: Vec<_> = roster.voters.into_iter().map(|v| v.id).collect();
+            voters.sort_unstable();
+            assert_eq!(voters, [founder.id, third.id, rolling.id]);
+            assert!(roster.learners.is_empty() && roster.witnesses.is_empty());
+            if leader_now.id == rolling.id {
+                assert!(matches!(peer.prepare_file_reader(ZONE).await,
+                    Err(TransportError::Status(status)) if status.code() == tonic::Code::Unimplemented));
+            } else {
+                let coordinator = if leader_now.id == founder.id {
+                    &leader
+                } else {
+                    &auxiliary
+                };
+                assert_refuses_released_member(coordinator, &rolling).await;
+            }
+            auxiliary.shutdown_async().await;
+            drop(auxiliary);
             let disk = RaftStorage::open(third.data.join(ZONE).join("raft")).unwrap();
             assert!(disk.file_reader_required().unwrap());
             drop(disk);
-            // Only the original voter and the current leader can acknowledge this entry.
+            let (_, _, mut writer) = elected(&[&founder, &rolling], &config).await;
             write_marker(&mut writer, "old-voter-majority").await;
             await_local_marker(&mut reader, "old-voter-majority").await;
             extra = Some(third.start(common::bin(), "personal", TIMEOUT).await);
@@ -172,34 +160,204 @@ fn upgrade_member(voter: bool) {
         drop(old);
         if let Some(third) = &third {
             expected = "current-voter-majority";
-            write_marker(&mut writer, expected).await;
+            let (_, _, mut serving) = elected(&[&founder, third], &config).await;
+            write_marker(&mut serving, expected).await;
             let mut remaining = client(&third.endpoint(), &config).await;
             await_local_marker(&mut remaining, expected).await;
         }
         let current = rolling.start(common::bin(), "personal", TIMEOUT).await;
         let mut reader = client(&peer_url, &config).await;
         await_local_marker(&mut reader, expected).await;
-        write_marker(&mut writer, "restarted").await;
+        let mut online = vec![&founder, &rolling];
+        online.extend(third.as_ref());
+        let (_, _, mut active) = elected(&online, &config).await;
+        write_marker(&mut active, "restarted").await;
         await_local_marker(&mut reader, "restarted").await;
         let info = reader.get_cluster_info().await.unwrap();
-        assert_eq!((info.node_id, info.leader_id), (rolling.id, 41));
+        assert_eq!(info.node_id, rolling.id);
         let roster = info.config.unwrap();
+        assert!(roster.voters.iter().any(|peer| peer.id == info.leader_id));
         assert_eq!(roster.learners.iter().any(|node| node.id == rolling.id), !voter);
         assert_eq!(roster.voters.iter().any(|node| node.id == rolling.id), voter);
-        node.enable_file_format().await.unwrap();
-        assert!(node
-            .read_linearizable(|state| state.file_format_enabled())
-            .await
-            .unwrap()
-            .unwrap());
-        write_marker(&mut writer, "after-activation").await;
-        await_local_marker(&mut reader, "after-activation").await;
-        drop((current, extra));
+        (current, extra)
     });
+    if let Some(third) = third {
+        let auxiliary = reopen(&third, extra.unwrap(), &config, "restarted");
+        let updated = reopen(&rolling, current, &config, "restarted");
+        drop(group);
+        let mut members = vec![(&founder, leader), (&third, auxiliary), (&rolling, updated)];
+        verify_activation_after_election(&mut members, &rolling, &config);
+    } else {
+        activate(&leader, &leader_url, &peer_url, &config);
+        drop(current);
+        leader.shutdown();
+    }
     let store = RaftStorage::open(rolling.data.join(ZONE).join("raft")).unwrap();
     assert!(store.file_reader_required().unwrap());
     let roster = store.initial_state_impl().unwrap().conf_state;
     assert_eq!(roster.learners.contains(&rolling.id), !voter);
     assert_eq!(roster.voters.contains(&rolling.id), voter);
-    leader.shutdown();
+}
+
+fn reopen(
+    member: &Member,
+    daemon: Daemon,
+    config: &ClientConfig,
+    marker: &str,
+) -> Arc<ZoneManager> {
+    drop(daemon);
+    let manager = member.open_manager();
+    manager
+        .get_zone(ZONE)
+        .expect("upgraded member retains its zone");
+    manager.runtime_handle().block_on(async {
+        let mut reader = client(&member.endpoint(), config).await;
+        await_local_marker(&mut reader, marker).await;
+    });
+    manager
+}
+
+type RunningMember<'a> = (&'a Member, Arc<ZoneManager>);
+
+async fn assert_refuses_released_member(manager: &ZoneManager, old: &Member) {
+    let node = manager.get_zone(ZONE).unwrap().consensus_node();
+    let error = node.enable_file_format().await.unwrap_err();
+    assert!(
+        matches!(error, RaftError::ProposalRejected(ref why) if why.contains(&format!("member {}", old.id))),
+        "{error}"
+    );
+    assert!(!node
+        .read_linearizable(|state| state.file_format_enabled())
+        .await
+        .unwrap()
+        .unwrap());
+}
+
+/// Return the serving client only after every online endpoint agrees on the
+/// leader and term. All subsequent mutations still require their own receipt.
+async fn elected<'a>(
+    online: &[&'a Member],
+    config: &ClientConfig,
+) -> (&'a Member, u64, RaftApiClient) {
+    tokio::time::timeout(TIMEOUT, async {
+        let mut clients = Vec::new();
+        for member in online {
+            clients.push(client(&member.endpoint(), config).await);
+        }
+        loop {
+            let mut views = Vec::new();
+            for (member, client) in online.iter().zip(&mut clients) {
+                if let Ok(view) = client.get_cluster_info().await {
+                    assert_eq!(view.node_id, member.id);
+                    views.push(view);
+                }
+            }
+            if views.len() == online.len() {
+                if let Some(index) = views
+                    .iter()
+                    .position(|view| view.is_leader && view.node_id == view.leader_id)
+                {
+                    let leader = &views[index];
+                    if views
+                        .iter()
+                        .all(|view| view.leader_id == leader.node_id && view.term == leader.term)
+                    {
+                        return (online[index], leader.term, clients.swap_remove(index));
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("online members agree on their elected coordinator")
+}
+
+fn election(online: &[RunningMember<'_>], config: &ClientConfig) -> (usize, u64) {
+    let nodes: Vec<_> = online.iter().map(|(member, _)| *member).collect();
+    let (member, term, _) = online[0]
+        .1
+        .runtime_handle()
+        .block_on(elected(&nodes, config));
+    (
+        nodes
+            .iter()
+            .position(|candidate| candidate.id == member.id)
+            .unwrap(),
+        term,
+    )
+}
+
+/// Stop the observed leader, commit on the surviving pair, then prepare with all
+/// configured readers online. Reuse the stored Node identities at each restart.
+fn verify_activation_after_election(
+    members: &mut Vec<RunningMember<'_>>,
+    rolling: &Member,
+    config: &ClientConfig,
+) {
+    let (leader, term) = election(members, config);
+    let (offline, stopped) = members.remove(leader);
+    stopped.shutdown();
+    drop(stopped);
+    let (elected, new_term) = election(members, config);
+    assert!(new_term > term);
+    let runtime = members[elected].1.runtime_handle();
+    runtime.block_on(async {
+        let mut writer = client(&members[elected].0.endpoint(), config).await;
+        write_marker(&mut writer, "new-majority").await;
+        for (member, _) in members.iter() {
+            let mut reader = client(&member.endpoint(), config).await;
+            await_local_marker(&mut reader, "new-majority").await;
+        }
+    });
+    let restored = offline.open_manager();
+    restored
+        .get_zone(ZONE)
+        .expect("former leader restores the same zone");
+    runtime.block_on(async {
+        let mut reader = client(&offline.endpoint(), config).await;
+        await_local_marker(&mut reader, "new-majority").await;
+    });
+    members.push((offline, restored));
+    let (coordinator, _) = election(members, config);
+    let (member, manager) = &members[coordinator];
+    activate(manager, &member.endpoint(), &rolling.endpoint(), config);
+    eprintln!("upgraded voters: stopped={} elected={} activated_by={} previous_term={term} elected_term={new_term}", offline.id, members[elected].0.id, member.id);
+
+    let index = members
+        .iter()
+        .position(|(member, _)| member.id == rolling.id)
+        .unwrap();
+    let (_, upgraded) = members.remove(index);
+    upgraded.shutdown();
+    drop(upgraded);
+    members[0].1.runtime_handle().block_on(async {
+        let daemon = rolling.start(common::bin(), "personal", TIMEOUT).await;
+        let mut reader = client(&rolling.endpoint(), config).await;
+        await_local_marker(&mut reader, "after-activation").await;
+        drop(daemon);
+    });
+    for (_, manager) in members.iter() {
+        manager.shutdown();
+    }
+}
+
+fn activate(manager: &ZoneManager, write_url: &str, read_url: &str, config: &ClientConfig) {
+    let node = manager.get_zone(ZONE).unwrap().consensus_node();
+    manager.runtime_handle().block_on(async {
+        let result = node.enable_file_format().await.unwrap();
+        assert!(
+            matches!(result, nexus_raft::raft::CommandResult::Success),
+            "{result:?}"
+        );
+        assert!(node
+            .read_linearizable(|state| state.file_format_enabled())
+            .await
+            .unwrap()
+            .unwrap());
+        let mut writer = client(write_url, config).await;
+        let mut reader = client(read_url, config).await;
+        write_marker(&mut writer, "after-activation").await;
+        await_local_marker(&mut reader, "after-activation").await;
+    });
 }
