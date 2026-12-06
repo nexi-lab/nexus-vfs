@@ -127,6 +127,93 @@ impl VfsServiceImpl {
             run_blocking(move || kernel.prepare_shared_read(&input, &caller, timeout_ms, range))
                 .await
                 .map_err(unavailable)??;
+        if let PreparedRead::Ready(read) = prepared {
+            return Ok(read);
+        }
+        let certificate = self.native_agent_certificate(request, ctx);
+        self.finish_file_read(
+            prepared,
+            path,
+            ctx,
+            range,
+            self.max_message_bytes,
+            certificate.as_deref(),
+        )
+        .await
+    }
+
+    pub(crate) async fn shared_batch_reads<T: AuthedRequest>(
+        &self,
+        request: &Request<T>,
+        inputs: Vec<kernel::kernel::ReadRequest>,
+        ctx: &OperationContext,
+    ) -> Result<Vec<Result<SysReadResult, KernelError>>, tonic::Status> {
+        let kernel = self.kernel.clone();
+        let caller = ctx.clone();
+        let (prepared, inputs) =
+            run_blocking(move || (kernel.prepare_shared_batch_reads(&inputs, &caller), inputs))
+                .await?;
+        let cap = self
+            .kernel
+            .read_batch_max_aggregate_bytes()
+            .min(self.max_message_bytes);
+        let mut available = cap;
+        for item in &prepared {
+            if let Ok(PreparedRead::Ready(read)) = item {
+                available = available
+                    .checked_sub(read.data.as_ref().map_or(0, Vec::len))
+                    .ok_or_else(|| {
+                        tonic::Status::resource_exhausted("batch read exceeds the response limit")
+                    })?;
+            }
+        }
+        let certificate = std::sync::LazyLock::new(|| self.native_agent_certificate(request, ctx));
+        let mut result = Vec::with_capacity(inputs.len());
+        for (item, input) in prepared.into_iter().zip(inputs) {
+            let read = match item {
+                Ok(PreparedRead::Ready(read)) => Ok(read),
+                Ok(native) => {
+                    let range = contracts::FileRange {
+                        offset: input.offset,
+                        length: input.len,
+                    };
+                    let read = self
+                        .finish_file_read(
+                            native,
+                            &input.path,
+                            ctx,
+                            range,
+                            available,
+                            certificate.as_deref(),
+                        )
+                        .await;
+                    if let Ok(read) = &read {
+                        available = available
+                            .checked_sub(read.data.as_ref().map_or(0, Vec::len))
+                            .ok_or_else(|| {
+                                tonic::Status::resource_exhausted(
+                                    "batch read exceeds the response limit",
+                                )
+                            })?;
+                    }
+                    read
+                }
+                Err(error) => Err(error),
+            };
+            result.push(read);
+        }
+        Ok(result)
+    }
+
+    async fn finish_file_read(
+        &self,
+        prepared: PreparedRead,
+        path: &str,
+        ctx: &OperationContext,
+        range: contracts::FileRange,
+        budget: usize,
+        certificate: Option<&[u8]>,
+    ) -> Result<SysReadResult, KernelError> {
         let (zone, sources, post_hook_needed) = match prepared {
             PreparedRead::Ready(read) => return Ok(read),
             PreparedRead::Native {
@@ -135,9 +222,8 @@ impl VfsServiceImpl {
                 post_hook_needed,
             } => (zone, sources, post_hook_needed),
         };
-        let certificate = self.native_agent_certificate(request, ctx);
         let observed = self
-            .observe_native_file(path, &zone, sources, ctx, certificate.as_deref())
+            .observe_native_file(path, &zone, sources, ctx, certificate)
             .await?;
         if !observed.stat.found {
             return Err(KernelError::FileNotFound(path.into()));
@@ -150,7 +236,7 @@ impl VfsServiceImpl {
         let member = observed
             .member
             .ok_or_else(|| unavailable("file has no selected member"))?;
-        let cap = self.max_message_bytes.min(u32::MAX as usize) as u64;
+        let cap = budget.min(u32::MAX as usize) as u64;
         let requested = range.within(observed.stat.size as u64);
         if requested.end - requested.start > cap {
             return Err(KernelError::IOError(

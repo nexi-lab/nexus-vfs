@@ -1633,16 +1633,9 @@ impl NexusVfsService for VfsServiceImpl {
         &self,
         req: Request<BatchReadRequest>,
     ) -> Result<Response<BatchReadResponse>, Status> {
-        let (ctx, req) = match self.authenticate(req).await {
-            Ok(v) => v,
-            Err(s) => return Err(s),
-        };
-        // No federation guard: read_batch composes per-item sys_read on the
-        // KernelConvenience SSOT, which honors ctx.zone_perms in the
-        // permission gate (kernel::dispatch.rs:101).
-
-        let rust_reqs: Vec<kernel::kernel::ReadRequest> = req
-            .items
+        let ctx = self.request_context(&req).await?;
+        let mut req = req;
+        let rust_reqs: Vec<_> = std::mem::take(&mut req.get_mut().items)
             .into_iter()
             .map(|it| kernel::kernel::ReadRequest {
                 path: it.path,
@@ -1651,10 +1644,12 @@ impl NexusVfsService for VfsServiceImpl {
                 timeout_ms: 5000,
             })
             .collect();
-
-        // Offload: batch read may block on DT_PIPE/DT_STREAM items
-        let kernel = self.kernel.clone();
-        let results = run_blocking(move || kernel.sys_read(&rust_reqs, &ctx)).await?;
+        let results = if self.peer_mounts.get().is_some() {
+            self.shared_batch_reads(&req, rust_reqs, &ctx).await?
+        } else {
+            let kernel = self.kernel.clone();
+            run_blocking(move || kernel.sys_read(&rust_reqs, &ctx)).await?
+        };
 
         let max_agg = self.kernel.read_batch_max_aggregate_bytes();
         let mut total = 0usize;
