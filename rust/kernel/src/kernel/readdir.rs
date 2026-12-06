@@ -31,7 +31,6 @@ fn record_error(slot: &mut Option<KernelError>, error: KernelError) {
 /// One native directory observed during a peer's authorized one-level listing.
 pub struct NativeDirectoryObservation {
     pub receipt: crate::abc::meta_store::NativeMountReceipt,
-    pub relative_path: String,
     pub present: bool,
 }
 
@@ -43,6 +42,7 @@ pub struct PeerDirectory {
 #[derive(Clone, Copy)]
 pub(super) struct PeerRequest<'a> {
     ctx: &'a OperationContext,
+    relative_path: &'a str,
     native: &'a OnceCell<NativeDirectoryObservation>,
 }
 
@@ -72,6 +72,7 @@ impl Kernel {
     pub fn peer_directory(
         &self,
         path: &str,
+        relative_path: &str,
         ctx: &OperationContext,
     ) -> Result<PeerDirectory, KernelError> {
         let native = OnceCell::new();
@@ -81,6 +82,7 @@ impl Kernel {
             ctx.is_admin,
             DirectoryScan::Peer(Some(PeerRequest {
                 ctx,
+                relative_path,
                 native: &native,
             })),
         )?;
@@ -311,6 +313,7 @@ impl Kernel {
                 DirectoryScan::Peer(Some(peer)) => route
                     .observer
                     .confirmed_path(&route.backend_path)
+                    .filter(|source| source.relative == peer.relative_path)
                     .map(|source| (source, peer.native)),
                 _ => None,
             };
@@ -329,7 +332,6 @@ impl Kernel {
                 if route.observer.confirmed_revision() == Some(source.receipt.revision) {
                     let _ = slot.set(NativeDirectoryObservation {
                         receipt: source.receipt,
-                        relative_path: source.relative.to_owned(),
                         present,
                     });
                 }

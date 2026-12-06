@@ -287,7 +287,7 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
     let path = format!("{root}/control");
     let original = b"ordinary mounted write";
     let replacement = b"replacement disk bytes";
-    let mut previous = None;
+    let mut previous: Option<kernel::abc::meta_store::NativeMountReceipt> = None;
     for boot in 0..3 {
         if boot == 2 {
             std::fs::rename(&host.disk, host.root.path().join("first-disk")).unwrap();
@@ -299,7 +299,7 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
         } else {
             original.as_slice()
         };
-        {
+        let observed = {
             let mut server = host.boot().await;
             let mut fs = Vfs::dial_ready(host.port, BUDGET).await;
             if boot == 0 {
@@ -310,7 +310,12 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
                 .wait_for_log("native mount registration confirmed", BUDGET)
                 .await
                 .unwrap();
-        }
+            let listing = super::list(&mut fs, root, Some("")).await;
+            assert!(!listing.is_error);
+            listing
+                .native_directory
+                .expect("local directory from the confirmed installation")
+        };
         let db = RedbStore::open(data.join("library/sm")).unwrap();
         let state = FullStateMachine::new(&db).unwrap();
         let row = state
@@ -329,12 +334,17 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
             1,
             "only the configured member exports this root"
         );
-        let revision = sources[&member].revision.get();
+        let selected = sources[&member];
+        assert_eq!(observed.installation.as_slice(), selected.installation);
+        assert_eq!(observed.revision, selected.revision.get());
+        assert!(observed.present);
         assert!(
-            previous.is_none_or(|old| old < revision),
-            "boot {boot}: {previous:?} -> {revision}"
+            previous
+                .is_none_or(|old| old.revision < selected.revision
+                    && old.installation != selected.installation),
+            "boot {boot}: {previous:?} -> {selected:?}"
         );
-        previous = Some(revision);
+        previous = Some(selected);
     }
     {
         let mut diskless = start_host(
@@ -345,6 +355,12 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
             &[("NEXUS_NO_TLS", "true"), ("NEXUS_INSECURE_NO_AUTH", "true")],
         );
         diskless.wait_ready(BUDGET).await.unwrap();
+        let mut fs = Vfs::dial_ready(host.port, BUDGET).await;
+        let listing = super::list(&mut fs, root, Some("")).await;
+        assert!(
+            listing.native_directory.is_none(),
+            "diskless restart returned an installation"
+        );
     }
     let db = RedbStore::open(data.join("library/sm")).unwrap();
     let state = FullStateMachine::new(&db).unwrap();
@@ -353,7 +369,7 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
             .applied_native_sources(root)
             .unwrap()
             .get(&member)
-            .map(|selected| selected.revision.get()),
+            .copied(),
         previous,
         "starting without the disk does not withdraw or replace an existing source"
     );

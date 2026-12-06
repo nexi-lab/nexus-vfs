@@ -2,12 +2,28 @@
 mod common;
 
 use common::{free_port_pair, Daemon, Vfs, LOG_FILTER};
-use kernel::kernel::vfs_proto::{nexus_vfs_service_client::NexusVfsServiceClient, StatRequest};
+use kernel::kernel::vfs_proto::{
+    nexus_vfs_service_client::NexusVfsServiceClient, ReaddirRequest, ReaddirResponse, StatRequest,
+};
 use std::time::Duration;
 
 use std::path::{Path, PathBuf};
 
 const BUDGET: Duration = Duration::from_secs(60);
+
+async fn list(client: &mut Vfs, path: &str, relative: Option<&str>) -> ReaddirResponse {
+    client
+        .rpc()
+        .readdir(ReaddirRequest {
+            path: path.to_owned(),
+            from_peer: relative.is_some(),
+            native_relative_path: relative.map(str::to_owned),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+}
 
 struct DiskHost {
     root: tempfile::TempDir,

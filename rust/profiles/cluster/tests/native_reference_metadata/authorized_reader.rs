@@ -1,7 +1,6 @@
-use super::{common, Daemon, DiskHost, Vfs, BUDGET};
+use super::{common, list, Daemon, DiskHost, Vfs, BUDGET};
 use kernel::kernel::vfs_proto::{
-    BatchReadItemRequest, BatchReadRequest, BatchStatRequest, ReadRequest, ReaddirRequest,
-    ReaddirResponse,
+    BatchReadItemRequest, BatchReadRequest, BatchStatRequest, ReadRequest,
 };
 use lib::transport_primitives::{
     create_node_channel, local_node_identity, ClientConfig, TlsConfig, TransportError,
@@ -222,19 +221,6 @@ pub(super) fn verify_registrations(
     left
 }
 
-async fn list(client: &mut Vfs, path: &str, from_peer: bool) -> ReaddirResponse {
-    client
-        .rpc()
-        .readdir(ReaddirRequest {
-            path: path.to_owned(),
-            from_peer,
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_inner()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires two enrolled members and a signed native connector"]
 async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_and_unavailable() {
@@ -248,7 +234,7 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
         std::fs::create_dir(disk.host.disk.join("private")).unwrap();
         let until = Instant::now() + BUDGET;
         let root = loop {
-            let root = list(&mut disk.client, DIRECTORY, true).await;
+            let root = list(&mut disk.client, DIRECTORY, Some("")).await;
             if root.entries.iter().any(|entry| entry.name == REPORT)
                 && root.entries.iter().any(|entry| entry.name == empty)
             {
@@ -260,23 +246,24 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
         assert!(!root.is_error);
         assert!(!root.entries.iter().any(|entry| entry.name == hidden));
         let root = root.native_directory.expect("registered local source");
-        assert!(root.present && root.relative_path.is_empty());
+        assert!(root.present);
         for (path, expected, relative) in [(empty, true, "empty"), (missing, false, "missing")] {
-            let reply = list(&mut disk.client, path, true).await;
+            let reply = list(&mut disk.client, path, Some(relative)).await;
             assert!(!reply.is_error && reply.entries.is_empty(), "{reply:?}");
             let observation = reply.native_directory.unwrap();
             assert_eq!(observation.present, expected);
-            assert_eq!(observation.relative_path, relative);
             assert_eq!(observation.installation, root.installation);
             assert_eq!(observation.revision, root.revision);
         }
-        let denied = list(&mut disk.client, hidden, true).await;
+        let mismatch = list(&mut disk.client, empty, Some("different")).await;
+        assert!(!mismatch.is_error && mismatch.native_directory.is_none());
+        let denied = list(&mut disk.client, hidden, Some("private")).await;
         assert!(denied.is_error && denied.native_directory.is_none() && denied.entries.is_empty());
-        let ordinary = list(&mut disk.client, DIRECTORY, false).await;
+        let ordinary = list(&mut disk.client, DIRECTORY, None).await;
         assert!(!ordinary.is_error && ordinary.native_directory.is_none());
         let parked = disk.host.root.path().join("parked");
         std::fs::rename(&disk.host.disk, &parked).unwrap();
-        let unavailable = list(&mut disk.client, missing, true).await;
+        let unavailable = list(&mut disk.client, missing, Some("missing")).await;
         assert!(
             unavailable.is_error && unavailable.native_directory.is_none(),
             "{unavailable:?}"
@@ -323,7 +310,7 @@ async fn check_authorized_reader(qualify_sources: bool) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             if !qualify_sources {
-                let reply = list(client, dir, true).await;
+                let reply = list(client, dir, Some("")).await;
                 assert!(!reply.is_error && reply.native_directory.is_none());
             }
             let stat = client.stat(path, "").await.unwrap();
