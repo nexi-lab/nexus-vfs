@@ -1,6 +1,6 @@
 //! Compare an operator's serving root with the node home using the native filesystem.
 use std::{
-    fs, io,
+    io,
     path::{Component, Path, PathBuf},
 };
 
