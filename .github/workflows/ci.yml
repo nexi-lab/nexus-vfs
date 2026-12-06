@@ -144,6 +144,11 @@ jobs:
         env:
           NEXUS_TEST_NEXUS_SOURCE: ${{ runner.temp }}/nexus-local-connector
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::both_exporters_can_list_and_read_distinct_files_at_the_same_mount -- --ignored --exact
+      - name: Enrolled exporters serve both disks through either ordinary agent endpoint
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
+        env:
+          NEXUS_TEST_NEXUS_SOURCE: ${{ runner.temp }}/nexus-local-connector
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test native_reference_metadata remote_directory::an_authorized_agent_reads_both_registered_native_disks_from_either_endpoint -- --ignored --exact
 
   durable-runtime-build:
     name: Durable runtime executables / Linux

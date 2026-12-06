@@ -34,12 +34,9 @@ impl DiskHost {
         tls: Option<nexus_raft::zone_manager::TlsFiles>,
     ) -> u64 {
         let data = self.root.path().join("data");
-        let member = u64::from_be_bytes(
-            std::fs::read(data.join(".node_id"))
-                .unwrap()
-                .try_into()
-                .unwrap(),
-        );
+        let member = nexus_raft::distributed_coordinator::read_node_id(&data)
+            .unwrap()
+            .expect("started founder has a Node ID");
         tokio::task::spawn_blocking(move || {
             let manager = nexus_raft::ZoneManager::with_node_id(
                 "export-test",

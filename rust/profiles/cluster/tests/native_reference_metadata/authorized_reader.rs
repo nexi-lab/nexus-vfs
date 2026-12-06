@@ -1,4 +1,4 @@
-use super::{common, DiskHost, Vfs, BUDGET};
+use super::{common, Daemon, DiskHost, Vfs, BUDGET};
 use kernel::kernel::vfs_proto::{
     BatchReadItemRequest, BatchReadRequest, BatchStatRequest, ReadRequest,
 };
@@ -33,7 +33,18 @@ async fn two_enrolled_members_register_their_disks_and_preserve_the_agent_grants
     check_authorized_reader(true).await;
 }
 
-async fn check_authorized_reader(qualify_sources: bool) {
+pub(super) struct EnrolledDisk {
+    daemon: Daemon,
+    pub(super) host: DiskHost,
+    pub(super) client: Vfs,
+    member: NonZeroU64,
+}
+
+const DIRECTORY: &str = "/agents/files";
+const REPORT: &str = "/agents/files/report";
+
+/// Both endpoints authenticate the same agent. Grants are applied through the founder.
+pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [EnrolledDisk; 2] {
     let first = DiskHost::new();
     let second = DiskHost::new();
     let founder = format!("127.0.0.1:{}", first.port);
@@ -120,8 +131,6 @@ async fn check_authorized_reader(qualify_sources: bool) {
         ],
     );
     assert!(ok, "mint policy administrator: {error}");
-    let dir = "/agents/files";
-    let path = "/agents/files/report";
     // In this routing fixture the original enrollment certificates supply
     // the expected IDs independently of either endpoint's RPC responses.
     let [left_id, right_id] = [&first, &second].map(|host| {
@@ -149,7 +158,7 @@ async fn check_authorized_reader(qualify_sources: bool) {
         .is_err());
     for (host, client) in [(&first, &mut a), (&second, &mut b)] {
         std::fs::write(host.disk.join("report"), b"before grant").unwrap();
-        let denied = client.stat(path, "").await.unwrap();
+        let denied = client.stat(REPORT, "").await.unwrap();
         assert!(denied.is_error);
         let envelope: serde_json::Value = serde_json::from_slice(&denied.error_payload).unwrap();
         assert_eq!(
@@ -162,7 +171,7 @@ async fn check_authorized_reader(qualify_sources: bool) {
         .timeout(BUDGET)
         .build()
         .unwrap();
-    for name in [dir, path] {
+    for name in grants {
         http_client
             .post(format!("http://{http}/v2/rebac/tuples"))
             .bearer_auth(admin.trim())
@@ -176,10 +185,50 @@ async fn check_authorized_reader(qualify_sources: bool) {
             .error_for_status()
             .unwrap();
     }
+    [
+        EnrolledDisk {
+            daemon: origin,
+            host: first,
+            client: a,
+            member: left_id,
+        },
+        EnrolledDisk {
+            daemon: peer,
+            host: second,
+            client: b,
+            member: right_id,
+        },
+    ]
+}
+
+pub(super) fn verify_registrations(disks: [EnrolledDisk; 2]) {
+    let members = disks.each_ref().map(|disk| disk.member.get());
+    let [left, right] = disks.map(|disk| {
+        drop(disk.daemon);
+        let db =
+            nexus_raft::prelude::RedbStore::open(disk.host.root.path().join("data/library/sm"))
+                .unwrap();
+        let state = nexus_raft::prelude::FullStateMachine::new(&db).unwrap();
+        state.applied_native_sources(DIRECTORY).unwrap()
+    });
+    assert_eq!(left, right);
+    assert_eq!(left.len(), members.len());
+    for member in members {
+        assert!(left.get(&member).is_some_and(|rev| *rev > 0));
+    }
+}
+
+async fn check_authorized_reader(qualify_sources: bool) {
+    let dir = DIRECTORY;
+    let path = REPORT;
+    let [mut origin, mut peer] = enroll_reader(qualify_sources, &[dir, path]).await;
+    let (first, a) = (&origin.host, &mut origin.client);
+    let (second, b) = (&peer.host, &mut peer.client);
     for (left, right) in [(b"red".as_slice(), b"sky".as_slice()), (b"sea", b"sun")] {
         std::fs::write(first.disk.join("report"), left).unwrap();
         std::fs::write(second.disk.join("report"), right).unwrap();
-        for (port, client, expected) in [(first.port, &mut a, left), (second.port, &mut b, right)] {
+        for (port, client, expected) in [(first.port, &mut *a, left), (second.port, &mut *b, right)]
+        {
             // Grants and mount declarations can arrive after the mTLS handshake.
             let until = Instant::now() + BUDGET;
             loop {
@@ -270,17 +319,6 @@ async fn check_authorized_reader(qualify_sources: bool) {
         "a reachable source can confirm deletion"
     );
     if qualify_sources {
-        drop((origin, peer));
-        let [left_sources, right_sources] = [&first, &second].map(|host| {
-            let db = nexus_raft::prelude::RedbStore::open(host.root.path().join("data/library/sm"))
-                .unwrap();
-            let state = nexus_raft::prelude::FullStateMachine::new(&db).unwrap();
-            state.applied_native_sources(dir).unwrap()
-        });
-        assert_eq!(left_sources, right_sources);
-        assert_eq!(left_sources.len(), 2);
-        for member in [left_id, right_id] {
-            assert!(left_sources.get(&member.get()).is_some_and(|rev| *rev > 0));
-        }
+        verify_registrations([origin, peer]);
     }
 }
