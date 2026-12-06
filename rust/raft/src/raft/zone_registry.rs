@@ -793,6 +793,11 @@ impl ZoneRaftRegistry {
             if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
+            if crate::node_storage::is_host_entry(&self.base_path, &entry.file_name())
+                .map_err(|e| TransportError::Connection(e.to_string()))?
+            {
+                continue;
+            }
             let zone_id = entry.file_name().to_string_lossy().into_owned();
             if ZonePersistence::looks_like_zone_dir(&entry.path()) {
                 self.storage_policy.membership(&zone_id)?;

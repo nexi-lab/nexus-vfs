@@ -6,40 +6,91 @@ use std::{path::Path, time::Duration};
 
 mod staging;
 
-/// Assemble a new founder in private storage and publish the complete data directory in one step.
-/// The founder uses its durable Node ID and the normal single-voter Raft protocol.
-pub async fn prepare_file_founder(destination: &Path, zone: &str) -> Result<(u64, uuid::Uuid)> {
-    contracts::validate_zone_id(zone).map_err(|e| RaftError::Config(e.to_string()))?;
-    let name = destination
-        .file_name()
-        .ok_or_else(|| RaftError::Config("a new data directory name is required".into()))?;
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let storage = |e: std::io::Error| {
-        RaftError::Storage(format!("initialize '{}': {e}", destination.display()))
-    };
-    std::fs::create_dir_all(parent).map_err(storage)?;
-    let parent = parent.canonicalize().map_err(storage)?;
-    let destination = parent.join(name);
-    match destination.symlink_metadata() {
-        Ok(_) => {
-            return Err(RaftError::Config(format!(
-                "data directory already exists: {}",
-                destination.display()
-            )))
+struct FreshNode {
+    _staged: staging::Staging,
+    destination: std::path::PathBuf,
+    id: u64,
+    data: std::path::PathBuf,
+}
+
+impl FreshNode {
+    fn prepare(destination: &Path, mount: Option<&Path>) -> Result<Self> {
+        let name = destination
+            .file_name()
+            .ok_or_else(|| RaftError::Config("a new data directory name is required".into()))?;
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let storage = |e: std::io::Error| {
+            RaftError::Storage(format!("initialize '{}': {e}", destination.display()))
+        };
+        std::fs::create_dir_all(parent).map_err(storage)?;
+        let parent = parent.canonicalize().map_err(storage)?;
+        let destination = parent.join(name);
+        match destination.symlink_metadata() {
+            Ok(_) => {
+                return Err(RaftError::Config(format!(
+                    "data directory already exists: {}",
+                    destination.display()
+                )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(storage(e)),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(storage(e)),
+        let staged = staging::Staging::acquire(&parent, &destination).map_err(storage)?;
+        let data = staged.data.join(name);
+        std::fs::create_dir(&data).map_err(storage)?;
+        let node_id = crate::node_storage::initialize_private(&data).map_err(storage)?;
+        if let Some(mount) = mount {
+            crate::node_mount::validate(&destination, Some(&data), mount).map_err(storage)?;
+        }
+        Ok(Self {
+            _staged: staged,
+            data,
+            destination,
+            id: node_id,
+        })
     }
-    let staged = staging::Staging::acquire(&parent, &destination).map_err(storage)?;
-    let root = staged.data.as_path();
-    let node_id = crate::distributed_coordinator::read_or_mint_node_id(
-        root.to_str()
-            .ok_or_else(|| RaftError::Config("data directory must be UTF-8".into()))?,
-    )
-    .map_err(RaftError::Storage)?;
+
+    fn install(self) -> Result<u64> {
+        let root = self.data.as_path();
+        let destination = self.destination.as_path();
+        lib::file_durability::install_new_directory(root, destination)
+            .map_err(|e| RaftError::Storage(e.to_string()))?;
+
+        #[cfg(unix)]
+        lib::file_durability::sync_directory(root.parent().expect("staging slot"))
+            .and_then(|()| {
+                lib::file_durability::sync_directory(
+                    destination.parent().expect("installation parent"),
+                )
+            })
+            .map_err(|e| {
+                RaftError::Storage(format!(
+                    "founder installed at '{}', parent synchronization failed: {e}",
+                    destination.display()
+                ))
+            })?;
+        Ok(self.id)
+    }
+}
+
+/// Install a new Node identity and host directory without creating a Raft group.
+pub fn prepare_empty_node(destination: &Path, mount: Option<&Path>) -> Result<u64> {
+    FreshNode::prepare(destination, mount)?.install()
+}
+
+/// Create and confirm a single-voter file publication before installing its new node.
+pub async fn prepare_file_founder(
+    destination: &Path,
+    zone: &str,
+    mount: Option<&Path>,
+) -> Result<(u64, uuid::Uuid)> {
+    contracts::validate_zone_id(zone).map_err(|e| RaftError::Config(e.to_string()))?;
+    let node = FreshNode::prepare(destination, mount)?;
+    let root = node.data.as_path();
+    let node_id = node.id;
     // The private registry has no listener, peer seeds, published aliases or native drivers.
     let registry = ZoneRaftRegistry::new(root.to_path_buf(), node_id);
     let member = registry
@@ -72,22 +123,12 @@ pub async fn prepare_file_founder(destination: &Path, zone: &str) -> Result<(u64
     let lineage = result?;
     #[cfg(unix)]
     {
-        let disk = super::ZonePersistence::open(root, zone).map_err(storage)?;
+        let disk = super::ZonePersistence::open(root, zone)
+            .map_err(|e| RaftError::Storage(e.to_string()))?;
         lib::file_durability::sync_directory_ancestors(&disk.raft_path(), Some(root))
-            .map_err(storage)?;
+            .map_err(|e| RaftError::Storage(e.to_string()))?;
     }
-    lib::file_durability::install_new_directory(root, &destination).map_err(storage)?;
-
-    #[cfg(unix)]
-    lib::file_durability::sync_directory(root.parent().expect("staging slot"))
-        .and_then(|()| lib::file_durability::sync_directory(&parent))
-        .map_err(|e| {
-            RaftError::Storage(format!(
-                "founder installed at '{}', parent synchronization failed: {e}",
-                destination.display()
-            ))
-        })?;
-    Ok((node_id, lineage))
+    Ok((node.install()?, lineage))
 }
 
 fn require_success(result: CommandResult) -> Result<()> {

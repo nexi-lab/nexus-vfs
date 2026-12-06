@@ -91,7 +91,8 @@ pub(super) fn initialize(
         !workspace_roots.is_empty(),
         "at least one explicitly authorized workspace root is required"
     );
-    let tls = super::load_node_tls(data_directory)?;
+    let data_directory = nexus_raft::node_storage::host_directory(data_directory)?;
+    let tls = super::load_node_tls(&data_directory)?;
     let parent = file.parent().context("grant requires a parent directory")?;
     let grant = Grant {
         version: 1,

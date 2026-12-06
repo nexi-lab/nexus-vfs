@@ -23,8 +23,9 @@ impl Member {
     }
 
     pub fn with_data(root: &Path, data: PathBuf, id: u64, ca: &[u8], ca_key: &[u8]) -> Self {
-        write_tls_bundle(&data, id, ca, ca_key, "");
-        let tls = data.join("tls");
+        let host = nexus_raft::node_storage::host_directory(&data).unwrap();
+        write_tls_bundle(&host, id, ca, ca_key, "");
+        let tls = host.join("tls");
         Self {
             id,
             data,
@@ -44,7 +45,9 @@ impl Member {
 
     /// Open this member's Raft service with its original disk, Node identity and listener.
     pub fn open_manager(&self) -> std::sync::Arc<nexus_raft::ZoneManager> {
-        let tls = self.data.join("tls");
+        let tls = nexus_raft::node_storage::host_directory(&self.data)
+            .unwrap()
+            .join("tls");
         nexus_raft::ZoneManager::with_node_id(
             "test-member",
             self.id,

@@ -54,7 +54,7 @@ use crate::{ZoneHandle, ZoneManager};
 /// and persist.  Present = restart — reuse the persisted ID.
 ///
 /// Architecture: `docs/architecture/federation-memo.md` § 6.3.1.
-const NODE_ID_FILE: &str = ".node_id";
+const NODE_ID_FILE: &str = crate::node_storage::ID_FILE;
 
 /// Cadence for `bootstrap_or_join_zone`'s JoinZone retry loop when
 /// every peer in NEXUS_PEERS is unreachable.  Indefinite by design —
@@ -753,26 +753,7 @@ pub fn read_or_mint_node_id(zones_dir: &str) -> Result<u64, String> {
 /// Read the persisted node ID without minting one: `None` for a data
 /// directory that has never booted. Read-only callers (`doctor`) use this;
 /// boot uses [`read_or_mint_node_id`], which shares it.
-pub fn read_node_id(zones_dir: &Path) -> Result<Option<u64>, String> {
-    let path = zones_dir.join(NODE_ID_FILE);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("read node id '{}': {e}", path.display())),
-    };
-    let arr: [u8; 8] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| format!("node id file '{}' is not 8 bytes", path.display()))?;
-    match u64::from_be_bytes(arr) {
-        0 => Err(format!(
-            "node id file '{}' contains 0 (reserved by raft-rs); \
-             wipe `<NEXUS_DATA_DIR>` and retry",
-            path.display(),
-        )),
-        id => Ok(Some(id)),
-    }
-}
+pub use crate::node_storage::read_node_id;
 
 /// Return the seed addresses with any entry that resolves to
 /// `self_address` removed, warning once per dropped entry.
