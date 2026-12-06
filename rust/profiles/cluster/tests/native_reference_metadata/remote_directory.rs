@@ -76,6 +76,20 @@ async fn a_remote_directory_requires_a_response_from_its_filesystem() {
         "{before:?}"
     );
 
+    let local_probe = rpc
+        .readdir(ReaddirRequest {
+            path: dir.into(),
+            from_peer: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        local_probe.is_error && local_probe.entries.is_empty(),
+        "diskless peer supplied {local_probe:?}"
+    );
+
     let saved = origin.root.path().join("saved");
     std::fs::rename(&origin.disk, &saved).unwrap();
     assert!(writer.readdir_names(dir, "").await.is_err());
@@ -84,4 +98,89 @@ async fn a_remote_directory_requires_a_response_from_its_filesystem() {
     std::fs::rename(&saved, &origin.disk).unwrap();
     assert_eq!(reader.readdir_names(dir, "").await.unwrap(), before);
     assert!(reader.readdir_names(empty, "").await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "qualifies the peer-shared directory with two signed native exports"]
+async fn both_exporters_can_list_and_read_distinct_files_at_the_same_mount() {
+    let first = DiskHost::new();
+    let second = DiskHost::new();
+    let _provider = first.boot().await;
+    let origin = format!("127.0.0.1:{}", first.port);
+    let mut joiner = second.boot_with_peer(Some(&origin)).await;
+    joiner
+        .wait_for_log("mounted driver plugin", BUDGET)
+        .await
+        .unwrap();
+    let mut left = Vfs::dial_ready(first.port, BUDGET).await;
+    let mut right = Vfs::dial_ready(second.port, BUDGET).await;
+    let mut rpc = NexusVfsServiceClient::connect(second.endpoint())
+        .await
+        .unwrap();
+    let control = "/agents/files/control";
+    left.write_file(control, b"joined", "").await.unwrap();
+    wait_for_writer(&mut rpc, control, &origin).await;
+    assert_eq!(right.read_file(control, "").await.unwrap(), b"joined");
+
+    let root = "/agents/files";
+    let left_dir = "/agents/files/left";
+    let right_dir = "/agents/files/right";
+    let left_file = format!("{left_dir}/note");
+    let right_file = format!("{right_dir}/note");
+    let left_bytes = b"left source";
+    let right_bytes = b"right source";
+    for (host, client, directory, path, bytes) in [
+        (&first, &mut left, "left", left_dir, left_bytes.as_slice()),
+        (
+            &second,
+            &mut right,
+            "right",
+            right_dir,
+            right_bytes.as_slice(),
+        ),
+    ] {
+        let native = host.disk.join(directory);
+        std::fs::create_dir(&native).unwrap();
+        std::fs::write(native.join("note"), bytes).unwrap();
+        assert!(client
+            .readdir_names(root, "")
+            .await
+            .unwrap()
+            .iter()
+            .any(|name| name == path));
+        assert_eq!(
+            client.readdir_names(path, "").await.unwrap(),
+            vec![format!("{path}/note")]
+        );
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (a, b) = tokio::join!(left.readdir_names(root, ""), right.readdir_names(root, ""));
+        let (from_right, from_left) = tokio::join!(
+            left.read_file(&right_file, ""),
+            right.read_file(&left_file, "")
+        );
+        let complete = |names: &Result<Vec<String>, String>| {
+            names.as_ref().is_ok_and(|items| {
+                [left_dir, right_dir]
+                    .iter()
+                    .all(|dir| items.iter().any(|name| name == dir))
+            })
+        };
+        if complete(&a)
+            && complete(&b)
+            && from_right.as_deref() == Ok(right_bytes.as_slice())
+            && from_left.as_deref() == Ok(left_bytes.as_slice())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "left list={a:?}, read={from_right:?}; right list={b:?}, read={from_left:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    }
+    assert!(!first.disk.join("right/note").exists());
+    assert!(!second.disk.join("left/note").exists());
 }
