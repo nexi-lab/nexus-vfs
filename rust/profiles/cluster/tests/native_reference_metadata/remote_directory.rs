@@ -184,3 +184,58 @@ async fn both_exporters_can_list_and_read_distinct_files_at_the_same_mount() {
     assert!(!first.disk.join("right/note").exists());
     assert!(!second.disk.join("left/note").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "qualifies durable native-source registration through daemon startup"]
+async fn a_configured_disk_has_a_committed_installation_before_and_after_restart() {
+    use nexus_raft::prelude::{FullStateMachine, RedbStore, StateMachine};
+    use nexus_raft::transport::proto::nexus::core::FileMetadata;
+    use prost::Message;
+
+    let host = DiskHost::new();
+    let data = host.root.path().join("data");
+    let root = "/agents/files";
+    let path = format!("{root}/control");
+    let control = b"ordinary mounted write";
+    let mut revisions = Vec::new();
+    for boot in 0..2 {
+        {
+            let _server = host.boot().await;
+            let mut fs = Vfs::dial_ready(host.port, BUDGET).await;
+            if boot == 0 {
+                fs.write_file(&path, control, "").await.unwrap();
+            }
+            assert_eq!(fs.read_file(&path, "").await.unwrap(), control);
+        }
+        let member = u64::from_be_bytes(
+            std::fs::read(data.join(".node_id"))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        let db = RedbStore::open(data.join("library/sm")).unwrap();
+        let state = FullStateMachine::new(&db).unwrap();
+        let row = state
+            .get_metadata(&path)
+            .unwrap()
+            .expect("authored file in the library data zone");
+        assert_eq!(
+            FileMetadata::decode(row.as_slice()).unwrap().size,
+            control.len() as i64
+        );
+        assert_eq!(std::fs::read(host.disk.join("control")).unwrap(), control);
+        let format_enabled = state.file_format_enabled().unwrap();
+        let revision = if format_enabled {
+            state
+                .applied_native_sources(root)
+                .unwrap()
+                .get(&member)
+                .copied()
+        } else {
+            None
+        };
+        revisions.push((format_enabled, revision));
+    }
+    assert!(revisions.iter().all(|(_, revision)| revision.is_some()),
+        "disk served the authored control on both boots; (file format active, local installation revision): {revisions:?}");
+}

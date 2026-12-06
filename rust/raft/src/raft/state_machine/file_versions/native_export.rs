@@ -5,6 +5,7 @@ use super::{
     Result,
 };
 use redb::{ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction};
+use std::collections::BTreeMap;
 
 const SELECTED: &[u8] = b"native/selected/";
 const ENTRIES: &[u8] = b"native/entries/";
@@ -46,14 +47,25 @@ fn valid_path(path: &str) -> bool {
         && path != contracts::SYSTEM_PATH_PREFIX.trim_end_matches('/')
 }
 
+/// Group installations at one exact canonical zone root in one ordered range.
+fn root_key(prefix: &[u8], root: &str) -> Result<Vec<u8>> {
+    if !valid_path(root) {
+        return Err(failed("invalid native export root"));
+    }
+    let mut key = Vec::with_capacity(prefix.len() + root.len() + 1 + 8);
+    key.extend_from_slice(prefix);
+    key.extend_from_slice(root.as_bytes());
+    key.push(0); // A canonical zone path cannot contain NUL.
+    Ok(key)
+}
+
 impl NativeExport {
     fn key(&self, prefix: &[u8]) -> Result<Vec<u8>> {
-        if self.member == 0 || !valid_path(&self.root) {
-            return Err(failed("invalid native export"));
+        if self.member == 0 {
+            return Err(failed("invalid native export member"));
         }
-        let mut key = prefix.to_vec();
+        let mut key = root_key(prefix, &self.root)?;
         key.extend_from_slice(&self.member.to_be_bytes());
-        key.extend_from_slice(self.root.as_bytes());
         Ok(key)
     }
 
@@ -184,15 +196,13 @@ fn vacant(
     namespace: &impl ReadableTable<&'static [u8], &'static [u8]>,
     path: &str,
     directory: bool,
-    native_root: Option<&str>,
+    native_root: &str,
 ) -> Result<bool> {
     if namespace.get(path.as_bytes()).map_err(failed)?.is_some() {
         return Ok(false);
     }
     super::namespace::can_place(namespace, path, directory, |ancestor, row| {
-        native_root.is_none_or(|root| {
-            ancestor.len() <= root.len() || !super::super::mount_projection::is_declaration(row)
-        })
+        ancestor.len() <= native_root.len() || !super::super::mount_projection::is_declaration(row)
     })
 }
 
@@ -234,7 +244,7 @@ impl FullStateMachine {
                     .map_err(failed)?,
                 path,
                 directory,
-                None,
+                &export.root,
             )?
         {
             return Ok(refuse("native path is occupied or reserved"));
@@ -269,6 +279,38 @@ impl FullStateMachine {
 }
 
 impl FullStateMachine {
+    /// Read the installed member IDs and their revisions at an exact root in this applied image.
+    pub fn applied_native_sources(&self, root: &str) -> Result<BTreeMap<u64, u64>> {
+        let prefix = root_key(SELECTED, root)?;
+        let txn = self.file_versions.raw_db().begin_read().map_err(failed)?;
+        let rows = txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(
+                self.file_versions.name(),
+            ))
+            .map_err(failed)?;
+        if !super::super::file_format::file_format_enabled_in(&rows)? {
+            return Err(crate::raft::RaftError::UnsupportedOperation(
+                "native export selections require the zone file format",
+            ));
+        }
+        let mut sources = BTreeMap::new();
+        for row in rows.range::<&[u8]>(prefix.as_slice()..).map_err(failed)? {
+            let (key, raw) = row.map_err(failed)?;
+            let Some(member) = key.value().strip_prefix(prefix.as_slice()) else {
+                break;
+            };
+            let member = u64::from_be_bytes(member.try_into().map_err(failed)?);
+            let selected: NativeSelection = bincode::deserialize(raw.value()).map_err(failed)?;
+            if member == 0 || selected.revision == 0 || selected.request == [0; 16] {
+                return Err(failed("invalid native selection"));
+            }
+            if selected.attached {
+                sources.insert(member, selected.revision);
+            }
+        }
+        Ok(sources)
+    }
+
     pub fn native_selection(&self, export: &NativeExport) -> Result<NativeExportState> {
         let txn = self.file_versions.raw_db().begin_read().map_err(failed)?;
         let rows = txn
@@ -312,12 +354,21 @@ impl FullStateMachine {
                 &namespace,
                 path,
                 entry == NativeEntry::Directory,
-                Some(&export.root),
+                &export.root,
             )?
         {
             return Ok(None);
         }
         Ok(Some(entry))
+    }
+}
+
+#[cfg(feature = "consensus")]
+impl crate::raft::ZoneConsensus<FullStateMachine> {
+    /// Return the current installations at this canonical data-zone root after a quorum read barrier.
+    pub async fn native_sources_at(&self, root: &str) -> Result<BTreeMap<u64, u64>> {
+        self.read_linearizable(|sm| sm.applied_native_sources(root))
+            .await?
     }
 }
 

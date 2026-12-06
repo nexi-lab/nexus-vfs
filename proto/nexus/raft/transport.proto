@@ -47,7 +47,7 @@ service ZoneTransportService {
 
   // Durably prepare the hosted zone store to open replicated-file bodies.
   // The acknowledged node must still qualify for its assigned membership role.
-  rpc PrepareFileReaderV6(PrepareFileReaderRequest) returns (PrepareFileReaderResponse);
+  rpc PrepareFileReaderV7(PrepareFileReaderRequest) returns (PrepareFileReaderResponse);
 
   // ReplicateEntries sends EC (eventually consistent) entries to a peer.
   // This is NOT Raft consensus — EC writes bypass Raft and use async replication.
