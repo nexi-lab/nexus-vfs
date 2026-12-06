@@ -41,6 +41,14 @@ pub fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_nexusd-cluster")
 }
 
+/// Record the operator's voting role before a joiner opens its empty Raft disk.
+pub fn declare_voter(identity_dir: &std::path::Path, zone: &str) {
+    use nexus_raft::identity::{load, persist_zone_intent, IdentityZoneRole};
+    let identity = load(identity_dir).expect("read joiner identity");
+    persist_zone_intent(identity_dir, &identity, zone, IdentityZoneRole::Voter)
+        .expect("declare voter intent");
+}
+
 mod ports;
 #[allow(unused_imports)] // Each integration test uses a different subset of the harness.
 pub use ports::{free_port, free_port_pair};

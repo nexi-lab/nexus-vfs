@@ -1,10 +1,9 @@
-//! Three voters share a mounted mailbox. After the founder stops, the two
-//! remaining voters elect a leader and append one entry. Both survivors then
-//! stop and restart with their original identities and the offline founder as
-//! their only discovery seed. They must recover the same membership, read the
-//! acknowledged entry and commit the next offset through the public VFS.
+//! Verify ordinary file and mailbox acknowledgements across loss of a founder
+//! and a cold restart of both surviving voters with their original disks.
 
 mod common;
+#[path = "three_voter_survives_founder_loss/regular_files.rs"]
+mod regular_files;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,10 +31,16 @@ fn voters(info: &ClusterInfoResult) -> Option<BTreeMap<String, u64>> {
     )
 }
 
+struct Election {
+    members: BTreeMap<String, u64>,
+    term: u64,
+    leader: u64,
+}
+
 fn agreed_membership(
     views: &[(String, ClusterInfoResult)],
     expected: &BTreeSet<String>,
-) -> Option<BTreeMap<String, u64>> {
+) -> Option<Election> {
     let (_, leader) = views
         .iter()
         .find(|(_, i)| i.is_leader && i.leader_id == i.node_id && i.node_id != 0)?;
@@ -47,31 +52,45 @@ fn agreed_membership(
                 && membership.get(address) == Some(&info.node_id)
                 && voters(info).as_ref() == Some(&membership)
         });
-    agrees.then_some(membership)
+    agrees.then_some(Election {
+        members: membership,
+        leader: leader.node_id,
+        term: leader.term,
+    })
 }
 
 async fn await_voting_majority(all: [&str; 3], online: &[&str]) -> BTreeMap<String, u64> {
     let expected: BTreeSet<_> = all.iter().map(|addr| format!("http://{addr}")).collect();
+    let endpoints = online.iter().map(|addr| format!("http://{addr}")).collect();
+    await_endpoints(expected, endpoints, ClientConfig::default())
+        .await
+        .members
+}
+
+async fn await_endpoints(
+    expected: BTreeSet<String>,
+    online: Vec<String>,
+    config: ClientConfig,
+) -> Election {
     assert_eq!(expected.len(), 3);
     let deadline = tokio::time::Instant::now() + BUDGET;
     let mut clients = Vec::new();
-    for addr in online {
-        let endpoint = format!("http://{addr}");
-        let client = tokio::time::timeout_at(
-            deadline,
-            RaftApiClient::connect(&endpoint, ClientConfig::default()),
-        )
-        .await
-        .expect("membership connection within budget")
-        .expect("connect to running daemon");
-        clients.push((endpoint, client.with_zone_id(ZONE.into())));
+    for endpoint in &online {
+        let client =
+            tokio::time::timeout_at(deadline, RaftApiClient::connect(endpoint, config.clone()))
+                .await
+                .expect("membership connection within budget")
+                .expect("connect to running daemon");
+        clients.push((endpoint.clone(), client.with_zone_id(ZONE.into())));
     }
     loop {
         let mut views = Vec::new();
+        let mut errors = Vec::new();
         for (address, client) in &mut clients {
-            if let Ok(Ok(info)) = tokio::time::timeout_at(deadline, client.get_cluster_info()).await
-            {
-                views.push((address.clone(), info));
+            match tokio::time::timeout_at(deadline, client.get_cluster_info()).await {
+                Ok(Ok(info)) => views.push((address.clone(), info)),
+                Ok(Err(error)) => errors.push(format!("{address}: {error}")),
+                Err(error) => errors.push(format!("{address}: {error}")),
             }
         }
         if views.len() == online.len() {
@@ -81,7 +100,7 @@ async fn await_voting_majority(all: [&str; 3], online: &[&str]) -> BTreeMap<Stri
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "online voters must agree on the election and membership: {views:?}"
+            "online voters must agree on the election and membership: {views:?}, errors: {errors:?}"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -195,6 +214,9 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
         .await
         .expect("founder installs its VFS routes before client writes");
 
+    for identity in [&j1id, &j2id] {
+        common::declare_voter(std::path::Path::new(identity), ZONE);
+    }
     let mut j1 = Daemon::spawn(
         &["--bind-addr", &j1bind],
         &joiner_env(&j1data, &j1id, &j1adv, &peers),
