@@ -93,7 +93,7 @@ jobs:
       - name: "Mounted file publication, migration and majority recovery"
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         # Each journey starts multiple full Raft runtimes sized for the host.
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_publication --test three_voter_survives_founder_loss -- --test-threads=2
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone --test file_publication --test three_voter_survives_founder_loss -- --test-threads=2
       - name: "File format admission with a running rc.21 voter or learner"
         if: runner.os == 'Linux'
         env:

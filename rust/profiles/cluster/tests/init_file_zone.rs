@@ -6,7 +6,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn initialize(root: &Path, data: &Path) -> Command {
+fn operator(root: &Path, data: &Path) -> Command {
     let mut cmd = Command::new(
         std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into()),
     );
@@ -15,14 +15,99 @@ fn initialize(root: &Path, data: &Path) -> Command {
             cmd.env_remove(key);
         }
     }
-    cmd.arg("--data-dir")
+    cmd.current_dir(root)
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env("XDG_DATA_HOME", root.join("xdg"))
+        .arg("--data-dir")
         .arg(data)
         .arg("--identity-dir")
         .arg(root.join("identity"))
-        .args(["init-file-zone", "library"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
+}
+
+fn initialize(root: &Path, data: &Path) -> Command {
+    let mut cmd = operator(root, data);
+    cmd.args(["init-file-zone", "library"]);
+    cmd
+}
+
+#[tokio::test]
+async fn a_clean_founder_serves_the_mounted_file_after_restart() {
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+    const FILE: &str = "/shared/report";
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("node");
+    let init = initialize(root.path(), &data).output().unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let port = common::free_port_pair();
+    let address = format!("127.0.0.1:{port}");
+    let serve = || {
+        let child = operator(root.path(), &data)
+            .env("RUST_LOG", "info")
+            .args([
+                "--bind-addr",
+                &address,
+                "--advertise-addr",
+                &address,
+                "--cluster-init",
+                "library",
+                "--cluster-init-mount",
+                "/shared=library",
+            ])
+            .spawn()
+            .unwrap();
+        common::Daemon::from_child(child)
+    };
+    let mut founder = serve();
+    founder.wait_ready(BUDGET).await.unwrap();
+    drop(founder);
+    let minted = operator(root.path(), &data)
+        .args([
+            "auth",
+            "mint",
+            "--subject-type",
+            "agent",
+            "--subject-id",
+            "reader",
+            "--name",
+            "reader",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        minted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&minted.stderr)
+    );
+    let agent = common::agent_credential(Path::new(
+        std::str::from_utf8(&minted.stdout).unwrap().trim(),
+    ));
+
+    let mut founder = serve();
+    founder.wait_ready(BUDGET).await.unwrap();
+    let mut client = common::Vfs::connect_as_agent(port, &agent, BUDGET).await;
+    let bytes = b"persisted through the mounted path";
+    client.write_file(FILE, bytes, "").await.unwrap();
+    let before = client.stat(FILE, "").await.unwrap();
+    assert!(before.found && !before.is_error && !before.content_id.is_empty());
+    assert_eq!(before.zone_id, "library");
+    drop((client, founder));
+    let mut founder = serve();
+    founder.wait_ready(BUDGET).await.unwrap();
+    let mut client = common::Vfs::connect_as_agent(port, &agent, BUDGET).await;
+    assert_eq!(client.read_file(FILE, "").await.unwrap(), bytes);
+    let after = client.stat(FILE, "").await.unwrap();
+    assert!(after.found && !after.is_error);
+    assert_eq!(after.zone_id, before.zone_id);
+    assert_eq!(after.content_id, before.content_id);
+    assert_eq!(after.gen, before.gen);
 }
 
 #[test]

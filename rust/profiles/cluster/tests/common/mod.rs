@@ -217,7 +217,10 @@ impl Daemon {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn nexusd-cluster");
+        Self::from_child(cmd.spawn().expect("spawn nexusd-cluster"))
+    }
+
+    pub fn from_child(mut child: Child) -> Self {
         let log = Arc::new(Mutex::new(String::new()));
         let pumps = [
             pump(child.stdout.take(), Arc::clone(&log)),
