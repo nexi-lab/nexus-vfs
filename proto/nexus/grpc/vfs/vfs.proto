@@ -432,7 +432,8 @@ message ReaddirRequest {
 
   // In a peer lookup, request a disk observation for this exact suffix of the
   // selected export. An explicitly empty suffix selects its root. Older servers
-  // omit the observation. A caller must require it before using this as a source.
+  // omit the observation. New servers return an error when the disk cannot
+  // confirm the requested path. Callers must require a matching receipt.
   optional string native_relative_path = 7;
 }
 

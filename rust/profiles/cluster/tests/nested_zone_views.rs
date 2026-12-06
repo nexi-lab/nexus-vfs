@@ -1252,13 +1252,7 @@ fn native_disk_and_registered_source_follow_the_driver_after_an_alias_is_removed
     let expected = sources();
     assert_eq!(expected.len(), 1);
     assert_eq!(expected[&node.id()].revision, revision);
-    let receipt = |path: &str| {
-        kernel
-            .peer_directory(path, "empty", &ctx)
-            .unwrap()
-            .native
-            .unwrap()
-    };
+    let receipt = |path: &str| kernel.peer_directory(path, "empty", &ctx).unwrap().native;
     std::fs::create_dir(disk.path().join("empty")).unwrap();
     let initial = receipt("/old/shelf/empty");
     assert_eq!(initial.receipt, expected[&node.id()]);

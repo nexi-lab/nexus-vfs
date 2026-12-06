@@ -358,7 +358,7 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
         let mut fs = Vfs::dial_ready(host.port, BUDGET).await;
         let listing = super::list(&mut fs, root, Some("")).await;
         assert!(
-            listing.native_directory.is_none(),
+            listing.is_error && listing.native_directory.is_none(),
             "diskless restart returned an installation"
         );
     }
