@@ -25,11 +25,13 @@ use crate::runtime_scope::{RuntimeScope, RUNTIME_DELEGATION_METADATA_KEY};
 use tokio::sync::oneshot;
 use tonic::{transport::Server, Request, Response, Status};
 
+pub use crate::grpc_native_directory::{PeerMountSlot, PeerMounts};
 use crate::TlsConfig;
 pub use contracts::RpcErrorCode;
 use kernel::hal::object_store_provider::{get_provider, ObjectStoreProviderArgs};
 use kernel::kernel::convenience::KernelConvenience;
 use kernel::kernel::syscall::KernelSyscall;
+use kernel::kernel::vfs_proto::NativeDirectoryRequest;
 use kernel::kernel::vfs_proto::{
     nexus_vfs_service_server::{NexusVfsService, NexusVfsServiceServer},
     BatchReadItemResponse, BatchReadRequest, BatchReadResponse, BatchStatItem, BatchStatRequest,
@@ -108,10 +110,11 @@ pub type ForeignCaVerifierSlot =
 
 #[derive(Clone)]
 pub(crate) struct VfsServiceImpl {
-    max_message_bytes: usize,
+    pub(crate) peer_mounts: PeerMountSlot,
+    pub(crate) max_message_bytes: usize,
     pub(crate) kernel: Arc<Kernel>,
     pub(crate) auth: Arc<dyn AuthProvider>,
-    runtime_scope: Option<Arc<RuntimeScope>>,
+    pub(crate) runtime_scope: Option<Arc<RuntimeScope>>,
     /// Late-bound verifier (see [`ForeignCaVerifierSlot`]). Filled ⇒ `authenticate`
     /// classifies the peer cert against it so a registered foreign CA's agent
     /// resolves qualified (`{trust_domain}/agent/{name}`) rather than a bare local
@@ -946,17 +949,39 @@ impl NexusVfsService for VfsServiceImpl {
         ))
     }
 
+    async fn observe_native_directory(
+        &self,
+        req: Request<NativeDirectoryRequest>,
+    ) -> Result<Response<ReaddirResponse>, Status> {
+        self.observe_agent_directory(req).await.map(Response::new)
+    }
+
     async fn readdir(
         &self,
         req: Request<ReaddirRequest>,
     ) -> Result<Response<ReaddirResponse>, Status> {
-        let (mut ctx, req) = match self.authenticate(req).await {
-            Ok(v) => v,
+        let mut ctx = match self.request_context(&req).await {
+            Ok(ctx) => ctx,
             Err(s) => return Ok(Response::new(error_readdir(s))),
         };
-        if !req.zone_id.is_empty() {
-            ctx.zone_id = req.zone_id;
+        if !req.get_ref().zone_id.is_empty() {
+            ctx.zone_id.clone_from(&req.get_ref().zone_id);
         }
+        if !req.get_ref().from_peer
+            && req.get_ref().native_relative_path.is_none()
+            && self.peer_mounts.get().is_some()
+        {
+            let listing = self
+                .shared_native_directory(&req, &ctx)
+                .await
+                .unwrap_or_else(|error| ReaddirResponse {
+                    is_error: true,
+                    error_payload: encode_kernel_error(&error),
+                    ..Default::default()
+                });
+            return Ok(Response::new(listing));
+        }
+        let req = req.into_inner();
         let zone_id = ctx.zone_id.as_str();
         let expected = req.native_relative_path.as_deref();
         if expected.is_some() && !req.from_peer {
@@ -1831,18 +1856,37 @@ pub fn build_vfs_routes(
     max_message_bytes: usize,
     server_version: &str,
 ) -> tonic::service::Routes {
-    vfs_routes(
-        build_vfs_service(
-            kernel,
-            auth,
-            foreign_ca_verifier,
-            ready,
-            server_version,
-            max_message_bytes,
-            None,
-        ),
+    build_cluster_vfs_routes(
+        kernel,
+        auth,
+        foreign_ca_verifier,
+        ready,
         max_message_bytes,
+        server_version,
     )
+    .0
+}
+
+/// Build a VFS endpoint whose native mounts can use the live cluster transport at boot.
+pub fn build_cluster_vfs_routes(
+    kernel: Arc<Kernel>,
+    auth: Arc<dyn AuthProvider>,
+    foreign_ca_verifier: ForeignCaVerifierSlot,
+    ready: Arc<DataPlaneReady>,
+    max_message_bytes: usize,
+    server_version: &str,
+) -> (tonic::service::Routes, PeerMountSlot) {
+    let service = build_vfs_service(
+        kernel,
+        auth,
+        foreign_ca_verifier,
+        ready,
+        server_version,
+        max_message_bytes,
+        None,
+    );
+    let mounts = service.peer_mounts.clone();
+    (vfs_routes(service, max_message_bytes), mounts)
 }
 
 /// Build the same typed VFS surface with confinement to one user runtime.
@@ -1909,6 +1953,7 @@ pub(crate) fn build_vfs_service(
 ) -> VfsServiceImpl {
     VfsServiceImpl {
         max_message_bytes,
+        peer_mounts: Default::default(),
         kernel,
         auth,
         runtime_scope,
@@ -2362,6 +2407,13 @@ pub(crate) mod tests {
 
     #[tonic::async_trait]
     impl NexusVfsService for HubStub {
+        async fn observe_native_directory(
+            &self,
+            _: Request<NativeDirectoryRequest>,
+        ) -> Result<Response<ReaddirResponse>, Status> {
+            Err(Status::unimplemented("test hub has no native mounts"))
+        }
+
         async fn read_guarded(
             &self,
             _: Request<ReadGuardedRequest>,

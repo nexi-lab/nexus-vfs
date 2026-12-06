@@ -57,6 +57,10 @@ service NexusVFSService {
   // Typed directory listing — metastore + backend merge, procfs intercepts.
   rpc Readdir(ReaddirRequest) returns (ReaddirResponse);
 
+  // A data-zone Node relays an authenticated agent's one-level native lookup.
+  // The recipient validates the caller and the selected disk for this lookup.
+  rpc ObserveNativeDirectory(NativeDirectoryRequest) returns (ReaddirResponse);
+
   // Vectored stat — single redb txn on the optimized KernelConvenience
   // override. Per-path not-found is in-band (`found = false`).
   rpc BatchStat(BatchStatRequest) returns (BatchStatResponse);
@@ -435,6 +439,15 @@ message ReaddirRequest {
   // omit the observation. New servers return an error when the disk cannot
   // confirm the requested path. Callers must require a matching receipt.
   optional string native_relative_path = 7;
+}
+
+message NativeDirectoryRequest {
+  string zone = 1;
+  string zone_path = 2;
+  bytes installation = 3;
+  uint64 revision = 4;
+  string relative_path = 5;
+  bytes agent_certificate_der = 6;
 }
 
 message ReaddirEntry {

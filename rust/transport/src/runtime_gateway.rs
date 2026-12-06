@@ -29,6 +29,9 @@ macro_rules! gateway_methods {
     ($($method:ident: $request:ty => $response:ty),+ $(,)?) => {
         #[tonic::async_trait]
         impl NexusVfsService for UserRuntimeGateway {
+            async fn observe_native_directory(&self, _: Request<NativeDirectoryRequest>) -> Result<Response<ReaddirResponse>, Status> {
+                Err(Status::unimplemented("native directory relay requires a cluster data-zone endpoint"))
+            }
             $(async fn $method(&self, mut req: Request<$request>) -> Result<Response<$response>, Status> {
                 let started = Instant::now();
                 let ctx = self.local.request_context(&req).await?;

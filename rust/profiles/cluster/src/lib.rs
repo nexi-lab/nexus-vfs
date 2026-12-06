@@ -2368,7 +2368,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // until `mark_ready()` at the end of boot; see `DataPlaneReady` for why
     // answering them early is not "early" but WRONG.
     let data_plane_ready = transport::grpc::DataPlaneReady::pending();
-    let vfs_routes = transport::grpc::build_vfs_routes(
+    let (vfs_routes, peer_mounts) = transport::grpc::build_cluster_vfs_routes(
         Arc::clone(&kernel),
         Arc::clone(&vfs_auth),
         Arc::clone(&fca_verifier_slot),
@@ -3043,6 +3043,12 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         kernel.runtime().handle().clone(),
         cluster_tls.clone(),
     ));
+    peer_mounts
+        .set(transport::grpc::PeerMounts::new(
+            &zm.registry(),
+            federation_client.clone(),
+        ))
+        .map_err(|_| anyhow::anyhow!("native peer transport already installed"))?;
     transport::federation::runtime_directory::install(
         &kernel,
         Arc::clone(&federation_client),
