@@ -52,14 +52,7 @@ mod selected_file;
 
 impl DiskHost {
     fn with_identity<T>(&self, action: impl FnOnce(&[(&str, &str)]) -> T) -> T {
-        let data = self.root.path().join("data");
-        let identity = self.root.path().join("identity");
-        let address = self.address().to_string();
-        action(&[
-            ("NEXUS_DATA_DIR", data.to_str().unwrap()),
-            ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
-            ("NEXUS_ADVERTISE_ADDR", &address),
-        ])
+        super::with_host_env(self.root.path(), self.address(), action)
     }
 
     pub(super) async fn start_founder(&self, qualified: bool, http: &str) -> (Daemon, String) {

@@ -118,6 +118,22 @@ impl DiskHost {
     }
 }
 
+fn with_host_env<T>(
+    root: &Path,
+    address: SocketAddr,
+    action: impl FnOnce(&[(&str, &str)]) -> T,
+) -> T {
+    let data = root.join("data");
+    let identity = root.join("identity");
+    let address = address.to_string();
+    action(&[
+        ("NEXUS_DATA_DIR", data.to_str().unwrap()),
+        ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
+        ("NEXUS_BIND_ADDR", &address),
+        ("NEXUS_ADVERTISE_ADDR", &address),
+    ])
+}
+
 fn start_host(
     root: &Path,
     addr: SocketAddr,
@@ -125,14 +141,11 @@ fn start_host(
     founder: Option<&str>,
     settings: &[(&str, &str)],
 ) -> Daemon {
-    let data = root.join("data");
-    let identity = root.join("identity");
     let plugins = root.join("plugins");
     let trust = root.join("trust");
-    let addr = addr.to_string();
     let connector;
     let binary = std::env::var("NEXUS_TEST_DAEMON").unwrap_or_else(|_| common::bin().to_owned());
-    let mut args = vec!["--bind-addr", &addr];
+    let mut args = Vec::new();
     if let Some(disk) = disk {
         connector = format!(
             "local-connector:library:/agents/files:{}",
@@ -145,17 +158,7 @@ fn start_host(
             &connector,
         ]);
     }
-    let mut env = vec![
-        ("NEXUS_DATA_DIR", data.to_str().unwrap()),
-        ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
-        ("NEXUS_ADVERTISE_ADDR", &addr),
-        ("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()),
-        ("RUST_LOG", LOG_FILTER),
-    ];
-    env.extend_from_slice(settings);
-    if let Some(peer) = founder {
-        env.push(("NEXUS_PEERS", peer));
-    } else {
+    if founder.is_none() {
         args.extend([
             "--cluster-init",
             "library",
@@ -163,7 +166,18 @@ fn start_host(
             "/shared=library",
         ]);
     }
-    Daemon::spawn_binary(&binary, &args, &env)
+    with_host_env(root, addr, |base| {
+        let mut env = base.to_vec();
+        env.extend([
+            ("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()),
+            ("RUST_LOG", LOG_FILTER),
+        ]);
+        env.extend_from_slice(settings);
+        if let Some(peer) = founder {
+            env.push(("NEXUS_PEERS", peer));
+        }
+        Daemon::spawn_binary(&binary, &args, &env)
+    })
 }
 
 #[path = "native_reference_metadata/remote_directory.rs"]
