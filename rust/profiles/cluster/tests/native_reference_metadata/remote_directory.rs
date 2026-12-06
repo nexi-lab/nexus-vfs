@@ -194,6 +194,46 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
 
     let host = DiskHost::new();
     let data = host.root.path().join("data");
+    {
+        let mut bootstrap = start_host(
+            host.root.path(),
+            host.port,
+            None,
+            None,
+            &[("NEXUS_NO_TLS", "true"), ("NEXUS_INSECURE_NO_AUTH", "true")],
+        );
+        bootstrap.wait_ready(BUDGET).await.unwrap();
+    }
+    let member = u64::from_be_bytes(
+        std::fs::read(data.join(".node_id"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let directory = data.clone();
+    tokio::task::spawn_blocking(move || {
+        let manager = nexus_raft::ZoneManager::with_node_id(
+            "export-test",
+            member,
+            directory.to_str().unwrap(),
+            vec![],
+            "127.0.0.1:0",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let group = manager.get_zone("library").unwrap();
+        assert!(group.wait_for_leader(BUDGET));
+        let result = manager
+            .runtime_handle()
+            .block_on(group.consensus_node().enable_file_format())
+            .unwrap();
+        assert!(matches!(result, nexus_raft::raft::CommandResult::Success));
+        manager.shutdown();
+    })
+    .await
+    .unwrap();
     let root = "/agents/files";
     let path = format!("{root}/control");
     let control = b"ordinary mounted write";
@@ -207,12 +247,6 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
             }
             assert_eq!(fs.read_file(&path, "").await.unwrap(), control);
         }
-        let member = u64::from_be_bytes(
-            std::fs::read(data.join(".node_id"))
-                .unwrap()
-                .try_into()
-                .unwrap(),
-        );
         let db = RedbStore::open(data.join("library/sm")).unwrap();
         let state = FullStateMachine::new(&db).unwrap();
         let row = state
@@ -224,18 +258,15 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
             control.len() as i64
         );
         assert_eq!(std::fs::read(host.disk.join("control")).unwrap(), control);
-        let format_enabled = state.file_format_enabled().unwrap();
-        let revision = if format_enabled {
+        assert!(state.file_format_enabled().unwrap());
+        revisions.push(
             state
                 .applied_native_sources(root)
                 .unwrap()
                 .get(&member)
-                .copied()
-        } else {
-            None
-        };
-        revisions.push((format_enabled, revision));
+                .copied(),
+        );
     }
-    assert!(revisions.iter().all(|(_, revision)| revision.is_some()),
-        "disk served the authored control on both boots; (file format active, local installation revision): {revisions:?}");
+    assert!(revisions.iter().all(Option::is_some),
+        "prepared zone served the authored control on both boots; local installation revisions: {revisions:?}");
 }
