@@ -1,15 +1,87 @@
-//! Classify negative lookups against the filesystem captured by a mounted route.
-use super::KernelError;
-use crate::abc::object_store::{ObjectStore, StorageError};
+//! Live file and directory observations from the filesystem captured by a mount.
+use super::{KernelError, StatResult};
+use crate::abc::object_store::{BackendStat, ObjectStore, ReferenceMetadata, StorageError};
+use crate::meta_store::{FileMetadata, DT_DIR, DT_REG};
+use crate::vfs_router::RouteResult;
 use std::io::ErrorKind;
 
-fn failure(path: &str, error: StorageError) -> KernelError {
+pub(super) fn failure(path: &str, error: StorageError) -> KernelError {
     match error {
         StorageError::IOError(e) if e.kind() == ErrorKind::PermissionDenied => {
             KernelError::PermissionDenied(format!("lookup {path}: {e}"))
         }
         e => KernelError::BackendError(format!("lookup {path}: {e:?}")),
     }
+}
+
+pub(super) enum FileAttributes {
+    Basic(BackendStat),
+    Full(ReferenceMetadata),
+}
+
+impl FileAttributes {
+    pub(super) fn basic(&self) -> BackendStat {
+        match self {
+            Self::Basic(stat) => BackendStat {
+                size: if stat.is_dir { 4096 } else { stat.size },
+                is_dir: stat.is_dir,
+            },
+            Self::Full(stat) => BackendStat {
+                size: stat.size,
+                is_dir: stat.is_dir,
+            },
+        }
+    }
+
+    pub(super) fn apply(self, stat: &mut StatResult) {
+        let observed = self.basic();
+        stat.size = observed.size;
+        stat.is_directory = observed.is_dir;
+        stat.entry_type = if observed.is_dir { DT_DIR } else { DT_REG };
+        if observed.is_dir {
+            stat.mime_type = "inode/directory".to_owned();
+        }
+        if let Self::Full(attrs) = self {
+            stat.mode = attrs.mode;
+            stat.modified_at_ms = attrs.modified_at_ms;
+        }
+    }
+}
+
+/// A locally materialized path reference is owned by its mounted filesystem.
+pub(super) fn file_attributes(
+    route: &RouteResult,
+    entry: &FileMetadata,
+    local_origin: bool,
+) -> Option<Result<FileAttributes, StorageError>> {
+    if !local_origin
+        || route.is_cas
+        || entry.entry_type != DT_REG
+        || entry.content_id.as_deref() != Some(route.backend_path.as_str())
+    {
+        return None;
+    }
+    let source = route.namespace_backend()?;
+    let key = &route.backend_path;
+    if let Some(result) = source.reference_metadata(key) {
+        return Some(
+            result
+                .map(FileAttributes::Full)
+                .map_err(StorageError::IOError),
+        );
+    }
+    if !source.supports_reference_metadata() {
+        return None;
+    }
+    match source.stat(key) {
+        Err(StorageError::NotSupported(_)) => None,
+        result => Some(result.map(FileAttributes::Basic)),
+    }
+}
+
+pub(super) fn is_missing(error: &StorageError) -> bool {
+    matches!(error, StorageError::NotFound(_))
+        || matches!(error, StorageError::IOError(e) if e.kind() == ErrorKind::NotFound)
 }
 
 /// Object-only stores have no directory root. Hierarchical stores must be
@@ -51,10 +123,7 @@ pub(super) fn optional<T>(
     match result {
         Some(Ok(value)) => Ok(Some(value)),
         None | Some(Err(StorageError::NotSupported(_))) => Ok(None),
-        Some(Err(StorageError::NotFound(_))) => missing(source, path),
-        Some(Err(StorageError::IOError(e))) if e.kind() == ErrorKind::NotFound => {
-            missing(source, path)
-        }
+        Some(Err(e)) if is_missing(&e) => missing(source, path),
         Some(Err(e)) => Err(failure(path, e)),
     }
 }
