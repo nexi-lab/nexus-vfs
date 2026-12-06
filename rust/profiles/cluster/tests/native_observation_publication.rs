@@ -346,13 +346,35 @@ fn an_unreadable_mount_cannot_return_a_successful_partial_directory() {
     std::fs::rename(&disk, &saved).unwrap();
     let absent_disk = (listing(), peer_listing());
     let absent_nested = virtual_listing();
+    let known = "/shelf/known";
+    let paths = [known.to_owned()];
+    assert!(matches!(
+        kernel.try_stat(known, "root"),
+        Err(kernel::kernel::KernelError::BackendError(_))
+    ));
+    assert!(matches!(
+        kernel.stat_for_peer(known, "root"),
+        Err(kernel::kernel::KernelError::BackendError(_))
+    ));
+    assert!(matches!(
+        kernel.try_stat_batch(&paths, "root"),
+        Err(kernel::kernel::KernelError::BackendError(_))
+    ));
+    assert!(kernel.read_local_path_content(known, &ctx).is_err());
     std::fs::write(&disk, b"not a directory").unwrap();
     let client = listing();
     let peer = peer_listing();
     let replaced_nested = virtual_listing();
     assert!(store.get("/shelf/known").unwrap().is_some());
     std::fs::remove_file(&disk).unwrap();
-    std::fs::rename(saved, disk).unwrap();
+    std::fs::rename(saved, &disk).unwrap();
+    assert_eq!(
+        kernel
+            .read_local_path_content(known, &ctx)
+            .unwrap()
+            .unwrap(),
+        b"known"
+    );
     assert_eq!(listing().unwrap(), before);
     assert_eq!(peer_listing().unwrap(), before);
     assert!(
@@ -382,4 +404,12 @@ fn an_unreadable_mount_cannot_return_a_successful_partial_directory() {
     let entries = entries.unwrap();
     assert_eq!(entries, peer_entries.unwrap());
     assert!(entries.iter().any(|(path, _)| path == virtual_file));
+    std::fs::remove_file(disk.join("known")).unwrap();
+    assert!(kernel.try_stat(known, "root").unwrap().is_none());
+    assert!(kernel.stat_for_peer(known, "root").unwrap().is_none());
+    assert!(kernel.try_stat_batch(&paths, "root").unwrap()[0].is_none());
+    assert!(kernel
+        .read_local_path_content(known, &ctx)
+        .unwrap()
+        .is_none());
 }

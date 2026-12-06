@@ -2,7 +2,6 @@
 use super::syscall::ReaddirOpts;
 use super::syscall_impl::reference_file_metadata;
 use super::{validate_path_fast, Kernel, KernelError};
-use crate::abc::object_store::{ObjectStore, StorageError};
 use crate::meta_store::{DT_DIR, DT_MOUNT, DT_REG};
 use crate::vfs_router::{extract_zone_from_canonical, BackendRole};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,55 +25,6 @@ fn below_boundary(path: &str, boundaries: &BTreeSet<String>) -> bool {
 fn record_error(slot: &mut Option<KernelError>, error: KernelError) {
     tracing::warn!(?error, "directory scan incomplete");
     slot.get_or_insert(error);
-}
-
-/// Native children supplement the authored namespace. Virtual directories
-/// may have no physical directory, but an installed backend must have a root.
-fn native_children(
-    backend: &dyn ObjectStore,
-    key: &str,
-    path: &str,
-) -> Result<Vec<String>, KernelError> {
-    use std::io::ErrorKind;
-
-    let failure = |error: StorageError| match error {
-        StorageError::IOError(e) if e.kind() == ErrorKind::PermissionDenied => {
-            KernelError::PermissionDenied(format!("list {path}: {e}"))
-        }
-        e => KernelError::BackendError(format!("list native directory {path}: {e:?}")),
-    };
-    let child_kind = match backend.list_dir(key) {
-        Ok(names) => return Ok(names),
-        Err(StorageError::NotSupported(_)) => return Ok(Vec::new()),
-        Err(StorageError::NotFound(_)) if !key.is_empty() => ErrorKind::NotFound,
-        Err(StorageError::IOError(e))
-            if !key.is_empty() && e.kind() == ErrorKind::NotADirectory =>
-        {
-            ErrorKind::NotADirectory
-        }
-        Err(error) => return Err(failure(error)),
-    };
-
-    // A missing child and a missing mount can produce the same lookup error.
-    // Only a reachable root can corroborate a negative child lookup.
-    match backend.stat("") {
-        Ok(root) if root.is_dir => {}
-        Ok(_) => {
-            return Err(KernelError::BackendError(format!(
-                "mount root for {path} is not a directory"
-            )))
-        }
-        // Some virtual backends can list their root but only stat leaves.
-        Err(StorageError::NotSupported(_) | StorageError::NotFound(_)) => {
-            backend.list_dir("").map_err(failure)?;
-        }
-        Err(error) => return Err(failure(error)),
-    }
-    if child_kind == ErrorKind::NotFound {
-        Ok(Vec::new())
-    } else {
-        Err(KernelError::InvalidPath(format!("not a directory: {path}")))
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -287,11 +237,12 @@ impl Kernel {
 
         // List external names immediately and seed missing rows on opted-in mounts.
         if let Some(backend) = native_route.and_then(|r| r.namespace_backend()) {
-            let backend_entries = native_children(backend, &route.backend_path, scan_root)
-                .unwrap_or_else(|cause| {
-                    record_error(error, cause);
-                    Vec::new()
-                });
+            let backend_entries =
+                super::native_lookup::children(backend, &route.backend_path, scan_root)
+                    .unwrap_or_else(|cause| {
+                        record_error(error, cause);
+                        Vec::new()
+                    });
             let armed = route.observer.is_armed();
             for name in backend_entries {
                 let is_dir = name.ends_with('/');

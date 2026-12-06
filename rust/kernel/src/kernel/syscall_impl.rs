@@ -57,24 +57,6 @@ impl ReadMount {
     }
 }
 
-fn backend_read_or_miss(
-    result: Option<Result<Vec<u8>, crate::abc::object_store::StorageError>>,
-) -> Result<Option<Vec<u8>>, KernelError> {
-    use crate::abc::object_store::StorageError;
-    match result {
-        Some(Ok(content)) => Ok(Some(content)),
-        Some(Err(StorageError::IOError(error))) => match error.kind() {
-            std::io::ErrorKind::NotFound => Ok(None),
-            _ => Err(KernelError::BackendError(format!(
-                "backend read failed: {error}"
-            ))),
-        },
-        // Absent local bytes and backends without a local read operation can
-        // still be served through the existing federation route.
-        None | Some(Err(StorageError::NotFound(_) | StorageError::NotSupported(_))) => Ok(None),
-    }
-}
-
 /// Only materialized path references use live filesystem attributes. A
 /// metadata-only regular entry, stream, pipe, or link keeps its VFS meaning.
 pub(super) fn has_local_content_origin(entry: &FileMetadata, local_address: Option<&str>) -> bool {
@@ -444,7 +426,9 @@ impl Kernel {
                 if route.is_cas || mount.view.is_some() {
                     return Err(not_found());
                 }
-                if let Some(data) = backend_read_or_miss(
+                if let Some(data) = super::native_lookup::optional(
+                    route.namespace_backend(),
+                    path,
                     route
                         .namespace_backend()
                         .map(|b| b.read_content(&route.backend_path, ctx)),
@@ -643,7 +627,12 @@ impl Kernel {
         self.lock_manager.do_release(lock_handle);
 
         // 7. Return result
-        match backend_read_or_miss(content)? {
+        let source = if mount.view.is_none() {
+            route.namespace_backend()
+        } else {
+            None
+        };
+        match super::native_lookup::optional(source, path, content)? {
             Some(data) => Ok(SysReadResult {
                 data: Some(data),
                 post_hook_needed: self.read_hook_count.load(Ordering::Relaxed) > 0,
@@ -2703,7 +2692,9 @@ impl Kernel {
             }
         };
 
-        let content = backend_read_or_miss(
+        let content = super::native_lookup::optional(
+            src_route.namespace_backend(),
+            &src_meta.path,
             src_route
                 .backend
                 .as_ref()

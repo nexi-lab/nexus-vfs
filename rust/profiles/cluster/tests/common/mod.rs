@@ -21,9 +21,9 @@ use kernel::kernel::vfs_proto::{
     zone_runtime_service_client::ZoneRuntimeServiceClient, CallRequest, DeleteRequest,
     GetRuntimeCapabilitiesRequest, GetZoneOperationRequest, IpcPathRequest, MkdirRequest,
     PingRequest, ReadRequest, ReaddirRequest, SetattrRequest, SetattrResponse, StatRequest,
-    StreamReadAtRequest, StreamWriteRequest, WatchRequest, WriteRequest, ZoneCreateRequest,
-    ZoneDeprovisionRequest, ZoneJoinRequest, ZoneMountRequest, ZoneMutationHeader,
-    ZoneRemoveReplicaRequest, ZoneStatusRequest, ZoneUnmountRequest,
+    StatResponse, StreamReadAtRequest, StreamWriteRequest, WatchRequest, WriteRequest,
+    ZoneCreateRequest, ZoneDeprovisionRequest, ZoneJoinRequest, ZoneMountRequest,
+    ZoneMutationHeader, ZoneRemoveReplicaRequest, ZoneStatusRequest, ZoneUnmountRequest,
 };
 use lib::transport_primitives::{AgentCredential, LoadedCredential};
 use tonic::transport::Channel;
@@ -564,6 +564,10 @@ pub struct Vfs {
 }
 
 impl Vfs {
+    pub fn rpc(&mut self) -> &mut NexusVfsServiceClient<Channel> {
+        &mut self.c
+    }
+
     pub async fn try_lock(
         &mut self,
         path: &str,
@@ -1027,6 +1031,17 @@ impl Vfs {
         Ok(r.content)
     }
 
+    pub async fn stat(&mut self, path: &str, token: &str) -> Result<StatResponse, tonic::Status> {
+        self.c
+            .stat(StatRequest {
+                path: path.to_string(),
+                auth_token: token.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
     /// The zone `path` ROUTED to, as the server resolved it — `None` if the
     /// path does not exist.
     ///
@@ -1035,16 +1050,7 @@ impl Vfs {
     /// answer yes. Only the resolved zone separates them, and that difference
     /// is the whole of "does this path replicate cross-machine".
     pub async fn stat_zone(&mut self, path: &str, token: &str) -> Option<String> {
-        let r = self
-            .c
-            .stat(StatRequest {
-                path: path.to_string(),
-                auth_token: token.to_string(),
-                ..Default::default()
-            })
-            .await
-            .ok()?
-            .into_inner();
+        let r = self.stat(path, token).await.ok()?;
         r.found.then_some(r.zone_id)
     }
 
@@ -1073,15 +1079,7 @@ impl Vfs {
     }
 
     pub async fn stat_found(&mut self, path: &str, token: &str) -> bool {
-        self.c
-            .stat(StatRequest {
-                path: path.to_string(),
-                auth_token: token.to_string(),
-                ..Default::default()
-            })
-            .await
-            .map(|r| r.into_inner().found)
-            .unwrap_or(false)
+        self.stat(path, token).await.is_ok_and(|r| r.found)
     }
 
     /// Park a blocking Watch; returns the client so the caller keeps the

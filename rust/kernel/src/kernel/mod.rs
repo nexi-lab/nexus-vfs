@@ -106,6 +106,7 @@ pub(crate) use stream_address::StreamAddress;
 mod file_mount;
 mod locks;
 mod mount;
+mod native_lookup;
 mod observability;
 mod peer_content;
 mod plugins;
