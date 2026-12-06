@@ -172,6 +172,7 @@ fn concurrent_initializers_install_one_complete_founder() {
 
 #[tokio::test]
 async fn a_lost_install_receipt_can_be_reconciled_on_the_installed_node() {
+    use lib::transport_primitives::SharedTlsConfig;
     use nexus_raft::transport::{ClientConfig, RaftApiClient, TlsConfig};
 
     let root = tempfile::tempdir().unwrap();
@@ -204,11 +205,11 @@ async fn a_lost_install_receipt_can_be_reconciled_on_the_installed_node() {
             .unwrap()
             .join("tls");
         let config = ClientConfig {
-            tls: Some(TlsConfig {
+            tls: SharedTlsConfig::new(Some(TlsConfig {
                 cert_pem: std::fs::read(tls.join("node.pem")).unwrap(),
                 key_pem: std::fs::read(tls.join("node-key.pem")).unwrap(),
                 ca_pem: std::fs::read(tls.join("ca.pem")).unwrap(),
-            }),
+            })),
             ..Default::default()
         };
         let mut client = RaftApiClient::connect(&format!("https://{address}"), config)
