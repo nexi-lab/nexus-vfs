@@ -815,12 +815,33 @@ async fn durable_cas_mount_reopens_immutable_content_with_the_owner_boundary() {
         owner.read_file("/plain-note", "").await.unwrap(),
         b"ordinary root image"
     );
-    std::fs::create_dir(data.join("rootfs/untracked-directory")).unwrap();
-    let error = owner
-        .read_file("/untracked-directory", "")
+    let directory = data.join("rootfs/untracked-directory");
+    std::fs::create_dir(&directory).unwrap();
+    let response = owner
+        .rpc()
+        .read(ReadRequest {
+            path: "/untracked-directory".into(),
+            ..Default::default()
+        })
         .await
-        .unwrap_err();
-    assert!(error.contains("backend read failed"), "{error}");
+        .unwrap()
+        .into_inner();
+    assert!(
+        response.is_error && response.content.is_empty(),
+        "{response:?}"
+    );
+    let error: serde_json::Value = serde_json::from_slice(&response.error_payload).unwrap();
+    assert_eq!(
+        error["code"],
+        contracts::RpcErrorCode::InternalError as i64,
+        "{error}"
+    );
+    std::fs::remove_dir(&directory).unwrap();
+    std::fs::write(&directory, b"file at the same path").unwrap();
+    assert_eq!(
+        owner.read_file("/untracked-directory", "").await.unwrap(),
+        b"file at the same path"
+    );
     let error = owner
         .read_file("/managed-files/register", "")
         .await
