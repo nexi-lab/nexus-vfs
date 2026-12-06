@@ -5,7 +5,7 @@ use common::{free_port_pair, Daemon, Vfs, LOG_FILTER};
 use kernel::kernel::vfs_proto::{nexus_vfs_service_client::NexusVfsServiceClient, StatRequest};
 use std::time::Duration;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const BUDGET: Duration = Duration::from_secs(60);
 
@@ -42,51 +42,70 @@ impl DiskHost {
     }
 
     fn start(&self, founder: Option<&str>, settings: &[(&str, &str)]) -> Daemon {
-        let root = self.root.path();
-        let data = root.join("data");
-        let identity = root.join("identity");
-        let plugins = root.join("plugins");
-        let trust = root.join("trust");
-        let addr = format!("127.0.0.1:{}", self.port);
-        let connector = format!(
-            "local-connector:library:/agents/files:{}",
-            serde_json::json!({"local_root": self.disk})
-        );
-        let binary =
-            std::env::var("NEXUS_TEST_DAEMON").unwrap_or_else(|_| common::bin().to_owned());
-        let mut args = vec![
-            "--bind-addr",
-            &addr,
-            "--plugin-dir",
-            plugins.to_str().unwrap(),
-            "--mount-driver",
-            &connector,
-        ];
-        let mut env = vec![
-            ("NEXUS_DATA_DIR", data.to_str().unwrap()),
-            ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
-            ("NEXUS_ADVERTISE_ADDR", &addr),
-            ("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()),
-            ("RUST_LOG", LOG_FILTER),
-        ];
-        env.extend_from_slice(settings);
-        if let Some(peer) = founder {
-            env.push(("NEXUS_PEERS", peer));
-        } else {
-            args.extend([
-                "--cluster-init",
-                "library",
-                "--cluster-init-mount",
-                "/shared=library",
-            ]);
-        }
-        Daemon::spawn_binary(&binary, &args, &env)
+        start_host(
+            self.root.path(),
+            self.port,
+            Some(&self.disk),
+            founder,
+            settings,
+        )
     }
 
     fn endpoint(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
 }
+
+fn start_host(
+    root: &Path,
+    port: u16,
+    disk: Option<&Path>,
+    founder: Option<&str>,
+    settings: &[(&str, &str)],
+) -> Daemon {
+    let data = root.join("data");
+    let identity = root.join("identity");
+    let plugins = root.join("plugins");
+    let trust = root.join("trust");
+    let addr = format!("127.0.0.1:{port}");
+    let connector;
+    let binary = std::env::var("NEXUS_TEST_DAEMON").unwrap_or_else(|_| common::bin().to_owned());
+    let mut args = vec!["--bind-addr", &addr];
+    if let Some(disk) = disk {
+        connector = format!(
+            "local-connector:library:/agents/files:{}",
+            serde_json::json!({"local_root": disk})
+        );
+        args.extend([
+            "--plugin-dir",
+            plugins.to_str().unwrap(),
+            "--mount-driver",
+            &connector,
+        ]);
+    }
+    let mut env = vec![
+        ("NEXUS_DATA_DIR", data.to_str().unwrap()),
+        ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
+        ("NEXUS_ADVERTISE_ADDR", &addr),
+        ("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()),
+        ("RUST_LOG", LOG_FILTER),
+    ];
+    env.extend_from_slice(settings);
+    if let Some(peer) = founder {
+        env.push(("NEXUS_PEERS", peer));
+    } else {
+        args.extend([
+            "--cluster-init",
+            "library",
+            "--cluster-init-mount",
+            "/shared=library",
+        ]);
+    }
+    Daemon::spawn_binary(&binary, &args, &env)
+}
+
+#[path = "native_reference_metadata/remote_directory.rs"]
+mod remote_directory;
 
 #[cfg(feature = "http-api")]
 #[path = "native_reference_metadata/authorized_reader.rs"]
@@ -536,9 +555,13 @@ async fn measure_native_catalog_on_an_online_peer() {
         .wait_for_log("mounted driver plugin", BUDGET)
         .await
         .unwrap();
+    observe_external_changes(&origin, peer.port, &origin_addr).await;
+}
+
+async fn observe_external_changes(origin: &DiskHost, peer_port: u16, origin_addr: &str) {
     let mut writer = Vfs::dial_ready(origin.port, BUDGET).await;
-    let mut reader = Vfs::dial_ready(peer.port, BUDGET).await;
-    let mut peer_rpc = NexusVfsServiceClient::connect(peer.endpoint())
+    let mut reader = Vfs::dial_ready(peer_port, BUDGET).await;
+    let mut peer_rpc = NexusVfsServiceClient::connect(format!("http://127.0.0.1:{peer_port}"))
         .await
         .unwrap();
     let mut origin_rpc = NexusVfsServiceClient::connect(origin.endpoint())
@@ -589,7 +612,7 @@ async fn measure_native_catalog_on_an_online_peer() {
             .write_file(&fence, b"through Nexus", "")
             .await
             .unwrap();
-        wait_for_writer(&mut peer_rpc, &fence, &origin_addr).await;
+        wait_for_writer(&mut peer_rpc, &fence, origin_addr).await;
         assert_eq!(
             reader.read_file(&fence, "").await.unwrap(),
             b"through Nexus"
