@@ -48,21 +48,21 @@ impl FileAttributes {
     }
 }
 
-/// A locally materialized path reference is owned by its mounted filesystem.
+/// Observe a local inode whose stored reference matches the key on this captured filesystem.
 pub(super) fn file_attributes(
     route: &RouteResult,
+    key: &str,
     entry: &FileMetadata,
     local_origin: bool,
 ) -> Option<Result<FileAttributes, StorageError>> {
     if !local_origin
         || route.is_cas
         || entry.entry_type != DT_REG
-        || entry.content_id.as_deref() != Some(route.backend_path.as_str())
+        || entry.content_id.as_deref() != Some(key)
     {
         return None;
     }
     let source = route.namespace_backend()?;
-    let key = &route.backend_path;
     if let Some(result) = source.reference_metadata(key) {
         return Some(
             result

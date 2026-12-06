@@ -11,6 +11,7 @@ type ReadGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 enum PauseAt {
     Read,
+    List(&'static str),
     Insert(std::sync::mpsc::Sender<MetadataInsert>),
 }
 
@@ -59,7 +60,11 @@ impl MetaStore for PausedStore {
         self.inner.delete(path)
     }
     fn list(&self, prefix: &str) -> StoreResult<Vec<FileMetadata>> {
-        self.inner.list(prefix)
+        let rows = self.inner.list(prefix)?;
+        if matches!(self.at, PauseAt::List(path) if path == prefix) {
+            self.wait();
+        }
+        Ok(rows)
     }
     fn exists(&self, path: &str) -> StoreResult<bool> {
         self.inner.exists(path)
@@ -201,7 +206,6 @@ fn queued_observation_cannot_register_after_the_same_disk_and_store_return() {
         let observer = kernel.clone();
         let scan = std::thread::spawn(move || observer.arm_metadata_sync("/shelf", "root"));
         waiting.recv_timeout(Duration::from_secs(15)).unwrap();
-        assert!(kernel.unlink("/shelf", &ctx, false).unwrap().hit);
         std::fs::write(disk.path().join("ledger"), current).unwrap();
         attach();
         resume.send(()).unwrap();
@@ -413,3 +417,6 @@ fn an_unreadable_mount_cannot_return_a_successful_partial_directory() {
         .unwrap()
         .is_none());
 }
+
+#[path = "native_observation_publication/directory.rs"]
+mod directory;
