@@ -21,11 +21,17 @@ async fn a_member_confirms_a_single_disk_for_the_original_reader() {
     let mut relay = selected_client(right.host.port, right.member, &config)
         .await
         .unwrap();
+    // Grants are committed on the first member. Wait until the source can list
+    // the final granted file before exercising reads through that member.
+    std::fs::write(right.host.disk.join("large"), []).unwrap();
     let deadline = Instant::now() + BUDGET;
     let root = loop {
         let response = list(&mut right.client, DIRECTORY, Some("")).await;
         if let Some(receipt) = response.native_directory.filter(|_| {
-            !response.is_error && response.entries.iter().any(|entry| entry.name == REPORT)
+            !response.is_error
+                && [REPORT, LARGE]
+                    .iter()
+                    .all(|name| response.entries.iter().any(|entry| entry.name == *name))
         }) {
             break receipt;
         }
