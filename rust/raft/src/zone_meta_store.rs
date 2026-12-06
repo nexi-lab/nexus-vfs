@@ -685,6 +685,13 @@ pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Result<Vec<u8>, Meta
 }
 
 impl MetaStore for ZoneMetaStore {
+    fn native_read_sources(
+        &self,
+        path: &str,
+    ) -> Result<Option<kernel::abc::meta_store::NativeReadSources>, MetaStoreError> {
+        native::read_sources(self, path)
+    }
+
     fn native_mount_registration(
         self: Arc<Self>,
         path: &str,

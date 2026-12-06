@@ -41,10 +41,12 @@ fn state(
     Ok(NativeExportState::Vacant(revision))
 }
 
+fn system_path(path: &str) -> bool {
+    contracts::is_system_path(path) || path == contracts::SYSTEM_PATH_PREFIX.trim_end_matches('/')
+}
+
 fn valid_path(path: &str) -> bool {
-    contracts::validate_zone_path(path).is_ok()
-        && !contracts::is_system_path(path)
-        && path != contracts::SYSTEM_PATH_PREFIX.trim_end_matches('/')
+    contracts::validate_zone_path(path).is_ok() && !system_path(path)
 }
 
 /// Group installations at one exact canonical zone root in one ordered range.
@@ -52,11 +54,15 @@ fn root_key(prefix: &[u8], root: &str) -> Result<Vec<u8>> {
     if !valid_path(root) {
         return Err(failed("invalid native export root"));
     }
+    Ok(selection_prefix(prefix, root))
+}
+
+fn selection_prefix(prefix: &[u8], root: &str) -> Vec<u8> {
     let mut key = Vec::with_capacity(prefix.len() + root.len() + 1 + 8);
     key.extend_from_slice(prefix);
     key.extend_from_slice(root.as_bytes());
     key.push(0); // A canonical zone path cannot contain NUL.
-    Ok(key)
+    key
 }
 
 impl NativeSelection {
@@ -294,6 +300,28 @@ impl FullStateMachine {
     }
 }
 
+fn attached_sources(
+    rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    prefix: &[u8],
+) -> Result<BTreeMap<u64, kernel::abc::meta_store::NativeMountReceipt>> {
+    let mut sources = BTreeMap::new();
+    for row in rows.range::<&[u8]>(prefix..).map_err(failed)? {
+        let (key, raw) = row.map_err(failed)?;
+        let Some(member) = key.value().strip_prefix(prefix) else {
+            break;
+        };
+        let member = u64::from_be_bytes(member.try_into().map_err(failed)?);
+        let selected: NativeSelection = bincode::deserialize(raw.value()).map_err(failed)?;
+        if member == 0 {
+            return Err(failed("invalid native selection"));
+        }
+        if let Some(receipt) = selected.attached_receipt()? {
+            sources.insert(member, receipt);
+        }
+    }
+    Ok(sources)
+}
+
 impl FullStateMachine {
     /// Installed members and their committed selections at this exact root in one applied image.
     pub fn applied_native_sources(
@@ -312,22 +340,80 @@ impl FullStateMachine {
                 "native export selections require the zone file format",
             ));
         }
-        let mut sources = BTreeMap::new();
-        for row in rows.range::<&[u8]>(prefix.as_slice()..).map_err(failed)? {
-            let (key, raw) = row.map_err(failed)?;
-            let Some(member) = key.value().strip_prefix(prefix.as_slice()) else {
-                break;
-            };
-            let member = u64::from_be_bytes(member.try_into().map_err(failed)?);
-            let selected: NativeSelection = bincode::deserialize(raw.value()).map_err(failed)?;
-            if member == 0 {
-                return Err(failed("invalid native selection"));
-            }
-            if let Some(receipt) = selected.attached_receipt()? {
-                sources.insert(member, receipt);
+        attached_sources(&rows, &prefix)
+    }
+
+    /// Resolve a canonical zone key against committed native roots and namespace
+    /// boundaries in one database image. A more specific mount owns its subtree.
+    pub fn native_sources_covering(
+        &self,
+        owner_zone: Option<&str>,
+        path: &str,
+    ) -> Result<Option<kernel::abc::meta_store::NativeSources>> {
+        use crate::transport::proto::nexus::core::FileMetadata;
+        use prost::Message;
+        contracts::validate_zone_path(path).map_err(failed)?;
+        if system_path(path) || contracts::is_managed_content_path(path) {
+            return Ok(None);
+        }
+        let view = self.file_view()?;
+        let rows = view
+            .txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(&view.table_name))
+            .map_err(failed)?;
+        if !super::super::file_format::file_format_enabled_in(&rows)?
+            || rows.get(super::ZONE_PUBLICATION).map_err(failed)?.is_some()
+            || self.protected_in_read(&view.txn, path)?
+        {
+            return Ok(None);
+        }
+        let namespace = view
+            .txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(&view.metadata))
+            .map_err(failed)?;
+        // A child registration left behind below an intervening declaration
+        // cannot become an ingress route back into the parent zone.
+        let parts = std::iter::once("/")
+            .chain(path.match_indices('/').skip(1).map(|(end, _)| &path[..end]))
+            .chain((path != "/").then_some(path));
+        let mut driver = None;
+        for prefix in parts {
+            if let Some(row) = namespace.get(prefix.as_bytes()).map_err(failed)? {
+                let meta = FileMetadata::decode(row.value()).map_err(failed)?;
+                if super::super::mount_projection::is_declaration(&meta) {
+                    if Some(meta.target_zone_id.as_str()) != owner_zone {
+                        return Ok(None);
+                    }
+                    driver = Some(prefix);
+                }
+                if prefix != path && !super::namespace::can_have_children(meta.entry_type) {
+                    return Ok(None);
+                }
             }
         }
-        Ok(sources)
+        // A same-zone declaration selects the driver installed at that exact site.
+        // An empty or withdrawn site cannot inherit an enclosing disk.
+        let mut candidate = driver.unwrap_or(path);
+        loop {
+            let members = attached_sources(&rows, &selection_prefix(SELECTED, candidate))?;
+            if !members.is_empty() {
+                return Ok(Some(kernel::abc::meta_store::NativeSources {
+                    root: candidate.to_owned(),
+                    members,
+                }));
+            }
+            if driver.is_some() || candidate == "/" {
+                break;
+            }
+            candidate = candidate.rsplit_once('/').map_or("/", |(parent, _)| {
+                if parent.is_empty() {
+                    "/"
+                } else {
+                    parent
+                }
+            });
+        }
+        Ok(None)
     }
 
     /// The local applied predecessor for a conditional installation. The Raft
