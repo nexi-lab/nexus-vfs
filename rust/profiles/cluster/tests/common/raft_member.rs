@@ -97,11 +97,21 @@ impl Member {
     }
 
     async fn boot(&self, binary: &str, topology: (&str, &str), budget: Duration) -> Daemon {
+        let host = nexus_raft::node_storage::host_directory(&self.data).unwrap();
+        let flag = if host == self.data {
+            "--data-dir"
+        } else {
+            "--node-home"
+        };
         let mut daemon = Daemon::spawn_binary(
             binary,
-            &["--bind-addr", &self.address],
             &[
-                ("NEXUS_DATA_DIR", self.data.to_str().unwrap()),
+                flag,
+                self.data.to_str().unwrap(),
+                "--bind-addr",
+                &self.address,
+            ],
+            &[
                 ("NEXUS_IDENTITY_DIR", self.identity.to_str().unwrap()),
                 ("NEXUS_ADVERTISE_ADDR", &self.address),
                 topology,

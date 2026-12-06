@@ -1,6 +1,10 @@
 use super::{CommonArgs, Result};
 
 pub(super) async fn run(common: &CommonArgs, zone: &str) -> Result<()> {
+    let home = common
+        .node_home
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("init-file-zone requires --node-home"))?;
     let identity_dir = common
         .identity_dir
         .clone()
@@ -18,12 +22,8 @@ pub(super) async fn run(common: &CommonArgs, zone: &str) -> Result<()> {
     if common.root_path.is_some() {
         common.refuse_root_fs_inside_zone_storage()?;
     }
-    let (node_id, publication) = nexus_raft::raft::prepare_file_founder(
-        common.replicas(),
-        zone,
-        common.root_path.as_deref(),
-    )
-    .await?;
+    let (node_id, publication) =
+        nexus_raft::raft::prepare_file_founder(home, zone, common.root_path.as_deref()).await?;
     println!(
         "{}",
         serde_json::json!({

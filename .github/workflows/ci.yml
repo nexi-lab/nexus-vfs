@@ -108,6 +108,7 @@ jobs:
             tar -xzf nexusd-cluster-linux-x86_64.tar.gz
           )
           export NEXUS_FILE_PRIOR_BINARY="$prior/nexusd-cluster-linux-x86_64/nexusd-cluster"
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone a_released_daemon_refuses_a_managed_launch_before_touching_disk -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- \
             --ignored --test-threads=1
       - name: "Secret file permissions: cargo test -p lib --features transport transport_primitives::secret_file --lib"

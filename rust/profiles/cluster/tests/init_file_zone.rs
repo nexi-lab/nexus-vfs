@@ -7,9 +7,13 @@ use std::{
 };
 
 fn operator(root: &Path, data: &Path) -> Command {
-    let mut cmd = Command::new(
-        std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into()),
-    );
+    let binary =
+        std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into());
+    managed_command(Path::new(&binary), root, data)
+}
+
+fn managed_command(binary: &Path, root: &Path, data: &Path) -> Command {
+    let mut cmd = Command::new(binary);
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("NEXUS_") {
             cmd.env_remove(key);
@@ -195,9 +199,13 @@ async fn retry_reclaims_an_interrupted_founder_before_publishing() {
         std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into());
     let mut first = common::Daemon::spawn_binary(
         &binary,
-        &["init-file-zone", "library"],
         &[
-            ("NEXUS_DATA_DIR", data.to_str().unwrap()),
+            "--node-home",
+            data.to_str().unwrap(),
+            "init-file-zone",
+            "library",
+        ],
+        &[
             ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
             ("NEXUS_PEERS", ""),
             ("RUST_LOG", "info"),
@@ -381,4 +389,63 @@ async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
         nexus_raft::distributed_coordinator::read_node_id(&j).unwrap(),
         nexus_raft::distributed_coordinator::read_node_id(&f).unwrap()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
+async fn a_released_daemon_refuses_a_managed_launch_before_touching_disk() {
+    use std::{collections::BTreeMap, path::PathBuf};
+    fn contents(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut files = BTreeMap::new();
+        let mut directories = vec![root.to_owned()];
+        while let Some(dir) = directories.pop() {
+            for entry in dir.read_dir().unwrap() {
+                let path = entry.unwrap().path();
+                let bytes = if path.is_dir() {
+                    directories.push(path.clone());
+                    None
+                } else {
+                    Some(std::fs::read(&path).unwrap())
+                };
+                files.insert(path, bytes);
+            }
+        }
+        files
+    }
+    let previous =
+        PathBuf::from(std::env::var_os("NEXUS_FILE_PRIOR_BINARY").expect("released binary"));
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("managed");
+    let installed = initialize(root.path(), &data).output().unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let before = contents(root.path());
+    let mut old = common::Daemon::from_child(
+        managed_command(&previous, root.path(), &data)
+            .args(["--bind-addr", "127.0.0.1:0", "--cluster-init", "library"])
+            .spawn()
+            .unwrap(),
+    );
+    let logs = old
+        .wait_exit(std::time::Duration::from_secs(10))
+        .await
+        .expect("old daemon must exit at option parsing");
+    assert!(
+        logs.contains("--node-home") && !logs.contains("VFS data plane ready"),
+        "{logs}"
+    );
+    assert!(
+        contents(root.path()) == before,
+        "rollback altered a file or directory"
+    );
+    let old_report = Command::new(previous)
+        .current_dir(root.path())
+        .args(["doctor", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&old_report.stdout).contains("## zone 'library'"));
 }
