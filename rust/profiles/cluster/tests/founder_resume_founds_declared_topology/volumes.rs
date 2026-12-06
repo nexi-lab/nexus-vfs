@@ -138,7 +138,7 @@ async fn a_declared_subtree_reopens_its_files_when_the_founder_switches_volumes(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a Nexus checkout or a built local connector"]
-async fn replacing_a_directory_at_an_unchanged_driver_path_refreshes_its_shared_index() {
+async fn replacing_a_directory_at_an_unchanged_driver_path_exposes_the_current_disk() {
     use nexus_raft::prelude::{FullStateMachine, RedbStore};
     use nexus_raft::transport::proto::nexus::core::FileMetadata;
     use prost::Message;
@@ -177,11 +177,10 @@ async fn replacing_a_directory_at_an_unchanged_driver_path_refreshes_its_shared_
     env.push(("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()));
     let binary =
         std::env::var("NEXUS_TEST_PREVIOUS_DAEMON").unwrap_or_else(|_| common::bin().to_owned());
-    let mut observed = Vec::new();
     let control = b"written through VFS";
     for (boot, disk) in [0, 1, 0].into_iter().enumerate() {
         std::fs::rename(&disks[disk], &mounted).unwrap();
-        let listed = {
+        {
             let mut daemon = Daemon::spawn_binary(&binary, &args, &env);
             daemon.wait_ready(BUDGET).await.unwrap();
             let mut fs = Vfs::dial_ready(port, BUDGET).await;
@@ -194,10 +193,14 @@ async fn replacing_a_directory_at_an_unchanged_driver_path_refreshes_its_shared_
                 fs.read_file("/shelf/files/ledger", "").await.unwrap(),
                 contents[disk]
             );
-            names
-                .iter()
-                .any(|name| name.rsplit('/').next() == Some("ledger"))
-        };
+            assert!(
+                names.iter().any(|name| name == "/shelf/files/ledger"),
+                "boot {boot}: {names:?}"
+            );
+            let observed = fs.stat("/shelf/files/ledger", "").await.unwrap();
+            assert!(observed.found && !observed.is_error);
+            assert_eq!(observed.size, contents[disk].len() as i64, "boot {boot}");
+        }
         let db = RedbStore::open(data.join("library").join("sm")).unwrap();
         let state = FullStateMachine::new(&db).unwrap();
         let size = |key| {
@@ -207,14 +210,9 @@ async fn replacing_a_directory_at_an_unchanged_driver_path_refreshes_its_shared_
                 .map(|raw| FileMetadata::decode(raw.as_slice()).unwrap().size)
         };
         assert_eq!(size("/control"), Some(control.len() as i64), "boot {boot}");
-        observed.push((listed, size("/files/ledger")));
+        assert_eq!(size("/files/ledger"), None, "external file at boot {boot}");
         std::fs::rename(&mounted, &disks[disk]).unwrap();
     }
-    let expected = [0, 1, 0].map(|disk| (true, Some(contents[disk].len() as i64)));
-    assert_eq!(
-        observed, expected,
-        "closed data-zone index over the A/B/A boots"
-    );
 }
 
 /// Cross-repository acceptance with the local-connector built by Nexus.
@@ -310,22 +308,19 @@ async fn a_remounted_native_volume_recovers_its_discovered_and_written_files() {
     use prost::Message;
     let db = RedbStore::open(data.join("library").join("sm")).unwrap();
     let state = FullStateMachine::new(&db).unwrap();
-    let mut rows = Vec::new();
     for (volume, slot) in [("a", 0), ("b", 1)] {
-        for (file, bytes) in [("stored", writes[slot]), ("ledger", originals[slot])] {
-            let key = format!("/volumes/{volume}/files/{file}");
-            let size = state
-                .get_metadata(&key)
-                .unwrap()
-                .map(|raw| FileMetadata::decode(raw.as_slice()).unwrap().size);
-            rows.push((key, size, bytes.len() as i64));
-        }
+        let stored = format!("/volumes/{volume}/files/stored");
+        let row = state.get_metadata(&stored).unwrap().expect("authored file");
+        assert_eq!(
+            FileMetadata::decode(row.as_slice()).unwrap().size,
+            writes[slot].len() as i64
+        );
+        let external = format!("/volumes/{volume}/files/ledger");
+        assert!(
+            state.get_metadata(&external).unwrap().is_none(),
+            "{external}"
+        );
     }
-    assert!(
-        rows.iter()
-            .all(|(_, size, expected)| *size == Some(*expected)),
-        "native file metadata after closing the last daemon: {rows:?}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
