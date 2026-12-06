@@ -44,8 +44,8 @@ pub(super) struct EnrolledDisk {
 const DIRECTORY: &str = "/agents/files";
 const REPORT: &str = "/agents/files/report";
 
-#[path = "authorized_reader/source_stat.rs"]
-mod source_stat;
+#[path = "authorized_reader/selected_file.rs"]
+mod selected_file;
 
 /// Both endpoints authenticate the same agent. Grants are applied through the founder.
 pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [EnrolledDisk; 2] {

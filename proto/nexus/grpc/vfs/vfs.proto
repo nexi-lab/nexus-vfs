@@ -63,6 +63,8 @@ service NexusVFSService {
   // Point lookup on one specified disk. A successful reply confirms the requested
   // installation and revision. found=false requires a reachable source root.
   rpc StatNativeFile(NativeSourceRequest) returns (StatResponse);
+  // Read one finite byte interval from the selected live disk in one operation.
+  rpc ReadNativeFile(NativeFileReadRequest) returns (NativeFileReadResponse);
 
   // Vectored stat — single redb txn on the optimized KernelConvenience
   // override. Per-path not-found is in-band (`found = false`).
@@ -451,6 +453,17 @@ message NativeSourceRequest {
   uint64 revision = 4;
   string relative_path = 5;
   bytes agent_certificate_der = 6;
+}
+
+message NativeFileReadRequest {
+  NativeSourceRequest source = 1;
+  uint64 offset = 2;
+  uint32 length = 3;
+}
+
+message NativeFileReadResponse {
+  bytes content = 1;
+  uint64 file_size = 2; // Observed on the open file for this read.
 }
 
 message ReaddirEntry {

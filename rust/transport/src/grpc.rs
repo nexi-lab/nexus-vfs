@@ -31,7 +31,6 @@ pub use contracts::RpcErrorCode;
 use kernel::hal::object_store_provider::{get_provider, ObjectStoreProviderArgs};
 use kernel::kernel::convenience::KernelConvenience;
 use kernel::kernel::syscall::KernelSyscall;
-use kernel::kernel::vfs_proto::NativeSourceRequest;
 use kernel::kernel::vfs_proto::{
     nexus_vfs_service_server::{NexusVfsService, NexusVfsServiceServer},
     BatchReadItemResponse, BatchReadRequest, BatchReadResponse, BatchStatItem, BatchStatRequest,
@@ -47,6 +46,9 @@ use kernel::kernel::vfs_proto::{
     StreamWriteRequest, StreamWriteResponse, UnlockRequest, UnlockResponse, WatchRequest,
     WatchResponse, WriteGuardedRequest, WriteIfVersionRequest, WriteIfVersionResponse,
     WriteRequest, WriteResponse,
+};
+use kernel::kernel::vfs_proto::{
+    NativeFileReadRequest, NativeFileReadResponse, NativeSourceRequest,
 };
 use kernel::kernel::{Kernel, KernelError, OperationContext};
 use kernel::Permission;
@@ -928,34 +930,50 @@ impl NexusVfsService for VfsServiceImpl {
         &self,
         req: Request<NativeSourceRequest>,
     ) -> Result<Response<ReaddirResponse>, Status> {
-        self.observe_agent_source(req, |kernel, source, receipt, ctx| {
-            kernel.selected_native_directory(
-                &source.zone,
-                &source.zone_path,
-                &source.relative_path,
-                receipt,
-                ctx,
-            )
-        })
-        .await
-        .map(|result| Response::new(crate::grpc_native::directory_response(result)))
+        self.observe_agent_source(req, Kernel::selected_native_directory)
+            .await
+            .map(|result| Response::new(crate::grpc_native::directory_response(result)))
+    }
+
+    async fn read_native_file(
+        &self,
+        req: Request<NativeFileReadRequest>,
+    ) -> Result<Response<NativeFileReadResponse>, Status> {
+        let (metadata, extensions, read) = req.into_parts();
+        let source = read
+            .source
+            .ok_or_else(|| Status::invalid_argument("native source is required"))?;
+        if read.length as usize > self.max_message_bytes {
+            return Err(Status::resource_exhausted(
+                "file range exceeds the transport limit",
+            ));
+        }
+        let req = Request::from_parts(metadata, extensions, source);
+        let read = self
+            .observe_agent_source(req, move |kernel, source, ctx| {
+                kernel.read_selected_native_file(source, ctx, read.offset, read.length)
+            })
+            .await?
+            .ok_or_else(|| Status::not_found("file is absent on the selected disk"))?;
+        let response = NativeFileReadResponse {
+            content: read.bytes,
+            file_size: read.size,
+        };
+        if prost::Message::encoded_len(&response) > self.max_message_bytes {
+            return Err(Status::resource_exhausted(
+                "file response exceeds the transport limit",
+            ));
+        }
+        Ok(Response::new(response))
     }
 
     async fn stat_native_file(
         &self,
         req: Request<NativeSourceRequest>,
     ) -> Result<Response<StatResponse>, Status> {
-        self.observe_agent_source(req, |kernel, source, receipt, ctx| {
-            kernel.stat_selected_native_file(
-                &source.zone,
-                &source.zone_path,
-                &source.relative_path,
-                receipt,
-                ctx,
-            )
-        })
-        .await
-        .map(|stat| Response::new(stat_response(stat)))
+        self.observe_agent_source(req, Kernel::stat_selected_native_file)
+            .await
+            .map(|stat| Response::new(stat_response(stat)))
     }
 
     async fn readdir(
@@ -2438,6 +2456,13 @@ pub(crate) mod tests {
 
     #[tonic::async_trait]
     impl NexusVfsService for HubStub {
+        async fn read_native_file(
+            &self,
+            _: Request<NativeFileReadRequest>,
+        ) -> Result<Response<NativeFileReadResponse>, Status> {
+            Err(Status::unimplemented("test hub has no native mounts"))
+        }
+
         async fn stat_native_file(
             &self,
             _: Request<NativeSourceRequest>,

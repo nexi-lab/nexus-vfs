@@ -203,17 +203,29 @@ pub(super) fn children(
     }
 }
 
+/// A request to a specific installed filesystem within a data zone.
+#[derive(Clone, Copy)]
+pub struct NativeSourcePath<'a> {
+    pub zone: &'a str,
+    pub key: &'a str,
+    pub relative: &'a str,
+    pub receipt: NativeMountReceipt,
+}
+
 impl Kernel {
     /// Resolve the committed disk and check the original agent on this member's projection.
     pub(super) fn selected_native_route(
         &self,
-        zone: &str,
-        key: &str,
-        relative: &str,
-        expected: NativeMountReceipt,
+        source: NativeSourcePath<'_>,
         ctx: &OperationContext,
         lookup: NativeLookup,
     ) -> Result<(String, RouteResult, OperationContext), KernelError> {
+        let NativeSourcePath {
+            zone,
+            key,
+            relative,
+            receipt: expected,
+        } = source;
         validate_path_fast(key)?;
         for projection in self.vfs_router.zone_routes(zone, key) {
             let projection =
@@ -258,46 +270,81 @@ impl Kernel {
     /// Inspect only the selected installation. Missing requires a reachable disk root.
     pub fn stat_selected_native_file(
         &self,
-        zone: &str,
-        key: &str,
-        relative: &str,
-        expected: NativeMountReceipt,
+        source: NativeSourcePath<'_>,
         ctx: &OperationContext,
     ) -> Result<Option<StatResult>, KernelError> {
-        let (_, route, _) =
-            self.selected_native_route(zone, key, relative, expected, ctx, NativeLookup::File)?;
+        self.observe_native_file(source, ctx, |backend, path, _| {
+            let attrs = match backend.reference_metadata(path) {
+                Some(result) => result
+                    .map(FileAttributes::Full)
+                    .map_err(StorageError::IOError),
+                None => backend.stat(path).map(FileAttributes::Basic),
+            }?;
+            Ok(attrs.into_stat(source.key, source.zone))
+        })
+    }
+
+    pub fn read_selected_native_file(
+        &self,
+        source: NativeSourcePath<'_>,
+        ctx: &OperationContext,
+        offset: u64,
+        length: u32,
+    ) -> Result<Option<crate::abc::object_store::ContentRead>, KernelError> {
+        let range = contracts::FileRange {
+            offset,
+            length: Some(u64::from(length)),
+        };
+        let observed = self.observe_native_file(source, ctx, |backend, path, caller| {
+            backend.read_content_range(path, caller, range)
+        })?;
+        if let Some(read) = &observed {
+            let span = range.within(read.size);
+            if read.bytes.len() as u64 != span.end - span.start {
+                return Err(KernelError::WouldBlock(
+                    "file changed during the selected read".into(),
+                ));
+            }
+        }
+        Ok(observed)
+    }
+
+    fn observe_native_file<T>(
+        &self,
+        source: NativeSourcePath<'_>,
+        ctx: &OperationContext,
+        observe: impl FnOnce(&dyn ObjectStore, &str, &OperationContext) -> Result<T, StorageError>,
+    ) -> Result<Option<T>, KernelError> {
+        let (_, route, local) = self.selected_native_route(source, ctx, NativeLookup::File)?;
         let selection = route
             .observer
             .confirmed_path(&route.backend_path)
-            .filter(|s| s.receipt == expected && s.relative == relative)
+            .filter(|s| s.receipt == source.receipt && s.relative == source.relative)
             .ok_or_else(|| KernelError::WouldBlock("native installation changed".into()))?;
         let backend = route
             .namespace_backend()
             .ok_or_else(|| KernelError::WouldBlock("native disk unavailable".into()))?;
-        let attrs = match backend.reference_metadata(&route.backend_path) {
-            Some(result) => result
-                .map(FileAttributes::Full)
-                .map_err(StorageError::IOError),
-            None => backend.stat(&route.backend_path).map(FileAttributes::Basic),
-        };
-        let stat = match attrs {
-            Ok(attrs) => Some(attrs.into_stat(key, zone)),
+        let key = source.key;
+        let result = match observe(backend, &route.backend_path, &local) {
+            Ok(value) => Some(value),
             Err(e) if is_missing(&e) => {
-                stat_root(backend, selection.backend_root).map_err(|e| {
-                    if matches!(&e, StorageError::IOError(error) if error.kind() == ErrorKind::PermissionDenied) {
-                        return failure(key, e);
+                stat_root(backend, selection.backend_root).map_err(|error| match &error {
+                    StorageError::IOError(e) if e.kind() == ErrorKind::PermissionDenied => {
+                        failure(key, error)
                     }
-                    KernelError::WouldBlock(format!("cannot confirm the selected disk root for {key}: {e:?}"))
+                    _ => KernelError::WouldBlock(format!(
+                        "cannot confirm the selected disk root for {key}: {error:?}"
+                    )),
                 })?;
                 None
             }
             Err(e) => return Err(failure(key, e)),
         };
-        if route.observer.confirmed_revision() != Some(expected.revision) {
+        if route.observer.confirmed_revision() != Some(source.receipt.revision) {
             return Err(KernelError::WouldBlock(
                 "native installation changed".into(),
             ));
         }
-        Ok(stat)
+        Ok(result)
     }
 }

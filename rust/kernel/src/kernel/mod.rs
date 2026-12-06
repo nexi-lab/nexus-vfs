@@ -107,6 +107,7 @@ mod file_mount;
 mod locks;
 mod mount;
 mod native_lookup;
+pub use native_lookup::NativeSourcePath;
 mod observability;
 mod peer_content;
 mod plugins;
