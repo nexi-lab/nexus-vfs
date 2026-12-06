@@ -177,16 +177,16 @@ cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster -
 cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss acknowledged_regular_file
 ```
 
-An operator can query the data zone's current selection using the existing Node-authenticated `nexus.raft.ZoneApiService/Query` RPC. Its elected leader uses a quorum read. A follower returns its known leader address when available. A successful `filePublication` result carries the selected 16-byte lineage, or omits it if the zone has no selection. A client reconciling a mount can compare the lineage across elections and restarts. Unsupported queries, unavailable majorities and missing result envelopes provide no confirmation.
-
-From a Nexus VFS checkout, this example queries the `library` zone. Supply the TLS files for a member of the zone and the leader's host and port.
+Use the installed daemon executable and the local Node credentials to inspect a running data zone. Supply the same node home and bind address used by the service. The command follows one leader hint and requires a quorum read.
 
 ```sh
-grpcurl -import-path proto -proto nexus/raft/transport.proto -authority nexus-node \
-  -cacert "$CA_CERT" -cert "$NODE_CERT" -key "$NODE_KEY" \
-  -d '{"zoneId":"library","query":{"getFilePublication":{}}}' \
-  "$ZONE_LEADER" nexus.raft.ZoneApiService/Query
+nexusd-cluster --node-home ./file-node file-publication library
+nexusd-cluster --node-home ./file-node file-publication library --expect "$ORIGINAL_PUBLICATION"
 ```
+
+The first command prints the zone and its current publication UUID as JSON. A confirmed empty selection prints `null`. The second succeeds only when the UUID matches the one retained from provisioning. An unsupported daemon, an unavailable quorum and a missing result all exit with an error. The wire operation is the existing Node-authenticated `nexus.raft.ZoneApiService/Query` with `getFilePublication`.
+
+A successful comparison describes the volume at that read. A subsequent mount that accepts only a logical zone name can select a replacement if the zone is re-founded in between.
 
 The lineage identifies the publication selected in that zone. It cannot certify the contents of a disk behind a mount. In particular, an ordinary file created directly on an attached disk can be readable through the VFS while the data-zone import inventory is empty. A driver attached at a parent-owned alias can leave the target zone with no corresponding mount row either. Initial provisioning must establish that it owns a fresh zone before exposing its mount. Adopting an existing mount requires identifying the physical sources and verifying their contents.
 

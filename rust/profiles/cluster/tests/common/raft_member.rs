@@ -43,6 +43,34 @@ impl Member {
         format!("https://{}", self.address)
     }
 
+    pub fn confirm_publication(
+        &self,
+        binary: &str,
+        zone: &str,
+        expected: uuid::Uuid,
+    ) -> std::process::Output {
+        let mut cmd = std::process::Command::new(binary);
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("NEXUS_") {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.arg("--data-dir")
+            .arg(&self.data)
+            .arg("--identity-dir")
+            .arg(&self.identity)
+            .args([
+                "--bind-addr",
+                &self.address,
+                "file-publication",
+                zone,
+                "--expect",
+                &expected.to_string(),
+            ])
+            .output()
+            .unwrap()
+    }
+
     /// Open this member's Raft service with its original disk, Node identity and listener.
     pub fn open_manager(&self) -> std::sync::Arc<nexus_raft::ZoneManager> {
         let tls = nexus_raft::node_storage::host_directory(&self.data)

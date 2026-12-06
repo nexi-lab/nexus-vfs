@@ -865,13 +865,27 @@ impl RaftApiClient {
         self.query(query, read_from_leader).await
     }
 
-    /// Read the data zone's selected publication lineage at its elected leader.
-    /// Only an explicit response from a supporting server can establish absence.
+    /// Read the data zone's selection through its elected leader, following one
+    /// routing hint with the original zone and credentials. Only a supporting
+    /// leader's explicit response establishes absence.
     pub async fn get_file_publication(&mut self) -> Result<Option<uuid::Uuid>> {
         let query = RaftQuery {
             query: Some(ProtoQueryVariant::GetFilePublication(Default::default())),
         };
-        let reply = self.query(query, true).await?;
+        let reply = self.query(query.clone(), true).await?;
+        let hint = reply
+            .leader_address
+            .as_deref()
+            .filter(|address| !reply.success && !address.is_empty() && *address != self.endpoint);
+        let reply = match hint {
+            Some(address) => {
+                let mut leader = Self::connect(address, self.config.clone())
+                    .await?
+                    .with_zone_id(self.zone_id.clone());
+                leader.query(query, true).await?
+            }
+            None => reply,
+        };
         if !reply.success {
             return Err(TransportError::Rpc(reply.error.unwrap_or_else(|| {
                 "data zone did not confirm file publication".into()

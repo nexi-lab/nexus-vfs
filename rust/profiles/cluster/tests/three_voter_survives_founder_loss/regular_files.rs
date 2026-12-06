@@ -155,6 +155,14 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     live.rotate_left(writer_index);
     let [(writing, writer), (left_member, left), (right_member, right)] = live;
     check_default_query_on_follower(left_member).await;
+    assert_eq!(
+        control(left_member, &config)
+            .await
+            .get_file_publication()
+            .await
+            .unwrap(),
+        Some(original_lineage)
+    );
     let published = control(writing, &config)
         .await
         .get_file_publication()
@@ -209,6 +217,19 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     } else {
         right_member
     };
+    let follower = if elected.id == left_member.id {
+        right_member
+    } else {
+        left_member
+    };
+    let confirmed = follower.confirm_publication(&binary, ZONE, published);
+    assert!(
+        confirmed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&confirmed.stderr)
+    );
+    let observed: serde_json::Value = serde_json::from_slice(&confirmed.stdout).unwrap();
+    assert_eq!(observed["publication"], published.to_string());
     let mut leader = control(elected, &config).await;
     assert_eq!(
         leader.get_file_publication().await.unwrap(),
@@ -236,4 +257,6 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
         "isolated member certified its local selection"
     );
     assert_eq!(leader.get_cluster_info().await.unwrap().node_id, elected.id);
+    let unavailable = elected.confirm_publication(&binary, ZONE, published);
+    assert!(!unavailable.status.success() && unavailable.stdout.is_empty());
 }
