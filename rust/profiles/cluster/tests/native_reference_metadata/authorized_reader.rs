@@ -24,6 +24,16 @@ async fn selected_client(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a Nexus checkout or a built local connector"]
 async fn one_authorized_reader_can_select_between_live_native_sources() {
+    check_authorized_reader(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an enrolled peer and a signed native connector"]
+async fn two_enrolled_members_register_their_disks_and_preserve_the_agent_grants() {
+    check_authorized_reader(true).await;
+}
+
+async fn check_authorized_reader(qualify_sources: bool) {
     let first = DiskHost::new();
     let second = DiskHost::new();
     let founder = format!("127.0.0.1:{}", first.port);
@@ -38,14 +48,30 @@ async fn one_authorized_reader_can_select_between_live_native_sources() {
     ];
     let (ok, token, error) = common::cli(&issuer, &["enroll-token"]);
     assert!(ok, "create fixture enrollment token: {error}");
-    let mut origin = first.start(
-        None,
-        &[
-            ("NEXUS_HTTP_ADDR", &http),
-            ("NEXUS_REBAC_ENABLED", "true"),
-            ("NEXUS_ACCEPT_ENROLLMENTS", "true"),
-        ],
-    );
+    let settings = [
+        ("NEXUS_HTTP_ADDR", http.as_str()),
+        ("NEXUS_REBAC_ENABLED", "true"),
+        ("NEXUS_ACCEPT_ENROLLMENTS", "true"),
+    ];
+    if qualify_sources {
+        let mut bootstrap = first.start(None, &settings);
+        bootstrap
+            .wait_for_log("VFS data plane ready", BUDGET)
+            .await
+            .unwrap();
+        drop(bootstrap);
+        let tls = data.join("tls");
+        first
+            .enable_founder_file_format(Some(nexus_raft::zone_manager::TlsFiles {
+                cert_path: tls.join("node.pem"),
+                key_path: tls.join("node-key.pem"),
+                ca_path: tls.join("ca.pem"),
+                ca_key_path: None,
+                join_token_hash: None,
+            }))
+            .await;
+    }
+    let mut origin = first.start(None, &settings);
     origin
         .wait_for_log("VFS data plane ready", BUDGET)
         .await
@@ -70,6 +96,15 @@ async fn one_authorized_reader_can_select_between_live_native_sources() {
     peer.wait_for_log("VFS data plane ready", BUDGET)
         .await
         .unwrap();
+    if qualify_sources {
+        origin
+            .wait_for_log("native mount registration confirmed", BUDGET)
+            .await
+            .unwrap();
+        peer.wait_for_log("native mount registration confirmed", BUDGET)
+            .await
+            .unwrap();
+    }
     let reader = "native-reader";
     let grant = common::agent_credential(&common::mint_agent_cert(&issuer, reader));
     let (ok, admin, error) = common::cli(
@@ -234,4 +269,18 @@ async fn one_authorized_reader_can_select_between_live_native_sources() {
         !deleted.is_error && !deleted.found,
         "a reachable source can confirm deletion"
     );
+    if qualify_sources {
+        drop((origin, peer));
+        let [left_sources, right_sources] = [&first, &second].map(|host| {
+            let db = nexus_raft::prelude::RedbStore::open(host.root.path().join("data/library/sm"))
+                .unwrap();
+            let state = nexus_raft::prelude::FullStateMachine::new(&db).unwrap();
+            state.applied_native_sources(dir).unwrap()
+        });
+        assert_eq!(left_sources, right_sources);
+        assert_eq!(left_sources.len(), 2);
+        for member in [left_id, right_id] {
+            assert!(left_sources.get(&member.get()).is_some_and(|rev| *rev > 0));
+        }
+    }
 }
