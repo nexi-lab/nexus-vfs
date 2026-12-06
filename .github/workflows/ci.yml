@@ -129,7 +129,7 @@ jobs:
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         env:
           NEXUS_TEST_NEXUS_SOURCE: ${{ runner.temp }}/nexus-local-connector
-          NEXUS_CONNECTOR_REV: c0514a48abeae26cb9e49a7624e04613c35fae7d
+          NEXUS_CONNECTOR_REV: a743c3f1400ef23ab24b8a4af5daa5f7345ad81a
         run: |
           git init --quiet "$NEXUS_TEST_NEXUS_SOURCE"
           git -C "$NEXUS_TEST_NEXUS_SOURCE" fetch --depth=1 https://github.com/nexi-lab/nexus.git "$NEXUS_CONNECTOR_REV"
