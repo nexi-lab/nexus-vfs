@@ -1,29 +1,40 @@
 //! Observe external files on an explicitly armed native filesystem.
 //!
-//! The mount entry owns the registration. Its initial walk, periodic walk and
-//! directory listings publish backend-relative names through the same zone view.
+//! The mount entry owns its registration. A zone records the installed root.
+//! Standalone stores observe backend-relative names through the captured filesystem.
 
+use std::num::NonZeroU64;
 use std::sync::{mpsc, Arc, OnceLock, Weak};
 use std::time::Duration;
 
+use crate::abc::meta_store::NativeMountRegistration;
 use crate::abc::object_store::ObjectStore;
 use crate::kernel::Kernel;
 use crate::meta_store::{MetaStore, MetadataInsert, DT_DIR, DT_REG};
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 
-struct Registration {
+struct LocalScan {
     kernel: Weak<Kernel>,
     store: Arc<dyn MetaStore>,
     zone: String,
     surface: String,
     backend_root: String,
+}
+
+enum Observation {
+    Local(Arc<LocalScan>),
+    Zone(OnceLock<NonZeroU64>),
+}
+
+struct Registration {
+    observation: Observation,
     _lifetime: mpsc::Sender<()>,
 }
 
 struct ObserverSlot {
     lifetime: crate::abc::meta_store::NativeMountLifetime,
-    registration: OnceLock<Arc<Registration>>,
+    registration: OnceLock<Registration>,
     scope: Option<super::vfs_router::NativeMountScope>,
 }
 
@@ -80,41 +91,117 @@ pub(crate) fn arm(kernel: &Arc<Kernel>, route: crate::vfs_router::RouteResult, m
     };
     let (lifetime, retired) = mpsc::channel();
     let root = route.backend_path;
-    let registration = Registration {
-        kernel: Arc::downgrade(kernel),
-        store,
-        zone: route.zone_id,
-        surface,
-        backend_root: root.clone(),
-        _lifetime: lifetime,
+    let source = Arc::clone(&store).native_mount_registration(&surface);
+    let zone = route.zone_id;
+    let observation = if source.is_some() {
+        Observation::Zone(OnceLock::new())
+    } else {
+        Observation::Local(Arc::new(LocalScan {
+            kernel: Arc::downgrade(kernel),
+            store,
+            zone: zone.clone(),
+            surface: surface.clone(),
+            backend_root: root.clone(),
+        }))
     };
-    if slot.registration.set(Arc::new(registration)).is_err() {
+    if slot
+        .registration
+        .set(Registration {
+            observation,
+            _lifetime: lifetime,
+        })
+        .is_err()
+    {
         return;
     }
     drop(slot);
     let observer = route.observer;
-    observer.scan(backend.as_ref(), &root);
-    if let Err(error) = std::thread::Builder::new()
-        .name("metadata-sync-reconcile".into())
-        .spawn(move || {
-            while let Err(mpsc::RecvTimeoutError::Timeout) =
-                retired.recv_timeout(RECONCILE_INTERVAL)
+    let worker = std::thread::Builder::new().name("metadata-sync-reconcile".into());
+    let started = match source {
+        Some(source) => worker.spawn(move || {
+            while !observer.confirm_installation(source.as_ref(), &zone, &surface)
+                && retired.recv_timeout(RECONCILE_INTERVAL) == Err(mpsc::RecvTimeoutError::Timeout)
             {
-                observer.scan(backend.as_ref(), &root);
             }
-        })
-    {
+        }),
+        None => {
+            observer.scan(backend.as_ref(), &root);
+            worker.spawn(move || {
+                while retired.recv_timeout(RECONCILE_INTERVAL)
+                    == Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    observer.scan(backend.as_ref(), &root);
+                }
+            })
+        }
+    };
+    if let Err(error) = started {
         tracing::error!(%error, "could not start native filesystem reconciliation");
     }
 }
 
 impl MountObserverRef {
+    /// The worker finishes on a committed receipt or when its captured mount retires.
+    fn confirm_installation(
+        &self,
+        source: &dyn NativeMountRegistration,
+        zone: &str,
+        mount: &str,
+    ) -> bool {
+        let Some(slot) = self.0.upgrade() else {
+            return true;
+        };
+        let Some(Registration {
+            observation: Observation::Zone(selected),
+            ..
+        }) = slot.registration.get()
+        else {
+            return true;
+        };
+        if slot.lifetime.is_retired() {
+            return true;
+        }
+        match source.confirm(&slot.lifetime) {
+            Ok(Some(revision)) => {
+                if !slot.lifetime.is_retired() {
+                    let _ = selected.set(revision);
+                    tracing::info!(zone, mount, %revision, "native mount registration confirmed");
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(zone, mount, %error, "native mount registration pending");
+                false
+            }
+        }
+    }
+
+    /// Revision committed for this captured installation while it remains mounted.
+    pub fn confirmed_revision(&self) -> Option<NonZeroU64> {
+        let slot = self.0.upgrade()?;
+        let Observation::Zone(selected) = &slot.registration.get()?.observation else {
+            return None;
+        };
+        selected
+            .get()
+            .copied()
+            .filter(|_| !slot.lifetime.is_retired())
+    }
+
     pub(crate) fn publish(
         &self,
         store: &dyn MetaStore,
         row: crate::meta_store::FileMetadata,
     ) -> Option<MetadataInsert> {
         let slot = self.0.upgrade()?;
+        if slot
+            .registration
+            .get()
+            .is_some_and(|reg| matches!(reg.observation, Observation::Zone(_)))
+        {
+            return None;
+        }
         match store.insert_observation(row, &slot.lifetime) {
             Ok(result) => Some(result),
             Err(error) => {
@@ -125,9 +212,11 @@ impl MountObserverRef {
     }
 
     pub(crate) fn is_armed(&self) -> bool {
-        self.0
-            .upgrade()
-            .is_some_and(|slot| slot.registration.get().is_some())
+        self.0.upgrade().is_some_and(|slot| {
+            slot.registration
+                .get()
+                .is_some_and(|reg| matches!(reg.observation, Observation::Local(_)))
+        })
     }
 
     fn scan(&self, backend: &dyn ObjectStore, directory: &str) {
@@ -178,7 +267,9 @@ impl MountObserverRef {
         // Check after disk I/O. A replacement gets its own registration even
         // when both the visible name and the storage backend are reused.
         let slot = self.0.upgrade()?;
-        let reg = slot.registration.get()?;
+        let Observation::Local(reg) = &slot.registration.get()?.observation else {
+            return None;
+        };
         if slot
             .scope
             .as_ref()

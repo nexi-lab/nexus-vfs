@@ -311,6 +311,23 @@ impl FullStateMachine {
         Ok(sources)
     }
 
+    /// The local applied predecessor for a conditional installation. The Raft
+    /// command compares it again at apply, including after a leader change.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn native_mount_predecessor(&self, export: &NativeExport) -> Result<Option<u64>> {
+        let view = self.file_view()?;
+        let rows = view
+            .txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(&view.table_name))
+            .map_err(failed)?;
+        if !super::super::file_format::file_format_enabled_in(&rows)?
+            || rows.get(super::ZONE_PUBLICATION).map_err(failed)?.is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(state(&rows, &export.key(SELECTED)?)?.revision()))
+    }
+
     pub fn native_selection(&self, export: &NativeExport) -> Result<NativeExportState> {
         let txn = self.file_versions.raw_db().begin_read().map_err(failed)?;
         let rows = txn
