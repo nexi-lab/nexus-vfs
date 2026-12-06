@@ -4,7 +4,7 @@ use super::native_lookup::{file_attributes, FileAttributes};
 use super::syscall_impl::has_local_content_origin;
 use super::{validate_path_fast, Kernel, KernelError, StatResult};
 use crate::abc::meta_store::{
-    FileMetadata, MetaStore, MetaStoreError, StatLookup, DT_DIR, DT_MOUNT, DT_REG, DT_STREAM,
+    FileMetadata, MetaStore, MetaStoreError, StatLookup, DT_DIR, DT_MOUNT, DT_STREAM,
 };
 use crate::vfs_router::RouteResult;
 use std::io;
@@ -190,13 +190,9 @@ impl Kernel {
         let checked_reference = reference.is_some();
         if let Some(result) = reference {
             if let Some(attrs) = observe_io(result)? {
-                let mut stat = StatResult::from(FileMetadata {
-                    path: path.into(),
-                    zone_id: Some(route.zone_id.clone()),
-                    ..Default::default()
-                });
-                FileAttributes::Full(attrs).apply(&mut stat);
-                return Ok(Some(stat));
+                return Ok(Some(
+                    FileAttributes::Full(attrs).into_stat(path, &route.zone_id),
+                ));
             }
         }
         if matches!(lookup, StatLookup::Directory) {
@@ -216,15 +212,7 @@ impl Kernel {
             None if fan_out => route.via_federation_stat(self, path)?,
             None => None,
         };
-        Ok(attrs.map(|attrs| {
-            StatResult::from(FileMetadata {
-                path: path.into(),
-                zone_id: Some(route.zone_id),
-                size: if attrs.is_dir { 4096 } else { attrs.size },
-                entry_type: if attrs.is_dir { DT_DIR } else { DT_REG },
-                ..Default::default()
-            })
-        }))
+        Ok(attrs.map(|attrs| FileAttributes::Basic(attrs).into_stat(path, &route.zone_id)))
     }
     /// Resolve live stat fields from an already-read inode for point and batch reads.
     fn stat_from_metadata(

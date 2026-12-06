@@ -590,9 +590,10 @@ impl ZoneConsensus<super::FullStateMachine> {
     pub(crate) async fn native_sources_covering(
         &self,
         path: &str,
+        lookup: kernel::abc::meta_store::NativeLookup,
     ) -> Result<Option<kernel::abc::meta_store::NativeSources>> {
         let zone = self.forward_ctx.as_ref().map(|ctx| ctx.zone_id.as_str());
-        self.confirmed_file_read(|state| state.native_sources_covering(zone, path))
+        self.confirmed_file_read(|state| state.native_sources_covering(zone, path, lookup))
             .await
     }
 

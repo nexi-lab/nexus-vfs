@@ -2,6 +2,7 @@ use super::super::Operation;
 use super::*;
 use crate::raft::{Command, StateMachine};
 use crate::storage::RedbStore;
+use kernel::abc::meta_store::NativeLookup;
 
 #[test]
 fn source_lookup_is_scoped_to_one_exact_root_and_restores_with_the_zone() {
@@ -58,7 +59,7 @@ fn source_lookup_is_scoped_to_one_exact_root_and_restores_with_the_zone() {
     assert!(sm.applied_native_sources("/book").unwrap().is_empty());
     assert!(sm.applied_native_sources("/books/../shelf").is_err());
     let covering = |sm: &FullStateMachine, path: &str| {
-        sm.native_sources_covering(Some("library"), path)
+        sm.native_sources_covering(Some("library"), path, NativeLookup::Directory)
             .unwrap()
             .unwrap()
     };
@@ -70,7 +71,7 @@ fn source_lookup_is_scoped_to_one_exact_root_and_restores_with_the_zone() {
         BTreeMap::from([(4, installed(4))])
     );
     assert!(sm
-        .native_sources_covering(Some("library"), "/books/../shelf")
+        .native_sources_covering(Some("library"), "/books/../shelf", NativeLookup::Directory)
         .is_err());
     select(&mut sm, 2, "/books", 2, false);
     assert_eq!(
@@ -98,7 +99,7 @@ fn source_lookup_is_scoped_to_one_exact_root_and_restores_with_the_zone() {
     ));
     for covered in ["/books", "/books/title", "/books/日本語/title"] {
         assert!(
-            sm.native_sources_covering(Some("library"), covered)
+            sm.native_sources_covering(Some("library"), covered, NativeLookup::Directory)
                 .unwrap()
                 .is_none(),
             "{covered}"
@@ -126,16 +127,95 @@ fn source_lookup_is_scoped_to_one_exact_root_and_restores_with_the_zone() {
         BTreeMap::from([(5, installed(5))])
     );
     assert!(sm
-        .native_sources_covering(Some("library"), "/books/offline/a")
+        .native_sources_covering(Some("library"), "/books/offline/a", NativeLookup::Directory)
         .unwrap()
         .is_none());
     assert!(sm
-        .native_sources_covering(None, "/books/title")
+        .native_sources_covering(None, "/books/title", NativeLookup::Directory)
         .unwrap()
         .is_none());
     sm.restore_snapshot(&before).unwrap();
     assert_eq!(covering(&sm, "/books/title").members, book_sources);
     assert_eq!(sm.applied_native_sources("/books").unwrap(), book_sources);
+}
+
+#[test]
+fn a_native_file_source_requires_an_unowned_leaf_in_the_same_image() {
+    use crate::transport::proto::nexus::core::FileMetadata;
+    use prost::Message;
+    let db = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&db).unwrap();
+    sm.prepare_format_fixture();
+    let install = Command::FileVersion(Operation::SelectNativeExport {
+        export: NativeExport {
+            member: 1,
+            root: "/shelf".into(),
+        },
+        expected_revision: 0,
+        attached: true,
+        request: [7; 16],
+    });
+    assert!(matches!(
+        sm.apply(1, &install).unwrap(),
+        CommandResult::Value(_)
+    ));
+    for (i, (path, kind)) in [
+        ("/shelf/report", kernel::meta_store::DT_REG),
+        ("/shelf/channel", kernel::meta_store::DT_STREAM),
+        ("/shelf/link", kernel::meta_store::DT_LINK),
+        ("/shelf/folder/inside", kernel::meta_store::DT_REG),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = FileMetadata {
+            path: path.into(),
+            entry_type: i32::from(kind),
+            ..Default::default()
+        };
+        let cmd = Command::SetMetadata {
+            key: path.into(),
+            value: row.encode_to_vec(),
+        };
+        assert!(matches!(
+            sm.apply(2 + i as u64, &cmd).unwrap(),
+            CommandResult::Success
+        ));
+    }
+    let verify = |sm: &FullStateMachine| {
+        for path in [
+            "/shelf",
+            "/shelf/report",
+            "/shelf/channel",
+            "/shelf/link",
+            "/shelf/report/note",
+            "/shelf/folder",
+        ] {
+            assert!(
+                sm.native_sources_covering(Some("library"), path, NativeLookup::File)
+                    .unwrap()
+                    .is_none(),
+                "{path}"
+            );
+        }
+        for path in ["/shelf/unowned", "/shelf/folder/note", "/shelf/folderish"] {
+            assert!(
+                sm.native_sources_covering(Some("library"), path, NativeLookup::File)
+                    .unwrap()
+                    .is_some(),
+                "{path}"
+            );
+        }
+        assert!(sm
+            .native_sources_covering(Some("library"), "/shelf/folder", NativeLookup::Directory)
+            .unwrap()
+            .is_some());
+    };
+    verify(&sm);
+    let restored_db = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&restored_db).unwrap();
+    restored.restore_snapshot(&sm.snapshot().unwrap()).unwrap();
+    verify(&restored);
 }
 
 #[test]

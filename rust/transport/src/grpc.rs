@@ -25,13 +25,13 @@ use crate::runtime_scope::{RuntimeScope, RUNTIME_DELEGATION_METADATA_KEY};
 use tokio::sync::oneshot;
 use tonic::{transport::Server, Request, Response, Status};
 
-pub use crate::grpc_native_directory::{PeerMountSlot, PeerMounts};
+pub use crate::grpc_native::{PeerMountSlot, PeerMounts};
 use crate::TlsConfig;
 pub use contracts::RpcErrorCode;
 use kernel::hal::object_store_provider::{get_provider, ObjectStoreProviderArgs};
 use kernel::kernel::convenience::KernelConvenience;
 use kernel::kernel::syscall::KernelSyscall;
-use kernel::kernel::vfs_proto::NativeDirectoryRequest;
+use kernel::kernel::vfs_proto::NativeSourceRequest;
 use kernel::kernel::vfs_proto::{
     nexus_vfs_service_server::{NexusVfsService, NexusVfsServiceServer},
     BatchReadItemResponse, BatchReadRequest, BatchReadResponse, BatchStatItem, BatchStatRequest,
@@ -886,32 +886,7 @@ impl NexusVfsService for VfsServiceImpl {
                 }));
             }
         };
-        match stat {
-            Some(s) => Ok(Response::new(StatResponse {
-                found: true,
-                path: s.path,
-                size: s.size as i64,
-                content_id: s.content_id.unwrap_or_default(),
-                mime_type: s.mime_type,
-                is_directory: s.is_directory,
-                entry_type: s.entry_type as i32,
-                mode: s.mode,
-                version: s.version,
-                gen: s.gen,
-                zone_id: s.zone_id.unwrap_or_default(),
-                created_at_ms: s.created_at_ms,
-                modified_at_ms: s.modified_at_ms,
-                last_writer_address: s.last_writer_address.unwrap_or_default(),
-                link_target: s.link_target.unwrap_or_default(),
-                owner_id: s.owner_id.unwrap_or_default(),
-                is_error: false,
-                error_payload: Vec::new(),
-            })),
-            None => Ok(Response::new(StatResponse {
-                found: false,
-                ..Default::default()
-            })),
-        }
+        Ok(Response::new(stat_response(stat)))
     }
 
     async fn inspect_target(
@@ -951,9 +926,36 @@ impl NexusVfsService for VfsServiceImpl {
 
     async fn observe_native_directory(
         &self,
-        req: Request<NativeDirectoryRequest>,
+        req: Request<NativeSourceRequest>,
     ) -> Result<Response<ReaddirResponse>, Status> {
-        self.observe_agent_directory(req).await.map(Response::new)
+        self.observe_agent_source(req, |kernel, source, receipt, ctx| {
+            kernel.selected_native_directory(
+                &source.zone,
+                &source.zone_path,
+                &source.relative_path,
+                receipt,
+                ctx,
+            )
+        })
+        .await
+        .map(|result| Response::new(crate::grpc_native::directory_response(result)))
+    }
+
+    async fn stat_native_file(
+        &self,
+        req: Request<NativeSourceRequest>,
+    ) -> Result<Response<StatResponse>, Status> {
+        self.observe_agent_source(req, |kernel, source, receipt, ctx| {
+            kernel.stat_selected_native_file(
+                &source.zone,
+                &source.zone_path,
+                &source.relative_path,
+                receipt,
+                ctx,
+            )
+        })
+        .await
+        .map(|stat| Response::new(stat_response(stat)))
     }
 
     async fn readdir(
@@ -1974,6 +1976,35 @@ fn vfs_routes<T: NexusVfsService>(svc: T, max_message_bytes: usize) -> tonic::se
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
+fn stat_response(stat: Option<kernel::kernel::StatResult>) -> StatResponse {
+    match stat {
+        Some(s) => StatResponse {
+            found: true,
+            path: s.path,
+            size: s.size as i64,
+            content_id: s.content_id.unwrap_or_default(),
+            mime_type: s.mime_type,
+            is_directory: s.is_directory,
+            entry_type: s.entry_type as i32,
+            mode: s.mode,
+            version: s.version,
+            gen: s.gen,
+            zone_id: s.zone_id.unwrap_or_default(),
+            created_at_ms: s.created_at_ms,
+            modified_at_ms: s.modified_at_ms,
+            last_writer_address: s.last_writer_address.unwrap_or_default(),
+            link_target: s.link_target.unwrap_or_default(),
+            owner_id: s.owner_id.unwrap_or_default(),
+            is_error: false,
+            error_payload: Vec::new(),
+        },
+        None => StatResponse {
+            found: false,
+            ..Default::default()
+        },
+    }
+}
+
 pub(crate) fn stat_status(error: KernelError) -> Status {
     match error {
         KernelError::MetadataVisibility(error) => {
@@ -2407,9 +2438,16 @@ pub(crate) mod tests {
 
     #[tonic::async_trait]
     impl NexusVfsService for HubStub {
+        async fn stat_native_file(
+            &self,
+            _: Request<NativeSourceRequest>,
+        ) -> Result<Response<StatResponse>, Status> {
+            Err(Status::unimplemented("test hub has no native mounts"))
+        }
+
         async fn observe_native_directory(
             &self,
-            _: Request<NativeDirectoryRequest>,
+            _: Request<NativeSourceRequest>,
         ) -> Result<Response<ReaddirResponse>, Status> {
             Err(Status::unimplemented("test hub has no native mounts"))
         }

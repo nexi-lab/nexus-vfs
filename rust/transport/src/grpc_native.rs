@@ -1,22 +1,22 @@
-//! One-level native directory reads on enrolled data-zone members.
+//! Route native filesystem observations to enrolled data-zone members.
+mod source;
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use futures::{stream, StreamExt, TryStreamExt};
-use kernel::abc::meta_store::{NativeMountReceipt, NativeReadSources};
+use kernel::abc::meta_store::NativeReadSources;
 use kernel::kernel::vfs_proto::{
     nexus_vfs_service_client::NexusVfsServiceClient, NativeDirectoryObservation,
-    NativeDirectoryRequest, ReaddirEntry, ReaddirRequest, ReaddirResponse,
+    NativeSourceRequest, ReaddirEntry, ReaddirRequest, ReaddirResponse,
 };
 use kernel::kernel::{KernelError, OperationContext, PeerDirectory, SelectedDirectory};
 use nexus_raft::raft::ZoneRaftRegistry;
 use tonic::{Request, Status};
 
-use crate::auth::AuthCredentials;
 use crate::federation::FederationClient;
-use crate::grpc::{run_blocking, stat_status, wait_for_data_plane, VfsServiceImpl};
-use crate::peer_identity::{classify_current_peer_cert, with_leaf_der};
+use crate::grpc::{run_blocking, VfsServiceImpl};
+use crate::peer_identity::with_leaf_der;
 
 pub type PeerMountSlot = Arc<OnceLock<PeerMounts>>;
 
@@ -73,7 +73,7 @@ fn observation_error(status: Status) -> KernelError {
     }
 }
 
-fn directory_response(directory: PeerDirectory) -> ReaddirResponse {
+pub(crate) fn directory_response(directory: PeerDirectory) -> ReaddirResponse {
     let receipt = directory.native.receipt;
     ReaddirResponse {
         native_directory: Some(NativeDirectoryObservation {
@@ -94,103 +94,6 @@ fn directory_response(directory: PeerDirectory) -> ReaddirResponse {
 }
 
 impl VfsServiceImpl {
-    pub(crate) async fn observe_agent_directory(
-        &self,
-        req: Request<NativeDirectoryRequest>,
-    ) -> Result<ReaddirResponse, Status> {
-        wait_for_data_plane(&self.ready).await?;
-        let peers = self
-            .peer_mounts
-            .get()
-            .ok_or_else(|| Status::unavailable("native peer transport is unavailable"))?;
-        let verifier = self
-            .foreign_ca_verifier
-            .get()
-            .ok_or_else(|| Status::permission_denied("a local Node certificate is required"))?;
-        let node = with_leaf_der(req.extensions(), |der| {
-            lib::transport_primitives::node_credential::current_local_node_certificate(
-                der,
-                verifier.cluster_ca_der(),
-            )
-        })
-        .and_then(Result::ok)
-        .ok_or_else(|| Status::permission_denied("a local Node certificate is required"))?;
-        let caller = crate::grpc::resolve_request_identity(
-            &self.auth,
-            &self.foreign_ca_verifier,
-            self.runtime_scope.as_ref(),
-            "",
-            req.extensions(),
-            req.metadata(),
-        )?;
-        if caller.subject_type != "node" || !caller.is_system {
-            return Err(Status::permission_denied(
-                "native observation requires an authorized Node",
-            ));
-        }
-        let body = req.into_inner();
-        contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, &body.zone)
-            .map_err(|_| Status::invalid_argument("invalid data zone"))?;
-        let zone = peers
-            .registry()?
-            .get_node(&body.zone)
-            .ok_or_else(|| Status::permission_denied("unknown data zone"))?;
-        if !zone.is_replication_member(node.node_id)
-            || !zone.is_replication_member(zone.config().id)
-        {
-            return Err(Status::permission_denied(
-                "native observation requires data-zone membership",
-            ));
-        }
-        let agent = classify_current_peer_cert(
-            &body.agent_certificate_der,
-            verifier.cluster_ca_der(),
-            &verifier.foreign_anchors(),
-        )
-        .filter(|identity| {
-            identity.agent_name.is_some()
-                && identity.trust_domain.is_none()
-                && identity.node_id.is_none()
-                && identity.runtime_server_name.is_none()
-        })
-        .ok_or_else(|| Status::unauthenticated("a current local agent certificate is required"))?;
-        let ctx = self.auth.resolve(&AuthCredentials {
-            token: "",
-            peer: Some(&agent),
-        })?;
-        if ctx.is_admin || ctx.is_system || ctx.agent_id != agent.resolved_agent_id() {
-            return Err(Status::permission_denied(
-                "native observation requires an agent identity",
-            ));
-        }
-        let receipt = NativeMountReceipt {
-            installation: body
-                .installation
-                .try_into()
-                .map_err(|_| Status::invalid_argument("invalid installation"))?,
-            revision: NonZeroU64::new(body.revision)
-                .ok_or_else(|| Status::invalid_argument("invalid revision"))?,
-        };
-        let kernel = self.kernel.clone();
-        let result = run_blocking(move || {
-            kernel.selected_native_directory(
-                &body.zone,
-                &body.zone_path,
-                &body.relative_path,
-                receipt,
-                &ctx,
-            )
-        })
-        .await?
-        .map_err(stat_status)?;
-        if !zone.is_replication_member(node.node_id)
-            || !zone.is_replication_member(zone.config().id)
-        {
-            return Err(Status::permission_denied("data-zone membership changed"));
-        }
-        Ok(directory_response(result))
-    }
-
     pub(crate) async fn shared_native_directory(
         &self,
         req: &Request<ReaddirRequest>,
@@ -317,7 +220,7 @@ impl VfsServiceImpl {
                         let mut client = NexusVfsServiceClient::new(channel)
                             .max_decoding_message_size(self.max_message_bytes)
                             .max_encoding_message_size(self.max_message_bytes);
-                        let mut request = Request::new(NativeDirectoryRequest {
+                        let mut request = Request::new(NativeSourceRequest {
                             zone: route.zone_id.clone(),
                             zone_path: key.clone(),
                             relative_path: relative.to_owned(),
@@ -387,7 +290,7 @@ mod tests {
             reason,
             message: "waiting for a committed directory".into(),
         });
-        assert!(matches!(observation_error(stat_status(error)),
+        assert!(matches!(observation_error(crate::grpc::stat_status(error)),
             KernelError::MetadataVisibility(error) if error.reason == reason));
         assert!(matches!(
             observation_error(Status::unavailable("offline")),

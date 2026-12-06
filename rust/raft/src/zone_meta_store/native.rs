@@ -9,20 +9,24 @@ use std::sync::Arc;
 pub(super) fn read_sources(
     store: &ZoneMetaStore,
     path: &str,
+    lookup: kernel::abc::meta_store::NativeLookup,
 ) -> Result<Option<kernel::abc::meta_store::NativeReadSources>, MetaStoreError> {
     let node = store.node()?;
     if !node.file_reader_prepared() {
         return Ok(None);
     }
     let zone_path = store.to_zone_key(path);
-    let selected = bridge_block_on(&store.runtime, node.native_sources_covering(&zone_path))
-        .map_err(|error| match error {
-            RaftError::ReadBarrierTimeout => {
-                super::read_barrier_timeout("native source read barrier timed out")
-            }
-            RaftError::Storage(_) => MetaStoreError::IOError(error.to_string()),
-            _ => MetaStoreError::Unavailable(error.to_string()),
-        })?;
+    let selected = bridge_block_on(
+        &store.runtime,
+        node.native_sources_covering(&zone_path, lookup),
+    )
+    .map_err(|error| match error {
+        RaftError::ReadBarrierTimeout => {
+            super::read_barrier_timeout("native source read barrier timed out")
+        }
+        RaftError::Storage(_) => MetaStoreError::IOError(error.to_string()),
+        _ => MetaStoreError::Unavailable(error.to_string()),
+    })?;
     Ok(
         selected.map(|selected| kernel::abc::meta_store::NativeReadSources {
             local_member: node.config().id,

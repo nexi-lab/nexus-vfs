@@ -214,6 +214,14 @@ pub struct NativeMountReceipt {
     pub revision: std::num::NonZeroU64,
 }
 
+/// The namespace may merge native directory entries. A native file lookup also
+/// needs proof that neither a stored entry nor an implicit directory owns the key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeLookup {
+    Directory,
+    File,
+}
+
 /// Installations registered at one native root in the same committed view.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeSources {
@@ -325,6 +333,7 @@ pub trait MetaStore: Send + Sync {
     fn native_read_sources(
         &self,
         _path: &str,
+        _lookup: NativeLookup,
     ) -> Result<Option<NativeReadSources>, MetaStoreError> {
         Ok(None)
     }

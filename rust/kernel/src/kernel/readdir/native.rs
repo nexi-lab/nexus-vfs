@@ -66,51 +66,15 @@ impl Kernel {
         expected: crate::abc::meta_store::NativeMountReceipt,
         ctx: &OperationContext,
     ) -> Result<PeerDirectory, KernelError> {
-        validate_path_fast(key)?;
-        for projection in self.vfs_router.zone_routes(zone, key) {
-            let projection =
-                projection.map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
-            let route = &projection.route;
-            if !route
-                .observer
-                .confirmed_path(&route.backend_path)
-                .is_some_and(|p| p.relative == relative && p.receipt == expected)
-            {
-                continue;
-            }
-            let mut local = ctx.clone();
-            local.zone_id = projection.lookup_zone;
-            self.check_metadata_permission_at(
-                &projection.visible,
-                Some(route),
-                crate::Permission::Read,
-                &local,
-            )?;
-            let current = route
-                .metastore
-                .as_deref()
-                .map(|m| m.native_read_sources(&projection.visible))
-                .transpose()
-                .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
-                .flatten();
-            if !current.is_some_and(|s| {
-                s.zone_path == key && s.selected.members.get(&s.local_member) == Some(&expected)
-            }) {
-                return Err(KernelError::WouldBlock(
-                    "native directory selection changed".into(),
-                ));
-            }
-            return self.local_native_directory(
-                &projection.visible,
-                relative,
-                expected,
-                &local,
-                route,
-            );
-        }
-        Err(KernelError::WouldBlock(
-            "selected native installation is unavailable".into(),
-        ))
+        let (visible, route, local) = self.selected_native_route(
+            zone,
+            key,
+            relative,
+            expected,
+            ctx,
+            crate::abc::meta_store::NativeLookup::Directory,
+        )?;
+        self.local_native_directory(&visible, relative, expected, &local, &route)
     }
 
     /// Read an ingress or projected route whose parent permission has been checked.
