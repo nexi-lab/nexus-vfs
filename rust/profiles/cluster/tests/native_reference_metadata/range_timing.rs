@@ -5,6 +5,9 @@ use std::io::{Seek, SeekFrom, Write};
 use std::time::Instant;
 
 const ROOT: &str = "/agents/files";
+pub(super) const SMALL: &str = "/agents/files/small";
+pub(super) const LARGE: &str = "/agents/files/large";
+const SIZES: [u64; 2] = [16, 64 * 1024 * 1024];
 
 async fn mount_stat(client: &mut NexusVfsServiceClient<tonic::transport::Channel>) -> u128 {
     let start = Instant::now();
@@ -54,18 +57,24 @@ fn report(operation: &str, mut samples: Vec<u128>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "measures ordinary cross-member reads and concurrent mount Stat"]
 async fn measure_remote_ranges_and_concurrent_mount_stat() {
-    let small = "/agents/files/small";
-    let large = "/agents/files/large";
-    let [mut receiver, source] = enroll_reader(true, &[ROOT, small, large]).await;
-    let sizes = [16, 64 * 1024 * 1024u64];
-    for (path, size) in [("small", sizes[0]), ("large", sizes[1])] {
-        let mut file = std::fs::File::create(source.host.disk.join(path)).unwrap();
+    let [mut receiver, source] = enroll_reader(true, &[ROOT, SMALL, LARGE]).await;
+    create_files(&source.host.disk);
+    measure(&mut receiver.client).await;
+}
+
+pub(super) fn create_files(disk: &std::path::Path) {
+    for (path, size) in [SMALL, LARGE].into_iter().zip(SIZES) {
+        let name = std::path::Path::new(path).file_name().unwrap();
+        let mut file = std::fs::File::create(disk.join(name)).unwrap();
         file.seek(SeekFrom::Start(size - 1)).unwrap();
         file.write_all(b"z").unwrap();
     }
+}
+
+pub(super) async fn measure(receiver: &mut Vfs) {
     let until = Instant::now() + BUDGET;
     loop {
-        let stat = receiver.client.stat(large, "").await.unwrap();
+        let stat = receiver.stat(LARGE, "").await.unwrap();
         if stat.found && !stat.is_error {
             break;
         }
@@ -75,7 +84,7 @@ async fn measure_remote_ranges_and_concurrent_mount_stat() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let mut metadata = receiver.client.rpc().clone();
+    let mut metadata = receiver.rpc().clone();
     let mut idle = Vec::new();
     let mut reads = [Vec::new(), Vec::new()];
     let mut concurrent = [Vec::new(), Vec::new()];
@@ -86,7 +95,7 @@ async fn measure_remote_ranges_and_concurrent_mount_stat() {
         }
         for i in [round % 2, 1 - round % 2] {
             let (read, stat) = tokio::join!(
-                one_byte(&mut receiver.client, [small, large][i], sizes[i]),
+                one_byte(receiver, [SMALL, LARGE][i], SIZES[i]),
                 mount_stat(&mut metadata)
             );
             if round > 0 {
