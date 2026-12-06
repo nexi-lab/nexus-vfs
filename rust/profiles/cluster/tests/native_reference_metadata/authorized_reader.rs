@@ -50,37 +50,35 @@ mod shared_file_stat;
 #[path = "authorized_reader/selected_file.rs"]
 mod selected_file;
 
-/// Both endpoints authenticate the same agent. Grants are applied through the founder.
-pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [EnrolledDisk; 2] {
-    let first = DiskHost::new();
-    let second = DiskHost::new();
-    let founder = format!("127.0.0.1:{}", first.port);
-    let http = format!("127.0.0.1:{}", common::free_port());
-    let peer_http = format!("127.0.0.1:{}", common::free_port());
-    let data = first.root.path().join("data");
-    let identity = first.root.path().join("identity");
-    let issuer = [
-        ("NEXUS_DATA_DIR", data.to_str().unwrap()),
-        ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
-        ("NEXUS_ADVERTISE_ADDR", founder.as_str()),
-    ];
-    let (ok, token, error) = common::cli(&issuer, &["enroll-token"]);
-    assert!(ok, "create fixture enrollment token: {error}");
-    let settings = [
-        ("NEXUS_HTTP_ADDR", http.as_str()),
-        ("NEXUS_REBAC_ENABLED", "true"),
-        ("NEXUS_ACCEPT_ENROLLMENTS", "true"),
-    ];
-    if qualify_sources {
-        let mut bootstrap = first.start(None, &settings);
-        bootstrap
-            .wait_for_log("VFS data plane ready", BUDGET)
-            .await
-            .unwrap();
-        drop(bootstrap);
-        let tls = data.join("tls");
-        first
-            .enable_founder_file_format(Some(nexus_raft::zone_manager::TlsFiles {
+impl DiskHost {
+    fn with_identity<T>(&self, action: impl FnOnce(&[(&str, &str)]) -> T) -> T {
+        let data = self.root.path().join("data");
+        let identity = self.root.path().join("identity");
+        let address = self.address().to_string();
+        action(&[
+            ("NEXUS_DATA_DIR", data.to_str().unwrap()),
+            ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
+            ("NEXUS_ADVERTISE_ADDR", &address),
+        ])
+    }
+
+    pub(super) async fn start_founder(&self, qualified: bool, http: &str) -> (Daemon, String) {
+        let (ok, token, error) = self.with_identity(|env| common::cli(env, &["enroll-token"]));
+        assert!(ok, "create fixture enrollment token: {error}");
+        let settings = [
+            ("NEXUS_HTTP_ADDR", http),
+            ("NEXUS_REBAC_ENABLED", "true"),
+            ("NEXUS_ACCEPT_ENROLLMENTS", "true"),
+        ];
+        if qualified {
+            let mut bootstrap = self.start(None, &settings);
+            bootstrap
+                .wait_for_log("VFS data plane ready", BUDGET)
+                .await
+                .unwrap();
+            drop(bootstrap);
+            let tls = self.root.path().join("data/tls");
+            self.enable_founder_file_format(Some(nexus_raft::zone_manager::TlsFiles {
                 cert_path: tls.join("node.pem"),
                 key_path: tls.join("node-key.pem"),
                 ca_path: tls.join("ca.pem"),
@@ -88,58 +86,118 @@ pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [En
                 join_token_hash: None,
             }))
             .await;
-    }
-    let mut origin = first.start(None, &settings);
-    origin
-        .wait_for_log("VFS data plane ready", BUDGET)
-        .await
-        .unwrap();
-    let peer_data = second.root.path().join("data");
-    let peer_identity = second.root.path().join("identity");
-    let (ok, _, _) = common::cli(
-        &[
-            ("NEXUS_DATA_DIR", peer_data.to_str().unwrap()),
-            ("NEXUS_IDENTITY_DIR", peer_identity.to_str().unwrap()),
-        ],
-        &["enroll", &founder, token.trim()],
-    );
-    assert!(ok, "enroll the second member with the founder");
-    let mut peer = second.start(
-        Some(&founder),
-        &[
-            ("NEXUS_HTTP_ADDR", &peer_http),
-            ("NEXUS_REBAC_ENABLED", "true"),
-        ],
-    );
-    peer.wait_for_log("VFS data plane ready", BUDGET)
-        .await
-        .unwrap();
-    if qualify_sources {
-        origin
-            .wait_for_log("native mount registration confirmed", BUDGET)
+        }
+        let mut daemon = self.start(None, &settings);
+        daemon
+            .wait_for_log("VFS data plane ready", BUDGET)
             .await
             .unwrap();
-        peer.wait_for_log("native mount registration confirmed", BUDGET)
+        if qualified {
+            daemon
+                .wait_for_log("native mount registration confirmed", BUDGET)
+                .await
+                .unwrap();
+        }
+        (daemon, token.trim().into())
+    }
+
+    pub(super) async fn join_founder(
+        &self,
+        founder: &str,
+        invitation: &str,
+        qualified: bool,
+    ) -> Daemon {
+        let (ok, _, _) =
+            self.with_identity(|env| common::cli(env, &["enroll", founder, invitation]));
+        assert!(ok, "enroll the second member with the founder");
+        let http = format!("127.0.0.1:{}", common::free_port());
+        let mut daemon = self.start(
+            Some(founder),
+            &[("NEXUS_HTTP_ADDR", &http), ("NEXUS_REBAC_ENABLED", "true")],
+        );
+        daemon
+            .wait_for_log("VFS data plane ready", BUDGET)
             .await
             .unwrap();
+        if qualified {
+            daemon
+                .wait_for_log("native mount registration confirmed", BUDGET)
+                .await
+                .unwrap();
+        }
+        daemon
     }
-    let reader = "native-reader";
-    let grant = common::agent_credential(&common::mint_agent_cert(&issuer, reader));
-    let (ok, admin, error) = common::cli(
-        &issuer,
-        &[
-            "auth",
-            "mint",
-            "--subject-type",
-            "user",
-            "--subject-id",
-            "volume-operator",
-            "--admin",
-        ],
+
+    pub(super) fn reader_credential(&self) -> lib::transport_primitives::LoadedCredential {
+        self.with_identity(|env| {
+            common::agent_credential(&common::mint_agent_cert(env, "native-reader"))
+        })
+    }
+
+    pub(super) async fn grant_reader(&self, http: &str, grants: &[&str]) {
+        let (ok, admin, error) = self.with_identity(|env| {
+            common::cli(
+                env,
+                &[
+                    "auth",
+                    "mint",
+                    "--subject-type",
+                    "user",
+                    "--subject-id",
+                    "volume-operator",
+                    "--admin",
+                ],
+            )
+        });
+        assert!(ok, "mint policy administrator: {error}");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(BUDGET)
+            .build()
+            .unwrap();
+        for name in grants {
+            client.post(format!("http://{http}/v2/rebac/tuples")).bearer_auth(admin.trim())
+                .json(&serde_json::json!({"zone":"library", "subject_type":"agent", "subject_id":"native-reader", "object_type":"file", "object_id":name, "relation":"viewer"}))
+                .send().await.unwrap().error_for_status().unwrap();
+        }
+    }
+}
+
+pub(super) async fn assert_read_denied(client: &mut Vfs, path: &str) {
+    let denied = client.stat(path, "").await.unwrap();
+    assert!(denied.is_error);
+    let envelope: serde_json::Value = serde_json::from_slice(&denied.error_payload).unwrap();
+    assert_eq!(
+        envelope["code"],
+        contracts::RpcErrorCode::PermissionError as i32
     );
-    assert!(ok, "mint policy administrator: {error}");
-    // In this routing fixture the original enrollment certificates supply
-    // the expected IDs independently of either endpoint's RPC responses.
+    let read = client
+        .rpc()
+        .read(ReadRequest {
+            path: path.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(read.is_error && read.content.is_empty());
+    let envelope: serde_json::Value = serde_json::from_slice(&read.error_payload).unwrap();
+    assert_eq!(
+        envelope["code"],
+        contracts::RpcErrorCode::PermissionError as i32
+    );
+}
+
+/// Both endpoints authenticate the same agent. Grants are applied through the founder.
+pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [EnrolledDisk; 2] {
+    let first = DiskHost::new();
+    let second = DiskHost::new();
+    let http = format!("127.0.0.1:{}", common::free_port());
+    let (origin, token) = first.start_founder(qualify_sources, &http).await;
+    let peer = second
+        .join_founder(&first.address().to_string(), &token, qualify_sources)
+        .await;
+    let grant = first.reader_credential();
     let [left_id, right_id] = [&first, &second].map(|host| {
         let cert = std::fs::read(host.root.path().join("data/tls/node.pem")).unwrap();
         NonZeroU64::new(local_node_identity(&cert, &grant.ca_pem).unwrap().node_id).unwrap()
@@ -167,48 +225,9 @@ pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [En
         .is_err());
     for (host, client) in [(&first, &mut a), (&second, &mut b)] {
         std::fs::write(host.disk.join("report"), b"before grant").unwrap();
-        let denied = client.stat(REPORT, "").await.unwrap();
-        assert!(denied.is_error);
-        let envelope: serde_json::Value = serde_json::from_slice(&denied.error_payload).unwrap();
-        assert_eq!(
-            envelope["code"],
-            contracts::RpcErrorCode::PermissionError as i32
-        );
-        let read = client
-            .rpc()
-            .read(ReadRequest {
-                path: REPORT.into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(read.is_error && read.content.is_empty());
-        let envelope: serde_json::Value = serde_json::from_slice(&read.error_payload).unwrap();
-        assert_eq!(
-            envelope["code"],
-            contracts::RpcErrorCode::PermissionError as i32
-        );
+        assert_read_denied(client, REPORT).await;
     }
-    let http_client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(BUDGET)
-        .build()
-        .unwrap();
-    for name in grants {
-        http_client
-            .post(format!("http://{http}/v2/rebac/tuples"))
-            .bearer_auth(admin.trim())
-            .json(&serde_json::json!({
-                "zone": "library", "subject_type": "agent", "subject_id": reader,
-                "object_type": "file", "object_id": name, "relation": "viewer",
-            }))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-    }
+    first.grant_reader(&http, grants).await;
     [
         EnrolledDisk {
             daemon: origin,
