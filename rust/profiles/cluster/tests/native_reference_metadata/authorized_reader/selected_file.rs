@@ -1,5 +1,7 @@
 use super::*;
-use kernel::kernel::vfs_proto::{NativeFileReadRequest, NativeSourceRequest};
+use kernel::kernel::vfs_proto::{
+    NativeFileReadRequest, NativeFileReadResponse, NativeSourceRequest,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires enrolled members and a signed native connector"]
@@ -74,9 +76,7 @@ async fn a_member_confirms_a_single_disk_for_the_original_reader() {
     check_ranges(&mut relay, source(REPORT), source(LARGE), &right.host.disk).await;
     std::fs::write(right.host.disk.join("private"), b"private").unwrap();
     assert_eq!(
-        relay
-            .rpc()
-            .read_native_file(request(&source("/agents/files/private"), 0, 1))
+        read_from(&mut relay, &source("/agents/files/private"), 0, 1)
             .await
             .unwrap_err()
             .code(),
@@ -111,6 +111,23 @@ async fn a_member_confirms_a_single_disk_for_the_original_reader() {
     let mut writer = selected_client(left.host.port, left.member, &config)
         .await
         .unwrap();
+    let left_root = list(&mut left.client, DIRECTORY, Some(""))
+        .await
+        .native_directory
+        .expect("first disk registration");
+    let left_report = NativeSourceRequest {
+        installation: left_root.installation,
+        revision: left_root.revision,
+        ..inspect.clone()
+    };
+    check_namesakes(
+        &mut writer,
+        &mut relay,
+        left_report,
+        &inspect,
+        &left.host.disk,
+    )
+    .await;
     writer
         .write_file(OWNED, b"authored bytes", "")
         .await
@@ -129,9 +146,7 @@ async fn a_member_confirms_a_single_disk_for_the_original_reader() {
     assert!(authoritative.found && !authoritative.is_error);
     assert_eq!(authoritative.size, b"authored bytes".len() as i64);
     assert_eq!(
-        relay
-            .rpc()
-            .read_native_file(request(&source(OWNED), 0, 1))
+        read_from(&mut relay, &source(OWNED), 0, 1)
             .await
             .unwrap_err()
             .code(),
@@ -139,9 +154,7 @@ async fn a_member_confirms_a_single_disk_for_the_original_reader() {
     );
     let missing = source(MISSING);
     assert_eq!(
-        relay
-            .rpc()
-            .read_native_file(request(&source(MISSING), 0, 1))
+        read_from(&mut relay, &source(MISSING), 0, 1)
             .await
             .unwrap_err()
             .code(),
@@ -166,9 +179,7 @@ async fn a_member_confirms_a_single_disk_for_the_original_reader() {
         tonic::Code::Unavailable
     );
     assert_eq!(
-        relay
-            .rpc()
-            .read_native_file(request(&source(REPORT), 0, 1))
+        read_from(&mut relay, &source(REPORT), 0, 1)
             .await
             .unwrap_err()
             .code(),
@@ -176,12 +187,9 @@ async fn a_member_confirms_a_single_disk_for_the_original_reader() {
     );
     std::fs::rename(parked, &right.host.disk).unwrap();
     assert_eq!(
-        relay
-            .rpc()
-            .read_native_file(request(&source(REPORT), 0, 1))
+        read_from(&mut relay, &source(REPORT), 0, 1)
             .await
             .unwrap()
-            .into_inner()
             .content,
         b"r"
     );
@@ -194,12 +202,49 @@ async fn a_member_confirms_a_single_disk_for_the_original_reader() {
     assert!(!restored.is_error && !restored.found);
 }
 
-fn request(source: &NativeSourceRequest, offset: u64, length: u32) -> NativeFileReadRequest {
-    NativeFileReadRequest {
-        source: Some(source.clone()),
-        offset,
-        length,
+async fn read_from(
+    client: &mut Vfs,
+    source: &NativeSourceRequest,
+    offset: u64,
+    length: u32,
+) -> Result<NativeFileReadResponse, tonic::Status> {
+    client
+        .rpc()
+        .read_native_file(NativeFileReadRequest {
+            source: Some(source.clone()),
+            offset,
+            length,
+        })
+        .await
+        .map(tonic::Response::into_inner)
+}
+
+async fn check_namesakes(
+    left: &mut Vfs,
+    right: &mut Vfs,
+    left_file: NativeSourceRequest,
+    right_file: &NativeSourceRequest,
+    left_disk: &std::path::Path,
+) {
+    let path = left_disk.join("report");
+    std::fs::write(&path, b"first disk").unwrap();
+    for (client, source, expected) in [
+        (&mut *left, &left_file, b"first disk".as_slice()),
+        (&mut *right, right_file, b"replacement".as_slice()),
+    ] {
+        let read = read_from(client, source, 0, 32).await.unwrap();
+        assert_eq!(
+            (read.file_size, read.content.as_slice()),
+            (expected.len() as u64, expected)
+        );
     }
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        read_from(left, &left_file, 0, 32).await.unwrap_err().code(),
+        tonic::Code::NotFound
+    );
+    let surviving = read_from(right, right_file, 0, 32).await.unwrap();
+    assert_eq!(surviving.content, b"replacement");
 }
 
 async fn check_ranges(
@@ -216,21 +261,14 @@ async fn check_ranges(
         (u64::MAX, 1, b"".as_slice()),
         (0, 0, b"".as_slice()),
     ] {
-        let answer = relay
-            .rpc()
-            .read_native_file(request(&report, offset, length))
-            .await
-            .unwrap()
-            .into_inner();
+        let answer = read_from(relay, &report, offset, length).await.unwrap();
         assert_eq!(
             (answer.file_size, answer.content.as_slice()),
             (11, expected)
         );
     }
     assert_eq!(
-        relay
-            .rpc()
-            .read_native_file(request(&report, 0, u32::MAX))
+        read_from(relay, &report, 0, u32::MAX)
             .await
             .unwrap_err()
             .code(),
@@ -243,12 +281,7 @@ async fn check_ranges(
         file.seek(SeekFrom::Start(END - 1)).unwrap();
         file.write_all(&[0xac]).unwrap();
         drop(file);
-        let tail = relay
-            .rpc()
-            .read_native_file(request(&large, END - 1, 1))
-            .await
-            .unwrap()
-            .into_inner();
+        let tail = read_from(relay, &large, END - 1, 1).await.unwrap();
         assert_eq!((tail.file_size, tail.content), (END, vec![0xac]));
     }
 }
