@@ -564,6 +564,12 @@ pub struct Vfs {
 }
 
 impl Vfs {
+    pub fn from_channel(channel: Channel) -> Self {
+        Self {
+            c: NexusVfsServiceClient::new(channel),
+        }
+    }
+
     pub fn rpc(&mut self) -> &mut NexusVfsServiceClient<Channel> {
         &mut self.c
     }
@@ -615,9 +621,7 @@ impl Vfs {
             .connect()
             .await
             .ok()?;
-        Some(Vfs {
-            c: NexusVfsServiceClient::new(ch),
-        })
+        Some(Self::from_channel(ch))
     }
 
     /// [`dial`], but poll until the gRPC connect succeeds or `budget` expires.
@@ -689,9 +693,7 @@ impl Vfs {
             .connect()
             .await
             .expect("TLS connection");
-        Vfs {
-            c: NexusVfsServiceClient::new(channel),
-        }
+        Self::from_channel(channel)
     }
 
     /// Dial the mTLS plane presenting a client identity cert chaining to `ca_pem`,
@@ -739,9 +741,7 @@ impl Vfs {
                 .connect()
                 .await;
             if let Ok(ch) = connected {
-                let mut v = Vfs {
-                    c: NexusVfsServiceClient::new(ch),
-                };
+                let mut v = Self::from_channel(ch);
                 if v.ping("").await.is_ok() {
                     return v;
                 }
