@@ -442,7 +442,7 @@ fn parse_mount_driver_spec(raw: &str) -> Result<MountDriverSpec, String> {
 }
 
 impl CommonArgs {
-    fn resolve_node_storage(&mut self, create: bool) -> Result<()> {
+    fn resolve_node_storage(&mut self, create: bool, serving: bool) -> Result<()> {
         let root = self.node_home.as_deref().unwrap_or(&self.data_dir);
         if self.node_home.is_some() && create && !root.try_exists()? {
             nexus_raft::raft::prepare_empty_node(root, self.root_path.as_deref())?;
@@ -455,6 +455,11 @@ impl CommonArgs {
             root.display()
         );
         if host != root {
+            anyhow::ensure!(
+                !serving || self.node_home.is_some(),
+                "start this managed node with --node-home {}",
+                root.display()
+            );
             if let Some(mount) = &self.root_path {
                 nexus_raft::node_storage::validate_serving_root(root, mount)?;
             }
@@ -1202,11 +1207,13 @@ where
                 | Cmd::ServeUser { .. }
         )
     ) {
-        let create = matches!(
-            args.cmd,
-            None | Some(Cmd::ServeLocal { .. } | Cmd::Enroll { .. } | Cmd::Join { .. })
-        );
-        args.common.resolve_node_storage(create)?;
+        let serving = matches!(args.cmd, None | Some(Cmd::ServeLocal { .. }));
+        let create = serving
+            || matches!(
+                args.cmd,
+                Some(Cmd::EnrollToken {} | Cmd::Enroll { .. } | Cmd::Join { .. })
+            );
+        args.common.resolve_node_storage(create, serving)?;
     }
     // Held until this function returns so the non-blocking log writer
     // thread stays alive and flushes on shutdown. Subcommands log to
