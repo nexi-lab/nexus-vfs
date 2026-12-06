@@ -59,16 +59,21 @@ fn disk_observation(
         )
         .unwrap();
     discover(&kernel);
-    let row = store.get(path).unwrap().unwrap();
+    let stat = kernel.stat_for_peer(path, "root").unwrap().unwrap();
+    assert_eq!(stat.entry_type, kernel::meta_store::DT_REG);
+    let route = kernel
+        .vfs_router_arc()
+        .try_route(path, "root")
+        .unwrap()
+        .unwrap();
+    assert!(store.get(path).unwrap().is_none());
     Operation::ObserveNative {
         export: export.clone(),
         selected: selected.clone(),
-        path: row.path,
+        path: stat.path,
         entry: NativeEntry::File {
-            backend_path: row
-                .content_id
-                .expect("mounted discovery needs a disk reference"),
-            size: row.size,
+            backend_path: route.backend_path,
+            size: stat.size,
         },
     }
 }
@@ -245,7 +250,12 @@ fn native_export_reselection_fences_forwarded_discovery_and_survives_snapshot() 
     let separate = [b'z'; 77];
     std::fs::write(second_disk.path().join(leaf), separate).unwrap();
     let scan = disk_observation(second_disk.path(), &other, &second, path, |kernel| {
-        kernel.arm_metadata_sync(&other.root, "root");
+        let children = kernel
+            .sys_readdir_checked(&other.root, "root", true, Default::default())
+            .unwrap();
+        assert!(children
+            .iter()
+            .any(|(child, kind)| child == path && *kind == kernel::meta_store::DT_REG));
     });
     created(submit(leader, scan).unwrap());
     assert_eq!(inspect(leader, &export), Some(file(leaf, 22)));
