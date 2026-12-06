@@ -292,13 +292,26 @@ impl Kernel {
         offset: u64,
         length: u32,
     ) -> Result<Option<crate::abc::object_store::ContentRead>, KernelError> {
+        self.read_selected_range(source, ctx, offset, length, None)
+    }
+
+    pub(super) fn read_selected_range(
+        &self,
+        source: NativeSourcePath<'_>,
+        ctx: &OperationContext,
+        offset: u64,
+        length: u32,
+        admitted_path: Option<&str>,
+    ) -> Result<Option<crate::abc::object_store::ContentRead>, KernelError> {
         let range = contracts::FileRange {
             offset,
             length: Some(u64::from(length)),
         };
         let (visible, route, local) =
             self.selected_native_route(source, ctx, NativeLookup::File)?;
-        self.dispatch_read_hook(&visible, &local)?;
+        if admitted_path != Some(visible.as_str()) || ctx.zone_id != local.zone_id {
+            self.dispatch_read_hook(&visible, &local)?;
+        }
         self.check_unscoped_content_io(&visible, &route)?;
         let observed =
             Self::observe_native_file(source, &route, &local, |backend, path, caller| {
