@@ -214,13 +214,13 @@ impl VfsServiceImpl {
         budget: usize,
         certificate: Option<&[u8]>,
     ) -> Result<SysReadResult, KernelError> {
-        let (zone, sources, post_hook_needed) = match prepared {
+        let (zone, sources, origin) = match prepared {
             PreparedRead::Ready(read) => return Ok(read),
             PreparedRead::Native {
                 zone,
                 sources,
-                post_hook_needed,
-            } => (zone, sources, post_hook_needed),
+                origin,
+            } => (zone, sources, origin),
         };
         let observed = self
             .observe_native_file(path, &zone, sources, ctx, certificate)
@@ -245,19 +245,13 @@ impl VfsServiceImpl {
         }
         // The selected source may have changed since Stat. Its open file determines EOF.
         let length = range.length.unwrap_or(cap).min(cap) as u32;
+        let post_hook_needed = origin.post_hook_needed();
         member.check_membership()?;
         let fetch = async {
             if member.local {
                 let selected = member.clone();
-                let kernel = self.kernel.clone();
-                let context = ctx.clone();
                 let read = run_blocking(move || {
-                    kernel.read_selected_native_file(
-                        selected.source(),
-                        &context,
-                        range.offset,
-                        length,
-                    )
+                    origin.read_local(selected.source(), range.offset, length)
                 })
                 .await
                 .map_err(unavailable)??;
@@ -289,6 +283,11 @@ impl VfsServiceImpl {
             .map_err(|_| unavailable("native file read deadline expired"))??;
         member.check_membership()?;
         let span = range.within(size);
+        if span.end - span.start > cap {
+            return Err(KernelError::IOError(
+                "file range exceeds the response limit".into(),
+            ));
+        }
         if content.len() as u64 != span.end - span.start {
             return Err(unavailable(
                 "selected disk did not return the full requested range",

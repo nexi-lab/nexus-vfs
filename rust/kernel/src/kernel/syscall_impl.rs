@@ -204,7 +204,7 @@ fn slice_read_result(
 mod shared_read;
 pub use shared_read::PreparedRead;
 
-type SelectNative<'a, T> = &'a dyn Fn(String, crate::abc::meta_store::NativeReadSources) -> T;
+type SelectNative<'a, T> = &'a dyn Fn(&str, String, crate::abc::meta_store::NativeReadSources) -> T;
 
 #[derive(Clone, Copy)]
 struct ReadCursor {
@@ -452,7 +452,7 @@ impl Kernel {
                             Permission::Read,
                             ctx,
                         )?;
-                        return Ok(select(route.zone_id.clone(), sources));
+                        return Ok(select(path, route.zone_id.clone(), sources));
                     }
                     SharedStatLookup::Namespace(StatLookup::Entry(row)) => entry = Some(*row),
                     SharedStatLookup::Namespace(StatLookup::Directory) => {
@@ -3485,6 +3485,10 @@ impl Kernel {
             // 1. Path validation
             if let Err(e) = validate_path_fast(&req.path) {
                 results[i] = Some(Err(e));
+                continue;
+            }
+            if self.trie.lookup(&req.path).is_some() {
+                results[i] = Some(Err(KernelError::FileNotFound(req.path.clone())));
                 continue;
             }
             let lookup = self.read_route(&req.path, ctx);

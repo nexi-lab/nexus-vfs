@@ -1204,6 +1204,80 @@ fn public_discovery_can_exclude_private_zones_but_subtree_mounts_cannot_filter_r
     source.shutdown();
 }
 
+fn verify_local_native_read_hook(
+    kernel: &Arc<Kernel>,
+    ctx: &kernel::kernel::OperationContext,
+    disk: &Path,
+    receipt: kernel::abc::meta_store::NativeMountReceipt,
+) {
+    use kernel::kernel::{NativeSourcePath, PreparedRead};
+    use kernel::{HookContext, HookOutcome, NativeInterceptHook};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct ReadLog(Arc<Mutex<Vec<(String, String)>>>);
+    impl NativeInterceptHook for ReadLog {
+        fn name(&self) -> &str {
+            "native-read-log"
+        }
+        fn on_pre(&self, hook: &HookContext) -> Result<HookOutcome, String> {
+            if let HookContext::Read(read) = hook {
+                if read.path.ends_with("/hook-note") {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push((read.path.clone(), read.identity.zone_id.clone()));
+                }
+            }
+            Ok(HookOutcome::Pass)
+        }
+    }
+    let log = ReadLog::default();
+    let service = kernel.enlist_hook_only_service("native-read-log").unwrap();
+    kernel.register_service_hook(&service, Box::new(log.clone()));
+    std::fs::write(disk.join("hook-note"), b"page").unwrap();
+    let source = NativeSourcePath {
+        zone: "library",
+        key: "/shelf/hook-note",
+        relative: "hook-note",
+        receipt,
+    };
+    assert_eq!(
+        kernel
+            .read_selected_native_file(source, ctx, 1, 2)
+            .unwrap()
+            .unwrap()
+            .bytes,
+        b"ag"
+    );
+    let source_checks = std::mem::take(&mut *log.0.lock().unwrap());
+    let [(visible, zone)] = source_checks.as_slice() else {
+        panic!("source read hooks: {source_checks:?}");
+    };
+    let mut caller = ctx.clone();
+    caller.zone_id.clone_from(zone);
+    let PreparedRead::Native { origin, .. } = kernel
+        .prepare_shared_read(
+            visible,
+            &caller,
+            0,
+            contracts::FileRange {
+                offset: 1,
+                length: Some(2),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected a registered file");
+    };
+    assert_eq!(
+        origin.read_local(source, 1, 2).unwrap().unwrap().bytes,
+        b"ag"
+    );
+    assert_eq!(*log.0.lock().unwrap(), source_checks);
+    assert!(kernel.unregister_service("native-read-log"));
+}
+
 #[test]
 fn native_disk_and_registered_source_follow_the_driver_after_an_alias_is_removed() {
     use backends::storage::path_local::PathLocalBackend;
@@ -1252,6 +1326,7 @@ fn native_disk_and_registered_source_follow_the_driver_after_an_alias_is_removed
     let expected = sources();
     assert_eq!(expected.len(), 1);
     assert_eq!(expected[&node.id()].revision, revision);
+    verify_local_native_read_hook(&kernel, &ctx, disk.path(), expected[&node.id()]);
     let receipt = |path: &str| kernel.peer_directory(path, "empty", &ctx).unwrap().native;
     std::fs::create_dir(disk.path().join("empty")).unwrap();
     let initial = receipt("/old/shelf/empty");

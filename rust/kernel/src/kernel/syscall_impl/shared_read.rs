@@ -9,8 +9,31 @@ pub enum PreparedRead {
     Native {
         zone: String,
         sources: NativeReadSources,
-        post_hook_needed: bool,
+        origin: NativeReadOrigin,
     },
+}
+
+/// The ingress kernel already admitted this spelling for the original caller.
+pub struct NativeReadOrigin {
+    kernel: Arc<Kernel>,
+    path: String,
+    caller: Arc<OperationContext>,
+}
+
+impl NativeReadOrigin {
+    pub fn read_local(
+        &self,
+        source: super::super::NativeSourcePath<'_>,
+        offset: u64,
+        length: u32,
+    ) -> Result<Option<crate::abc::object_store::ContentRead>, KernelError> {
+        self.kernel
+            .read_selected_range(source, &self.caller, offset, length, Some(&self.path))
+    }
+
+    pub fn post_hook_needed(&self) -> bool {
+        self.kernel.read_hook_count.load(Ordering::Relaxed) > 0
+    }
 }
 
 impl From<SysReadResult> for PreparedRead {
@@ -20,17 +43,25 @@ impl From<SysReadResult> for PreparedRead {
 }
 
 impl Kernel {
-    fn registered_file(&self, zone: String, sources: NativeReadSources) -> PreparedRead {
-        PreparedRead::Native {
+    fn registered_read_selector<'a>(
+        self: &'a Arc<Self>,
+        ctx: &'a OperationContext,
+    ) -> impl Fn(&str, String, NativeReadSources) -> PreparedRead + 'a {
+        let caller = std::sync::OnceLock::new();
+        move |path, zone, sources| PreparedRead::Native {
             zone,
             sources,
-            post_hook_needed: self.read_hook_count.load(Ordering::Relaxed) > 0,
+            origin: NativeReadOrigin {
+                kernel: self.clone(),
+                path: path.into(),
+                caller: Arc::clone(caller.get_or_init(|| Arc::new(ctx.clone()))),
+            },
         }
     }
 
     /// Resolve links and content gates with the caller before selecting a remote disk.
     pub fn prepare_shared_read(
-        &self,
+        self: &Arc<Self>,
         path: &str,
         ctx: &OperationContext,
         timeout_ms: u64,
@@ -45,23 +76,19 @@ impl Kernel {
                 range,
                 batch: false,
             },
-            Some(&|zone, sources| self.registered_file(zone, sources)),
+            Some(&self.registered_read_selector(ctx)),
         )
     }
 
     pub fn prepare_shared_batch_reads(
-        &self,
+        self: &Arc<Self>,
         requests: &[super::super::ReadRequest],
         ctx: &OperationContext,
     ) -> Vec<Result<PreparedRead, KernelError>> {
         if let [req] = requests {
             return vec![self.prepare_shared_read(&req.path, ctx, req.timeout_ms, req.range())];
         }
-        self.sys_read_batch_impl(
-            requests,
-            ctx,
-            Some(&|zone, sources| self.registered_file(zone, sources)),
-        )
+        self.sys_read_batch_impl(requests, ctx, Some(&self.registered_read_selector(ctx)))
     }
 
     pub(super) fn prepare_registered_batch_misses<T: From<SysReadResult>>(
@@ -147,7 +174,7 @@ impl Kernel {
                 let result = match observation {
                     SharedStatLookup::Native(sources) => self
                         .check_metadata_permission_at(&req.path, Some(route), Permission::Read, ctx)
-                        .map(|()| select(route.zone_id.clone(), sources)),
+                        .map(|()| select(&req.path, route.zone_id.clone(), sources)),
                     SharedStatLookup::Namespace(StatLookup::Directory) => Err(
                         KernelError::InvalidPath(format!("cannot read directory {}", req.path)),
                     ),
