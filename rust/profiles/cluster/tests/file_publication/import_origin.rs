@@ -149,6 +149,46 @@ fn two_legacy_sources(colliding_handles: bool) {
             Some(original_id.clone())
         );
     }
+    // An imported PAS handle can still equal the relative path on a newly
+    // attached disk. The published version owns both attributes and bytes.
+    manager.mount("root", "/mirror", zone, false).unwrap();
+    let replacement = tempfile::tempdir().unwrap();
+    let file = replacement.path().join(pas_path.trim_start_matches('/'));
+    std::fs::write(&file, b"x").unwrap();
+    mounted
+        .attach_backend(
+            "/mirror",
+            &ctx,
+            zone,
+            "path-local",
+            Arc::new(PathLocalBackend::new(replacement.path(), false).unwrap()),
+        )
+        .unwrap();
+    let alias = format!("/mirror{pas_path}");
+    for present in [true, false] {
+        if !present {
+            std::fs::remove_file(&file).unwrap();
+        }
+        assert_eq!(read(&mounted, &alias), pages[1].bytes);
+        let mut batch = mounted
+            .try_stat_batch(std::slice::from_ref(&alias), "root")
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        for observed in [
+            mounted.try_stat(&alias, "root").unwrap(),
+            batch.pop().unwrap(),
+            mounted.stat_for_peer(&alias, "root").unwrap(),
+        ] {
+            let observed = observed.expect("published file remains visible through the disk alias");
+            assert_eq!(
+                observed.size,
+                pages[1].bytes.len() as u64,
+                "published Stat while namesake present={present}"
+            );
+            assert_eq!(observed.content_id.as_ref(), Some(&pas_id));
+            assert!(!observed.is_directory);
+        }
+    }
     let pinned = runtime
         .block_on(node.read_linearizable(|sm| sm.published_file_view()))
         .unwrap()

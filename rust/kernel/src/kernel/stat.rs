@@ -155,7 +155,7 @@ impl Kernel {
         view: &dyn crate::abc::object_store::FileReadView,
     ) -> Result<Option<StatResult>, KernelError> {
         if let Some(entry) = view.metadata(path).map_err(store_error)? {
-            return self.stat_from_metadata(path, zone, route, entry);
+            return Ok(Some(self.stored_stat(path, zone, &route, entry)));
         }
         let has_children = view.is_implicit_directory(path).map_err(store_error)?;
         Ok(has_children.then(|| directory(path, &route, DT_DIR)))
@@ -266,13 +266,24 @@ impl Kernel {
             }
         }
 
+        Ok(Some(self.stored_stat(path, zone_id, &route, entry)))
+    }
+
+    /// Project the selected inode without consulting another filesystem.
+    fn stored_stat(
+        &self,
+        path: &str,
+        zone_id: &str,
+        route: &RouteResult,
+        entry: FileMetadata,
+    ) -> StatResult {
         let mut stat = StatResult::from(entry);
         if stat.path != path {
             stat.path = path.to_owned();
         }
         stat.lock = self.advisory_lock_info(path, zone_id);
         if stat.entry_type == DT_STREAM {
-            let key = super::StreamAddress::from_route(path, zone_id, Some(&route)).key();
+            let key = super::StreamAddress::from_route(path, zone_id, Some(route)).key();
             if let Some(tail) = self.stream_manager.tail(&key) {
                 stat.size = tail as u64;
             }
@@ -281,7 +292,7 @@ impl Kernel {
                 .last_append_ms(&key)
                 .or(stat.modified_at_ms);
         }
-        Ok(Some(stat))
+        stat
     }
 }
 
