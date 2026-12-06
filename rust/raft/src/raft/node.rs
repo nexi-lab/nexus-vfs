@@ -578,11 +578,11 @@ impl ZoneConsensus<super::FullStateMachine> {
             .await
     }
 
-    /// Read the member IDs and installation revisions at this exact canonical data-zone root.
+    /// Read the selected installation for every member at this exact canonical data-zone root.
     pub async fn native_sources_at(
         &self,
         root: &str,
-    ) -> Result<std::collections::BTreeMap<u64, u64>> {
+    ) -> Result<BTreeMap<u64, kernel::abc::meta_store::NativeMountReceipt>> {
         self.confirmed_file_read(|state| state.applied_native_sources(root))
             .await
     }

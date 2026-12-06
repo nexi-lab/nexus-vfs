@@ -41,22 +41,26 @@ fn source_lookup_is_scoped_to_one_exact_root_and_restores_with_the_zone() {
         select(&mut sm, member, name, 0, true);
     }
     let before = sm.snapshot().unwrap();
-    let book_sources = BTreeMap::from([(2, 2), (5, 5)]);
+    let installed = |revision| kernel::abc::meta_store::NativeMountReceipt {
+        revision: std::num::NonZeroU64::new(revision).unwrap(),
+        installation: [revision as u8; 16],
+    };
+    let book_sources = BTreeMap::from([(2, installed(2)), (5, installed(5))]);
     assert_eq!(sm.applied_native_sources("/books").unwrap(), book_sources);
     assert_eq!(
         sm.applied_native_sources("/").unwrap(),
-        BTreeMap::from([(1, 1)])
+        BTreeMap::from([(1, installed(1))])
     );
     assert_eq!(
         sm.applied_native_sources("/books/日本語").unwrap(),
-        BTreeMap::from([(4, 4)])
+        BTreeMap::from([(4, installed(4))])
     );
     assert!(sm.applied_native_sources("/book").unwrap().is_empty());
     assert!(sm.applied_native_sources("/books/../shelf").is_err());
     select(&mut sm, 2, "/books", 2, false);
     assert_eq!(
         sm.applied_native_sources("/books").unwrap(),
-        BTreeMap::from([(5, 5)])
+        BTreeMap::from([(5, installed(5))])
     );
     sm.restore_snapshot(&before).unwrap();
     assert_eq!(sm.applied_native_sources("/books").unwrap(), book_sources);

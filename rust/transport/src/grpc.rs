@@ -957,15 +957,16 @@ impl NexusVfsService for VfsServiceImpl {
         if !req.zone_id.is_empty() {
             ctx.zone_id = req.zone_id;
         }
-        if let Err(status) = self.authorize_path(&req.path, Permission::Read, &ctx) {
-            return Ok(Response::new(error_readdir(status)));
-        }
         let zone_id = ctx.zone_id.as_str();
         let scan = if req.from_peer {
             // A peer probes this node's local namespace one level at a time.
             self.kernel
-                .sys_readdir_peer_dispatch(&req.path, zone_id, ctx.is_admin)
+                .peer_directory(&req.path, &ctx)
+                .map(|scan| (scan.entries, scan.native))
         } else {
+            if let Err(status) = self.authorize_path(&req.path, Permission::Read, &ctx) {
+                return Ok(Response::new(error_readdir(status)));
+            }
             let opts = kernel::kernel::syscall::ReaddirOpts {
                 recursive: req.recursive,
                 // Apply the cap after authorization so hidden names cannot fill a page.
@@ -973,11 +974,13 @@ impl NexusVfsService for VfsServiceImpl {
             };
             self.kernel
                 .sys_readdir_checked(&req.path, zone_id, ctx.is_admin, opts)
+                .map(|entries| (entries, None))
         };
-        let entries = match scan {
+        let (entries, native) = match scan {
             Ok(entries) => entries,
             Err(err) => {
                 return Ok(Response::new(ReaddirResponse {
+                    native_directory: None,
                     entries: Vec::new(),
                     is_error: true,
                     error_payload: encode_kernel_error(&err),
@@ -986,10 +989,12 @@ impl NexusVfsService for VfsServiceImpl {
         };
         let mut mapped = Vec::new();
         for (name, dt) in entries {
-            match self.authorize_path(&name, Permission::Read, &ctx) {
-                Ok(()) => {}
-                Err(status) if status.code() == tonic::Code::PermissionDenied => continue,
-                Err(status) => return Ok(Response::new(error_readdir(status))),
+            if !req.from_peer {
+                match self.authorize_path(&name, Permission::Read, &ctx) {
+                    Ok(()) => {}
+                    Err(status) if status.code() == tonic::Code::PermissionDenied => continue,
+                    Err(status) => return Ok(Response::new(error_readdir(status))),
+                }
             }
             mapped.push(ReaddirEntry {
                 name,
@@ -1000,6 +1005,14 @@ impl NexusVfsService for VfsServiceImpl {
             }
         }
         Ok(Response::new(ReaddirResponse {
+            native_directory: native.map(|dir| {
+                kernel::kernel::vfs_proto::NativeDirectoryObservation {
+                    installation: dir.receipt.installation.to_vec(),
+                    revision: dir.receipt.revision.get(),
+                    relative_path: dir.relative_path,
+                    present: dir.present,
+                }
+            }),
             entries: mapped,
             is_error: false,
             error_payload: Vec::new(),
@@ -2025,6 +2038,7 @@ fn error_mkdir(status: Status) -> MkdirResponse {
 
 fn error_readdir(status: Status) -> ReaddirResponse {
     ReaddirResponse {
+        native_directory: None,
         entries: Vec::new(),
         is_error: true,
         error_payload: encode_rpc_error(status_to_code(&status), status.message()),

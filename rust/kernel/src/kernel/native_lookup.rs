@@ -86,14 +86,14 @@ pub(super) fn is_missing(error: &StorageError) -> bool {
 
 /// Object-only stores have no directory root. Hierarchical stores must be
 /// able to reach theirs before a failed child lookup can establish absence.
-fn check_root(backend: &dyn ObjectStore) -> Result<(), StorageError> {
-    match backend.stat("") {
+fn check_root(backend: &dyn ObjectStore, root: &str) -> Result<(), StorageError> {
+    match backend.stat(root) {
         Ok(root) if root.is_dir => Ok(()),
         Ok(_) => Err(StorageError::IOError(ErrorKind::NotADirectory.into())),
         Err(stat @ (StorageError::NotSupported(_) | StorageError::NotFound(_))) => {
             // A virtual filesystem may only stat leaves. If it cannot list
             // the root either, keep any concrete failure from stat.
-            match backend.list_dir("") {
+            match backend.list_dir(root) {
                 Err(StorageError::NotSupported(_)) => Err(stat),
                 result => result.map(drop),
             }
@@ -114,7 +114,7 @@ pub(super) fn missing<T>(
     path: &str,
 ) -> Result<Option<T>, KernelError> {
     if let Some(source) = source {
-        match check_root(source) {
+        match check_root(source, "") {
             Ok(()) | Err(StorageError::NotSupported(_)) => {}
             Err(e) => return Err(root_failure(path, e)),
         }
@@ -135,25 +135,56 @@ pub(super) fn optional<T>(
     }
 }
 
+pub(super) enum DirectoryChildren {
+    Present(Vec<String>),
+    Missing,
+    Unsupported,
+}
+
 pub(super) fn children(
     backend: &dyn ObjectStore,
     key: &str,
     path: &str,
-) -> Result<Vec<String>, KernelError> {
-    let child_kind = match backend.list_dir(key) {
-        Ok(names) => return Ok(names),
-        Err(StorageError::NotSupported(_)) => return Ok(Vec::new()),
-        Err(StorageError::NotFound(_)) if !key.is_empty() => ErrorKind::NotFound,
-        Err(StorageError::IOError(e))
-            if !key.is_empty() && e.kind() == ErrorKind::NotADirectory =>
-        {
-            ErrorKind::NotADirectory
-        }
-        Err(e) => return Err(failure(path, e)),
+    selected_root: Option<&str>,
+) -> Result<DirectoryChildren, KernelError> {
+    let root = selected_root.unwrap_or("");
+    let problem = match backend.list_dir(key) {
+        // A driver can return [] for a metadata-only directory listing.
+        // Establish existence independently before issuing a disk observation.
+        Ok(names) if names.is_empty() && selected_root.is_some() => match backend.stat(key) {
+            Ok(stat) if stat.is_dir => return Ok(DirectoryChildren::Present(names)),
+            Ok(_) => return Err(KernelError::InvalidPath(format!("not a directory: {path}"))),
+            Err(e) => e,
+        },
+        Ok(names) => return Ok(DirectoryChildren::Present(names)),
+        Err(e) => e,
     };
-    check_root(backend).map_err(|e| root_failure(path, e))?;
-    if child_kind == ErrorKind::NotFound {
-        Ok(Vec::new())
+    if matches!(problem, StorageError::NotSupported(_)) {
+        return Ok(DirectoryChildren::Unsupported);
+    }
+    let missing = is_missing(&problem);
+    let non_directory =
+        matches!(&problem, StorageError::IOError(e) if e.kind() == ErrorKind::NotADirectory);
+    if key == root || !(missing || non_directory) {
+        return Err(failure(path, problem));
+    }
+    if selected_root.is_some() {
+        match backend.stat(root) {
+            Ok(stat) if stat.is_dir => {}
+            Ok(_) => {
+                return Err(root_failure(
+                    path,
+                    StorageError::IOError(ErrorKind::NotADirectory.into()),
+                ))
+            }
+            Err(StorageError::NotSupported(_)) => return Ok(DirectoryChildren::Unsupported),
+            Err(e) => return Err(root_failure(path, e)),
+        }
+    } else {
+        check_root(backend, root).map_err(|e| root_failure(path, e))?;
+    }
+    if missing {
+        Ok(DirectoryChildren::Missing)
     } else {
         Err(KernelError::InvalidPath(format!("not a directory: {path}")))
     }

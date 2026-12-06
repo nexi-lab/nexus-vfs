@@ -111,6 +111,7 @@ mod observability;
 mod peer_content;
 mod plugins;
 mod readdir;
+pub use readdir::{NativeDirectoryObservation, PeerDirectory};
 mod rename_drain;
 mod stat;
 pub mod syscall;

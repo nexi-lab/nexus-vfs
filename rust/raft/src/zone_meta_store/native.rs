@@ -3,6 +3,7 @@ use super::{
     bridge_block_on, proposal_error, Command, CommandResult, MetaStoreError, RaftError,
     ZoneMetaStore,
 };
+use kernel::abc::meta_store::NativeMountReceipt;
 use std::sync::Arc;
 
 pub(super) struct Registration {
@@ -25,7 +26,7 @@ impl kernel::abc::meta_store::NativeMountRegistration for Registration {
     fn confirm(
         &self,
         source: &kernel::abc::meta_store::NativeMountLifetime,
-    ) -> Result<Option<std::num::NonZeroU64>, MetaStoreError> {
+    ) -> Result<Option<NativeMountReceipt>, MetaStoreError> {
         use crate::raft::file_versions::{NativeExport, NativeSelection, Operation};
         let node = self.store.node()?;
         if !node.file_reader_prepared() {
@@ -63,13 +64,15 @@ impl kernel::abc::meta_store::NativeMountRegistration for Registration {
                 CommandResult::Value(bytes) => {
                     let receipt: NativeSelection = bincode::deserialize(&bytes)
                         .map_err(|e| RaftError::Serialization(e.to_string()))?;
-                    if receipt.request == request && receipt.attached && receipt.revision != 0 {
-                        Ok(std::num::NonZeroU64::new(receipt.revision))
-                    } else {
-                        Err(RaftError::InvalidState(
-                            "native installation receipt does not match the request".into(),
-                        ))
-                    }
+                    let installed = receipt
+                        .attached_receipt()?
+                        .filter(|r| r.installation == request)
+                        .ok_or_else(|| {
+                            RaftError::InvalidState(
+                                "native installation receipt does not match the request".into(),
+                            )
+                        })?;
+                    Ok(Some(installed))
                 }
                 CommandResult::Error(reason) => Err(RaftError::ProposalRejected(reason)),
                 _ => Err(RaftError::InvalidState(

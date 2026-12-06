@@ -1,7 +1,7 @@
 //! A late mount opener and a lost registration reply through the actual zone store.
 use super::*;
+use kernel::abc::meta_store::NativeMountReceipt;
 use kernel::abc::meta_store::NativeMountRegistration;
-use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
@@ -22,7 +22,7 @@ impl Controlled {
 }
 
 impl NativeMountRegistration for Controlled {
-    fn confirm(&self, source: &NativeMountLifetime) -> StoreResult<Option<NonZeroU64>> {
+    fn confirm(&self, source: &NativeMountLifetime) -> StoreResult<Option<NativeMountReceipt>> {
         self.store.wait();
         let result = self.inner.confirm(source)?;
         let PauseAt::Registration {
@@ -32,7 +32,7 @@ impl NativeMountRegistration for Controlled {
         else {
             panic!("expected a registration probe");
         };
-        receipts.send(result).unwrap();
+        receipts.send(result.map(|r| r.revision)).unwrap();
         if *lose_first && !self.tried.swap(true, Ordering::Relaxed) {
             return Err(kernel::meta_store::MetaStoreError::Unavailable(
                 "lost committed reply".into(),
@@ -142,12 +142,11 @@ fn replaced_mount_cannot_reclaim_its_subtree_after_the_new_owner_loses_a_reply()
         .block_on(node.native_sources_at("/shelf"))
         .unwrap()
         .is_empty());
-    assert_eq!(
-        runtime
-            .block_on(node.native_sources_at("/library/books"))
-            .unwrap(),
-        std::collections::BTreeMap::from([(41, selected.get())])
-    );
+    let sources = runtime
+        .block_on(node.native_sources_at("/library/books"))
+        .unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[&41].revision, selected);
     let next = attach(original.path(), None, false);
     assert_eq!(installed.confirmed_revision(), None);
     next.recv_timeout(budget).unwrap().unwrap();
