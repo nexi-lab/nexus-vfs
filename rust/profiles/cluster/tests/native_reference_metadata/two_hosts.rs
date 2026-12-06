@@ -10,7 +10,8 @@
 //! JSON argv array invoking the remote test executable via a stdin/stdout launcher.
 //! Its wrapper must set `NEXUS_TEST_NATIVE_WORKER=1` and forward the test arguments.
 use super::{
-    authorized_reader::assert_read_denied, common, remote_directory, DiskHost, Vfs, BUDGET,
+    authorized_reader::assert_read_denied, common, range_timing, remote_directory, DiskHost, Vfs,
+    BUDGET,
 };
 use kernel::kernel::vfs_proto::ReadRequest;
 use lib::transport_primitives::{
@@ -73,6 +74,7 @@ async fn peer() {
         .join_founder(&join.founder.to_string(), &join.token, true)
         .await;
     std::fs::write(host.disk.join("right-note"), RIGHT_BYTES).unwrap();
+    range_timing::create_files(&host.disk);
     let ready = Peer {
         address: host.address(),
         certificate: node_certificate(&host),
@@ -237,11 +239,16 @@ async fn registered_files_across_hosts() {
     for client in [&mut left, &mut right] {
         assert_read_denied(client, LEFT).await;
     }
-    host.grant_reader(&http, &[ROOT, LEFT, RIGHT]).await;
+    host.grant_reader(
+        &http,
+        &[ROOT, LEFT, RIGHT, range_timing::SMALL, range_timing::LARGE],
+    )
+    .await;
     verify_files(&mut left, &mut right, b"first disk").await;
     std::fs::write(host.disk.join("left-note"), b"fresh disk").unwrap();
     verify_files(&mut left, &mut right, b"fresh disk").await;
     assert!(!host.disk.join("right-note").exists());
+    range_timing::measure(&mut left).await;
     worker.finish();
     let offline = left
         .rpc()
