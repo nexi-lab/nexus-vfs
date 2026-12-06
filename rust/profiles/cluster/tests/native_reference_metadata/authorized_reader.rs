@@ -174,6 +174,21 @@ pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [En
             envelope["code"],
             contracts::RpcErrorCode::PermissionError as i32
         );
+        let read = client
+            .rpc()
+            .read(ReadRequest {
+                path: REPORT.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(read.is_error && read.content.is_empty());
+        let envelope: serde_json::Value = serde_json::from_slice(&read.error_payload).unwrap();
+        assert_eq!(
+            envelope["code"],
+            contracts::RpcErrorCode::PermissionError as i32
+        );
     }
     let http_client = reqwest::Client::builder()
         .no_proxy()

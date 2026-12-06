@@ -201,21 +201,8 @@ fn slice_read_result(
     Ok(result)
 }
 
-/// A file read can finish on the authorized mount or require a live registered disk.
-pub enum PreparedRead {
-    Ready(SysReadResult),
-    Native {
-        zone: String,
-        sources: crate::abc::meta_store::NativeReadSources,
-        post_hook_needed: bool,
-    },
-}
-
-impl From<SysReadResult> for PreparedRead {
-    fn from(read: SysReadResult) -> Self {
-        Self::Ready(read)
-    }
-}
+mod shared_read;
+pub use shared_read::PreparedRead;
 
 type SelectNative<'a, T> = &'a dyn Fn(String, crate::abc::meta_store::NativeReadSources) -> T;
 
@@ -223,7 +210,8 @@ type SelectNative<'a, T> = &'a dyn Fn(String, crate::abc::meta_store::NativeRead
 struct ReadCursor {
     hops: u8,
     timeout_ms: u64,
-    offset: u64,
+    range: contracts::FileRange,
+    batch: bool,
 }
 
 impl ReadCursor {
@@ -263,7 +251,7 @@ impl Kernel {
             let req = &reqs[0];
             return vec![self.read_one(&req.path, ctx, req.timeout_ms, req.range())];
         }
-        self.sys_read_batch_impl(reqs, ctx)
+        self.sys_read_batch_impl(reqs, ctx, None)
     }
 
     pub(super) fn read_one(
@@ -273,34 +261,17 @@ impl Kernel {
         timeout_ms: u64,
         range: contracts::FileRange,
     ) -> Result<SysReadResult, KernelError> {
-        let result = self.sys_read_single(path, ctx, 1, timeout_ms, range.offset)?;
-        finish_read_range(result, range)
-    }
-
-    /// Apply the original caller's content gates and resolve links before selecting a source.
-    pub fn prepare_shared_read(
-        &self,
-        path: &str,
-        ctx: &OperationContext,
-        timeout_ms: u64,
-        range: contracts::FileRange,
-    ) -> Result<PreparedRead, KernelError> {
-        let cursor = ReadCursor {
-            hops: 1,
-            timeout_ms,
-            offset: range.offset,
-        };
-        let native = |zone, sources| PreparedRead::Native {
-            zone,
-            sources,
-            post_hook_needed: self.read_hook_count.load(Ordering::Relaxed) > 0,
-        };
-        match self.read_path(path, ctx, cursor, Some(&native))? {
-            PreparedRead::Ready(result) => {
-                finish_read_range(result, range).map(PreparedRead::Ready)
-            }
-            native => Ok(native),
-        }
+        self.read_path(
+            path,
+            ctx,
+            ReadCursor {
+                hops: 1,
+                timeout_ms,
+                range,
+                batch: false,
+            },
+            None,
+        )
     }
 
     /// Full single-read with auth + hooks + DT_LINK follow.
@@ -318,7 +289,11 @@ impl Kernel {
             ReadCursor {
                 hops: max_link_hops,
                 timeout_ms,
-                offset,
+                range: contracts::FileRange {
+                    offset,
+                    length: None,
+                },
+                batch: false,
             },
             None,
         )
@@ -396,7 +371,8 @@ impl Kernel {
             ReadCursor {
                 hops: 1,
                 timeout_ms: 5000,
-                offset: 0,
+                range: contracts::FileRange::WHOLE,
+                batch: true,
             },
             mount,
             None,
@@ -496,8 +472,17 @@ impl Kernel {
         {
             return self.read_path(target, ctx, cursor.follow(path)?, native);
         }
-        self.read_file_contents(path, ctx, cursor, mount, entry)
-            .map(T::from)
+        if cursor.batch
+            && entry
+                .as_ref()
+                .is_some_and(|row| matches!(row.entry_type, DT_PIPE | DT_STREAM))
+        {
+            return Err(KernelError::IOError(format!(
+                "batch read does not support pipes/streams: {path}"
+            )));
+        }
+        let read = self.read_file_contents(path, ctx, cursor, mount, entry)?;
+        finish_read_range(read, cursor.range).map(T::from)
     }
 
     fn read_file_contents(
@@ -508,9 +493,8 @@ impl Kernel {
         mount: &ReadMount,
         entry: Option<FileMetadata>,
     ) -> Result<SysReadResult, KernelError> {
-        let ReadCursor {
-            timeout_ms, offset, ..
-        } = cursor;
+        let timeout_ms = cursor.timeout_ms;
+        let offset = cursor.range.offset;
         let route = &mount.route;
         let not_found = || KernelError::FileNotFound(path.to_string());
         let entry = match entry {
@@ -3485,14 +3469,14 @@ impl Kernel {
     ///
     /// Called by `sys_read` when `reqs.len() > 1`. Uses
     /// `read_batch_max_aggregate_bytes` from kernel config as the DoS cap.
-    fn sys_read_batch_impl(
+    fn sys_read_batch_impl<T: From<SysReadResult>>(
         &self,
         reqs: &[crate::kernel::ReadRequest],
         ctx: &OperationContext,
-    ) -> Vec<Result<SysReadResult, KernelError>> {
+        native: Option<SelectNative<'_, T>>,
+    ) -> Vec<Result<T, KernelError>> {
         let n = reqs.len();
-        let mut results: Vec<Option<Result<SysReadResult, KernelError>>> =
-            (0..n).map(|_| None).collect();
+        let mut results: Vec<Option<Result<T, KernelError>>> = (0..n).map(|_| None).collect();
         let mut resolved: Vec<Option<ResolvedRead>> = (0..n).map(|_| None).collect();
 
         let mut views = BatchFileViews::default();
@@ -3564,12 +3548,17 @@ impl Kernel {
                             gen: m.gen,
                             entry_type: m.entry_type,
                             stream_next_offset: None,
-                        }));
+                        }
+                        .into()));
                         continue;
                     }
                 }
             }
             resolved[i] = Some(ResolvedRead { mount, entry });
+        }
+
+        if let Some(select) = native {
+            self.prepare_registered_batch_misses(reqs, ctx, &mut resolved, &mut results, select);
         }
 
         // Aggregate-bytes cap from kernel config.
@@ -3769,7 +3758,7 @@ impl Kernel {
             .collect();
 
         for (i, r) in scattered {
-            results[i] = Some(r);
+            results[i] = Some(r.map(T::from));
         }
 
         results.into_iter().map(|o| o.unwrap()).collect()
