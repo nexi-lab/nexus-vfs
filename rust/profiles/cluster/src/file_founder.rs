@@ -1,0 +1,27 @@
+use super::{CommonArgs, Result};
+
+pub(super) async fn run(common: &CommonArgs, zone: &str) -> Result<()> {
+    let identity_dir = common
+        .identity_dir
+        .clone()
+        .unwrap_or_else(nexus_raft::identity::default_identity_dir);
+    let identity = nexus_raft::identity::load(&identity_dir).map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        common.peers.trim().is_empty() && common.token.is_none() && identity.peers.is_empty() && identity.zones.is_empty(),
+        "initializing a new founder requires an identity without existing membership or join configuration"
+    );
+    anyhow::ensure!(
+        common.cluster_init.is_empty() && common.cluster_init_mount.is_empty()
+            && common.cluster_init_subtree.is_empty() && common.mount_drivers.is_empty() && !common.force,
+        "init-file-zone creates one new data zone; specify serving topology when starting the daemon"
+    );
+    let (node_id, publication) =
+        nexus_raft::raft::prepare_file_founder(&common.data_dir, zone).await?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "zone": zone, "node_id": node_id.to_string(), "publication": publication.to_string()
+        })
+    );
+    Ok(())
+}
