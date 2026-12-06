@@ -80,6 +80,8 @@ jobs:
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: |
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views driver_registration:: -- --test-threads=1
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views driver_binding_belongs_to_one_kernel_and_one_live_zone -- --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views replicated_directory_zones_keep_separate_views_after_source_loss_and_restart -- --exact
       - name: "CAS publication: Batch write results and commit notifications on the native filesystem"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test batch_write_outcomes
       - name: "CAS publication: Durable CAS ObjectStore composition"
@@ -133,6 +135,7 @@ jobs:
           git -C "$NEXUS_TEST_NEXUS_SOURCE" fetch --depth=1 https://github.com/nexi-lab/nexus.git "$NEXUS_CONNECTOR_REV"
           git -C "$NEXUS_TEST_NEXUS_SOURCE" checkout --quiet --detach FETCH_HEAD
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata an_unreachable_native_disk_refuses_file_and_directory_lookups -- --ignored --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::a_remote_directory_requires_a_response_from_its_filesystem -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test native_reference_metadata authorized_reader::one_authorized_reader_can_select_between_live_native_sources -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test founder_resume_founds_declared_topology volumes:: -- --ignored
 

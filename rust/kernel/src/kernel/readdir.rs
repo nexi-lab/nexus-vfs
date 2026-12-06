@@ -3,7 +3,7 @@ use super::native_lookup;
 use super::syscall::ReaddirOpts;
 use super::{validate_path_fast, Kernel, KernelError};
 use crate::meta_store::{DT_DIR, DT_MOUNT, DT_REG};
-use crate::vfs_router::{extract_zone_from_canonical, BackendRole};
+use crate::vfs_router::{extract_zone_from_canonical, BackendRole, RouteResult};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Entries = BTreeMap<String, (u8, Option<String>)>;
@@ -95,7 +95,7 @@ impl Kernel {
 
     fn scan_mount_into(
         &self,
-        route: &crate::vfs_router::RouteResult,
+        route: &RouteResult,
         scan_root: &str,
         scan: DirectoryScan,
         seen: &mut Entries,
@@ -131,6 +131,16 @@ impl Kernel {
             }
         };
         let native_route = view.is_none().then_some(route);
+        let remote_zone = native_route.and_then(RouteResult::remote_filesystem_zone);
+        if remote_zone.is_some() && matches!(scan, DirectoryScan::Peer) {
+            record_error(
+                error,
+                KernelError::Federation(format!(
+                    "this member has no filesystem attached at {scan_root}"
+                )),
+            );
+            return BTreeSet::new();
+        }
         let rows = match &view {
             Some(view) => Some(view.list(&global_prefix)),
             None => self.with_metastore_route(route, |ms| ms.list(&global_prefix)),
@@ -262,29 +272,17 @@ impl Kernel {
                     let _ = route.observer.observe(backend, &backend_rel, is_dir);
                 }
             }
-        } else if let Some(entries) = native_route
-            .filter(|_| matches!(scan, DirectoryScan::Client(_)))
-            .and_then(|r| r.via_federation_readdir(self, scan_root))
-        {
-            // Federation peer dispatch: no local backend for this
-            // mount, but the routing entry's `target_zone_id` says the
-            // SSOT lives on a peer.  `via_federation_readdir` returns
-            // `Some(entries)` (possibly empty for a real empty dir on
-            // the peer) when this route is a federation-peer-mount,
-            // `None` otherwise — the `else if let` collapses the
-            // is-peer-mount predicate and the dispatch into a single
-            // step.  Same dispatch helper sys_stat / sys_unlink use:
-            // iterate non-self voters, break on first hit.
-            //
-            // Single-level: the peer probe (`from_peer`) is single-level by
-            // construction, so a recursive readdir descends into a federation
-            // mount only to its own top level here (a recursive peer result
-            // would be mis-rebased one directory level per hop). No
-            // readdir-time peer fan-out otherwise — a backed node's own
-            // metastore is authoritative for its content (on-access seed +
-            // periodic reconcile in `crate::core::metadata_sync`), so its
-            // raft-replicated `metastore.list` already carries every entry it
-            // can route to.
+        } else if let Some(zone) = remote_zone {
+            let entries = match self
+                .distributed_coordinator()
+                .peer_list_dir(self, zone, scan_root)
+            {
+                Ok(entries) => entries,
+                Err(cause) => {
+                    record_error(error, cause);
+                    Vec::new()
+                }
+            };
             for (peer_path, etype) in entries {
                 // Peer returns absolute peer paths; rebase to the
                 // local global namespace by stripping the peer's

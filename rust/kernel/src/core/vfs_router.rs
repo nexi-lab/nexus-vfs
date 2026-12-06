@@ -351,21 +351,12 @@ impl RouteResult {
             .peer_stat(kernel, target, peer_path)
     }
 
-    /// Pure-defer readdir: peer's `NexusVFSService.Readdir` enumerates
-    /// the placeholder mount's children.  Empty Vec is meaningful
-    /// (real empty dir) — distinguish from "not found" by the
-    /// `Some(entries)` / `None` split: `Some(_)` = peer dispatch hit
-    /// (entries may be empty), `None` = not a federation route.
-    #[inline]
-    pub fn via_federation_readdir(
-        &self,
-        kernel: &crate::kernel::Kernel,
-        peer_path: &str,
-    ) -> Option<Vec<(String, u8)>> {
-        let target_zone = self.federation_target_zone()?;
-        kernel
-            .distributed_coordinator()
-            .peer_list_dir(kernel, target_zone, peer_path)
+    /// Zone to consult for directory names owned by a remote filesystem.
+    pub(crate) fn remote_filesystem_zone(&self) -> Option<&str> {
+        match self.backend_role {
+            BackendRole::MountedFilesystem => self.federation_target_zone(),
+            BackendRole::ContentStorage => None,
+        }
     }
 
     /// Pure-defer unlink: peer's `NexusVFSService.Delete` runs the
@@ -1840,19 +1831,6 @@ mod tests {
                 is_dir: false,
             }))
         }
-        fn peer_list_dir(
-            &self,
-            _kernel: &crate::kernel::Kernel,
-            target_zone: &str,
-            peer_path: &str,
-        ) -> Option<Vec<(String, u8)>> {
-            self.record(format!(
-                "peer_list_dir(target={target_zone}, path={peer_path})"
-            ));
-            // Empty Vec is meaningful (real empty dir) — pin that
-            // the Some-vs-None split passes through unchanged.
-            Some(Vec::new())
-        }
         fn peer_delete_file(
             &self,
             _kernel: &crate::kernel::Kernel,
@@ -1988,16 +1966,12 @@ mod tests {
     // pinned in [[federation_cache_e2e_pins]] / sys_read tests.
 
     #[test]
-    fn route_via_federation_readdir_passes_through_empty_vec_as_some() {
-        // Empty Vec on peer side is "directory exists but is empty"
-        // — distinguish from None ("not a federation route, fall
-        // through to local readdir") via the Some/None split.
-        let kernel = crate::kernel::Kernel::new();
-        let _fake = install_recording_coordinator(&kernel);
-        let entries = route_federation_peer()
-            .via_federation_readdir(&kernel, "/d")
-            .expect("peer dispatch returns Some even for empty dirs");
-        assert!(entries.is_empty());
+    fn only_a_remote_filesystem_supplies_directory_names_over_federation() {
+        let mut remote = route_federation_peer();
+        assert_eq!(remote.remote_filesystem_zone(), Some("sharedzone"));
+        remote.backend_role = BackendRole::ContentStorage;
+        assert_eq!(remote.remote_filesystem_zone(), None);
+        assert_eq!(route_non_federation().remote_filesystem_zone(), None);
     }
 
     #[test]

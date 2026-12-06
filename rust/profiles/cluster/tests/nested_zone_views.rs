@@ -601,6 +601,27 @@ fn driver_binding_belongs_to_one_kernel_and_one_live_zone() {
         .unwrap();
     assert!(second.is_federation_peer_mount());
     assert!(host
+        .sys_readdir_peer_dispatch("/old/shelf", "root", true)
+        .unwrap()
+        .is_empty());
+    assert!(
+        host.write("/old/shelf/known", &ctx, b"known", 0)
+            .unwrap()
+            .hit
+    );
+    std::fs::write(disk.path().join("external"), b"external").unwrap();
+    let entries = host
+        .sys_readdir_peer_dispatch("/old/shelf", "root", true)
+        .unwrap();
+    assert!(entries
+        .iter()
+        .any(|(name, _)| name == "/old/shelf/external"));
+    let incomplete = other.sys_readdir_peer_dispatch("/old/shelf", "root", true);
+    assert!(
+        incomplete.is_err(),
+        "a member without this disk served {incomplete:?}"
+    );
+    assert!(host
         .vfs_router_arc()
         .try_route("/old/shelf/book", "root")
         .unwrap()
@@ -818,31 +839,36 @@ fn assert_view(kernel: &Kernel, manager: &ZoneManager, user: &str, other: &str) 
     let mut expected = vec![format!("/agents/{user}"), "/agents/team".into()];
     expected.sort();
     let actual: Vec<_> = kernel
-        .sys_readdir("/agents", "root", false, ReaddirOpts::default())
+        .sys_readdir_checked("/agents", "root", false, ReaddirOpts::default())
+        .unwrap()
         .into_iter()
         .map(|(path, _)| path)
         .collect();
     assert_eq!(actual, expected);
-    let limited = kernel.sys_readdir(
-        "/agents",
-        "root",
-        false,
-        ReaddirOpts {
-            limit: Some(1),
-            ..Default::default()
-        },
-    );
+    let limited = kernel
+        .sys_readdir_checked(
+            "/agents",
+            "root",
+            false,
+            ReaddirOpts {
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     assert_eq!(limited.len(), 1);
     assert_eq!(limited[0].0, expected[0]);
-    let recursive = kernel.sys_readdir(
-        "/agents",
-        "root",
-        false,
-        ReaddirOpts {
-            recursive: true,
-            limit: None,
-        },
-    );
+    let recursive = kernel
+        .sys_readdir_checked(
+            "/agents",
+            "root",
+            false,
+            ReaddirOpts {
+                recursive: true,
+                limit: None,
+            },
+        )
+        .unwrap();
     assert!(recursive
         .iter()
         .any(|(p, _)| p == &format!("/agents/{user}/memory.md")));
