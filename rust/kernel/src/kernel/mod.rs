@@ -990,7 +990,7 @@ impl Kernel {
         self.self_address.read().clone()
     }
 
-    /// Observe external disk entries through the installed mount's own metadata view.
+    /// Register the filesystem at this mount with its owning data zone.
     pub fn arm_metadata_sync(self: &Arc<Kernel>, mount_point: &str, zone_id: &str) {
         let Some(route) = self.vfs_router.route(mount_point, zone_id) else {
             tracing::warn!(
@@ -1001,7 +1001,7 @@ impl Kernel {
             return;
         };
         let route = self.capture_metastore_route(route);
-        crate::core::metadata_sync::arm(self, route, mount_point);
+        crate::core::metadata_sync::arm(route, mount_point);
     }
 
     // ── MetaStore wiring ──────────────────────────────────────────────
@@ -1187,65 +1187,6 @@ impl Kernel {
             link_target: None,
             owner_id: None,
         }
-    }
-
-    /// Publish an already gated observation to the store that supplied its route.
-    fn observe_backend_content_in_store(
-        &self,
-        path: &str,
-        size: u64,
-        backend_object: String,
-        route: &crate::vfs_router::RouteResult,
-        ctx: &OperationContext,
-        store: &dyn crate::meta_store::MetaStore,
-    ) {
-        // Observers receive one FileWrite for a newly created row.
-        let row = self.backend_entry(
-            path,
-            crate::meta_store::DT_REG,
-            &route.zone_id,
-            size,
-            Some(backend_object),
-        );
-        if let Some(crate::meta_store::MetadataInsert::Created) = route.observer.publish(store, row)
-        {
-            self.dispatch_mutation(
-                crate::core::dispatch::FileEventType::FileWrite,
-                path,
-                ctx,
-                |ev| {
-                    ev.size = Some(size);
-                },
-            );
-        }
-    }
-
-    /// Construct the metadata observed on a physical filesystem.
-    pub(crate) fn backend_entry(
-        &self,
-        path: &str,
-        entry_type: u8,
-        zone_id: &str,
-        size: u64,
-        content_id: Option<String>,
-    ) -> crate::meta_store::FileMetadata {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-
-        self.build_metadata(
-            path,
-            zone_id,
-            entry_type,
-            size,
-            content_id,
-            /* gen */ 0,
-            /* version */ 1,
-            /* mime_type */ None,
-            /* created_at_ms */ Some(now_ms),
-            /* modified_at_ms */ Some(now_ms),
-        )
     }
 
     // ── MetaStore proxy methods (for Python RustMetastoreProxy) ────────

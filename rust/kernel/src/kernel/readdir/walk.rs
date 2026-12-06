@@ -209,7 +209,7 @@ impl AuthorizedWalk {
                 ));
             }
             let mut error = None;
-            let scan = DirectoryScan::Client(self.walk.options);
+            let scan = DirectoryScan::Authorized(self.walk.options, &self.ctx);
             self.walk
                 .scan_local(kernel, &path, &route, scan, &mut error);
             if let Some(error) = error {

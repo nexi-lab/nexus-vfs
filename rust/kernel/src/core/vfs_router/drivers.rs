@@ -84,8 +84,8 @@ pub(super) struct DriverStorage {
 }
 
 impl InstalledDriver {
-    fn new(entry: MountEntry, scope: NativeMountScope) -> Self {
-        let observer = super::MountObserver::within(scope);
+    fn new(entry: MountEntry) -> Self {
+        let observer = super::MountObserver::default();
         let storage = Arc::new(DriverStorage {
             observer: observer.reference(),
             backend: entry.backend,
@@ -138,40 +138,6 @@ impl ZoneDrivers {
             })
             .map(|(_, bindings)| bindings)
             .collect()
-    }
-}
-
-/// The keys on this disk that have no intervening durable mount.
-pub(crate) struct NativeMountScope {
-    image: Weak<MountDeclarations>,
-    root: String,
-    local_declaration: bool,
-}
-
-impl NativeMountScope {
-    pub(crate) fn contains(&self, zone: &str, relative: &str) -> bool {
-        let Some(image) = self.image.upgrade() else {
-            return false;
-        };
-        let guard = image.rows.read();
-        let Some(rows) = guard.as_ref() else {
-            return false;
-        };
-        if self.local_declaration && rows.get(&self.root).is_none_or(|decl| decl.zone != zone) {
-            return false;
-        }
-        if !self.local_declaration && rows.contains_key(&self.root) {
-            return false;
-        }
-        let mut key = self.root.trim_end_matches('/').to_owned();
-        for component in relative.split('/').filter(|c| !c.is_empty()) {
-            key.push('/');
-            key.push_str(component);
-            if rows.contains_key(&key) {
-                return false;
-            }
-        }
-        true
     }
 }
 
@@ -230,18 +196,7 @@ impl DriverSite {
         if rows.as_ref().expect("checked image")[&self.key].subtree != subtree {
             return Err(self.changed());
         }
-        let driver = InstalledDriver::new(
-            entry,
-            NativeMountScope {
-                image: Arc::downgrade(target.unwrap_or(&self.image)),
-                root: if target.is_some() {
-                    subtree.to_owned()
-                } else {
-                    self.key.clone()
-                },
-                local_declaration: target.is_none(),
-            },
-        );
+        let driver = InstalledDriver::new(entry);
         let mut zones = namespace.host.declarations.lock();
         zones.retain(|zone| zone.strong_count() > 0);
         let zone = Arc::downgrade(&self.image);

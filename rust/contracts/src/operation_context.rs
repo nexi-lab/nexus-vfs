@@ -75,31 +75,8 @@ pub struct OperationContext {
     /// enforce zone allow-lists without the Python ContextVar hack
     /// (`request_zone_perms_scope`).
     pub zone_perms: Vec<(String, String)>,
-    /// Whether this operation's consumer demands cross-node visibility
-    /// of any content observed or produced during the call.
-    ///
-    /// Two values, two roles:
-    ///
-    /// * **`true`**: the consumer is **federation-visible** — either a
-    ///   `sys_write` caller (explicit Nexus tracking opt-in) or a
-    ///   peer-served call (remote node is asking via `ReadBlob` /
-    ///   federation transport).  Triggers lazy `observe_backend_content`
-    ///   to propose metadata so the path becomes routable across nodes.
-    ///   Disables fan-out (we are already serving a peer — fanning out
-    ///   again would loop).
-    ///
-    /// * **`false`**: the consumer is **local-only** — a local user's
-    ///   `sys_read` against their own backend.  No metadata propose
-    ///   (cheap — zero raft traffic for cold-storage host-fs content).
-    ///   Enables fan-out: on local backend miss in a federated zone,
-    ///   sys_read may fan out to peers to discover the byte host.
-    ///
-    /// **Duality contract** (see `propagates_cross_node()` /
-    /// `fan_out_allowed()` accessors):
-    /// `fan_out_allowed() == !propagates_cross_node()`.
-    /// This is intentional — exactly one of "propose metadata" and
-    /// "fan out to peers" makes sense per operation, and the two
-    /// derived predicates lockstep through this single flag.
+    /// True for a federation-visible operation. Peer-served reads set this
+    /// flag so a local miss cannot start another round of peer requests.
     pub propagates_cross_node: bool,
 }
 
@@ -132,11 +109,7 @@ impl OperationContext {
         }
     }
 
-    /// True when this operation's consumer is federation-visible —
-    /// triggers `observe_backend_content` to propose metadata.
-    ///
-    /// See the field doc on `propagates_cross_node` for the duality
-    /// with `fan_out_allowed()`.
+    /// Whether the operation is already federation-visible.
     #[inline]
     pub fn propagates_cross_node(&self) -> bool {
         self.propagates_cross_node

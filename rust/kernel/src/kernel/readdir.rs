@@ -54,13 +54,14 @@ pub(super) struct PeerRequest<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum DirectoryScan<'a> {
     Client(ReaddirOpts),
+    Authorized(ReaddirOpts, &'a OperationContext),
     Peer(Option<PeerRequest<'a>>),
 }
 
 impl DirectoryScan<'_> {
     fn options(self) -> ReaddirOpts {
         match self {
-            Self::Client(opts) => opts,
+            Self::Client(opts) | Self::Authorized(opts, _) => opts,
             Self::Peer(_) => ReaddirOpts::default(),
         }
     }
@@ -265,58 +266,12 @@ impl Kernel {
             }
         }
 
-        // List external names immediately and seed missing rows on opted-in mounts.
+        // Merge external names from the current filesystem.
         if let Some(backend) = native_route.and_then(|r| r.namespace_backend()) {
-            use native_lookup::DirectoryChildren;
-            let selected = match scan {
-                DirectoryScan::Peer(Some(peer)) => route
-                    .observer
-                    .confirmed_path(&route.backend_path)
-                    .filter(|source| source.relative == peer.relative_path)
-                    .map(|source| (source, peer.native)),
-                _ => None,
-            };
-            let root = selected.as_ref().map(|(source, _)| source.backend_root);
-            let children = native_lookup::children(backend, &route.backend_path, scan_root, root);
-            let (backend_entries, present) = match children {
-                Ok(DirectoryChildren::Present(names)) => (names, Some(true)),
-                Ok(DirectoryChildren::Missing) => (Vec::new(), Some(false)),
-                Ok(DirectoryChildren::Unsupported) => (Vec::new(), None),
-                Err(cause) => {
-                    record_error(error, cause);
-                    (Vec::new(), None)
-                }
-            };
-            if let (Some((source, slot)), Some(present)) = (selected, present) {
-                if route.observer.confirmed_revision() == Some(source.receipt.revision) {
-                    let _ = slot.set(NativeDirectoryObservation {
-                        receipt: source.receipt,
-                        present,
-                    });
-                }
-            }
-            let armed = route.observer.is_armed();
-            for name in backend_entries {
-                let is_dir = name.ends_with('/');
-                let clean = name.trim_end_matches('/');
-                if clean.is_empty() {
-                    continue;
-                }
-                let etype = if is_dir { DT_DIR } else { DT_REG };
-                let child_path = format!("{}/{}", parent_for_join, clean);
-                // Was this child already carried by the metastore pass? If
-                // so it is seeded — skip the seed entirely (no stat/propose).
-                let already_in_metastore = seen.contains_key(&child_path);
-                seen.entry(child_path.clone())
-                    .or_insert((etype, Some(route.zone_id.clone())));
-                if armed && !already_in_metastore {
-                    let backend_rel = if route.backend_path.is_empty() {
-                        clean.to_string()
-                    } else {
-                        format!("{}/{}", route.backend_path.trim_end_matches('/'), clean)
-                    };
-                    let _ = route.observer.observe(backend, &backend_rel, is_dir);
-                }
+            if let Err(cause) =
+                self.scan_native_directory(route, backend, scan_root, scan, &boundaries, seen)
+            {
+                record_error(error, cause);
             }
         } else if let Some(zone) = remote_zone {
             let entries = match self
