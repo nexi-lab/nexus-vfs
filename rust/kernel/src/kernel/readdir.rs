@@ -36,7 +36,7 @@ pub struct NativeDirectoryObservation {
 
 pub struct PeerDirectory {
     pub entries: Vec<(String, u8)>,
-    pub native: Option<NativeDirectoryObservation>,
+    pub native: NativeDirectoryObservation,
 }
 
 #[derive(Clone, Copy)]
@@ -88,7 +88,9 @@ impl Kernel {
         )?;
         Ok(PeerDirectory {
             entries,
-            native: native.into_inner(),
+            native: native.into_inner().ok_or_else(|| KernelError::WouldBlock(
+                format!("no confirmed native directory observation for {path} at the requested export path")
+            ))?,
         })
     }
 

@@ -967,7 +967,7 @@ impl NexusVfsService for VfsServiceImpl {
         let scan = if let Some(relative) = expected {
             self.kernel
                 .peer_directory(&req.path, relative, &ctx)
-                .map(|scan| (scan.entries, scan.native))
+                .map(|scan| (scan.entries, Some(scan.native)))
         } else {
             if let Err(status) = self.authorize_path(&req.path, Permission::Read, &ctx) {
                 return Ok(Response::new(error_readdir(status)));

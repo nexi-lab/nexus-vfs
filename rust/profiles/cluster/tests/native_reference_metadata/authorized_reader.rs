@@ -231,18 +231,21 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
     let mut observed = std::collections::BTreeMap::new();
     for disk in &mut disks {
         std::fs::create_dir(disk.host.disk.join("empty")).unwrap();
+        std::fs::create_dir(disk.host.disk.join("missing")).unwrap();
         std::fs::create_dir(disk.host.disk.join("private")).unwrap();
         let until = Instant::now() + BUDGET;
         let root = loop {
             let root = list(&mut disk.client, DIRECTORY, Some("")).await;
             if root.entries.iter().any(|entry| entry.name == REPORT)
                 && root.entries.iter().any(|entry| entry.name == empty)
+                && root.entries.iter().any(|entry| entry.name == missing)
             {
                 break root;
             }
             assert!(Instant::now() < until, "granted root: {root:?}");
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
+        std::fs::remove_dir(disk.host.disk.join("missing")).unwrap();
         assert!(!root.is_error);
         assert!(!root.entries.iter().any(|entry| entry.name == hidden));
         let root = root.native_directory.expect("registered local source");
@@ -256,9 +259,15 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
             assert_eq!(observation.revision, root.revision);
         }
         let mismatch = list(&mut disk.client, empty, Some("different")).await;
-        assert!(!mismatch.is_error && mismatch.native_directory.is_none());
+        assert!(
+            mismatch.is_error && mismatch.native_directory.is_none() && mismatch.entries.is_empty()
+        );
         let denied = list(&mut disk.client, hidden, Some("private")).await;
         assert!(denied.is_error && denied.native_directory.is_none() && denied.entries.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&denied.error_payload).unwrap()["code"],
+            contracts::RpcErrorCode::PermissionError as i32
+        );
         let ordinary = list(&mut disk.client, DIRECTORY, None).await;
         assert!(!ordinary.is_error && ordinary.native_directory.is_none());
         let parked = disk.host.root.path().join("parked");
@@ -268,6 +277,12 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
             unavailable.is_error && unavailable.native_directory.is_none(),
             "{unavailable:?}"
         );
+        for payload in [&unavailable.error_payload, &mismatch.error_payload] {
+            assert_ne!(
+                serde_json::from_slice::<serde_json::Value>(payload).unwrap()["code"],
+                contracts::RpcErrorCode::FileNotFound as i32
+            );
+        }
         std::fs::rename(parked, &disk.host.disk).unwrap();
         observed.insert(disk.member.get(), root);
     }
@@ -311,7 +326,9 @@ async fn check_authorized_reader(qualify_sources: bool) {
             }
             if !qualify_sources {
                 let reply = list(client, dir, Some("")).await;
-                assert!(!reply.is_error && reply.native_directory.is_none());
+                assert!(
+                    reply.is_error && reply.native_directory.is_none() && reply.entries.is_empty()
+                );
             }
             let stat = client.stat(path, "").await.unwrap();
             assert!(stat.found && !stat.is_error);
