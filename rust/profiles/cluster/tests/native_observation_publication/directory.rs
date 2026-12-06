@@ -27,6 +27,97 @@ fn mount(
         .unwrap();
 }
 
+/// Pause a permitted read at the policy boundary while the operator installs another disk.
+struct ReadPolicy(std::sync::Mutex<Option<super::ReadGate>>);
+
+impl kernel::PermissionProvider for ReadPolicy {
+    fn check(
+        &self,
+        path: &str,
+        route: Option<&kernel::vfs_router::RouteResult>,
+        permission: kernel::Permission,
+        _: &OperationContext,
+    ) -> Result<(), kernel::kernel::KernelError> {
+        if path == "/shelf/report" && matches!(permission, kernel::Permission::Read) {
+            let gate = self.0.lock().unwrap().take();
+            if let Some((entered, resume)) = gate {
+                assert!(route.is_some());
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(15)).unwrap();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn read_keeps_its_granted_mount_for_a_single_request() {
+    assert_read_keeps_mount(false);
+}
+
+#[test]
+fn read_keeps_its_granted_mount_for_each_batch_item() {
+    assert_read_keeps_mount(true);
+}
+
+fn assert_read_keeps_mount(batch: bool) {
+    let kernel = Arc::new(Kernel::new());
+    let operator = OperationContext::new("operator", "root", true, None, true);
+    let reader = OperationContext::new("reader", "root", false, None, false);
+    let old = tempfile::tempdir().unwrap();
+    let new = tempfile::tempdir().unwrap();
+    for (disk, bytes) in [(&old, b"old"), (&new, b"new")] {
+        for name in ["report", "other"] {
+            std::fs::write(disk.path().join(name), bytes).unwrap();
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    mount(&kernel, &operator, "/", root.path(), catalog());
+    mount(&kernel, &operator, "/shelf", old.path(), catalog());
+    let (entered, waiting) = std::sync::mpsc::channel();
+    let (resume, gate) = std::sync::mpsc::channel();
+    kernel.set_permission_provider(Arc::new(Box::new(ReadPolicy(std::sync::Mutex::new(Some(
+        (entered, gate),
+    ))))));
+    let reading = std::thread::spawn({
+        let kernel = Arc::clone(&kernel);
+        move || {
+            let request = |path: &str| kernel::kernel::ReadRequest {
+                path: path.to_owned(),
+                offset: 0,
+                len: None,
+                timeout_ms: 0,
+            };
+            let mut requests = vec![request("/shelf/report")];
+            if batch {
+                requests.push(request("/shelf/other"));
+            }
+            kernel.sys_read(&requests, &reader)
+        }
+    });
+    waiting.recv_timeout(Duration::from_secs(15)).unwrap();
+    mount(&kernel, &operator, "/shelf", new.path(), catalog());
+    resume.send(()).unwrap();
+    let items = reading
+        .join()
+        .unwrap()
+        .into_iter()
+        .map(|item| item.unwrap().data.unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(items[0], b"old", "batch={batch}");
+    if batch {
+        assert_eq!(items[1], b"new");
+    }
+    assert_eq!(
+        kernel
+            .read("/shelf/report", &operator, 0, 0)
+            .unwrap()
+            .data
+            .unwrap(),
+        b"new"
+    );
+}
+
 #[test]
 fn a_directory_scan_observes_names_and_types_on_the_same_mount_during_replacement() {
     let old = tempfile::tempdir().unwrap();
