@@ -208,6 +208,79 @@ async fn read_both_disks(
     }
 }
 
+/// A single batch contains one file from each disk. Responses retain input order.
+#[cfg(feature = "http-api")]
+async fn check_point_observations(
+    client: &mut Vfs,
+    files: [(&str, &[u8]); 2],
+) -> Result<(), String> {
+    use kernel::kernel::vfs_proto::{BatchReadItemRequest, BatchReadRequest, BatchStatRequest};
+    let mut failures = Vec::new();
+    for (path, bytes) in files {
+        let stat = client.stat(path, "").await.map_err(|e| e.to_string())?;
+        if stat.is_error || !stat.found || stat.size != bytes.len() as i64 {
+            failures.push(format!(
+                "Stat {path}: found={}, size={}, error={}",
+                stat.found, stat.size, stat.is_error
+            ));
+        }
+    }
+    let stats = client
+        .rpc()
+        .batch_stat(BatchStatRequest {
+            paths: files.iter().map(|(path, _)| (*path).to_owned()).collect(),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .into_inner()
+        .results;
+    let reads = client
+        .rpc()
+        .batch_read(BatchReadRequest {
+            items: files
+                .iter()
+                .map(|(path, _)| BatchReadItemRequest {
+                    path: (*path).to_owned(),
+                    offset: 1,
+                    length: Some(3),
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .into_inner()
+        .results;
+    if stats.len() != files.len() || reads.len() != files.len() {
+        return Err(format!(
+            "expected two batch items, got {} Stats and {} Reads",
+            stats.len(),
+            reads.len()
+        ));
+    }
+    for ((path, bytes), (stat, read)) in files.into_iter().zip(stats.iter().zip(&reads)) {
+        if !stat.found || stat.path != path || stat.size != bytes.len() as i64 {
+            failures.push(format!(
+                "BatchStat {path}: found={}, path={}, size={}",
+                stat.found, stat.path, stat.size
+            ));
+        }
+        if read.is_error || read.content != bytes[1..4] {
+            failures.push(format!(
+                "BatchRead {path} range 1..4: bytes={:?}, error={}",
+                read.content,
+                String::from_utf8_lossy(&read.error_payload)
+            ));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join(", "))
+    }
+}
+
 /// An agent enters through its ordinary local endpoint on each side. The
 /// two grants and the certificate are identical for direct and remote reads.
 #[cfg(feature = "http-api")]
@@ -254,8 +327,19 @@ async fn an_authorized_agent_reads_both_registered_native_disks_from_either_endp
     .await;
     assert!(!left.host.disk.join("right-note").exists());
     assert!(!right.host.disk.join("left-note").exists());
+    let (left_points, right_points) = tokio::join!(
+        check_point_observations(
+            &mut left.client,
+            [(left_path, left_bytes), (right_path, right_bytes)]
+        ),
+        check_point_observations(
+            &mut right.client,
+            [(right_path, right_bytes), (left_path, left_bytes)]
+        ),
+    );
     super::authorized_reader::verify_registrations([left, right]);
-    observed.expect("bilateral reads with confirmed registrations and direct grants");
+    assert!(observed.is_ok() && left_points.is_ok() && right_points.is_ok(),
+        "bilateral reads with confirmed registrations and direct grants: listing/full reads={observed:?}, left point/range={left_points:?}, right point/range={right_points:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
