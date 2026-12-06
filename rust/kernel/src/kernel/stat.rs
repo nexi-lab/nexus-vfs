@@ -5,7 +5,6 @@ use super::{validate_path_fast, Kernel, KernelError, StatResult};
 use crate::abc::meta_store::{
     FileMetadata, MetaStore, MetaStoreError, StatLookup, DT_DIR, DT_MOUNT, DT_REG, DT_STREAM,
 };
-use crate::abc::object_store::StorageError;
 use crate::vfs_router::RouteResult;
 use std::io;
 
@@ -199,10 +198,10 @@ impl Kernel {
         if let StatLookup::Entry(entry) = lookup {
             return self.stat_from_metadata(path, zone, route, *entry);
         }
-        if let Some(result) = route
-            .namespace_backend()
-            .and_then(|b| b.reference_metadata(&route.backend_path))
-        {
+        let source = route.namespace_backend();
+        let reference = source.and_then(|b| b.reference_metadata(&route.backend_path));
+        let checked_reference = reference.is_some();
+        if let Some(result) = reference {
             if let Some(attrs) = observe_io(result)? {
                 let mut stat = StatResult::from(FileMetadata {
                     path: path.into(),
@@ -216,13 +215,14 @@ impl Kernel {
         if matches!(lookup, StatLookup::Directory) {
             return Ok(Some(directory(path, &route, DT_DIR)));
         }
-        let local = match route
-            .namespace_backend()
-            .map(|b| b.stat(&route.backend_path))
-        {
-            Some(Ok(attrs)) => Some(attrs),
-            Some(Err(StorageError::IOError(e))) => observe_io(Err(e))?,
-            Some(Err(StorageError::NotFound(_) | StorageError::NotSupported(_))) | None => None,
+        let local = if checked_reference {
+            super::native_lookup::missing(source, path)?
+        } else {
+            super::native_lookup::optional(
+                source,
+                path,
+                source.map(|b| b.stat(&route.backend_path)),
+            )?
         };
         let attrs = match local {
             Some(v) => Some(v),
@@ -253,7 +253,7 @@ impl Kernel {
         let reference = reference_file_metadata(&route, &entry, local_origin);
         if let Some(observation) = reference {
             let Some(metadata) = observe_io(observation)? else {
-                return Ok(None);
+                return super::native_lookup::missing(route.namespace_backend(), path);
             };
             let mut stat = StatResult::from(entry);
             stat.lock = self.advisory_lock_info(path, zone_id);

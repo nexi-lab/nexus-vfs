@@ -1,7 +1,7 @@
 //! Verify native file attributes through the signed Nexus local-connector.
 mod common;
 
-use common::{free_port, Daemon, Vfs, LOG_FILTER};
+use common::{free_port_pair, Daemon, Vfs, LOG_FILTER};
 use kernel::kernel::vfs_proto::{nexus_vfs_service_client::NexusVfsServiceClient, StatRequest};
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ impl DiskHost {
         Self {
             root,
             disk,
-            port: free_port(),
+            port: free_port_pair(),
         }
     }
 
@@ -33,6 +33,15 @@ impl DiskHost {
     }
 
     async fn boot_with_peer(&self, founder: Option<&str>) -> Daemon {
+        let mut daemon = self.start(
+            founder,
+            &[("NEXUS_NO_TLS", "true"), ("NEXUS_INSECURE_NO_AUTH", "true")],
+        );
+        daemon.wait_ready(BUDGET).await.unwrap();
+        daemon
+    }
+
+    fn start(&self, founder: Option<&str>, settings: &[(&str, &str)]) -> Daemon {
         let root = self.root.path();
         let data = root.join("data");
         let identity = root.join("identity");
@@ -58,10 +67,9 @@ impl DiskHost {
             ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
             ("NEXUS_ADVERTISE_ADDR", &addr),
             ("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()),
-            ("NEXUS_NO_TLS", "true"),
-            ("NEXUS_INSECURE_NO_AUTH", "true"),
             ("RUST_LOG", LOG_FILTER),
         ];
+        env.extend_from_slice(settings);
         if let Some(peer) = founder {
             env.push(("NEXUS_PEERS", peer));
         } else {
@@ -72,15 +80,17 @@ impl DiskHost {
                 "/shared=library",
             ]);
         }
-        let mut daemon = Daemon::spawn_binary(&binary, &args, &env);
-        daemon.wait_ready(BUDGET).await.unwrap();
-        daemon
+        Daemon::spawn_binary(&binary, &args, &env)
     }
 
     fn endpoint(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
 }
+
+#[cfg(feature = "http-api")]
+#[path = "native_reference_metadata/authorized_reader.rs"]
+mod authorized_reader;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a Nexus checkout or a built local connector"]
@@ -610,7 +620,7 @@ async fn measure_native_catalog_on_an_online_peer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a Nexus checkout or a built local connector"]
-async fn a_missing_disk_refuses_root_and_nested_directory_listings() {
+async fn an_unreachable_native_disk_refuses_file_and_directory_lookups() {
     let origin = DiskHost::new();
     let _daemon = origin.boot().await;
     let mut writer = Vfs::dial_ready(origin.port, BUDGET).await;
@@ -632,6 +642,7 @@ async fn a_missing_disk_refuses_root_and_nested_directory_listings() {
 
     let saved = origin.root.path().join("detached");
     std::fs::rename(&origin.disk, &saved).unwrap();
+    let stat = writer.stat(&authored, "").await.unwrap();
     let missing = writer.readdir_names(dir, "").await;
     let missing_nested = writer.readdir_names(&virtual_dir, "").await;
     std::fs::write(&origin.disk, b"inaccessible directory").unwrap();
@@ -639,6 +650,15 @@ async fn a_missing_disk_refuses_root_and_nested_directory_listings() {
     let unreadable_nested = writer.readdir_names(&virtual_dir, "").await;
     std::fs::remove_file(&origin.disk).unwrap();
     std::fs::rename(saved, &origin.disk).unwrap();
+    assert_eq!(
+        writer.read_file(&authored, "").await.unwrap(),
+        b"through Nexus"
+    );
+    assert!(
+        stat.is_error,
+        "Stat of an acknowledged file while the disk root was absent returned found={} without an error",
+        stat.found
+    );
     assert!(writer
         .readdir_names(dir, "")
         .await
