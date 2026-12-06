@@ -36,6 +36,9 @@ impl PausedStore {
     }
 }
 
+#[path = "native_observation_publication/standalone.rs"]
+mod standalone;
+
 #[path = "native_observation_publication/registration.rs"]
 mod registration;
 
