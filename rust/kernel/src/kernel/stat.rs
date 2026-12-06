@@ -385,7 +385,7 @@ fn namespace_stats(
     store.resolve_stat_misses(paths)
 }
 
-fn one_lookup<T>(mut results: Vec<T>) -> Result<T, KernelError> {
+pub(super) fn one_lookup<T>(mut results: Vec<T>) -> Result<T, KernelError> {
     if results.len() != 1 {
         return Err(incomplete());
     }

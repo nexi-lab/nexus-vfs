@@ -273,7 +273,8 @@ impl Kernel {
         source: NativeSourcePath<'_>,
         ctx: &OperationContext,
     ) -> Result<Option<StatResult>, KernelError> {
-        self.observe_native_file(source, ctx, |backend, path, _| {
+        let (_, route, local) = self.selected_native_route(source, ctx, NativeLookup::File)?;
+        Self::observe_native_file(source, &route, &local, |backend, path, _| {
             let attrs = match backend.reference_metadata(path) {
                 Some(result) => result
                     .map(FileAttributes::Full)
@@ -295,9 +296,14 @@ impl Kernel {
             offset,
             length: Some(u64::from(length)),
         };
-        let observed = self.observe_native_file(source, ctx, |backend, path, caller| {
-            backend.read_content_range(path, caller, range)
-        })?;
+        let (visible, route, local) =
+            self.selected_native_route(source, ctx, NativeLookup::File)?;
+        self.dispatch_read_hook(&visible, &local)?;
+        self.check_unscoped_content_io(&visible, &route)?;
+        let observed =
+            Self::observe_native_file(source, &route, &local, |backend, path, caller| {
+                backend.read_content_range(path, caller, range)
+            })?;
         if let Some(read) = &observed {
             let span = range.within(read.size);
             if read.bytes.len() as u64 != span.end - span.start {
@@ -310,12 +316,11 @@ impl Kernel {
     }
 
     fn observe_native_file<T>(
-        &self,
         source: NativeSourcePath<'_>,
-        ctx: &OperationContext,
+        route: &RouteResult,
+        local: &OperationContext,
         observe: impl FnOnce(&dyn ObjectStore, &str, &OperationContext) -> Result<T, StorageError>,
     ) -> Result<Option<T>, KernelError> {
-        let (_, route, local) = self.selected_native_route(source, ctx, NativeLookup::File)?;
         let selection = route
             .observer
             .confirmed_path(&route.backend_path)
@@ -325,7 +330,7 @@ impl Kernel {
             .namespace_backend()
             .ok_or_else(|| KernelError::WouldBlock("native disk unavailable".into()))?;
         let key = source.key;
-        let result = match observe(backend, &route.backend_path, &local) {
+        let result = match observe(backend, &route.backend_path, local) {
             Ok(value) => Some(value),
             Err(e) if is_missing(&e) => {
                 stat_root(backend, selection.backend_root).map_err(|error| match &error {
