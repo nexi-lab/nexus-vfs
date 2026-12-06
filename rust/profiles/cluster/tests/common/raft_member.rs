@@ -39,6 +39,28 @@ impl Member {
         format!("https://{}", self.address)
     }
 
+    /// Open this member's Raft service with its original disk, Node identity and listener.
+    pub fn open_manager(&self) -> std::sync::Arc<nexus_raft::ZoneManager> {
+        let tls = self.data.join("tls");
+        nexus_raft::ZoneManager::with_node_id(
+            "test-member",
+            self.id,
+            self.data.to_str().unwrap(),
+            vec![],
+            &self.address,
+            Some(nexus_raft::TlsFiles {
+                cert_path: tls.join("node.pem"),
+                key_path: tls.join("node-key.pem"),
+                ca_path: tls.join("ca.pem"),
+                ca_key_path: None,
+                join_token_hash: None,
+            }),
+            Some(self.endpoint()),
+            None,
+        )
+        .unwrap()
+    }
+
     pub async fn start(&self, binary: &str, zone: &str, budget: Duration) -> Daemon {
         self.boot(binary, ("NEXUS_CLUSTER_INIT", zone), budget)
             .await
