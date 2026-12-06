@@ -13,8 +13,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::dispatch::{
-    DeleteHookCtx, FileEventType, HookContext, HookIdentity, Permission, ReadHookCtx,
-    RenameHookCtx, WriteHookCtx,
+    DeleteHookCtx, FileEventType, HookContext, HookIdentity, Permission, RenameHookCtx,
+    WriteHookCtx,
 };
 use crate::lock_manager::{LockManager, LockMode};
 use crate::meta_store::{FileMetadata, DT_DIR, DT_MOUNT, DT_PIPE, DT_REG, DT_STREAM};
@@ -256,11 +256,41 @@ impl Kernel {
             return Err(not_found());
         }
 
-        // 1c. Permission gate (§13) — BEFORE native hooks.
-        self.apply_read_hooks(path, ctx)?;
+        let route = self.read_route(path, ctx);
+        self.apply_read_hooks(path, route.as_ref().ok(), ctx)?;
 
-        // Route → metastore → backend (shared logic)
-        self.sys_read_after_auth(path, ctx, max_link_hops, timeout_ms, offset)
+        // Directory links are namespace aliases, including when the leaf does
+        // not exist yet. Re-enter the gated syscall with the SAME identity so
+        // both the caller's spelling and the target get permission/hooks.
+        if let Some(target) = self.directory_link_target(path, &ctx.zone_id)? {
+            if max_link_hops == 0 {
+                return Err(KernelError::PermissionDenied(format!(
+                    "DT_LINK chain rejected (ELOOP) at {path}"
+                )));
+            }
+            return self.sys_read_single(&target, ctx, max_link_hops - 1, timeout_ms, offset);
+        }
+
+        let route = route?;
+        self.check_unscoped_content_io(path, &route)?;
+        let view = open_read_view(&route)?;
+        self.sys_read_from_route(
+            path,
+            ctx,
+            max_link_hops,
+            timeout_ms,
+            offset,
+            &ReadMount { route, view },
+        )
+    }
+
+    /// Capture the namespace and disk used for both the permission check and I/O.
+    fn read_route(&self, path: &str, ctx: &OperationContext) -> Result<RouteResult, KernelError> {
+        self.vfs_router
+            .try_route(path, &ctx.zone_id)
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
+            .map(|route| self.capture_metastore_route(route))
+            .ok_or_else(|| KernelError::FileNotFound(path.to_owned()))
     }
 
     /// Phase B fan-out read — routing + metastore + backend, no auth/hooks.
@@ -333,51 +363,6 @@ impl Kernel {
         self.stream_manager
             .collect_all_payloads(&address.key())
             .map_err(super::stream_mgr_err)
-    }
-
-    /// Shared read logic: route → metastore → DT_LINK follow → backend.
-    ///
-    /// Must be called after auth/hooks are resolved. DT_LINK targets
-    /// re-enter via `sys_read_single` (forces auth on target).
-    fn sys_read_after_auth(
-        &self,
-        path: &str,
-        ctx: &OperationContext,
-        max_link_hops: u8,
-        timeout_ms: u64,
-        offset: u64,
-    ) -> Result<SysReadResult, KernelError> {
-        let not_found = || KernelError::FileNotFound(path.to_string());
-
-        // Directory links are namespace aliases, including when the leaf does
-        // not exist yet. Re-enter the gated syscall with the SAME identity so
-        // both the caller's spelling and the target get permission/hooks.
-        if let Some(target) = self.directory_link_target(path, &ctx.zone_id)? {
-            if max_link_hops == 0 {
-                return Err(KernelError::PermissionDenied(format!(
-                    "DT_LINK chain rejected (ELOOP) at {path}"
-                )));
-            }
-            return self.sys_read_single(&target, ctx, max_link_hops - 1, timeout_ms, offset);
-        }
-
-        // 2. Route (pure Rust LPM)
-        let route = match self.vfs_router.route(path, &ctx.zone_id) {
-            Some(r) => r,
-            None => return Err(not_found()),
-        };
-        let route = self.capture_metastore_route(route);
-
-        self.check_unscoped_content_io(path, &route)?;
-        let view = open_read_view(&route)?;
-        self.sys_read_from_route(
-            path,
-            ctx,
-            max_link_hops,
-            timeout_ms,
-            offset,
-            &ReadMount { route, view },
-        )
     }
 
     /// Read using one captured metadata/backend pair, including policy checks.
@@ -3413,39 +3398,25 @@ impl Kernel {
                 results[i] = Some(Err(e));
                 continue;
             }
-            // 2. Permission gate
-            if let Err(e) = self.check_permission(&req.path, Permission::Read, ctx) {
-                results[i] = Some(Err(e));
+            let lookup = self.read_route(&req.path, ctx);
+            if let Err(error) = self.check_permission_with_route(
+                &req.path,
+                lookup.as_ref().ok(),
+                Permission::Read,
+                ctx,
+            ) {
+                results[i] = Some(Err(error));
                 continue;
             }
-            // 3. Routing
-            let route = match self.vfs_router.route(&req.path, &ctx.zone_id) {
-                Some(r) => r,
-                None => {
-                    results[i] = Some(Err(KernelError::FileNotFound(req.path.clone())));
+            let route = match lookup {
+                Ok(route) => route,
+                Err(error) => {
+                    results[i] = Some(Err(error));
                     continue;
                 }
             };
-            // Capture the global fallback too: later mount/global changes
-            // cannot pair another store's policy or metadata with this backend.
-            let route = self.capture_metastore_route(route);
-            // Native INTERCEPT PRE hooks (§11 native hooks) — must fire
-            // PER PATH before coalescing so ReBAC permission_hook and
-            // audit hooks see every request's identity, not just the
-            // lead's.
-            let hook_id = HookIdentity {
-                user_id: ctx.user_id.clone(),
-                zone_id: ctx.zone_id.clone(),
-                agent_id: ctx.agent_id.clone().unwrap_or_default(),
-                is_admin: ctx.is_admin,
-            };
-            if let Err(e) = self.dispatch_native_pre(&HookContext::Read(ReadHookCtx {
-                path: req.path.clone(),
-                identity: hook_id,
-                content: None,
-                content_id: None,
-            })) {
-                results[i] = Some(Err(e));
+            if let Err(error) = self.dispatch_read_hook(&req.path, ctx) {
+                results[i] = Some(Err(error));
                 continue;
             }
             if let Err(error) = self.check_unscoped_content_io(&req.path, &route) {

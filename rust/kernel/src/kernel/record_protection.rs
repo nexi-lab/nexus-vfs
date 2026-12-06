@@ -50,7 +50,7 @@ impl Kernel {
             )
             .into());
         }
-        self.apply_read_hooks(path, ctx)?;
+        self.apply_read_hooks(path, None, ctx)?;
         if let Some(target) = self.directory_link_target(path, &ctx.zone_id)? {
             require_link_hop(path, link_hops)?;
             return self.record_control_route_at(&target, ctx, link_hops - 1);
