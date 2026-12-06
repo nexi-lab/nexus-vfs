@@ -47,6 +47,12 @@ pub struct WriteResult {
     pub size: u64,
 }
 
+/// A byte interval and the logical size of its source at read time.
+pub struct ContentRead {
+    pub bytes: Vec<u8>,
+    pub size: u64,
+}
+
 /// Backend-side metadata snapshot for a single path.
 ///
 /// Returned by [`ObjectStore::stat`] so the kernel's `sys_stat` can
@@ -259,6 +265,23 @@ pub trait ObjectStore: Send + Sync {
         ctx: &crate::kernel::OperationContext,
     ) -> Result<Vec<u8>, StorageError>;
 
+    /// Bounded reads must be satisfied by the source without loading the entire object.
+    fn read_content_range(
+        &self,
+        content_id: &str,
+        ctx: &crate::kernel::OperationContext,
+        range: contracts::FileRange,
+    ) -> Result<ContentRead, StorageError> {
+        if range != contracts::FileRange::WHOLE {
+            return Err(StorageError::NotSupported("bounded file read"));
+        }
+        let bytes = self.read_content(content_id, ctx)?;
+        Ok(ContentRead {
+            size: bytes.len() as u64,
+            bytes,
+        })
+    }
+
     /// Delete content by identifier.
     fn delete_content(&self, content_id: &str) -> Result<(), StorageError> {
         let _ = content_id;
@@ -357,7 +380,8 @@ pub trait ObjectStore: Send + Sync {
         None
     }
 
-    /// Whether directory entries backed by path references have live attributes.
+    /// Whether this store supplies live file attributes for path references
+    /// through `reference_metadata` or basic `stat`.
     fn supports_reference_metadata(&self) -> bool {
         self.resolve_physical_path("").is_some()
     }
@@ -366,8 +390,8 @@ pub trait ObjectStore: Send + Sync {
     ///
     /// The default observes the path used by the descriptor cache. Filesystem
     /// drivers can supply the observation through their own mount. Other
-    /// backends return `None` and retain their metastore semantics. `Some(Err(NotFound))` means an externally deleted
-    /// reference, which must not be presented as a live regular file.
+    /// backends return `None`. A failed path lookup establishes absence only
+    /// when the mounted filesystem can still reach its root.
     fn reference_metadata(&self, path: &str) -> Option<io::Result<ReferenceMetadata>> {
         self.resolve_physical_path(path)
             .map(|physical| std::fs::metadata(physical).map(ReferenceMetadata::from))

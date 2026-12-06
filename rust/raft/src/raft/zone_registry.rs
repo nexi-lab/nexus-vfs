@@ -1272,6 +1272,17 @@ impl ZoneRaftRegistry {
             .map(|e| e.peers.read().unwrap().snapshot())
     }
 
+    /// The current dial address of one selected member, if the resident zone can route it.
+    pub fn peer_address(&self, zone_id: &str, member: u64) -> Option<NodeAddress> {
+        self.zones
+            .get(zone_id)?
+            .peers
+            .read()
+            .unwrap()
+            .route(member)
+            .cloned()
+    }
+
     /// Record a peer's advertise address observed on an authenticated
     /// inbound `StepMessage` — the route book's observed layer, held in
     /// memory only. Returns `true` if the route changed.

@@ -13,8 +13,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::dispatch::{
-    DeleteHookCtx, FileEventType, HookContext, HookIdentity, Permission, ReadHookCtx,
-    RenameHookCtx, WriteHookCtx,
+    DeleteHookCtx, FileEventType, HookContext, HookIdentity, Permission, RenameHookCtx,
+    WriteHookCtx,
 };
 use crate::lock_manager::{LockManager, LockMode};
 use crate::meta_store::{FileMetadata, DT_DIR, DT_MOUNT, DT_PIPE, DT_REG, DT_STREAM};
@@ -57,24 +57,6 @@ impl ReadMount {
     }
 }
 
-fn backend_read_or_miss(
-    result: Option<Result<Vec<u8>, crate::abc::object_store::StorageError>>,
-) -> Result<Option<Vec<u8>>, KernelError> {
-    use crate::abc::object_store::StorageError;
-    match result {
-        Some(Ok(content)) => Ok(Some(content)),
-        Some(Err(StorageError::IOError(error))) => match error.kind() {
-            std::io::ErrorKind::NotFound => Ok(None),
-            _ => Err(KernelError::BackendError(format!(
-                "backend read failed: {error}"
-            ))),
-        },
-        // Absent local bytes and backends without a local read operation can
-        // still be served through the existing federation route.
-        None | Some(Err(StorageError::NotFound(_) | StorageError::NotSupported(_))) => Ok(None),
-    }
-}
-
 /// Only materialized path references use live filesystem attributes. A
 /// metadata-only regular entry, stream, pipe, or link keeps its VFS meaning.
 pub(super) fn has_local_content_origin(entry: &FileMetadata, local_address: Option<&str>) -> bool {
@@ -83,22 +65,6 @@ pub(super) fn has_local_content_origin(entry: &FileMetadata, local_address: Opti
         .as_deref()
         .filter(|writer| !writer.is_empty())
         .is_none_or(|writer| Some(writer) == local_address)
-}
-
-pub(super) fn reference_file_metadata(
-    route: &crate::vfs_router::RouteResult,
-    entry: &FileMetadata,
-    local_origin: bool,
-) -> Option<std::io::Result<crate::abc::object_store::ReferenceMetadata>> {
-    if entry.entry_type != DT_REG
-        || entry.content_id.as_deref() != Some(route.backend_path.as_str())
-        || !local_origin
-    {
-        return None;
-    }
-    route
-        .namespace_backend()?
-        .reference_metadata(&route.backend_path)
 }
 
 fn materialize_reference_directory(
@@ -290,11 +256,42 @@ impl Kernel {
             return Err(not_found());
         }
 
-        // 1c. Permission gate (§13) — BEFORE native hooks.
-        self.apply_read_hooks(path, ctx)?;
+        let route = self.read_route(path, ctx);
+        self.check_permission_with_route(path, route.as_ref().ok(), Permission::Read, ctx)?;
+        self.dispatch_read_hook(path, ctx)?;
 
-        // Route → metastore → backend (shared logic)
-        self.sys_read_after_auth(path, ctx, max_link_hops, timeout_ms, offset)
+        // Directory links are namespace aliases, including when the leaf does
+        // not exist yet. Re-enter the gated syscall with the SAME identity so
+        // both the caller's spelling and the target get permission/hooks.
+        if let Some(target) = self.directory_link_target(path, &ctx.zone_id)? {
+            if max_link_hops == 0 {
+                return Err(KernelError::PermissionDenied(format!(
+                    "DT_LINK chain rejected (ELOOP) at {path}"
+                )));
+            }
+            return self.sys_read_single(&target, ctx, max_link_hops - 1, timeout_ms, offset);
+        }
+
+        let route = route?;
+        self.check_unscoped_content_io(path, &route)?;
+        let view = open_read_view(&route)?;
+        self.sys_read_from_route(
+            path,
+            ctx,
+            max_link_hops,
+            timeout_ms,
+            offset,
+            &ReadMount { route, view },
+        )
+    }
+
+    /// Capture the namespace and disk used for both the permission check and I/O.
+    fn read_route(&self, path: &str, ctx: &OperationContext) -> Result<RouteResult, KernelError> {
+        self.vfs_router
+            .try_route(path, &ctx.zone_id)
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
+            .map(|route| self.capture_metastore_route(route))
+            .ok_or_else(|| KernelError::FileNotFound(path.to_owned()))
     }
 
     /// Phase B fan-out read — routing + metastore + backend, no auth/hooks.
@@ -369,51 +366,6 @@ impl Kernel {
             .map_err(super::stream_mgr_err)
     }
 
-    /// Shared read logic: route → metastore → DT_LINK follow → backend.
-    ///
-    /// Must be called after auth/hooks are resolved. DT_LINK targets
-    /// re-enter via `sys_read_single` (forces auth on target).
-    fn sys_read_after_auth(
-        &self,
-        path: &str,
-        ctx: &OperationContext,
-        max_link_hops: u8,
-        timeout_ms: u64,
-        offset: u64,
-    ) -> Result<SysReadResult, KernelError> {
-        let not_found = || KernelError::FileNotFound(path.to_string());
-
-        // Directory links are namespace aliases, including when the leaf does
-        // not exist yet. Re-enter the gated syscall with the SAME identity so
-        // both the caller's spelling and the target get permission/hooks.
-        if let Some(target) = self.directory_link_target(path, &ctx.zone_id)? {
-            if max_link_hops == 0 {
-                return Err(KernelError::PermissionDenied(format!(
-                    "DT_LINK chain rejected (ELOOP) at {path}"
-                )));
-            }
-            return self.sys_read_single(&target, ctx, max_link_hops - 1, timeout_ms, offset);
-        }
-
-        // 2. Route (pure Rust LPM)
-        let route = match self.vfs_router.route(path, &ctx.zone_id) {
-            Some(r) => r,
-            None => return Err(not_found()),
-        };
-        let route = self.capture_metastore_route(route);
-
-        self.check_unscoped_content_io(path, &route)?;
-        let view = open_read_view(&route)?;
-        self.sys_read_from_route(
-            path,
-            ctx,
-            max_link_hops,
-            timeout_ms,
-            offset,
-            &ReadMount { route, view },
-        )
-    }
-
     /// Read using one captured metadata/backend pair, including policy checks.
     fn sys_read_from_route(
         &self,
@@ -444,7 +396,9 @@ impl Kernel {
                 if route.is_cas || mount.view.is_some() {
                     return Err(not_found());
                 }
-                if let Some(data) = backend_read_or_miss(
+                if let Some(data) = super::native_lookup::optional(
+                    route.namespace_backend(),
+                    path,
                     route
                         .namespace_backend()
                         .map(|b| b.read_content(&route.backend_path, ctx)),
@@ -643,7 +597,12 @@ impl Kernel {
         self.lock_manager.do_release(lock_handle);
 
         // 7. Return result
-        match backend_read_or_miss(content)? {
+        let source = if mount.view.is_none() {
+            route.namespace_backend()
+        } else {
+            None
+        };
+        match super::native_lookup::optional(source, path, content)? {
             Some(data) => Ok(SysReadResult {
                 data: Some(data),
                 post_hook_needed: self.read_hook_count.load(Ordering::Relaxed) > 0,
@@ -2703,7 +2662,9 @@ impl Kernel {
             }
         };
 
-        let content = backend_read_or_miss(
+        let content = super::native_lookup::optional(
+            src_route.namespace_backend(),
+            &src_meta.path,
             src_route
                 .backend
                 .as_ref()
@@ -3438,39 +3399,25 @@ impl Kernel {
                 results[i] = Some(Err(e));
                 continue;
             }
-            // 2. Permission gate
-            if let Err(e) = self.check_permission(&req.path, Permission::Read, ctx) {
-                results[i] = Some(Err(e));
+            let lookup = self.read_route(&req.path, ctx);
+            if let Err(error) = self.check_permission_with_route(
+                &req.path,
+                lookup.as_ref().ok(),
+                Permission::Read,
+                ctx,
+            ) {
+                results[i] = Some(Err(error));
                 continue;
             }
-            // 3. Routing
-            let route = match self.vfs_router.route(&req.path, &ctx.zone_id) {
-                Some(r) => r,
-                None => {
-                    results[i] = Some(Err(KernelError::FileNotFound(req.path.clone())));
+            let route = match lookup {
+                Ok(route) => route,
+                Err(error) => {
+                    results[i] = Some(Err(error));
                     continue;
                 }
             };
-            // Capture the global fallback too: later mount/global changes
-            // cannot pair another store's policy or metadata with this backend.
-            let route = self.capture_metastore_route(route);
-            // Native INTERCEPT PRE hooks (§11 native hooks) — must fire
-            // PER PATH before coalescing so ReBAC permission_hook and
-            // audit hooks see every request's identity, not just the
-            // lead's.
-            let hook_id = HookIdentity {
-                user_id: ctx.user_id.clone(),
-                zone_id: ctx.zone_id.clone(),
-                agent_id: ctx.agent_id.clone().unwrap_or_default(),
-                is_admin: ctx.is_admin,
-            };
-            if let Err(e) = self.dispatch_native_pre(&HookContext::Read(ReadHookCtx {
-                path: req.path.clone(),
-                identity: hook_id,
-                content: None,
-                content_id: None,
-            })) {
-                results[i] = Some(Err(e));
+            if let Err(error) = self.dispatch_read_hook(&req.path, ctx) {
+                results[i] = Some(Err(error));
                 continue;
             }
             if let Err(error) = self.check_unscoped_content_io(&req.path, &route) {
@@ -3732,7 +3679,7 @@ impl Kernel {
         zone_id: &str,
         is_admin: bool,
     ) -> Result<Vec<(String, u8)>, KernelError> {
-        self.try_directory_entries(parent_path, zone_id, is_admin, DirectoryScan::Peer)
+        self.try_directory_entries(parent_path, zone_id, is_admin, DirectoryScan::Peer(None))
     }
 
     pub fn sys_readdir(
@@ -3785,20 +3732,19 @@ impl Kernel {
             DirectoryScan::Client(opts),
         )?;
         if entries.is_empty() {
-            // Empty enumeration is ambiguous — resolve existence via the one
-            // authority. Only reached on an empty result, so the common
-            // non-empty listing keeps its exact cost.
-            match self.try_stat(parent_path, zone_id)? {
-                None => return Err(KernelError::FileNotFound(parent_path.to_string())),
-                Some(s) if !s.is_directory => {
-                    return Err(KernelError::InvalidPath(format!(
-                        "not a directory: {parent_path}"
-                    )))
-                }
-                Some(_) => {}
-            }
+            self.check_empty_directory(parent_path, zone_id)?;
         }
         Ok(entries)
+    }
+
+    pub(super) fn check_empty_directory(&self, path: &str, zone: &str) -> Result<(), KernelError> {
+        match self.try_stat(path, zone)? {
+            None => Err(KernelError::FileNotFound(path.to_owned())),
+            Some(s) if !s.is_directory => {
+                Err(KernelError::InvalidPath(format!("not a directory: {path}")))
+            }
+            Some(_) => Ok(()),
+        }
     }
 
     /// Paginated readdir: returns a page of children with cursor-based

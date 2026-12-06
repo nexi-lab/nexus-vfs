@@ -106,7 +106,13 @@ impl Kernel {
         } else {
             return Ok(None);
         };
-        let Ok(bytes) = backend.read_content(object, ctx) else {
+        let Some(bytes) = super::native_lookup::optional(
+            route.namespace_backend(),
+            path,
+            Some(backend.read_content(object, ctx)),
+        )
+        .map_err(|error| error.to_string())?
+        else {
             return Ok(None);
         };
         if row.is_none() && ctx.propagates_cross_node() {

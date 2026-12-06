@@ -57,6 +57,15 @@ service NexusVFSService {
   // Typed directory listing — metastore + backend merge, procfs intercepts.
   rpc Readdir(ReaddirRequest) returns (ReaddirResponse);
 
+  // A data-zone Node relays an authenticated agent's one-level native lookup.
+  // The recipient validates the caller and the selected disk for this lookup.
+  rpc ObserveNativeDirectory(NativeSourceRequest) returns (ReaddirResponse);
+  // Point lookup on one specified disk. A successful reply confirms the requested
+  // installation and revision. found=false requires a reachable source root.
+  rpc StatNativeFile(NativeSourceRequest) returns (StatResponse);
+  // Read one finite byte interval from the selected live disk in one operation.
+  rpc ReadNativeFile(NativeFileReadRequest) returns (NativeFileReadResponse);
+
   // Vectored stat — single redb txn on the optimized KernelConvenience
   // override. Per-path not-found is in-band (`found = false`).
   rpc BatchStat(BatchStatRequest) returns (BatchStatResponse);
@@ -429,6 +438,32 @@ message ReaddirRequest {
   // path-sorted, so a limit takes the lexicographically-first N
   // deterministically. Maps to `ReaddirOpts::limit`.
   uint32 limit = 6;
+
+  // In a peer lookup, request a disk observation for this exact suffix of the
+  // selected export. An explicitly empty suffix selects its root. Older servers
+  // omit the observation. New servers return an error when the disk cannot
+  // confirm the requested path. Callers must require a matching receipt.
+  optional string native_relative_path = 7;
+}
+
+message NativeSourceRequest {
+  string zone = 1;
+  string zone_path = 2;
+  bytes installation = 3;
+  uint64 revision = 4;
+  string relative_path = 5;
+  bytes agent_certificate_der = 6;
+}
+
+message NativeFileReadRequest {
+  NativeSourceRequest source = 1;
+  uint64 offset = 2;
+  uint32 length = 3;
+}
+
+message NativeFileReadResponse {
+  bytes content = 1;
+  uint64 file_size = 2; // Observed on the open file for this read.
 }
 
 message ReaddirEntry {
@@ -436,10 +471,22 @@ message ReaddirEntry {
   uint32 entry_type = 2;     // DT_* code (u8 widened)
 }
 
+// The local disk observed by a one-level peer listing. Receivers must compare
+// the installation and revision with the selected export for the authenticated
+// member. The serving disk matched the request's relative path. Entries in the
+// response also include authorized names from VFS metadata. The observation
+// describes the directory itself. It does not identify the origin of each entry.
+message NativeDirectoryObservation {
+  bytes installation = 1;  // 16-byte ID of the committed attachment
+  uint64 revision = 2;
+  bool present = 3;  // false only after the live disk confirmed a missing child
+}
+
 message ReaddirResponse {
   repeated ReaddirEntry entries = 1;
   bool is_error = 2;
-  bytes error_payload = 3;   // JSON error dict — auth failures only
+  bytes error_payload = 3;
+  NativeDirectoryObservation native_directory = 4;  // absent if no registered disk was observed
 }
 
 // --- Vectored stat (replaces the `stat_batch` Call) ---

@@ -1,11 +1,11 @@
 //! Metadata observation for point and grouped Stat calls.
 use super::file_mount::{open_read_view, BatchFileViews};
-use super::syscall_impl::{has_local_content_origin, reference_file_metadata};
+use super::native_lookup::{file_attributes, FileAttributes};
+use super::syscall_impl::has_local_content_origin;
 use super::{validate_path_fast, Kernel, KernelError, StatResult};
 use crate::abc::meta_store::{
-    FileMetadata, MetaStore, MetaStoreError, StatLookup, DT_DIR, DT_MOUNT, DT_REG, DT_STREAM,
+    FileMetadata, MetaStore, MetaStoreError, StatLookup, DT_DIR, DT_MOUNT, DT_STREAM,
 };
-use crate::abc::object_store::StorageError;
 use crate::vfs_router::RouteResult;
 use std::io;
 
@@ -21,20 +21,6 @@ fn observe_io<T>(observation: io::Result<T>) -> Result<Option<T>, KernelError> {
 }
 fn store_error(e: MetaStoreError) -> KernelError {
     KernelError::from_metastore(&e, e.to_string())
-}
-
-fn apply_reference_metadata(
-    stat: &mut StatResult,
-    metadata: crate::abc::object_store::ReferenceMetadata,
-) {
-    stat.size = metadata.size;
-    stat.mode = metadata.mode;
-    stat.is_directory = metadata.is_dir;
-    stat.entry_type = if metadata.is_dir { DT_DIR } else { DT_REG };
-    if metadata.is_dir {
-        stat.mime_type = "inode/directory".to_string();
-    }
-    stat.modified_at_ms = metadata.modified_at_ms;
 }
 
 impl Kernel {
@@ -169,7 +155,7 @@ impl Kernel {
         view: &dyn crate::abc::object_store::FileReadView,
     ) -> Result<Option<StatResult>, KernelError> {
         if let Some(entry) = view.metadata(path).map_err(store_error)? {
-            return self.stat_from_metadata(path, zone, route, entry);
+            return Ok(Some(self.stored_stat(path, zone, &route, entry)));
         }
         let has_children = view.is_implicit_directory(path).map_err(store_error)?;
         Ok(has_children.then(|| directory(path, &route, DT_DIR)))
@@ -199,45 +185,34 @@ impl Kernel {
         if let StatLookup::Entry(entry) = lookup {
             return self.stat_from_metadata(path, zone, route, *entry);
         }
-        if let Some(result) = route
-            .namespace_backend()
-            .and_then(|b| b.reference_metadata(&route.backend_path))
-        {
+        let source = route.namespace_backend();
+        let reference = source.and_then(|b| b.reference_metadata(&route.backend_path));
+        let checked_reference = reference.is_some();
+        if let Some(result) = reference {
             if let Some(attrs) = observe_io(result)? {
-                let mut stat = StatResult::from(FileMetadata {
-                    path: path.into(),
-                    zone_id: Some(route.zone_id.clone()),
-                    ..Default::default()
-                });
-                apply_reference_metadata(&mut stat, attrs);
-                return Ok(Some(stat));
+                return Ok(Some(
+                    FileAttributes::Full(attrs).into_stat(path, &route.zone_id),
+                ));
             }
         }
         if matches!(lookup, StatLookup::Directory) {
             return Ok(Some(directory(path, &route, DT_DIR)));
         }
-        let local = match route
-            .namespace_backend()
-            .map(|b| b.stat(&route.backend_path))
-        {
-            Some(Ok(attrs)) => Some(attrs),
-            Some(Err(StorageError::IOError(e))) => observe_io(Err(e))?,
-            Some(Err(StorageError::NotFound(_) | StorageError::NotSupported(_))) | None => None,
+        let local = if checked_reference {
+            super::native_lookup::missing(source, path)?
+        } else {
+            super::native_lookup::optional(
+                source,
+                path,
+                source.map(|b| b.stat(&route.backend_path)),
+            )?
         };
         let attrs = match local {
             Some(v) => Some(v),
             None if fan_out => route.via_federation_stat(self, path)?,
             None => None,
         };
-        Ok(attrs.map(|attrs| {
-            StatResult::from(FileMetadata {
-                path: path.into(),
-                zone_id: Some(route.zone_id),
-                size: if attrs.is_dir { 4096 } else { attrs.size },
-                entry_type: if attrs.is_dir { DT_DIR } else { DT_REG },
-                ..Default::default()
-            })
-        }))
+        Ok(attrs.map(|attrs| FileAttributes::Basic(attrs).into_stat(path, &route.zone_id)))
     }
     /// Resolve live stat fields from an already-read inode for point and batch reads.
     fn stat_from_metadata(
@@ -250,14 +225,17 @@ impl Kernel {
         // A replicated inode can name another node's bytes. That node's
         // durable metadata remains authoritative over this node's filesystem.
         let local_origin = has_local_content_origin(&entry, self.self_address.read().as_deref());
-        let reference = reference_file_metadata(&route, &entry, local_origin);
-        if let Some(observation) = reference {
-            let Some(metadata) = observe_io(observation)? else {
+        if let Some(observation) =
+            file_attributes(&route, &route.backend_path, &entry, local_origin)
+        {
+            let Some(attrs) =
+                super::native_lookup::optional(route.namespace_backend(), path, Some(observation))?
+            else {
                 return Ok(None);
             };
             let mut stat = StatResult::from(entry);
             stat.lock = self.advisory_lock_info(path, zone_id);
-            apply_reference_metadata(&mut stat, metadata);
+            attrs.apply(&mut stat);
             return Ok(Some(stat));
         }
         // Virtual directory inodes may exist without a native directory. When
@@ -273,18 +251,29 @@ impl Kernel {
             {
                 let mut stat = StatResult::from(entry);
                 stat.lock = self.advisory_lock_info(path, zone_id);
-                apply_reference_metadata(&mut stat, metadata);
+                FileAttributes::Full(metadata).apply(&mut stat);
                 return Ok(Some(stat));
             }
         }
 
+        Ok(Some(self.stored_stat(path, zone_id, &route, entry)))
+    }
+
+    /// Project the selected inode without consulting another filesystem.
+    fn stored_stat(
+        &self,
+        path: &str,
+        zone_id: &str,
+        route: &RouteResult,
+        entry: FileMetadata,
+    ) -> StatResult {
         let mut stat = StatResult::from(entry);
         if stat.path != path {
             stat.path = path.to_owned();
         }
         stat.lock = self.advisory_lock_info(path, zone_id);
         if stat.entry_type == DT_STREAM {
-            let key = super::StreamAddress::from_route(path, zone_id, Some(&route)).key();
+            let key = super::StreamAddress::from_route(path, zone_id, Some(route)).key();
             if let Some(tail) = self.stream_manager.tail(&key) {
                 stat.size = tail as u64;
             }
@@ -293,7 +282,7 @@ impl Kernel {
                 .last_append_ms(&key)
                 .or(stat.modified_at_ms);
         }
-        Ok(Some(stat))
+        stat
     }
 }
 

@@ -47,7 +47,7 @@ pub struct FederationClient {
     // The host owns shutdown. Peer pools may outlive a registry/service field
     // during teardown and must never become a runtime's final async owner.
     runtime: tokio::runtime::Handle,
-    channels: PeerChannels,
+    pub(crate) channels: PeerChannels,
     timeout: Duration,
 }
 
@@ -270,19 +270,10 @@ impl FederationClient {
             path: path.to_string(),
             auth_token: String::new(),
             zone_id: String::new(),
-            // Loop-guard: this call IS the fan-out.  Peer's
-            // `Readdir` handler routes to
-            // `sys_readdir_peer_dispatch` so it runs only its local
-            // metastore + backend scan — no re-dispatch.  Keeps
-            // 3+ node topologies from ping-ponging when every hop
-            // misses locally.
+            // The receiver enumerates one level locally. The caller merges the
+            // result at its mount and owns recursive traversal.
             from_peer: true,
-            // Federation fan-out is single-level: the caller
-            // (`via_federation_readdir`) merges one directory level per hop
-            // and rebases peer paths. Cross-mount recursive descent is a
-            // separate axis (see `ReaddirOpts` scope note) — not this probe.
-            recursive: false,
-            limit: 0,
+            ..Default::default()
         });
         request.set_timeout(self.timeout);
         let resp = client

@@ -49,6 +49,14 @@ impl Kernel {
         ctx: &OperationContext,
     ) -> Result<(), KernelError> {
         self.check_permission(path, Permission::Read, ctx)?;
+        self.dispatch_read_hook(path, ctx)
+    }
+
+    pub(super) fn dispatch_read_hook(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+    ) -> Result<(), KernelError> {
         self.dispatch_native_pre(&HookContext::Read(ReadHookCtx {
             path: path.to_string(),
             identity: HookIdentity::from(ctx),
@@ -206,6 +214,16 @@ impl Kernel {
         permission: Permission,
         ctx: &OperationContext,
     ) -> Result<(), KernelError> {
+        self.check_metadata_permission_at(path, None, permission, ctx)
+    }
+
+    pub(super) fn check_metadata_permission_at(
+        &self,
+        path: &str,
+        route: Option<&RouteResult>,
+        permission: Permission,
+        ctx: &OperationContext,
+    ) -> Result<(), KernelError> {
         validate_path_fast(path)?;
         if !ctx.is_admin && !ctx.is_system && (path == "/__sys__" || path.starts_with("/__sys__/"))
         {
@@ -213,7 +231,7 @@ impl Kernel {
                 "system metadata requires an administrator".into(),
             ));
         }
-        self.check_permission(path, permission, ctx)
+        self.check_permission_with_route(path, route, permission, ctx)
     }
 
     /// Variant of [`Self::check_permission`] that passes a

@@ -73,6 +73,7 @@ use lib::rt::block_on_via as bridge_block_on;
 use prost::Message;
 
 mod cache;
+mod native;
 mod views;
 pub(crate) use views::resident_storage;
 mod conditional;
@@ -684,6 +685,21 @@ pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Result<Vec<u8>, Meta
 }
 
 impl MetaStore for ZoneMetaStore {
+    fn native_read_sources(
+        &self,
+        path: &str,
+        lookup: kernel::abc::meta_store::NativeLookup,
+    ) -> Result<Option<kernel::abc::meta_store::NativeReadSources>, MetaStoreError> {
+        native::read_sources(self, path, lookup)
+    }
+
+    fn native_mount_registration(
+        self: Arc<Self>,
+        path: &str,
+    ) -> Option<Box<dyn kernel::abc::meta_store::NativeMountRegistration>> {
+        Some(Box::new(native::Registration::new(self, path)))
+    }
+
     fn as_guarded_records(&self) -> Option<&dyn kernel::meta_store::GuardedRecords> {
         self.conditional_metadata().map(|_| self as _)
     }

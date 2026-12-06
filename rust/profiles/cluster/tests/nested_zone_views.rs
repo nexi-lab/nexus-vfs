@@ -601,6 +601,27 @@ fn driver_binding_belongs_to_one_kernel_and_one_live_zone() {
         .unwrap();
     assert!(second.is_federation_peer_mount());
     assert!(host
+        .sys_readdir_peer_dispatch("/old/shelf", "root", true)
+        .unwrap()
+        .is_empty());
+    assert!(
+        host.write("/old/shelf/known", &ctx, b"known", 0)
+            .unwrap()
+            .hit
+    );
+    std::fs::write(disk.path().join("external"), b"external").unwrap();
+    let entries = host
+        .sys_readdir_peer_dispatch("/old/shelf", "root", true)
+        .unwrap();
+    assert!(entries
+        .iter()
+        .any(|(name, _)| name == "/old/shelf/external"));
+    let incomplete = other.sys_readdir_peer_dispatch("/old/shelf", "root", true);
+    assert!(
+        incomplete.is_err(),
+        "a member without this disk served {incomplete:?}"
+    );
+    assert!(host
         .vfs_router_arc()
         .try_route("/old/shelf/book", "root")
         .unwrap()
@@ -818,31 +839,36 @@ fn assert_view(kernel: &Kernel, manager: &ZoneManager, user: &str, other: &str) 
     let mut expected = vec![format!("/agents/{user}"), "/agents/team".into()];
     expected.sort();
     let actual: Vec<_> = kernel
-        .sys_readdir("/agents", "root", false, ReaddirOpts::default())
+        .sys_readdir_checked("/agents", "root", false, ReaddirOpts::default())
+        .unwrap()
         .into_iter()
         .map(|(path, _)| path)
         .collect();
     assert_eq!(actual, expected);
-    let limited = kernel.sys_readdir(
-        "/agents",
-        "root",
-        false,
-        ReaddirOpts {
-            limit: Some(1),
-            ..Default::default()
-        },
-    );
+    let limited = kernel
+        .sys_readdir_checked(
+            "/agents",
+            "root",
+            false,
+            ReaddirOpts {
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     assert_eq!(limited.len(), 1);
     assert_eq!(limited[0].0, expected[0]);
-    let recursive = kernel.sys_readdir(
-        "/agents",
-        "root",
-        false,
-        ReaddirOpts {
-            recursive: true,
-            limit: None,
-        },
-    );
+    let recursive = kernel
+        .sys_readdir_checked(
+            "/agents",
+            "root",
+            false,
+            ReaddirOpts {
+                recursive: true,
+                limit: None,
+            },
+        )
+        .unwrap();
     assert!(recursive
         .iter()
         .any(|(p, _)| p == &format!("/agents/{user}/memory.md")));
@@ -1179,13 +1205,19 @@ fn public_discovery_can_exclude_private_zones_but_subtree_mounts_cannot_filter_r
 }
 
 #[test]
-fn native_metadata_observation_follows_the_driver_after_an_alias_is_removed() {
+fn native_disk_and_registered_source_follow_the_driver_after_an_alias_is_removed() {
     use backends::storage::path_local::PathLocalBackend;
     use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+
     let dir = tempfile::tempdir().unwrap();
     let (manager, kernel) = mounted_library(dir.path());
     let disk = tempfile::tempdir().unwrap();
-    let backend = Arc::new(PathLocalBackend::new(disk.path(), false).unwrap());
+    let node = manager.get_zone("library").unwrap().consensus_node();
+    let runtime = manager.runtime_handle();
+    assert!(matches!(
+        runtime.block_on(node.enable_file_format()).unwrap(),
+        nexus_raft::raft::CommandResult::Success
+    ));
     let ctx = kernel::kernel::OperationContext::new("librarian", "root", true, None, true);
     let parent = kernel.vfs_router_arc().route("/old", "root").unwrap();
     kernel
@@ -1193,46 +1225,151 @@ fn native_metadata_observation_follows_the_driver_after_an_alias_is_removed() {
             "/old/shelf",
             MountOptions::new(&ctx, "path-local")
                 .with_zone("library")
-                .with_backend(backend)
+                .with_backend(Arc::new(PathLocalBackend::new(disk.path(), false).unwrap()))
                 .with_metastore(parent.metastore.unwrap()),
         )
         .unwrap();
     std::fs::write(disk.path().join("inventory"), b"initial").unwrap();
     kernel.arm_metadata_sync("/old/shelf", "library");
-    let books = store(&manager, "library");
-    let initial = books
-        .get("/shelf/inventory")
-        .unwrap()
-        .expect("initial disk enumeration");
-    assert_eq!(initial.size, 7);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let revision = loop {
+        if let Some(revision) = kernel
+            .vfs_router_arc()
+            .route("/old/shelf", "root")
+            .unwrap()
+            .observer
+            .confirmed_revision()
+        {
+            break revision;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "initial native installation was not confirmed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let sources = || runtime.block_on(node.native_sources_at("/shelf")).unwrap();
+    let expected = sources();
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[&node.id()].revision, revision);
+    let receipt = |path: &str| kernel.peer_directory(path, "empty", &ctx).unwrap().native;
+    std::fs::create_dir(disk.path().join("empty")).unwrap();
+    let initial = receipt("/old/shelf/empty");
+    assert_eq!(initial.receipt, expected[&node.id()]);
+    assert!(initial.present);
+    let read = |path| kernel.read(path, &ctx, 0, 0).unwrap().data.unwrap();
+    assert_eq!(read("/old/shelf/inventory"), b"initial");
     manager.mount("root", "/current", "library", true).unwrap();
     manager.unmount("root", "/old").unwrap();
     std::fs::write(disk.path().join("yearbook"), b"after unmount").unwrap();
-    let listed = kernel.readdir("/current/shelf", "root", true);
-    assert!(listed.iter().any(|(path, _)| path.ends_with("/yearbook")));
-    let root = store(&manager, "root");
-    assert_eq!(books.get("/shelf/yearbook").unwrap().unwrap().size, 13);
-    std::fs::write(disk.path().join("periodical"), b"on disk").unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-    loop {
-        if let Some(row) = books.get("/shelf/periodical").unwrap() {
-            assert_eq!(row.size, 7);
-            assert_eq!(row.content_id.as_deref(), Some("periodical"));
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "periodic scan missed the new file"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    for name in ["inventory", "yearbook", "periodical"] {
-        assert!(root.get(&format!("/old/shelf/{name}")).unwrap().is_none());
-        assert!(root
-            .get(&format!("/current/shelf/{name}"))
+    let listed = kernel
+        .sys_readdir_checked("/current/shelf", "root", true, ReaddirOpts::default())
+        .unwrap();
+    assert!(listed
+        .iter()
+        .any(|(path, _)| path == "/current/shelf/yearbook"));
+    assert_eq!(
+        kernel
+            .try_stat("/current/shelf/yearbook", "root")
             .unwrap()
-            .is_none());
+            .unwrap()
+            .size,
+        13
+    );
+    assert_eq!(read("/current/shelf/yearbook"), b"after unmount");
+    std::fs::write(disk.path().join("periodical"), b"on disk").unwrap();
+    assert_eq!(read("/current/shelf/periodical"), b"on disk");
+    std::fs::remove_file(disk.path().join("inventory")).unwrap();
+    assert!(kernel
+        .try_stat("/current/shelf/inventory", "root")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        kernel
+            .vfs_router_arc()
+            .route("/current/shelf", "root")
+            .unwrap()
+            .observer
+            .confirmed_revision(),
+        Some(revision)
+    );
+    assert_eq!(sources(), expected);
+    let alias = receipt("/current/shelf/empty");
+    assert_eq!(alias.receipt, initial.receipt);
+    assert!(alias.present);
+    let books = store(&manager, "library");
+    let root = store(&manager, "root");
+    for name in ["inventory", "yearbook", "periodical"] {
+        assert!(books.get(&format!("/shelf/{name}")).unwrap().is_none());
+        for alias in ["old", "current"] {
+            assert!(root
+                .get(&format!("/{alias}/shelf/{name}"))
+                .unwrap()
+                .is_none());
+        }
     }
+    manager.shutdown();
+}
+
+#[test]
+#[ignore = "measures local and zone-addressed access to externally changed files"]
+fn measure_native_catalog_through_serving_calls() {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::KernelConvenience;
+    use kernel::kernel::OperationContext;
+
+    let state = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(state.path());
+    let disk = tempfile::tempdir().unwrap();
+    let native = disk.path().join("ledger");
+    let mount = "/old/shelf";
+    let path = "/old/shelf/ledger";
+    let key = "/shelf/ledger";
+    let ctx = OperationContext::new("librarian", "root", true, None, true);
+    kernel
+        .attach_backend(
+            mount,
+            &ctx,
+            "library",
+            "path-local",
+            Arc::new(PathLocalBackend::new(disk.path(), false).unwrap()),
+        )
+        .unwrap();
+    kernel.arm_metadata_sync(mount, "library");
+    let catalog = store(&manager, "library");
+    for payload in [b"first".as_slice(), b"a longer external replacement"] {
+        std::fs::write(&native, payload).unwrap();
+        let entries = kernel
+            .sys_readdir_checked(mount, "root", true, ReaddirOpts::default())
+            .unwrap();
+        assert!(entries.iter().any(|(name, _)| name == path));
+        assert_eq!(
+            kernel.try_stat(path, "root").unwrap().unwrap().size,
+            payload.len() as u64
+        );
+        assert_eq!(
+            kernel.read(path, &ctx, 0, 0).unwrap().data.as_deref(),
+            Some(payload)
+        );
+        assert_eq!(
+            kernel.read_local_zone_content("library", key).unwrap(),
+            payload
+        );
+        let catalog_size = catalog.get(key).unwrap().map(|entry| entry.size);
+        println!(
+            "NATIVE_SERVING_CALLS disk_bytes={} catalog_size={catalog_size:?}",
+            payload.len()
+        );
+    }
+    std::fs::remove_file(native).unwrap();
+    let listed = kernel
+        .sys_readdir_checked(mount, "root", true, ReaddirOpts::default())
+        .unwrap();
+    let deleted_listed = listed.iter().any(|(name, _)| name == path);
+    let deleted_stat = kernel.try_stat(path, "root").unwrap().is_some();
+    let deleted_peer_read = kernel.read_local_zone_content("library", key).is_ok();
+    println!("NATIVE_SERVING_CALLS after_delete listed={deleted_listed} stat={deleted_stat} peer_read={deleted_peer_read}");
+    assert!(!deleted_listed && !deleted_stat && !deleted_peer_read);
     manager.shutdown();
 }
 

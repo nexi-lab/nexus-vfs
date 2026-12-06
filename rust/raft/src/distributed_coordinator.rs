@@ -2106,17 +2106,20 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
         kernel: &Kernel,
         target_zone: &str,
         peer_path: &str,
-    ) -> Option<Vec<(String, u8)>> {
-        // Empty Vec is meaningful for readdir ("dir exists but
-        // empty") — distinguish from not-found by ALWAYS returning
-        // `Some(entries)` on transport success.
-        self.dispatch_to_peers::<Vec<(String, u8)>, _>(
+    ) -> Result<Vec<(String, u8)>, kernel::kernel::KernelError> {
+        self.try_dispatch_to_peers(
             kernel,
             "list_dir",
             target_zone,
             peer_path,
             |client, addr| client.list_dir(addr, peer_path).map(Some),
         )
+        .map_err(kernel::kernel::KernelError::Federation)?
+        .ok_or_else(|| {
+            kernel::kernel::KernelError::Federation(format!(
+                "no member supplied a directory listing for {peer_path} in {target_zone}"
+            ))
+        })
     }
 
     fn peer_delete_file(&self, kernel: &Kernel, target_zone: &str, peer_path: &str) -> bool {

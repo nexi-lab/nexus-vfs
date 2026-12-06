@@ -25,6 +25,7 @@ use crate::runtime_scope::{RuntimeScope, RUNTIME_DELEGATION_METADATA_KEY};
 use tokio::sync::oneshot;
 use tonic::{transport::Server, Request, Response, Status};
 
+pub use crate::grpc_native::{PeerMountSlot, PeerMounts};
 use crate::TlsConfig;
 pub use contracts::RpcErrorCode;
 use kernel::hal::object_store_provider::{get_provider, ObjectStoreProviderArgs};
@@ -45,6 +46,9 @@ use kernel::kernel::vfs_proto::{
     StreamWriteRequest, StreamWriteResponse, UnlockRequest, UnlockResponse, WatchRequest,
     WatchResponse, WriteGuardedRequest, WriteIfVersionRequest, WriteIfVersionResponse,
     WriteRequest, WriteResponse,
+};
+use kernel::kernel::vfs_proto::{
+    NativeFileReadRequest, NativeFileReadResponse, NativeSourceRequest,
 };
 use kernel::kernel::{Kernel, KernelError, OperationContext};
 use kernel::Permission;
@@ -108,10 +112,11 @@ pub type ForeignCaVerifierSlot =
 
 #[derive(Clone)]
 pub(crate) struct VfsServiceImpl {
-    max_message_bytes: usize,
+    pub(crate) peer_mounts: PeerMountSlot,
+    pub(crate) max_message_bytes: usize,
     pub(crate) kernel: Arc<Kernel>,
     pub(crate) auth: Arc<dyn AuthProvider>,
-    runtime_scope: Option<Arc<RuntimeScope>>,
+    pub(crate) runtime_scope: Option<Arc<RuntimeScope>>,
     /// Late-bound verifier (see [`ForeignCaVerifierSlot`]). Filled ⇒ `authenticate`
     /// classifies the peer cert against it so a registered foreign CA's agent
     /// resolves qualified (`{trust_domain}/agent/{name}`) rather than a bare local
@@ -883,32 +888,7 @@ impl NexusVfsService for VfsServiceImpl {
                 }));
             }
         };
-        match stat {
-            Some(s) => Ok(Response::new(StatResponse {
-                found: true,
-                path: s.path,
-                size: s.size as i64,
-                content_id: s.content_id.unwrap_or_default(),
-                mime_type: s.mime_type,
-                is_directory: s.is_directory,
-                entry_type: s.entry_type as i32,
-                mode: s.mode,
-                version: s.version,
-                gen: s.gen,
-                zone_id: s.zone_id.unwrap_or_default(),
-                created_at_ms: s.created_at_ms,
-                modified_at_ms: s.modified_at_ms,
-                last_writer_address: s.last_writer_address.unwrap_or_default(),
-                link_target: s.link_target.unwrap_or_default(),
-                owner_id: s.owner_id.unwrap_or_default(),
-                is_error: false,
-                error_payload: Vec::new(),
-            })),
-            None => Ok(Response::new(StatResponse {
-                found: false,
-                ..Default::default()
-            })),
-        }
+        Ok(Response::new(stat_response(stat)))
     }
 
     async fn inspect_target(
@@ -946,38 +926,116 @@ impl NexusVfsService for VfsServiceImpl {
         ))
     }
 
+    async fn observe_native_directory(
+        &self,
+        req: Request<NativeSourceRequest>,
+    ) -> Result<Response<ReaddirResponse>, Status> {
+        self.observe_agent_source(req, Kernel::selected_native_directory)
+            .await
+            .map(|result| Response::new(crate::grpc_native::directory_response(result)))
+    }
+
+    async fn read_native_file(
+        &self,
+        req: Request<NativeFileReadRequest>,
+    ) -> Result<Response<NativeFileReadResponse>, Status> {
+        let (metadata, extensions, read) = req.into_parts();
+        let source = read
+            .source
+            .ok_or_else(|| Status::invalid_argument("native source is required"))?;
+        if read.length as usize > self.max_message_bytes {
+            return Err(Status::resource_exhausted(
+                "file range exceeds the transport limit",
+            ));
+        }
+        let req = Request::from_parts(metadata, extensions, source);
+        let read = self
+            .observe_agent_source(req, move |kernel, source, ctx| {
+                kernel.read_selected_native_file(source, ctx, read.offset, read.length)
+            })
+            .await?
+            .ok_or_else(|| Status::not_found("file is absent on the selected disk"))?;
+        let response = NativeFileReadResponse {
+            content: read.bytes,
+            file_size: read.size,
+        };
+        if prost::Message::encoded_len(&response) > self.max_message_bytes {
+            return Err(Status::resource_exhausted(
+                "file response exceeds the transport limit",
+            ));
+        }
+        Ok(Response::new(response))
+    }
+
+    async fn stat_native_file(
+        &self,
+        req: Request<NativeSourceRequest>,
+    ) -> Result<Response<StatResponse>, Status> {
+        self.observe_agent_source(req, Kernel::stat_selected_native_file)
+            .await
+            .map(|stat| Response::new(stat_response(stat)))
+    }
+
     async fn readdir(
         &self,
         req: Request<ReaddirRequest>,
     ) -> Result<Response<ReaddirResponse>, Status> {
-        let (mut ctx, req) = match self.authenticate(req).await {
-            Ok(v) => v,
+        let mut ctx = match self.request_context(&req).await {
+            Ok(ctx) => ctx,
             Err(s) => return Ok(Response::new(error_readdir(s))),
         };
-        if !req.zone_id.is_empty() {
-            ctx.zone_id = req.zone_id;
+        if !req.get_ref().zone_id.is_empty() {
+            ctx.zone_id.clone_from(&req.get_ref().zone_id);
         }
-        if let Err(status) = self.authorize_path(&req.path, Permission::Read, &ctx) {
-            return Ok(Response::new(error_readdir(status)));
+        if !req.get_ref().from_peer
+            && req.get_ref().native_relative_path.is_none()
+            && self.peer_mounts.get().is_some()
+        {
+            let listing = self
+                .shared_native_directory(&req, &ctx)
+                .await
+                .unwrap_or_else(|error| ReaddirResponse {
+                    is_error: true,
+                    error_payload: encode_kernel_error(&error),
+                    ..Default::default()
+                });
+            return Ok(Response::new(listing));
         }
+        let req = req.into_inner();
         let zone_id = ctx.zone_id.as_str();
-        let scan = if req.from_peer {
-            // A peer probes this node's local namespace one level at a time.
+        let expected = req.native_relative_path.as_deref();
+        if expected.is_some() && !req.from_peer {
+            return Ok(Response::new(error_readdir(Status::invalid_argument(
+                "native directory observation requires a peer listing",
+            ))));
+        }
+        let scan = if let Some(relative) = expected {
             self.kernel
-                .sys_readdir_peer_dispatch(&req.path, zone_id, ctx.is_admin)
+                .peer_directory(&req.path, relative, &ctx)
+                .map(|scan| (scan.entries, Some(scan.native)))
         } else {
-            let opts = kernel::kernel::syscall::ReaddirOpts {
-                recursive: req.recursive,
-                // Apply the cap after authorization so hidden names cannot fill a page.
-                limit: None,
-            };
-            self.kernel
-                .sys_readdir_checked(&req.path, zone_id, ctx.is_admin, opts)
+            if let Err(status) = self.authorize_path(&req.path, Permission::Read, &ctx) {
+                return Ok(Response::new(error_readdir(status)));
+            }
+            if req.from_peer {
+                self.kernel
+                    .sys_readdir_peer_dispatch(&req.path, zone_id, ctx.is_admin)
+            } else {
+                let opts = kernel::kernel::syscall::ReaddirOpts {
+                    recursive: req.recursive,
+                    // Apply the cap after authorization so hidden names cannot fill a page.
+                    limit: None,
+                };
+                self.kernel
+                    .sys_readdir_checked(&req.path, zone_id, ctx.is_admin, opts)
+            }
+            .map(|entries| (entries, None))
         };
-        let entries = match scan {
+        let (entries, native) = match scan {
             Ok(entries) => entries,
             Err(err) => {
                 return Ok(Response::new(ReaddirResponse {
+                    native_directory: None,
                     entries: Vec::new(),
                     is_error: true,
                     error_payload: encode_kernel_error(&err),
@@ -986,10 +1044,12 @@ impl NexusVfsService for VfsServiceImpl {
         };
         let mut mapped = Vec::new();
         for (name, dt) in entries {
-            match self.authorize_path(&name, Permission::Read, &ctx) {
-                Ok(()) => {}
-                Err(status) if status.code() == tonic::Code::PermissionDenied => continue,
-                Err(status) => return Ok(Response::new(error_readdir(status))),
+            if expected.is_none() {
+                match self.authorize_path(&name, Permission::Read, &ctx) {
+                    Ok(()) => {}
+                    Err(status) if status.code() == tonic::Code::PermissionDenied => continue,
+                    Err(status) => return Ok(Response::new(error_readdir(status))),
+                }
             }
             mapped.push(ReaddirEntry {
                 name,
@@ -1000,6 +1060,13 @@ impl NexusVfsService for VfsServiceImpl {
             }
         }
         Ok(Response::new(ReaddirResponse {
+            native_directory: native.map(|dir| {
+                kernel::kernel::vfs_proto::NativeDirectoryObservation {
+                    installation: dir.receipt.installation.to_vec(),
+                    revision: dir.receipt.revision.get(),
+                    present: dir.present,
+                }
+            }),
             entries: mapped,
             is_error: false,
             error_payload: Vec::new(),
@@ -1809,18 +1876,37 @@ pub fn build_vfs_routes(
     max_message_bytes: usize,
     server_version: &str,
 ) -> tonic::service::Routes {
-    vfs_routes(
-        build_vfs_service(
-            kernel,
-            auth,
-            foreign_ca_verifier,
-            ready,
-            server_version,
-            max_message_bytes,
-            None,
-        ),
+    build_cluster_vfs_routes(
+        kernel,
+        auth,
+        foreign_ca_verifier,
+        ready,
         max_message_bytes,
+        server_version,
     )
+    .0
+}
+
+/// Build a VFS endpoint whose native mounts can use the live cluster transport at boot.
+pub fn build_cluster_vfs_routes(
+    kernel: Arc<Kernel>,
+    auth: Arc<dyn AuthProvider>,
+    foreign_ca_verifier: ForeignCaVerifierSlot,
+    ready: Arc<DataPlaneReady>,
+    max_message_bytes: usize,
+    server_version: &str,
+) -> (tonic::service::Routes, PeerMountSlot) {
+    let service = build_vfs_service(
+        kernel,
+        auth,
+        foreign_ca_verifier,
+        ready,
+        server_version,
+        max_message_bytes,
+        None,
+    );
+    let mounts = service.peer_mounts.clone();
+    (vfs_routes(service, max_message_bytes), mounts)
 }
 
 /// Build the same typed VFS surface with confinement to one user runtime.
@@ -1887,6 +1973,7 @@ pub(crate) fn build_vfs_service(
 ) -> VfsServiceImpl {
     VfsServiceImpl {
         max_message_bytes,
+        peer_mounts: Default::default(),
         kernel,
         auth,
         runtime_scope,
@@ -1906,6 +1993,35 @@ fn vfs_routes<T: NexusVfsService>(svc: T, max_message_bytes: usize) -> tonic::se
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
+
+fn stat_response(stat: Option<kernel::kernel::StatResult>) -> StatResponse {
+    match stat {
+        Some(s) => StatResponse {
+            found: true,
+            path: s.path,
+            size: s.size as i64,
+            content_id: s.content_id.unwrap_or_default(),
+            mime_type: s.mime_type,
+            is_directory: s.is_directory,
+            entry_type: s.entry_type as i32,
+            mode: s.mode,
+            version: s.version,
+            gen: s.gen,
+            zone_id: s.zone_id.unwrap_or_default(),
+            created_at_ms: s.created_at_ms,
+            modified_at_ms: s.modified_at_ms,
+            last_writer_address: s.last_writer_address.unwrap_or_default(),
+            link_target: s.link_target.unwrap_or_default(),
+            owner_id: s.owner_id.unwrap_or_default(),
+            is_error: false,
+            error_payload: Vec::new(),
+        },
+        None => StatResponse {
+            found: false,
+            ..Default::default()
+        },
+    }
+}
 
 pub(crate) fn stat_status(error: KernelError) -> Status {
     match error {
@@ -2025,6 +2141,7 @@ fn error_mkdir(status: Status) -> MkdirResponse {
 
 fn error_readdir(status: Status) -> ReaddirResponse {
     ReaddirResponse {
+        native_directory: None,
         entries: Vec::new(),
         is_error: true,
         error_payload: encode_rpc_error(status_to_code(&status), status.message()),
@@ -2339,6 +2456,27 @@ pub(crate) mod tests {
 
     #[tonic::async_trait]
     impl NexusVfsService for HubStub {
+        async fn read_native_file(
+            &self,
+            _: Request<NativeFileReadRequest>,
+        ) -> Result<Response<NativeFileReadResponse>, Status> {
+            Err(Status::unimplemented("test hub has no native mounts"))
+        }
+
+        async fn stat_native_file(
+            &self,
+            _: Request<NativeSourceRequest>,
+        ) -> Result<Response<StatResponse>, Status> {
+            Err(Status::unimplemented("test hub has no native mounts"))
+        }
+
+        async fn observe_native_directory(
+            &self,
+            _: Request<NativeSourceRequest>,
+        ) -> Result<Response<ReaddirResponse>, Status> {
+            Err(Status::unimplemented("test hub has no native mounts"))
+        }
+
         async fn read_guarded(
             &self,
             _: Request<ReadGuardedRequest>,

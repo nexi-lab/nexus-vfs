@@ -193,6 +193,10 @@ impl NativeMountLifetime {
         }
     }
 
+    pub fn is_retired(&self) -> bool {
+        *self.retired.read()
+    }
+
     pub(crate) fn retire(&self) {
         *self.retired.write() = true;
     }
@@ -201,6 +205,44 @@ impl NativeMountLifetime {
         let retired = self.retired.read();
         (!*retired).then_some(retired)
     }
+}
+
+/// Identity of an attached native filesystem returned by its committed selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeMountReceipt {
+    pub installation: [u8; 16],
+    pub revision: std::num::NonZeroU64,
+}
+
+/// The namespace may merge native directory entries. A native file lookup also
+/// needs proof that neither a stored entry nor an implicit directory owns the key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeLookup {
+    Directory,
+    File,
+}
+
+/// Installations registered at one native root in the same committed view.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeSources {
+    pub root: String,
+    pub members: std::collections::BTreeMap<u64, NativeMountReceipt>,
+}
+
+/// A visible lookup projected into its data zone by the mount that owns the mapping.
+pub struct NativeReadSources {
+    pub local_member: u64,
+    pub zone_path: String,
+    pub selected: NativeSources,
+}
+
+/// One installation's conditional registration, retried with the same identity.
+pub trait NativeMountRegistration: Send + Sync {
+    /// Return the committed selection, or None while source selection is unavailable.
+    fn confirm(
+        &self,
+        source: &NativeMountLifetime,
+    ) -> Result<Option<NativeMountReceipt>, MetaStoreError>;
 }
 
 /// Result of a `put_if_version` optimistic-concurrency check.
@@ -286,6 +328,23 @@ pub trait MetaStore: Send + Sync {
 
     /// Put metadata at a path (insert or update).
     fn put(&self, path: &str, metadata: FileMetadata) -> Result<(), MetaStoreError>;
+
+    /// Resolve one visible path through this mount to the data zone's native installations.
+    fn native_read_sources(
+        &self,
+        _path: &str,
+        _lookup: NativeLookup,
+    ) -> Result<Option<NativeReadSources>, MetaStoreError> {
+        Ok(None)
+    }
+
+    /// Distributed stores register the installed root with its owning zone.
+    fn native_mount_registration(
+        self: std::sync::Arc<Self>,
+        _path: &str,
+    ) -> Option<Box<dyn NativeMountRegistration>> {
+        None
+    }
 
     /// Publish a discovery from its captured source only while it is admitted
     /// and the row is absent. Return the existing type if the row is occupied.

@@ -49,6 +49,7 @@ pub mod grpc;
 mod grpc_conditional_content;
 #[cfg(test)]
 mod grpc_metadata_access_tests;
+mod grpc_native;
 #[cfg(test)]
 mod grpc_native_permissions_tests;
 mod grpc_path_access;

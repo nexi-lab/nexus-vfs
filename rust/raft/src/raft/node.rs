@@ -574,12 +574,36 @@ impl ZoneConsensus<super::FullStateMachine> {
     pub(crate) async fn confirmed_file_view(
         &self,
     ) -> Result<Option<super::file_versions::FileView>> {
-        tokio::time::timeout(
-            REPLICA_READ_BUDGET,
-            self.read_linearizable(|state| state.selected_file_view()),
-        )
-        .await
-        .map_err(|_| RaftError::ReadBarrierTimeout)??
+        self.confirmed_file_read(|state| state.selected_file_view())
+            .await
+    }
+
+    /// Read the selected installation for every member at this exact canonical data-zone root.
+    pub async fn native_sources_at(
+        &self,
+        root: &str,
+    ) -> Result<BTreeMap<u64, kernel::abc::meta_store::NativeMountReceipt>> {
+        self.confirmed_file_read(|state| state.applied_native_sources(root))
+            .await
+    }
+
+    pub(crate) async fn native_sources_covering(
+        &self,
+        path: &str,
+        lookup: kernel::abc::meta_store::NativeLookup,
+    ) -> Result<Option<kernel::abc::meta_store::NativeSources>> {
+        let zone = self.forward_ctx.as_ref().map(|ctx| ctx.zone_id.as_str());
+        self.confirmed_file_read(|state| state.native_sources_covering(zone, path, lookup))
+            .await
+    }
+
+    async fn confirmed_file_read<R>(
+        &self,
+        read: impl FnOnce(&super::FullStateMachine) -> Result<R>,
+    ) -> Result<R> {
+        tokio::time::timeout(REPLICA_READ_BUDGET, self.read_linearizable(read))
+            .await
+            .map_err(|_| RaftError::ReadBarrierTimeout)??
     }
 }
 
@@ -1071,7 +1095,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// Replication membership mirrored from the same authoritative tracker.
     /// This point read keeps network ingress independent of the actor channel.
     #[cfg(all(feature = "grpc", has_protos))]
-    pub(crate) fn is_replication_member(&self, node_id: u64) -> bool {
+    pub fn is_replication_member(&self, node_id: u64) -> bool {
         !self.msg_tx.is_closed()
             && self
                 .cached_membership
