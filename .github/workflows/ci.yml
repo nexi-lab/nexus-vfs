@@ -137,7 +137,7 @@ jobs:
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata an_unreachable_native_disk_refuses_file_and_directory_lookups -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::a_remote_directory_requires_a_response_from_its_filesystem -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::a_configured_disk_has_a_committed_installation_before_and_after_restart -- --ignored --exact
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test native_reference_metadata authorized_reader::one_authorized_reader_can_select_between_live_native_sources -- --ignored --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test native_reference_metadata authorized_reader:: -- --ignored --test-threads=1
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test founder_resume_founds_declared_topology volumes:: -- --ignored
       - name: Peer-shared native directories expose both exporters
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}

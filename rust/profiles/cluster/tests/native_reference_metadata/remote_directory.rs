@@ -209,36 +209,7 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
             "opening a disk cannot activate a reader format"
         );
     }
-    let member = u64::from_be_bytes(
-        std::fs::read(data.join(".node_id"))
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    );
-    let directory = data.clone();
-    tokio::task::spawn_blocking(move || {
-        let manager = nexus_raft::ZoneManager::with_node_id(
-            "export-test",
-            member,
-            directory.to_str().unwrap(),
-            vec![],
-            "127.0.0.1:0",
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let group = manager.get_zone("library").unwrap();
-        assert!(group.wait_for_leader(BUDGET));
-        let result = manager
-            .runtime_handle()
-            .block_on(group.consensus_node().enable_file_format())
-            .unwrap();
-        assert!(matches!(result, nexus_raft::raft::CommandResult::Success));
-        manager.shutdown();
-    })
-    .await
-    .unwrap();
+    let member = host.enable_founder_file_format(None).await;
     let root = "/agents/files";
     let path = format!("{root}/control");
     let original = b"ordinary mounted write";

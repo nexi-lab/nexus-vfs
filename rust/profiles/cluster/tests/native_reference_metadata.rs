@@ -28,6 +28,44 @@ impl DiskHost {
         }
     }
 
+    /// Qualify the sole voter on its original disk before adding peers.
+    async fn enable_founder_file_format(
+        &self,
+        tls: Option<nexus_raft::zone_manager::TlsFiles>,
+    ) -> u64 {
+        let data = self.root.path().join("data");
+        let member = u64::from_be_bytes(
+            std::fs::read(data.join(".node_id"))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let manager = nexus_raft::ZoneManager::with_node_id(
+                "export-test",
+                member,
+                data.to_str().unwrap(),
+                vec![],
+                "127.0.0.1:0",
+                tls,
+                None,
+                None,
+            )
+            .unwrap();
+            let group = manager.get_zone("library").unwrap();
+            assert!(group.wait_for_leader(BUDGET));
+            let result = manager
+                .runtime_handle()
+                .block_on(group.consensus_node().enable_file_format())
+                .unwrap();
+            assert!(matches!(result, nexus_raft::raft::CommandResult::Success));
+            manager.shutdown();
+        })
+        .await
+        .unwrap();
+        member
+    }
+
     async fn boot(&self) -> Daemon {
         self.boot_with_peer(None).await
     }
