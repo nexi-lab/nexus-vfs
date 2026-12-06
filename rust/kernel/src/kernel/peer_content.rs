@@ -115,18 +115,6 @@ impl Kernel {
         else {
             return Ok(None);
         };
-        if row.is_none() && ctx.propagates_cross_node() {
-            if let Some(store) = store {
-                self.observe_backend_content_in_store(
-                    path,
-                    bytes.len() as u64,
-                    object.to_owned(),
-                    &route,
-                    ctx,
-                    store,
-                );
-            }
-        }
         Ok(Some(bytes))
     }
 
@@ -222,21 +210,8 @@ impl Kernel {
                     .flatten()
             })
             .ok_or(UNAVAILABLE)?;
-        let bytes = backend
+        backend
             .read_content(&object, &ctx)
-            .map_err(|_| UNAVAILABLE)?;
-        if segment.is_none() && metadata.is_none() {
-            let mut observed = ctx;
-            observed.propagates_cross_node = true;
-            self.observe_backend_content_in_store(
-                &visible,
-                bytes.len() as u64,
-                object,
-                &route,
-                &observed,
-                store.as_ref(),
-            );
-        }
-        Ok(bytes)
+            .map_err(|_| UNAVAILABLE.to_owned())
     }
 }

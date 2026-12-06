@@ -185,38 +185,25 @@ impl std::fmt::Display for MetaStoreError {
 
 impl std::error::Error for MetaStoreError {}
 
-/// Receipt for a create-only metadata write. An occupied path keeps its full row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MetadataInsert {
-    Created,
-    Occupied(u8),
-    Retired,
-}
-
-/// The lifetime of one native disk attachment in this process. Local storage
-/// holds admission through commit. Distributed stores need authority at apply.
+/// Retirement of one native filesystem installation in this process.
 pub struct NativeMountLifetime {
-    retired: parking_lot::RwLock<bool>,
+    retired: std::sync::atomic::AtomicBool,
 }
 
 impl NativeMountLifetime {
     pub(crate) fn new() -> Self {
         Self {
-            retired: parking_lot::RwLock::new(false),
+            retired: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     pub fn is_retired(&self) -> bool {
-        *self.retired.read()
+        self.retired.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn retire(&self) {
-        *self.retired.write() = true;
-    }
-
-    pub(crate) fn admit(&self) -> Option<parking_lot::RwLockReadGuard<'_, bool>> {
-        let retired = self.retired.read();
-        (!*retired).then_some(retired)
+        self.retired
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -357,18 +344,6 @@ pub trait MetaStore: Send + Sync {
         _path: &str,
     ) -> Option<Box<dyn NativeMountRegistration>> {
         None
-    }
-
-    /// Publish a discovery from its captured source only while it is admitted
-    /// and the row is absent. Return the existing type if the row is occupied.
-    fn insert_observation(
-        &self,
-        _metadata: FileMetadata,
-        _source: &NativeMountLifetime,
-    ) -> Result<MetadataInsert, MetaStoreError> {
-        Err(MetaStoreError::Unavailable(
-            "this metastore cannot admit native filesystem observations".into(),
-        ))
     }
 
     /// Delete metadata at a path. Returns true if it existed.

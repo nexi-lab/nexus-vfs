@@ -2,6 +2,80 @@
 use super::*;
 
 impl Kernel {
+    /// Walk the captured disk once, stopping at namespace records that shadow it.
+    /// The caller has already read the durable namespace with one prefix scan.
+    pub(super) fn scan_native_directory(
+        &self,
+        route: &RouteResult,
+        backend: &dyn crate::abc::object_store::ObjectStore,
+        path: &str,
+        scan: DirectoryScan<'_>,
+        boundaries: &BTreeSet<String>,
+        seen: &mut Entries,
+    ) -> Result<(), KernelError> {
+        use native_lookup::DirectoryChildren;
+        let selected = match scan {
+            DirectoryScan::Peer(Some(peer)) => route
+                .observer
+                .confirmed_path(&route.backend_path)
+                .filter(|source| source.relative == peer.relative_path)
+                .map(|source| (source, peer.native)),
+            _ => None,
+        };
+        let root = selected.as_ref().map(|(source, _)| source.backend_root);
+        let mut pending = vec![(route.backend_path.clone(), path.to_owned())];
+        while let Some((key, parent)) = pending.pop() {
+            let children = native_lookup::children(backend, &key, &parent, root)?;
+            if let Some((source, slot)) = &selected {
+                if !matches!(children, DirectoryChildren::Unsupported)
+                    && route.observer.confirmed_revision() == Some(source.receipt.revision)
+                {
+                    let _ = slot.set(NativeDirectoryObservation {
+                        receipt: source.receipt,
+                        present: matches!(children, DirectoryChildren::Present(_)),
+                    });
+                }
+            }
+            let DirectoryChildren::Present(names) = children else {
+                continue;
+            };
+            for name in names {
+                let directory = name.ends_with('/');
+                let name = name.strip_suffix('/').unwrap_or(&name);
+                if name.is_empty() || matches!(name, "." | "..") || name.contains('/') {
+                    return Err(KernelError::InvalidPath(format!(
+                        "invalid directory entry under {parent}"
+                    )));
+                }
+                let child = format!("{}/{name}", parent.trim_end_matches('/'));
+                let kind = if directory { DT_DIR } else { DT_REG };
+                let traverse = scan.options().recursive
+                    && directory
+                    && !boundaries.contains(&child)
+                    && seen.get(&child).is_none_or(|(ty, _)| *ty == DT_DIR);
+                if traverse {
+                    contracts::validate_zone_path(&child)
+                        .map_err(|e| KernelError::InvalidPath(e.to_string()))?;
+                    if let DirectoryScan::Authorized(_, ctx) = scan {
+                        match self.peer_child_read(&child, route, ctx) {
+                            Err(KernelError::PermissionDenied(_)) => continue,
+                            result => result?,
+                        }
+                    }
+                    let child_key = if key.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{key}/{name}")
+                    };
+                    pending.push((child_key, child.clone()));
+                }
+                seen.entry(child)
+                    .or_insert_with(|| (kind, Some(route.zone_id.clone())));
+            }
+        }
+        Ok(())
+    }
+
     /// Serve one captured local level. Collected entries also include visible VFS metadata.
     pub fn peer_directory(
         &self,
