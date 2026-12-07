@@ -119,7 +119,7 @@ fn exercise_publication(binary: &str, managed_target: bool) {
         let marker = live_target.get_metadata(KEY, ZONE, true).await.unwrap();
         assert!(matches!(marker.result.unwrap().result.unwrap(),
             raft_query_response::Result::GetMetadataResult(row)
-                if row.metadata.is_some_and(|metadata| metadata.content_id == "two-voters")));
+                if row.metadata.as_ref().is_some_and(|metadata| metadata.content_id == "two-voters")));
         // Once a caller has a successful receipt, check its protection before
         // allowing a further mount attempt to change the target's references.
         if matches!(concurrent, Ok(Ok(ref receipt)) if receipt.outcome == "MOUNTED") {
