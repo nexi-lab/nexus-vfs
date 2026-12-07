@@ -62,13 +62,17 @@ pub(super) struct Cluster {
 
 impl Cluster {
     pub(super) fn new() -> Self {
+        Self::with_voters(&[1, 2, 3])
+    }
+
+    pub(super) fn with_voters(voters: &[u64]) -> Self {
         let mut cluster = Self {
             handles: Vec::new(),
             drivers: Vec::new(),
             _dirs: Vec::new(),
         };
         for id in 1..=3 {
-            let (handle, driver, dir) = node(id, &[1, 2, 3]);
+            let (handle, driver, dir) = node(id, voters);
             cluster.handles.push(handle);
             cluster.drivers.push(driver);
             cluster._dirs.push(dir);
