@@ -55,7 +55,6 @@ enum Outcome {
     Replayed,
     Superseded,
     FenceChanged,
-    Busy,
     Pending,
     MissingPredecessor,
     Conflict,
@@ -182,6 +181,23 @@ async fn voter(node: &Node, founder: &Node, manager: &ZoneManager) -> Arc<ZoneMa
     peer
 }
 
+async fn surviving_follower(a: &ZoneManager, b: &ZoneManager) -> Group {
+    let (left, right) = (consensus(a), consensus(b));
+    eventually("both survivors to confirm the new quorum", || async {
+        left.leader_id().is_some()
+            && left.leader_id() == right.leader_id()
+            && left.is_leader() != right.is_leader()
+            && left.read_linearizable(|_| ()).await.is_ok()
+            && right.read_linearizable(|_| ()).await.is_ok()
+    })
+    .await;
+    if left.is_leader() {
+        right
+    } else {
+        left
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn independent_parent_releases_and_delayed_images_across_target_failover() {
     let founder = Node::new();
@@ -268,15 +284,7 @@ async fn independent_parent_releases_and_delayed_images_across_target_failover()
     let old_grant = ordered::before_leader_loss(&parent_a, &parent_b, &target).await;
     drop(target);
     stop(leader).await;
-    eventually("a surviving target voter to lead", || async {
-        consensus(&peer_a).is_leader() || consensus(&peer_b).is_leader()
-    })
-    .await;
-    let survivor = if consensus(&peer_a).is_leader() {
-        consensus(&peer_a)
-    } else {
-        consensus(&peer_b)
-    };
+    let survivor = surviving_follower(&peer_a, &peer_b).await;
     assert_eq!(
         deliver(&survivor, "/from-a", &removed).await,
         Outcome::Superseded
@@ -311,15 +319,7 @@ async fn independent_parent_releases_and_delayed_images_across_target_failover()
         reopened.is_leader()
     })
     .await;
-    eventually("a target quorum after restarting the parent", || async {
-        consensus(&peer_a).is_leader() || consensus(&peer_b).is_leader()
-    })
-    .await;
-    let survivor = if consensus(&peer_a).is_leader() {
-        consensus(&peer_a)
-    } else {
-        consensus(&peer_b)
-    };
+    let survivor = surviving_follower(&peer_a, &peer_b).await;
     ordered::after_restart(&reopened, &survivor, old_grant).await;
     drop(survivor);
     drop(reopened);

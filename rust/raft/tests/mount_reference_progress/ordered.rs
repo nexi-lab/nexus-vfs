@@ -1,8 +1,8 @@
-//! One unsettled change per parent/target pair. The target retains the last
+//! One change in flight per parent/target pair. The target retains the last
 //! receipt even when it has no grants from this parent.
 use super::{read, update, write, Group, Outcome};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Change {
@@ -15,7 +15,7 @@ pub struct Change {
 struct Sender {
     operations: BTreeMap<u64, Change>,
     settled: u64,
-    pending: Option<Change>,
+    outstanding: VecDeque<u64>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -30,34 +30,31 @@ async fn begin(parent: &Group, operation: u64, generation: u64, held: bool) -> O
             if (previous.generation, previous.held) != (generation, held) {
                 return Outcome::Conflict;
             }
-            return if Some(*previous) == s.pending {
+            return if previous.sequence > s.settled {
                 Outcome::Pending
             } else {
                 Outcome::Replayed
             };
         }
-        if s.pending.is_some() {
-            return Outcome::Busy;
-        }
+        let tail = s
+            .outstanding
+            .back()
+            .map_or(s.settled, |id| s.operations[id].sequence);
         let change = Change {
-            sequence: s.settled.checked_add(1).unwrap(),
+            sequence: tail.checked_add(1).unwrap(),
             generation,
             held,
         };
         s.operations.insert(operation, change);
-        s.pending = Some(change);
+        s.outstanding.push_back(operation);
         Outcome::Applied
     })
     .await
 }
 
 async fn pending(parent: &Group) -> Change {
-    read::<Sender>(parent, "/outgoing")
-        .await
-        .1
-        .state
-        .pending
-        .unwrap()
+    let s = read::<Sender>(parent, "/outgoing").await.1.state;
+    s.operations[s.outstanding.front().unwrap()]
 }
 
 async fn receive(target: &Group, row: &str, change: Change) -> Outcome {
@@ -89,11 +86,11 @@ async fn receive(target: &Group, row: &str, change: Change) -> Outcome {
 
 async fn settle(parent: &Group, acknowledged: Change) -> Outcome {
     update(parent, "/outgoing", |s: &mut Sender| {
-        if s.pending != Some(acknowledged) {
+        if s.outstanding.front().map(|id| s.operations[id]) != Some(acknowledged) {
             return Outcome::Superseded;
         }
         s.settled = acknowledged.sequence;
-        s.pending = None;
+        s.outstanding.pop_front();
         Outcome::Applied
     })
     .await
@@ -139,7 +136,9 @@ pub async fn before_leader_loss(parent_a: &Group, parent_b: &Group, target: &Gro
     );
     // Lose this reply before parent settlement. A different B operation can
     // still finish, and a delayed A receipt cannot acknowledge the release.
-    assert_eq!(begin(parent_a, 43, 2, true).await, Outcome::Busy);
+    // Enqueue a different alias on A. Only the unresolved release can be sent.
+    assert_eq!(begin(parent_a, 44, 99, true).await, Outcome::Applied);
+    assert_eq!(pending(parent_a).await, release);
     assert_eq!(settle(parent_a, waiting).await, Outcome::Superseded);
     assert_eq!(begin(parent_b, 14, 7, true).await, Outcome::Applied);
     confirm(parent_b, target, "/ordered-b").await;
@@ -171,6 +170,8 @@ pub async fn after_restart(parent: &Group, target: &Group, old_grant: Change) {
         Outcome::Replayed
     );
     assert_eq!(settle(parent, release).await, Outcome::Applied);
+    let queued = confirm(parent, target, "/ordered-a").await;
+    assert_eq!(queued.generation, 99);
     assert_eq!(begin(parent, 43, 2, true).await, Outcome::Applied);
     confirm(parent, target, "/ordered-a").await;
     assert_eq!(
@@ -181,11 +182,14 @@ pub async fn after_restart(parent: &Group, target: &Group, old_grant: Change) {
     assert_eq!(begin(parent, 42, 1, false).await, Outcome::Replayed);
     assert_eq!(begin(parent, 42, 2, false).await, Outcome::Conflict);
     let sender = read::<Sender>(parent, "/outgoing").await.1.state;
-    assert!(sender.pending.is_none());
-    assert_eq!(sender.settled, 3);
-    for (row, expected) in [("/ordered-a", 2), ("/ordered-b", 7)] {
+    assert!(sender.outstanding.is_empty());
+    assert_eq!(sender.settled, 4);
+    for (row, expected) in [
+        ("/ordered-a", BTreeSet::from([2, 99])),
+        ("/ordered-b", BTreeSet::from([7])),
+    ] {
         let receiver = read::<Receiver>(target, row).await.1.state;
-        assert_eq!(receiver.grants, BTreeSet::from([expected]));
+        assert_eq!(receiver.grants, expected);
     }
 }
 
