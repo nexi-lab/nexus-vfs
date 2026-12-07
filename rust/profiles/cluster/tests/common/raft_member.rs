@@ -1,5 +1,7 @@
 //! A disposable full daemon that joins a test zone over authenticated Node transport.
 
+#![allow(dead_code)] // Each integration target uses a subset of the shared member fixture.
+
 use crate::common::{free_port, write_tls_bundle, Daemon, LOG_FILTER};
 use nexus_raft::transport::{call_join_zone_rpc, TlsConfig};
 use std::{
@@ -10,7 +12,7 @@ use std::{
 pub struct Member {
     pub id: u64,
     pub data: PathBuf,
-    identity: PathBuf,
+    pub identity: PathBuf,
     address: String,
     pub tls: TlsConfig,
 }
@@ -38,6 +40,35 @@ impl Member {
     }
 
     pub async fn start(&self, binary: &str, zone: &str, budget: Duration) -> Daemon {
+        self.boot(binary, ("NEXUS_CLUSTER_INIT", zone), budget)
+            .await
+    }
+
+    pub async fn discover(&self, binary: &str, founder: &Self, budget: Duration) -> Daemon {
+        self.boot(binary, ("NEXUS_PEERS", &founder.address), budget)
+            .await
+    }
+
+    pub fn mint_agent(&self, name: &str) -> lib::transport_primitives::LoadedCredential {
+        crate::common::agent_credential(&crate::common::mint_agent_cert(
+            &[
+                ("NEXUS_DATA_DIR", self.data.to_str().unwrap()),
+                ("NEXUS_IDENTITY_DIR", self.identity.to_str().unwrap()),
+            ],
+            name,
+        ))
+    }
+
+    pub async fn connect_agent(
+        &self,
+        agent: &lib::transport_primitives::LoadedCredential,
+        budget: Duration,
+    ) -> crate::common::Vfs {
+        let addr: std::net::SocketAddr = self.address.parse().unwrap();
+        crate::common::Vfs::connect_as_agent(addr.port(), agent, budget).await
+    }
+
+    async fn boot(&self, binary: &str, topology: (&str, &str), budget: Duration) -> Daemon {
         let mut daemon = Daemon::spawn_binary(
             binary,
             &["--bind-addr", &self.address],
@@ -45,7 +76,7 @@ impl Member {
                 ("NEXUS_DATA_DIR", self.data.to_str().unwrap()),
                 ("NEXUS_IDENTITY_DIR", self.identity.to_str().unwrap()),
                 ("NEXUS_ADVERTISE_ADDR", &self.address),
-                ("NEXUS_CLUSTER_INIT", zone),
+                topology,
                 ("RUST_LOG", LOG_FILTER),
             ],
         );
