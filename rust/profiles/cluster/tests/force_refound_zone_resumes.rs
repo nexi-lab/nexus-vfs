@@ -156,11 +156,23 @@ async fn verify_recovery(publisher: &str, reader: &str) {
         .await
         .expect("data plane open");
     let mut rt2 = ZoneRuntime::dial_tls(fport, &ca, &cert, &key, BUDGET).await;
-    let mounted = rt2
-        .zone_mount("root", &format!("/{ZONE}"), ZONE, "op-force-mount-0002", "")
-        .await
-        .expect("mount the re-found zone");
-    assert_eq!(mounted.outcome, "MOUNTED");
+    let mut historical = ZoneRuntime::dial_tls(fport, &ca, &cert, &key, BUDGET).await;
+    let mount_path = format!("/{ZONE}");
+    let (mounted, retired) = tokio::join!(
+        rt2.zone_mount("root", &mount_path, ZONE, "op-force-mount-0002", ""),
+        historical.zone_deprovision(ZONE, "op-force-dep-0001", ""),
+    );
+    assert_eq!(
+        mounted.expect("mount the re-founded zone").outcome,
+        "MOUNTED"
+    );
+    let mut expected = receipt;
+    expected.replayed = true;
+    assert_eq!(
+        retired.expect("the old decision is still available"),
+        expected
+    );
+    drop(historical);
     let mut vfs = Vfs::connect_mtls(fport, &ca, &cert, &key, BUDGET).await;
     vfs.write_file(&format!("/{ZONE}/force-proof.txt"), b"re-found", "")
         .await
@@ -208,8 +220,6 @@ async fn verify_recovery(publisher: &str, reader: &str) {
         .zone_deprovision(ZONE, "op-force-dep-0001", "")
         .await
         .expect("the original retirement has a historical receipt");
-    let mut expected = receipt;
-    expected.replayed = true;
     assert_eq!(replay, expected);
     let mut vfs2 = Vfs::connect_mtls(fport, &ca, &cert, &key, BUDGET).await;
     let back = vfs2
