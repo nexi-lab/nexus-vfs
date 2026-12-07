@@ -188,3 +188,132 @@ fn exercise_publication(binary: &str, managed_target: bool) {
 
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an earlier daemon without mount receipt storage support in NEXUS_FILE_PRIOR_BINARY"]
+async fn a_prior_reader_cannot_reopen_a_parent_with_committed_public_receipts() {
+    let previous = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let founder = Member::new(directory.path(), 41, &ca, &key);
+    let config = ClientConfig {
+        tls: lib::transport_primitives::SharedTlsConfig::new(Some(founder.tls.clone())),
+        ..Default::default()
+    };
+    let original = {
+        let (_daemon, mut operator) =
+            super::managed_mount_target::reopen_public_api(&founder, common::bin()).await;
+        for zone in [PARENT, ZONE] {
+            operator
+                .zone_create(zone, &format!("create-{zone}"), "")
+                .await
+                .unwrap();
+        }
+        operator
+            .zone_mount(PARENT, ALIAS, ZONE, OPERATION_ID, "")
+            .await
+            .unwrap()
+    };
+    {
+        let (_daemon, _operator) =
+            super::managed_mount_target::reopen_public_api(&founder, &previous).await;
+        let reader = RaftApiClient::connect(&founder.endpoint(), config.clone())
+            .await
+            .unwrap();
+        let mut control = reader.with_zone_id(BOOT_ZONE.into());
+        assert!(control.get_cluster_info().await.unwrap().config.is_some());
+        let mut reader = control.with_zone_id(PARENT.into());
+        let error = reader.get_metadata(ALIAS, PARENT, true).await.unwrap_err();
+        assert!(
+            matches!(error, TransportError::Status(ref status)
+            if status.code() == tonic::Code::Unavailable),
+            "{error:?}"
+        );
+    }
+    let (_daemon, mut operator) =
+        super::managed_mount_target::reopen_public_api(&founder, common::bin()).await;
+    let mut reader = RaftApiClient::connect(&founder.endpoint(), config.clone())
+        .await
+        .unwrap()
+        .with_zone_id(PARENT.into());
+    let row = read_alias(&mut reader).await.unwrap();
+    assert_eq!(row.target_zone_id, ZONE);
+    let replay = operator
+        .zone_mount(PARENT, ALIAS, ZONE, OPERATION_ID, "")
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.mount, original.mount);
+    let (_, _, _target) = elected(&[&founder], &config).await;
+    let removed = operator
+        .zone_unmount(PARENT, ALIAS, "release-after-rollback", "")
+        .await
+        .unwrap();
+    assert_eq!(removed.mount.unwrap().i_links_count, 0);
+}
+
+#[test]
+fn operator_mount_on_a_target_learner_reaches_the_elected_voter() {
+    let directory = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [ingress, voter] = [41, 42].map(|id| Member::new(directory.path(), id, &ca, &key));
+    let joining = ingress.open_manager();
+    joining.join_zone(ZONE, true).unwrap();
+    joining.shutdown();
+    let config = ClientConfig {
+        tls: lib::transport_primitives::SharedTlsConfig::new(Some(ingress.tls.clone())),
+        ..Default::default()
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (_voter, mut owner) =
+            super::managed_mount_target::reopen_public_api(&voter, common::bin()).await;
+        owner
+            .zone_create(ZONE, "create-remote-mount-target", "")
+            .await
+            .unwrap();
+        let (_ingress, mut operator) =
+            super::managed_mount_target::reopen_public_api(&ingress, common::bin()).await;
+        operator
+            .zone_create(PARENT, "create-ingress-parent", "")
+            .await
+            .unwrap();
+        ingress.join(&voter.endpoint(), ZONE, true, TIMEOUT).await;
+        let mut writer = client(&voter.endpoint(), &config).await;
+        let mut learner = client(&ingress.endpoint(), &config).await;
+        write_marker(&mut writer, "leader-and-learner").await;
+        await_local_marker(&mut learner, "leader-and-learner").await;
+        let view = learner.get_cluster_info().await.unwrap();
+        assert!(!view.is_leader);
+        let membership = view.config.unwrap();
+        assert_eq!(
+            membership.voters.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [voter.id]
+        );
+        assert_eq!(
+            membership.learners.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [ingress.id]
+        );
+        let mut reader = RaftApiClient::connect(&ingress.endpoint(), config)
+            .await
+            .unwrap()
+            .with_zone_id(PARENT.into());
+        assert!(read_alias(&mut reader).await.is_none());
+        let receipt = operator
+            .zone_mount(PARENT, ALIAS, ZONE, OPERATION_ID, "")
+            .await
+            .expect("a healthy learner submits its fresh transfer to its sole target voter");
+        assert_eq!(receipt.mount.unwrap().i_links_count, 1);
+        assert_eq!(read_alias(&mut reader).await.unwrap().target_zone_id, ZONE);
+        let receipt = operator
+            .zone_unmount(PARENT, ALIAS, "release-from-learner", "")
+            .await
+            .unwrap();
+        assert_eq!(receipt.mount.unwrap().i_links_count, 0);
+    });
+}
