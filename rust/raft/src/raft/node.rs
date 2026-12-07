@@ -46,7 +46,7 @@
 //! `"not leader but has new msg after advance"` panic under concurrent load.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -85,13 +85,14 @@ mod read_index;
 mod test_cluster;
 use read_index::{PendingRead, ReadContext, ReadReply, ReadRequestIds};
 mod replication;
+use super::MemberReader;
 use replication::{CommitProbe, ReplicationView};
 pub use replication::{
     LeaderCommit, PeerReplication, ReplicationState, ReplicationStatus, PROGRESS_WINDOW,
     REPLICATION_STALL,
 };
-mod file_admission;
-pub use file_admission::MembershipSubmission;
+mod member_admission;
+pub use member_admission::MembershipSubmission;
 mod storage_activation;
 pub use storage_activation::{RaftMessageProtocol, StorageActivationView, StorageSubmission};
 #[cfg(all(feature = "grpc", has_protos))]
@@ -404,6 +405,9 @@ pub enum RaftMsg {
     PrepareReplicaControlReader {
         tx: oneshot::Sender<Result<()>>,
     },
+    PrepareMountReferenceReader {
+        tx: oneshot::Sender<Result<()>>,
+    },
     PrepareFileReader {
         tx: oneshot::Sender<Result<()>>,
     },
@@ -494,7 +498,7 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     state_machine: Arc<RwLock<S>>,
     /// Node configuration.
     config: RaftConfig,
-    file_reader_prepared: Arc<AtomicBool>,
+    member_reader_mask: Arc<AtomicU8>,
     file_format_active: Arc<AtomicBool>,
     /// Cached leader ID, updated by driver after each advance().  SSOT
     /// for [`Self::is_leader`] — `is_leader() = leader_id() == Some(self.id)`.
@@ -622,7 +626,7 @@ impl<S: StateMachine + 'static> Clone for ZoneConsensus<S> {
             msg_tx: self.msg_tx.clone(),
             state_machine: self.state_machine.clone(),
             config: self.config.clone(),
-            file_reader_prepared: self.file_reader_prepared.clone(),
+            member_reader_mask: self.member_reader_mask.clone(),
             file_format_active: self.file_format_active.clone(),
             cached_leader_id: self.cached_leader_id.clone(),
             cached_term: self.cached_term.clone(),
@@ -666,7 +670,7 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     membership_epoch: Option<u64>,
     /// Derived from the mandatory Raft reader floor; updated after its commit.
     replica_control_reader_prepared: bool,
-    file_reader_prepared: Arc<AtomicBool>,
+    member_reader_mask: Arc<AtomicU8>,
     file_format_active: Arc<AtomicBool>,
     /// Derived from committed state at boot, apply and snapshot installation.
     replica_control_active: bool,
@@ -874,10 +878,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         // Bounded channel with backpressure
         let (msg_tx, msg_rx) = mpsc::channel(DRIVER_CHANNEL_CAPACITY);
 
-        let file_reader_prepared =
-            Arc::new(AtomicBool::new(raw_node.store().file_reader_required()?));
+        let member_reader_mask = Arc::new(AtomicU8::new(raw_node.store().member_reader_mask()?));
         let handle = ZoneConsensus {
-            file_reader_prepared: file_reader_prepared.clone(),
+            member_reader_mask: member_reader_mask.clone(),
             file_format_active: file_format_active.clone(),
             msg_tx,
             state_machine: state_machine.clone(),
@@ -913,7 +916,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             incarnation: Arc::new(()),
             membership_epoch: Some(0),
             replica_control_reader_prepared,
-            file_reader_prepared,
+            member_reader_mask,
             file_format_active,
             replica_control_active,
             state_machine,
@@ -2002,7 +2005,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         cc.set_change_type(change_type);
         cc.node_id = node_id;
         cc.context = context.into();
-        let submission = self.prepare_file_member(cc).await?;
+        let submission = self.prepare_member(cc).await?;
 
         let (tx, rx) = oneshot::channel();
         self.msg_tx
@@ -2054,9 +2057,17 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
 
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn prepare_file_reader(&self) -> Result<()> {
+        self.prepare_member_reader(MemberReader::Files).await
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) async fn prepare_member_reader(&self, reader: MemberReader) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx
-            .try_send(RaftMsg::PrepareFileReader { tx })
+            .try_send(match reader {
+                MemberReader::Files => RaftMsg::PrepareFileReader { tx },
+                MemberReader::MountReferences => RaftMsg::PrepareMountReferenceReader { tx },
+            })
             .map_err(channel_try_send_err)?;
         rx.await.map_err(|_| RaftError::ChannelClosed)?
     }
@@ -2114,7 +2125,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 self.config.membership_policy.validate_entry_for_reader(
                     entry,
                     replica_reader && msg.get_msg_type() == raft::eraftpb::MessageType::MsgAppend,
-                    self.file_reader_prepared.load(Ordering::Acquire)
+                    MemberReader::Files.included(self.member_reader_mask.load(Ordering::Acquire))
                         && msg.get_msg_type() == raft::eraftpb::MessageType::MsgAppend,
                 )?;
             }
@@ -2445,8 +2456,11 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             RaftMsg::PrepareReplicaControlReader { tx } => {
                 let _ = tx.send(self.prepare_replica_control_reader());
             }
+            RaftMsg::PrepareMountReferenceReader { tx } => {
+                let _ = tx.send(self.prepare_member_reader(MemberReader::MountReferences));
+            }
             RaftMsg::PrepareFileReader { tx } => {
-                let _ = tx.send(self.prepare_file_reader());
+                let _ = tx.send(self.prepare_member_reader(MemberReader::Files));
             }
             RaftMsg::ProposeConfChange { submission, tx } => {
                 if let Err(error) = self.config.membership_policy.require_managed() {
@@ -2457,7 +2471,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     let _ = tx.send(Err(RaftError::NotLeader { leader_hint: None }));
                     return;
                 }
-                let change = match self.admit_file_member(submission) {
+                let change = match self.admit_member(submission) {
                     Ok(change) => change,
                     Err(error) => {
                         let _ = tx.send(Err(error));
@@ -2515,7 +2529,8 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         self.check_forwarded_membership(&msg)?;
         if msg.get_msg_type() == raft::eraftpb::MessageType::MsgSnapshot || msg.has_snapshot() {
             let files = super::state_machine::file_snapshot_image(&msg.get_snapshot().data);
-            if files && !self.file_reader_prepared.load(Ordering::Acquire)
+            if files
+                && !MemberReader::Files.included(self.member_reader_mask.load(Ordering::Acquire))
                 || self.file_format_active.load(Ordering::Acquire) && !files
             {
                 return Err(RaftError::Config(

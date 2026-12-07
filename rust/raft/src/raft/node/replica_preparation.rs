@@ -32,7 +32,7 @@ pub enum ReplicaPreparationError {
 
 enum ReaderPreparation {
     ReplicaControl,
-    Files,
+    FullMember(crate::raft::MemberReader),
 }
 
 impl PreparedReplicaControl {
@@ -62,6 +62,21 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         Ok(rx.await.map_err(|_| RaftError::ChannelClosed)??)
     }
 
+    /// Prepare the durable reader floor of all configured target members.
+    /// The returned IDs identify the configuration rechecked by the leader.
+    /// Publishing any new format also requires revalidation at proposal admission.
+    pub async fn prepare_mount_reference_members(
+        &self,
+    ) -> std::result::Result<Vec<u64>, ReplicaPreparationError> {
+        let observed = self
+            .prepare_reader_members(ReaderPreparation::FullMember(
+                crate::raft::MemberReader::MountReferences,
+            ))
+            .await?;
+        self.storage_activation_view().await?.confirm(&observed)?;
+        Ok(observed.member_ids())
+    }
+
     pub async fn enable_file_format(&self) -> Result<super::CommandResult> {
         if self
             .file_format_active
@@ -73,7 +88,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             return Ok(super::CommandResult::Success);
         }
         let observed = self
-            .prepare_reader_members(ReaderPreparation::Files)
+            .prepare_reader_members(ReaderPreparation::FullMember(
+                crate::raft::MemberReader::Files,
+            ))
             .await
             .map_err(|error| match error {
                 ReplicaPreparationError::Consensus(error) => error.before_storage_submission(),
@@ -137,7 +154,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                             .prepare_replica_control_transport(&context.zone_id)
                             .await
                     }
-                    ReaderPreparation::Files => client.prepare_file_reader(&context.zone_id).await,
+                    ReaderPreparation::FullMember(domain) => {
+                        client.prepare_member_reader(&context.zone_id, domain).await
+                    }
                 }
                 .map_err(|error| ReplicaPreparationError::Member {
                     member: address.id,
@@ -147,7 +166,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         }
         match reader {
             ReaderPreparation::ReplicaControl => self.prepare_replica_control_reader().await?,
-            ReaderPreparation::Files => self.prepare_file_reader().await?,
+            ReaderPreparation::FullMember(domain) => self.prepare_member_reader(domain).await?,
         }
         Ok(observed)
     }

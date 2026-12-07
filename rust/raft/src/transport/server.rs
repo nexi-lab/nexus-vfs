@@ -648,6 +648,25 @@ async fn prepare_replica_control_reader<S: crate::raft::StateMachine + Send + Sy
     }))
 }
 
+async fn prepare_storage_reader<S: crate::raft::StateMachine + Send + Sync + 'static>(
+    node: ZoneConsensus<S>,
+    requested: i32,
+) -> std::result::Result<Response<super::proto::PrepareStorageReaderResponse>, Status> {
+    if requested != super::proto::StorageReader::MountReferencesV1 as i32 {
+        return Err(Status::invalid_argument("unknown storage reader"));
+    }
+    node.prepare_member_reader(crate::raft::MemberReader::MountReferences)
+        .await
+        .map_err(|error| {
+            Status::failed_precondition(format!(
+                "mount-reference reader preparation failed: {error}"
+            ))
+        })?;
+    Ok(Response::new(super::proto::PrepareStorageReaderResponse {
+        prepared: requested,
+    }))
+}
+
 async fn prepare_file_reader<S: crate::raft::StateMachine + Send + Sync + 'static>(
     node: ZoneConsensus<S>,
 ) -> std::result::Result<Response<super::proto::PrepareFileReaderResponse>, Status> {
@@ -793,6 +812,16 @@ impl ZoneTransportServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for ZoneTransportServiceImpl {
+    async fn prepare_storage_reader(
+        &self,
+        request: Request<super::proto::PrepareStorageReaderRequest>,
+    ) -> std::result::Result<Response<super::proto::PrepareStorageReaderResponse>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        let request = request.into_inner();
+        let node = get_zone_node(&self.registry, &request.zone_id)?;
+        prepare_storage_reader(node, request.reader).await
+    }
+
     async fn prepare_file_reader_v7(
         &self,
         request: Request<super::proto::PrepareFileReaderRequest>,
@@ -1691,6 +1720,17 @@ impl ZoneApiService for ZoneApiServiceImpl {
             Ok(m) => m,
             Err(e) => return Ok(Response::new(fail(e))),
         };
+
+        if membership.is_voter(req.node_id)
+            || (req.as_learner && membership.is_learner(req.node_id))
+        {
+            if let Err(error) = node
+                .confirm_joined_readers(req.node_id, &ctx, req.as_learner)
+                .await
+            {
+                return Ok(Response::new(fail(error)));
+            }
+        }
 
         // Idempotent: already a voter → nothing to change.
         if membership.is_voter(req.node_id) {
@@ -3284,6 +3324,19 @@ impl WitnessServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for WitnessServiceImpl {
+    async fn prepare_storage_reader(
+        &self,
+        request: Request<super::proto::PrepareStorageReaderRequest>,
+    ) -> std::result::Result<Response<super::proto::PrepareStorageReaderResponse>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        let request = request.into_inner();
+        let node = self
+            .registry
+            .get_node(&request.zone_id)
+            .ok_or_else(|| Status::not_found("zone is not hosted on this witness"))?;
+        prepare_storage_reader(node, request.reader).await
+    }
+
     async fn prepare_file_reader_v7(
         &self,
         request: Request<super::proto::PrepareFileReaderRequest>,

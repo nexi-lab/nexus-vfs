@@ -47,6 +47,8 @@ service ZoneTransportService {
 
   // Durably prepare the hosted zone store to open replicated-file bodies.
   // The acknowledged node must still qualify for its assigned membership role.
+  // Acknowledge the exact durable reader floor for this zone.
+  rpc PrepareStorageReader(PrepareStorageReaderRequest) returns (PrepareStorageReaderResponse);
   rpc PrepareFileReaderV7(PrepareFileReaderRequest) returns (PrepareFileReaderResponse);
 
   // ReplicateEntries sends EC (eventually consistent) entries to a peer.
@@ -296,6 +298,18 @@ service ZoneApiService {
   // ListForeignCas enumerates registered foreign-CA anchors from this daemon's
   // LOCAL control-zone replica (a read). Same node-cert gate.
   rpc ListForeignCas(ListForeignCasRequest) returns (ListForeignCasResponse);
+}
+
+enum StorageReader {
+  STORAGE_READER_UNSPECIFIED = 0;
+  STORAGE_READER_MOUNT_REFERENCES_V1 = 1;
+}
+message PrepareStorageReaderRequest {
+  string zone_id = 1;
+  StorageReader reader = 2;
+}
+message PrepareStorageReaderResponse {
+  StorageReader prepared = 1;
 }
 
 message PrepareFileReaderRequest {

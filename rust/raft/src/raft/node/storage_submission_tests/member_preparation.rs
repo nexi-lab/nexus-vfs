@@ -298,3 +298,53 @@ async fn prepared_file_disk_rejects_reopening_as_a_witness() {
     };
     assert!(error.to_string().contains("full managed member"));
 }
+
+#[tokio::test]
+async fn mount_reader_admission_rechecks_the_floor_before_adding_a_learner() {
+    let (handle, mut driver, directory) = node(MembershipPolicy::Managed);
+    drive(&mut driver, handle.campaign()).await.unwrap();
+    let change = ConfChange {
+        node_id: 2,
+        change_type: ConfChangeType::AddLearnerNode.into(),
+        ..Default::default()
+    };
+    let pending = handle.prepare_member(change).await.unwrap();
+    let original = handle.last_index();
+    let ids = drive(&mut driver, handle.prepare_mount_reference_members())
+        .await
+        .unwrap();
+    assert_eq!(ids, [1]);
+    assert!(driver
+        .admit_member(pending)
+        .unwrap_err()
+        .to_string()
+        .contains("readers changed"));
+    assert_eq!(handle.last_index(), original);
+    assert!(!handle.file_reader_prepared());
+    let mut config = handle.config().clone();
+    config.is_witness = true;
+    drop(driver);
+    drop(handle);
+    let open = |config| {
+        let storage = RaftStorage::open(directory.path()).unwrap();
+        let store = RedbStore::open(directory.path().join("state")).unwrap();
+        ZoneConsensus::new(
+            config,
+            storage,
+            FullStateMachine::new(&store).unwrap(),
+            None,
+        )
+    };
+    assert!(open(config.clone())
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("full managed member"));
+    config.is_witness = false;
+    config.membership_policy = MembershipPolicy::FixedLocal;
+    assert!(open(config)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("full managed member"));
+}

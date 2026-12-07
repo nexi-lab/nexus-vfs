@@ -46,6 +46,8 @@ pub(crate) mod member_address;
 pub mod replication_log;
 mod state_machine;
 mod storage_protocol;
+#[cfg(feature = "consensus")]
+pub(crate) use storage_protocol::MemberReader;
 #[cfg(all(feature = "grpc", has_protos))]
 pub mod zone_persistence;
 
