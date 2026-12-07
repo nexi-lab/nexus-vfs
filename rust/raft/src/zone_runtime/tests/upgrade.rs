@@ -127,3 +127,124 @@ fn upgraded_pending_membership_keeps_its_original_configuration() {
     assert_eq!(after.status, crate::zone_op_journal::STATUS_PENDING);
     assert!(!backend.zm.hosts_zone("tenant-a"));
 }
+
+#[test]
+fn recovering_a_pending_unmount_preserves_a_reused_path() {
+    use kernel::kernel::vfs_proto::ZoneMutationHeader;
+
+    let parent_id = contracts::ROOT_ZONE_ID;
+    let path = "/books";
+    let operation = "remove-original";
+    let header = |id: &str| {
+        Some(ZoneMutationHeader {
+            operation_id: id.into(),
+            ..Default::default()
+        })
+    };
+    let mount = |id: &str, target: &str| ZoneMountRequest {
+        mutation: header(id),
+        parent_zone_id: parent_id.into(),
+        mount_path: path.into(),
+        target_zone_id: target.into(),
+        ..Default::default()
+    };
+    let directory = tempfile::TempDir::new().unwrap();
+    let open = |target: &str| {
+        let (backend, _) = open_backend(directory.path());
+        for id in [contracts::CONTROL_ZONE_ID, parent_id, target] {
+            let zone = backend.zm.create_zone(id).unwrap();
+            assert!(zone.wait_for_leader(Duration::from_secs(10)));
+        }
+        backend
+    };
+    {
+        let backend = open("original");
+        // Materialize the on-disk interval after each namespace effect and
+        // before its executor records a terminal receipt.
+        let record_pending = |id: &str, kind: &str, zone: &str, hash: u64| {
+            let pending = JournalRecord {
+                operation_id: id.into(),
+                request_hash: hash,
+                kind: kind.into(),
+                zone_id: zone.into(),
+                ..record_stamped(0)
+            };
+            store_put_record(&backend, id, &pending);
+        };
+        record_pending(
+            "mount-original",
+            "mount",
+            "original",
+            request_hash(b"mount", &[parent_id, path, "original"]),
+        );
+        backend.zm.mount(parent_id, path, "original", true).unwrap();
+        record_pending(
+            operation,
+            "unmount",
+            parent_id,
+            request_hash(b"unmount", &[parent_id, path]),
+        );
+        assert_eq!(
+            backend.zm.unmount(parent_id, path).unwrap().as_deref(),
+            Some("original")
+        );
+        backend.zm.shutdown();
+    }
+
+    let backend = open("replacement");
+    backend
+        .zone_mount(&mount("mount-replacement", "replacement"))
+        .unwrap();
+    let parent = backend.zm.get_zone(parent_id).unwrap();
+    let before = parent.get_metadata(path).unwrap().unwrap();
+    assert_eq!(
+        decode_file_metadata(&before).unwrap().target_zone_id,
+        "replacement"
+    );
+    let count = backend
+        .zm
+        .get_links_count_linearizable("replacement")
+        .unwrap();
+    assert_eq!(count, Some(1));
+
+    let retry = backend.zone_unmount(&ZoneUnmountRequest {
+        mutation: header(operation),
+        parent_zone_id: parent_id.into(),
+        mount_path: path.into(),
+        ..Default::default()
+    });
+    let after = parent.get_metadata(path).unwrap();
+    let remaining = backend
+        .zm
+        .get_links_count_linearizable("replacement")
+        .unwrap();
+    assert!(
+        after.as_ref() == Some(&before) && count == remaining,
+        "old unmount changed the new declaration or its references ({count:?} -> {remaining:?}): {retry:?}"
+    );
+    assert!(matches!(retry, Err(ZoneRuntimeError::RecoveryRequired(_))));
+
+    backend
+        .zone_unmount(&ZoneUnmountRequest {
+            mutation: header("remove-replacement"),
+            parent_zone_id: parent_id.into(),
+            mount_path: path.into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let vacant = parent.get_metadata(path).unwrap();
+    let completed = backend
+        .zone_mount(&mount("mount-replacement", "replacement"))
+        .unwrap();
+    assert!(completed.replayed);
+    assert_eq!(completed.mount.unwrap().target_zone_id, "replacement");
+    let retry = backend.zone_mount(&mount("mount-original", "original"));
+    assert!(matches!(retry, Err(ZoneRuntimeError::RecoveryRequired(_))));
+    assert_eq!(parent.get_metadata(path).unwrap(), vacant);
+    for id in [operation, "mount-original"] {
+        let intent = backend.journal.lookup(id).unwrap().unwrap();
+        assert_eq!(intent.status, crate::zone_op_journal::STATUS_PENDING);
+        assert_eq!(intent.updated_at_ms, 0);
+    }
+    backend.zm.shutdown();
+}
