@@ -313,10 +313,19 @@ fn deletion_recovery_uses_the_published_decision_across_cold_reopen() {
         )
         .unwrap();
 
-    let recovered = backend.zone_deprovision(&request(operation)).unwrap();
+    let gate = std::sync::Barrier::new(2);
+    let recover = || {
+        gate.wait();
+        backend.zone_deprovision(&request(operation)).unwrap()
+    };
+    let (recovered, concurrent) = std::thread::scope(|scope| {
+        let other_caller = scope.spawn(recover);
+        (recover(), other_caller.join().unwrap())
+    });
     let mut expected_replay = expected;
     expected_replay.replayed = true;
     assert_eq!(recovered, expected_replay);
+    assert_eq!(concurrent, recovered);
     assert_eq!(
         backend.zone_deprovision(&request(operation)).unwrap(),
         recovered
