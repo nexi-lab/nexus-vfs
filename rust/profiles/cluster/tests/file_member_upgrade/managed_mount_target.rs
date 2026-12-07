@@ -200,7 +200,7 @@ fn managed_mount_target_survives_leader_loss_and_cold_majority() {
     }
 }
 
-async fn reopen_public_api(member: &Member) -> (common::Daemon, common::ZoneRuntime) {
+pub(super) async fn reopen_public_api(member: &Member) -> (common::Daemon, common::ZoneRuntime) {
     let mut daemon = member.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
     daemon
         .wait_for_log("ZoneRuntimeService live", TIMEOUT)
