@@ -1,6 +1,6 @@
 //! Peer reads use the metadata view attached to the disk that serves them.
 use backends::storage::path_local::PathLocalBackend;
-use kernel::abc::object_store::{ObjectStore, StorageError, WriteResult};
+use kernel::abc::object_store::{BackendStat, ObjectStore, StorageError, WriteResult};
 use kernel::kernel::convenience::{KernelConvenience, MountOptions};
 use kernel::kernel::{Kernel, OperationContext};
 use kernel::meta_store::{LocalMetaStore, MetaStore};
@@ -9,7 +9,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 #[tokio::test]
-async fn peer_discovery_remains_readable_after_reopening_the_catalog() {
+async fn peer_reads_current_disk_bytes_after_reopening_the_catalog() {
     use nexus_raft::blob_fetcher::BlobFetcher;
     use nexus_raft::blob_fetcher_handler::KernelBlobFetcher;
 
@@ -43,15 +43,16 @@ async fn peer_discovery_remains_readable_after_reopening_the_catalog() {
         );
     }
 
+    let updated = b"edited while unmounted";
+    std::fs::write(disk.path().join("books/ledger"), updated).unwrap();
     let (store, kernel) = mount();
     let fetcher = KernelBlobFetcher::new(kernel.clone());
-    assert_eq!(fetcher.read_in_zone("root", path).await.unwrap(), payload);
+    assert_eq!(fetcher.read_in_zone("root", path).await.unwrap(), updated);
     assert_eq!(
         kernel.read(path, &ctx, 0, 0).unwrap().data.as_deref(),
-        Some(payload.as_slice())
+        Some(updated.as_slice())
     );
-    let row = store.get(path).unwrap().unwrap();
-    assert_eq!(row.content_id.as_deref(), Some("books/ledger"));
+    assert!(store.get(path).unwrap().is_none());
 }
 
 struct DiskRead {
@@ -72,6 +73,10 @@ impl ObjectStore for DiskRead {
             resume.recv_timeout(Duration::from_secs(10)).unwrap();
         }
         Ok(bytes)
+    }
+
+    fn stat(&self, path: &str) -> Result<BackendStat, StorageError> {
+        self.disk.stat(path)
     }
 
     fn write_content(
@@ -156,16 +161,18 @@ fn check_mount_replacement(remount_disk: bool) {
     assert!(replacement.get(path).unwrap().is_none());
     resume.send(()).unwrap();
     assert_eq!(request.join().unwrap().unwrap(), b"old contents");
-    let after_resume = replacement.get(path).unwrap().map(|row| row.size);
+    assert!(replacement.get(path).unwrap().is_none());
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     assert_eq!(runtime.block_on(handler.read(path)).unwrap(), expected);
-    let fresh = replacement.get(path).unwrap().unwrap();
-    assert_eq!(fresh.content_id.as_deref(), Some("ledger"));
-    let mounted_size = kernel.try_stat(path, "root").unwrap().unwrap().size;
+    assert_eq!(
+        kernel.try_stat(path, "root").unwrap().unwrap().size,
+        expected.len() as u64
+    );
+    assert!(replacement.get(path).unwrap().is_none());
     if remount_disk {
         *slot.write() = None;
         drop(handler);
@@ -173,26 +180,7 @@ fn check_mount_replacement(remount_disk: bool) {
         drop(replacement);
         drop(original);
         let reopened = LocalMetaStore::open(&database).unwrap();
-        assert_eq!(
-            (
-                after_resume,
-                fresh.size,
-                mounted_size,
-                reopened.get(path).unwrap().unwrap().size
-            ),
-            (
-                None,
-                expected.len() as u64,
-                expected.len() as u64,
-                expected.len() as u64
-            ),
-            "row after retired read, row after fresh read, mounted Stat, cold row"
-        );
-    } else {
-        assert_eq!(
-            (after_resume, fresh.size, mounted_size),
-            (None, expected.len() as u64, expected.len() as u64)
-        );
+        assert!(reopened.get(path).unwrap().is_none());
     }
 }
 
