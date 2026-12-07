@@ -21,12 +21,16 @@ pub struct StorageActivationView {
 }
 
 impl StorageActivationView {
-    pub(super) fn confirm(&self, observed: &Self) -> Result<()> {
-        if !Arc::ptr_eq(&self.incarnation, &observed.incarnation) {
+    fn confirm_incarnation(&self, incarnation: &Arc<()>) -> Result<()> {
+        if !Arc::ptr_eq(&self.incarnation, incarnation) {
             return Err(RaftError::Config(
                 "storage activation belongs to a different driver incarnation".into(),
             ));
         }
+        Ok(())
+    }
+
+    fn confirm_configuration(&self, observed: &Self) -> Result<()> {
         if self.term != observed.term
             || self.epoch != observed.epoch
             || self.configuration != observed.configuration
@@ -39,9 +43,22 @@ impl StorageActivationView {
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
-    pub(super) fn includes_joined_member(&self, id: u64, as_learner: bool) -> bool {
-        self.configuration.voters.contains(&id)
-            || (as_learner && self.configuration.learners.contains(&id))
+    pub(super) fn confirm(&self, observed: &Self) -> Result<()> {
+        observed.confirm_incarnation(&self.incarnation)?;
+        self.confirm_configuration(observed)
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn confirm_rejoin(&self, observed: &Self, id: u64, as_learner: bool) -> Result<()> {
+        self.confirm(observed)?;
+        let already_joined = self.configuration.voters.contains(&id)
+            || (as_learner && self.configuration.learners.contains(&id));
+        if self.member_readers != observed.member_readers || !already_joined {
+            return Err(RaftError::Config(
+                "member or required readers changed during rejoin".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Include every configured member, including learners and witnesses.
@@ -173,7 +190,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         &self,
         observed: &StorageActivationView,
     ) -> Result<()> {
-        self.storage_activation_view()?.confirm(observed)
+        observed.confirm_incarnation(&self.incarnation)?;
+        self.storage_activation_view()?
+            .confirm_configuration(observed)
     }
 
     pub(super) fn validate_storage_submission(&self, submission: &StorageSubmission) -> Result<()> {

@@ -88,16 +88,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         let Some(observed) = self.prepare_joining_readers(member, address).await? else {
             return Ok(());
         };
-        let current = self.storage_activation_view().await?;
-        current.confirm(&observed)?;
-        if current.member_readers != observed.member_readers
-            || !current.includes_joined_member(member, as_learner)
-        {
-            return Err(RaftError::Config(
-                "member or required readers changed during rejoin".into(),
-            ));
-        }
-        Ok(())
+        self.storage_activation_view()
+            .await?
+            .confirm_rejoin(&observed, member, as_learner)
     }
 }
 

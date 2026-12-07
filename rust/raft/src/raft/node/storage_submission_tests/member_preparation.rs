@@ -305,7 +305,7 @@ async fn mount_reader_admission_rechecks_the_floor_before_adding_a_learner() {
     drive(&mut driver, handle.campaign()).await.unwrap();
     let change = ConfChange {
         node_id: 2,
-        change_type: ConfChangeType::AddLearnerNode.into(),
+        change_type: ConfChangeType::AddLearnerNode,
         ..Default::default()
     };
     let pending = handle.prepare_member(change).await.unwrap();

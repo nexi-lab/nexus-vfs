@@ -95,6 +95,17 @@ fn mount_reference_reader_rechecks_a_returning_learner_on_its_original_network_i
         for member in [&founder, &fresh, &rolling] {
             assert!(roster.is_voter(member.id));
         }
+        // Applied entries are ordered. Both successors must see the write
+        // following the promotions before the planned founder shutdown.
+        write_marker(&mut writer, "after-promotions").await;
+        for reader in [&mut fresh_reader, &mut learner] {
+            await_local_marker(reader, "after-promotions").await;
+            let config = reader.get_cluster_info().await.unwrap().config.unwrap();
+            let mut voters: Vec<_> = config.voters.iter().map(|peer| peer.id).collect();
+            voters.sort_unstable();
+            assert_eq!(voters, [founder.id, fresh.id, rolling.id]);
+            assert!(config.learners.is_empty());
+        }
         (recovered, additional)
     });
     drop(group);
@@ -105,6 +116,7 @@ fn mount_reference_reader_rechecks_a_returning_learner_on_its_original_network_i
         .unwrap();
     runtime.block_on(async {
         let (_, _, mut writer) = elected(&[&fresh, &rolling], &config).await;
+        await_local_marker(&mut writer, "after-promotions").await;
         write_marker(&mut writer, "surviving-majority").await;
         for member in [&fresh, &rolling] {
             let mut reader = client(&member.endpoint(), &config).await;
