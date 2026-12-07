@@ -199,3 +199,88 @@ fn managed_mount_target_survives_leader_loss_and_cold_majority() {
         manager.shutdown();
     }
 }
+
+/// The operator can reach a cold target through the public deprovision RPC.
+#[test]
+fn managed_mount_target_grant_protects_public_deprovision_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let member = Member::new(dir.path(), 41, &ca, &key);
+    let manager = member.open_manager();
+    let config = ClientConfig {
+        tls: manager.registry().shared_tls(),
+        ..Default::default()
+    };
+    let granted_index = {
+        let zone = manager.create_zone(ZONE).unwrap();
+        assert!(zone.wait_for_leader(TIMEOUT));
+        let node = zone.consensus_node();
+        zone.runtime_handle().block_on(async {
+            for operation in [
+                Operation::Found { target: TARGET },
+                transfer(1, 1, Effect::Grant { publication: None }),
+            ] {
+                assert_eq!(
+                    node.commit_mount_reference(operation)
+                        .await
+                        .unwrap()
+                        .decision,
+                    Decision::Accepted
+                );
+            }
+            let close = Operation::Retire {
+                target: TARGET,
+                operation: [7; 16],
+            };
+            assert_eq!(
+                node.commit_mount_reference(close).await.unwrap().decision,
+                Decision::InUse
+            );
+            write_marker(
+                &mut client(&member.endpoint(), &config).await,
+                "grant-committed",
+            )
+            .await;
+        });
+        zone.applied_index()
+    };
+    manager.shutdown();
+    drop(manager);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut daemon = member.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
+        daemon
+            .wait_for_log("ZoneRuntimeService live", TIMEOUT)
+            .await
+            .unwrap();
+        let mut reader = client(&member.endpoint(), &config).await;
+        await_local_marker(&mut reader, "grant-committed").await;
+        let address: std::net::SocketAddr = member
+            .endpoint()
+            .strip_prefix("https://")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut api = common::ZoneRuntime::dial_tls(
+            address.port(),
+            &member.tls.ca_pem,
+            &member.tls.cert_pem,
+            &member.tls.key_pem,
+            TIMEOUT,
+        )
+        .await;
+        let status = api.zone_status(ZONE, "").await.unwrap();
+        assert!(status.cluster.unwrap().applied_index >= granted_index);
+        let refusal = api
+            .zone_deprovision(ZONE, "protect-outstanding-mount", "")
+            .await
+            .expect_err("a cold target with a committed grant must retain its replica");
+        assert_eq!(refusal.code(), tonic::Code::FailedPrecondition, "{refusal}");
+        await_local_marker(&mut reader, "grant-committed").await;
+    });
+}
