@@ -45,6 +45,8 @@ The existing journal records a request hash and a timestamp. A legacy pending un
 
 An old grant that observed the parent before unlink must have sampled the target before revocation. Once revocation commits, that sample is stale. A new sample requires a new parent read, which can no longer confirm the old generation. An old publication receipt cannot publish a later generation. Advancing one target-wide index also fences unrelated pending *new grants*; these retry the two reads. Unrelated ordinary file I/O does not participate.
 
+There is no bound on grant retries during sustained revocations. For example, another parent can release a different alias between every target sample and attempted grant. Both groups remain available throughout that schedule. Qualification must measure time to mount one alias while other parents repeatedly unmount on the same target, including over a slow link. The bounded safety check below cannot establish progress under this workload.
+
 When the parent or target is offline, accepted work survives in the owning group's committed state. A reconciler must be able to enumerate the parent's unsettled reservations and releases after restart. It may re-drive these steps through the same admission checks. Recovery cannot infer absence from an unreachable parent. If the parent disappears permanently, retirement of its references requires a durable, authorized retirement of that parent identity.
 
 ## Upgrade and acceptance
