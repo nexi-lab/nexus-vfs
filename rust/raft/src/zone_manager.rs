@@ -47,7 +47,7 @@ pub(crate) const DT_MOUNT: i32 = 2;
 /// Raft counter key for a zone's POSIX i_links_count.
 pub(crate) const I_LINKS_COUNT_KEY: &str = "__i_links_count__";
 
-fn read_links_count(state: &FullStateMachine) -> Result<i64> {
+pub(crate) fn read_links_count(state: &FullStateMachine) -> Result<i64> {
     let Some(bytes) = state.get_metadata(I_LINKS_COUNT_KEY)? else {
         return Ok(0);
     };
@@ -1711,6 +1711,9 @@ impl ZoneManager {
     /// Mirrors Python `ZoneManager.remove_zone(force=...)`.
     pub fn remove_zone(&self, zone_id: &str, force: bool) -> Result<()> {
         self.check_zone_removal(zone_id, force)?;
+        self.registry
+            .check_legacy_global_removal(zone_id)
+            .map_err(|e| RaftError::Raft(e.to_string()))?;
 
         let peers = self.registry.get_peers(zone_id).unwrap_or_default();
         let self_id = self.registry.node_id();
@@ -1732,7 +1735,12 @@ impl ZoneManager {
             Ok::<(), RaftError>(())
         })?;
 
-        self.remove_local_zone(zone_id)
+        self.remove_legacy_global_replica(zone_id)
+    }
+
+    fn remove_legacy_global_replica(&self, zone_id: &str) -> Result<()> {
+        bridge_block_on(self.rt().handle(), self.registry.remove_zone(zone_id))
+            .map_err(|e| RaftError::Raft(e.to_string()))
     }
 
     /// R12 deprovision leg 1: best-effort peer fan-out of the local-destroy
@@ -1774,13 +1782,30 @@ impl ZoneManager {
     /// Other members keep their storage and committed membership.
     pub fn remove_local_replica(&self, zone_id: &str, force: bool) -> Result<()> {
         self.check_zone_removal(zone_id, force)?;
-        bridge_block_on(self.rt().handle(), self.registry.remove_zone(zone_id))
-            .map_err(|e| RaftError::Raft(format!("Failed to remove zone: {}", e)))
+        bridge_block_on(
+            self.rt().handle(),
+            self.registry
+                .remove_zone_for(zone_id, crate::raft::ReplicaRemoval::Local),
+        )
+        .map_err(|e| RaftError::Raft(format!("Failed to remove zone: {}", e)))
     }
 
     /// Local teardown after the caller has authorized forced removal.
     pub fn remove_local_zone(&self, zone_id: &str) -> Result<()> {
         self.remove_local_replica(zone_id, true)
+    }
+
+    pub(crate) fn remove_retired_replica(
+        &self,
+        zone_id: &str,
+        decision: crate::zone_deletion_registry::ReplicaDeletion,
+    ) -> Result<()> {
+        bridge_block_on(
+            self.rt().handle(),
+            self.registry
+                .remove_zone_for(zone_id, crate::raft::ReplicaRemoval::Published(decision)),
+        )
+        .map_err(|error| RaftError::Raft(error.to_string()))
     }
 
     fn check_zone_removal(&self, zone_id: &str, force: bool) -> Result<()> {

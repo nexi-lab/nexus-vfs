@@ -42,3 +42,20 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         ))
     }
 }
+
+#[cfg(all(feature = "grpc", has_protos))]
+impl ZoneConsensus<crate::raft::FullStateMachine> {
+    pub(crate) fn mount_reference_reader_prepared(&self) -> bool {
+        MemberReader::MountReferences.included(
+            self.member_reader_mask
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    pub(crate) fn local_mount_target(&self) -> Result<Option<[u8; 16]>> {
+        self.state_machine
+            .try_read()
+            .map_err(|_| RaftError::InvalidState("replica is applying a change".into()))?
+            .mount_reference_target()
+    }
+}

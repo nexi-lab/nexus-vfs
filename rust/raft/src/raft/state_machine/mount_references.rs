@@ -83,6 +83,27 @@ fn put<T: Serialize>(rows: &mut Rows<'_>, key: &[u8], value: &T) -> Result<()> {
     Ok(())
 }
 
+/// Inspect a stopped replica without starting a Raft group or creating a database.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) fn cold_target(path: &std::path::Path) -> Result<Option<Id>> {
+    use redb::{ReadOnlyDatabase, ReadableDatabase};
+
+    let db = ReadOnlyDatabase::open(path).map_err(failed)?;
+    let txn = db.begin_read().map_err(failed)?;
+    let table = txn
+        .open_table(TableDefinition::<&[u8], &[u8]>::new(
+            super::TREE_CONTROL_STATE,
+        ))
+        .map_err(failed)?;
+    let row = table.get(key("lifecycle").as_slice()).map_err(failed)?;
+    row.map(|bytes| {
+        bincode::deserialize::<Lifecycle>(bytes.value())
+            .map(|life| life.target)
+            .map_err(failed)
+    })
+    .transpose()
+}
+
 impl FullStateMachine {
     fn mount_lifecycle(&self) -> Result<Option<Lifecycle>> {
         self.control_state
@@ -91,8 +112,8 @@ impl FullStateMachine {
             .transpose()
     }
 
-    pub(super) fn has_mount_lifecycle(&self) -> Result<bool> {
-        Ok(self.mount_lifecycle()?.is_some())
+    pub(crate) fn mount_reference_target(&self) -> Result<Option<[u8; 16]>> {
+        Ok(self.mount_lifecycle()?.map(|life| life.target))
     }
 
     pub(super) fn validate_mount_storage(&self, required: bool) -> Result<()> {

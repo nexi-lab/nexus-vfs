@@ -2605,7 +2605,7 @@ impl FullStateMachine {
 
 impl StateMachine for FullStateMachine {
     fn mount_target_initialized(&self) -> Result<bool> {
-        self.has_mount_lifecycle()
+        Ok(self.mount_reference_target()?.is_some())
     }
 
     fn file_format_enabled(&self) -> Result<bool> {

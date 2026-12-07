@@ -133,6 +133,7 @@ fn local_executor_retains_aged_pending_across_backend_instances() {
         receipt: None,
         error: None,
         updated_at_ms: 0,
+        mount_retirement: None,
     };
     let root = manager.get_zone(contracts::ROOT_ZONE_ID).unwrap();
     let storage = crate::control_state_store::ControlStateStore::new(

@@ -107,6 +107,23 @@ impl RaftStorage {
         Ok(MemberReader::MountReferences.included(self.member_reader_mask()?))
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn cold_mount_reader_required(path: &std::path::Path) -> Result<bool> {
+        let db = redb::ReadOnlyDatabase::open(path.join(RAFT_DB_FILE))
+            .map_err(|error| RaftError::Storage(error.to_string()))?;
+        let txn = db
+            .begin_read()
+            .map_err(|error| RaftError::Storage(error.to_string()))?;
+        let table = txn
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(TREE_STATE))
+            .map_err(|error| RaftError::Storage(error.to_string()))?;
+        let value = table
+            .get(KEY_FIRST_INDEX)
+            .map_err(|error| RaftError::Storage(error.to_string()))?;
+        let boundary = LogBoundary::decode(value.as_ref().map(|row| row.value()))?;
+        Ok(MemberReader::MountReferences.included(boundary.requirements))
+    }
+
     pub(crate) fn member_reader_mask(&self) -> Result<u8> {
         let all = LogBoundary::decode(self.state.get(KEY_FIRST_INDEX)?.as_deref())?.requirements;
         Ok(all & (FILE_BODIES | MOUNT_REFERENCES))
