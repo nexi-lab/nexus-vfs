@@ -580,7 +580,7 @@ impl ZoneConsensus<super::FullStateMachine> {
     pub(crate) async fn confirmed_file_view(
         &self,
     ) -> Result<Option<super::file_versions::FileView>> {
-        self.confirmed_file_read(|state| state.selected_file_view())
+        self.confirmed_read(|state| state.selected_file_view())
             .await
     }
 
@@ -589,7 +589,7 @@ impl ZoneConsensus<super::FullStateMachine> {
         &self,
         root: &str,
     ) -> Result<BTreeMap<u64, kernel::abc::meta_store::NativeMountReceipt>> {
-        self.confirmed_file_read(|state| state.applied_native_sources(root))
+        self.confirmed_read(|state| state.applied_native_sources(root))
             .await
     }
 
@@ -598,7 +598,7 @@ impl ZoneConsensus<super::FullStateMachine> {
         path: &str,
         lookup: kernel::abc::meta_store::NativeLookup,
     ) -> Result<Option<kernel::abc::meta_store::NativeSources>> {
-        self.confirmed_file_read(|state| self.applied_native_sources_covering(state, path, lookup))
+        self.confirmed_read(|state| self.applied_native_sources_covering(state, path, lookup))
             .await
     }
 
@@ -610,15 +610,6 @@ impl ZoneConsensus<super::FullStateMachine> {
     ) -> Result<Option<kernel::abc::meta_store::NativeSources>> {
         let zone = self.forward_ctx.as_ref().map(|ctx| ctx.zone_id.as_str());
         state.native_sources_covering(zone, path, lookup)
-    }
-
-    async fn confirmed_file_read<R>(
-        &self,
-        read: impl FnOnce(&super::FullStateMachine) -> Result<R>,
-    ) -> Result<R> {
-        tokio::time::timeout(REPLICA_READ_BUDGET, self.read_linearizable(read))
-            .await
-            .map_err(|_| RaftError::ReadBarrierTimeout)??
     }
 }
 
@@ -1395,6 +1386,13 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         rx.await.map_err(|_| RaftError::ChannelClosed)??;
         let sm = self.state_machine.read().await;
         Ok(f(&*sm))
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    async fn confirmed_read<R>(&self, read: impl FnOnce(&S) -> Result<R>) -> Result<R> {
+        tokio::time::timeout(REPLICA_READ_BUDGET, self.read_linearizable(read))
+            .await
+            .map_err(|_| RaftError::ReadBarrierTimeout)??
     }
 
     /// The leader's commit index, confirmed through ReadIndex — the first

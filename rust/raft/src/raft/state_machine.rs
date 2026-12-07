@@ -461,6 +461,13 @@ pub trait StateMachine: Send + Sync {
         Ok(false)
     }
 
+    fn mount_reference_receipt(
+        &self,
+        _operation: mount_references::Operation,
+    ) -> Result<Option<mount_references::Receipt>> {
+        Ok(None)
+    }
+
     fn file_format_enabled(&self) -> Result<bool> {
         Ok(false)
     }
@@ -2606,6 +2613,13 @@ impl FullStateMachine {
 impl StateMachine for FullStateMachine {
     fn mount_target_initialized(&self) -> Result<bool> {
         Ok(self.mount_reference_target()?.is_some())
+    }
+
+    fn mount_reference_receipt(
+        &self,
+        operation: mount_references::Operation,
+    ) -> Result<Option<mount_references::Receipt>> {
+        self.retained_mount_receipt(operation)
     }
 
     fn file_format_enabled(&self) -> Result<bool> {
