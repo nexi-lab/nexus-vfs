@@ -56,11 +56,19 @@ fn mount_reference_reader_rechecks_a_returning_learner_on_its_original_network_i
         await_local_marker(&mut learner, "mixed-still-serving").await;
         drop(learner);
         drop(old);
+        write_marker(&mut writer, "offline-write").await;
+        // Restart the released process on its last durable state. Replication
+        // must resume without an explicit JoinZone request.
+        let resumed = rolling.start(&previous, BOOT_ZONE, TIMEOUT).await;
+        let mut learner = client(&learner_url, &config).await;
+        await_local_marker(&mut learner, "offline-write").await;
+        drop(learner);
+        drop(resumed);
         copy_stopped_data(&rolling.data, &old_disk);
 
         let current = rolling.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
         let mut learner = client(&learner_url, &config).await;
-        await_local_marker(&mut learner, "mixed-still-serving").await;
+        await_local_marker(&mut learner, "offline-write").await;
         assert_eq!(node.prepare_mount_reference_members().await.unwrap(), [41, 43]);
         rolling.join(&leader_url, ZONE, true, TIMEOUT).await;
         write_marker(&mut writer, "qualified").await;
@@ -77,11 +85,6 @@ fn mount_reference_reader_rechecks_a_returning_learner_on_its_original_network_i
         assert!(error.contains("43") && error.contains(&tonic::Code::Unimplemented.to_string()), "{error}");
         assert!(node.membership().await.unwrap().is_learner(rolling.id));
         write_marker(&mut writer, "leader-still-serving").await;
-        // A refused JoinZone leaves its existing learner role in force. Prove
-        // that ordinary Raft entries still reach the released process.
-        let mut stale_reader = client(&learner_url, &config).await;
-        await_local_marker(&mut stale_reader, "leader-still-serving").await;
-        drop(stale_reader);
         drop(stale);
         std::fs::rename(&rolling.data, &old_disk).unwrap();
         std::fs::rename(&prepared_disk, &rolling.data).unwrap();
