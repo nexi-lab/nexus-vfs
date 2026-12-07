@@ -18,6 +18,7 @@ fn durable_contents(path: &Path) -> (u64, Vec<(String, Vec<u8>)>) {
     let mut records = state.list_control_state("replica-binding").unwrap();
     records.extend(state.list_control_state("content-version-v1").unwrap());
     records.extend(state.list_control_state("signed-crl-v1").unwrap());
+    records.extend(state.list_control_state("zone-mount-references-v1").unwrap());
     // The old reader inspects opaque records; it must not mutate current CRL bytes.
     records.extend(state.list_control_state("collaboration").unwrap());
     records.sort();
@@ -42,6 +43,9 @@ fn previous_reader_refuses_applied_compacted_and_snapshot_replica_formats() {
         "crl-applied",
         "crl-compacted",
         "crl-snapshot",
+        "mount-applied",
+        "mount-compacted",
+        "mount-snapshot",
     ] {
         let path = fixtures.join(fixture);
         let id = {

@@ -63,3 +63,55 @@ async fn committed_order_decides_competing_grant_and_retirement() {
         );
     }
 }
+
+#[test]
+fn mount_reference_fixtures_for_previous_reader() {
+    use super::durable_storage_fixtures::{install_snapshot, saved_image};
+    use crate::ZoneManager;
+    use std::time::Duration;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let destination = std::env::var_os("NEXUS_REPLICA_FORMAT_FIXTURES")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| temporary.path().to_owned());
+    let target = [1; 16];
+    for (name, compact) in [("mount-applied", false), ("mount-compacted", true)] {
+        let path = destination.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        {
+            let manager = ZoneManager::isolated(path.to_str().unwrap()).unwrap();
+            let root = manager.create_zone("root").unwrap();
+            assert!(root.wait_for_leader(Duration::from_secs(5)));
+            for operation in [
+                Operation::Found { target },
+                Operation::Retire {
+                    target,
+                    operation: [3; 16],
+                },
+            ] {
+                let result = manager
+                    .runtime_handle()
+                    .block_on(root.consensus_node().submit_storage_command(
+                        Command::MountReference(operation),
+                        StorageProtocol::MountReferences,
+                    ))
+                    .unwrap();
+                let CommandResult::Value(bytes) = result else {
+                    panic!("missing target receipt");
+                };
+                assert_eq!(
+                    bincode::deserialize::<Receipt>(&bytes).unwrap(),
+                    Receipt {
+                        operation,
+                        decision: Decision::Accepted
+                    }
+                );
+            }
+            manager.shutdown();
+        }
+        let image = saved_image(&path, compact);
+        if compact {
+            install_snapshot(&path, &destination.join("mount-snapshot"), &image);
+        }
+    }
+}

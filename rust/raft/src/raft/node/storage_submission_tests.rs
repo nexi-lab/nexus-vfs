@@ -1,7 +1,7 @@
 //! Typed authorities keep distinct proposal doors over the real Raft driver.
 
 use super::*;
-use crate::raft::{FullStateMachine, MembershipPolicy};
+use crate::raft::{FullStateMachine, MembershipPolicy, ZonePersistence};
 use crate::storage::RedbStore;
 use contracts::node_identity::{NodeIdentity, NodeIdentityRequest};
 use std::future::Future;
@@ -11,6 +11,8 @@ use tempfile::TempDir;
 
 mod activation;
 mod crl_format;
+#[path = "../../../tests/common/durable_storage_fixtures.rs"]
+mod durable_storage_fixtures;
 mod managed_activation;
 mod member_preparation;
 mod mount_references;
