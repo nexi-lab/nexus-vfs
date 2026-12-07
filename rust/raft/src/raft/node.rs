@@ -1389,7 +1389,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
-    async fn confirmed_read<R>(&self, read: impl FnOnce(&S) -> Result<R>) -> Result<R> {
+    pub(crate) async fn confirmed_read<R>(&self, read: impl FnOnce(&S) -> Result<R>) -> Result<R> {
         tokio::time::timeout(REPLICA_READ_BUDGET, self.read_linearizable(read))
             .await
             .map_err(|_| RaftError::ReadBarrierTimeout)??

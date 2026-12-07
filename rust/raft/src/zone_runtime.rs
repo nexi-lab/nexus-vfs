@@ -1166,6 +1166,7 @@ mod tests {
                 matches!(refused, ZoneRuntimeError::Internal(_)),
                 "{refused:?}"
             );
+            assert!(backend.journal.lookup(id).unwrap().is_none());
             assert!(backend.zm.get_links_count(zone).is_err());
             assert!(backend.zm.remove_local_replica(zone, false).is_err());
             assert!(backend
@@ -1184,7 +1185,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            deprovision("confirmed-empty").unwrap().outcome,
+            deprovision("short-count").unwrap().outcome,
             OUTCOME_DEPROVISIONED
         );
     }
