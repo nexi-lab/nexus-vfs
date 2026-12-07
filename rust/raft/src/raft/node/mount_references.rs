@@ -23,13 +23,33 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         } else {
             None
         };
-        let result = self
+        let submission = self
             .enqueue_storage(StorageSubmission {
                 command: Command::MountReference(operation),
                 protocol: StorageProtocol::MountReferences,
                 configuration,
             })
-            .await?;
+            .await;
+        let result = match submission {
+            Ok(applied) => applied,
+            Err(error) => {
+                if matches!(error, RaftError::NotLeader { .. }) {
+                    // A fresh operation can immediately follow the leader hint. A local
+                    // hit only selects the readback path; ReadIndex decides its result.
+                    if let Ok(state) = self.state_machine.try_read() {
+                        if matches!(state.mount_reference_receipt(operation), Ok(None)) {
+                            return Err(error);
+                        }
+                    }
+                } else if !error.proposal_outcome_unknown() {
+                    return Err(error);
+                }
+                return match self.read_mount_reference_receipt(operation).await {
+                    Ok(Some(receipt)) => Ok(receipt),
+                    _ => Err(error),
+                };
+            }
+        };
         if let CommandResult::Value(bytes) = result {
             let receipt: Receipt = bincode::deserialize(&bytes)
                 .map_err(|e| RaftError::ProposalOutcomeUnknown(e.to_string()))?;
@@ -40,6 +60,16 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         Err(RaftError::ProposalOutcomeUnknown(
             "unexpected mount-reference receipt".into(),
         ))
+    }
+
+    /// Look up an exact retained decision at a quorum-confirmed read point.
+    /// A missing receipt leaves the operation's outcome undetermined.
+    pub async fn read_mount_reference_receipt(
+        &self,
+        operation: Operation,
+    ) -> Result<Option<Receipt>> {
+        self.confirmed_read(|state| state.mount_reference_receipt(operation))
+            .await
     }
 }
 

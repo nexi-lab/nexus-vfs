@@ -242,3 +242,62 @@ fn target_reader_floor_composes_with_other_storage_in_either_order() {
             .is_err());
     }
 }
+
+#[test]
+fn retained_decisions_match_target_sequence_generation_effect_and_retirement_id() {
+    let db = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&db).unwrap();
+    let found = Operation::Found { target: TARGET };
+    let grant = transfer(PARENT, 1, GRANT);
+    let release = transfer(PARENT, 2, Effect::Release);
+    let lookup = |sm: &FullStateMachine, op| {
+        sm.retained_mount_receipt(op).unwrap().map(|r| {
+            assert_eq!(r.operation, op);
+            r.decision
+        })
+    };
+    assert_eq!(lookup(&sm, found), None);
+    assert_eq!(apply(&mut sm, found), Decision::Accepted);
+    assert_eq!(apply(&mut sm, grant), Decision::Accepted);
+    assert_eq!(lookup(&sm, grant), Some(Decision::Accepted));
+    let Operation::Transfer { change, .. } = grant else {
+        unreachable!()
+    };
+    for mismatch in [
+        Operation::Transfer {
+            target: OTHER,
+            change,
+        },
+        Operation::Transfer {
+            target: TARGET,
+            change: Change {
+                generation: 15,
+                ..change
+            },
+        },
+        transfer(OTHER, 1, GRANT),
+        transfer(PARENT, 1, Effect::Release),
+        release,
+    ] {
+        assert_eq!(lookup(&sm, mismatch), None);
+    }
+    assert_eq!(apply(&mut sm, close()), Decision::InUse);
+    assert_eq!(lookup(&sm, close()), None);
+    assert_eq!(apply(&mut sm, release), Decision::Accepted);
+    assert_eq!(lookup(&sm, grant), None);
+    assert_eq!(apply(&mut sm, close()), Decision::Accepted);
+    assert_eq!(lookup(&sm, close()), Some(Decision::Accepted));
+    assert_eq!(
+        lookup(
+            &sm,
+            Operation::Retire {
+                target: TARGET,
+                operation: OTHER
+            }
+        ),
+        None
+    );
+    let refused = transfer(OTHER, 1, GRANT);
+    assert_eq!(apply(&mut sm, refused), Decision::Closed);
+    assert_eq!(lookup(&sm, refused), Some(Decision::Closed));
+}
