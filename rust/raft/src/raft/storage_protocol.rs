@@ -14,6 +14,22 @@ pub(crate) enum StorageProtocol {
     MountReferences,
 }
 
+/// Reader floors that must be prepared on every full member joining a managed group.
+/// The discriminants are bits in the durable log-boundary record.
+#[cfg(feature = "consensus")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemberReader {
+    Files = 2,
+    MountReferences = 4,
+}
+
+#[cfg(feature = "consensus")]
+impl MemberReader {
+    pub(crate) fn included(self, mask: u8) -> bool {
+        mask & self as u8 != 0
+    }
+}
+
 impl Command {
     #[cfg(feature = "consensus")]
     pub(crate) fn requires_activation_qualification(&self) -> bool {

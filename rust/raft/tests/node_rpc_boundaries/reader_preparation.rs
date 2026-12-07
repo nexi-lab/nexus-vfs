@@ -44,6 +44,10 @@ async fn reader_preparation_acknowledges_durable_original_full_node_store() {
     assert!(matches!(refusal, TransportError::Connection(ref text)
         if text == "storage reader preparation requires an exact cluster Node channel"));
 
+    assert!(matches!(
+        general.prepare_mount_reference_reader("root").await,
+        Err(TransportError::Connection(_))
+    ));
     let mut control = clients.get_node(&address).await.unwrap();
     assert_eq!(clients.connection_count().await, 2);
     let node = server.registry.get_node("root").unwrap();
@@ -115,6 +119,14 @@ async fn reader_preparation_refuses_agent_replica_and_plaintext_without_durable_
             let error = client
                 .prepare_replica_control_reader_v1(PrepareReplicaControlReaderRequest {
                     zone_id: zone.into(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::PermissionDenied);
+            let error = client
+                .prepare_storage_reader(nexus_raft::transport::proto::PrepareStorageReaderRequest {
+                    zone_id: zone.into(),
+                    reader: nexus_raft::transport::proto::StorageReader::MountReferencesV1 as i32,
                 })
                 .await
                 .unwrap_err();
@@ -290,6 +302,14 @@ async fn reader_preparation_acknowledges_original_witness_store_without_leadersh
         .get_node(&NodeAddress::new(7, format!("http://{address}")))
         .await
         .unwrap();
+    let refusal = client
+        .prepare_mount_reference_reader("root")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refusal, TransportError::Status(ref status) if status.code() == tonic::Code::FailedPrecondition && status.message().contains("full members")),
+        "{refusal}"
+    );
     client.prepare_replica_control_reader("root").await.unwrap();
     assert!(!node.is_leader());
     assert_eq!(node.last_index(), last);
@@ -310,6 +330,7 @@ async fn reader_preparation_acknowledges_original_witness_store_without_leadersh
     drop(node);
     drop(registry);
     let store = reopened(directory.path());
+    assert!(!store.mount_reference_reader_required().unwrap());
     assert!(store.replica_control_reader_required().unwrap());
     assert_eq!(store.last_index_impl().unwrap(), last);
 }

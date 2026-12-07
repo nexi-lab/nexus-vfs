@@ -136,6 +136,10 @@ async fn all_configured_learners_prepare_but_unconfigured_routes_do_not() {
     let state_before = log_state(&node).await;
     let prepared = node.prepare_replica_control_members().await.unwrap();
     assert_eq!(prepared.member_ids(), vec![1, 2, 3]);
+    assert_eq!(
+        node.prepare_mount_reference_members().await.unwrap(),
+        [1, 2, 3]
+    );
     assert_eq!(pool.connection_count().await, 2);
     assert_eq!(
         node.last_index(),
@@ -152,6 +156,8 @@ async fn all_configured_learners_prepare_but_unconfigured_routes_do_not() {
         let storage =
             nexus_raft::raft::RaftStorage::open(directory.path().join(zone).join("raft")).unwrap();
         assert!(storage.replica_control_reader_required().unwrap());
+        assert!(storage.mount_reference_reader_required().unwrap());
+        assert!(!storage.file_reader_required().unwrap());
     }
 }
 

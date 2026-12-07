@@ -406,3 +406,8 @@ fn activate(manager: &ZoneManager, write_url: &str, read_url: &str, config: &Cli
         await_local_marker(&mut reader, "after-activation").await;
     });
 }
+
+#[path = "file_member_upgrade/mount_reference_readers.rs"]
+mod mount_reference_readers;
+#[path = "file_member_upgrade/mount_reference_reconnect.rs"]
+mod mount_reference_reconnect;

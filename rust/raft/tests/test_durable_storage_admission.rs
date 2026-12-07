@@ -266,12 +266,28 @@ fn replica_format_fixtures_for_previous_reader() {
             install_snapshot(&path, &destination.join(snapshot_name), &snapshot);
         }
     }
-    reader_floor_fixtures(&destination, false);
-    reader_floor_fixtures(&destination, true);
+    for reader in [
+        Reader::ReplicaControl,
+        Reader::Files,
+        Reader::MountReferences,
+    ] {
+        reader_floor_fixtures(&destination, reader);
+    }
 }
 
-fn reader_floor_fixtures(destination: &Path, files: bool) {
-    let prefix = if files { "file-reader" } else { "reader" };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    ReplicaControl,
+    Files,
+    MountReferences,
+}
+
+fn reader_floor_fixtures(destination: &Path, reader: Reader) {
+    let prefix = match reader {
+        Reader::ReplicaControl => "reader",
+        Reader::Files => "file-reader",
+        Reader::MountReferences => "mount-reader",
+    };
     for phase in ["prepared", "compacted", "snapshot"] {
         let directory = destination.join(format!("{prefix}-{phase}"));
         std::fs::create_dir_all(&directory).unwrap();
@@ -281,7 +297,7 @@ fn reader_floor_fixtures(destination: &Path, files: bool) {
         snapshot.mut_metadata().term = 2;
         let donor = RedbStore::open_temporary().unwrap();
         let mut full = FullStateMachine::new(&donor).unwrap();
-        let command = if files {
+        let command = if reader == Reader::Files {
             nexus_raft::raft::Command::EnableFileFormat
         } else {
             nexus_raft::raft::Command::Noop
@@ -311,10 +327,10 @@ fn reader_floor_fixtures(destination: &Path, files: bool) {
                 ..Default::default()
             })
             .unwrap();
-        if files {
-            storage.prepare_file_reader().unwrap();
-        } else {
-            storage.prepare_replica_control_reader().unwrap();
+        match reader {
+            Reader::ReplicaControl => storage.prepare_replica_control_reader().unwrap(),
+            Reader::Files => storage.prepare_file_reader().unwrap(),
+            Reader::MountReferences => storage.prepare_mount_reference_reader().unwrap(),
         }
         if phase == "compacted" {
             storage.store_snapshot(&snapshot).unwrap();
@@ -324,11 +340,21 @@ fn reader_floor_fixtures(destination: &Path, files: bool) {
         }
         drop(storage);
 
-        // A file-serving zone needs full members, including after log compaction.
+        // Each floor retains its eligible member roles after recovery.
         for witness in [false, true] {
             let storage = RaftStorage::open(&directory).unwrap();
-            assert_eq!(storage.file_reader_required().unwrap(), files);
-            assert_eq!(storage.replica_control_reader_required().unwrap(), !files);
+            assert_eq!(
+                storage.file_reader_required().unwrap(),
+                reader == Reader::Files
+            );
+            assert_eq!(
+                storage.mount_reference_reader_required().unwrap(),
+                reader == Reader::MountReferences
+            );
+            assert_eq!(
+                storage.replica_control_reader_required().unwrap(),
+                reader == Reader::ReplicaControl
+            );
             let config = RaftConfig {
                 id: 1,
                 is_witness: witness,
@@ -341,10 +367,10 @@ fn reader_floor_fixtures(destination: &Path, files: bool) {
             if witness {
                 let state = WitnessStateMachine::new(&state_store).unwrap();
                 let boot = ZoneConsensus::new(config, storage, state, None);
-                if files {
+                if reader != Reader::ReplicaControl {
                     assert!(
                         matches!(boot, Err(nexus_raft::raft::RaftError::Config(reason))
-                        if reason == "prepared file storage requires a full managed member")
+                        if reason.contains("requires a full managed member"))
                     );
                 } else {
                     assert!(boot.unwrap().0.is_witness());

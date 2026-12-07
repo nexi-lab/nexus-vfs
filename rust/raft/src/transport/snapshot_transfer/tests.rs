@@ -786,6 +786,13 @@ impl wire::zone_transport_service_server::ZoneTransportService for Forgetful {
         Err(tonic::Status::unimplemented("not part of this receiver"))
     }
 
+    async fn prepare_storage_reader(
+        &self,
+        _: tonic::Request<wire::PrepareStorageReaderRequest>,
+    ) -> Result<tonic::Response<wire::PrepareStorageReaderResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not part of this receiver"))
+    }
+
     async fn prepare_file_reader_v7(
         &self,
         _: tonic::Request<wire::PrepareFileReaderRequest>,

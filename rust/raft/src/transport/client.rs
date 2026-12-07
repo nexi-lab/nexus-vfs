@@ -433,23 +433,53 @@ impl RaftClient {
         })
     }
 
+    pub async fn prepare_mount_reference_reader(&mut self, zone_id: &str) -> Result<()> {
+        self.prepare_member_reader(zone_id, crate::raft::MemberReader::MountReferences)
+            .await
+    }
+
     pub async fn prepare_file_reader(&mut self, zone_id: &str) -> Result<()> {
+        self.prepare_member_reader(zone_id, crate::raft::MemberReader::Files)
+            .await
+    }
+
+    pub(crate) async fn prepare_member_reader(
+        &mut self,
+        zone_id: &str,
+        reader: crate::raft::MemberReader,
+    ) -> Result<()> {
         if !self.is_node_channel {
             return Err(TransportError::Connection(
-                "file reader preparation requires an exact cluster Node channel".into(),
+                "reader preparation requires an exact cluster Node channel".into(),
             ));
         }
-        let reply = self
-            .inner_mut()?
-            .prepare_file_reader_v7(super::proto::PrepareFileReaderRequest {
-                zone_id: zone_id.to_owned(),
-            })
-            .await?
-            .into_inner();
-        if !reply.prepared {
-            return Err(TransportError::Rpc(
-                "peer did not acknowledge the file reader".into(),
-            ));
+        let acknowledged = match reader {
+            crate::raft::MemberReader::MountReferences => {
+                let requested = super::proto::StorageReader::MountReferencesV1 as i32;
+                self.inner_mut()?
+                    .prepare_storage_reader(super::proto::PrepareStorageReaderRequest {
+                        zone_id: zone_id.to_owned(),
+                        reader: requested,
+                    })
+                    .await?
+                    .into_inner()
+                    .prepared
+                    == requested
+            }
+            crate::raft::MemberReader::Files => {
+                self.inner_mut()?
+                    .prepare_file_reader_v7(super::proto::PrepareFileReaderRequest {
+                        zone_id: zone_id.to_owned(),
+                    })
+                    .await?
+                    .into_inner()
+                    .prepared
+            }
+        };
+        if !acknowledged {
+            return Err(TransportError::Rpc(format!(
+                "peer did not acknowledge the requested {reader:?} reader"
+            )));
         }
         Ok(())
     }

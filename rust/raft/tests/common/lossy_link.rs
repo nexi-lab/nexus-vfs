@@ -17,9 +17,9 @@ use nexus_raft::transport::proto::nexus::raft::{
     zone_transport_service_client::ZoneTransportServiceClient,
     zone_transport_service_server::{ZoneTransportService, ZoneTransportServiceServer},
     PrepareFileReaderRequest, PrepareFileReaderResponse, PrepareReplicaControlReaderRequest,
-    PrepareReplicaControlReaderResponse, ReplicateEntriesRequest, ReplicateEntriesResponse,
-    SnapshotChunkRequest, SnapshotChunkResponse, SnapshotEcStateRequest, SnapshotEcStateResponse,
-    StepMessageRequest, StepMessageResponse,
+    PrepareReplicaControlReaderResponse, PrepareStorageReaderRequest, PrepareStorageReaderResponse,
+    ReplicateEntriesRequest, ReplicateEntriesResponse, SnapshotChunkRequest, SnapshotChunkResponse,
+    SnapshotEcStateRequest, SnapshotEcStateResponse, StepMessageRequest, StepMessageResponse,
 };
 use protobuf::Message as _;
 use raft_proto::eraftpb::MessageType;
@@ -179,6 +179,16 @@ impl ZoneTransportService for LossyLink {
         self.target
             .clone()
             .step_replica_control_v1(request.into_inner())
+            .await
+    }
+
+    async fn prepare_storage_reader(
+        &self,
+        request: Request<PrepareStorageReaderRequest>,
+    ) -> Result<Response<PrepareStorageReaderResponse>, Status> {
+        self.target
+            .clone()
+            .prepare_storage_reader(request.into_inner())
             .await
     }
 

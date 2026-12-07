@@ -87,10 +87,18 @@ impl MembershipPolicy {
         storage: &RaftStorage,
         state_machine: &dyn StateMachine,
     ) -> Result<()> {
+        let prepared = storage.member_reader_mask()?;
+        if super::MemberReader::MountReferences.included(prepared)
+            && (config.is_witness || self != Self::Managed)
+        {
+            return Err(RaftError::Config(
+                "prepared mount-reference storage requires a full managed member".into(),
+            ));
+        }
         let replica_reader = storage.replica_control_reader_required()?;
         self.validate_file_storage(
             config.is_witness,
-            storage.file_reader_required()?,
+            super::MemberReader::Files.included(prepared),
             state_machine.file_format_enabled()?,
         )?;
         state_machine.validate_storage_reader(self, replica_reader)?;
