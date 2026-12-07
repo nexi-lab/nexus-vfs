@@ -33,6 +33,11 @@ fn applied_row<'a>(
     result: &'a CommandResult,
 ) -> Option<(&'a str, Option<&'a [u8]>)> {
     match (command, result) {
+        (Command::ParentMount(_), CommandResult::ParentMount(outcome)) => outcome
+            .row
+            .as_ref()
+            .map(|(key, row)| (key.as_str(), Some(row.as_slice()))),
+
         (Command::SetMetadata { key, value }, CommandResult::Success)
         | (
             Command::CasSetMetadata { key, value, .. },

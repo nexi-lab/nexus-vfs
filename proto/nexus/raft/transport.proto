@@ -306,6 +306,7 @@ enum StorageReader {
   reserved "STORAGE_READER_MOUNT_REFERENCES_V1";
   // A full member can admit, apply and recover the managed target ledger.
   STORAGE_READER_MANAGED_MOUNT_TARGET_V1 = 2;
+  STORAGE_READER_MANAGED_MOUNT_PARENT_V1 = 3;
 }
 message PrepareStorageReaderRequest {
   string zone_id = 1;

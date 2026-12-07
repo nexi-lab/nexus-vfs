@@ -25,6 +25,7 @@ pub struct StorageReaders {
     pub replica_control: bool,
     pub files: bool,
     pub mount_references: bool,
+    pub parent_mounts: bool,
 }
 
 impl StorageReaders {
@@ -34,6 +35,7 @@ impl StorageReaders {
             replica_control,
             files: super::MemberReader::Files.included(mask),
             mount_references: super::MemberReader::MountReferences.included(mask),
+            parent_mounts: super::MemberReader::ParentMounts.included(mask),
         }
     }
 }
@@ -59,6 +61,16 @@ impl MembershipPolicy {
             let protocol = command.storage_protocol();
             let qualified_replica = readers.replica_control
                 && protocol == Some(super::storage_protocol::StorageProtocol::ReplicaControl);
+            if protocol == Some(super::storage_protocol::StorageProtocol::ParentMounts) {
+                if cfg!(all(feature = "grpc", has_protos))
+                    && (self == Self::FixedLocal || readers.parent_mounts)
+                {
+                    return Ok(());
+                }
+                return Err(RaftError::Config(
+                    "parent mount log requires a qualified namespace reader".into(),
+                ));
+            }
             if protocol == Some(super::storage_protocol::StorageProtocol::Files) {
                 return if self == Self::Managed && readers.files {
                     super::state_machine::file_format::require_file_codec()
@@ -112,6 +124,15 @@ impl MembershipPolicy {
         state_machine: &dyn StateMachine,
     ) -> Result<()> {
         let prepared = storage.member_reader_mask()?;
+        if super::MemberReader::ParentMounts.included(prepared)
+            && (config.is_witness
+                || self != Self::Managed
+                || !cfg!(all(feature = "grpc", has_protos)))
+        {
+            return Err(RaftError::Config(
+                "parent mount reader requires a full managed namespace member".into(),
+            ));
+        }
         if super::MemberReader::MountReferences.included(prepared)
             && (config.is_witness || self != Self::Managed)
         {

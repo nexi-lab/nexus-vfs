@@ -34,7 +34,9 @@ mod metadata_rename;
 mod mount_projection;
 #[cfg(feature = "grpc")]
 pub(crate) use mount_projection::MountUpdate;
+pub mod mount_parent;
 pub mod mount_references;
+mod mount_rows;
 mod node_identity;
 mod protected_metadata;
 mod record_guard;
@@ -56,6 +58,7 @@ const OWNED_CONTROL_NAMESPACES: &[&str] = &[
     contracts::constants::CONTROL_NS_REPLICA,
     crl_control::NAMESPACE,
     mount_references::NAMESPACE,
+    mount_parent::NAMESPACE,
 ];
 
 fn owned_control_namespace(namespace: &str) -> bool {
@@ -365,6 +368,7 @@ pub enum Command {
     FileVersion(file_format::Operation),
     EnableFileFormat,
     MountReference(mount_references::Operation),
+    ParentMount(Box<mount_parent::Operation>),
 }
 
 impl Command {
@@ -436,7 +440,10 @@ pub enum CommandResult {
     /// The path has no admitted conditional metadata image.
     ConditionalMetadataUnsupported,
     /// Adoption preserves the current image. A changed legacy image conflicts.
-    ProtectedMetadata { protected: bool },
+    ProtectedMetadata {
+        protected: bool,
+    },
+    ParentMount(mount_parent::Outcome),
 }
 
 // Advisory lock types — `HolderInfo`, `LockInfo`, `LockAcquireResult`,
@@ -1189,6 +1196,8 @@ pub struct FullStateMachine {
     /// [`Self::get_control_state`] / [`Self::list_control_state`]. Keyed by
     /// ``namespace\0key``.
     control_state: RedbTree,
+    #[cfg(all(feature = "grpc", has_protos))]
+    mount_parent_active: std::sync::atomic::AtomicBool,
     file_versions: RedbTree,
     /// Advisory lock SSOT — shared with the kernel's `LockManager`.
     advisory: Arc<Mutex<LockState>>,
@@ -1310,6 +1319,10 @@ impl FullStateMachine {
             },
             metadata,
             stream_entries,
+            #[cfg(all(feature = "grpc", has_protos))]
+            mount_parent_active: std::sync::atomic::AtomicBool::new(
+                control_state.get(&mount_parent::identity_key())?.is_some(),
+            ),
             control_state,
             file_versions,
             advisory,
@@ -1984,6 +1997,7 @@ impl FullStateMachine {
     /// inside a caller-provided transaction for atomicity with `last_applied`.
     fn execute(&self, command: &Command) -> Result<CommandResult> {
         match command {
+            Command::ParentMount(_) => Err(super::RaftError::InvalidState("parent mounts require consensus".into())),
             Command::MountReference(_) => Err(super::RaftError::InvalidState("mount references require consensus".into())),
             Command::FileVersion(_) | Command::EnableFileFormat => Err(super::RaftError::InvalidState("file publication requires consensus".into())),
             Command::SetMetadata { key, value } => self.apply_set_metadata(key, value),
@@ -2084,6 +2098,12 @@ impl FullStateMachine {
     ) -> Result<CommandResult> {
         #[cfg(not(all(feature = "grpc", has_protos)))]
         let _ = index;
+        #[cfg(all(feature = "grpc", has_protos))]
+        if self.refuses_parent_namespace_write(txn, command)? {
+            return Ok(CommandResult::Error(
+                "mount namespace modification requires its parent authority".into(),
+            ));
+        }
         if self.requires_file_publisher(txn, command)? {
             return Ok(CommandResult::Error(
                 "this zone requires replicated file publication".into(),
@@ -2126,6 +2146,18 @@ impl FullStateMachine {
             } => self.retire_record_guard_in_txn(txn, key, expected_version, value, *incarnation),
             #[cfg(all(feature = "grpc", has_protos))]
             Command::FileVersion(op) => self.apply_file_version(txn, index, op),
+            #[cfg(all(feature = "grpc", has_protos))]
+            Command::ParentMount(op) => {
+                let outcome = self.apply_parent_mount(txn, index, op)?;
+                if let Some((path, _)) = &outcome.row {
+                    self.refresh_tracked_version(txn, path)?;
+                }
+                Ok(CommandResult::ParentMount(outcome))
+            }
+            #[cfg(not(all(feature = "grpc", has_protos)))]
+            Command::ParentMount(_) => Err(super::RaftError::UnsupportedOperation(
+                "parent mount codec unavailable",
+            )),
             Command::MountReference(operation) => self.apply_mount_reference(txn, operation),
             #[cfg(all(feature = "grpc", has_protos))]
             Command::EnableFileFormat => self.enable_file_format(txn),
@@ -2745,6 +2777,10 @@ impl StateMachine for FullStateMachine {
     }
 
     fn requires_strong_consistency(&self, command: &Command) -> Result<bool> {
+        #[cfg(all(feature = "grpc", has_protos))]
+        if self.ec_requires_mount_parent(command)? {
+            return Ok(true);
+        }
         Ok(command.requires_conditional_sc()
             || command.requires_replica_sc()
             || super::member_address::is_record_command(command)
@@ -2885,16 +2921,22 @@ impl StateMachine for FullStateMachine {
     }
 
     fn ec_state_snapshot(&self) -> Result<Vec<Command>> {
-        // EC anti-entropy snapshot = metadata registers only. `list_metadata`
-        // skips internal `__` keys → SetMetadata. LWW-idempotent on the
-        // receiver; Sc-plane keys are byte-identical there so they no-op, only
-        // missed EC keys change. DT_STREAM entries are NOT here: streams are
-        // strong consistency (raft-committed), replicated via the log itself,
-        // never the EC plane.
+        // An eventually consistent image carries ordinary registers. A published
+        // mount and a directory awaiting release both belong to the parent log.
         let replicated_files = self.file_format_enabled()?;
         let protected = self.protected_metadata_paths()?;
-        Ok(self
-            .list_metadata("")?
+        let txn = self
+            .metadata
+            .raw_db()
+            .begin_read()
+            .map_err(|e| super::RaftError::Storage(e.to_string()))?;
+        #[cfg(all(feature = "grpc", has_protos))]
+        let protected = {
+            let mut excluded = protected;
+            self.exclude_reserved_mount_paths(&txn, &mut excluded)?;
+            excluded
+        };
+        Ok(Self::list_metadata_in(&txn, self.metadata.name(), "")?
             .into_iter()
             .filter(|(key, _)| {
                 !(replicated_files && key.starts_with('/'))
@@ -3008,6 +3050,14 @@ impl StateMachine for FullStateMachine {
     fn apply_membership(&mut self, index: u64, commands: &[Command]) -> Result<()> {
         if index <= self.last_applied.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        if commands
+            .iter()
+            .any(|c| matches!(c, Command::ParentMount(_)))
+        {
+            return Err(super::RaftError::InvalidState(
+                "parent reservation needs its own log index".into(),
+            ));
         }
         let commands = if commands.is_empty() {
             std::slice::from_ref(&Command::Noop)
@@ -3276,6 +3326,9 @@ impl FullStateMachine {
             mount_projection::notify(&sink, MountUpdate::Image(image));
         }
         self.invalidate_metadata_image();
+        #[cfg(all(feature = "grpc", has_protos))]
+        self.mount_parent_active
+            .store(self.mount_parent_identity()?.is_some(), Ordering::Release);
         // Update in-memory state only after both writes succeed.
         self.last_applied
             .store(snapshot.last_applied, Ordering::Release);

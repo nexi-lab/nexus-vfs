@@ -1,0 +1,372 @@
+mod cost;
+
+use super::*;
+use crate::{
+    raft::{
+        mount_references::{Change, Effect, Operation as Target},
+        Command, CommandResult, FullStateMachine, StateMachine,
+    },
+    storage::RedbStore,
+};
+const P: Id = [1; 16];
+const T: Id = [2; 16];
+
+fn owner() -> Parent {
+    Parent {
+        id: P,
+        zone: "root".into(),
+    }
+}
+fn mount(path: &str) -> Intent {
+    Intent::Mount {
+        path: path.into(),
+        selection: Selection {
+            target: T,
+            zone: "library".into(),
+            subtree: "/docs".into(),
+            publication: Some([9; 16]),
+        },
+    }
+}
+fn accept(id: &str, intent: Intent) -> Operation {
+    Operation::Accept {
+        parent: P,
+        operation_id: id.into(),
+        intent,
+    }
+}
+fn apply(sm: &mut FullStateMachine, op: Operation) -> Outcome {
+    match sm
+        .apply(
+            sm.last_applied_index() + 1,
+            &Command::ParentMount(Box::new(op)),
+        )
+        .unwrap()
+    {
+        CommandResult::ParentMount(outcome) => outcome,
+        other => panic!("unexpected committed result {other:?}"),
+    }
+}
+fn settle(sm: &mut FullStateMachine, operation: Target, decision: Decision) -> Outcome {
+    apply(
+        sm,
+        Operation::Settle(Receipt {
+            operation,
+            decision,
+        }),
+    )
+}
+
+#[test]
+fn reservations_recover_in_order_and_show_only_settled_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("parent");
+    let (original, first_gen, second) = {
+        let store = RedbStore::open(&db).unwrap();
+        let mut sm = FullStateMachine::new(&store).unwrap();
+        assert_eq!(
+            apply(&mut sm, Operation::Found(owner())).status,
+            Status::Founded
+        );
+        let first = apply(&mut sm, accept("first", mount("/shelf")));
+        assert_eq!(first.status, Status::Pending);
+        let again = apply(&mut sm, accept("same-choice", mount("/shelf")));
+        assert_eq!(again.generation, first.generation);
+        let next = apply(&mut sm, accept("next", mount("/index")));
+        assert_ne!(next.generation, first.generation);
+        assert_eq!(
+            apply(&mut sm, accept("first", mount("/changed"))).status,
+            Status::RequestConflict
+        );
+        assert!(sm.get_metadata("/shelf").unwrap().is_none());
+        (
+            sm.pending_mount_transfer(T, "library").unwrap().unwrap(),
+            first.generation.unwrap(),
+            next.generation.unwrap(),
+        )
+    };
+    let store = RedbStore::open(&db).unwrap();
+    let mut sm = FullStateMachine::new(&store).unwrap();
+    let early = Target::Transfer {
+        target: T,
+        change: Change {
+            parent: P,
+            generation: second,
+            sequence: 2,
+            effect: Effect::Grant {
+                publication: Some([9; 16]),
+            },
+        },
+    };
+    assert_eq!(
+        settle(&mut sm, early, Decision::Accepted).status,
+        Status::UnmatchedReceipt
+    );
+    assert_eq!(
+        sm.pending_mount_transfer(T, "library").unwrap(),
+        Some(original)
+    );
+    let Target::Transfer { change, .. } = original else {
+        unreachable!()
+    };
+    for wrong in [
+        Target::Transfer {
+            target: [8; 16],
+            change,
+        },
+        Target::Transfer {
+            target: T,
+            change: Change {
+                parent: [8; 16],
+                ..change
+            },
+        },
+        Target::Transfer {
+            target: T,
+            change: Change {
+                effect: Effect::Release,
+                ..change
+            },
+        },
+        Target::Transfer {
+            target: T,
+            change: Change {
+                generation: first_gen + 1,
+                ..change
+            },
+        },
+    ] {
+        assert_eq!(
+            settle(&mut sm, wrong, Decision::Accepted).status,
+            Status::UnmatchedReceipt
+        );
+    }
+    assert_eq!(
+        settle(&mut sm, original, Decision::SequenceGap).status,
+        Status::UnmatchedReceipt
+    );
+    assert!(sm.get_metadata("/shelf").unwrap().is_none());
+    let snapshot = sm.snapshot().unwrap();
+    let other = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&other).unwrap();
+    restored.restore_snapshot(&snapshot).unwrap();
+    for source in [&mut sm, &mut restored] {
+        assert_eq!(
+            source.pending_mount_transfer(T, "library").unwrap(),
+            Some(original)
+        );
+        assert_eq!(
+            settle(source, original, Decision::Accepted).status,
+            Status::Mounted
+        );
+        assert_eq!(
+            apply(source, accept("same-choice", mount("/shelf"))).status,
+            Status::Mounted
+        );
+        let bytes = source.get_metadata("/shelf").unwrap().unwrap();
+        let row = crate::zone_manager::decode_file_metadata(&bytes).unwrap();
+        assert_eq!(
+            (row.target_zone_id.as_str(), row.target_subtree.as_str()),
+            ("library", "/docs")
+        );
+        assert_eq!(
+            source.pending_mount_transfer(T, "library").unwrap(),
+            Some(early)
+        );
+        assert_eq!(
+            settle(source, early, Decision::PublicationMismatch).status,
+            Status::TargetRefused(Decision::PublicationMismatch)
+        );
+        assert!(source.get_metadata("/index").unwrap().is_none());
+        let unlink = Intent::Unmount {
+            path: "/shelf".into(),
+        };
+        assert_eq!(
+            apply(source, accept("unlink", unlink.clone())).status,
+            Status::Pending
+        );
+        let after = crate::zone_manager::decode_file_metadata(
+            &source.get_metadata("/shelf").unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after.entry_type, crate::zone_manager::DT_DIR);
+        assert!(!source
+            .ec_state_snapshot()
+            .unwrap()
+            .iter()
+            .any(|cmd| { matches!(cmd, Command::SetMetadata { key, .. } if key == "/shelf") }));
+        let release = source
+            .pending_mount_transfer(T, "library")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            apply(source, accept("too-soon", mount("/shelf"))).status,
+            Status::Occupied
+        );
+        assert_eq!(
+            settle(source, release, Decision::Accepted).status,
+            Status::Unmounted
+        );
+        assert_eq!(
+            apply(source, accept("new", mount("/shelf"))).status,
+            Status::Pending
+        );
+        assert_eq!(
+            apply(source, accept("too-soon", mount("/shelf"))).status,
+            Status::Occupied
+        );
+        assert_eq!(
+            apply(source, accept("unlink", unlink)).status,
+            Status::Unmounted
+        );
+        assert_eq!(
+            apply(source, accept("first", mount("/shelf"))).generation,
+            Some(first_gen)
+        );
+        assert_ne!(
+            source.pending_mount_transfer(T, "library").unwrap(),
+            Some(original)
+        );
+        assert_eq!(
+            settle(source, original, Decision::Accepted).status,
+            Status::UnmatchedReceipt
+        );
+    }
+}
+
+#[test]
+fn parent_authority_rejects_legacy_mount_writers_and_keeps_unrelated_writes_available() {
+    let store = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&store).unwrap();
+    let forged = Command::SetMetadata {
+        key: "/outside".into(),
+        value: crate::zone_manager::encode_mount_metadata("/outside", "root", "library", "/"),
+    };
+    assert!(matches!(
+        sm.apply(1, &forged).unwrap(),
+        CommandResult::Success
+    ));
+    assert_eq!(
+        apply(&mut sm, Operation::Found(owner())).status,
+        Status::Occupied
+    );
+    sm.apply(
+        3,
+        &Command::DeleteMetadata {
+            key: "/outside".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        apply(&mut sm, Operation::Found(owner())).status,
+        Status::Founded
+    );
+    assert!(matches!(
+        sm.apply(5, &forged).unwrap(),
+        CommandResult::Error(_)
+    ));
+    let reserved = apply(&mut sm, accept("reserve", mount("/docs/one")));
+    assert_eq!(reserved.status, Status::Pending);
+    for path in ["/docs/one", "/docs", "/docs/one/hidden"] {
+        let overwrite = Command::SetMetadata {
+            key: path.into(),
+            value: b"ordinary".to_vec(),
+        };
+        assert!(sm.apply_local(&overwrite).is_err());
+        assert!(matches!(
+            sm.apply(sm.last_applied_index() + 1, &overwrite).unwrap(),
+            CommandResult::Error(_)
+        ));
+    }
+    assert_eq!(
+        apply(&mut sm, accept("ancestor", mount("/docs"))).status,
+        Status::Occupied
+    );
+    assert_eq!(
+        apply(&mut sm, accept("descendant", mount("/docs/one/nested"))).status,
+        Status::Occupied
+    );
+    let adjacent = Command::SetMetadata {
+        key: "/docs/onetwo".into(),
+        value: b"ordinary".to_vec(),
+    };
+    assert!(matches!(
+        sm.apply(sm.last_applied_index() + 1, &adjacent).unwrap(),
+        CommandResult::Success
+    ));
+}
+
+#[test]
+fn snapshot_and_reader_admission_preserve_the_original_parent_and_independent_targets() {
+    use crate::raft::{MembershipPolicy, StorageReaders};
+    let db = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&db).unwrap();
+    let empty = sm.snapshot().unwrap();
+    assert_eq!(
+        apply(&mut sm, Operation::Found(owner())).status,
+        Status::Founded
+    );
+    let snapshot = sm.snapshot().unwrap();
+    assert!(sm.restore_snapshot(&empty).is_err());
+    assert_eq!(sm.mount_parent_identity().unwrap(), Some(owner()));
+    let unqualified = StorageReaders {
+        mount_references: true,
+        ..Default::default()
+    };
+    assert!(sm
+        .validate_storage_reader(MembershipPolicy::Managed, unqualified)
+        .is_err());
+    assert!(sm
+        .validate_snapshot_reader(&snapshot, MembershipPolicy::Managed, unqualified)
+        .is_err());
+    let prepared = StorageReaders {
+        parent_mounts: true,
+        ..Default::default()
+    };
+    sm.validate_storage_reader(MembershipPolicy::Managed, prepared)
+        .unwrap();
+    sm.validate_snapshot_reader(&snapshot, MembershipPolicy::Managed, prepared)
+        .unwrap();
+    let other_db = RedbStore::open_temporary().unwrap();
+    let mut other = FullStateMachine::new(&other_db).unwrap();
+    let replacement = Parent {
+        id: [8; 16],
+        ..owner()
+    };
+    apply(&mut other, Operation::Found(replacement.clone()));
+    assert!(sm.restore_snapshot(&other.snapshot().unwrap()).is_err());
+    assert_eq!(sm.mount_parent_identity().unwrap(), Some(owner()));
+    let first = apply(&mut sm, accept("first", mount("/first")));
+    let mut different = mount("/second");
+    let Intent::Mount { selection, .. } = &mut different else {
+        unreachable!()
+    };
+    selection.target = [7; 16];
+    apply(&mut sm, accept("second", different));
+    let second = sm
+        .pending_mount_transfer([7; 16], "library")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        settle(&mut sm, second, Decision::Accepted).status,
+        Status::Mounted
+    );
+    assert_eq!(
+        apply(&mut sm, accept("first", mount("/first"))).generation,
+        first.generation
+    );
+    assert!(sm.get_metadata("/first").unwrap().is_none());
+    assert!(sm.get_metadata("/second").unwrap().is_some());
+    let adjacent = Command::SetMetadata {
+        key: "/second-user".into(),
+        value: b"ordinary".to_vec(),
+    };
+    sm.apply(sm.last_applied_index() + 1, &adjacent).unwrap();
+    let snapshot = sm.ec_state_snapshot().unwrap();
+    assert!(snapshot
+        .iter()
+        .any(|cmd| matches!(cmd, Command::SetMetadata {key, ..} if key == "/second-user")));
+    assert!(!snapshot
+        .iter()
+        .any(|cmd| matches!(cmd, Command::SetMetadata {key, ..} if key == "/second")));
+}
