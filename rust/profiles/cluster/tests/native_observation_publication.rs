@@ -1,9 +1,9 @@
-//! A real disk scan must preserve a concurrent syscall write across database reopen.
+//! Live disk reads and registration of mounted native filesystems.
 use backends::storage::path_local::PathLocalBackend;
 use kernel::abc::meta_store::NativeMountLifetime;
 use kernel::kernel::convenience::{KernelConvenience, MountOptions};
 use kernel::kernel::{Kernel, OperationContext};
-use kernel::meta_store::{FileMetadata, LocalMetaStore, MetaStore, MetadataInsert};
+use kernel::meta_store::{FileMetadata, LocalMetaStore, MetaStore};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +16,6 @@ enum PauseAt {
         lose_first: bool,
     },
     List(&'static str),
-    Insert(std::sync::mpsc::Sender<MetadataInsert>),
 }
 
 struct PausedStore {
@@ -35,6 +34,9 @@ impl PausedStore {
         }
     }
 }
+
+#[path = "native_observation_publication/standalone.rs"]
+mod standalone;
 
 #[path = "native_observation_publication/registration.rs"]
 mod registration;
@@ -58,19 +60,6 @@ impl MetaStore for PausedStore {
     fn put(&self, path: &str, row: FileMetadata) -> StoreResult<()> {
         self.inner.put(path, row)
     }
-    fn insert_observation(
-        &self,
-        row: FileMetadata,
-        source: &NativeMountLifetime,
-    ) -> StoreResult<MetadataInsert> {
-        if let PauseAt::Insert(receipt) = &self.at {
-            self.wait();
-            let result = self.inner.insert_observation(row, source)?;
-            receipt.send(result).unwrap();
-            return Ok(result);
-        }
-        self.inner.insert_observation(row, source)
-    }
     fn delete(&self, path: &str) -> StoreResult<bool> {
         self.inner.delete(path)
     }
@@ -84,46 +73,6 @@ impl MetaStore for PausedStore {
     fn exists(&self, path: &str) -> StoreResult<bool> {
         self.inner.exists(path)
     }
-}
-
-#[test]
-fn a_disk_scan_preserves_a_successful_concurrent_write_after_reopen() {
-    let disk = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let db = state.path().join("local.redb");
-    let ledger = "/shelf/ledger";
-    let payload = b"the writer owns this image";
-    std::fs::write(disk.path().join("ledger"), b"old").unwrap();
-    let committed = {
-        let store = Arc::new(LocalMetaStore::open(&db).unwrap());
-        let kernel = Arc::new(Kernel::new());
-        let ctx = OperationContext::new("librarian", "root", true, None, true);
-        let (inspected, waiting) = std::sync::mpsc::channel();
-        let (resume, paused) = std::sync::mpsc::channel();
-        let delayed = PausedStore {
-            at: PauseAt::Read,
-            inner: store.clone(),
-            pause: std::sync::Mutex::new(Some((inspected, paused))),
-        };
-        let options = MountOptions::new(&ctx, "path-local")
-            .with_backend(Arc::new(PathLocalBackend::new(disk.path(), false).unwrap()))
-            .with_metastore(Arc::new(delayed));
-        kernel.mount("/shelf", options).unwrap();
-        let observer = kernel.clone();
-        let scan = std::thread::spawn(move || observer.arm_metadata_sync("/shelf", "root"));
-        waiting.recv_timeout(Duration::from_secs(15)).unwrap();
-        assert!(kernel.write(ledger, &ctx, payload, 0).unwrap().hit);
-        let committed = store.get(ledger).unwrap().unwrap();
-        assert_eq!(committed.size, payload.len() as u64);
-        resume.send(()).unwrap();
-        scan.join().unwrap();
-        assert_eq!(store.get(ledger).unwrap().as_ref(), Some(&committed));
-        assert_eq!(std::fs::read(disk.path().join("ledger")).unwrap(), payload);
-        kernel.release_metastores();
-        committed
-    };
-    let reopened = LocalMetaStore::open(&db).unwrap();
-    assert_eq!(reopened.get(ledger).unwrap(), Some(committed));
 }
 
 #[test]
@@ -173,146 +122,8 @@ fn peer_content_discovery_uses_the_mount_that_served_the_bytes() {
         .build()
         .unwrap();
     assert_eq!(runtime.block_on(fetcher.read(ledger)).unwrap(), b"old");
-    let observed = replacement.get(ledger).unwrap().unwrap();
-    assert_eq!(
-        (observed.size, observed.content_id.as_deref()),
-        (3, Some("ledger"))
-    );
-}
-
-#[test]
-fn queued_observation_cannot_register_after_the_same_disk_and_store_return() {
-    let disk = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let database = state.path().join("metadata.redb");
-    let file = "/shelf/ledger";
-    let current = b"contents after reattachment";
-    {
-        let store = Arc::new(LocalMetaStore::open(&database).unwrap());
-        let kernel = Arc::new(Kernel::new());
-        let ctx = OperationContext::new("librarian", "root", true, None, true);
-        kernel
-            .mount(
-                "/",
-                MountOptions::new(&ctx, "memory").with_metastore(store.clone()),
-            )
-            .unwrap();
-        let (entered, waiting) = std::sync::mpsc::channel();
-        let (resume, gate) = std::sync::mpsc::channel();
-        let (receipt, received) = std::sync::mpsc::channel();
-        let adapter = Arc::new(PausedStore {
-            inner: store.clone(),
-            at: PauseAt::Insert(receipt),
-            pause: std::sync::Mutex::new(Some((entered, gate))),
-        });
-        let backend = Arc::new(PathLocalBackend::new(disk.path(), false).unwrap());
-        let attach = || {
-            kernel
-                .mount(
-                    "/shelf",
-                    MountOptions::new(&ctx, "path-local")
-                        .with_backend(backend.clone())
-                        .with_metastore(adapter.clone()),
-                )
-                .unwrap()
-        };
-        attach();
-        std::fs::write(disk.path().join("ledger"), b"old").unwrap();
-        let observer = kernel.clone();
-        let scan = std::thread::spawn(move || observer.arm_metadata_sync("/shelf", "root"));
-        waiting.recv_timeout(Duration::from_secs(15)).unwrap();
-        std::fs::write(disk.path().join("ledger"), current).unwrap();
-        attach();
-        resume.send(()).unwrap();
-        scan.join().unwrap();
-        assert_eq!(
-            received.recv_timeout(Duration::from_secs(15)).unwrap(),
-            MetadataInsert::Retired
-        );
-        assert!(store.get(file).unwrap().is_none());
-        kernel.arm_metadata_sync("/shelf", "root");
-        assert_eq!(
-            received.recv_timeout(Duration::from_secs(15)).unwrap(),
-            MetadataInsert::Created
-        );
-        assert_eq!(
-            kernel.try_stat(file, "root").unwrap().unwrap().size,
-            current.len() as u64
-        );
-    }
-    assert_eq!(
-        LocalMetaStore::open(&database)
-            .unwrap()
-            .get(file)
-            .unwrap()
-            .unwrap()
-            .size,
-        current.len() as u64
-    );
-}
-
-#[test]
-#[ignore = "measures cold native catalog retention after a completed periodic scan"]
-fn measure_native_catalog_after_external_file_turnover() {
-    let disk = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let file = db.path().join("catalog.redb");
-    let ctx = OperationContext::new("observer", "root", true, None, true);
-    let store = Arc::new(LocalMetaStore::open(&file).unwrap());
-    let kernel = Arc::new(Kernel::new());
-    kernel
-        .mount(
-            "/shelf",
-            MountOptions::new(&ctx, "path-local")
-                .with_metastore(store.clone())
-                .with_backend(Arc::new(PathLocalBackend::new(disk.path(), false).unwrap())),
-        )
-        .unwrap();
-    for n in 0..128 {
-        std::fs::write(disk.path().join(format!("entry-{n:04}")), b"x").unwrap();
-    }
-    kernel.arm_metadata_sync("/shelf", "root");
-    let names = || store.list("/shelf/").unwrap().len();
-    assert_eq!(names(), 128);
-    for n in 0..128 {
-        std::fs::remove_file(disk.path().join(format!("entry-{n:04}"))).unwrap();
-    }
-    // The second name is created after the first is observed. A later scan
-    // has therefore started after the first scan finished enumerating the disk.
-    for marker in ["sentinel", "checkpoint"] {
-        std::fs::write(disk.path().join(marker), marker).unwrap();
-        let path = format!("/shelf/{marker}");
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while store.get(&path).unwrap().is_none() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "periodic scan did not observe {marker}"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-    let visible = kernel
-        .sys_readdir_checked("/shelf", "root", true, Default::default())
-        .unwrap();
-    assert!(visible.iter().any(|(p, _)| p.ends_with("/checkpoint")));
-    let listed_removed = visible.iter().filter(|(p, _)| p.contains("entry-")).count();
-    let stat_removed = kernel
-        .try_stat("/shelf/entry-0000", "root")
-        .unwrap()
-        .is_some();
-    let rows = names();
-    let live = std::fs::read_dir(disk.path()).unwrap().count();
-    println!("LOCAL_NATIVE_TURNOVER after_scan_catalog={rows} live_disk_files={live} listed_removed={listed_removed} stat_removed={stat_removed}");
-    kernel.release_metastores();
-    drop(kernel);
-    drop(store);
-    let cold = LocalMetaStore::open(&file).unwrap();
-    assert!(cold.get("/shelf/sentinel").unwrap().is_some());
-    println!(
-        "LOCAL_NATIVE_TURNOVER reopened_catalog={} database_bytes={}",
-        cold.list("/shelf/").unwrap().len(),
-        std::fs::metadata(file).unwrap().len()
-    );
+    assert!(original.get(ledger).unwrap().is_none());
+    assert!(replacement.get(ledger).unwrap().is_none());
 }
 
 #[test]
