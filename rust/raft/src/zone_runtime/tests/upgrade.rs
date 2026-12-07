@@ -248,3 +248,127 @@ fn recovering_a_pending_unmount_preserves_a_reused_path() {
     }
     backend.zm.shutdown();
 }
+
+#[test]
+fn deletion_recovery_uses_the_published_decision_across_cold_reopen() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let zone = "archive";
+    let operation = "retire-original";
+    let other = "retire-unproven";
+    let remove = "remove-original-replica";
+    let request = |id: &str| ZoneDeprovisionRequest {
+        mutation: Some(kernel::kernel::vfs_proto::ZoneMutationHeader {
+            operation_id: id.into(),
+            ..Default::default()
+        }),
+        zone_id: zone.into(),
+        ..Default::default()
+    };
+    let expected = {
+        let (backend, _) = open_backend(dir.path());
+        let control = backend.zm.get_zone(contracts::CONTROL_ZONE_ID).unwrap();
+        assert!(control.wait_for_leader(Duration::from_secs(10)));
+        for (id, kind, hash) in [
+            (
+                operation,
+                "deprovision",
+                request_hash(b"deprovision", &[zone]),
+            ),
+            (other, "deprovision", request_hash(b"deprovision", &[zone])),
+            (
+                remove,
+                "remove_replica",
+                request_hash(b"remove_replica", &[zone, "force=true"]),
+            ),
+        ] {
+            store_put_record(
+                &backend,
+                id,
+                &JournalRecord {
+                    operation_id: id.into(),
+                    request_hash: hash,
+                    kind: kind.into(),
+                    zone_id: zone.into(),
+                    ..record_stamped(if id == operation { wall_now_ms() } else { 0 })
+                },
+            );
+        }
+        let decision = backend
+            .deletion_authority()
+            .unwrap()
+            .publish_deletion(zone, Some(operation))
+            .unwrap();
+        let receipt = deprovision_receipt(operation, zone, &decision);
+        backend.zm.shutdown();
+        receipt
+    };
+    let (backend, journal) = open_backend(dir.path());
+    let replacement = backend.zm.create_zone(zone).unwrap();
+    assert!(replacement.wait_for_leader(Duration::from_secs(10)));
+    replacement
+        .set_metadata(
+            "/proof",
+            b"replacement".to_vec(),
+            crate::zone_handle::Consistency::Sc,
+        )
+        .unwrap();
+
+    let recovered = backend.zone_deprovision(&request(operation)).unwrap();
+    let mut expected_replay = expected;
+    expected_replay.replayed = true;
+    assert_eq!(recovered, expected_replay);
+    assert_eq!(
+        backend.zone_deprovision(&request(operation)).unwrap(),
+        recovered
+    );
+    assert_eq!(
+        journal.lookup(operation).unwrap().unwrap().status,
+        crate::zone_op_journal::STATUS_COMPLETED
+    );
+    assert!(matches!(
+        backend.zone_deprovision(&request(other)),
+        Err(ZoneRuntimeError::RecoveryRequired(_))
+    ));
+    let refused = backend.zone_remove_replica(&ZoneRemoveReplicaRequest {
+        mutation: request(remove).mutation,
+        zone_id: zone.into(),
+        force: true,
+        ..Default::default()
+    });
+    assert!(matches!(
+        refused,
+        Err(ZoneRuntimeError::RecoveryRequired(_))
+    ));
+    for id in [other, remove] {
+        let record = journal.lookup(id).unwrap().unwrap();
+        assert_eq!(record.status, crate::zone_op_journal::STATUS_PENDING);
+        assert_eq!(record.updated_at_ms, 0);
+    }
+    let live = backend
+        .zm
+        .get_zone(zone)
+        .expect("the replacement still exists");
+    assert_eq!(
+        live.get_metadata("/proof").unwrap().as_deref(),
+        Some(&b"replacement"[..])
+    );
+
+    // An existing untagged epoch still protects this name, but cannot prove
+    // which operation committed. The completed original receipt survives it.
+    let registry = backend.deletion_authority().unwrap();
+    let legacy = registry.mark_deleted(zone).unwrap();
+    assert_eq!(registry.deletion_epoch_checked(zone).unwrap(), Some(legacy));
+    assert!(registry
+        .deletion_for_operation(zone, operation)
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        backend.zone_deprovision(&request(other)),
+        Err(ZoneRuntimeError::RecoveryRequired(_))
+    ));
+    assert_eq!(
+        backend.zone_deprovision(&request(operation)).unwrap(),
+        recovered
+    );
+    backend.zm.shutdown();
+}
