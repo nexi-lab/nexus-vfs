@@ -123,6 +123,14 @@ async fn reader_preparation_refuses_agent_replica_and_plaintext_without_durable_
                 .await
                 .unwrap_err();
             assert_eq!(error.code(), tonic::Code::PermissionDenied);
+            let error = client
+                .prepare_storage_reader(nexus_raft::transport::proto::PrepareStorageReaderRequest {
+                    zone_id: zone.into(),
+                    reader: nexus_raft::transport::proto::StorageReader::MountReferencesV1 as i32,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::PermissionDenied);
         }
         assert!(server.registry.get_node("absent").is_none());
     }

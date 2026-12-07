@@ -125,6 +125,9 @@ fn refuse_versioned_raft_storage(fixtures: &Path) {
         "file-reader-prepared",
         "file-reader-compacted",
         "file-reader-snapshot",
+        "mount-reader-prepared",
+        "mount-reader-compacted",
+        "mount-reader-snapshot",
     ] {
         let path = fixtures.join(name);
         let before = raft_contents(&path);

@@ -70,7 +70,7 @@ fn mount_reference_reader_rechecks_a_returning_learner_on_its_original_network_i
             learner_url.strip_prefix("https://").unwrap(), true, Some(rolling.tls.clone()), 8).await.unwrap();
         assert!(!answer.success, "{answer:?}");
         let error = answer.error.unwrap();
-        assert!(error.contains("43") && error.to_ascii_lowercase().contains("unimplemented"), "{error}");
+        assert!(error.contains("43") && error.contains(&tonic::Code::Unimplemented.to_string()), "{error}");
         assert!(node.membership().await.unwrap().is_learner(rolling.id));
         write_marker(&mut writer, "leader-still-serving").await;
         drop(stale);
