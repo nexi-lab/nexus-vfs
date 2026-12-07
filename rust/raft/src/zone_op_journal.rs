@@ -18,8 +18,9 @@
 //! * A PENDING record whose `updated_at_ms` is older than the takeover
 //!   grace (see the zone runtime, which owns the constant) may be TAKEN
 //!   OVER by a retryer with the same request hash when its execution can
-//!   be repeated. Pending mounts and unmounts require reconciliation. The taker re-stamps `updated_at_ms` (`refresh`) so
-//!   ITS execution window is grace-protected too.
+//!   be repeated. A published deletion decision can complete its original
+//!   receipt. Unbound namespace and replica removals require reconciliation.
+//!   A membership executor re-stamps the pending record on takeover.
 //! * Two writers can therefore overlap only in the crash-recovery corner
 //!   (the original executor alive but stuck past the grace). The
 //!   transition's read-judge-write re-reads before its unconditional
