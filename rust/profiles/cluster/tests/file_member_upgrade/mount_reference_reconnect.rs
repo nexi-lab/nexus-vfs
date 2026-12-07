@@ -165,10 +165,12 @@ fn released_learner_checks_mount_log_and_snapshot_before_admitting_direct_replic
             .get_node(&NodeAddress::new(learner.id, learner.endpoint()))
             .await
             .unwrap();
-        let mut message = Message::default();
-        message.from = founder.id;
-        message.to = learner.id;
-        message.term = before.hard.term;
+        let message = Message {
+            from: founder.id,
+            to: learner.id,
+            term: before.hard.term,
+            ..Default::default()
+        };
         check_append(&mut peer, message.clone(), &before, entry).await;
         check_snapshot(&mut peer, message, &before, image).await;
     });
