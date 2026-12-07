@@ -45,6 +45,7 @@ use contracts::CONTROL_NS_ZONE_REGISTRY;
 
 use crate::control_state_store::ControlStateStore;
 use crate::raft::{FullStateMachine, ZoneConsensus};
+use crate::zone_op_journal::MountRetirement;
 
 /// What `ZoneRaftRegistry` needs from the deletion world: "is this zone
 /// deleted, and at what epoch?" Implemented by [`ZoneDeletionRegistry`];
@@ -54,6 +55,18 @@ use crate::raft::{FullStateMachine, ZoneConsensus};
 /// tombstone + 60s-window behavior.
 pub trait DeletionEpochSource: Send + Sync {
     fn deletion_epoch(&self, zone_id: &str) -> Option<u64>;
+
+    fn replica_deletion(&self, zone_id: &str) -> Option<ReplicaDeletion> {
+        self.deletion_epoch(zone_id)
+            .map(ReplicaDeletion::CreatedBefore)
+    }
+}
+
+/// What a replica must match before applying a published deletion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicaDeletion {
+    CreatedBefore(u64),
+    MountTarget([u8; 16]),
 }
 
 /// One deletion-record payload under `zone-registry/deleted/{zone_id}`.
@@ -64,6 +77,8 @@ struct DeletedRecord {
     initiated_by_node: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mount_retirement: Option<MountRetirement>,
 }
 
 /// What status callers ask about a deleted zone: the epoch (the
@@ -71,6 +86,7 @@ struct DeletedRecord {
 pub struct DeletedZoneInfo {
     pub deletion_epoch: u64,
     pub deleted_at_ms: u64,
+    pub(crate) mount_retirement: Option<MountRetirement>,
 }
 
 pub struct ZoneDeletionRegistry {
@@ -99,7 +115,7 @@ impl ZoneDeletionRegistry {
     /// of the module doc. The previous epoch comes from a quorum read.
     /// Concurrent publishers can still race before the upsert.
     pub fn mark_deleted(&self, zone_id: &str) -> Result<u64, String> {
-        self.publish_deletion(zone_id, None)
+        self.publish_deletion(zone_id, None, None)
             .map(|info| info.deletion_epoch)
     }
 
@@ -107,6 +123,7 @@ impl ZoneDeletionRegistry {
         &self,
         zone_id: &str,
         operation_id: Option<&str>,
+        mount_retirement: Option<MountRetirement>,
     ) -> Result<DeletedZoneInfo, String> {
         let previous = self
             .committed_record(zone_id)?
@@ -118,6 +135,7 @@ impl ZoneDeletionRegistry {
             deleted_at_ms: now,
             initiated_by_node: self.node_id,
             operation_id: operation_id.map(str::to_owned),
+            mount_retirement,
         };
         let bytes =
             serde_json::to_vec(&record).map_err(|e| format!("deletion record encode: {e}"))?;
@@ -132,10 +150,14 @@ impl ZoneDeletionRegistry {
         &self,
         zone_id: &str,
         operation_id: &str,
+        mount_retirement: Option<MountRetirement>,
     ) -> Result<Option<DeletedZoneInfo>, String> {
         Ok(self
             .committed_record(zone_id)?
-            .filter(|record| record.operation_id.as_deref() == Some(operation_id))
+            .filter(|record| {
+                record.operation_id.as_deref() == Some(operation_id)
+                    && record.mount_retirement == mount_retirement
+            })
             .map(|record| record.info()))
     }
 
@@ -190,11 +212,21 @@ impl ZoneDeletionRegistry {
     }
 }
 
+impl DeletedZoneInfo {
+    pub(crate) fn replica_deletion(&self) -> ReplicaDeletion {
+        match self.mount_retirement {
+            Some(binding) => ReplicaDeletion::MountTarget(binding.target),
+            None => ReplicaDeletion::CreatedBefore(self.deletion_epoch),
+        }
+    }
+}
+
 impl DeletedRecord {
     fn info(&self) -> DeletedZoneInfo {
         DeletedZoneInfo {
             deletion_epoch: self.deletion_epoch,
             deleted_at_ms: self.deleted_at_ms,
+            mount_retirement: self.mount_retirement,
         }
     }
 }
@@ -209,6 +241,13 @@ fn decode_record(zone_id: &str, bytes: Option<Vec<u8>>) -> Result<Option<Deleted
 }
 
 impl DeletionEpochSource for ZoneDeletionRegistry {
+    fn replica_deletion(&self, zone_id: &str) -> Option<ReplicaDeletion> {
+        self.record(zone_id, false)
+            .ok()
+            .flatten()
+            .map(|row| row.info().replica_deletion())
+    }
+
     fn deletion_epoch(&self, zone_id: &str) -> Option<u64> {
         // The trait is the registry's best-effort query face: a store error
         // is "unknown", which the boot check handles as no-record (the

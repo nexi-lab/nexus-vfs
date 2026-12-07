@@ -28,6 +28,8 @@ use crate::zone_deletion_registry::ZoneDeletionRegistry;
 use crate::zone_manager::{decode_file_metadata, ZoneManager, ZonePresence, DT_MOUNT};
 use crate::zone_op_journal::{BeginOutcome, JournalError, JournalRecord, ZoneOpJournal};
 
+mod deprovision;
+
 #[cfg(test)]
 #[path = "zone_runtime/local_root_tests.rs"]
 mod local_root_tests;
@@ -388,12 +390,22 @@ impl ZoneRuntimeBackend {
             .map_err(ZoneRuntimeError::Internal)?
             .flatten()
         {
-            resp.presence = Presence::Deleted.into();
-            resp.deletion = Some(DeletionInfo {
-                deletion_epoch: info.deletion_epoch,
-                deleted_at_ms: info.deleted_at_ms as i64,
-            });
-            return Ok(resp);
+            let applies = match info.mount_retirement {
+                Some(_) if self.zm.hosts_zone(&req.zone_id) => self
+                    .zm
+                    .registry()
+                    .deletion_matches(&req.zone_id, info.replica_deletion())
+                    .map_err(|error| ZoneRuntimeError::Unavailable(error.to_string()))?,
+                _ => true,
+            };
+            if applies {
+                resp.presence = Presence::Deleted.into();
+                resp.deletion = Some(DeletionInfo {
+                    deletion_epoch: info.deletion_epoch,
+                    deleted_at_ms: info.deleted_at_ms as i64,
+                });
+                return Ok(resp);
+            }
         }
         match self.zm.zone_presence(&req.zone_id) {
             ZonePresence::LocalNotFound => {
@@ -657,137 +669,6 @@ impl ZoneRuntimeBackend {
         self.complete(&header.operation_id, &req.zone_id, receipt)
     }
 
-    /// Deprovision — the ONE entry point that writes global Deleted state
-    /// (R12): journal idempotency → `mark_deleted` (epoch) → the existing
-    /// `remove_zone` peer fan-out + reserved-guarded local teardown →
-    /// receipt with the epoch as evidence. Replicas that miss the fan-out
-    /// are suppressed at boot by the epoch-vs-creation check.
-    pub fn zone_deprovision(
-        &self,
-        req: &ZoneDeprovisionRequest,
-    ) -> Result<ZoneReceipt, ZoneRuntimeError> {
-        let deletions = self.deletion_authority()?;
-        let header = require_header(req.mutation.as_ref())?;
-        validate_zone_id_for(ZoneIdUse::ExistingRef, &req.zone_id)
-            .map_err(|e| ZoneRuntimeError::Invalid(format!("zone_id: {e}")))?;
-        if contracts::RESERVED_ZONE_IDS.contains(&req.zone_id.as_str()) {
-            return Err(ZoneRuntimeError::Conflict(format!(
-                "zone '{}' is reserved and cannot be deprovisioned",
-                req.zone_id
-            )));
-        }
-        let hash = request_hash(b"deprovision", &[&req.zone_id]);
-
-        if let Some(replay) =
-            self.begin_or_replay(&header.operation_id, hash, "deprovision", &req.zone_id)?
-        {
-            return Ok(replay);
-        }
-
-        // This node must actually host the zone. The zone registry is
-        // node-local, so on a non-hosting node the link-count guard below
-        // would silently pass, the deletion epoch would still be written
-        // globally, the fan-out would reach zero peers (get_peers reads the
-        // same local registry) and the local teardown would fail — the
-        // caller would get a REJECTED receipt for a deletion that in fact
-        // took effect cluster-wide. Refusing here keeps the receipt and the
-        // physical world consistent, and stops a deprovision of a
-        // never-existed id from permanently banning it via the epoch.
-        if !self.zm.hosts_zone(&req.zone_id) {
-            return self.fail(
-                &header.operation_id,
-                ZoneRuntimeError::NotFound(format!(
-                    "zone '{}' is not hosted on this node; route the deprovision to one \
-                     of the zone's hosting nodes",
-                    req.zone_id
-                )),
-                "deprovision",
-                &req.zone_id,
-            );
-        }
-
-        // The POSIX i_links guard remove_replica enforces (minus its force
-        // escape): deprovisioning a zone that is still MOUNTED would leave
-        // every parent holding a dangling DT_MOUNT. A read error fails
-        // CLOSED — never destroy on an unreadable link count. The
-        // LINEARIZABLE twin: this node may be a follower host whose local
-        // apply lags a just-committed mount — a plain local read could miss
-        // it and let the deprovision through.
-        match self.zm.get_links_count_linearizable(&req.zone_id) {
-            Ok(Some(count)) => {
-                if count > 0 {
-                    return self.fail(
-                        &header.operation_id,
-                        ZoneRuntimeError::Conflict(format!(
-                            "zone '{}' still has {} reference(s) (i_links_count > 0); \
-                             unmount all references first",
-                            req.zone_id, count
-                        )),
-                        "deprovision",
-                        &req.zone_id,
-                    );
-                }
-            }
-            Err(e) => {
-                return self.fail(
-                    &header.operation_id,
-                    ZoneRuntimeError::Internal(format!(
-                        "cannot read i_links_count for '{}': {e}; refusing to deprovision",
-                        req.zone_id
-                    )),
-                    "deprovision",
-                    &req.zone_id,
-                );
-            }
-            // Ok(None) — the zone vanished from the local registry between
-            // the hosting check above and this read (e.g. a concurrent
-            // deprovision tore it down). Fail closed like an unreadable
-            // count: never destroy on an unanswerable link count.
-            Ok(None) => {
-                return self.fail(
-                    &header.operation_id,
-                    ZoneRuntimeError::Internal(format!(
-                        "cannot read i_links_count for '{}' (zone not registered locally \
-                         anymore); refusing to deprovision",
-                        req.zone_id
-                    )),
-                    "deprovision",
-                    &req.zone_id,
-                );
-            }
-        }
-
-        // Record the deletion FIRST: the epoch must exist in the replicated
-        // registry before any replica tears down, so a crash mid-fan-out
-        // still leaves the anti-resurrection authority in place.
-        let decision = match deletions.publish_deletion(&req.zone_id, Some(&header.operation_id)) {
-            Ok(decision) => decision,
-            Err(e) => {
-                return self.fail(
-                    &header.operation_id,
-                    ZoneRuntimeError::Internal(format!("mark_deleted: {e}")),
-                    "deprovision",
-                    &req.zone_id,
-                )
-            }
-        };
-        // Fast path: tell live peers to destroy their replicas now. A peer
-        // that is DOWN is expected, not an error — the epoch is the
-        // authority and its stale replica self-cleans at next boot.
-        self.zm.fan_out_delete_best_effort(&req.zone_id, false);
-        // The registry has committed the decision. Its epoch also drives
-        // teardown on replicas that missed this notification.
-        if let Err(error) = self.zm.remove_local_zone(&req.zone_id) {
-            tracing::warn!(zone = %req.zone_id, epoch = decision.deletion_epoch, %error,
-                "zone deprovision: local teardown pending");
-        }
-        self.complete(
-            &header.operation_id,
-            &req.zone_id,
-            deprovision_receipt(&header.operation_id, &req.zone_id, &decision),
-        )
-    }
-
     /// Journal lookup for a lost response (R8).
     pub fn get_zone_operation(
         &self,
@@ -831,7 +712,7 @@ impl ZoneRuntimeBackend {
         let record = if peers.is_empty() {
             match self
                 .journal
-                .claim(operation_id, hash, kind, zone_id)
+                .claim(operation_id, hash, kind, zone_id, None)
                 .map_err(journal_error)?
             {
                 BeginOutcome::Begin => return Ok(None),
@@ -916,7 +797,7 @@ impl ZoneRuntimeBackend {
         if rec.kind == "deprovision" {
             let decision = self
                 .deletion_authority()?
-                .deletion_for_operation(zone_id, operation_id)
+                .deletion_for_operation(zone_id, operation_id, rec.mount_retirement)
                 .map_err(ZoneRuntimeError::Unavailable)?;
             if let Some(decision) = decision {
                 let mut receipt = self.complete(
@@ -1244,6 +1125,7 @@ mod tests {
             receipt: None,
             error: None,
             updated_at_ms,
+            mount_retirement: None,
         }
     }
 
@@ -1400,6 +1282,7 @@ mod tests {
             receipt: None,
             error: None,
             updated_at_ms: old,
+            mount_retirement: None,
         };
         store_put_record(&backend, "op-takeover-aged", &rec);
 
@@ -1440,6 +1323,7 @@ mod tests {
             receipt: None,
             error: None,
             updated_at_ms: wall_now_ms(),
+            mount_retirement: None,
         };
         store_put_record(&backend, "op-takeover-fresh", &rec);
 

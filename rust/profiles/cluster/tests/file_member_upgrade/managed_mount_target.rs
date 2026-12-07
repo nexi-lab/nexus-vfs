@@ -200,6 +200,29 @@ fn managed_mount_target_survives_leader_loss_and_cold_majority() {
     }
 }
 
+async fn reopen_public_api(member: &Member) -> (common::Daemon, common::ZoneRuntime) {
+    let mut daemon = member.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
+    daemon
+        .wait_for_log("ZoneRuntimeService live", TIMEOUT)
+        .await
+        .unwrap();
+    let address: std::net::SocketAddr = member
+        .endpoint()
+        .strip_prefix("https://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let api = common::ZoneRuntime::dial_tls(
+        address.port(),
+        &member.tls.ca_pem,
+        &member.tls.cert_pem,
+        &member.tls.key_pem,
+        TIMEOUT,
+    )
+    .await;
+    (daemon, api)
+}
+
 /// The operator can reach a cold target through the public deprovision RPC.
 #[test]
 fn managed_mount_target_grant_protects_public_deprovision_after_reopen() {
@@ -253,27 +276,9 @@ fn managed_mount_target_grant_protects_public_deprovision_after_reopen() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut daemon = member.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
-        daemon
-            .wait_for_log("ZoneRuntimeService live", TIMEOUT)
-            .await
-            .unwrap();
+        let (_daemon, mut api) = reopen_public_api(&member).await;
         let mut reader = client(&member.endpoint(), &config).await;
         await_local_marker(&mut reader, "grant-committed").await;
-        let address: std::net::SocketAddr = member
-            .endpoint()
-            .strip_prefix("https://")
-            .unwrap()
-            .parse()
-            .unwrap();
-        let mut api = common::ZoneRuntime::dial_tls(
-            address.port(),
-            &member.tls.ca_pem,
-            &member.tls.cert_pem,
-            &member.tls.key_pem,
-            TIMEOUT,
-        )
-        .await;
         let status = api.zone_status(ZONE, "").await.unwrap();
         assert!(status.cluster.unwrap().applied_index >= granted_index);
         let refusal = api
@@ -282,5 +287,94 @@ fn managed_mount_target_grant_protects_public_deprovision_after_reopen() {
             .expect_err("a cold target with a committed grant must retain its replica");
         assert_eq!(refusal.code(), tonic::Code::FailedPrecondition, "{refusal}");
         await_local_marker(&mut reader, "grant-committed").await;
+    });
+    {
+        let manager = member.open_manager();
+        let zone = manager.get_zone(ZONE).unwrap();
+        assert!(zone.wait_for_leader(TIMEOUT));
+        let node = zone.consensus_node();
+        let release = zone
+            .runtime_handle()
+            .block_on(node.commit_mount_reference(transfer(1, 2, Effect::Release)))
+            .unwrap();
+        assert_eq!(release.decision, Decision::Accepted);
+        drop((node, zone));
+        manager.shutdown();
+    }
+    runtime.block_on(async {
+        let (_daemon, mut api) = reopen_public_api(&member).await;
+        let mut reader = client(&member.endpoint(), &config).await;
+        await_local_marker(&mut reader, "grant-committed").await;
+        let old = api
+            .zone_deprovision(ZONE, "protect-outstanding-mount", "")
+            .await
+            .unwrap_err();
+        assert_eq!(old.code(), tonic::Code::FailedPrecondition);
+        assert!(member.data.join(ZONE).is_dir());
+        let closed = api
+            .zone_deprovision(ZONE, "retire-released-mount", "")
+            .await
+            .unwrap();
+        assert_eq!(closed.outcome, "DEPROVISIONED");
+        assert!(
+            !member.data.join(ZONE).exists(),
+            "retired physical replica remains on disk"
+        );
+        let replay = api
+            .zone_deprovision(ZONE, "retire-released-mount", "")
+            .await
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.completed_at_ms, closed.completed_at_ms);
+    });
+    // Re-found the same logical name in a new physical group, retaining the control store.
+    {
+        let manager = member.open_manager();
+        let zone = manager.create_zone(ZONE).unwrap();
+        assert!(zone.wait_for_leader(TIMEOUT));
+        let node = zone.consensus_node();
+        zone.runtime_handle().block_on(async {
+            let founded = node
+                .commit_mount_reference(Operation::Found { target: [11; 16] })
+                .await
+                .unwrap();
+            assert_eq!(founded.decision, Decision::Accepted);
+            write_marker(
+                &mut client(&member.endpoint(), &config).await,
+                "replacement",
+            )
+            .await;
+        });
+        drop((node, zone));
+        manager.shutdown();
+    }
+    runtime.block_on(async {
+        let (_daemon, mut api) = reopen_public_api(&member).await;
+        let mut reader = client(&member.endpoint(), &config).await;
+        await_local_marker(&mut reader, "replacement").await;
+        let status = api.zone_status(ZONE, "").await.unwrap();
+        assert!(
+            status.cluster.is_some() && status.deletion.is_none(),
+            "{status:?}"
+        );
+        let old = api
+            .zone_deprovision(ZONE, "retire-released-mount", "")
+            .await
+            .unwrap();
+        assert!(old.replayed);
+        let late = nexus_raft::transport::call_delete_zone(
+            &member.endpoint(),
+            ZONE,
+            true,
+            Some(member.tls.clone()),
+            10,
+        )
+        .await
+        .expect_err("a name-only peer notification cannot retire the replacement");
+        assert!(
+            late.to_string().contains("physical mount retirement"),
+            "{late}"
+        );
+        await_local_marker(&mut reader, "replacement").await;
     });
 }

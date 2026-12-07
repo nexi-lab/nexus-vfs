@@ -44,6 +44,7 @@ fn upgraded_membership_replays_only_the_recorded_request() {
             receipt: Some(receipt.encode_to_vec()),
             error: None,
             updated_at_ms: 1,
+            mount_retirement: None,
         };
         store_put_record(&backend, operation, &record);
         receipt.replayed = true;
@@ -296,7 +297,7 @@ fn deletion_recovery_uses_the_published_decision_across_cold_reopen() {
         let decision = backend
             .deletion_authority()
             .unwrap()
-            .publish_deletion(zone, Some(operation))
+            .publish_deletion(zone, Some(operation), None)
             .unwrap();
         let receipt = deprovision_receipt(operation, zone, &decision);
         backend.zm.shutdown();
@@ -368,7 +369,7 @@ fn deletion_recovery_uses_the_published_decision_across_cold_reopen() {
     let legacy = registry.mark_deleted(zone).unwrap();
     assert_eq!(registry.deletion_epoch_checked(zone).unwrap(), Some(legacy));
     assert!(registry
-        .deletion_for_operation(zone, operation)
+        .deletion_for_operation(zone, operation, None)
         .unwrap()
         .is_none());
     assert!(matches!(

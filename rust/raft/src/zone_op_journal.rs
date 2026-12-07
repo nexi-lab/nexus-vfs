@@ -48,6 +48,13 @@ pub(crate) const STATUS_PENDING: &str = "PENDING";
 pub(crate) const STATUS_COMPLETED: &str = "COMPLETED";
 pub(crate) const STATUS_REJECTED: &str = "REJECTED";
 
+/// Target address and native operation ID selected by the original control journal claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountRetirement {
+    pub target: [u8; 16],
+    pub operation: [u8; 16],
+}
+
 /// One journal entry under `zone-ops/{operation_id}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalRecord {
@@ -63,6 +70,8 @@ pub struct JournalRecord {
     /// Human-readable refusal reason — present iff status == REJECTED.
     pub error: Option<String>,
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_retirement: Option<MountRetirement>,
 }
 
 impl JournalRecord {
@@ -120,7 +129,7 @@ impl ZoneOpJournal {
         kind: &str,
         zone_id: &str,
     ) -> Result<BeginOutcome, JournalError> {
-        let outcome = self.claim(operation_id, request_hash, kind, zone_id)?;
+        let outcome = self.claim(operation_id, request_hash, kind, zone_id, None)?;
         if let BeginOutcome::AlreadyInProgress(record) = &outcome {
             if !record.matches(operation_id, kind, zone_id, request_hash) {
                 return Err(JournalError::Conflict(format!(
@@ -139,6 +148,7 @@ impl ZoneOpJournal {
         request_hash: u64,
         kind: &str,
         zone_id: &str,
+        mount_retirement: Option<MountRetirement>,
     ) -> Result<BeginOutcome, JournalError> {
         let pending = JournalRecord {
             operation_id: operation_id.to_string(),
@@ -149,6 +159,7 @@ impl ZoneOpJournal {
             receipt: None,
             error: None,
             updated_at_ms: now_ms(),
+            mount_retirement,
         };
         let bytes = serde_json::to_vec(&pending)
             .map_err(|e| JournalError::Store(format!("journal encode: {e}")))?;
