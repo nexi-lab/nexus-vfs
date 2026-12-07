@@ -70,9 +70,6 @@ fn key(name: &str) -> Vec<u8> {
 fn generation_key(index: u64) -> Vec<u8> {
     key(&format!("generation/{index:016x}"))
 }
-fn slot_key(path: &str) -> Vec<u8> {
-    key(&format!("slot{path}"))
-}
 fn queue_prefix(target: Id) -> String {
     format!("queue/{}/", uuid::Uuid::from_bytes(target).simple())
 }
@@ -135,12 +132,24 @@ fn head(
 }
 
 impl FullStateMachine {
-    pub(crate) fn pending_mount_transfer(&self, target: Id) -> Result<Option<TargetOp>> {
+    pub(crate) fn pending_mount_transfer(
+        &self,
+        target: Id,
+        zone: &str,
+    ) -> Result<Option<TargetOp>> {
         let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
         let rows = txn
             .open_table(TableDefinition::new(self.control_state.name()))
             .map_err(failed)?;
-        head(&rows, target)
+        let operation = head(&rows, target)?;
+        if let Some(TargetOp::Transfer { change, .. }) = &operation {
+            if generation(&rows, change.generation)?.selection.zone != zone {
+                return Err(crate::raft::RaftError::InvalidState(
+                    "mount reservation belongs to a different target zone".into(),
+                ));
+            }
+        }
+        Ok(operation)
     }
 
     pub(in crate::raft::state_machine) fn apply_parent_mount(

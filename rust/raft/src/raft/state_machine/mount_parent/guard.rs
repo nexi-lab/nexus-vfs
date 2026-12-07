@@ -1,6 +1,6 @@
 //! Namespace writes and parent reservations are checked at the same serialization point.
-use super::{identity_key, NAMESPACE};
-use crate::raft::state_machine::{control_key, file_format, mount_rows::failed, table_has_prefix};
+use super::{identity_key, slot_key};
+use crate::raft::state_machine::{file_format, mount_rows::failed, table_has_prefix};
 use crate::raft::{Command, FullStateMachine, Result};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 
@@ -8,20 +8,23 @@ pub(super) fn overlaps_slot(
     rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
     path: &str,
 ) -> Result<bool> {
-    let slot = |p: &str| control_key(NAMESPACE, &format!("slot{p}"));
     for (i, _) in path.match_indices('/').skip(1) {
         if rows
-            .get(slot(&path[..i]).as_slice())
+            .get(slot_key(&path[..i]).as_slice())
             .map_err(failed)?
             .is_some()
         {
             return Ok(true);
         }
     }
-    if rows.get(slot(path).as_slice()).map_err(failed)?.is_some() {
+    if rows
+        .get(slot_key(path).as_slice())
+        .map_err(failed)?
+        .is_some()
+    {
         return Ok(true);
     }
-    table_has_prefix(rows, &slot(&format!("{}/", path.trim_end_matches('/'))))
+    table_has_prefix(rows, &slot_key(&format!("{}/", path.trim_end_matches('/'))))
 }
 
 impl Command {
@@ -79,6 +82,33 @@ impl Command {
 }
 
 impl FullStateMachine {
+    pub(in crate::raft::state_machine) fn exclude_reserved_mount_paths(
+        &self,
+        txn: &redb::ReadTransaction,
+        excluded: &mut std::collections::HashSet<String>,
+    ) -> Result<()> {
+        if !self
+            .mount_parent_active
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let rows = txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(
+                self.control_state.name(),
+            ))
+            .map_err(failed)?;
+        let prefix = slot_key("");
+        for row in rows.range(prefix.as_slice()..).map_err(failed)? {
+            let (key, _) = row.map_err(failed)?;
+            let Some(path) = key.value().strip_prefix(prefix.as_slice()) else {
+                break;
+            };
+            excluded.insert(std::str::from_utf8(path).map_err(failed)?.to_owned());
+        }
+        Ok(())
+    }
+
     pub(in crate::raft::state_machine) fn has_existing_mount_in(
         &self,
         txn: &WriteTransaction,

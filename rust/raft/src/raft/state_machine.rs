@@ -2921,16 +2921,22 @@ impl StateMachine for FullStateMachine {
     }
 
     fn ec_state_snapshot(&self) -> Result<Vec<Command>> {
-        // EC anti-entropy snapshot = metadata registers only. `list_metadata`
-        // skips internal `__` keys → SetMetadata. LWW-idempotent on the
-        // receiver; Sc-plane keys are byte-identical there so they no-op, only
-        // missed EC keys change. DT_STREAM entries are NOT here: streams are
-        // strong consistency (raft-committed), replicated via the log itself,
-        // never the EC plane.
+        // An eventually consistent image carries ordinary registers. A published
+        // mount and a directory awaiting release both belong to the parent log.
         let replicated_files = self.file_format_enabled()?;
         let protected = self.protected_metadata_paths()?;
-        Ok(self
-            .list_metadata("")?
+        let txn = self
+            .metadata
+            .raw_db()
+            .begin_read()
+            .map_err(|e| super::RaftError::Storage(e.to_string()))?;
+        #[cfg(all(feature = "grpc", has_protos))]
+        let protected = {
+            let mut excluded = protected;
+            self.exclude_reserved_mount_paths(&txn, &mut excluded)?;
+            excluded
+        };
+        Ok(Self::list_metadata_in(&txn, self.metadata.name(), "")?
             .into_iter()
             .filter(|(key, _)| {
                 !(replicated_files && key.starts_with('/'))
