@@ -68,13 +68,13 @@ async fn committed_order_decides_competing_grant_and_retirement() {
 fn mount_reference_fixtures_for_previous_reader() {
     use super::durable_storage_fixtures::{install_snapshot, saved_image};
     use crate::ZoneManager;
+    use protobuf::Message as _;
     use std::time::Duration;
 
     let temporary = tempfile::tempdir().unwrap();
     let destination = std::env::var_os("NEXUS_REPLICA_FORMAT_FIXTURES")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| temporary.path().to_owned());
-    let target = [1; 16];
     for (name, compact) in [("mount-applied", false), ("mount-compacted", true)] {
         let path = destination.join(name);
         std::fs::create_dir_all(&path).unwrap();
@@ -82,13 +82,26 @@ fn mount_reference_fixtures_for_previous_reader() {
             let manager = ZoneManager::isolated(path.to_str().unwrap()).unwrap();
             let root = manager.create_zone("root").unwrap();
             assert!(root.wait_for_leader(Duration::from_secs(5)));
-            for operation in [
-                Operation::Found { target },
-                Operation::Retire {
-                    target,
-                    operation: [3; 16],
-                },
-            ] {
+            // The snapshot must advance a released learner beyond its enrollment prefix.
+            let target = [1; 16];
+            let mut history = vec![Operation::Found { target }];
+            for parent in 1..=8 {
+                let mut change = Change {
+                    parent: [parent; 16],
+                    sequence: 1,
+                    generation: 1,
+                    effect: Effect::Grant { publication: None },
+                };
+                history.push(Operation::Transfer { target, change });
+                change.sequence = 2;
+                change.effect = Effect::Release;
+                history.push(Operation::Transfer { target, change });
+            }
+            history.push(Operation::Retire {
+                target,
+                operation: [3; 16],
+            });
+            for operation in history {
                 let result = manager
                     .runtime_handle()
                     .block_on(root.consensus_node().submit_storage_command(
@@ -112,6 +125,25 @@ fn mount_reference_fixtures_for_previous_reader() {
         let image = saved_image(&path, compact);
         if compact {
             install_snapshot(&path, &destination.join("mount-snapshot"), &image);
+        } else {
+            let zone = ZonePersistence::open(&path, "root").unwrap();
+            let storage = RaftStorage::open(zone.raft_path()).unwrap();
+            let index = image.get_metadata().index;
+            let entry = storage.get_entry(index).unwrap().unwrap();
+            assert!(matches!(
+                Command::from_log_data(&entry.data).unwrap().1,
+                Command::MountReference(Operation::Retire { .. })
+            ));
+            std::fs::write(
+                destination.join("mount-entry.pb"),
+                entry.write_to_bytes().unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                destination.join("mount-image.pb"),
+                image.write_to_bytes().unwrap(),
+            )
+            .unwrap();
         }
     }
 }
