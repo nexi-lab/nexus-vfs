@@ -22,13 +22,17 @@ impl ZoneRuntimeBackend {
             })?;
         let (links, target) = block_on_via(
             &self.zm.runtime_handle(),
-            node.read_linearizable(|sm| {
-                Ok::<_, RaftError>((read_links_count(sm)?, sm.mount_reference_target()?))
-            }),
+            node.confirmed_read(|sm| Ok((read_links_count(sm)?, sm.mount_reference_target()?))),
         )
-        .and_then(|value| value)
-        .map_err(|e| {
-            ZoneRuntimeError::Internal(format!("cannot confirm references on '{zone}': {e}"))
+        .map_err(|error| match error {
+            RaftError::ReadBarrierTimeout
+            | RaftError::ChannelFull(_)
+            | RaftError::ChannelClosed => ZoneRuntimeError::Unavailable(format!(
+                "cannot confirm references on '{zone}': {error}"
+            )),
+            other => ZoneRuntimeError::Internal(format!(
+                "cannot confirm references on '{zone}': {other}"
+            )),
         })?;
         if target.is_none() && node.mount_reference_reader_prepared() {
             return Err(ZoneRuntimeError::Unavailable(format!(
@@ -85,7 +89,14 @@ impl ZoneRuntimeBackend {
             return self.replay_deprovision(&header.operation_id, hash, &req.zone_id, record);
         }
 
-        let view = self.deprovision_view(&req.zone_id);
+        let view = match self.deprovision_view(&req.zone_id) {
+            // No mutation has been proposed. A transient read failure cannot
+            // bind this operation to a legacy or unidentified physical target.
+            Err(error @ (ZoneRuntimeError::Unavailable(_) | ZoneRuntimeError::Internal(_))) => {
+                return Err(error);
+            }
+            result => result,
+        };
         let binding = view.as_ref().ok().and_then(|view| {
             view.incarnation.map(|target| MountRetirement {
                 target,
