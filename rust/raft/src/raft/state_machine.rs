@@ -3081,7 +3081,9 @@ impl StateMachine for FullStateMachine {
         // durable state. The owning driver also checks its membership policy.
         self.validate_owned_snapshot_policy(&snapshot, super::MembershipPolicy::FixedLocal)?;
         if self.restoring_older_mount_history(snapshot.last_applied)? {
-            return Err(super::RaftError::InvalidState("snapshot predates committed mount references".into()));
+            return Err(super::RaftError::InvalidState(
+                "snapshot predates committed mount references".into(),
+            ));
         }
 
         self.replace_snapshot(snapshot)
