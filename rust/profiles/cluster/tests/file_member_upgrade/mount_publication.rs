@@ -24,30 +24,40 @@ async fn read_alias(client: &mut RaftApiClient) -> Option<FileMetadata> {
 
 #[test]
 fn public_mount_requires_its_target_grant_before_the_parent_exposes_the_alias() {
+    exercise_publication(common::bin(), true);
+}
+
+#[test]
+fn public_mount_on_an_ordinary_target_requires_confirmation_before_publication() {
+    let binary = std::env::var("NEXUS_MOUNT_TEST_BINARY");
+    exercise_publication(binary.as_deref().unwrap_or(common::bin()), false);
+}
+
+fn exercise_publication(binary: &str, managed_target: bool) {
     let dir = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
     let [founder, peer] = [41, 42].map(|id| Member::new(dir.path(), id, &ca, &key));
-    let manager = founder.open_manager();
     let config = ClientConfig {
-        tls: manager.registry().shared_tls(),
+        tls: lib::transport_primitives::SharedTlsConfig::new(Some(founder.tls.clone())),
         ..Default::default()
     };
-    let target = manager.create_zone(ZONE).unwrap();
-    assert!(target.wait_for_leader(TIMEOUT));
-    let node = target.consensus_node();
-    let found = target
-        .runtime_handle()
-        .block_on(node.commit_mount_reference(Operation::Found { target: [31; 16] }))
-        .unwrap();
-    assert_eq!(found.decision, Decision::Accepted);
-    drop((target, node));
-    manager.shutdown();
-    drop(manager);
+    if managed_target {
+        let manager = founder.open_manager();
+        let target = manager.create_zone(ZONE).unwrap();
+        assert!(target.wait_for_leader(TIMEOUT));
+        let node = target.consensus_node();
+        let found = target
+            .runtime_handle()
+            .block_on(node.commit_mount_reference(Operation::Found { target: [31; 16] }))
+            .unwrap();
+        assert_eq!(found.decision, Decision::Accepted);
+        drop((target, node));
+        manager.shutdown();
 
-    let joining = peer.open_manager();
-    joining.join_zone(ZONE, true).unwrap();
-    joining.shutdown();
-    drop(joining);
+        let joining = peer.open_manager();
+        joining.join_zone(ZONE, true).unwrap();
+        joining.shutdown();
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -56,12 +66,15 @@ fn public_mount_requires_its_target_grant_before_the_parent_exposes_the_alias() 
         .unwrap();
     rt.block_on(async {
         let (daemon, mut operator) =
-            super::managed_mount_target::reopen_public_api(&founder).await;
+            super::managed_mount_target::reopen_public_api(&founder, binary).await;
+        if !managed_target {
+            operator.zone_create(ZONE, "create-mount-target", "").await.unwrap();
+        }
         operator
             .zone_create(PARENT, "create-mount-parent", "")
             .await
             .unwrap();
-        let peer_daemon = peer.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
+        let peer_daemon = peer.start(binary, BOOT_ZONE, TIMEOUT).await;
         let mut target = client(&founder.endpoint(), &config).await;
         write_marker(&mut target, "before-join").await;
         peer.join(&founder.endpoint(), ZONE, true, TIMEOUT).await;
@@ -90,7 +103,7 @@ fn public_mount_requires_its_target_grant_before_the_parent_exposes_the_alias() 
         .await;
         let visible = read_alias(&mut observer).await;
         drop((observer, target, operator, daemon));
-        let (_daemon, mut operator) = super::managed_mount_target::reopen_public_api(&founder).await;
+        let (_daemon, mut operator) = super::managed_mount_target::reopen_public_api(&founder, binary).await;
         let mut observer = RaftApiClient::connect(&founder.endpoint(), config.clone()).await.unwrap()
             .with_zone_id(PARENT.into());
         let after_restart = read_alias(&mut observer).await;
@@ -104,7 +117,7 @@ fn public_mount_requires_its_target_grant_before_the_parent_exposes_the_alias() 
                 && !published(&visible) && !published(&after_restart),
             "target lacks quorum: first={reply:?}, second={concurrent:?}, parent={visible:?}, reopened={after_restart:?}"
         );
-        let _peer = peer.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
+        let _peer = peer.start(binary, BOOT_ZONE, TIMEOUT).await;
         await_local_marker(&mut client(&peer.endpoint(), &config).await, "two-voters").await;
         let confirmed = tokio::time::timeout(TIMEOUT, async {
             loop {
