@@ -29,14 +29,18 @@ fn mount_reference_reader_rechecks_a_returning_learner_on_its_original_network_i
     let leader = founder.open_manager();
     let group = leader.create_zone(ZONE).unwrap();
     assert!(group.wait_for_leader(TIMEOUT));
+    let namespace = leader.create_zone("root").unwrap();
+    assert!(namespace.wait_for_leader(TIMEOUT));
+    leader.mount("root", "/published", ZONE, true).unwrap();
     let node = group.consensus_node();
     let config = ClientConfig {
         tls: leader.registry().shared_tls(),
         ..Default::default()
     };
+    let fresh = Member::new(root.path(), 42, &ca, &key);
     let old_disk = root.path().join("retained-learner");
     let prepared_disk = root.path().join("prepared-learner");
-    leader.runtime_handle().block_on(async {
+    let (recovered, additional) = leader.runtime_handle().block_on(async {
         let leader_url = founder.endpoint();
         let learner_url = rolling.endpoint();
         let mut writer = client(&leader_url, &config).await;
@@ -80,10 +84,34 @@ fn mount_reference_reader_rechecks_a_returning_learner_on_its_original_network_i
         rolling.join(&leader_url, ZONE, true, TIMEOUT).await;
         let mut learner = client(&learner_url, &config).await;
         await_local_marker(&mut learner, "leader-still-serving").await;
-        drop(recovered);
+        let additional = fresh.discover(common::bin(), &founder, TIMEOUT).await;
+        let mut fresh_reader = client(&fresh.endpoint(), &config).await;
+        await_local_marker(&mut fresh_reader, "leader-still-serving").await;
+        assert_eq!(node.prepare_mount_reference_members().await.unwrap(), [41, 42, 43]);
+        fresh.join(&leader_url, ZONE, false, TIMEOUT).await;
+        rolling.join(&leader_url, ZONE, false, TIMEOUT).await;
+        let roster = node.membership().await.unwrap();
+        assert!(roster.learners.is_empty());
+        for member in [&founder, &fresh, &rolling] {
+            assert!(roster.is_voter(member.id));
+        }
+        (recovered, additional)
     });
     drop(group);
     leader.shutdown();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (_, _, mut writer) = elected(&[&fresh, &rolling], &config).await;
+        write_marker(&mut writer, "surviving-majority").await;
+        for member in [&fresh, &rolling] {
+            let mut reader = client(&member.endpoint(), &config).await;
+            await_local_marker(&mut reader, "surviving-majority").await;
+        }
+    });
+    drop((recovered, additional));
     let disk = RaftStorage::open(rolling.data.join(ZONE).join("raft")).unwrap();
     assert!(disk.mount_reference_reader_required().unwrap());
     assert!(!disk.file_reader_required().unwrap());

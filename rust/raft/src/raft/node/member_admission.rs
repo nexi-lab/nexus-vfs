@@ -1,8 +1,11 @@
 //! Bind storage reader preparation to the membership change the leader admits.
 use super::{
-    ConfChange, ConfChangeType, EntryType, MemberReader, Message, Ordering, RaftError, Result,
-    StateMachine, StorageActivationView, ZoneConsensus, ZoneConsensusDriver,
+    ConfChange, ConfChangeType, EntryType, Message, Ordering, RaftError, Result, StateMachine,
+    StorageActivationView, ZoneConsensus, ZoneConsensusDriver,
 };
+
+#[cfg(all(feature = "grpc", has_protos))]
+use super::MemberReader;
 
 /// The original membership proposal and its optional authenticated observation travel together.
 pub struct MembershipSubmission {
