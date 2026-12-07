@@ -114,7 +114,7 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     let init = std::process::Command::new(&binary)
         .arg("--identity-dir")
         .arg(tmp.path().join("founder-identity"))
-        .arg("--data-dir")
+        .arg("--node-home")
         .arg(&data)
         .args(["init-file-zone", ZONE])
         .output()

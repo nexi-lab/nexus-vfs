@@ -80,7 +80,7 @@ pub(super) fn run(data_dir: &Path, zone_filter: Option<&str>) -> Result<()> {
 /// validity window and CA facts around it explain a refusal, judged at `now`
 /// (Unix seconds). Returns the number of alarms written.
 fn audit_node_certificate(data_dir: &Path, now: i64, out: &mut impl Write) -> Result<usize> {
-    let tls_dir = data_dir.join("tls");
+    let tls_dir = nexus_raft::node_storage::host_directory(data_dir)?.join("tls");
     let (cert_path, ca_path) = (tls_dir.join("node.pem"), tls_dir.join("ca.pem"));
     writeln!(out, "## node certificate")?;
     let Some(cert_pem) = read_optional(&cert_path)? else {
@@ -282,6 +282,9 @@ fn discover_zones(data_dir: &Path, zone_filter: Option<&str>) -> Result<Vec<(Str
         .with_context(|| format!("doctor: read_dir({})", data_dir.display()))?
     {
         let entry = entry?;
+        if nexus_raft::node_storage::is_host_entry(data_dir, &entry.file_name())? {
+            continue;
+        }
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };

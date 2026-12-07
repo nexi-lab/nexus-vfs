@@ -7,9 +7,13 @@ use std::{
 };
 
 fn operator(root: &Path, data: &Path) -> Command {
-    let mut cmd = Command::new(
-        std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into()),
-    );
+    let binary =
+        std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into());
+    managed_command(Path::new(&binary), root, data)
+}
+
+fn managed_command(binary: &Path, root: &Path, data: &Path) -> Command {
+    let mut cmd = Command::new(binary);
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("NEXUS_") {
             cmd.env_remove(key);
@@ -19,7 +23,7 @@ fn operator(root: &Path, data: &Path) -> Command {
         .env("HOME", root)
         .env("USERPROFILE", root)
         .env("XDG_DATA_HOME", root.join("xdg"))
-        .arg("--data-dir")
+        .arg("--node-home")
         .arg(data)
         .arg("--identity-dir")
         .arg(root.join("identity"))
@@ -34,18 +38,21 @@ fn initialize(root: &Path, data: &Path) -> Command {
     cmd
 }
 
-#[tokio::test]
-async fn a_clean_founder_serves_the_mounted_file_after_restart() {
+async fn serve_fresh_zone(zone: &str) {
     const BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
     const FILE: &str = "/shared/report";
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("node");
-    let init = initialize(root.path(), &data).output().unwrap();
+    let init = operator(root.path(), &data)
+        .args(["init-file-zone", zone])
+        .output()
+        .unwrap();
     assert!(
         init.status.success(),
         "{}",
         String::from_utf8_lossy(&init.stderr)
     );
+    let alias = format!("/shared={zone}");
     let port = common::free_port_pair();
     let address = format!("127.0.0.1:{port}");
     let serve = || {
@@ -57,9 +64,9 @@ async fn a_clean_founder_serves_the_mounted_file_after_restart() {
                 "--advertise-addr",
                 &address,
                 "--cluster-init",
-                "library",
+                zone,
                 "--cluster-init-mount",
-                "/shared=library",
+                &alias,
             ])
             .spawn()
             .unwrap();
@@ -97,7 +104,7 @@ async fn a_clean_founder_serves_the_mounted_file_after_restart() {
     client.write_file(FILE, bytes, "").await.unwrap();
     let before = client.stat(FILE, "").await.unwrap();
     assert!(before.found && !before.is_error && !before.content_id.is_empty());
-    assert_eq!(before.zone_id, "library");
+    assert_eq!(before.zone_id, zone);
     drop((client, founder));
     let mut founder = serve();
     founder.wait_ready(BUDGET).await.unwrap();
@@ -108,6 +115,32 @@ async fn a_clean_founder_serves_the_mounted_file_after_restart() {
     assert_eq!(after.zone_id, before.zone_id);
     assert_eq!(after.content_id, before.content_id);
     assert_eq!(after.gen, before.gen);
+    drop((client, founder));
+    let doctor = operator(root.path(), &data).arg("doctor").output().unwrap();
+    assert!(
+        doctor.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&doctor.stdout),
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let inventory = std::str::from_utf8(&doctor.stdout).unwrap();
+    assert!(
+        inventory.contains(&format!("## zone '{zone}'")),
+        "{inventory}"
+    );
+    assert!(inventory.contains("node_id     = "), "{inventory}");
+}
+
+#[tokio::test]
+async fn a_clean_founder_serves_the_mounted_file_after_restart() {
+    serve_fresh_zone("library").await;
+}
+
+#[tokio::test]
+async fn host_storage_names_remain_usable_as_zone_ids() {
+    for zone in ["rootfs", "tls", "agents", "federation-cache"] {
+        serve_fresh_zone(zone).await;
+    }
 }
 
 #[test]
@@ -166,9 +199,13 @@ async fn retry_reclaims_an_interrupted_founder_before_publishing() {
         std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into());
     let mut first = common::Daemon::spawn_binary(
         &binary,
-        &["init-file-zone", "library"],
         &[
-            ("NEXUS_DATA_DIR", data.to_str().unwrap()),
+            "--node-home",
+            data.to_str().unwrap(),
+            "init-file-zone",
+            "library",
+        ],
+        &[
             ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
             ("NEXUS_PEERS", ""),
             ("RUST_LOG", "info"),
@@ -183,9 +220,9 @@ async fn retry_reclaims_an_interrupted_founder_before_publishing() {
         .unwrap();
     drop(first);
     let slot = root.path().join(".nexus-founder-work/slot");
-    assert!(slot.join("data/library/raft").is_dir());
+    assert!(slot.join("data/data/library/raft").is_dir());
     assert!(!data.exists());
-    let interrupted_id = nexus_raft::distributed_coordinator::read_node_id(&slot.join("data"))
+    let interrupted_id = nexus_raft::distributed_coordinator::read_node_id(&slot.join("data/data"))
         .unwrap()
         .unwrap();
     let result = initialize(root.path(), &data).output().unwrap();
@@ -215,4 +252,200 @@ fn a_foreign_staging_slot_is_preserved() {
         std::fs::read(slot.join("data/record")).unwrap(),
         b"existing"
     );
+}
+
+#[test]
+fn serving_roots_are_checked_before_installation() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("node");
+    for bad in [
+        data.clone(),
+        data.join("library"),
+        data.join("library/new"),
+        root.path().to_path_buf(),
+    ] {
+        let result = initialize(root.path(), &data)
+            .env("NEXUS_ROOT_FS", &bad)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{bad:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("overlaps node storage"),
+            "{bad:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!data.exists(), "rejected configuration published a node");
+    }
+    let outside = root.path().join("separate/files");
+    let installed = initialize(root.path(), &data)
+        .env("NEXUS_ROOT_FS", outside)
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let before = nexus_raft::distributed_coordinator::read_node_id(&data).unwrap();
+    let wrong = operator(root.path(), &data)
+        .env("NEXUS_ROOT_FS", data.join("library"))
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("overlaps node storage"));
+    assert_eq!(
+        nexus_raft::distributed_coordinator::read_node_id(&data).unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
+    let founder = tempfile::tempdir().unwrap();
+    let joiner = tempfile::tempdir().unwrap();
+    let f = founder.path().join("node");
+    let j = joiner.path().join("node");
+    let checked = |cmd: &mut Command| {
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    checked(operator(founder.path(), &f).args(["init-file-zone", "rootfs"]));
+    let token = checked(operator(founder.path(), &f).arg("enroll-token"));
+    let fp = common::free_port_pair();
+    let jp = common::free_port_pair();
+    let fa = format!("127.0.0.1:{fp}");
+    let ja = format!("127.0.0.1:{jp}");
+    let budget = std::time::Duration::from_secs(75);
+    let start = || {
+        common::Daemon::from_child(
+            operator(founder.path(), &f)
+                .env("RUST_LOG", common::LOG_FILTER)
+                .args([
+                    "--bind-addr",
+                    &fa,
+                    "--advertise-addr",
+                    &fa,
+                    "--accept-enrollments",
+                    "--cluster-init",
+                    "rootfs",
+                    "--cluster-init-mount",
+                    "/shared=rootfs",
+                ])
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut serving = start();
+    serving.wait_ready(budget).await.unwrap();
+    drop(serving);
+    let bundle = checked(operator(founder.path(), &f).args([
+        "auth",
+        "mint",
+        "--subject-type",
+        "agent",
+        "--subject-id",
+        "reader",
+        "--name",
+        "reader",
+    ]));
+    let agent = common::agent_credential(Path::new(&bundle));
+    let mut serving = start();
+    serving.wait_ready(budget).await.unwrap();
+    let mut origin = common::Vfs::connect_as_agent(fp, &agent, budget).await;
+    origin
+        .write_file("/shared/report", b"replicated from founder", "")
+        .await
+        .unwrap();
+    let mut member = common::Daemon::from_child(
+        operator(joiner.path(), &j)
+            .env("RUST_LOG", common::LOG_FILTER)
+            .args([
+                "--bind-addr",
+                &ja,
+                "--advertise-addr",
+                &ja,
+                "--peers",
+                &fa,
+                "--token",
+                &token,
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    member.wait_ready(budget).await.unwrap();
+    let mut reader = common::Vfs::connect_as_agent(jp, &agent, budget).await;
+    let bytes = reader.read_file("/shared/report", "").await.unwrap();
+    assert_eq!(bytes, b"replicated from founder");
+    assert_eq!(
+        reader.stat("/shared/report", "").await.unwrap().zone_id,
+        "rootfs"
+    );
+    assert_ne!(
+        nexus_raft::distributed_coordinator::read_node_id(&j).unwrap(),
+        nexus_raft::distributed_coordinator::read_node_id(&f).unwrap()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
+async fn a_released_daemon_refuses_a_managed_launch_before_touching_disk() {
+    use std::{collections::BTreeMap, path::PathBuf};
+    fn contents(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut files = BTreeMap::new();
+        let mut directories = vec![root.to_owned()];
+        while let Some(dir) = directories.pop() {
+            for entry in dir.read_dir().unwrap() {
+                let path = entry.unwrap().path();
+                let bytes = if path.is_dir() {
+                    directories.push(path.clone());
+                    None
+                } else {
+                    Some(std::fs::read(&path).unwrap())
+                };
+                files.insert(path, bytes);
+            }
+        }
+        files
+    }
+    let previous =
+        PathBuf::from(std::env::var_os("NEXUS_FILE_PRIOR_BINARY").expect("released binary"));
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("managed");
+    let installed = initialize(root.path(), &data).output().unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let before = contents(root.path());
+    let mut old = common::Daemon::from_child(
+        managed_command(&previous, root.path(), &data)
+            .args(["--bind-addr", "127.0.0.1:0", "--cluster-init", "library"])
+            .spawn()
+            .unwrap(),
+    );
+    let logs = old
+        .wait_exit(std::time::Duration::from_secs(10))
+        .await
+        .expect("old daemon must exit at option parsing");
+    assert!(
+        logs.contains("--node-home") && !logs.contains("VFS data plane ready"),
+        "{logs}"
+    );
+    assert!(
+        contents(root.path()) == before,
+        "rollback altered a file or directory"
+    );
+    let old_report = Command::new(previous)
+        .current_dir(root.path())
+        .args(["doctor", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&old_report.stdout).contains("## zone 'library'"));
 }

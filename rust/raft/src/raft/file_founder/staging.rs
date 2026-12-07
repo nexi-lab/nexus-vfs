@@ -67,7 +67,7 @@ fn private_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-fn create_private(path: &Path) -> io::Result<()> {
+pub(super) fn create_private(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

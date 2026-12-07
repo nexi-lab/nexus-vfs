@@ -161,6 +161,11 @@ struct CommonArgs {
     )]
     data_dir: PathBuf,
 
+    /// Managed node home with separate host and replica storage. A new serving node
+    /// may initialize an absent home. Existing flat data directories use --data-dir.
+    #[arg(long, global = true, conflicts_with = "data_dir")]
+    node_home: Option<PathBuf>,
+
     /// Escape hatch (R12/D9): allow a founder boot to re-found a zone the
     /// replicated registry records as DELETED. Without it, a stale
     /// `--cluster-init` declaration naming a deprovisioned zone is skipped
@@ -437,6 +442,47 @@ fn parse_mount_driver_spec(raw: &str) -> Result<MountDriverSpec, String> {
 }
 
 impl CommonArgs {
+    fn resolve_node_storage(&mut self, create: bool, serving: bool) -> Result<()> {
+        let root = self.node_home.as_deref().unwrap_or(&self.data_dir);
+        if self.node_home.is_some() && create && !root.try_exists()? {
+            nexus_raft::raft::prepare_empty_node(root, self.root_path.as_deref())?;
+        }
+        let host = nexus_raft::node_storage::host_directory(root)
+            .with_context(|| format!("resolve node storage at {}", root.display()))?;
+        anyhow::ensure!(
+            self.node_home.is_none() || host != root,
+            "--node-home requires a managed node at {}",
+            root.display()
+        );
+        if host != root {
+            anyhow::ensure!(
+                !serving || self.node_home.is_some(),
+                "start this managed node with --node-home {}",
+                root.display()
+            );
+            if let Some(mount) = &self.root_path {
+                nexus_raft::node_storage::validate_serving_root(root, mount)?;
+            }
+            self.node_home = Some(root.to_path_buf());
+            self.data_dir = host;
+        }
+        Ok(())
+    }
+
+    fn inspection_root(&self) -> Result<&std::path::Path> {
+        if let Some(home) = self.node_home.as_deref() {
+            anyhow::ensure!(
+                nexus_raft::node_storage::host_directory(home)? != home,
+                "--node-home requires an existing managed node"
+            );
+        }
+        Ok(self.replicas())
+    }
+
+    fn replicas(&self) -> &std::path::Path {
+        self.node_home.as_deref().unwrap_or(&self.data_dir)
+    }
+
     /// The host directory served at `/`.
     ///
     /// `<data_dir>/rootfs` by default, NOT `<data_dir>/root`: the latter is where
@@ -734,11 +780,6 @@ enum Cmd {
     /// replica lag exist only in its memory, so each zone is read through its
     /// `ZoneStatus` (run in the daemon's environment, as this node).
     Doctor {
-        /// Path to the daemon's data directory (the one passed to
-        /// `--data-dir` at boot).  The doctor walks its subdirectories
-        /// looking for zones (presence of `<zone>/raft/raft.redb`).
-        #[arg(long)]
-        data_dir: PathBuf,
         /// Inspect this zone. A live audit queries its current status directly.
         /// Omitting the selector audits the zones discovered in the data directory.
         #[arg(long)]
@@ -760,9 +801,6 @@ enum Cmd {
     /// leaves the node rejoining its OLD cluster with stale identity. Offline:
     /// run with the daemon stopped. Prints what it would remove unless `--yes`.
     Reset {
-        /// The daemon's data directory (same value passed to `--data-dir`).
-        #[arg(long)]
-        data_dir: PathBuf,
         /// Identity directory holding `identity.json`. Defaults to the platform
         /// user-data path (`%LOCALAPPDATA%\Nexus` / `~/Library/Application
         /// Support/Nexus` / `$XDG_DATA_HOME/nexus`) — the same location the
@@ -1140,13 +1178,43 @@ where
     // program — version, help, usage on a bad flag — names the binary the operator
     // actually ran.
     let matches = Args::command().name(binary_name).get_matches();
-    let args = match Args::from_arg_matches(&matches) {
+    let mut args = match Args::from_arg_matches(&matches) {
         Ok(args) => args,
         // `get_matches` has already handled --help / --version / a bad flag by exiting;
         // reaching here means the derive and the parsed matches disagree, which is a
         // build-time mismatch rather than operator input.
         Err(e) => e.exit(),
     };
+    if matches!(args.cmd, Some(Cmd::Doctor { .. } | Cmd::Reset { .. }))
+        && args.common.node_home.is_none()
+    {
+        let selected = matches.subcommand().map(|(_, sub)| sub).unwrap_or(&matches);
+        anyhow::ensure!(
+            selected.value_source("data_dir") == Some(clap::parser::ValueSource::CommandLine),
+            "specify --data-dir or --node-home"
+        );
+    }
+    anyhow::ensure!(
+        !(args.common.node_home.is_some() && matches!(args.cmd, Some(Cmd::ServeUser { .. }))),
+        "--node-home selects cluster storage; serve-user takes its confined --data-dir"
+    );
+    if !matches!(
+        args.cmd,
+        Some(
+            Cmd::InitFileZone { .. }
+                | Cmd::Doctor { .. }
+                | Cmd::Reset { .. }
+                | Cmd::ServeUser { .. }
+        )
+    ) {
+        let serving = matches!(args.cmd, None | Some(Cmd::ServeLocal { .. }));
+        let create = serving
+            || matches!(
+                args.cmd,
+                Some(Cmd::EnrollToken {} | Cmd::Enroll { .. } | Cmd::Join { .. })
+            );
+        args.common.resolve_node_storage(create, serving)?;
+    }
     // Held until this function returns so the non-blocking log writer
     // thread stays alive and flushes on shutdown. Subcommands log to
     // stderr — their stdout is data a caller captures. `serve-local` is
@@ -1244,32 +1312,28 @@ where
                 Some(Cmd::Auth { action }) => run_auth(args.common, action).await,
                 Some(Cmd::ForeignCa { action }) => run_foreign_ca(args.common, action).await,
                 Some(Cmd::Doctor {
-                    data_dir,
-                    zone,
-                    live: false,
-                    ..
-                }) => doctor::run(&data_dir, zone.as_deref()),
+                    zone, live: false, ..
+                }) => doctor::run(args.common.inspection_root()?, zone.as_deref()),
                 Some(Cmd::Doctor {
-                    data_dir,
                     zone,
                     live: true,
                     stall_secs,
                 }) => {
-                    let (endpoint, tls) = local_daemon_dial(&args.common, &data_dir)?;
+                    let data_dir = args.common.inspection_root()?;
+                    let host = nexus_raft::node_storage::host_directory(data_dir)?;
+                    let (endpoint, tls) = local_daemon_dial(&args.common, &host)?;
                     doctor::run_live(
                         &endpoint,
                         tls,
-                        &data_dir,
+                        data_dir,
                         zone.as_deref(),
                         Duration::from_secs(stall_secs),
                     )
                     .await
                 }
-                Some(Cmd::Reset {
-                    data_dir,
-                    identity_dir,
-                    yes,
-                }) => run_reset(&data_dir, identity_dir.as_deref(), yes),
+                Some(Cmd::Reset { identity_dir, yes }) => {
+                    run_reset(args.common.inspection_root()?, identity_dir.as_deref(), yes)
+                }
                 Some(Cmd::Join {
                     peer_addr,
                     remote_zone_id,
@@ -1728,7 +1792,7 @@ fn open_zone_manager(
 
     let hostname = resolve_hostname(common.hostname.as_deref());
     let zones_dir = common
-        .data_dir
+        .replicas()
         .to_str()
         .context("data_dir must be UTF-8")?
         .to_string();
@@ -2114,7 +2178,8 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // CLI `--peers`, `--cluster-init`) and dispatches through
     // `plan_boot_action`.  See `nexus_raft::bootstrap` for the full
     // decision matrix.
-    let data_dir_has_root = common.data_dir.join("root").join("raft").exists();
+    let data_dir_has_root =
+        parent_zone_storage_path(common.replicas(), contracts::ROOT_ZONE_ID).exists();
     let peers_non_empty = common.peers.split(',').any(|s| !s.trim().is_empty());
     tracing::info!(
         peers_non_empty,
@@ -2878,7 +2943,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                         zm.clone(),
                         node_id,
                         self_address.clone(),
-                        common.data_dir.clone(),
+                        common.replicas().to_path_buf(),
                         peers.clone(),
                         &[],
                     )
@@ -2921,7 +2986,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                     self_address.clone(),
                     peers,
                     contracts::ROOT_ZONE_ID.to_string(),
-                    common.data_dir.clone(),
+                    common.replicas().to_path_buf(),
                     zones,
                     JoinMounts::FromPeers,
                     as_learner_per_zone,
@@ -3004,7 +3069,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                 zm.clone(),
                 node_id,
                 self_address.clone(),
-                common.data_dir.clone(),
+                common.replicas().to_path_buf(),
                 resume_peers,
                 &resumed_intent,
             )
@@ -4399,7 +4464,7 @@ async fn run_join(
         self_address.clone(),
         peer_addrs.clone(),
         parent_zone.to_string(),
-        common.data_dir.clone(),
+        common.replicas().to_path_buf(),
         vec![remote_zone_id.to_string()],
         JoinMounts::Declared(mounts),
         vec![as_learner],
