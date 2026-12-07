@@ -98,6 +98,11 @@ impl RaftStorage {
         Ok(MemberReader::Files.included(self.member_reader_mask()?))
     }
 
+    /// Persist the target-reference reader requirement on this member’s own disk.
+    pub fn prepare_mount_reference_reader(&self) -> Result<()> {
+        self.prepare_member_reader(MemberReader::MountReferences)
+    }
+
     pub fn mount_reference_reader_required(&self) -> Result<bool> {
         Ok(MemberReader::MountReferences.included(self.member_reader_mask()?))
     }
