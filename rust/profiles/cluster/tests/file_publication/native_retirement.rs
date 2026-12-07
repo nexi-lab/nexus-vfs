@@ -112,10 +112,13 @@ fn native_read_crossing_activation_cannot_register_an_unimported_file() {
     manager.shutdown();
 }
 
-#[test]
-fn a_captured_publisher_keeps_its_volume_when_the_same_zone_changes_subtrees() {
-    use kernel::meta_store::{FileMetadata, DT_REG};
+#[derive(Clone, Copy)]
+enum VolumePhase {
+    Publish,
+    Reopen,
+}
 
+fn with_volume_restart(exercise: impl FnOnce(&Path, VolumePhase)) {
     const TEST_DATA: &str = "NEXUS_TEST_VOLUME_REPLACEMENT_DATABASE";
     let Some(data) = std::env::var_os(TEST_DATA) else {
         let data = tempfile::tempdir().unwrap();
@@ -135,6 +138,25 @@ fn a_captured_publisher_keeps_its_volume_when_the_same_zone_changes_subtrees() {
         return;
     };
     let data = std::path::PathBuf::from(data);
+    let phase = std::env::var("NEXUS_TEST_VOLUME_REPLACEMENT_PHASE").unwrap();
+    exercise(
+        &data,
+        match phase.as_str() {
+            "publish" => VolumePhase::Publish,
+            "reopen" => VolumePhase::Reopen,
+            _ => panic!("unexpected volume test phase {phase}"),
+        },
+    );
+    std::fs::write(data.join(phase), b"verified").unwrap();
+}
+
+#[test]
+fn a_captured_publisher_keeps_its_volume_when_the_same_zone_changes_subtrees() {
+    with_volume_restart(check_subtree_replacement);
+}
+
+fn check_subtree_replacement(data: &Path, phase: VolumePhase) {
+    use kernel::meta_store::{FileMetadata, DT_REG};
     let addr = "127.0.0.1:0";
     let file = "/shelf/ledger";
     let next = b"body owned by the current volume";
@@ -152,8 +174,8 @@ fn a_captured_publisher_keeps_its_volume_when_the_same_zone_changes_subtrees() {
             );
         }
     };
-    if std::env::var("NEXUS_TEST_VOLUME_REPLACEMENT_PHASE").unwrap() == "publish" {
-        let manager = start(58, &data, addr, None);
+    if let VolumePhase::Publish = phase {
+        let manager = start(58, data, addr, None);
         assert!(manager
             .create_zone("library")
             .unwrap()
@@ -193,16 +215,75 @@ fn a_captured_publisher_keeps_its_volume_when_the_same_zone_changes_subtrees() {
         assert_eq!(published.selected.size, delayed.len() as u64);
         check(&host);
         manager.shutdown();
-        std::fs::write(data.join("publish"), b"two volumes read").unwrap();
         return;
     }
-    let cold = start(58, &data, addr, None);
+    let cold = start(58, data, addr, None);
     for zone in ["root", "library"] {
         assert!(cold.get_zone(zone).unwrap().wait_for_leader(DEADLINE));
     }
     check(&mount_kernel(&cold, addr, None));
     cold.shutdown();
-    std::fs::write(data.join("reopen"), b"two volumes reopened").unwrap();
+}
+
+#[test]
+fn a_logical_mount_follows_a_recreated_zone_while_its_open_view_keeps_the_original() {
+    with_volume_restart(|data, phase| {
+        let address = "127.0.0.1:0";
+        let zone = "library";
+        let path = "/shared/book";
+        let second = b"second volume";
+        let manager = start(28, data, address, None);
+        let parent = manager.get_zone("root").unwrap();
+        assert!(parent.wait_for_leader(DEADLINE));
+        let ctx = OperationContext::new("reader", "root", true, None, true);
+        let declaration_file = data.join("original-declaration");
+        let kernel = if let VolumePhase::Publish = phase {
+            assert!(manager.create_zone(zone).unwrap().wait_for_leader(DEADLINE));
+            select_empty_zone(&manager, zone);
+            manager.mount("root", "/shared", zone, true).unwrap();
+            let declaration = parent.get_metadata("/shared").unwrap().unwrap();
+            std::fs::write(&declaration_file, &declaration).unwrap();
+            let kernel = mount_kernel(&manager, address, None);
+            assert!(kernel.write(path, &ctx, b"first volume", 0).unwrap().hit);
+            let publisher = kernel
+                .vfs_router_arc()
+                .try_route(path, "root")
+                .unwrap()
+                .unwrap()
+                .file_publication
+                .unwrap();
+            let original = publisher.read_view().unwrap().unwrap();
+            let old_id = original
+                .metadata(path)
+                .unwrap()
+                .unwrap()
+                .content_id
+                .unwrap();
+
+            assert!(manager.remove_local_replica(zone, false).is_err());
+            manager.remove_local_replica(zone, true).unwrap();
+            assert!(manager.create_zone(zone).unwrap().wait_for_leader(DEADLINE));
+            select_empty_zone(&manager, zone);
+            assert!(kernel.try_stat(path, "root").unwrap().is_none());
+            let written = kernel.write(path, &ctx, second, 0).unwrap();
+            assert!(written.hit && written.is_new);
+            assert!(publisher.unlink(path).is_err());
+            assert_eq!(original.content(path, &old_id).unwrap(), b"first volume");
+            kernel
+        } else {
+            mount_kernel(&manager, address, None)
+        };
+        assert!(manager.get_zone(zone).unwrap().wait_for_leader(DEADLINE));
+        assert_eq!(
+            parent.get_metadata("/shared").unwrap().unwrap(),
+            std::fs::read(declaration_file).unwrap()
+        );
+        assert_eq!(
+            kernel.read(path, &ctx, 0, 0).unwrap().data.as_deref(),
+            Some(second.as_slice())
+        );
+        manager.shutdown();
+    });
 }
 
 #[test]
