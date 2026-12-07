@@ -9,11 +9,17 @@ impl ZoneConsensus<FullStateMachine> {
     pub(crate) async fn commit_parent_mount(&self, operation: Operation) -> Result<Outcome> {
         let configuration = if self.config.membership_policy
             == crate::raft::MembershipPolicy::Managed
-            && matches!(operation, Operation::Found(_))
-        {
+            && matches!(
+                operation,
+                Operation::Found(_) | Operation::EnableReceipts { .. }
+            ) {
             Some(
-                self.prepare_full_member_readers(crate::raft::MemberReader::ParentMounts)
-                    .await?,
+                self.prepare_full_member_readers(if operation.requires_receipt_reader() {
+                    crate::raft::MemberReader::MountReceipts
+                } else {
+                    crate::raft::MemberReader::ParentMounts
+                })
+                .await?,
             )
         } else {
             None

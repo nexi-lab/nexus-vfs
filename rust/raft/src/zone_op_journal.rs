@@ -55,6 +55,19 @@ pub struct MountRetirement {
     pub operation: [u8; 16],
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamespaceMount {
+    pub parent: [u8; 16],
+    pub zone: String,
+    pub intent: crate::raft::mount_parent::Intent,
+}
+
+pub(crate) enum ClaimBinding {
+    Ordinary,
+    Retirement(MountRetirement),
+    Namespace(NamespaceMount),
+}
+
 /// One journal entry under `zone-ops/{operation_id}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalRecord {
@@ -72,6 +85,8 @@ pub struct JournalRecord {
     pub updated_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount_retirement: Option<MountRetirement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace_mount: Option<Box<NamespaceMount>>,
 }
 
 impl JournalRecord {
@@ -90,7 +105,7 @@ pub enum BeginOutcome {
     Begin,
     /// The operation ID already has a record. `begin` verifies its request
     /// identity. Callers of `claim` must verify it before using the record.
-    AlreadyInProgress(JournalRecord),
+    AlreadyInProgress(Box<JournalRecord>),
 }
 
 /// Why [`ZoneOpJournal::begin`] failed. The split matters to the caller:
@@ -129,7 +144,13 @@ impl ZoneOpJournal {
         kind: &str,
         zone_id: &str,
     ) -> Result<BeginOutcome, JournalError> {
-        let outcome = self.claim(operation_id, request_hash, kind, zone_id, None)?;
+        let outcome = self.claim(
+            operation_id,
+            request_hash,
+            kind,
+            zone_id,
+            ClaimBinding::Ordinary,
+        )?;
         if let BeginOutcome::AlreadyInProgress(record) = &outcome {
             if !record.matches(operation_id, kind, zone_id, request_hash) {
                 return Err(JournalError::Conflict(format!(
@@ -148,7 +169,7 @@ impl ZoneOpJournal {
         request_hash: u64,
         kind: &str,
         zone_id: &str,
-        mount_retirement: Option<MountRetirement>,
+        binding: ClaimBinding,
     ) -> Result<BeginOutcome, JournalError> {
         let pending = JournalRecord {
             operation_id: operation_id.to_string(),
@@ -159,7 +180,14 @@ impl ZoneOpJournal {
             receipt: None,
             error: None,
             updated_at_ms: now_ms(),
-            mount_retirement,
+            mount_retirement: match &binding {
+                ClaimBinding::Retirement(id) => Some(*id),
+                _ => None,
+            },
+            namespace_mount: match binding {
+                ClaimBinding::Namespace(owner) => Some(Box::new(owner)),
+                _ => None,
+            },
         };
         let bytes = serde_json::to_vec(&pending)
             .map_err(|e| JournalError::Store(format!("journal encode: {e}")))?;
@@ -178,7 +206,7 @@ impl ZoneOpJournal {
                     "journal record '{operation_id}' vanished mid-begin"
                 ))
             })?;
-        Ok(BeginOutcome::AlreadyInProgress(existing))
+        Ok(BeginOutcome::AlreadyInProgress(Box::new(existing)))
     }
 
     /// Mark COMPLETED with the receipt (read-judge-write: only overwrites a

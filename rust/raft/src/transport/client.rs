@@ -448,38 +448,48 @@ impl RaftClient {
         zone_id: &str,
         reader: crate::raft::MemberReader,
     ) -> Result<()> {
+        self.prepare_reader_for(zone_id, reader, None).await
+    }
+
+    pub(crate) async fn prepare_reader_for(
+        &mut self,
+        zone_id: &str,
+        reader: crate::raft::MemberReader,
+        joining: Option<super::proto::JoiningStorageMember>,
+    ) -> Result<()> {
         if !self.is_node_channel {
             return Err(TransportError::Connection(
                 "reader preparation requires an exact cluster Node channel".into(),
             ));
         }
-        let acknowledged = match reader {
-            crate::raft::MemberReader::MountReferences
-            | crate::raft::MemberReader::ParentMounts => {
-                let requested = if reader == crate::raft::MemberReader::ParentMounts {
-                    super::proto::StorageReader::ManagedMountParentV1
-                } else {
-                    super::proto::StorageReader::ManagedMountTargetV1
-                } as i32;
-                self.inner_mut()?
-                    .prepare_storage_reader(super::proto::PrepareStorageReaderRequest {
-                        zone_id: zone_id.to_owned(),
-                        reader: requested,
-                    })
-                    .await?
-                    .into_inner()
-                    .prepared
-                    == requested
-            }
-            crate::raft::MemberReader::Files => {
-                self.inner_mut()?
-                    .prepare_file_reader_v7(super::proto::PrepareFileReaderRequest {
-                        zone_id: zone_id.to_owned(),
-                    })
-                    .await?
-                    .into_inner()
-                    .prepared
-            }
+        use super::proto::StorageReader;
+        use crate::raft::MemberReader;
+        let requested = match reader {
+            MemberReader::Files => None,
+            MemberReader::MountReferences => Some(StorageReader::ManagedMountTargetV1),
+            MemberReader::ParentMounts => Some(StorageReader::ManagedMountParentV1),
+            MemberReader::MountReceipts => Some(StorageReader::MountReceipts),
+        };
+        let acknowledged = if let Some(requested) = requested {
+            self.inner_mut()?
+                .prepare_storage_reader(super::proto::PrepareStorageReaderRequest {
+                    zone_id: zone_id.to_owned(),
+                    reader: requested as i32,
+                    joining,
+                })
+                .await?
+                .into_inner()
+                .prepared
+                == requested as i32
+        } else {
+            self.inner_mut()?
+                .prepare_file_reader_v7(super::proto::PrepareFileReaderRequest {
+                    zone_id: zone_id.to_owned(),
+                    joining,
+                })
+                .await?
+                .into_inner()
+                .prepared
         };
         if !acknowledged {
             return Err(TransportError::Rpc(format!(

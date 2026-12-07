@@ -45,6 +45,7 @@ fn upgraded_membership_replays_only_the_recorded_request() {
             error: None,
             updated_at_ms: 1,
             mount_retirement: None,
+            namespace_mount: None,
         };
         store_put_record(&backend, operation, &record);
         receipt.replayed = true;
@@ -199,7 +200,9 @@ fn recovering_a_pending_unmount_preserves_a_reused_path() {
     let parent = backend.zm.get_zone(parent_id).unwrap();
     let before = parent.get_metadata(path).unwrap().unwrap();
     assert_eq!(
-        decode_file_metadata(&before).unwrap().target_zone_id,
+        crate::zone_manager::decode_file_metadata(&before)
+            .unwrap()
+            .target_zone_id,
         "replacement"
     );
     let count = backend

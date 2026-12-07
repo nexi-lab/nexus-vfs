@@ -416,3 +416,6 @@ mod mount_reference_reconnect;
 
 #[path = "file_member_upgrade/parent_mount.rs"]
 mod parent_mount;
+
+#[path = "file_member_upgrade/mount_publication.rs"]
+mod mount_publication;

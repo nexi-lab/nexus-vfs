@@ -43,6 +43,22 @@ impl ZoneHandle {
         }
     }
 
+    pub(crate) async fn public_mount_parent(&self) -> Result<Parent> {
+        let parent = self.ensure_mount_parent().await?;
+        if !self.node.confirmed_read(|sm| sm.reports_mounts()).await? {
+            let activation = self
+                .node
+                .commit_parent_mount(Operation::EnableReceipts { parent: parent.id })
+                .await?;
+            if activation.status != Status::Founded {
+                return Err(RaftError::InvalidState(
+                    "original mount parent changed during qualification".into(),
+                ));
+            }
+        }
+        Ok(parent)
+    }
+
     pub async fn accept_parent_mount(
         &self,
         parent: Id,
@@ -65,17 +81,38 @@ impl ZoneHandle {
         target: Id,
         target_group: &ZoneHandle,
     ) -> Result<Option<Outcome>> {
-        let Some(operation) = self
+        let (operation, reported) = self
             .node
-            .confirmed_read(|sm| sm.pending_mount_transfer(target, target_group.zone_id()))
-            .await?
-        else {
+            .confirmed_read(|sm| {
+                Ok((
+                    sm.pending_mount_transfer(target, target_group.zone_id())?,
+                    sm.reports_mounts()?,
+                ))
+            })
+            .await?;
+        let Some(operation) = operation else {
             return Ok(None);
         };
         let receipt = target_group.node.commit_mount_reference(operation).await?;
-        self.node
-            .commit_parent_mount(Operation::Settle(receipt))
-            .await
-            .map(Some)
+        let settlement = if reported {
+            let (observed, links) = target_group
+                .node
+                .confirmed_read(|sm| sm.mount_receipt_with_links(operation))
+                .await?
+                .ok_or_else(|| {
+                    RaftError::ProposalOutcomeUnknown(
+                        "target transfer no longer has its retained receipt".into(),
+                    )
+                })?;
+            if observed != receipt {
+                return Err(RaftError::InvalidState(
+                    "target receipt disagrees with committed decision".into(),
+                ));
+            }
+            Operation::SettleObserved { receipt, links }
+        } else {
+            Operation::Settle(receipt)
+        };
+        self.node.commit_parent_mount(settlement).await.map(Some)
     }
 }

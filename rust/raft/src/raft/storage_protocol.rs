@@ -19,10 +19,11 @@ pub(crate) enum StorageProtocol {
 /// The discriminants are bits in the durable log-boundary record.
 #[cfg(feature = "consensus")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MemberReader {
+pub enum MemberReader {
     Files = 2,
     MountReferences = 4,
     ParentMounts = 8,
+    MountReceipts = 16,
 }
 
 #[cfg(feature = "consensus")]

@@ -23,8 +23,12 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         let configuration = if change.get_change_type() == ConfChangeType::RemoveNode {
             None
         } else {
-            self.prepare_joining_readers(change.node_id, &change.context)
-                .await?
+            self.prepare_joining_readers(
+                change.node_id,
+                &change.context,
+                change.get_change_type() == ConfChangeType::AddLearnerNode,
+            )
+            .await?
         };
         Ok(MembershipSubmission {
             change,
@@ -36,6 +40,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         &self,
         member: u64,
         address: &[u8],
+        learner: bool,
     ) -> Result<Option<Box<StorageActivationView>>> {
         if self.member_reader_mask.load(Ordering::Acquire) == 0 {
             return Ok(None);
@@ -64,10 +69,18 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 MemberReader::Files,
                 MemberReader::MountReferences,
                 MemberReader::ParentMounts,
+                MemberReader::MountReceipts,
             ] {
                 if reader.included(configuration.member_readers) {
                     client
-                        .prepare_member_reader(&context.zone_id, reader)
+                        .prepare_reader_for(
+                            &context.zone_id,
+                            reader,
+                            Some(crate::transport::proto::JoiningStorageMember {
+                                member_id: member,
+                                learner,
+                            }),
+                        )
                         .await
                         .map_err(remote_error)?;
                 }
@@ -76,7 +89,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         }
         #[cfg(not(all(feature = "grpc", has_protos)))]
         {
-            let _ = (member, address);
+            let _ = (member, address, learner);
             Err(RaftError::UnsupportedOperation(
                 "storage member preparation requires authenticated transport",
             ))
@@ -89,7 +102,10 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         address: &[u8],
         as_learner: bool,
     ) -> Result<()> {
-        let Some(observed) = self.prepare_joining_readers(member, address).await? else {
+        let Some(observed) = self
+            .prepare_joining_readers(member, address, as_learner)
+            .await?
+        else {
             return Ok(());
         };
         self.storage_activation_view()

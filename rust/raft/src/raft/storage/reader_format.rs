@@ -8,7 +8,8 @@ pub(super) const REPLICA_CONTROL: u8 = 1;
 const FILE_BODIES: u8 = MemberReader::Files as u8;
 const MOUNT_REFERENCES: u8 = MemberReader::MountReferences as u8;
 const MOUNT_FORMAT: &[u8; 8] = b"NXRMNT01";
-const ALL_READERS: u8 = BOTH | MOUNT_REFERENCES | MemberReader::ParentMounts as u8;
+const ALL_READERS: u8 =
+    BOTH | MOUNT_REFERENCES | MemberReader::ParentMounts as u8 | MemberReader::MountReceipts as u8;
 const BOTH: u8 = REPLICA_CONTROL | FILE_BODIES;
 const VERSIONED_INDEX: &[u8; 8] = b"NXRIDX01";
 
@@ -47,6 +48,11 @@ impl LogBoundary {
             index: u64::from_be_bytes(index.try_into().expect("validated index width")),
             requirements,
         })
+    }
+
+    pub(super) fn with_reader(mut self, reader: MemberReader) -> Vec<u8> {
+        self.requirements |= reader as u8;
+        self.encode()
     }
 
     fn encode(self) -> Vec<u8> {

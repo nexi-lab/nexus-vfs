@@ -92,6 +92,37 @@ async fn reader_preparation_acknowledges_durable_original_full_node_store() {
     );
     assert!(server.registry.get_node("absent").is_none());
     assert!(!server._directory.path().join("absent").exists());
+    use nexus_raft::transport::proto::{
+        JoiningStorageMember, PrepareStorageReaderRequest, StorageReader,
+    };
+    let identity = node_tls(&ca, &key, 2);
+    let address = server.endpoint.strip_prefix("http://").unwrap();
+    let mut client = ZoneTransportServiceClient::new(
+        connect(address, &ca, identity.cert_pem, identity.key_pem).await,
+    );
+    for (recipient, reader, code) in [
+        (
+            8,
+            StorageReader::ManagedMountTargetV1 as i32,
+            tonic::Code::FailedPrecondition,
+        ),
+        (7, i32::MAX, tonic::Code::InvalidArgument),
+    ] {
+        let error = client
+            .prepare_storage_reader(PrepareStorageReaderRequest {
+                zone_id: "absent".into(),
+                reader,
+                joining: Some(JoiningStorageMember {
+                    member_id: recipient,
+                    learner: true,
+                }),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code);
+        assert!(!server._directory.path().join("absent").exists());
+    }
+    drop(client);
     drop(node);
     drop(general);
     drop(control);
@@ -123,15 +154,27 @@ async fn reader_preparation_refuses_agent_replica_and_plaintext_without_durable_
                 .await
                 .unwrap_err();
             assert_eq!(error.code(), tonic::Code::PermissionDenied);
-            let error = client
-                .prepare_storage_reader(nexus_raft::transport::proto::PrepareStorageReaderRequest {
-                    zone_id: zone.into(),
-                    reader: nexus_raft::transport::proto::StorageReader::ManagedMountTargetV1
-                        as i32,
-                })
-                .await
-                .unwrap_err();
-            assert_eq!(error.code(), tonic::Code::PermissionDenied);
+            for joining in [
+                None,
+                Some(nexus_raft::transport::proto::JoiningStorageMember {
+                    member_id: 7,
+                    learner: true,
+                }),
+            ] {
+                let error = client
+                    .prepare_storage_reader(
+                        nexus_raft::transport::proto::PrepareStorageReaderRequest {
+                            joining,
+                            zone_id: zone.into(),
+                            reader:
+                                nexus_raft::transport::proto::StorageReader::ManagedMountTargetV1
+                                    as i32,
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code(), tonic::Code::PermissionDenied);
+            }
         }
         assert!(server.registry.get_node("absent").is_none());
     }
