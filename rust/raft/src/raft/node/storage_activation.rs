@@ -2,7 +2,7 @@
 
 use super::{RaftError, Result, StateMachine, ZoneConsensusDriver};
 use crate::raft::storage_protocol::StorageProtocol;
-use crate::raft::{Command, MembershipPolicy};
+use crate::raft::{Command, MemberReader, MembershipPolicy};
 use raft::eraftpb::ConfState;
 use std::sync::Arc;
 
@@ -17,9 +17,33 @@ pub struct StorageActivationView {
     epoch: u64,
     term: u64,
     configuration: ConfState,
+    pub(super) member_readers: u8,
 }
 
 impl StorageActivationView {
+    pub(super) fn confirm(&self, observed: &Self) -> Result<()> {
+        if !Arc::ptr_eq(&self.incarnation, &observed.incarnation) {
+            return Err(RaftError::Config(
+                "storage activation belongs to a different driver incarnation".into(),
+            ));
+        }
+        if self.term != observed.term
+            || self.epoch != observed.epoch
+            || self.configuration != observed.configuration
+        {
+            return Err(RaftError::Config(
+                "storage activation configuration changed during qualification".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn includes_joined_member(&self, id: u64, as_learner: bool) -> bool {
+        self.configuration.voters.contains(&id)
+            || (as_learner && self.configuration.learners.contains(&id))
+    }
+
     /// Include every configured member, including learners and witnesses.
     pub fn member_ids(&self) -> Vec<u64> {
         let mut ids = self.configuration.voters.clone();
@@ -61,24 +85,24 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         Ok(())
     }
 
-    pub(super) fn prepare_file_reader(&mut self) -> Result<()> {
-        crate::raft::state_machine::file_format::require_file_codec()?;
+    pub(super) fn prepare_member_reader(&mut self, reader: MemberReader) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        self.config.membership_policy.require_managed()?;
+        if reader == MemberReader::Files {
+            crate::raft::state_machine::file_format::require_file_codec()?;
+        }
         if self.config.is_witness {
             return Err(RaftError::UnsupportedOperation(
-                "replicated file storage requires full members",
+                "storage reader requires full members",
             ));
         }
-        self.config.membership_policy.require_managed()?;
         if self.failed {
             return Err(RaftError::InvalidState("Raft driver has failed".into()));
         }
-        if !self
-            .file_reader_prepared
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            self.raw_node.store().prepare_file_reader()?;
-            self.file_reader_prepared
-                .store(true, std::sync::atomic::Ordering::Release);
+        if !reader.included(self.member_reader_mask.load(Ordering::Acquire)) {
+            self.raw_node.store().prepare_member_reader(reader)?;
+            self.member_reader_mask
+                .fetch_or(reader as u8, Ordering::Release);
         }
         Ok(())
     }
@@ -136,6 +160,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         })?;
         Ok(StorageActivationView {
             incarnation: Arc::clone(&self.incarnation),
+            member_readers: self
+                .member_reader_mask
+                .load(std::sync::atomic::Ordering::Acquire),
             epoch,
             term: self.raw_node.raft.term,
             configuration,
@@ -146,21 +173,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         &self,
         observed: &StorageActivationView,
     ) -> Result<()> {
-        if !Arc::ptr_eq(&self.incarnation, &observed.incarnation) {
-            return Err(RaftError::Config(
-                "storage activation belongs to a different driver incarnation".into(),
-            ));
-        }
-        let current = self.storage_activation_view()?;
-        if current.term != observed.term
-            || current.epoch != observed.epoch
-            || current.configuration != observed.configuration
-        {
-            return Err(RaftError::Config(
-                "storage activation configuration changed during qualification".into(),
-            ));
-        }
-        Ok(())
+        self.storage_activation_view()?.confirm(observed)
     }
 
     pub(super) fn validate_storage_submission(&self, submission: &StorageSubmission) -> Result<()> {
@@ -180,10 +193,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if submission.protocol == StorageProtocol::Files {
             return if matches!(submission.command, Command::EnableFileFormat)
                 && submission.configuration.is_some()
-                && self
-                    .file_reader_prepared
-                    .load(std::sync::atomic::Ordering::Acquire)
-            {
+                && MemberReader::Files.included(
+                    self.member_reader_mask
+                        .load(std::sync::atomic::Ordering::Acquire),
+                ) {
                 Ok(())
             } else {
                 Err(RaftError::UnsupportedOperation(

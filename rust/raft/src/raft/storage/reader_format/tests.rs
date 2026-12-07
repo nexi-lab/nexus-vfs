@@ -214,3 +214,43 @@ fn file_floor_is_independent_and_survives_compaction_snapshot_and_reopen() {
         assert_floor(&reopened, BOTH);
     }
 }
+
+#[test]
+fn mount_reader_floor_survives_compaction_snapshot_and_reopen_in_every_combination() {
+    for other in [0, REPLICA_CONTROL, FILE_BODIES, BOTH] {
+        for mount_first in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = RaftStorage::open(directory.path()).unwrap();
+            storage.append(&entries(1, 5)).unwrap();
+            if mount_first {
+                storage
+                    .prepare_member_reader(MemberReader::MountReferences)
+                    .unwrap();
+            }
+            if other & REPLICA_CONTROL != 0 {
+                storage.prepare_replica_control_reader().unwrap();
+            }
+            if other & FILE_BODIES != 0 {
+                storage.prepare_file_reader().unwrap();
+            }
+            storage
+                .prepare_member_reader(MemberReader::MountReferences)
+                .unwrap();
+            storage.store_snapshot(&snapshot(3)).unwrap();
+            storage.compact(4).unwrap();
+            storage.apply_snapshot(&snapshot(8)).unwrap();
+            drop(storage);
+            let reopened = RaftStorage::open(directory.path()).unwrap();
+            assert!(reopened.mount_reference_reader_required().unwrap());
+            assert_eq!(
+                reopened.file_reader_required().unwrap(),
+                other & FILE_BODIES != 0
+            );
+            assert_eq!(
+                reopened.replica_control_reader_required().unwrap(),
+                other & REPLICA_CONTROL != 0
+            );
+            assert_eq!(reopened.first_index_impl().unwrap(), 9);
+        }
+    }
+}

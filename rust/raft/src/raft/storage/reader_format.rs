@@ -1,10 +1,14 @@
 //! The local reader floor is carried by the mandatory log-boundary record.
 
 use super::*;
+use crate::raft::MemberReader;
 
 const FILE_FORMAT: &[u8; 8] = b"NXRFMT07";
 pub(super) const REPLICA_CONTROL: u8 = 1;
-const FILE_BODIES: u8 = 2;
+const FILE_BODIES: u8 = MemberReader::Files as u8;
+const MOUNT_REFERENCES: u8 = MemberReader::MountReferences as u8;
+const MOUNT_FORMAT: &[u8; 8] = b"NXRMNT01";
+const ALL_READERS: u8 = BOTH | MOUNT_REFERENCES;
 const BOTH: u8 = REPLICA_CONTROL | FILE_BODIES;
 const VERSIONED_INDEX: &[u8; 8] = b"NXRIDX01";
 
@@ -28,6 +32,11 @@ impl LogBoundary {
             17 if bytes.starts_with(FILE_FORMAT) && matches!(bytes[8], FILE_BODIES | BOTH) => {
                 (&bytes[9..], bytes[8])
             }
+            17 if bytes.starts_with(MOUNT_FORMAT)
+                && (MOUNT_REFERENCES..=ALL_READERS).contains(&bytes[8]) =>
+            {
+                (&bytes[9..], bytes[8])
+            }
             _ => {
                 return Err(RaftError::Storage(
                     "unsupported Raft log-boundary format".into(),
@@ -47,6 +56,10 @@ impl LogBoundary {
             REPLICA_CONTROL => bytes.extend_from_slice(VERSIONED_INDEX),
             FILE_BODIES | BOTH => {
                 bytes.extend_from_slice(FILE_FORMAT);
+                bytes.push(self.requirements);
+            }
+            MOUNT_REFERENCES..=ALL_READERS => {
+                bytes.extend_from_slice(MOUNT_FORMAT);
                 bytes.push(self.requirements);
             }
             _ => unreachable!("reader requirements validated on decode"),
@@ -78,15 +91,24 @@ impl RaftStorage {
     /// Require a file-capable reader on subsequent local opens. May be
     /// prepared independently from fixed-local control-plane qualification.
     pub fn prepare_file_reader(&self) -> Result<()> {
-        self.update_log_boundary(None, FILE_BODIES)
+        self.prepare_member_reader(MemberReader::Files)
     }
 
     pub fn file_reader_required(&self) -> Result<bool> {
-        Ok(
-            LogBoundary::decode(self.state.get(KEY_FIRST_INDEX)?.as_deref())?.requirements
-                & FILE_BODIES
-                != 0,
-        )
+        Ok(MemberReader::Files.included(self.member_reader_mask()?))
+    }
+
+    pub fn mount_reference_reader_required(&self) -> Result<bool> {
+        Ok(MemberReader::MountReferences.included(self.member_reader_mask()?))
+    }
+
+    pub(crate) fn member_reader_mask(&self) -> Result<u8> {
+        let all = LogBoundary::decode(self.state.get(KEY_FIRST_INDEX)?.as_deref())?.requirements;
+        Ok(all & (FILE_BODIES | MOUNT_REFERENCES))
+    }
+
+    pub(crate) fn prepare_member_reader(&self, reader: MemberReader) -> Result<()> {
+        self.update_log_boundary(None, reader as u8)
     }
 
     pub(super) fn set_first_index(&self, index: u64) -> Result<()> {
