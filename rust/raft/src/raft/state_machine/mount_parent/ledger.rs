@@ -1,0 +1,440 @@
+use super::super::{
+    control_key,
+    mount_references::{Change, Effect, Operation as TargetOp},
+    mount_rows::{failed, put, read, Rows},
+    FullStateMachine,
+};
+use super::*;
+use crate::raft::Result;
+use redb::{ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum Action {
+    Mount,
+    Unmount,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Binding {
+    Accepted { generation: u64, action: Action },
+    Refused { intent: Intent, status: Status },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Release {
+    Idle,
+    Pending,
+    Accepted,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Generation {
+    path: String,
+    selection: Selection,
+    grant: Option<Decision>,
+    release: Release,
+}
+
+impl Generation {
+    fn matches(&self, intent: &Intent, action: Action) -> bool {
+        match (intent, action) {
+            (Intent::Mount { path, selection }, Action::Mount) => {
+                self.path == *path && self.selection == *selection
+            }
+            (Intent::Unmount { path }, Action::Unmount) => self.path == *path,
+            _ => false,
+        }
+    }
+
+    fn outcome(&self, generation: u64, action: Action) -> Outcome {
+        let status = match action {
+            Action::Mount => match self.grant {
+                Some(Decision::Accepted) => Status::Mounted,
+                Some(refusal) => Status::TargetRefused(refusal),
+                None => Status::Pending,
+            },
+            Action::Unmount if self.release == Release::Accepted => Status::Unmounted,
+            Action::Unmount => Status::Pending,
+        };
+        Outcome {
+            status,
+            generation: Some(generation),
+            row: None,
+        }
+    }
+}
+
+fn key(name: &str) -> Vec<u8> {
+    control_key(NAMESPACE, name)
+}
+fn generation_key(index: u64) -> Vec<u8> {
+    key(&format!("generation/{index:016x}"))
+}
+fn slot_key(path: &str) -> Vec<u8> {
+    key(&format!("slot{path}"))
+}
+fn queue_prefix(target: Id) -> String {
+    format!("queue/{}/", uuid::Uuid::from_bytes(target).simple())
+}
+fn queue_key(target: Id, seq: u64) -> Vec<u8> {
+    key(&format!("{}{seq:016x}", queue_prefix(target)))
+}
+
+fn generation(
+    rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    id: u64,
+) -> Result<Generation> {
+    read(rows, &generation_key(id))?.ok_or_else(|| failed("missing mount generation"))
+}
+
+fn enqueue(
+    rows: &mut Rows<'_>,
+    parent: Id,
+    index: u64,
+    selection: &Selection,
+    effect: Effect,
+) -> Result<()> {
+    let tail = key(&format!(
+        "tail/{}",
+        uuid::Uuid::from_bytes(selection.target).simple()
+    ));
+    let next = read::<u64>(rows, &tail)?
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| failed("mount sequence exhausted"))?;
+    let change = Change {
+        parent,
+        generation: index,
+        sequence: next,
+        effect,
+    };
+    put(rows, &queue_key(selection.target, next), &change)?;
+    put(rows, &tail, &next)
+}
+
+fn head(
+    rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    target: Id,
+) -> Result<Option<TargetOp>> {
+    let prefix = key(&queue_prefix(target));
+    let first = rows
+        .range(prefix.as_slice()..)
+        .map_err(failed)?
+        .next()
+        .transpose()
+        .map_err(failed)?;
+    first
+        .filter(|(k, _)| k.value().starts_with(&prefix))
+        .map(|(_, v)| {
+            Ok(TargetOp::Transfer {
+                target,
+                change: bincode::deserialize(v.value())?,
+            })
+        })
+        .transpose()
+}
+
+impl FullStateMachine {
+    pub(crate) fn pending_mount_transfer(&self, target: Id) -> Result<Option<TargetOp>> {
+        let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
+        let rows = txn
+            .open_table(TableDefinition::new(self.control_state.name()))
+            .map_err(failed)?;
+        head(&rows, target)
+    }
+
+    pub(in crate::raft::state_machine) fn apply_parent_mount(
+        &self,
+        txn: &WriteTransaction,
+        index: u64,
+        op: &Operation,
+    ) -> Result<Outcome> {
+        let def = TableDefinition::new(self.control_state.name());
+        let mut rows = txn.open_table(def).map_err(failed)?;
+        let identity = identity_key();
+        let existing: Option<Parent> = read(&rows, &identity)?;
+        match op {
+            Operation::Found(parent) => {
+                if !valid_zone(&parent.zone) || parent.id == [0; 16] {
+                    return Ok(Outcome::new(Status::Invalid));
+                }
+                if let Some(current) = existing {
+                    return Ok(Outcome::new(if current == *parent {
+                        Status::Founded
+                    } else {
+                        Status::WrongParent
+                    }));
+                }
+                if self.has_existing_mount_in(txn)? {
+                    return Ok(Outcome::new(Status::Occupied));
+                }
+                put(&mut rows, &identity, parent)?;
+                drop(rows);
+                self.require_parent_reader(txn)?;
+                self.mount_parent_active
+                    .store(true, std::sync::atomic::Ordering::Release);
+                Ok(Outcome::new(Status::Founded))
+            }
+            Operation::Accept {
+                parent,
+                operation_id,
+                intent,
+            } => {
+                let Some(owner) = existing.filter(|p| p.id == *parent) else {
+                    return Ok(Outcome::new(Status::WrongParent));
+                };
+                self.accept_mount(txn, &mut rows, &owner, index, operation_id, intent)
+            }
+            Operation::Settle(receipt) => {
+                let Some(owner) = existing else {
+                    return Ok(Outcome::new(Status::WrongParent));
+                };
+                self.settle_mount(txn, &mut rows, &owner, receipt)
+            }
+        }
+    }
+
+    fn accept_mount(
+        &self,
+        txn: &WriteTransaction,
+        rows: &mut Rows<'_>,
+        parent: &Parent,
+        index: u64,
+        id: &str,
+        intent: &Intent,
+    ) -> Result<Outcome> {
+        let path = intent.path();
+        if contracts::validate_operation_id(id).is_err()
+            || path == "/"
+            || contracts::validate_zone_wire_path(path).is_err()
+        {
+            return Ok(Outcome::new(Status::Invalid));
+        }
+        if let Intent::Mount { selection, .. } = intent {
+            if !valid_zone(&selection.zone)
+                || selection.target == [0; 16]
+                || contracts::validate_zone_wire_path(&selection.subtree).is_err()
+            {
+                return Ok(Outcome::new(Status::Invalid));
+            }
+        }
+        let request = key(&format!("request/{id}"));
+        if let Some(binding) = read::<Binding>(rows, &request)? {
+            return Ok(match binding {
+                Binding::Accepted {
+                    generation: id,
+                    action,
+                } => {
+                    let fact = generation(rows, id)?;
+                    if fact.matches(intent, action) {
+                        fact.outcome(id, action)
+                    } else {
+                        Outcome::new(Status::RequestConflict)
+                    }
+                }
+                Binding::Refused {
+                    intent: old,
+                    status,
+                } if old == *intent => Outcome::new(status),
+                _ => Outcome::new(Status::RequestConflict),
+            });
+        }
+        let slot = slot_key(path);
+        let occupied = read::<u64>(rows, &slot)?;
+        let bound = match (intent, occupied) {
+            (Intent::Mount { selection, .. }, None)
+                if !super::super::protected_metadata::protected_in_table(rows, path)?
+                    && self.mount_slot_available(txn, path)?
+                    && !self.requires_file_publisher(
+                        txn,
+                        &crate::raft::Command::SetMetadata {
+                            key: path.into(),
+                            value: crate::zone_manager::encode_mount_metadata(
+                                path,
+                                &parent.zone,
+                                &selection.zone,
+                                &selection.subtree,
+                            ),
+                        },
+                    )?
+                    && !super::guard::overlaps_slot(rows, path)? =>
+            {
+                let fact = Generation {
+                    path: path.to_owned(),
+                    selection: selection.clone(),
+                    grant: None,
+                    release: Release::Idle,
+                };
+                enqueue(
+                    rows,
+                    parent.id,
+                    index,
+                    selection,
+                    Effect::Grant {
+                        publication: selection.publication,
+                    },
+                )?;
+                put(rows, &generation_key(index), &fact)?;
+                put(rows, &slot, &index)?;
+                Ok((index, Action::Mount, fact, None))
+            }
+            (Intent::Mount { selection, .. }, Some(id)) => {
+                let fact = generation(rows, id)?;
+                if *selection == fact.selection && fact.release == Release::Idle {
+                    Ok((id, Action::Mount, fact, None))
+                } else {
+                    Err(Status::Occupied)
+                }
+            }
+            (Intent::Unmount { .. }, Some(id)) => {
+                let mut fact = generation(rows, id)?;
+                if fact.grant != Some(Decision::Accepted) {
+                    Err(Status::Occupied)
+                } else {
+                    let mut row = None;
+                    if fact.release == Release::Idle {
+                        let declaration = crate::zone_manager::encode_mount_metadata(
+                            path,
+                            &parent.zone,
+                            &fact.selection.zone,
+                            &fact.selection.subtree,
+                        );
+                        if self.metadata_in_txn(txn, path)?.as_deref()
+                            != Some(declaration.as_slice())
+                        {
+                            return Ok(Outcome::new(Status::Occupied));
+                        }
+                        let bytes = crate::zone_manager::encode_file_metadata(
+                            path,
+                            crate::zone_manager::DT_DIR,
+                            &parent.zone,
+                            "",
+                        );
+                        self.replace_parent_row(txn, path, &bytes)?;
+                        row = Some((path.to_owned(), bytes));
+                        enqueue(rows, parent.id, id, &fact.selection, Effect::Release)?;
+                        fact.release = Release::Pending;
+                        put(rows, &generation_key(id), &fact)?;
+                    }
+                    Ok((id, Action::Unmount, fact, row))
+                }
+            }
+            (Intent::Mount { .. }, None) => Err(Status::Occupied),
+            (Intent::Unmount { .. }, None) => Err(Status::Missing),
+        };
+        match bound {
+            Ok((id, action, fact, row)) => {
+                put(
+                    rows,
+                    &request,
+                    &Binding::Accepted {
+                        generation: id,
+                        action,
+                    },
+                )?;
+                let mut out = fact.outcome(id, action);
+                out.row = row;
+                Ok(out)
+            }
+            Err(status) => {
+                put(
+                    rows,
+                    &request,
+                    &Binding::Refused {
+                        intent: intent.clone(),
+                        status,
+                    },
+                )?;
+                Ok(Outcome::new(status))
+            }
+        }
+    }
+
+    fn settle_mount(
+        &self,
+        txn: &WriteTransaction,
+        rows: &mut Rows<'_>,
+        owner: &Parent,
+        receipt: &Receipt,
+    ) -> Result<Outcome> {
+        let TargetOp::Transfer { target, change } = receipt.operation else {
+            return Ok(Outcome::new(Status::UnmatchedReceipt));
+        };
+        if change.parent != owner.id || head(rows, target)? != Some(receipt.operation) {
+            return Ok(Outcome::new(Status::UnmatchedReceipt));
+        }
+        let mut fact = generation(rows, change.generation)?;
+        let slot = slot_key(&fact.path);
+        if read::<u64>(rows, &slot)? != Some(change.generation) || fact.selection.target != target {
+            return Err(failed(
+                "mount queue head and namespace reservation disagree",
+            ));
+        }
+        let mut row = None;
+        let action = match (change.effect, receipt.decision) {
+            (Effect::Grant { .. }, Decision::Accepted) => {
+                if !self.mount_slot_available(txn, &fact.path)? {
+                    return Ok(Outcome::new(Status::Occupied));
+                }
+                let bytes = crate::zone_manager::encode_mount_metadata(
+                    &fact.path,
+                    &owner.zone,
+                    &fact.selection.zone,
+                    &fact.selection.subtree,
+                );
+                self.replace_parent_row(txn, &fact.path, &bytes)?;
+                row = Some((fact.path.clone(), bytes));
+                fact.grant = Some(Decision::Accepted);
+                Action::Mount
+            }
+            (Effect::Grant { .. }, d @ (Decision::Closed | Decision::PublicationMismatch)) => {
+                fact.grant = Some(d);
+                rows.remove(slot.as_slice()).map_err(failed)?;
+                Action::Mount
+            }
+            (Effect::Release, Decision::Accepted) => {
+                fact.release = Release::Accepted;
+                rows.remove(slot.as_slice()).map_err(failed)?;
+                Action::Unmount
+            }
+            _ => return Ok(Outcome::new(Status::UnmatchedReceipt)),
+        };
+        put(rows, &generation_key(change.generation), &fact)?;
+        rows.remove(queue_key(target, change.sequence).as_slice())
+            .map_err(failed)?;
+        let mut out = fact.outcome(change.generation, action);
+        out.row = row;
+        Ok(out)
+    }
+
+    fn mount_slot_available(&self, txn: &WriteTransaction, path: &str) -> Result<bool> {
+        for (end, _) in path.match_indices('/').skip(1) {
+            if let Some(bytes) = self.metadata_in_txn(txn, &path[..end])? {
+                if crate::zone_manager::decode_file_metadata(&bytes)
+                    .ok()
+                    .is_none_or(|m| m.entry_type != crate::zone_manager::DT_DIR)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        let Some(bytes) = self.metadata_in_txn(txn, path)? else {
+            return Ok(true);
+        };
+        Ok(crate::zone_manager::decode_file_metadata(&bytes)
+            .ok()
+            .is_some_and(|m| m.entry_type == crate::zone_manager::DT_DIR))
+    }
+
+    fn replace_parent_row(&self, txn: &WriteTransaction, path: &str, bytes: &[u8]) -> Result<()> {
+        let mut metadata = txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
+            .map_err(failed)?;
+        metadata.insert(path.as_bytes(), bytes).map_err(failed)?;
+        Ok(())
+    }
+}
+
+fn valid_zone(zone: &str) -> bool {
+    contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone).is_ok()
+}

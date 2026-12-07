@@ -60,7 +60,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 .get_node(&target)
                 .await
                 .map_err(remote_error)?;
-            for reader in [MemberReader::Files, MemberReader::MountReferences] {
+            for reader in [
+                MemberReader::Files,
+                MemberReader::MountReferences,
+                MemberReader::ParentMounts,
+            ] {
                 if reader.included(configuration.member_readers) {
                     client
                         .prepare_member_reader(&context.zone_id, reader)

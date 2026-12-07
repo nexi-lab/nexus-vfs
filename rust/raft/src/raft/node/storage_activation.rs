@@ -4,7 +4,7 @@ use super::{RaftError, Result, StateMachine, ZoneConsensusDriver};
 use crate::raft::storage_protocol::StorageProtocol;
 use crate::raft::{Command, MemberReader, MembershipPolicy};
 use raft::eraftpb::ConfState;
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 /// An in-process observation of one leader's complete Raft configuration.
 ///
@@ -103,8 +103,12 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     }
 
     pub(super) fn prepare_member_reader(&mut self, reader: MemberReader) -> Result<()> {
-        use std::sync::atomic::Ordering;
         self.config.membership_policy.require_managed()?;
+        if reader == MemberReader::ParentMounts && !cfg!(all(feature = "grpc", has_protos)) {
+            return Err(RaftError::UnsupportedOperation(
+                "parent mount codec unavailable",
+            ));
+        }
         if reader == MemberReader::Files {
             crate::raft::state_machine::file_format::require_file_codec()?;
         }
@@ -129,6 +133,12 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             self.member_reader_mask
                 .load(std::sync::atomic::Ordering::Acquire),
         )
+    }
+
+    pub(crate) fn requires_checked_append(&self) -> bool {
+        let readers = self.member_reader_mask.load(Ordering::Acquire);
+        MemberReader::MountReferences.included(readers)
+            || MemberReader::ParentMounts.included(readers)
     }
 
     /// The outbound dialect follows the original durable reader floor.
@@ -229,6 +239,19 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     "file format requires a prepared member configuration",
                 ))
             };
+        }
+        if self.config.membership_policy == MembershipPolicy::Managed
+            && submission.protocol == StorageProtocol::ParentMounts
+        {
+            let founding = matches!(&submission.command, Command::ParentMount(op) if matches!(op.as_ref(), super::super::mount_parent::Operation::Found(_)));
+            if !MemberReader::ParentMounts.included(self.member_reader_mask.load(Ordering::Acquire))
+                || (founding && submission.configuration.is_none())
+            {
+                return Err(RaftError::UnsupportedOperation(
+                    "parent mounts require qualified namespace members",
+                ));
+            }
+            return Ok(());
         }
         if self.config.membership_policy == MembershipPolicy::Managed
             && submission.protocol == StorageProtocol::MountReferences

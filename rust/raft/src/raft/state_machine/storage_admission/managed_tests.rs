@@ -6,6 +6,7 @@ const REPLICA_READER: StorageReaders = StorageReaders {
     replica_control: true,
     files: false,
     mount_references: false,
+    parent_mounts: false,
 };
 
 fn activate(state: &mut FullStateMachine, index: u64) {

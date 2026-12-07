@@ -527,7 +527,8 @@ fn command_result_to_proto(result: &CommandResult) -> RaftResponse {
             error: Some(e.clone()),
             result: None,
         },
-        CommandResult::ConditionalMetadata { .. }
+        CommandResult::ParentMount(_)
+        | CommandResult::ConditionalMetadata { .. }
         | CommandResult::ProtectedMetadata { .. }
         | CommandResult::ConditionalMetadataUnsupported => RaftResponse {
             success: false,
@@ -652,16 +653,15 @@ async fn prepare_storage_reader<S: crate::raft::StateMachine + Send + Sync + 'st
     node: ZoneConsensus<S>,
     requested: i32,
 ) -> std::result::Result<Response<super::proto::PrepareStorageReaderResponse>, Status> {
-    if requested != super::proto::StorageReader::ManagedMountTargetV1 as i32 {
-        return Err(Status::invalid_argument("unknown storage reader"));
-    }
-    node.prepare_member_reader(crate::raft::MemberReader::MountReferences)
-        .await
-        .map_err(|error| {
-            Status::failed_precondition(format!(
-                "mount-reference reader preparation failed: {error}"
-            ))
-        })?;
+    use super::proto::StorageReader;
+    let reader = match StorageReader::try_from(requested) {
+        Ok(StorageReader::ManagedMountTargetV1) => crate::raft::MemberReader::MountReferences,
+        Ok(StorageReader::ManagedMountParentV1) => crate::raft::MemberReader::ParentMounts,
+        _ => return Err(Status::invalid_argument("unknown storage reader")),
+    };
+    node.prepare_member_reader(reader).await.map_err(|error| {
+        Status::failed_precondition(format!("{reader:?} reader preparation failed: {error}"))
+    })?;
     Ok(Response::new(super::proto::PrepareStorageReaderResponse {
         prepared: requested,
     }))

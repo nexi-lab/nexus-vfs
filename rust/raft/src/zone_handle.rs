@@ -310,6 +310,9 @@ impl ZoneHandle {
             CommandResult::LockResult(state) => Ok(state.acquired),
             CommandResult::CasResult { success, .. } => Ok(success),
             CommandResult::Value(_) => Ok(true),
+            CommandResult::ParentMount(_) => Err(RaftError::InvalidState(
+                "mount operations require a typed result".into(),
+            )),
             CommandResult::ConditionalMetadata { .. }
             | CommandResult::ProtectedMetadata { .. }
             | CommandResult::ConditionalMetadataUnsupported => Err(RaftError::InvalidState(

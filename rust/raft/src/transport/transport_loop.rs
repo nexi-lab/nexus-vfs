@@ -1051,7 +1051,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
     ) {
         let target_id = msg.to;
         let protocol = self.driver.raft_message_protocol();
-        let guarded_append = self.driver.mount_reader_prepared()
+        let guarded_append = self.driver.requires_checked_append()
             && msg.get_msg_type() == raft::eraftpb::MessageType::MsgAppend
             && !msg.entries.is_empty();
         let client_pool = self.client_pool.clone();

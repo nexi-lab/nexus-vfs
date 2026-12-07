@@ -454,8 +454,13 @@ impl RaftClient {
             ));
         }
         let acknowledged = match reader {
-            crate::raft::MemberReader::MountReferences => {
-                let requested = super::proto::StorageReader::ManagedMountTargetV1 as i32;
+            crate::raft::MemberReader::MountReferences
+            | crate::raft::MemberReader::ParentMounts => {
+                let requested = if reader == crate::raft::MemberReader::ParentMounts {
+                    super::proto::StorageReader::ManagedMountParentV1
+                } else {
+                    super::proto::StorageReader::ManagedMountTargetV1
+                } as i32;
                 self.inner_mut()?
                     .prepare_storage_reader(super::proto::PrepareStorageReaderRequest {
                         zone_id: zone_id.to_owned(),

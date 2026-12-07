@@ -1,0 +1,102 @@
+//! Parent namespace decisions. A reservation and its ordered target work commit together.
+use super::mount_references::{Decision, Receipt};
+use serde::{Deserialize, Serialize};
+
+pub(super) const NAMESPACE: &str = "zone-mount-parent-v1";
+pub type Id = [u8; 16];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parent {
+    pub id: Id,
+    pub zone: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Selection {
+    pub target: Id,
+    pub zone: String,
+    pub subtree: String,
+    pub publication: Option<Id>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Intent {
+    Mount { path: String, selection: Selection },
+    Unmount { path: String },
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+impl Intent {
+    fn path(&self) -> &str {
+        match self {
+            Self::Mount { path, .. } | Self::Unmount { path } => path,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Operation {
+    Found(Parent),
+    Accept {
+        parent: Id,
+        operation_id: String,
+        intent: Intent,
+    },
+    Settle(Receipt),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    Founded,
+    Pending,
+    Mounted,
+    Unmounted,
+    TargetRefused(Decision),
+    Occupied,
+    Missing,
+    WrongParent,
+    Invalid,
+    RequestConflict,
+    UnmatchedReceipt,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Outcome {
+    pub status: Status,
+    pub generation: Option<u64>,
+    // Only a command that actually changed a directory entry notifies the mount projection.
+    pub(super) row: Option<(String, Vec<u8>)>,
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+impl Outcome {
+    fn new(status: Status) -> Self {
+        Self {
+            status,
+            generation: None,
+            row: None,
+        }
+    }
+}
+
+pub(super) fn identity_key() -> Vec<u8> {
+    super::control_key(NAMESPACE, "parent")
+}
+
+impl super::FullStateMachine {
+    pub(crate) fn mount_parent_identity(&self) -> crate::raft::Result<Option<Parent>> {
+        self.control_state
+            .get(&identity_key())?
+            .map(|value| bincode::deserialize(&value).map_err(super::mount_rows::failed))
+            .transpose()
+    }
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+mod ledger;
+
+#[cfg(all(feature = "grpc", has_protos))]
+mod guard;
+
+#[cfg(all(test, feature = "grpc", has_protos))]
+mod tests;

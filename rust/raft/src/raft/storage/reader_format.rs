@@ -8,7 +8,7 @@ pub(super) const REPLICA_CONTROL: u8 = 1;
 const FILE_BODIES: u8 = MemberReader::Files as u8;
 const MOUNT_REFERENCES: u8 = MemberReader::MountReferences as u8;
 const MOUNT_FORMAT: &[u8; 8] = b"NXRMNT01";
-const ALL_READERS: u8 = BOTH | MOUNT_REFERENCES;
+const ALL_READERS: u8 = BOTH | MOUNT_REFERENCES | MemberReader::ParentMounts as u8;
 const BOTH: u8 = REPLICA_CONTROL | FILE_BODIES;
 const VERSIONED_INDEX: &[u8; 8] = b"NXRIDX01";
 
@@ -126,7 +126,7 @@ impl RaftStorage {
 
     pub(crate) fn member_reader_mask(&self) -> Result<u8> {
         let all = LogBoundary::decode(self.state.get(KEY_FIRST_INDEX)?.as_deref())?.requirements;
-        Ok(all & (FILE_BODIES | MOUNT_REFERENCES))
+        Ok(all & (ALL_READERS & !REPLICA_CONTROL))
     }
 
     pub(crate) fn prepare_member_reader(&self, reader: MemberReader) -> Result<()> {
