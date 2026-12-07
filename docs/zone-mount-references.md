@@ -35,6 +35,16 @@ Both sides reconstruct their next action from committed state. Restoring a snaps
 
 For a bound file mount, a read or mutation must also check the selected publication at the data-zone boundary. For an ordinary file operation there is no reference handshake. All namespace writers that can replace, remove or rename a reserved slot must honor the parent transaction.
 
+## Retire a physical target
+
+The current `ZoneRuntime::zone_deprovision` samples the reference count using ReadIndex and then calls `ZoneDeletionRegistry::mark_deleted` in the control group. A mount can commit between those steps. The registry stores a wall-clock deletion epoch under the zone name. Boot compares it with a local creation timestamp. A timestamp comparison cannot identify the physical target of a delayed request.
+
+For qualified groups, the target's Raft apply checks for any grant and closes the incarnation to new grants in one transaction. A grant ordered first keeps the target open and retirement returns a conflict. Retirement ordered first closes the target durably. A later grant receives a definitive refusal for that incarnation. Replaying the closing operation returns the original decision. Losing the reply or restarting the target preserves the closed state.
+
+The existing registry publishes the terminal decision for that exact incarnation before replicas are removed. Publication and retries must name the incarnation that closed. If the registry is unavailable, keep the target closed and its storage intact so publication can resume. A removal notification may remove only a matching local incarnation. A node returning with an older replica needs an authoritative incarnation check before serving it. Re-creating the logical name allocates a fresh incarnation. Replaying an old notification against it must preserve its data and grants.
+
+Acceptance must drive both orders of a final grant racing retirement, lose each reply independently, and reopen after a crash between target closure and registry publication. Repeat delayed publication and replica removal after re-creating the same name, including a returning node with a skewed clock.
+
 ## Recovery and storage cost
 
 The existing operation journal retains a request hash and timestamp. An old pending unmount identifies a path without identifying the declaration it removed. With no durable link to the original generation, preserve the unresolved operation and surface recovery-required. Expiry of execution grace cannot establish whether the old effect committed. #690 exercises the case where a replacement already occupies that path.
