@@ -93,14 +93,13 @@ pub(crate) const OUTCOME_DEPROVISIONED: &str = "DEPROVISIONED";
 /// coordinator's federation replay).
 const CATCHUP_BUDGET: Duration = Duration::from_secs(10);
 
-/// These journal records identify a path, which may have been reused since execution.
-fn is_mount_operation(kind: &str) -> bool {
-    matches!(kind, "mount" | "unmount")
+/// Membership requests can resume through their existing configuration checks.
+fn can_resume_execution(kind: &str) -> bool {
+    matches!(kind, "create" | "join")
 }
 
 /// Time before a pending operation can be considered for recovery by another
-/// executor. Mount operations require reconciliation at this point because
-/// their journal records do not identify a declaration generation.
+/// executor. Recovery of a namespace or removal operation requires evidence of its original effect.
 const PENDING_TAKEOVER_GRACE_MS: i64 = 120_000;
 
 pub struct ZoneRuntimeBackend {
@@ -761,8 +760,8 @@ impl ZoneRuntimeBackend {
         // Record the deletion FIRST: the epoch must exist in the replicated
         // registry before any replica tears down, so a crash mid-fan-out
         // still leaves the anti-resurrection authority in place.
-        let epoch = match deletions.mark_deleted(&req.zone_id) {
-            Ok(epoch) => epoch,
+        let decision = match deletions.publish_deletion(&req.zone_id, Some(&header.operation_id)) {
+            Ok(decision) => decision,
             Err(e) => {
                 return self.fail(
                     &header.operation_id,
@@ -776,40 +775,17 @@ impl ZoneRuntimeBackend {
         // that is DOWN is expected, not an error — the epoch is the
         // authority and its stale replica self-cleans at next boot.
         self.zm.fan_out_delete_best_effort(&req.zone_id, false);
-        // A local teardown failure past this point is NOT an operation
-        // failure: the epoch recorded above is the global authority and the
-        // periodic sweep converges every replica to it. Answering with
-        // REJECTED here would tell the caller "nothing happened" for a
-        // deletion that has already taken effect cluster-wide (and a retry
-        // under a new operation id would then bounce between the refusal
-        // and refuse_if_deleted). Record it as a degraded success instead.
-        let mut teardown_note = String::new();
-        if let Err(e) = self.zm.remove_local_zone(&req.zone_id) {
-            teardown_note = format!(
-                "local teardown degraded ({e}); epoch {epoch} is authoritative, the \
-                 periodic sweep converges replicas"
-            );
-            tracing::warn!(zone = %req.zone_id, "zone deprovision: {teardown_note}");
+        // The registry has committed the decision. Its epoch also drives
+        // teardown on replicas that missed this notification.
+        if let Err(error) = self.zm.remove_local_zone(&req.zone_id) {
+            tracing::warn!(zone = %req.zone_id, epoch = decision.deletion_epoch, %error,
+                "zone deprovision: local teardown pending");
         }
-        let mut receipt = base_receipt(
+        self.complete(
             &header.operation_id,
             &req.zone_id,
-            "deprovision",
-            OUTCOME_DEPROVISIONED,
-        );
-        receipt.evidence = vec![
-            format!("deletion epoch {epoch} recorded in the replicated registry"),
-            if teardown_note.is_empty() {
-                format!(
-                    "local replica destroyed, live peers fanned out (hosts_zone={} after \
-                     removal)",
-                    self.zm.hosts_zone(&req.zone_id)
-                )
-            } else {
-                teardown_note
-            },
-        ];
-        self.complete(&header.operation_id, &req.zone_id, receipt)
+            deprovision_receipt(&header.operation_id, &req.zone_id, &decision),
+        )
     }
 
     /// Journal lookup for a lost response (R8).
@@ -937,9 +913,24 @@ impl ZoneRuntimeBackend {
         if let Some(receipt) = terminal_receipt(&rec)? {
             return Ok(Some(receipt));
         }
+        if rec.kind == "deprovision" {
+            let decision = self
+                .deletion_authority()?
+                .deletion_for_operation(zone_id, operation_id)
+                .map_err(ZoneRuntimeError::Unavailable)?;
+            if let Some(decision) = decision {
+                let mut receipt = self.complete(
+                    operation_id,
+                    zone_id,
+                    deprovision_receipt(operation_id, zone_id, &decision),
+                )?;
+                receipt.replayed = true;
+                return Ok(Some(receipt));
+            }
+        }
         let now = wall_now_ms();
-        let mount_operation = is_mount_operation(&rec.kind);
-        let stopped_here = !mount_operation && self.take_stopped(&rec);
+        let resumable = can_resume_execution(&rec.kind);
+        let stopped_here = resumable && self.take_stopped(&rec);
         if !stopped_here && !pending_takeover_allowed(&rec, now) {
             return Err(ZoneRuntimeError::InFlight(format!(
                 "operation_id '{operation_id}' is still in flight (PENDING for \
@@ -947,11 +938,9 @@ impl ZoneRuntimeBackend {
                 now - rec.updated_at_ms
             )));
         }
-        if mount_operation {
+        if !resumable {
             return Err(ZoneRuntimeError::RecoveryRequired(format!(
-                "operation_id '{operation_id}' has a pending {} with no recorded mount generation; \
-                 query GetZoneOperation and reconcile the original declaration before changing the path",
-                rec.kind
+                "operation_id '{operation_id}' has an unresolved {}; query GetZoneOperation and reconcile the original target before changing it", rec.kind
             )));
         }
         tracing::info!(
@@ -1016,9 +1005,9 @@ impl ZoneRuntimeBackend {
         ) {
             // Storage, consensus and reachability failures do not establish a
             // business refusal. Keep the original intent PENDING so polling and
-            // a same-operation takeover can recover it after the grace period.
+            // recovery can use its original identity after the grace period.
             tracing::error!(zone = %zone_id, kind = %kind, "zone runtime mutation outcome unknown: {err}");
-            if !is_mount_operation(kind) {
+            if can_resume_execution(kind) {
                 self.stopped
                     .lock()
                     .insert(operation_id.to_string(), wall_now_ms());
@@ -1026,14 +1015,11 @@ impl ZoneRuntimeBackend {
             return Err(err);
         }
         if let Err(journal_err) = self.journal.reject(operation_id, &err.to_string()) {
-            // The record stays PENDING: a same-hash retry may take it over
-            // once the grace window passes (the mutation layer is
-            // idempotent), but the refusal reason is lost — say so, loudly.
+            // The refusal could not be recorded. Recovery uses the original intent.
             tracing::warn!(
                 zone = %zone_id,
                 kind = %kind,
-                "journal reject failed ({journal_err}); the PENDING record keeps the \
-                 operation take-over-eligible after the grace: {err}"
+                "journal reject failed ({journal_err}); the operation remains pending: {err}"
             );
         }
         tracing::error!(zone = %zone_id, kind = %kind, "zone runtime mutation refused: {err}");
@@ -1132,6 +1118,20 @@ fn base_receipt(operation_id: &str, zone_id: &str, kind: &str, outcome: &str) ->
             .unwrap_or(0),
         replayed: false,
     }
+}
+
+fn deprovision_receipt(
+    operation_id: &str,
+    zone_id: &str,
+    decision: &crate::zone_deletion_registry::DeletedZoneInfo,
+) -> ZoneReceipt {
+    let mut receipt = base_receipt(operation_id, zone_id, "deprovision", OUTCOME_DEPROVISIONED);
+    receipt.completed_at_ms = decision.deleted_at_ms as i64;
+    receipt.evidence.push(format!(
+        "deletion epoch {} recorded in the replicated registry",
+        decision.deletion_epoch
+    ));
+    receipt
 }
 
 fn journal_error(error: JournalError) -> ZoneRuntimeError {

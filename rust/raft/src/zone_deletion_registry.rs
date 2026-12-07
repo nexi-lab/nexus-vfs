@@ -62,6 +62,8 @@ struct DeletedRecord {
     deletion_epoch: u64,
     deleted_at_ms: u64,
     initiated_by_node: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation_id: Option<String>,
 }
 
 /// What status callers ask about a deleted zone: the epoch (the
@@ -94,49 +96,63 @@ impl ZoneDeletionRegistry {
     /// epoch. Idempotent in effect — repeated calls keep bumping the
     /// epoch, which is harmless (any epoch > a stale replica's creation
     /// epoch suppresses it). Monotone under the single-writer conditions
-    /// of the module doc: this is a read-judge-write over the locally
-    /// applied state, so the `previous` read barriers first (a follower
-    /// proposing this must not compute its bump from a stale local view),
-    /// and concurrent writers + clock skew remain the documented residual.
+    /// of the module doc. The previous epoch comes from a quorum read.
+    /// Concurrent publishers can still race before the upsert.
     pub fn mark_deleted(&self, zone_id: &str) -> Result<u64, String> {
-        self.store
-            .read_barrier()
-            .map_err(|e| format!("mark_deleted({zone_id}) read barrier: {e}"))?;
-        let previous = self.deletion_epoch(zone_id)?;
+        self.publish_deletion(zone_id, None)
+            .map(|info| info.deletion_epoch)
+    }
+
+    pub(crate) fn publish_deletion(
+        &self,
+        zone_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<DeletedZoneInfo, String> {
+        let previous = self
+            .committed_record(zone_id)?
+            .map(|record| record.deletion_epoch);
         let now = now_ms();
         let epoch = previous.map_or(now, |prev| (prev + 1).max(now));
         let record = DeletedRecord {
             deletion_epoch: epoch,
             deleted_at_ms: now,
             initiated_by_node: self.node_id,
+            operation_id: operation_id.map(str::to_owned),
         };
         let bytes =
             serde_json::to_vec(&record).map_err(|e| format!("deletion record encode: {e}"))?;
         self.store
             .put(&Self::key(zone_id), &bytes)
             .map_err(|e| format!("mark_deleted({zone_id}): {e}"))?;
-        Ok(epoch)
+        Ok(record.info())
+    }
+
+    /// Recover the committed decision for an exact operation at one quorum read point.
+    pub(crate) fn deletion_for_operation(
+        &self,
+        zone_id: &str,
+        operation_id: &str,
+    ) -> Result<Option<DeletedZoneInfo>, String> {
+        Ok(self
+            .committed_record(zone_id)?
+            .filter(|record| record.operation_id.as_deref() == Some(operation_id))
+            .map(|record| record.info()))
+    }
+
+    fn committed_record(&self, zone_id: &str) -> Result<Option<DeletedRecord>, String> {
+        let key = Self::key(zone_id);
+        let bytes = self
+            .store
+            .read_linearizable(move |sm| sm.get_control_state(CONTROL_NS_ZONE_REGISTRY, &key))?
+            .map_err(|e| e.to_string())?;
+        decode_record(zone_id, bytes)
     }
 
     /// The recorded deletion (epoch + timestamp), if the zone was
     /// deprovisioned. Store-unreachable degrades to `None` like
     /// [`Self::deletion_epoch`].
     pub fn deletion_info(&self, zone_id: &str) -> Result<Option<DeletedZoneInfo>, String> {
-        match self.store.get(&Self::key(zone_id)) {
-            Ok(None) => Ok(None),
-            Ok(Some(bytes)) => {
-                let record: DeletedRecord = serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("deletion record decode for '{zone_id}': {e}"))?;
-                Ok(Some(DeletedZoneInfo {
-                    deletion_epoch: record.deletion_epoch,
-                    deleted_at_ms: record.deleted_at_ms,
-                }))
-            }
-            Err(e) => {
-                tracing::warn!(zone = %zone_id, error = %e, "deletion registry read failed");
-                Ok(None)
-            }
-        }
+        Ok(self.record(zone_id, false)?.map(|r| r.info()))
     }
 
     /// The recorded deletion info, with store errors PROPAGATED (no
@@ -146,58 +162,50 @@ impl ZoneDeletionRegistry {
     /// not a "no record" answer — the fail-closed intent the best-effort
     /// variants below cannot express.
     pub fn deletion_info_checked(&self, zone_id: &str) -> Result<Option<DeletedZoneInfo>, String> {
-        match self.store.get(&Self::key(zone_id)) {
-            Ok(None) => Ok(None),
-            Ok(Some(bytes)) => {
-                let record: DeletedRecord = serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("deletion record decode for '{zone_id}': {e}"))?;
-                Ok(Some(DeletedZoneInfo {
-                    deletion_epoch: record.deletion_epoch,
-                    deleted_at_ms: record.deleted_at_ms,
-                }))
-            }
-            Err(e) => Err(format!("deletion registry read for '{zone_id}': {e}")),
-        }
+        Ok(self.record(zone_id, true)?.map(|r| r.info()))
     }
 
     /// The recorded deletion epoch, if the zone was deprovisioned.
     pub fn deletion_epoch(&self, zone_id: &str) -> Result<Option<u64>, String> {
+        Ok(self.record(zone_id, false)?.map(|r| r.deletion_epoch))
+    }
+
+    pub fn deletion_epoch_checked(&self, zone_id: &str) -> Result<Option<u64>, String> {
+        Ok(self.record(zone_id, true)?.map(|r| r.deletion_epoch))
+    }
+
+    fn record(&self, zone_id: &str, checked: bool) -> Result<Option<DeletedRecord>, String> {
         match self.store.get(&Self::key(zone_id)) {
-            Ok(None) => Ok(None),
-            Ok(Some(bytes)) => {
-                let record: DeletedRecord = serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("deletion record decode for '{zone_id}': {e}"))?;
-                Ok(Some(record.deletion_epoch))
-            }
+            Ok(bytes) => decode_record(zone_id, bytes),
+            Err(e) if checked => Err(format!("deletion registry read for '{zone_id}': {e}")),
             Err(e) => {
-                // Store unreachable (control zone not resident yet, auth-off
-                // node without one): degrade to "unknown", never to "not
-                // deleted" — callers treat None as the pre-R12 behavior.
                 tracing::warn!(zone = %zone_id, error = %e, "deletion registry read failed");
                 Ok(None)
             }
         }
     }
 
-    /// The recorded deletion epoch, with store errors PROPAGATED. The
-    /// RPC-facing counterpart of [`Self::deletion_epoch`] — see
-    /// [`Self::deletion_info_checked`] for why the typed zone runtime must
-    /// not silently degrade a live store fault to "not deleted".
-    pub fn deletion_epoch_checked(&self, zone_id: &str) -> Result<Option<u64>, String> {
-        match self.store.get(&Self::key(zone_id)) {
-            Ok(None) => Ok(None),
-            Ok(Some(bytes)) => {
-                let record: DeletedRecord = serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("deletion record decode for '{zone_id}': {e}"))?;
-                Ok(Some(record.deletion_epoch))
-            }
-            Err(e) => Err(format!("deletion registry read for '{zone_id}': {e}")),
-        }
-    }
-
     fn key(zone_id: &str) -> String {
         format!("deleted/{zone_id}")
     }
+}
+
+impl DeletedRecord {
+    fn info(&self) -> DeletedZoneInfo {
+        DeletedZoneInfo {
+            deletion_epoch: self.deletion_epoch,
+            deleted_at_ms: self.deleted_at_ms,
+        }
+    }
+}
+
+fn decode_record(zone_id: &str, bytes: Option<Vec<u8>>) -> Result<Option<DeletedRecord>, String> {
+    bytes
+        .map(|value| {
+            serde_json::from_slice(&value)
+                .map_err(|e| format!("deletion record decode for '{zone_id}': {e}"))
+        })
+        .transpose()
 }
 
 impl DeletionEpochSource for ZoneDeletionRegistry {
