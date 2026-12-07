@@ -34,6 +34,7 @@ mod metadata_rename;
 mod mount_projection;
 #[cfg(feature = "grpc")]
 pub(crate) use mount_projection::MountUpdate;
+pub(super) mod mount_references;
 mod node_identity;
 mod protected_metadata;
 mod record_guard;
@@ -54,6 +55,7 @@ const OWNED_CONTROL_NAMESPACES: &[&str] = &[
     conditional_metadata::NAMESPACE,
     contracts::constants::CONTROL_NS_REPLICA,
     crl_control::NAMESPACE,
+    mount_references::NAMESPACE,
 ];
 
 fn owned_control_namespace(namespace: &str) -> bool {
@@ -362,6 +364,7 @@ pub enum Command {
     ApplyCrlControl(Box<contracts::crl_control::CrlControlRequest>),
     FileVersion(file_format::Operation),
     EnableFileFormat,
+    MountReference(mount_references::Operation),
 }
 
 impl Command {
@@ -1970,6 +1973,7 @@ impl FullStateMachine {
     /// inside a caller-provided transaction for atomicity with `last_applied`.
     fn execute(&self, command: &Command) -> Result<CommandResult> {
         match command {
+            Command::MountReference(_) => Err(super::RaftError::InvalidState("mount references require consensus".into())),
             Command::FileVersion(_) | Command::EnableFileFormat => Err(super::RaftError::InvalidState("file publication requires consensus".into())),
             Command::SetMetadata { key, value } => self.apply_set_metadata(key, value),
             Command::CasSetMetadata {
@@ -2111,6 +2115,7 @@ impl FullStateMachine {
             } => self.retire_record_guard_in_txn(txn, key, expected_version, value, *incarnation),
             #[cfg(all(feature = "grpc", has_protos))]
             Command::FileVersion(op) => self.apply_file_version(txn, index, op),
+            Command::MountReference(operation) => self.apply_mount_reference(txn, operation),
             #[cfg(all(feature = "grpc", has_protos))]
             Command::EnableFileFormat => self.enable_file_format(txn),
             #[cfg(not(all(feature = "grpc", has_protos)))]
@@ -3075,6 +3080,11 @@ impl StateMachine for FullStateMachine {
         // Check the reader format and original activation before replacing any
         // durable state. The owning driver also checks its membership policy.
         self.validate_owned_snapshot_policy(&snapshot, super::MembershipPolicy::FixedLocal)?;
+        if self.restoring_older_mount_history(snapshot.last_applied)? {
+            return Err(super::RaftError::InvalidState(
+                "snapshot predates committed mount references".into(),
+            ));
+        }
 
         self.replace_snapshot(snapshot)
     }
