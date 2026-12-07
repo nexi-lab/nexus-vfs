@@ -195,6 +195,12 @@ again.
   addresses the local state machine records for them, including the local
   node. A member without a record appears with an empty address. JoinZone's
   returned configuration uses the same records.
+- After promoting learners, a successful `JoinZone` reports the configuration
+  applied at the leader. Before a planned shutdown of the founder, query
+  `GetClusterInfo` on the voters that will stay online. Check that they each
+  report the intended configuration and that together they form a majority
+  of it. A voter still applying its promotion can report the previous
+  configuration and use that configuration for its next election.
 - The transport warns once when a member has no registered or observed route,
   and again only after its route has existed and gone.
 - `ZoneStatus` cluster facts carry `leader_contact_age_ms`: the time since this
