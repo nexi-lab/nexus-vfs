@@ -455,7 +455,7 @@ impl RaftClient {
         }
         let acknowledged = match reader {
             crate::raft::MemberReader::MountReferences => {
-                let requested = super::proto::StorageReader::MountReferencesV1 as i32;
+                let requested = super::proto::StorageReader::ManagedMountTargetV1 as i32;
                 self.inner_mut()?
                     .prepare_storage_reader(super::proto::PrepareStorageReaderRequest {
                         zone_id: zone_id.to_owned(),

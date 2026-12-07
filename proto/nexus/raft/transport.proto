@@ -302,7 +302,10 @@ service ZoneApiService {
 
 enum StorageReader {
   STORAGE_READER_UNSPECIFIED = 0;
-  STORAGE_READER_MOUNT_REFERENCES_V1 = 1;
+  reserved 1;
+  reserved "STORAGE_READER_MOUNT_REFERENCES_V1";
+  // A full member can admit, apply and recover the managed target ledger.
+  STORAGE_READER_MANAGED_MOUNT_TARGET_V1 = 2;
 }
 message PrepareStorageReaderRequest {
   string zone_id = 1;

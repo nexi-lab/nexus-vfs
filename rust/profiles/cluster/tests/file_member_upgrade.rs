@@ -407,6 +407,8 @@ fn activate(manager: &ZoneManager, write_url: &str, read_url: &str, config: &Cli
     });
 }
 
+#[path = "file_member_upgrade/managed_mount_target.rs"]
+mod managed_mount_target;
 #[path = "file_member_upgrade/mount_reference_readers.rs"]
 mod mount_reference_readers;
 #[path = "file_member_upgrade/mount_reference_reconnect.rs"]

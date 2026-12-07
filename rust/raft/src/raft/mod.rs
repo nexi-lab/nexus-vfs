@@ -91,7 +91,7 @@ pub use state_machine::{
     StateMachine, WitnessStateMachine, WitnessStateMachineInMemory,
 };
 
-pub use membership_policy::MembershipPolicy;
+pub use membership_policy::{MembershipPolicy, StorageReaders};
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use node::REPLICA_READ_BUDGET;
 #[cfg(feature = "consensus")]
@@ -106,6 +106,7 @@ pub(crate) use node::{MemberRegistration, MembershipSnapshot};
 pub use node::{PreparedReplicaControl, ReplicaPreparationError};
 #[cfg(feature = "consensus")]
 pub(crate) use proposal::PROPOSAL_TIMEOUT_SECS;
+pub use state_machine::mount_references;
 #[cfg(feature = "consensus")]
 pub use storage::RaftStorage;
 #[cfg(all(feature = "grpc", has_protos))]

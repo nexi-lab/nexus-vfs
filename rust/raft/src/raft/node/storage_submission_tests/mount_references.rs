@@ -147,3 +147,157 @@ fn mount_reference_fixtures_for_previous_reader() {
         }
     }
 }
+
+#[tokio::test]
+async fn managed_mount_target_founding_rechecks_the_original_configuration() {
+    use super::member_preparation::drive;
+    let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
+    drive(&mut driver, handle.campaign()).await.unwrap();
+    let observed = drive(&mut driver, handle.storage_activation_view())
+        .await
+        .unwrap();
+    for change in [ConfChangeType::AddLearnerNode, ConfChangeType::RemoveNode] {
+        drive(&mut driver, handle.propose_conf_change(change, 2, vec![]))
+            .await
+            .unwrap();
+    }
+    drive(
+        &mut driver,
+        handle.prepare_member_reader(MemberReader::MountReferences),
+    )
+    .await
+    .unwrap();
+    let original = handle.last_index();
+    let (tx, rx) = oneshot::channel();
+    let op = Operation::Found { target: [1; 16] };
+    handle
+        .msg_tx
+        .try_send(RaftMsg::ProposeStorage {
+            submission: StorageSubmission {
+                command: Command::MountReference(op),
+                protocol: StorageProtocol::MountReferences,
+                configuration: Some(observed),
+            },
+            tx,
+        })
+        .unwrap();
+    let error = drive(&mut driver, rx).await.unwrap().unwrap_err();
+    assert!(
+        error.to_string().contains("configuration changed"),
+        "{error}"
+    );
+    assert_eq!(handle.last_index(), original);
+    assert!(!driver.mount_target_active);
+    assert_eq!(
+        drive(&mut driver, handle.commit_mount_reference(op))
+            .await
+            .unwrap()
+            .decision,
+        Decision::Accepted
+    );
+}
+
+#[tokio::test]
+async fn managed_mount_target_snapshot_needs_its_own_reader_and_restores_its_grant() {
+    use super::member_preparation::drive;
+    use raft::Storage as _;
+    let target = [4; 16];
+    let (handle, mut source, _source_dir) = node(MembershipPolicy::Managed);
+    source.set_snapshot_threshold(1);
+    drive(&mut source, handle.campaign()).await.unwrap();
+    for op in [
+        Operation::Found { target },
+        Operation::Transfer {
+            target,
+            change: Change {
+                parent: [2; 16],
+                sequence: 1,
+                generation: 1,
+                effect: Effect::Grant { publication: None },
+            },
+        },
+    ] {
+        assert_eq!(
+            drive(&mut source, handle.commit_mount_reference(op))
+                .await
+                .unwrap()
+                .decision,
+            Decision::Accepted
+        );
+    }
+    let image = source
+        .raw_node
+        .store()
+        .snapshot(handle.last_index(), 0)
+        .unwrap();
+    assert_eq!(image.get_metadata().index, handle.last_index());
+    let message = Message {
+        msg_type: raft::eraftpb::MessageType::MsgSnapshot,
+        snapshot: protobuf::SingularPtrField::some(image.clone()),
+        ..Default::default()
+    };
+    let (receiver, mut driver, _receiver_dir) = node(MembershipPolicy::Managed);
+    assert!(receiver
+        .validate_step_message(&message, RaftMessageProtocol::ReplicaControlV1)
+        .await
+        .is_err());
+    drive(
+        &mut driver,
+        receiver.prepare_member_reader(MemberReader::Files),
+    )
+    .await
+    .unwrap();
+    assert!(receiver
+        .validate_step_message(&message, RaftMessageProtocol::Legacy)
+        .await
+        .is_err());
+    drive(
+        &mut driver,
+        receiver.prepare_member_reader(MemberReader::MountReferences),
+    )
+    .await
+    .unwrap();
+    receiver
+        .validate_step_message(&message, RaftMessageProtocol::Legacy)
+        .await
+        .unwrap();
+
+    // Simulate the crash cut after Raft persisted the image and before application restore.
+    for prepared in [false, true] {
+        let directory = TempDir::new().unwrap();
+        let disk = RaftStorage::open(directory.path()).unwrap();
+        if prepared {
+            disk.prepare_mount_reference_reader().unwrap();
+        }
+        disk.apply_snapshot(&image).unwrap();
+        let store = RedbStore::open(directory.path().join("state")).unwrap();
+        let opened = ZoneConsensus::new(
+            handle.config().clone(),
+            disk,
+            FullStateMachine::new(&store).unwrap(),
+            None,
+        );
+        if !prepared {
+            assert!(
+                matches!(opened, Err(ref e) if e.to_string().contains("mount-reference storage"))
+            );
+            assert_eq!(
+                FullStateMachine::new(&store).unwrap().last_applied_index(),
+                0
+            );
+            continue;
+        }
+        let (cold, mut driver) = opened.unwrap();
+        drive(&mut driver, cold.campaign()).await.unwrap();
+        let receipt = drive(
+            &mut driver,
+            cold.commit_mount_reference(Operation::Retire {
+                target,
+                operation: [5; 16],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.decision, Decision::InUse);
+    }
+}

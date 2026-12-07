@@ -34,7 +34,7 @@ mod metadata_rename;
 mod mount_projection;
 #[cfg(feature = "grpc")]
 pub(crate) use mount_projection::MountUpdate;
-pub(super) mod mount_references;
+pub mod mount_references;
 mod node_identity;
 mod protected_metadata;
 mod record_guard;
@@ -457,6 +457,10 @@ pub enum CommandResult {
 /// File content is NOT stored in the state machine - it remains in
 /// the content-addressable storage (CAS) backend (S3, GCS, local).
 pub trait StateMachine: Send + Sync {
+    fn mount_target_initialized(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     fn file_format_enabled(&self) -> Result<bool> {
         Ok(false)
     }
@@ -485,7 +489,7 @@ pub trait StateMachine: Send + Sync {
     fn validate_storage_reader(
         &self,
         policy: super::MembershipPolicy,
-        _replica_reader: bool,
+        _readers: super::StorageReaders,
     ) -> Result<()> {
         self.validate_membership_policy(policy)
     }
@@ -495,7 +499,7 @@ pub trait StateMachine: Send + Sync {
         &self,
         data: &[u8],
         policy: super::MembershipPolicy,
-        _replica_reader: bool,
+        _readers: super::StorageReaders,
     ) -> Result<()> {
         self.validate_snapshot_membership(data, policy)
     }
@@ -506,12 +510,12 @@ pub trait StateMachine: Send + Sync {
         &self,
         image: &raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<()> {
         if image.data.is_empty() {
             return Ok(());
         }
-        self.validate_snapshot_reader(&image.data, policy, replica_reader)
+        self.validate_snapshot_reader(&image.data, policy, readers)
     }
 
     /// Recover the snapshot cut before consuming its committed suffix. Full replicas
@@ -521,9 +525,9 @@ pub trait StateMachine: Send + Sync {
         &mut self,
         image: &raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<HashMap<u64, Vec<u8>>> {
-        self.validate_raft_snapshot(image, policy, replica_reader)?;
+        self.validate_raft_snapshot(image, policy, readers)?;
         if self.last_applied_index() < image.get_metadata().index {
             self.restore_snapshot(&image.data)?;
         }
@@ -802,13 +806,13 @@ impl StateMachine for WitnessStateMachineInMemory {
         &self,
         data: &[u8],
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
         let snapshot = Snapshot::decode(data)?;
-        storage_admission::validate_snapshot_reader(&snapshot, policy, replica_reader)
+        storage_admission::validate_snapshot_reader(&snapshot, policy, readers)
     }
 
     fn apply(&mut self, index: u64, _command: &Command) -> Result<CommandResult> {
@@ -910,13 +914,13 @@ impl StateMachine for WitnessStateMachine {
         &self,
         data: &[u8],
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
         let snapshot = Snapshot::decode(data)?;
-        storage_admission::validate_snapshot_reader(&snapshot, policy, replica_reader)
+        storage_admission::validate_snapshot_reader(&snapshot, policy, readers)
     }
 
     fn apply(&mut self, index: u64, _command: &Command) -> Result<CommandResult> {
@@ -2600,6 +2604,10 @@ impl FullStateMachine {
 }
 
 impl StateMachine for FullStateMachine {
+    fn mount_target_initialized(&self) -> Result<bool> {
+        self.has_mount_lifecycle()
+    }
+
     fn file_format_enabled(&self) -> Result<bool> {
         self.read_file_format()
     }
@@ -2607,19 +2615,19 @@ impl StateMachine for FullStateMachine {
     fn validate_storage_reader(
         &self,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<()> {
-        self.validate_owned_storage_reader(policy, replica_reader)
+        self.validate_owned_storage_reader(policy, readers)
     }
 
     fn validate_snapshot_reader(
         &self,
         data: &[u8],
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<()> {
         let snapshot = Snapshot::decode(data)?;
-        self.validate_owned_snapshot_reader(&snapshot, policy, replica_reader)
+        self.validate_owned_snapshot_reader(&snapshot, policy, readers)
     }
 
     #[cfg(feature = "consensus")]
@@ -2627,9 +2635,9 @@ impl StateMachine for FullStateMachine {
         &self,
         image: &raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<()> {
-        self.admit_raft_snapshot(image, policy, replica_reader)?;
+        self.admit_raft_snapshot(image, policy, readers)?;
         Ok(())
     }
 
@@ -2638,9 +2646,9 @@ impl StateMachine for FullStateMachine {
         &mut self,
         image: &raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<HashMap<u64, Vec<u8>>> {
-        let snapshot = self.admit_raft_snapshot(image, policy, replica_reader)?;
+        let snapshot = self.admit_raft_snapshot(image, policy, readers)?;
         if self.file_format_enabled()?
             && snapshot.file_versions.is_empty()
             && snapshot.last_applied >= self.last_applied_index()
@@ -3115,7 +3123,7 @@ impl FullStateMachine {
         &self,
         image: &raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<Snapshot> {
         let index = image.get_metadata().index;
         if index == 0 || image.data.is_empty() {
@@ -3130,7 +3138,7 @@ impl FullStateMachine {
                 snapshot.last_applied
             )));
         }
-        self.validate_owned_snapshot_reader(&snapshot, policy, replica_reader)?;
+        self.validate_owned_snapshot_reader(&snapshot, policy, readers)?;
         Ok(snapshot)
     }
 

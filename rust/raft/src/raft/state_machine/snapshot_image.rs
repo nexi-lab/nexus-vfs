@@ -168,7 +168,11 @@ mod tests {
             incoming.mut_metadata().index = index;
             incoming.data = legacy.snapshot().unwrap().into();
             let error = state
-                .recover_snapshot(&incoming, MembershipPolicy::Managed, false)
+                .recover_snapshot(
+                    &incoming,
+                    MembershipPolicy::Managed,
+                    crate::raft::StorageReaders::default(),
+                )
                 .unwrap_err();
             assert!(error
                 .to_string()
@@ -179,7 +183,11 @@ mod tests {
         versioned.mut_metadata().index = 1;
         versioned.data = original.clone().into();
         state
-            .recover_snapshot(&versioned, MembershipPolicy::Managed, false)
+            .recover_snapshot(
+                &versioned,
+                MembershipPolicy::Managed,
+                crate::raft::StorageReaders::default(),
+            )
             .unwrap();
         assert_eq!(state.snapshot().unwrap(), original);
     }

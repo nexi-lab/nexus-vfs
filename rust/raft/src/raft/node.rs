@@ -96,6 +96,8 @@ pub use member_admission::MembershipSubmission;
 mod storage_activation;
 pub use storage_activation::{RaftMessageProtocol, StorageActivationView, StorageSubmission};
 #[cfg(all(feature = "grpc", has_protos))]
+mod mount_references;
+#[cfg(all(feature = "grpc", has_protos))]
 mod replica_preparation;
 #[cfg(all(feature = "grpc", has_protos))]
 pub use replica_preparation::{PreparedReplicaControl, ReplicaPreparationError};
@@ -674,6 +676,7 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     file_format_active: Arc<AtomicBool>,
     /// Derived from committed state at boot, apply and snapshot installation.
     replica_control_active: bool,
+    mount_target_active: bool,
     /// Shared state machine (shared with handle for reads).
     state_machine: Arc<RwLock<S>>,
     /// Node configuration.
@@ -855,6 +858,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         // durable past bootstrap milestone" invariant against the
         // legitimate just-loaded case.  One call to the SSOT mapping
         // helper pins all four atoms to truth from t=0.
+        let mount_target_active = state_machine.mount_target_initialized()?;
         let file_format_active = Arc::new(AtomicBool::new(state_machine.file_format_enabled()?));
         let replica_control_active = state_machine.replica_control_activation()?.is_some();
         let state_machine = Arc::new(RwLock::new(state_machine));
@@ -919,6 +923,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             member_reader_mask,
             file_format_active,
             replica_control_active,
+            mount_target_active,
             state_machine,
             config,
             receipts: ProposalReceipts::default(),
@@ -1541,6 +1546,16 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         if !supported {
             return Err(RaftError::UnsupportedOperation(refusal));
         }
+        self.enqueue_storage(StorageSubmission {
+            command,
+            protocol,
+            configuration: None,
+        })
+        .await
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    async fn enqueue_storage(&self, submission: StorageSubmission) -> Result<CommandResult> {
         if !self.is_leader() {
             return Err(RaftError::NotLeader {
                 leader_hint: self.leader_hint_addr(),
@@ -1548,14 +1563,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         }
         let (tx, receiver) = oneshot::channel();
         self.msg_tx
-            .try_send(RaftMsg::ProposeStorage {
-                submission: StorageSubmission {
-                    command,
-                    protocol,
-                    configuration: None,
-                },
-                tx,
-            })
+            .try_send(RaftMsg::ProposeStorage { submission, tx })
             .map_err(channel_try_send_err)?;
         storage_activation::await_storage_commit(receiver).await
     }
@@ -2114,7 +2122,10 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         protocol: RaftMessageProtocol,
     ) -> Result<()> {
         self.config.membership_policy.require_managed()?;
-        let replica_reader = protocol == RaftMessageProtocol::ReplicaControlV1;
+        let readers = super::StorageReaders::for_member(
+            protocol == RaftMessageProtocol::ReplicaControlV1,
+            self.member_reader_mask.load(Ordering::Acquire),
+        );
         // ReadIndex also carries entries, whose data is an opaque request
         // context. Only proposal/append entries contain serialized commands.
         if matches!(
@@ -2124,9 +2135,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             for entry in &msg.entries {
                 self.config.membership_policy.validate_entry_for_reader(
                     entry,
-                    replica_reader && msg.get_msg_type() == raft::eraftpb::MessageType::MsgAppend,
-                    MemberReader::Files.included(self.member_reader_mask.load(Ordering::Acquire))
-                        && msg.get_msg_type() == raft::eraftpb::MessageType::MsgAppend,
+                    if msg.get_msg_type() == raft::eraftpb::MessageType::MsgAppend {
+                        readers
+                    } else {
+                        super::StorageReaders::default()
+                    },
                 )?;
             }
         }
@@ -2134,7 +2147,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             self.state_machine.read().await.validate_raft_snapshot(
                 msg.get_snapshot(),
                 self.config.membership_policy,
-                replica_reader,
+                readers,
             )?;
         }
         Ok(())
@@ -2759,6 +2772,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 sm.restore_snapshot(&snapshot.data)
                     .map_err(|e| RaftError::Storage(format!("restore snapshot: {e}")))?;
                 self.replica_control_active = sm.replica_control_activation()?.is_some();
+                self.mount_target_active = sm.mount_target_initialized()?;
                 self.file_format_active
                     .store(sm.file_format_enabled()?, Ordering::Release);
             }
@@ -3052,6 +3066,12 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 EntryType::EntryNormal => {
                     let (_, command) = Command::from_log_data(&entry.data)?;
                     let result = sm.apply(entry.index, &command)?;
+                    if matches!(
+                        command,
+                        Command::MountReference(super::mount_references::Operation::Found { .. })
+                    ) {
+                        self.mount_target_active = sm.mount_target_initialized()?;
+                    }
                     if matches!(command, Command::EnableFileFormat) {
                         self.file_format_active
                             .store(sm.file_format_enabled()?, Ordering::Release);

@@ -652,7 +652,7 @@ async fn prepare_storage_reader<S: crate::raft::StateMachine + Send + Sync + 'st
     node: ZoneConsensus<S>,
     requested: i32,
 ) -> std::result::Result<Response<super::proto::PrepareStorageReaderResponse>, Status> {
-    if requested != super::proto::StorageReader::MountReferencesV1 as i32 {
+    if requested != super::proto::StorageReader::ManagedMountTargetV1 as i32 {
         return Err(Status::invalid_argument("unknown storage reader"));
     }
     node.prepare_member_reader(crate::raft::MemberReader::MountReferences)

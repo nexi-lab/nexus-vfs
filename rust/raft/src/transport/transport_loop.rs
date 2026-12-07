@@ -1051,6 +1051,9 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
     ) {
         let target_id = msg.to;
         let protocol = self.driver.raft_message_protocol();
+        let guarded_append = self.driver.mount_reader_prepared()
+            && msg.get_msg_type() == raft::eraftpb::MessageType::MsgAppend
+            && !msg.entries.is_empty();
         let client_pool = self.client_pool.clone();
         let zone_id = self.zone_id.clone();
         let self_address = self.self_address.clone();
@@ -1059,7 +1062,15 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
         tokio::spawn(async move {
             let outcome = match tokio::time::timeout(
                 deadline,
-                send_raft_message(&client_pool, &addr, msg, zone_id, self_address, protocol),
+                send_raft_message(
+                    &client_pool,
+                    &addr,
+                    msg,
+                    zone_id,
+                    self_address,
+                    protocol,
+                    guarded_append,
+                ),
             )
             .await
             {
@@ -1664,12 +1675,26 @@ async fn send_raft_message(
     zone_id: String,
     self_address: String,
     protocol: RaftMessageProtocol,
+    guarded_append: bool,
 ) -> std::result::Result<(), SendFailure> {
     let bytes = msg
         .write_to_bytes()
         .map_err(|e| SendFailure::Refused(format!("serialize: {e}")))?;
     let mut client = protocol_client(client_pool, addr, protocol).await?;
     match protocol {
+        RaftMessageProtocol::Legacy if guarded_append => {
+            let answer = client.step_storage_v1(bytes, zone_id.clone(), self_address.clone()).await;
+            // Nodes predating the checked Step method can still receive ordinary
+            // traffic during a partial upgrade. Decode only on that compatibility path.
+            if matches!(&answer, Err(super::TransportError::Status(status)) if status.code() == tonic::Code::Unimplemented)
+                && permits_legacy_append(&msg)
+            {
+                let bytes = msg.write_to_bytes().map_err(|e| SendFailure::Refused(e.to_string()))?;
+                client.step_message(bytes, zone_id, self_address).await
+            } else {
+                answer
+            }
+        }
         RaftMessageProtocol::Legacy => client.step_message(bytes, zone_id, self_address).await,
         RaftMessageProtocol::ReplicaControlV1 => {
             client
@@ -1678,6 +1703,17 @@ async fn send_raft_message(
         }
     }
     .map_err(SendFailure::of)
+}
+
+fn permits_legacy_append(message: &raft::eraftpb::Message) -> bool {
+    use crate::raft::Command;
+    use raft::eraftpb::EntryType;
+    message.entries.iter().all(|entry| {
+        entry.get_entry_type() != EntryType::EntryNormal
+            || entry.data.is_empty()
+            || Command::from_log_data(&entry.data)
+                .is_ok_and(|(_, command)| command.storage_protocol().is_none())
+    })
 }
 
 /// Await an EC send future under `timeout` and report the outcome back on the
@@ -2478,6 +2514,31 @@ pub(super) mod tests {
         message.term = term;
         message.index = index;
         message
+    }
+
+    #[test]
+    fn storage_append_fallback_requires_every_command_to_be_ordinary() {
+        use crate::raft::{mount_references::Operation, Command};
+        use raft::eraftpb::Entry;
+
+        let entry = |command: &Command| {
+            let mut bytes = 1u64.to_be_bytes().to_vec();
+            bincode::serialize_into(&mut bytes, command).unwrap();
+            Entry {
+                data: bytes.into(),
+                ..Default::default()
+            }
+        };
+        let mut batch = Message::default();
+        batch.set_msg_type(MessageType::MsgAppend);
+        batch.mut_entries().push(entry(&Command::Noop));
+        assert!(permits_legacy_append(&batch));
+        batch
+            .mut_entries()
+            .push(entry(&Command::MountReference(Operation::Found {
+                target: [9; 16],
+            })));
+        assert!(!permits_legacy_append(&batch));
     }
 
     /// An append to peer 2 after `index`, carrying `entries` entries.

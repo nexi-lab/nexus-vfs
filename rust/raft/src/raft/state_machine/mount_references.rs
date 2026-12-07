@@ -91,6 +91,10 @@ impl FullStateMachine {
             .transpose()
     }
 
+    pub(super) fn has_mount_lifecycle(&self) -> Result<bool> {
+        Ok(self.mount_lifecycle()?.is_some())
+    }
+
     pub(super) fn validate_mount_storage(&self, required: bool) -> Result<()> {
         if self.mount_lifecycle()?.is_some() != required {
             return Err(failed("target incarnation and reader requirement disagree"));
