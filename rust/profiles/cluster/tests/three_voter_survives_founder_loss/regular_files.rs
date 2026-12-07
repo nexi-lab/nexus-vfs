@@ -10,7 +10,6 @@ use nexus_raft::{
         Command, CommandResult,
     },
     transport::{generate_zone_ca, ClientConfig},
-    TlsFiles, ZoneManager,
 };
 
 #[path = "../common/raft_member.rs"]
@@ -19,46 +18,23 @@ use raft_member::Member;
 
 const FILE: &str = "/agents/ordinary-file";
 
-async fn select_files(founder: &Member) {
-    let data = founder.data.clone();
-    let id = founder.id;
-    tokio::task::spawn_blocking(move || {
-        let tls = data.join("tls");
-        let manager = ZoneManager::with_node_id(
-            "founder",
-            id,
-            data.to_str().unwrap(),
-            vec![],
-            "127.0.0.1:0",
-            Some(TlsFiles {
-                cert_path: tls.join("node.pem"),
-                key_path: tls.join("node-key.pem"),
-                ca_path: tls.join("ca.pem"),
-                ca_key_path: None,
-                join_token_hash: None,
-            }),
-            None,
-            None,
-        )
-        .unwrap();
-        let zone = manager.get_zone(ZONE).unwrap();
-        assert!(zone.wait_for_leader(BUDGET));
-        let node = zone.consensus_node();
-        manager.runtime_handle().block_on(async {
-            assert!(matches!(
-                node.enable_file_format().await.unwrap(),
-                CommandResult::Success
-            ));
-            let select = Operation::activate_publication(ImportManifest::default().digest());
-            assert!(matches!(
-                node.propose(Command::FileVersion(select)).await.unwrap(),
-                CommandResult::Success
-            ));
-        });
-        manager.shutdown();
-    })
-    .await
-    .unwrap();
+fn select_files(founder: &Member) {
+    let manager = founder.open_manager();
+    let zone = manager.get_zone(ZONE).unwrap();
+    assert!(zone.wait_for_leader(BUDGET));
+    let node = zone.consensus_node();
+    manager.runtime_handle().block_on(async {
+        assert!(matches!(
+            node.enable_file_format().await.unwrap(),
+            CommandResult::Success
+        ));
+        let select = Operation::activate_publication(ImportManifest::default().digest());
+        assert!(matches!(
+            node.propose(Command::FileVersion(select)).await.unwrap(),
+            CommandResult::Success
+        ));
+    });
+    manager.shutdown();
 }
 
 async fn write(client: &mut common::Vfs, bytes: &[u8]) -> WriteResponse {
@@ -128,7 +104,7 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
         common::declare_voter(&member.identity, ZONE);
     }
     drop(a.start(&binary, ZONE, BUDGET).await);
-    select_files(&a).await;
+    tokio::task::block_in_place(|| select_files(&a));
     let agent = a.mint_agent("file-reader");
     let writer = a.start(&binary, ZONE, BUDGET).await;
     let left = b.discover(&binary, &a, BUDGET).await;

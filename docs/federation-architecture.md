@@ -164,6 +164,21 @@ Creates a **new independent zone**.  Permissions (read-only vs read-write) live 
 
 A founder can publish a specific subtree with `--cluster-init-subtree /shelf=library:/volumes/a`. The mount record carries both the zone and its source path. On restart, changing the source to `library:/volumes/b` selects B. Switching back exposes the zone files already stored under A. To adopt populated data, use its existing path relative to the zone root. The daemon reads this option from its command line so a binary that predates it rejects the configuration on startup. To roll back, use the earlier binary and its original mount arguments. Existing files retain their paths within the zone.
 
+#### Qualifying the replicated regular-file format
+
+The owning data zone records two decisions. Enabling the file format permits its Raft members to apply and recover file commands. Selecting publication for a verified manifest makes ordinary regular-file writes use that format. A mount names the data zone and subtree. Its aliases share the zone's selection.
+
+Format activation requires every configured member, including learners, to prepare its reader. The elected leader rechecks its term and configuration before submitting the change. A member can have prepared its disk when another member refuses. An operator planning a binary rollback must account for that durable reader requirement even if activation failed. Subsequent file publications use Raft's normal quorum rules.
+
+To exercise a rolling upgrade, set `NEXUS_FILE_PRIOR_BINARY` to the extracted rc.21 daemon for the host and run the tests below in a clean checkout. The first command checks that the test coordinator refuses activation with an rc.21 member present and enables the format after the upgrade. The voter case also forces a new election. The second reads an acknowledged ordinary file from both surviving voters after losing the writer and after restarting the surviving pair.
+
+```sh
+cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- --ignored --test-threads=1
+cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss acknowledged_regular_file
+```
+
+The clean-install operator entry point for selecting replicated file bodies is still under design. An existing `ZoneCreate` receipt confirms zone creation. A caller that requires replicated bodies also needs positive confirmation of the selection from the data zone before publishing the mount. Older servers accept unknown protobuf fields on `ZoneCreate` and can return `CREATED` for the ordinary zone.
+
 #### Qualifying a native source replacement
 
 Changing the directory behind a connector can leave its entire configuration identical. A peer can finish reading directory A after the mount has selected B and returned to A. The old read may return its captured bytes. Publishing a new shared index row requires the data zone to compare the selection revision captured by that read with the current selection, check the destination and its reservations, and commit the result together. A successful create must survive snapshot transfer and reopen. A previously published row also needs provenance so a later selection can replace its observations while preserving files authored through the VFS.
