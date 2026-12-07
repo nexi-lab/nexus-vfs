@@ -38,16 +38,16 @@ async fn active<'a>(
     )
 }
 
-async fn submit(
+async fn submit_at_leader(
     members: &[RunningMember<'_>],
     config: &ClientConfig,
     operation: Operation,
-) -> Decision {
+) -> (u64, Decision) {
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            let (_, node, _) = active(members, config).await;
+            let (leader, node, _) = active(members, config).await;
             match node.commit_mount_reference(operation).await {
-                Ok(receipt) => return receipt.decision,
+                Ok(receipt) => return (leader.id, receipt.decision),
                 Err(RaftError::NotLeader { .. }) => tokio::task::yield_now().await,
                 Err(error) => panic!("target operation {operation:?}: {error}"),
             }
@@ -55,6 +55,10 @@ async fn submit(
     })
     .await
     .expect("target group elects a leader and decides the operation")
+}
+
+async fn submit(members: &[RunningMember<'_>], config: &ClientConfig, op: Operation) -> Decision {
+    submit_at_leader(members, config, op).await.1
 }
 
 #[test]
@@ -96,19 +100,11 @@ fn managed_mount_target_survives_leader_loss_and_cold_majority() {
             let (leader, _, _) = active(&running, &config).await;
             member.join(&leader.endpoint(), ZONE, false, TIMEOUT).await;
         }
-        assert_eq!(
-            submit(&running, &config, Operation::Found { target: TARGET }).await,
-            Decision::Accepted
-        );
-        assert_eq!(
-            submit(&running, &config, transfer(1, 1, grant)).await,
-            Decision::Accepted
-        );
-        let (leader, _, mut writer) = active(&running, &config).await;
-        write_marker(&mut writer, "grant-committed").await;
+        let (_, _, mut writer) = active(&running, &config).await;
+        write_marker(&mut writer, "membership-applied").await;
         for (member, _) in &running {
             let mut reader = client(&member.endpoint(), &config).await;
-            await_local_marker(&mut reader, "grant-committed").await;
+            await_local_marker(&mut reader, "membership-applied").await;
             assert_eq!(
                 reader
                     .get_cluster_info()
@@ -121,7 +117,14 @@ fn managed_mount_target_survives_leader_loss_and_cold_majority() {
                 3
             );
         }
-        leader.id
+        assert_eq!(
+            submit(&running, &config, Operation::Found { target: TARGET }).await,
+            Decision::Accepted
+        );
+        // Stop the actual acknowledging leader before any subsequent proposal or readback.
+        let (leader_id, granted) = submit_at_leader(&running, &config, transfer(1, 1, grant)).await;
+        assert_eq!(granted, Decision::Accepted);
+        leader_id
     });
     let lost = running
         .iter()
@@ -152,11 +155,6 @@ fn managed_mount_target_survives_leader_loss_and_cold_majority() {
             (Decision::Closed, Decision::Accepted) => {}
             pair => panic!("inconsistent grant and retirement: {pair:?}"),
         }
-        let (_, _, mut writer) = active(&running, &config).await;
-        write_marker(&mut writer, "retired").await;
-        for (member, _) in &running {
-            await_local_marker(&mut client(&member.endpoint(), &config).await, "retired").await;
-        }
     });
     let mut survivors = Vec::new();
     for (member, manager) in running {
@@ -164,7 +162,7 @@ fn managed_mount_target_survives_leader_loss_and_cold_majority() {
         drop(manager);
         survivors.push(member);
     }
-    let cold: Vec<_> = survivors
+    let mut cold: Vec<_> = survivors
         .into_iter()
         .map(|member| {
             let manager = member.open_manager();
@@ -179,6 +177,24 @@ fn managed_mount_target_survives_leader_loss_and_cold_majority() {
             Decision::Closed
         );
     });
+    let (leader, node, _) = runtime.block_on(active(&cold, &config));
+    let other = cold
+        .iter()
+        .position(|(member, _)| member.id != leader.id)
+        .unwrap();
+    let (_, stopped) = cold.remove(other);
+    stopped.shutdown();
+    drop(stopped);
+    let refused = runtime
+        .block_on(node.commit_mount_reference(transfer(4, 1, grant)))
+        .unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            RaftError::NotLeader { .. } | RaftError::ProposalOutcomeUnknown(_)
+        ),
+        "{refused}"
+    );
     for (_, manager) in cold {
         manager.shutdown();
     }
