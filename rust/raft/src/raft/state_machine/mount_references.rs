@@ -1,7 +1,7 @@
 //! Target-side mount grants and retirement share one committed transaction.
 use super::{control_key, file_format, CommandResult, FullStateMachine, Result, Snapshot};
 use crate::raft::{RaftError, StateMachine};
-use redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
+use redb::{ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -70,7 +70,14 @@ fn key(name: &str) -> Vec<u8> {
     control_key(NAMESPACE, name)
 }
 
-fn read<T: DeserializeOwned>(rows: &Rows<'_>, key: &[u8]) -> Result<Option<T>> {
+fn cursor_key(parent: Id) -> Vec<u8> {
+    key(&format!("cursor/{}", Uuid::from_bytes(parent).simple()))
+}
+
+fn read<T: DeserializeOwned>(
+    rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    key: &[u8],
+) -> Result<Option<T>> {
     rows.get(key)
         .map_err(failed)?
         .map(|row| bincode::deserialize(row.value()).map_err(failed))
@@ -114,6 +121,38 @@ impl FullStateMachine {
 
     pub(crate) fn mount_reference_target(&self) -> Result<Option<[u8; 16]>> {
         Ok(self.mount_lifecycle()?.map(|life| life.target))
+    }
+
+    /// A retained decision must belong to both the physical target and the exact request.
+    pub(super) fn retained_mount_receipt(&self, operation: Operation) -> Result<Option<Receipt>> {
+        let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
+        let rows = txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(
+                self.control_state.name(),
+            ))
+            .map_err(failed)?;
+        let Some(life): Option<Lifecycle> = read(&rows, &key("lifecycle"))? else {
+            return Ok(None);
+        };
+        let decision = match operation {
+            Operation::Found { target } if target == life.target => Decision::Accepted,
+            Operation::Retire {
+                target,
+                operation: id,
+            } if target == life.target && life.closed_by == Some(id) => Decision::Accepted,
+            Operation::Transfer { target, change } if target == life.target => {
+                let cursor: Option<Cursor> = read(&rows, &cursor_key(change.parent))?;
+                let Some(cursor) = cursor.filter(|cursor| cursor.change == change) else {
+                    return Ok(None);
+                };
+                cursor.decision
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Receipt {
+            operation,
+            decision,
+        }))
     }
 
     pub(super) fn validate_mount_storage(&self, required: bool) -> Result<()> {
@@ -237,7 +276,7 @@ impl FullStateMachine {
         change: Change,
     ) -> Result<Decision> {
         let parent = Uuid::from_bytes(change.parent).simple();
-        let cursor_key = key(&format!("cursor/{parent}"));
+        let cursor_key = cursor_key(change.parent);
         let previous: Option<Cursor> = read(rows, &cursor_key)?;
         if let Some(last) = &previous {
             if last.change.sequence == change.sequence {

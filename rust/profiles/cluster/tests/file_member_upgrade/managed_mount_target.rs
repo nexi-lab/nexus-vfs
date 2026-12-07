@@ -135,6 +135,32 @@ fn managed_mount_target_survives_leader_loss_and_cold_majority() {
     drop(stopped);
 
     runtime.block_on(async {
+        let (leader, _, _) = active(&running, &config).await;
+        let follower = running
+            .iter()
+            .find(|(member, _)| member.id != leader.id)
+            .unwrap()
+            .1
+            .get_zone(ZONE)
+            .unwrap()
+            .consensus_node();
+        assert!(!follower.is_leader());
+        let original = transfer(1, 1, grant);
+        let observed = follower
+            .read_mount_reference_receipt(original)
+            .await
+            .unwrap()
+            .expect("new majority retains the original leader's grant");
+        let recovered = follower.commit_mount_reference(original).await.unwrap();
+        assert_eq!(observed, recovered);
+        assert_eq!(recovered.operation, original);
+        assert_eq!(recovered.decision, Decision::Accepted);
+        let different = transfer(1, 1, Effect::Release);
+        assert!(follower
+            .read_mount_reference_receipt(different)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(submit(&running, &config, close).await, Decision::InUse);
         assert_eq!(
             submit(&running, &config, transfer(1, 2, Effect::Release)).await,
@@ -185,6 +211,15 @@ fn managed_mount_target_survives_leader_loss_and_cold_majority() {
     let (_, stopped) = cold.remove(other);
     stopped.shutdown();
     drop(stopped);
+    let minority = runtime
+        .block_on(async {
+            tokio::time::timeout(TIMEOUT, node.read_mount_reference_receipt(close)).await
+        })
+        .expect("a minority read completes with a barrier error");
+    assert!(
+        matches!(minority, Err(RaftError::ReadBarrierTimeout)),
+        "a lone voter served an old receipt: {minority:?}"
+    );
     let refused = runtime
         .block_on(node.commit_mount_reference(transfer(4, 1, grant)))
         .unwrap_err();
