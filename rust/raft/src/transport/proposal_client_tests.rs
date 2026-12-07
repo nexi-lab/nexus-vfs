@@ -358,3 +358,114 @@ async fn proposal_client_refuses_a_completed_dial_from_the_previous_credentials(
     let _ = proxy.await;
     peer.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_forward_reply_allows_a_new_call_to_reconnect_without_replaying_the_write() {
+    use tokio::{io, net::TcpListener, net::TcpStream, sync::oneshot, time::Instant};
+
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let peer = Peer::start(node_tls(7, &ca, &key)).await;
+    let pool = RaftClientPool::with_config(ClientConfig {
+        tls: lib::transport_primitives::SharedTlsConfig::new(Some(node_tls(2, &ca, &key))),
+        ..Default::default()
+    });
+    let cache = tokio::sync::Mutex::new(None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = NodeAddress::new(7, format!("http://{}", listener.local_addr().unwrap()));
+    let backend = peer
+        .address
+        .endpoint
+        .strip_prefix("http://")
+        .unwrap()
+        .to_owned();
+    let (pause, paused) = oneshot::channel();
+    let (ready, held) = oneshot::channel();
+    let proxy = tokio::spawn(async move {
+        let (first, _) = listener.accept().await.unwrap();
+        let upstream = TcpStream::connect(&backend).await.unwrap();
+        let (mut from_client, mut to_client) = first.into_split();
+        let (mut from_leader, mut to_leader) = upstream.into_split();
+        let hold_responses = async move {
+            tokio::select! {
+                _ = io::copy(&mut from_leader, &mut to_client) => panic!("warm channel closed"),
+                _ = paused => {}
+            }
+            ready.send(()).unwrap();
+            let _held_streams = (from_leader, to_client);
+            std::future::pending::<()>().await;
+        };
+        let replacement = async {
+            let (mut incoming, _) = listener.accept().await.unwrap();
+            let mut outgoing = TcpStream::connect(&backend).await.unwrap();
+            io::copy_bidirectional(&mut incoming, &mut outgoing).await
+        };
+        let original = async {
+            tokio::select! {
+                _ = hold_responses => {}
+                _ = io::copy(&mut from_client, &mut to_leader) => {}
+            }
+        };
+        let _ = tokio::join!(original, replacement);
+    });
+    let write = |name: &str| Command::SetMetadata {
+        key: name.into(),
+        value: b"ok".to_vec(),
+    };
+    let deadline = || Instant::now() + Duration::from_secs(5);
+    forward_propose(&pool, &address, &write("/warm"), "root", deadline(), &cache)
+        .await
+        .unwrap();
+    pause.send(()).unwrap();
+    held.await.unwrap();
+
+    let earlier = write("/concurrent");
+    let mut earlier_call = Box::pin(forward_propose(
+        &pool,
+        &address,
+        &earlier,
+        "root",
+        deadline(),
+        &cache,
+    ));
+    tokio::select! {
+        result = &mut earlier_call => panic!("the concurrent reply was held: {result:?}"),
+        applied = tokio::time::timeout(Duration::from_secs(4), async {
+            while peer.read("/concurrent").await.is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }) => applied.expect("the leader must have applied the other unanswered call")
+    }
+    let increment = Command::AdjustCounter {
+        key: "/once".into(),
+        delta: 1,
+    };
+    let expires = Instant::now() + Duration::from_millis(750);
+    let attempt = forward_propose(&pool, &address, &increment, "root", expires, &cache);
+    if let Ok(outcome) = tokio::time::timeout_at(expires, attempt).await {
+        assert!(outcome
+            .expect_err("the reply was held")
+            .proposal_outcome_unknown());
+    }
+    assert_eq!(
+        peer.read("/once").await.as_deref(),
+        Some(1i64.to_be_bytes().as_slice())
+    );
+    forward_propose(&pool, &address, &write("/next"), "root", deadline(), &cache)
+        .await
+        .expect("the next independent call must reach the available leader");
+    assert_eq!(peer.read("/next").await, Some(b"ok".to_vec()));
+    // Dropping another call from the first connection after the replacement
+    // has answered must leave the replacement usable. The proxy accepts two.
+    drop(earlier_call);
+    forward_propose(&pool, &address, &write("/last"), "root", deadline(), &cache)
+        .await
+        .unwrap();
+    assert_eq!(
+        peer.read("/once").await.as_deref(),
+        Some(1i64.to_be_bytes().as_slice())
+    );
+    proxy.abort();
+    let _ = proxy.await;
+    drop((cache, pool));
+    peer.shutdown().await;
+}
