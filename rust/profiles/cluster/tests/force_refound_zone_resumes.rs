@@ -81,6 +81,28 @@ async fn force_refound_survives_subsequent_normal_boots() {
             .zone_unmount("root", prefix, &format!("op-force-unmount-{i:04}"), "")
             .await;
     }
+    rt.zone_mount(
+        "root",
+        "/retirement-check",
+        ZONE,
+        "op-retirement-check-mount",
+        "",
+    )
+    .await
+    .expect("publish a reference");
+    let held = rt
+        .zone_deprovision(ZONE, "op-retirement-while-mounted", "")
+        .await
+        .expect_err("a live grant protects its target");
+    assert_eq!(held.code(), tonic::Code::FailedPrecondition);
+    rt.zone_unmount(
+        "root",
+        "/retirement-check",
+        "op-retirement-check-unmount",
+        "",
+    )
+    .await
+    .expect("release the final reference");
     let receipt = rt
         .zone_deprovision(ZONE, "op-force-dep-0001", "")
         .await
@@ -88,6 +110,15 @@ async fn force_refound_survives_subsequent_normal_boots() {
     assert_eq!(receipt.outcome, "DEPROVISIONED");
     let status = rt.zone_status(ZONE, "").await.expect("status");
     assert_eq!(status.presence, i32::from(Presence::Deleted));
+    rt.zone_mount(
+        "root",
+        "/after-retirement",
+        ZONE,
+        "op-mount-after-retirement",
+        "",
+    )
+    .await
+    .expect_err("a retired zone cannot admit a fresh mount");
     drop(rt);
     drop(founder);
 
@@ -159,6 +190,14 @@ async fn force_refound_survives_subsequent_normal_boots() {
         .wait_for_log("VFS data plane ready", BUDGET)
         .await
         .expect("normal boot opens the data plane");
+    let mut resumed = ZoneRuntime::dial_tls(fport, &ca, &cert, &key, BUDGET).await;
+    let replay = resumed
+        .zone_deprovision(ZONE, "op-force-dep-0001", "")
+        .await
+        .expect("the original retirement has a historical receipt");
+    let mut expected = receipt;
+    expected.replayed = true;
+    assert_eq!(replay, expected);
     let mut vfs2 = Vfs::connect_mtls(fport, &ca, &cert, &key, BUDGET).await;
     let back = vfs2
         .read_file(&format!("/{ZONE}/force-proof.txt"), "")
