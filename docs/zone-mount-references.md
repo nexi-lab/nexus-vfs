@@ -72,4 +72,20 @@ The native comparison uses actual Raft commits, quorum reads, a target leader lo
 
 Before activation, measure same-pair backlog, recovery after a long disconnection, per-change on-disk growth and ordinary metadata tail latency under topology load. Exercise target refusal followed by valid work, terminal retirement and re-creation, cancellation of a pending reservation, crashes at each durable boundary, snapshot install and membership changes. Qualify every applying member and namespace writer, including boot topology, join, share, generic writes, rollback binaries and returning offline nodes. The current version-zero metadata comparison conflates absence and an unversioned existing row. Its apply semantics cannot change in place across mixed binaries.
 
-Migration requires the participating parent histories or an explicit decision retiring lost histories. Legacy counters do not identify the parents or generations responsible for their value. Keep an unresolved target protected and fence legacy executors before taking inventory and admitting the new command.
+## Switch an existing deployment
+
+A target may authorize physical removal only after two conditions hold. Every admitted publisher of an alias to this incarnation must obtain a grant before exposing the alias. Every executor that can delete the incarnation must require its committed retirement decision. The target member handshake in #694 covers readers of the target's Raft log. It cannot establish either condition for a private parent on another machine or an operator writing the control registry.
+
+1. Fence the old commands at their durable owners before inventory. This includes parent namespace writes and publication of a deletion in the control registry. Boot topology, join, share, rollback binaries and returning replicas must encounter the same admission decision. A paused process that resumes after inventory cannot be allowed to complete an old write. Independent private roots can share a logical name and must be identified by physical history.
+2. Reconcile the committed parent declarations with grants on that physical target while topology changes for the affected histories remain fenced. Recover a previously committed deletion before admitting a mount. Preserve an unresolved target if a possible parent is offline. Releasing protection requires recovery of that history or an explicit operator decision retiring it. The old reference count cannot identify the parent or the slot, including when its value is zero.
+3. Once the authorities agree, all routine mount changes use the parent transaction and target grant. A public deprovision publishes only the exact target's committed retirement decision. Local cleanup consumes that publication. The one-time inventory adds no round trip to ordinary reads or writes.
+
+Before enabling the public path, exercise these orders on disposable old and new stores:
+
+| Order | Required outcome |
+| --- | --- |
+| A parent already has an ordinary alias when adoption starts | Retirement stays blocked until that declaration has a settled release. |
+| A parent that can still use the old publisher resumes after retirement | The publisher refuses the old request before exposing an alias to that incarnation or its replacement. |
+| A target with a committed grant cold-reopens and receives public deprovision | The public call refuses and the original data remains readable. After the grant is released, a fresh deprovision may close the target. |
+
+At f266f3c32, a target-only rollout failed all three orders. The public deprovision test reopened the original store in the cluster daemon. The target had refused native retirement with an outstanding grant. The public endpoint subsequently recorded a deletion and removed the replica. Keep physical removal behind the rollout gate until the same test passes through the public API.
