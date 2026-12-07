@@ -97,6 +97,9 @@ jobs:
       - name: "Managed mount grants across failover and public deprovision"
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade managed_mount_target
+      - name: "Parent mount visibility across loss of target quorum and parent restart"
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade parent_mount::parent_mount_survives_target_quorum_loss_and_publishes_the_original_grant_after_reopen -- --exact
       - name: "File format admission with a running rc.21 voter or learner"
         if: runner.os == 'Linux'
         env:
