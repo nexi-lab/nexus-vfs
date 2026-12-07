@@ -77,6 +77,11 @@ fn mount_reference_reader_rechecks_a_returning_learner_on_its_original_network_i
         assert!(error.contains("43") && error.contains(&tonic::Code::Unimplemented.to_string()), "{error}");
         assert!(node.membership().await.unwrap().is_learner(rolling.id));
         write_marker(&mut writer, "leader-still-serving").await;
+        // A refused JoinZone leaves its existing learner role in force. Prove
+        // that ordinary Raft entries still reach the released process.
+        let mut stale_reader = client(&learner_url, &config).await;
+        await_local_marker(&mut stale_reader, "leader-still-serving").await;
+        drop(stale_reader);
         drop(stale);
         std::fs::rename(&rolling.data, &old_disk).unwrap();
         std::fs::rename(&prepared_disk, &rolling.data).unwrap();
