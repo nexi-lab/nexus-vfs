@@ -6,6 +6,8 @@
 
 #![cfg(all(feature = "grpc", has_protos))]
 
+mod parent_mount;
+
 use std::sync::Arc;
 
 use crate::raft::{

@@ -78,7 +78,7 @@ fn reservations_recover_in_order_and_show_only_settled_grants() {
         );
         assert!(sm.get_metadata("/shelf").unwrap().is_none());
         (
-            sm.pending_mount_transfer(T).unwrap().unwrap(),
+            sm.pending_mount_transfer(T, "library").unwrap().unwrap(),
             first.generation.unwrap(),
             next.generation.unwrap(),
         )
@@ -100,7 +100,10 @@ fn reservations_recover_in_order_and_show_only_settled_grants() {
         settle(&mut sm, early, Decision::Accepted).status,
         Status::UnmatchedReceipt
     );
-    assert_eq!(sm.pending_mount_transfer(T).unwrap(), Some(original));
+    assert_eq!(
+        sm.pending_mount_transfer(T, "library").unwrap(),
+        Some(original)
+    );
     let Target::Transfer { change, .. } = original else {
         unreachable!()
     };
@@ -146,7 +149,10 @@ fn reservations_recover_in_order_and_show_only_settled_grants() {
     let mut restored = FullStateMachine::new(&other).unwrap();
     restored.restore_snapshot(&snapshot).unwrap();
     for source in [&mut sm, &mut restored] {
-        assert_eq!(source.pending_mount_transfer(T).unwrap(), Some(original));
+        assert_eq!(
+            source.pending_mount_transfer(T, "library").unwrap(),
+            Some(original)
+        );
         assert_eq!(
             settle(source, original, Decision::Accepted).status,
             Status::Mounted
@@ -161,7 +167,10 @@ fn reservations_recover_in_order_and_show_only_settled_grants() {
             (row.target_zone_id.as_str(), row.target_subtree.as_str()),
             ("library", "/docs")
         );
-        assert_eq!(source.pending_mount_transfer(T).unwrap(), Some(early));
+        assert_eq!(
+            source.pending_mount_transfer(T, "library").unwrap(),
+            Some(early)
+        );
         assert_eq!(
             settle(source, early, Decision::PublicationMismatch).status,
             Status::TargetRefused(Decision::PublicationMismatch)
@@ -179,7 +188,15 @@ fn reservations_recover_in_order_and_show_only_settled_grants() {
         )
         .unwrap();
         assert_eq!(after.entry_type, crate::zone_manager::DT_DIR);
-        let release = source.pending_mount_transfer(T).unwrap().unwrap();
+        assert!(!source
+            .ec_state_snapshot()
+            .unwrap()
+            .iter()
+            .any(|cmd| { matches!(cmd, Command::SetMetadata { key, .. } if key == "/shelf") }));
+        let release = source
+            .pending_mount_transfer(T, "library")
+            .unwrap()
+            .unwrap();
         assert_eq!(
             apply(source, accept("too-soon", mount("/shelf"))).status,
             Status::Occupied
@@ -204,7 +221,10 @@ fn reservations_recover_in_order_and_show_only_settled_grants() {
             apply(source, accept("first", mount("/shelf"))).generation,
             Some(first_gen)
         );
-        assert_ne!(source.pending_mount_transfer(T).unwrap(), Some(original));
+        assert_ne!(
+            source.pending_mount_transfer(T, "library").unwrap(),
+            Some(original)
+        );
         assert_eq!(
             settle(source, original, Decision::Accepted).status,
             Status::UnmatchedReceipt
@@ -321,7 +341,10 @@ fn snapshot_and_reader_admission_preserve_the_original_parent_and_independent_ta
     };
     selection.target = [7; 16];
     apply(&mut sm, accept("second", different));
-    let second = sm.pending_mount_transfer([7; 16]).unwrap().unwrap();
+    let second = sm
+        .pending_mount_transfer([7; 16], "library")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         settle(&mut sm, second, Decision::Accepted).status,
         Status::Mounted
@@ -332,4 +355,16 @@ fn snapshot_and_reader_admission_preserve_the_original_parent_and_independent_ta
     );
     assert!(sm.get_metadata("/first").unwrap().is_none());
     assert!(sm.get_metadata("/second").unwrap().is_some());
+    let adjacent = Command::SetMetadata {
+        key: "/second-user".into(),
+        value: b"ordinary".to_vec(),
+    };
+    sm.apply(sm.last_applied_index() + 1, &adjacent).unwrap();
+    let snapshot = sm.ec_state_snapshot().unwrap();
+    assert!(snapshot
+        .iter()
+        .any(|cmd| matches!(cmd, Command::SetMetadata {key, ..} if key == "/second-user")));
+    assert!(!snapshot
+        .iter()
+        .any(|cmd| matches!(cmd, Command::SetMetadata {key, ..} if key == "/second")));
 }

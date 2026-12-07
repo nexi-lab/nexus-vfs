@@ -83,6 +83,11 @@ pub(super) fn identity_key() -> Vec<u8> {
     super::control_key(NAMESPACE, "parent")
 }
 
+#[cfg(all(feature = "grpc", has_protos))]
+fn slot_key(path: &str) -> Vec<u8> {
+    super::control_key(NAMESPACE, &format!("slot{path}"))
+}
+
 impl super::FullStateMachine {
     pub(crate) fn mount_parent_identity(&self) -> crate::raft::Result<Option<Parent>> {
         self.control_state
