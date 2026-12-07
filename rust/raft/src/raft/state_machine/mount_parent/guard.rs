@@ -1,5 +1,5 @@
 //! Namespace writes and parent reservations are checked at the same serialization point.
-use super::{identity_key, slot_key};
+use super::slot_key;
 use crate::raft::state_machine::{file_format, mount_rows::failed, table_has_prefix};
 use crate::raft::{Command, FullStateMachine, Result};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
@@ -8,23 +8,23 @@ pub(super) fn overlaps_slot(
     rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
     path: &str,
 ) -> Result<bool> {
-    for (i, _) in path.match_indices('/').skip(1) {
+    let mut key = slot_key(path);
+    let prefix_len = key.len() - path.len();
+    for (end, _) in path.match_indices('/').skip(1) {
         if rows
-            .get(slot_key(&path[..i]).as_slice())
+            .get(&key[..prefix_len + end])
             .map_err(failed)?
             .is_some()
         {
             return Ok(true);
         }
     }
-    if rows
-        .get(slot_key(path).as_slice())
-        .map_err(failed)?
-        .is_some()
-    {
+    if rows.get(key.as_slice()).map_err(failed)?.is_some() {
         return Ok(true);
     }
-    table_has_prefix(rows, &slot_key(&format!("{}/", path.trim_end_matches('/'))))
+    key.truncate(prefix_len + path.trim_end_matches('/').len());
+    key.push(b'/');
+    table_has_prefix(rows, &key)
 }
 
 impl Command {
@@ -58,13 +58,6 @@ impl Command {
         rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
         paths: (&str, Option<&str>),
     ) -> Result<bool> {
-        if rows
-            .get(identity_key().as_slice())
-            .map_err(failed)?
-            .is_none()
-        {
-            return Ok(false);
-        }
         if let Some((_, Some(value))) = self.namespace_image_change() {
             if crate::zone_manager::decode_file_metadata(value)
                 .ok()
