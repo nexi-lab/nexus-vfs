@@ -2,6 +2,12 @@ use super::*;
 use crate::raft::{Command, CommandResult, StateMachine, WitnessStateMachineInMemory};
 use crate::storage::RedbStore;
 
+const REPLICA_READER: StorageReaders = StorageReaders {
+    replica_control: true,
+    files: false,
+    mount_references: false,
+};
+
 fn activate(state: &mut FullStateMachine, index: u64) {
     assert!(matches!(
         state
@@ -33,17 +39,17 @@ fn managed_reader_admits_only_the_exact_replica_domain_and_format_key() {
         )
         .unwrap();
     state
-        .validate_storage_reader(MembershipPolicy::Managed, true)
+        .validate_storage_reader(MembershipPolicy::Managed, REPLICA_READER)
         .unwrap();
     let image = state.snapshot().unwrap();
     state
-        .validate_snapshot_reader(&image, MembershipPolicy::Managed, true)
+        .validate_snapshot_reader(&image, MembershipPolicy::Managed, REPLICA_READER)
         .unwrap();
     assert!(state
-        .validate_storage_reader(MembershipPolicy::Managed, false)
+        .validate_storage_reader(MembershipPolicy::Managed, StorageReaders::default())
         .is_err());
     assert!(state
-        .validate_snapshot_reader(&image, MembershipPolicy::Managed, false)
+        .validate_snapshot_reader(&image, MembershipPolicy::Managed, StorageReaders::default())
         .is_err());
 
     state
@@ -83,13 +89,13 @@ fn managed_reader_admits_only_the_exact_replica_domain_and_format_key() {
         );
         let image = state.snapshot().unwrap();
         assert!(state
-            .validate_storage_reader(MembershipPolicy::Managed, true)
+            .validate_storage_reader(MembershipPolicy::Managed, REPLICA_READER)
             .is_err());
         assert!(state
-            .validate_snapshot_reader(&image, MembershipPolicy::Managed, true)
+            .validate_snapshot_reader(&image, MembershipPolicy::Managed, REPLICA_READER)
             .is_err());
         state
-            .validate_storage_reader(MembershipPolicy::FixedLocal, false)
+            .validate_storage_reader(MembershipPolicy::FixedLocal, StorageReaders::default())
             .unwrap();
         assert!(matches!(
             state
@@ -113,15 +119,19 @@ fn witness_checks_replica_snapshot_reader_without_storing_business_activation() 
     let witness = WitnessStateMachineInMemory::new();
     let ordinary = state.snapshot().unwrap();
     witness
-        .validate_snapshot_reader(&ordinary, MembershipPolicy::Managed, false)
+        .validate_snapshot_reader(
+            &ordinary,
+            MembershipPolicy::Managed,
+            StorageReaders::default(),
+        )
         .unwrap();
     activate(&mut state, 1);
     let image = state.snapshot().unwrap();
     assert!(witness
-        .validate_snapshot_reader(&image, MembershipPolicy::Managed, false)
+        .validate_snapshot_reader(&image, MembershipPolicy::Managed, StorageReaders::default())
         .is_err());
     witness
-        .validate_snapshot_reader(&image, MembershipPolicy::Managed, true)
+        .validate_snapshot_reader(&image, MembershipPolicy::Managed, REPLICA_READER)
         .unwrap();
     assert!(witness.replica_control_activation().unwrap().is_none());
     assert!(witness.snapshot().unwrap().is_empty());

@@ -202,10 +202,21 @@ async fn active_image_requires_local_reader_before_boot_and_snapshot_admission()
     let store = RedbStore::open(target.path().join("state")).unwrap();
     let mut state = FullStateMachine::new(&store).unwrap();
     assert!(state
-        .validate_snapshot_reader(&image, MembershipPolicy::Managed, false)
+        .validate_snapshot_reader(
+            &image,
+            MembershipPolicy::Managed,
+            crate::raft::StorageReaders::default()
+        )
         .is_err());
     state
-        .validate_snapshot_reader(&image, MembershipPolicy::Managed, true)
+        .validate_snapshot_reader(
+            &image,
+            MembershipPolicy::Managed,
+            crate::raft::StorageReaders {
+                replica_control: true,
+                ..Default::default()
+            },
+        )
         .unwrap();
     state.restore_snapshot(&image).unwrap();
     let config = RaftConfig {

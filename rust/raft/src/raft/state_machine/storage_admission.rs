@@ -4,7 +4,7 @@ use super::{
     conditional_metadata::{self, storage_error},
     control_key, FullStateMachine, Result, Snapshot, OWNED_CONTROL_NAMESPACES,
 };
-use crate::raft::{MembershipPolicy, RaftError};
+use crate::raft::{MembershipPolicy, RaftError, StorageReaders};
 use redb::ReadableTable;
 
 /// Minimum reader dialect. Declaration order is the monotonic format floor.
@@ -99,15 +99,18 @@ pub(super) fn requirement_key() -> Vec<u8> {
 fn validate_requirement(
     bytes: Option<&[u8]>,
     policy: MembershipPolicy,
-    replica_reader: bool,
+    readers: StorageReaders,
 ) -> Result<()> {
-    if reader_domains(bytes).0 && policy != MembershipPolicy::FixedLocal {
+    if reader_domains(bytes).0
+        && policy != MembershipPolicy::FixedLocal
+        && !readers.mount_references
+    {
         return Err(RaftError::Config(
             "mount-reference storage requires qualified target membership".into(),
         ));
     }
     if let Some(required) = StorageFormat::decode(bytes)? {
-        required.validate_policy(policy, replica_reader)?;
+        required.validate_policy(policy, readers.replica_control)?;
     }
     Ok(())
 }
@@ -115,6 +118,7 @@ fn validate_requirement(
 fn validate_owned_namespaces(
     policy: MembershipPolicy,
     replica_active: bool,
+    mount_active: bool,
     mut contains: impl FnMut(&[u8], Option<&[u8]>) -> Result<bool>,
 ) -> Result<()> {
     if policy == MembershipPolicy::FixedLocal {
@@ -122,12 +126,16 @@ fn validate_owned_namespaces(
     }
     let marker = requirement_key();
     for namespace in OWNED_CONTROL_NAMESPACES {
+        if mount_active && *namespace == super::mount_references::NAMESPACE {
+            continue;
+        }
         if replica_active && *namespace == contracts::constants::CONTROL_NS_REPLICA {
             continue;
         }
         // The reader marker shares a namespace with protected records. Only
         // that exact key is exempt; the format ordinal never grants a domain.
-        let except = (replica_active && *namespace == conditional_metadata::NAMESPACE)
+        let except = ((replica_active || mount_active)
+            && *namespace == conditional_metadata::NAMESPACE)
             .then_some(marker.as_slice());
         if contains(&control_key(namespace, ""), except)? {
             return Err(RaftError::Config(format!(
@@ -191,28 +199,34 @@ impl FullStateMachine {
     pub(super) fn validate_owned_storage_reader(
         &self,
         policy: MembershipPolicy,
-        replica_reader: bool,
+        readers: StorageReaders,
     ) -> Result<()> {
         let active = self.read_replica_control_activation()?.is_some();
         let floor = self.control_state.get(&requirement_key())?;
-        validate_requirement(floor.as_deref(), policy, replica_reader)?;
-        self.validate_mount_storage(reader_domains(floor.as_deref()).0)?;
-        validate_owned_namespaces(policy, active && replica_reader, |prefix, except| {
-            // At most one excluded marker plus one record per namespace.
-            let mut found = false;
-            self.control_state.for_each_prefix(prefix, |key, _| {
-                if except == Some(key) {
-                    return Ok(true);
-                }
-                found = true;
-                Ok(false)
-            })?;
-            Ok(found)
-        })
+        validate_requirement(floor.as_deref(), policy, readers)?;
+        let mount_active = reader_domains(floor.as_deref()).0;
+        self.validate_mount_storage(mount_active)?;
+        validate_owned_namespaces(
+            policy,
+            active && readers.replica_control,
+            mount_active,
+            |prefix, except| {
+                // At most one excluded marker plus one record per namespace.
+                let mut found = false;
+                self.control_state.for_each_prefix(prefix, |key, _| {
+                    if except == Some(key) {
+                        return Ok(true);
+                    }
+                    found = true;
+                    Ok(false)
+                })?;
+                Ok(found)
+            },
+        )
     }
 
     pub(super) fn validate_owned_storage_policy(&self, policy: MembershipPolicy) -> Result<()> {
-        self.validate_owned_storage_reader(policy, false)
+        self.validate_owned_storage_reader(policy, StorageReaders::default())
     }
 
     pub(super) fn validate_owned_snapshot_policy(
@@ -220,14 +234,14 @@ impl FullStateMachine {
         snapshot: &Snapshot,
         policy: MembershipPolicy,
     ) -> Result<()> {
-        self.validate_owned_snapshot_reader(snapshot, policy, false)
+        self.validate_owned_snapshot_reader(snapshot, policy, StorageReaders::default())
     }
 
     pub(super) fn validate_owned_snapshot_reader(
         &self,
         snapshot: &Snapshot,
         policy: MembershipPolicy,
-        replica_reader: bool,
+        readers: StorageReaders,
     ) -> Result<()> {
         let marker = String::from_utf8(requirement_key()).map_err(storage_error)?;
         self.validate_mount_snapshot(
@@ -243,7 +257,7 @@ impl FullStateMachine {
                 "snapshot changes the committed replica activation".into(),
             ));
         }
-        validate_snapshot_reader(snapshot, policy, replica_reader)
+        validate_snapshot_reader(snapshot, policy, readers)
     }
 }
 
@@ -264,21 +278,24 @@ fn snapshot_activation(snapshot: &Snapshot) -> Result<Option<super::ReplicaContr
 pub(super) fn validate_snapshot_reader(
     snapshot: &Snapshot,
     policy: MembershipPolicy,
-    replica_reader: bool,
+    readers: StorageReaders,
 ) -> Result<()> {
     let active = snapshot_activation(snapshot)?.is_some();
     let key = String::from_utf8(requirement_key()).map_err(storage_error)?;
-    validate_requirement(
-        snapshot.control_state.get(&key).map(Vec::as_slice),
+    let floor = snapshot.control_state.get(&key).map(Vec::as_slice);
+    let mount_active = reader_domains(floor).0;
+    validate_requirement(floor, policy, readers)?;
+    validate_owned_namespaces(
         policy,
-        replica_reader,
-    )?;
-    validate_owned_namespaces(policy, active && replica_reader, |prefix, except| {
-        Ok(snapshot
-            .control_state
-            .keys()
-            .any(|key| key.as_bytes().starts_with(prefix) && except != Some(key.as_bytes())))
-    })
+        active && readers.replica_control,
+        mount_active,
+        |prefix, except| {
+            Ok(snapshot
+                .control_state
+                .keys()
+                .any(|key| key.as_bytes().starts_with(prefix) && except != Some(key.as_bytes())))
+        },
+    )
 }
 
 #[cfg(test)]

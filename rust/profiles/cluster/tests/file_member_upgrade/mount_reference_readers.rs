@@ -52,6 +52,9 @@ fn mount_reference_reader_rechecks_a_returning_learner_on_its_original_network_i
         let cause = node.prepare_mount_reference_members().await.unwrap_err();
         assert!(matches!(&cause, ReplicaPreparationError::Member { member: 43, error }
             if matches!(error.as_ref(), TransportError::Status(s) if s.code() == tonic::Code::Unimplemented)), "{cause}");
+        let refused = node.commit_mount_reference(nexus_raft::raft::mount_references::Operation::Found { target: [9; 16] }).await.unwrap_err();
+        assert!(matches!(&refused, RaftError::ProposalRejected(reason) if reason.contains("43")), "{refused}");
+        assert!(!node.with_state_machine(|sm| sm.mount_target_initialized()).await.unwrap());
         write_marker(&mut writer, "mixed-still-serving").await;
         await_local_marker(&mut learner, "mixed-still-serving").await;
         drop(learner);

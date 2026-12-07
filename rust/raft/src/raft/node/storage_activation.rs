@@ -124,6 +124,13 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         Ok(())
     }
 
+    pub(crate) fn mount_reader_prepared(&self) -> bool {
+        MemberReader::MountReferences.included(
+            self.member_reader_mask
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
     /// The outbound dialect follows the original durable reader floor.
     /// This derived driver cache is initialized from storage on every boot.
     pub fn raft_message_protocol(&self) -> RaftMessageProtocol {
@@ -222,6 +229,20 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     "file format requires a prepared member configuration",
                 ))
             };
+        }
+        if self.config.membership_policy == MembershipPolicy::Managed
+            && submission.protocol == StorageProtocol::MountReferences
+        {
+            let founding = matches!(
+                submission.command,
+                Command::MountReference(crate::raft::mount_references::Operation::Found { .. })
+            ) && submission.configuration.is_some();
+            if !self.mount_reader_prepared() || !(self.mount_target_active || founding) {
+                return Err(RaftError::UnsupportedOperation(
+                    "mount target requires qualified founding",
+                ));
+            }
+            return Ok(());
         }
         match (self.config.membership_policy, submission.protocol) {
             (MembershipPolicy::FixedLocal, _) if submission.configuration.is_none() => Ok(()),

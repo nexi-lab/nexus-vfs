@@ -77,6 +77,18 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         Ok(observed.member_ids())
     }
 
+    pub(super) async fn prepare_full_member_readers(
+        &self,
+        reader: crate::raft::MemberReader,
+    ) -> Result<StorageActivationView> {
+        self.prepare_reader_members(ReaderPreparation::FullMember(reader))
+            .await
+            .map_err(|error| match error {
+                ReplicaPreparationError::Consensus(error) => error.before_storage_submission(),
+                member => RaftError::ProposalRejected(member.to_string()),
+            })
+    }
+
     pub async fn enable_file_format(&self) -> Result<super::CommandResult> {
         if self
             .file_format_active
@@ -88,26 +100,14 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             return Ok(super::CommandResult::Success);
         }
         let observed = self
-            .prepare_reader_members(ReaderPreparation::FullMember(
-                crate::raft::MemberReader::Files,
-            ))
-            .await
-            .map_err(|error| match error {
-                ReplicaPreparationError::Consensus(error) => error.before_storage_submission(),
-                member => RaftError::ProposalRejected(member.to_string()),
-            })?;
-        let (tx, rx) = oneshot::channel();
-        self.msg_tx
-            .try_send(super::RaftMsg::ProposeStorage {
-                submission: super::StorageSubmission {
-                    protocol: super::StorageProtocol::Files,
-                    command: super::Command::EnableFileFormat,
-                    configuration: Some(observed),
-                },
-                tx,
-            })
-            .map_err(channel_try_send_err)?;
-        super::storage_activation::await_storage_commit(rx).await
+            .prepare_full_member_readers(crate::raft::MemberReader::Files)
+            .await?;
+        self.enqueue_storage(super::StorageSubmission {
+            protocol: super::StorageProtocol::Files,
+            command: super::Command::EnableFileFormat,
+            configuration: Some(observed),
+        })
+        .await
     }
 
     async fn prepare_reader_members(
