@@ -1,8 +1,7 @@
 //! Physical roots of a cluster node. Replicas retain their per-zone directories.
 //! A managed root declares its layout before a daemon opens any node-local stores.
 use std::{
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -67,7 +66,10 @@ pub fn read_node_id(root: &Path) -> Result<Option<u64>, String> {
 }
 
 /// Called only inside a new, privately owned installation directory.
+#[cfg(all(feature = "grpc", has_protos))]
 pub(crate) fn initialize_private(root: &Path) -> io::Result<u64> {
+    use std::io::Write;
+
     let host = root.join(HOST);
     fs::create_dir(&host)?;
     fs::create_dir(host.join("rootfs"))?;
