@@ -413,3 +413,67 @@ fn managed_mount_target_grant_protects_public_deprovision_after_reopen() {
         await_local_marker(&mut reader, "replacement").await;
     });
 }
+
+#[test]
+fn target_quorum_loss_before_deprovision_leaves_the_original_request_retryable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [founder, peer] = [41, 42].map(|id| Member::new(dir.path(), id, &ca, &key));
+    let config = ClientConfig {
+        tls: lib::transport_primitives::SharedTlsConfig::new(Some(founder.tls.clone())),
+        ..Default::default()
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (_daemon, mut api) = reopen_public_api(&founder).await;
+        api.zone_create(ZONE, "create-target", "").await.unwrap();
+        let peer_daemon = peer.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
+        let mut target = client(&founder.endpoint(), &config).await;
+        write_marker(&mut target, "before-join").await;
+        peer.join(&founder.endpoint(), ZONE, true, TIMEOUT).await;
+        let mut observer = client(&peer.endpoint(), &config).await;
+        write_marker(&mut target, "learner").await;
+        await_local_marker(&mut observer, "learner").await;
+        peer.join(&founder.endpoint(), ZONE, false, TIMEOUT).await;
+        write_marker(&mut target, "both-voters").await;
+        await_local_marker(&mut observer, "both-voters").await;
+        drop((peer_daemon, observer));
+
+        let id = "retire-after-read-recovers";
+        let refusal =
+            tokio::time::timeout(Duration::from_secs(10), api.zone_deprovision(ZONE, id, ""))
+                .await
+                .expect("a target without quorum must answer without a client deadline")
+                .unwrap_err();
+        assert_eq!(refusal.code(), tonic::Code::Unavailable, "{refusal}");
+        assert_eq!(
+            api.get_zone_operation(id, "").await.unwrap_err().code(),
+            tonic::Code::NotFound
+        );
+        assert!(api.zone_status(ZONE, "").await.unwrap().deletion.is_none());
+
+        let _restarted = peer.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
+        await_local_marker(&mut client(&peer.endpoint(), &config).await, "both-voters").await;
+        let receipt = tokio::time::timeout(TIMEOUT, async {
+            loop {
+                match api.zone_deprovision(ZONE, id, "").await {
+                    Ok(receipt) => break receipt,
+                    Err(status) if status.code() == tonic::Code::Unavailable => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(other) => panic!("failed to retire recovered target: {other}"),
+                }
+            }
+        })
+        .await
+        .expect("original request completes when the target quorum returns");
+        assert_eq!(receipt.outcome, "DEPROVISIONED");
+        let replay = api.zone_deprovision(ZONE, id, "").await.unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.completed_at_ms, receipt.completed_at_ms);
+    });
+}
