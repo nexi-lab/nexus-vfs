@@ -200,8 +200,11 @@ fn managed_mount_target_survives_leader_loss_and_cold_majority() {
     }
 }
 
-async fn reopen_public_api(member: &Member) -> (common::Daemon, common::ZoneRuntime) {
-    let mut daemon = member.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
+pub(super) async fn reopen_public_api(
+    member: &Member,
+    binary: &str,
+) -> (common::Daemon, common::ZoneRuntime) {
+    let mut daemon = member.start(binary, BOOT_ZONE, TIMEOUT).await;
     daemon
         .wait_for_log("ZoneRuntimeService live", TIMEOUT)
         .await
@@ -276,7 +279,7 @@ fn managed_mount_target_grant_protects_public_deprovision_after_reopen() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let (_daemon, mut api) = reopen_public_api(&member).await;
+        let (_daemon, mut api) = reopen_public_api(&member, common::bin()).await;
         let mut reader = client(&member.endpoint(), &config).await;
         await_local_marker(&mut reader, "grant-committed").await;
         let status = api.zone_status(ZONE, "").await.unwrap();
@@ -302,7 +305,7 @@ fn managed_mount_target_grant_protects_public_deprovision_after_reopen() {
         manager.shutdown();
     }
     runtime.block_on(async {
-        let (_daemon, mut api) = reopen_public_api(&member).await;
+        let (_daemon, mut api) = reopen_public_api(&member, common::bin()).await;
         let mut reader = client(&member.endpoint(), &config).await;
         await_local_marker(&mut reader, "grant-committed").await;
         let old = api
@@ -349,7 +352,7 @@ fn managed_mount_target_grant_protects_public_deprovision_after_reopen() {
         manager.shutdown();
     }
     runtime.block_on(async {
-        let (_daemon, mut api) = reopen_public_api(&member).await;
+        let (_daemon, mut api) = reopen_public_api(&member, common::bin()).await;
         let mut reader = client(&member.endpoint(), &config).await;
         await_local_marker(&mut reader, "replacement").await;
         let status = api.zone_status(ZONE, "").await.unwrap();
