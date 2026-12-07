@@ -1,5 +1,7 @@
 //! Operator admission and concurrent installation into an unused data directory.
 mod common;
+#[path = "init_file_zone/publication.rs"]
+mod publication;
 
 use std::{
     path::Path,

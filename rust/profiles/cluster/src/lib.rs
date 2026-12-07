@@ -40,7 +40,7 @@ mod csr_cli;
 mod doctor;
 mod enrollment_handoff;
 mod federation_mounts;
-mod file_founder;
+mod file_zone;
 mod founder_mounts;
 use founder_mounts::{
     declared_mount_targets, parse_founder_subtree, refuse_aliased_subtrees,
@@ -687,6 +687,13 @@ enum Cmd {
         /// Name of the new data zone.
         zone: String,
     },
+    /// Read the running data zone's quorum-confirmed file publication using this Node's credentials.
+    FilePublication {
+        zone: String,
+        /// Require this previously recorded publication. A mismatch exits with an error.
+        #[arg(long)]
+        expect: Option<uuid::Uuid>,
+    },
     /// Detach a local subtree into a new federation zone.
     ///
     /// The subtree under `<path>` (in the parent zone) is copied into a
@@ -1258,7 +1265,12 @@ where
         .block_on(async move {
             match args.cmd {
                 None => run_daemon(args.common, build_decls).await,
-                Some(Cmd::InitFileZone { zone }) => file_founder::run(&args.common, &zone).await,
+                Some(Cmd::InitFileZone { zone }) => {
+                    file_zone::initialize(&args.common, &zone).await
+                }
+                Some(Cmd::FilePublication { zone, expect }) => {
+                    file_zone::read_publication(&args.common, &zone, expect).await
+                }
                 Some(Cmd::ServeUser {
                     owner,
                     credential,
