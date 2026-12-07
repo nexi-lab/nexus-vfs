@@ -13,6 +13,7 @@ mod activation;
 mod crl_format;
 mod managed_activation;
 mod member_preparation;
+mod mount_references;
 mod reader_preparation;
 mod reader_transport;
 

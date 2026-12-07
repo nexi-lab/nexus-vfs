@@ -20,6 +20,16 @@ pub(super) enum StorageFormat {
     SignedCrl,
 }
 
+// Mount-reference decoding and the protected-record dialect are independent.
+const MOUNT_READER: &[u8] = b"mount-references-v1\0";
+
+fn reader_domains(bytes: Option<&[u8]>) -> (bool, Option<&[u8]>) {
+    match bytes.and_then(|value| value.strip_prefix(MOUNT_READER)) {
+        Some(rest) => (true, (!rest.is_empty()).then_some(rest)),
+        None => (false, bytes),
+    }
+}
+
 impl StorageFormat {
     fn bytes(self) -> &'static [u8] {
         match self {
@@ -35,7 +45,7 @@ impl StorageFormat {
     }
 
     pub(super) fn decode(bytes: Option<&[u8]>) -> Result<Option<Self>> {
-        match bytes {
+        match reader_domains(bytes).1 {
             None => Ok(None),
             Some(b"conditional-only-v1") => Ok(Some(Self::Conditional)),
             Some(b"guarded-records-v1") => Ok(Some(Self::GuardedRecords)),
@@ -91,6 +101,11 @@ fn validate_requirement(
     policy: MembershipPolicy,
     replica_reader: bool,
 ) -> Result<()> {
+    if reader_domains(bytes).0 && policy != MembershipPolicy::FixedLocal {
+        return Err(RaftError::Config(
+            "mount-reference storage requires qualified target membership".into(),
+        ));
+    }
     if let Some(required) = StorageFormat::decode(bytes)? {
         required.validate_policy(policy, replica_reader)?;
     }
@@ -136,13 +151,40 @@ impl FullStateMachine {
             .map_err(storage_error)?;
         let key = requirement_key();
         let current = table.get(key.as_slice()).map_err(storage_error)?;
-        let format = StorageFormat::decode(current.as_ref().map(|value| value.value()))?;
+        let bytes = current.as_ref().map(|value| value.value());
+        let format = StorageFormat::decode(bytes)?;
+        let (mount_reader, _) = reader_domains(bytes);
         drop(current);
         if format.is_none_or(|format| format < required) {
-            table
-                .insert(key.as_slice(), required.bytes())
-                .map_err(storage_error)?;
+            let wrapped;
+            let bytes = if mount_reader {
+                wrapped = [MOUNT_READER, required.bytes()].concat();
+                wrapped.as_slice()
+            } else {
+                required.bytes()
+            };
+            table.insert(key.as_slice(), bytes).map_err(storage_error)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn require_mount_reader(&self, txn: &redb::WriteTransaction) -> Result<()> {
+        let mut rows = txn
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                self.control_state.name(),
+            ))
+            .map_err(storage_error)?;
+        let key = requirement_key();
+        let current = rows.get(key.as_slice()).map_err(storage_error)?;
+        let bytes = current.as_ref().map(|value| value.value());
+        StorageFormat::decode(bytes)?;
+        if reader_domains(bytes).0 {
+            return Ok(());
+        }
+        let wrapped = [MOUNT_READER, bytes.unwrap_or_default()].concat();
+        drop(current);
+        rows.insert(key.as_slice(), wrapped.as_slice())
+            .map_err(storage_error)?;
         Ok(())
     }
 
@@ -152,11 +194,9 @@ impl FullStateMachine {
         replica_reader: bool,
     ) -> Result<()> {
         let active = self.read_replica_control_activation()?.is_some();
-        validate_requirement(
-            self.control_state.get(&requirement_key())?.as_deref(),
-            policy,
-            replica_reader,
-        )?;
+        let floor = self.control_state.get(&requirement_key())?;
+        validate_requirement(floor.as_deref(), policy, replica_reader)?;
+        self.validate_mount_storage(reader_domains(floor.as_deref()).0)?;
         validate_owned_namespaces(policy, active && replica_reader, |prefix, except| {
             // At most one excluded marker plus one record per namespace.
             let mut found = false;
@@ -189,6 +229,11 @@ impl FullStateMachine {
         policy: MembershipPolicy,
         replica_reader: bool,
     ) -> Result<()> {
+        let marker = String::from_utf8(requirement_key()).map_err(storage_error)?;
+        self.validate_mount_snapshot(
+            snapshot,
+            reader_domains(snapshot.control_state.get(&marker).map(Vec::as_slice)).0,
+        )?;
         let incoming = snapshot_activation(snapshot)?;
         if self
             .read_replica_control_activation()?
