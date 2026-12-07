@@ -112,13 +112,25 @@ fn exercise_publication(binary: &str, managed_target: bool) {
         ).await;
         let published = |row: &Option<FileMetadata>| row.as_ref()
             .is_some_and(|row| row.entry_type == i32::from(kernel::meta_store::DT_MOUNT));
-        assert!(
-            !matches!(reply, Ok(Ok(_))) && !matches!(concurrent, Ok(Ok(_)))
-                && !published(&visible) && !published(&after_restart),
-            "target lacks quorum: first={reply:?}, second={concurrent:?}, parent={visible:?}, reopened={after_restart:?}"
-        );
+        let premature = matches!(reply, Ok(Ok(_))) || matches!(concurrent, Ok(Ok(_)))
+            || published(&visible) || published(&after_restart);
         let _peer = peer.start(binary, BOOT_ZONE, TIMEOUT).await;
-        await_local_marker(&mut client(&peer.endpoint(), &config).await, "two-voters").await;
+        let (_, _, mut live_target) = elected(&[&founder, &peer], &config).await;
+        let marker = live_target.get_metadata(KEY, ZONE, true).await.unwrap();
+        assert!(matches!(marker.result.unwrap().result.unwrap(),
+            raft_query_response::Result::GetMetadataResult(row)
+                if row.metadata.is_some_and(|metadata| metadata.content_id == "two-voters")));
+        // Once a caller has a successful receipt, check its protection before
+        // allowing a further mount attempt to change the target's references.
+        if matches!(concurrent, Ok(Ok(ref receipt)) if receipt.outcome == "MOUNTED") {
+            let retirement = tokio::time::timeout(TIMEOUT,
+                operator.zone_deprovision(ZONE, "protect-acknowledged-mount", ""),
+            ).await;
+            let still_mounted = published(&read_alias(&mut observer).await);
+            let disk_present = founder.data.join(ZONE).is_dir();
+            panic!("target without quorum acknowledged a mount: first={reply:?}, second={concurrent:?}, visible={}, reopened={}; after quorum recovery retirement={retirement:?}, parent_still_mounted={still_mounted}, founder_target_disk_present={disk_present}", published(&visible), published(&after_restart));
+        }
+        assert!(!premature, "target lacks quorum: first={reply:?}, second={concurrent:?}, parent={visible:?}, reopened={after_restart:?}");
         let confirmed = tokio::time::timeout(TIMEOUT, async {
             loop {
                 match operator
