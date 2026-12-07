@@ -14,7 +14,7 @@ A successful unmount removes that declaration and releases its reference. A time
 | --- | --- |
 | Parent Raft group | An immutable parent incarnation and the occupied namespace slot. A reservation records its selection and generation. Publication makes it visible. Unlink removes it from ordinary namespace lookup and retains a release obligation until the target confirms. |
 | Target Raft group | An immutable target incarnation, an open or retired lifecycle, the set of granted references, and the Raft index of its last reference revocation. |
-| Existing operation journal | Request identity and terminal receipts. Recovery of an interrupted operation must remain bound to its original generation even where the journal and parent belong to different groups. |
+| Operation lookup | A unique operation ID, its immutable request identity and the parent incarnation that owns its result. Today the operator uses the control zone for lookup. The owner-local runtime uses its private root. |
 
 A freshly committed reservation gets a generation unique to that parent history, for example its Raft log index within the parent incarnation. The target reference key is the parent incarnation and this generation. Its metadata identifies the parent and path for recovery. Reusing a path allocates a new generation. Opening a snapshot of the same committed history preserves these facts. Founding a replacement group allocates a new incarnation.
 
@@ -28,6 +28,14 @@ The target obtains its reference count from its grant set. A storage-engine card
 4. The parent publishes only if the reservation still has the acknowledged generation and selection. Publication and its namespace image commit together. For a bound file mount, use-time reads and mutations must also check the selected publication at the data-zone boundary.
 
 The internal grant authority owns the ordered observations. An ordinary client cannot supply an unchecked parent confirmation. The existing operator and owner-local permission boundaries apply to reservation, recovery and release.
+
+## Retrying the original operation
+
+The proposed parent transition compares the operation ID and request identity in the same apply transaction as the first reservation or unlink. It records which generation that operation selected. Another attempt with that ID resumes the original generation or returns its recorded result. The parent must consult this record even if a delayed executor arrives after the path has been reused. Identical selections with different operation IDs may share a declaration. Their operation results remain independently queryable.
+
+For a private root, lookup and execution can share the same group. For a separately hosted operator journal, its existing claim can locate the original parent before the first effect. The parent owns the generation and result. A lookup follows that immutable location, including after a zone name is reassigned. When the parent is unavailable, the status query can report unavailability. Permanent retirement needs to preserve promised historical receipts before deleting their source. One retained record per operation has a storage cost for as long as callers may replay old IDs.
+
+The existing journal records a request hash and a timestamp. A legacy pending unmount names a path without identifying the declaration it removed. A timeout or expired execution grace cannot establish whether the old effect committed. If recovery has no durable link to the original declaration, preserve the unresolved operation and surface recovery-required. Ordinary retry must leave a later declaration and its references intact. An upgrade also needs to reject an older executor that was already in flight before activation.
 
 ## Unmount and recovery
 
@@ -45,6 +53,6 @@ The current counter contains no parent or generation. A count of one can describ
 
 Migration requires a complete inventory of the participating parent histories or an explicit decision retiring histories that were lost. Reconcile legacy declarations and target references against that inventory before enabling automatic retirement. An unresolved legacy target stays protected. The existing version-zero metadata comparison cannot distinguish an absent slot from an unversioned existing directory or mount. Changing its apply semantics in place would give mixed Raft members different results for the same log.
 
-The bounded model in `scripts/tests/test_mount_reference_order.py` enumerates the interleavings of an initial grant or retry, one duplicated grant message, a delayed receipt, an unlink and release, optional target retirement and recreation, and reuse of the parent slot. It assumes committed single-group steps, authenticated executors and linearizable reads. Its controls remove each ordering check separately. Run it with `python3 -m unittest discover -s scripts/tests -p test_mount_reference_order.py`.
+The bounded model in `scripts/tests/test_mount_reference_order.py` enumerates the interleavings of an initial grant or retry, one duplicated grant message, a delayed receipt, an unlink and release, optional target retirement and recreation, and reuse of the parent slot. It assumes committed single-group steps, authenticated executors and linearizable reads. The second generation's grant is assumed successful. Request lookup, recovery of a legacy pending operation and liveness require separate tests. Its controls remove each ordering check separately. Run it with `python3 -m unittest discover -s scripts/tests -p test_mount_reference_order.py`.
 
 The implementation also needs real multi-node acceptance for competing parent proposals, loss of each reply, restart at each durable boundary, snapshots, membership changes, mixed releases, migration with an offline parent, and root-only installations. Measure provisioning under simultaneous grants and releases and ordinary metadata latency under that load. The product regression in #685 already exercises two independent roots whose same-path references must coexist. Its competing-alias regression remains a release gate.
