@@ -106,7 +106,7 @@ pub(crate) use node::{MemberRegistration, MembershipSnapshot};
 pub use node::{PreparedReplicaControl, ReplicaPreparationError};
 #[cfg(feature = "consensus")]
 pub(crate) use proposal::PROPOSAL_TIMEOUT_SECS;
-pub use state_machine::mount_references;
+pub use state_machine::{mount_parent, mount_references};
 #[cfg(feature = "consensus")]
 pub use storage::RaftStorage;
 #[cfg(all(feature = "grpc", has_protos))]

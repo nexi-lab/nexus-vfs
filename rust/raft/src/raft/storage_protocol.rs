@@ -12,6 +12,7 @@ pub(crate) enum StorageProtocol {
     SignedCrl,
     Files,
     MountReferences,
+    ParentMounts,
 }
 
 /// Reader floors that must be prepared on every full member joining a managed group.
@@ -21,6 +22,7 @@ pub(crate) enum StorageProtocol {
 pub(crate) enum MemberReader {
     Files = 2,
     MountReferences = 4,
+    ParentMounts = 8,
 }
 
 #[cfg(feature = "consensus")]
@@ -49,6 +51,7 @@ impl Command {
             | Self::ReserveNodeIdentity(_)
             | Self::ApplyReplicaIssuance(_)
             | Self::ActivateReplicaControl { .. } => Some(StorageProtocol::ReplicaControl),
+            Self::ParentMount(_) => Some(StorageProtocol::ParentMounts),
             Self::MountReference(_) => Some(StorageProtocol::MountReferences),
             Self::ApplyCrlControl(_) => Some(StorageProtocol::SignedCrl),
             Self::EnableFileFormat | Self::FileVersion(_) => Some(StorageProtocol::Files),

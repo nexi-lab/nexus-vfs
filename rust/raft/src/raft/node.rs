@@ -98,6 +98,8 @@ pub use storage_activation::{RaftMessageProtocol, StorageActivationView, Storage
 #[cfg(all(feature = "grpc", has_protos))]
 mod mount_references;
 #[cfg(all(feature = "grpc", has_protos))]
+mod parent_mount;
+#[cfg(all(feature = "grpc", has_protos))]
 mod replica_preparation;
 #[cfg(all(feature = "grpc", has_protos))]
 pub use replica_preparation::{PreparedReplicaControl, ReplicaPreparationError};
@@ -405,6 +407,9 @@ pub enum RaftMsg {
     },
     /// Durably prepare this driver's local reader before member qualification.
     PrepareReplicaControlReader {
+        tx: oneshot::Sender<Result<()>>,
+    },
+    PrepareParentMountReader {
         tx: oneshot::Sender<Result<()>>,
     },
     PrepareMountReferenceReader {
@@ -1528,6 +1533,10 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 self.supports_replica_binding().await?,
                 "replica binding protocol is not activated",
             ),
+            StorageProtocol::ParentMounts => (
+                self.config.membership_policy == super::MembershipPolicy::FixedLocal,
+                "parent mounts require qualified namespace membership",
+            ),
             StorageProtocol::MountReferences => (
                 self.config.membership_policy == super::MembershipPolicy::FixedLocal,
                 "mount references require qualified target membership",
@@ -2071,6 +2080,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx
             .try_send(match reader {
+                MemberReader::ParentMounts => RaftMsg::PrepareParentMountReader { tx },
                 MemberReader::Files => RaftMsg::PrepareFileReader { tx },
                 MemberReader::MountReferences => RaftMsg::PrepareMountReferenceReader { tx },
             })
@@ -2466,6 +2476,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             }
             RaftMsg::PrepareReplicaControlReader { tx } => {
                 let _ = tx.send(self.prepare_replica_control_reader());
+            }
+            RaftMsg::PrepareParentMountReader { tx } => {
+                let _ = tx.send(self.prepare_member_reader(MemberReader::ParentMounts));
             }
             RaftMsg::PrepareMountReferenceReader { tx } => {
                 let _ = tx.send(self.prepare_member_reader(MemberReader::MountReferences));

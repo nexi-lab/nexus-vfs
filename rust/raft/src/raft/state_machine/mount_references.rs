@@ -1,13 +1,13 @@
 //! Target-side mount grants and retirement share one committed transaction.
+use super::mount_rows::{failed, put, read, Rows};
 use super::{control_key, file_format, CommandResult, FullStateMachine, Result, Snapshot};
-use crate::raft::{RaftError, StateMachine};
-use redb::{ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use crate::raft::StateMachine;
+use redb::{ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(super) const NAMESPACE: &str = "zone-mount-references-v1";
 type Id = [u8; 16];
-type Rows<'a> = Table<'a, &'static [u8], &'static [u8]>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Effect {
@@ -44,7 +44,7 @@ pub enum Decision {
 }
 
 /// The source can settle only the matching head of its own transfer queue.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub operation: Operation,
     pub decision: Decision,
@@ -62,32 +62,12 @@ struct Cursor {
     decision: Decision,
 }
 
-fn failed(error: impl std::fmt::Display) -> RaftError {
-    RaftError::Storage(format!("mount references: {error}"))
-}
-
 fn key(name: &str) -> Vec<u8> {
     control_key(NAMESPACE, name)
 }
 
 fn cursor_key(parent: Id) -> Vec<u8> {
     key(&format!("cursor/{}", Uuid::from_bytes(parent).simple()))
-}
-
-fn read<T: DeserializeOwned>(
-    rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
-    key: &[u8],
-) -> Result<Option<T>> {
-    rows.get(key)
-        .map_err(failed)?
-        .map(|row| bincode::deserialize(row.value()).map_err(failed))
-        .transpose()
-}
-
-fn put<T: Serialize>(rows: &mut Rows<'_>, key: &[u8], value: &T) -> Result<()> {
-    rows.insert(key, bincode::serialize(value)?.as_slice())
-        .map_err(failed)?;
-    Ok(())
 }
 
 /// Inspect a stopped replica without starting a Raft group or creating a database.
@@ -190,7 +170,8 @@ impl FullStateMachine {
     }
 
     pub(super) fn restoring_older_mount_history(&self, index: u64) -> Result<bool> {
-        Ok(index < self.last_applied_index() && self.mount_lifecycle()?.is_some())
+        Ok(index < self.last_applied_index()
+            && (self.mount_lifecycle()?.is_some() || self.mount_parent_identity()?.is_some()))
     }
 
     pub(super) fn apply_mount_reference(

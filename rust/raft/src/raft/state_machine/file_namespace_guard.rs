@@ -5,7 +5,7 @@ use crate::raft::Result;
 use redb::{ReadableTable, TableDefinition};
 
 impl Command {
-    fn namespace_image_change(&self) -> Option<(&str, Option<&[u8]>)> {
+    pub(super) fn namespace_image_change(&self) -> Option<(&str, Option<&[u8]>)> {
         match self {
             Command::SetMetadata { key, value }
             | Command::CasSetMetadata { key, value, .. }

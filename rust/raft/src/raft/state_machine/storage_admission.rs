@@ -4,7 +4,7 @@ use super::{
     conditional_metadata::{self, storage_error},
     control_key, FullStateMachine, Result, Snapshot, OWNED_CONTROL_NAMESPACES,
 };
-use crate::raft::{MembershipPolicy, RaftError, StorageReaders};
+use crate::raft::{MembershipPolicy, RaftError, StateMachine, StorageReaders};
 use redb::ReadableTable;
 
 /// Minimum reader dialect. Declaration order is the monotonic format floor.
@@ -23,10 +23,45 @@ pub(super) enum StorageFormat {
 // Mount-reference decoding and the protected-record dialect are independent.
 const MOUNT_READER: &[u8] = b"mount-references-v1\0";
 
-fn reader_domains(bytes: Option<&[u8]>) -> (bool, Option<&[u8]>) {
-    match bytes.and_then(|value| value.strip_prefix(MOUNT_READER)) {
-        Some(rest) => (true, (!rest.is_empty()).then_some(rest)),
-        None => (false, bytes),
+const PARENT_READER: &[u8] = b"mount-parent-v1\0";
+
+#[derive(Default)]
+struct ReaderDomains<'a> {
+    parent: bool,
+    target: bool,
+    records: Option<&'a [u8]>,
+}
+
+impl<'a> ReaderDomains<'a> {
+    fn decode(bytes: Option<&'a [u8]>) -> Self {
+        let Some(bytes) = bytes else {
+            return Self::default();
+        };
+        let inner = bytes.strip_prefix(PARENT_READER);
+        let records = inner.unwrap_or(bytes);
+        let target_inner = records.strip_prefix(MOUNT_READER);
+        let records = target_inner.unwrap_or(records);
+        Self {
+            parent: inner.is_some(),
+            target: target_inner.is_some(),
+            records: if records.is_empty() && (inner.is_some() || target_inner.is_some()) {
+                None
+            } else {
+                Some(records)
+            },
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if self.parent {
+            bytes.extend_from_slice(PARENT_READER);
+        }
+        if self.target {
+            bytes.extend_from_slice(MOUNT_READER);
+        }
+        bytes.extend_from_slice(self.records.unwrap_or_default());
+        bytes
     }
 }
 
@@ -45,7 +80,7 @@ impl StorageFormat {
     }
 
     pub(super) fn decode(bytes: Option<&[u8]>) -> Result<Option<Self>> {
-        match reader_domains(bytes).1 {
+        match ReaderDomains::decode(bytes).records {
             None => Ok(None),
             Some(b"conditional-only-v1") => Ok(Some(Self::Conditional)),
             Some(b"guarded-records-v1") => Ok(Some(Self::GuardedRecords)),
@@ -101,7 +136,15 @@ fn validate_requirement(
     policy: MembershipPolicy,
     readers: StorageReaders,
 ) -> Result<()> {
-    if reader_domains(bytes).0
+    if ReaderDomains::decode(bytes).parent
+        && ((policy != MembershipPolicy::FixedLocal && !readers.parent_mounts)
+            || !cfg!(all(feature = "grpc", has_protos)))
+    {
+        return Err(RaftError::Config(
+            "parent mount storage requires a qualified namespace reader".into(),
+        ));
+    }
+    if ReaderDomains::decode(bytes).target
         && policy != MembershipPolicy::FixedLocal
         && !readers.mount_references
     {
@@ -119,6 +162,7 @@ fn validate_owned_namespaces(
     policy: MembershipPolicy,
     replica_active: bool,
     mount_active: bool,
+    parent_active: bool,
     mut contains: impl FnMut(&[u8], Option<&[u8]>) -> Result<bool>,
 ) -> Result<()> {
     if policy == MembershipPolicy::FixedLocal {
@@ -126,6 +170,9 @@ fn validate_owned_namespaces(
     }
     let marker = requirement_key();
     for namespace in OWNED_CONTROL_NAMESPACES {
+        if parent_active && *namespace == super::mount_parent::NAMESPACE {
+            continue;
+        }
         if mount_active && *namespace == super::mount_references::NAMESPACE {
             continue;
         }
@@ -134,7 +181,7 @@ fn validate_owned_namespaces(
         }
         // The reader marker shares a namespace with protected records. Only
         // that exact key is exempt; the format ordinal never grants a domain.
-        let except = ((replica_active || mount_active)
+        let except = ((replica_active || mount_active || parent_active)
             && *namespace == conditional_metadata::NAMESPACE)
             .then_some(marker.as_slice());
         if contains(&control_key(namespace, ""), except)? {
@@ -161,22 +208,28 @@ impl FullStateMachine {
         let current = table.get(key.as_slice()).map_err(storage_error)?;
         let bytes = current.as_ref().map(|value| value.value());
         let format = StorageFormat::decode(bytes)?;
-        let (mount_reader, _) = reader_domains(bytes);
-        drop(current);
         if format.is_none_or(|format| format < required) {
-            let wrapped;
-            let bytes = if mount_reader {
-                wrapped = [MOUNT_READER, required.bytes()].concat();
-                wrapped.as_slice()
-            } else {
-                required.bytes()
-            };
-            table.insert(key.as_slice(), bytes).map_err(storage_error)?;
+            let mut domains = ReaderDomains::decode(bytes);
+            domains.records = Some(required.bytes());
+            let updated = domains.encode();
+            drop(current);
+            table
+                .insert(key.as_slice(), updated.as_slice())
+                .map_err(storage_error)?;
         }
         Ok(())
     }
 
     pub(super) fn require_mount_reader(&self, txn: &redb::WriteTransaction) -> Result<()> {
+        self.require_namespace_reader(txn, false)
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn require_parent_reader(&self, txn: &redb::WriteTransaction) -> Result<()> {
+        self.require_namespace_reader(txn, true)
+    }
+
+    fn require_namespace_reader(&self, txn: &redb::WriteTransaction, parent: bool) -> Result<()> {
         let mut rows = txn
             .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
                 self.control_state.name(),
@@ -186,10 +239,17 @@ impl FullStateMachine {
         let current = rows.get(key.as_slice()).map_err(storage_error)?;
         let bytes = current.as_ref().map(|value| value.value());
         StorageFormat::decode(bytes)?;
-        if reader_domains(bytes).0 {
+        let mut domains = ReaderDomains::decode(bytes);
+        let selected = if parent {
+            &mut domains.parent
+        } else {
+            &mut domains.target
+        };
+        if *selected {
             return Ok(());
         }
-        let wrapped = [MOUNT_READER, bytes.unwrap_or_default()].concat();
+        *selected = true;
+        let wrapped = domains.encode();
         drop(current);
         rows.insert(key.as_slice(), wrapped.as_slice())
             .map_err(storage_error)?;
@@ -204,12 +264,19 @@ impl FullStateMachine {
         let active = self.read_replica_control_activation()?.is_some();
         let floor = self.control_state.get(&requirement_key())?;
         validate_requirement(floor.as_deref(), policy, readers)?;
-        let mount_active = reader_domains(floor.as_deref()).0;
+        let mount_active = ReaderDomains::decode(floor.as_deref()).target;
+        if ReaderDomains::decode(floor.as_deref()).parent != self.mount_parent_identity()?.is_some()
+        {
+            return Err(storage_error(
+                "parent namespace identity and reader requirement disagree",
+            ));
+        }
         self.validate_mount_storage(mount_active)?;
         validate_owned_namespaces(
             policy,
             active && readers.replica_control,
             mount_active,
+            ReaderDomains::decode(floor.as_deref()).parent,
             |prefix, except| {
                 // At most one excluded marker plus one record per namespace.
                 let mut found = false;
@@ -244,9 +311,28 @@ impl FullStateMachine {
         readers: StorageReaders,
     ) -> Result<()> {
         let marker = String::from_utf8(requirement_key()).map_err(storage_error)?;
+        let parent_key =
+            String::from_utf8(super::mount_parent::identity_key()).map_err(storage_error)?;
+        let incoming = snapshot
+            .control_state
+            .get(&parent_key)
+            .map(|v| bincode::deserialize::<super::mount_parent::Parent>(v))
+            .transpose()?;
+        let required =
+            ReaderDomains::decode(snapshot.control_state.get(&marker).map(Vec::as_slice)).parent;
+        if required != incoming.is_some()
+            || (snapshot.last_applied >= self.last_applied_index()
+                && self
+                    .mount_parent_identity()?
+                    .is_some_and(|parent| incoming.as_ref() != Some(&parent)))
+        {
+            return Err(storage_error(
+                "snapshot changes the committed mount parent identity",
+            ));
+        }
         self.validate_mount_snapshot(
             snapshot,
-            reader_domains(snapshot.control_state.get(&marker).map(Vec::as_slice)).0,
+            ReaderDomains::decode(snapshot.control_state.get(&marker).map(Vec::as_slice)).target,
         )?;
         let incoming = snapshot_activation(snapshot)?;
         if self
@@ -283,12 +369,13 @@ pub(super) fn validate_snapshot_reader(
     let active = snapshot_activation(snapshot)?.is_some();
     let key = String::from_utf8(requirement_key()).map_err(storage_error)?;
     let floor = snapshot.control_state.get(&key).map(Vec::as_slice);
-    let mount_active = reader_domains(floor).0;
+    let mount_active = ReaderDomains::decode(floor).target;
     validate_requirement(floor, policy, readers)?;
     validate_owned_namespaces(
         policy,
         active && readers.replica_control,
         mount_active,
+        ReaderDomains::decode(floor).parent,
         |prefix, except| {
             Ok(snapshot
                 .control_state

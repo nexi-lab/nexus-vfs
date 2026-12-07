@@ -29,6 +29,24 @@ fn decode_policy(value: Option<Vec<u8>>) -> Result<bool> {
     }
 }
 
+fn record_policy(
+    rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    path: &str,
+) -> Result<Option<Vec<u8>>> {
+    Ok(rows
+        .get(policy_key(path).as_slice())
+        .map_err(storage_error)?
+        .map(|v| v.value().to_vec()))
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+pub(super) fn protected_in_table(
+    rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    path: &str,
+) -> Result<bool> {
+    decode_policy(record_policy(rows, path)?)
+}
+
 impl FullStateMachine {
     pub(super) fn ordinary_metadata_refusal(
         &self,
@@ -111,11 +129,7 @@ impl FullStateMachine {
                 self.control_state.name(),
             ))
             .map_err(storage_error)?;
-        let value = table
-            .get(policy_key(path).as_slice())
-            .map_err(storage_error)?
-            .map(|v| v.value().to_vec());
-        Ok(value)
+        record_policy(&table, path)
     }
 
     pub(super) fn is_record_owner_in_txn(
