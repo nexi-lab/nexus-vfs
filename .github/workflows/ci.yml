@@ -94,9 +94,9 @@ jobs:
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         # Each journey starts multiple full Raft runtimes sized for the host.
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone --test file_publication --test three_voter_survives_founder_loss -- --test-threads=2
-      - name: "Managed mount grants and retirement through a cold surviving majority"
+      - name: "Managed mount grants across failover and public deprovision"
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade managed_mount_target_survives_leader_loss_and_cold_majority
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade managed_mount_target
       - name: "File format admission with a running rc.21 voter or learner"
         if: runner.os == 'Linux'
         env:
