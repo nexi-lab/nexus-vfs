@@ -1248,6 +1248,66 @@ mod tests {
     }
 
     #[test]
+    fn deprovision_preserves_a_zone_with_invalid_reference_evidence() {
+        use crate::zone_handle::Consistency;
+        use crate::zone_manager::I_LINKS_COUNT_KEY;
+        use kernel::kernel::vfs_proto::ZoneMutationHeader;
+
+        let (backend, _journal, _dir) = make_backend();
+        let zone = "accounted-target";
+        let handle = backend.zm.create_zone(zone).unwrap();
+        assert!(handle.wait_for_leader(Duration::from_secs(10)));
+        let deprovision = |id: &str| {
+            backend.zone_deprovision(&ZoneDeprovisionRequest {
+                zone_id: zone.into(),
+                mutation: Some(ZoneMutationHeader {
+                    operation_id: id.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            backend.zm.get_links_count_linearizable(zone).unwrap(),
+            Some(0)
+        );
+        for (id, value) in [
+            ("short-count", vec![1]),
+            ("negative-count", (-1_i64).to_be_bytes().to_vec()),
+        ] {
+            handle
+                .set_metadata(I_LINKS_COUNT_KEY, value.clone(), Consistency::Sc)
+                .unwrap();
+            let refused =
+                deprovision(id).expect_err("unreadable reference count must protect the target");
+            assert!(
+                matches!(refused, ZoneRuntimeError::Internal(_)),
+                "{refused:?}"
+            );
+            assert!(backend.zm.get_links_count(zone).is_err());
+            assert!(backend.zm.remove_local_replica(zone, false).is_err());
+            assert!(backend
+                .deletion_authority()
+                .unwrap()
+                .deletion_info_checked(zone)
+                .unwrap()
+                .is_none());
+            assert_eq!(handle.get_metadata(I_LINKS_COUNT_KEY).unwrap(), Some(value));
+        }
+        handle
+            .set_metadata(
+                I_LINKS_COUNT_KEY,
+                0_i64.to_be_bytes().to_vec(),
+                Consistency::Sc,
+            )
+            .unwrap();
+        assert_eq!(
+            deprovision("confirmed-empty").unwrap().outcome,
+            OUTCOME_DEPROVISIONED
+        );
+    }
+
+    #[test]
     fn takeover_requires_the_grace_age() {
         let now = 1_000_000;
         let rec = record_stamped(now - PENDING_TAKEOVER_GRACE_MS);
