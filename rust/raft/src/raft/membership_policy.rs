@@ -19,6 +19,25 @@ pub enum MembershipPolicy {
     FixedLocal,
 }
 
+/// Reader capabilities admitted on this replica for the current operation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StorageReaders {
+    pub replica_control: bool,
+    pub files: bool,
+    pub mount_references: bool,
+}
+
+impl StorageReaders {
+    #[cfg(feature = "consensus")]
+    pub(crate) fn for_member(replica_control: bool, mask: u8) -> Self {
+        Self {
+            replica_control,
+            files: super::MemberReader::Files.included(mask),
+            mount_references: super::MemberReader::MountReferences.included(mask),
+        }
+    }
+}
+
 #[cfg(feature = "consensus")]
 impl MembershipPolicy {
     pub(crate) fn require_managed(self) -> Result<()> {
@@ -33,22 +52,27 @@ impl MembershipPolicy {
     pub(crate) fn validate_entry_for_reader(
         self,
         entry: &Entry,
-        replica_reader: bool,
-        file_reader: bool,
+        readers: StorageReaders,
     ) -> Result<()> {
         if entry.get_entry_type() == EntryType::EntryNormal && !entry.data.is_empty() {
             let (_, command) = Command::from_log_data(&entry.data)?;
             let protocol = command.storage_protocol();
-            let qualified_replica = replica_reader
+            let qualified_replica = readers.replica_control
                 && protocol == Some(super::storage_protocol::StorageProtocol::ReplicaControl);
             if protocol == Some(super::storage_protocol::StorageProtocol::Files) {
-                return if self == Self::Managed && file_reader {
+                return if self == Self::Managed && readers.files {
                     super::state_machine::file_format::require_file_codec()
                 } else {
                     Err(RaftError::Config(
                         "file log requires prepared managed storage".into(),
                     ))
                 };
+            }
+            if protocol == Some(super::storage_protocol::StorageProtocol::MountReferences)
+                && self == Self::Managed
+                && readers.mount_references
+            {
+                return Ok(());
             }
             if self == Self::Managed && protocol.is_some() && !qualified_replica {
                 return Err(RaftError::Config(
@@ -101,7 +125,8 @@ impl MembershipPolicy {
             super::MemberReader::Files.included(prepared),
             state_machine.file_format_enabled()?,
         )?;
-        state_machine.validate_storage_reader(self, replica_reader)?;
+        state_machine
+            .validate_storage_reader(self, StorageReaders::for_member(replica_reader, prepared))?;
         if self == Self::Managed {
             let first = storage.first_index_impl()?;
             let last = storage.last_index_impl()?;
@@ -146,9 +171,9 @@ impl MembershipPolicy {
         local_id: Option<u64>,
     ) -> Result<()> {
         let replica_reader = storage.replica_control_reader_required()?;
-        let file_reader = storage.file_reader_required()?;
+        let readers = StorageReaders::for_member(replica_reader, storage.member_reader_mask()?);
         storage.visit_entries(next, last, |entry| {
-            self.validate_entry_for_reader(entry, replica_reader, file_reader)?;
+            self.validate_entry_for_reader(entry, readers)?;
             match entry.get_entry_type() {
                 EntryType::EntryNormal => {}
                 EntryType::EntryConfChange if local_id.is_some() => {

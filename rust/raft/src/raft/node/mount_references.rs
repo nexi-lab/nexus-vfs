@@ -1,0 +1,44 @@
+//! Native entry point for the physical target's committed mount ledger.
+use super::{
+    Command, CommandResult, RaftError, Result, StateMachine, StorageProtocol, StorageSubmission,
+    ZoneConsensus,
+};
+use crate::raft::{
+    mount_references::{Operation, Receipt},
+    MemberReader, MembershipPolicy,
+};
+
+impl<S: StateMachine + 'static> ZoneConsensus<S> {
+    /// Founding a managed target qualifies all its members. After founding, the
+    /// existing voters decide grants and retirement with the ordinary Raft quorum.
+    pub async fn commit_mount_reference(&self, operation: Operation) -> Result<Receipt> {
+        let configuration = if self.config.membership_policy == MembershipPolicy::Managed
+            && matches!(operation, Operation::Found { .. })
+            && !self.state_machine.read().await.mount_target_initialized()?
+        {
+            Some(
+                self.prepare_full_member_readers(MemberReader::MountReferences)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let result = self
+            .enqueue_storage(StorageSubmission {
+                command: Command::MountReference(operation),
+                protocol: StorageProtocol::MountReferences,
+                configuration,
+            })
+            .await?;
+        if let CommandResult::Value(bytes) = result {
+            let receipt: Receipt = bincode::deserialize(&bytes)
+                .map_err(|e| RaftError::ProposalOutcomeUnknown(e.to_string()))?;
+            if receipt.operation == operation {
+                return Ok(receipt);
+            }
+        }
+        Err(RaftError::ProposalOutcomeUnknown(
+            "unexpected mount-reference receipt".into(),
+        ))
+    }
+}

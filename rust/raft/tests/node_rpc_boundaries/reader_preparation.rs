@@ -126,7 +126,8 @@ async fn reader_preparation_refuses_agent_replica_and_plaintext_without_durable_
             let error = client
                 .prepare_storage_reader(nexus_raft::transport::proto::PrepareStorageReaderRequest {
                     zone_id: zone.into(),
-                    reader: nexus_raft::transport::proto::StorageReader::MountReferencesV1 as i32,
+                    reader: nexus_raft::transport::proto::StorageReader::ManagedMountTargetV1
+                        as i32,
                 })
                 .await
                 .unwrap_err();

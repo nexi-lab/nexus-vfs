@@ -71,7 +71,10 @@ pub(super) fn recover<S: StateMachine>(
         let records = state.recover_snapshot(
             &image,
             config.membership_policy,
-            storage.replica_control_reader_required()?,
+            crate::raft::StorageReaders::for_member(
+                storage.replica_control_reader_required()?,
+                storage.member_reader_mask()?,
+            ),
         )?;
         if config.is_witness && state.last_applied_index() < base {
             state.apply(base, &Command::Noop)?;
