@@ -38,6 +38,24 @@ fn initialize(root: &Path, data: &Path) -> Command {
     cmd
 }
 
+fn serve_mount(root: &Path, data: &Path, zone: &str, address: &str) -> common::Daemon {
+    let child = operator(root, data)
+        .env("RUST_LOG", "info")
+        .args([
+            "--bind-addr",
+            address,
+            "--advertise-addr",
+            address,
+            "--cluster-init",
+            zone,
+            "--cluster-init-mount",
+            &format!("/shared={zone}"),
+        ])
+        .spawn()
+        .unwrap();
+    common::Daemon::from_child(child)
+}
+
 async fn serve_fresh_zone(zone: &str) {
     const BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
     const FILE: &str = "/shared/report";
@@ -52,26 +70,9 @@ async fn serve_fresh_zone(zone: &str) {
         "{}",
         String::from_utf8_lossy(&init.stderr)
     );
-    let alias = format!("/shared={zone}");
     let port = common::free_port_pair();
     let address = format!("127.0.0.1:{port}");
-    let serve = || {
-        let child = operator(root.path(), &data)
-            .env("RUST_LOG", "info")
-            .args([
-                "--bind-addr",
-                &address,
-                "--advertise-addr",
-                &address,
-                "--cluster-init",
-                zone,
-                "--cluster-init-mount",
-                &alias,
-            ])
-            .spawn()
-            .unwrap();
-        common::Daemon::from_child(child)
-    };
+    let serve = || serve_mount(root.path(), &data, zone, &address);
     let mut founder = serve();
     founder.wait_ready(BUDGET).await.unwrap();
     drop(founder);
@@ -167,6 +168,76 @@ fn concurrent_initializers_install_one_complete_founder() {
         nexus_raft::distributed_coordinator::read_node_id(&data).unwrap(),
         Some(winner)
     );
+}
+
+#[tokio::test]
+async fn a_lost_install_receipt_can_be_reconciled_on_the_installed_node() {
+    use lib::transport_primitives::SharedTlsConfig;
+    use nexus_raft::transport::{ClientConfig, RaftApiClient, TlsConfig};
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("node");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let lost = initialize(root.path(), &data)
+        .stdout(writer)
+        .output()
+        .unwrap();
+    let diagnostic = String::from_utf8_lossy(&lost.stderr);
+    assert_eq!(lost.status.code(), Some(1), "{diagnostic}");
+    assert!(
+        diagnostic.contains("could not write its receipt"),
+        "{diagnostic}"
+    );
+    let node_id = nexus_raft::distributed_coordinator::read_node_id(&data)
+        .unwrap()
+        .unwrap();
+    let retry = initialize(root.path(), &data).output().unwrap();
+    assert!(!retry.status.success() && retry.stdout.is_empty());
+    let address = format!("127.0.0.1:{}", common::free_port_pair());
+    for _ in 0..2 {
+        let mut daemon = serve_mount(root.path(), &data, "library", &address);
+        daemon
+            .wait_ready(std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        let tls = nexus_raft::node_storage::host_directory(&data)
+            .unwrap()
+            .join("tls");
+        let config = ClientConfig {
+            tls: SharedTlsConfig::new(Some(TlsConfig {
+                cert_pem: std::fs::read(tls.join("node.pem")).unwrap(),
+                key_pem: std::fs::read(tls.join("node-key.pem")).unwrap(),
+                ca_pem: std::fs::read(tls.join("ca.pem")).unwrap(),
+            })),
+            ..Default::default()
+        };
+        let mut client = RaftApiClient::connect(&format!("https://{address}"), config)
+            .await
+            .unwrap()
+            .with_zone_id("library".into());
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let status = client.get_cluster_info().await.unwrap();
+                assert_eq!(status.node_id, node_id);
+                if status.is_leader {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("founder re-elected from its installed state");
+        let selected = client
+            .get_file_publication()
+            .await
+            .unwrap()
+            .expect("installed selection");
+        assert!(
+            diagnostic.contains(&format!("node {node_id}, publication {selected}")),
+            "{diagnostic}"
+        );
+    }
 }
 
 #[test]

@@ -1,4 +1,6 @@
 use super::{CommonArgs, Result};
+use anyhow::Context;
+use std::io::Write;
 
 pub(super) async fn run(common: &CommonArgs, zone: &str) -> Result<()> {
     let home = common
@@ -24,11 +26,17 @@ pub(super) async fn run(common: &CommonArgs, zone: &str) -> Result<()> {
     }
     let (node_id, publication) =
         nexus_raft::raft::prepare_file_founder(home, zone, common.root_path.as_deref()).await?;
-    println!(
+    writeln!(
+        std::io::stdout().lock(),
         "{}",
         serde_json::json!({
             "zone": zone, "node_id": node_id.to_string(), "publication": publication.to_string()
         })
-    );
-    Ok(())
+    )
+    .with_context(|| {
+        format!(
+            "installed zone '{zone}' at {} (node {node_id}, publication {publication}), but could not write its receipt",
+            home.display()
+        )
+    })
 }
