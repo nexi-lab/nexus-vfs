@@ -17,9 +17,10 @@
 //!   immediate retry replays its record instead of executing.
 //! * A PENDING record whose `updated_at_ms` is older than the takeover
 //!   grace (see the zone runtime, which owns the constant) may be TAKEN
-//!   OVER by a retryer with the same request hash — the crash-orphan
-//!   recovery path. The taker re-stamps `updated_at_ms` (`refresh`) so
-//!   ITS execution window is grace-protected too.
+//!   OVER by a retryer with the same request hash when its execution can
+//!   be repeated. A published deletion decision can complete its original
+//!   receipt. Unbound namespace and replica removals require reconciliation.
+//!   A membership executor re-stamps the pending record on takeover.
 //! * Two writers can therefore overlap only in the crash-recovery corner
 //!   (the original executor alive but stuck past the grace). The
 //!   transition's read-judge-write re-reads before its unconditional
@@ -41,11 +42,18 @@ use crate::control_state_store::ControlStateStore;
 use crate::raft::{FullStateMachine, ZoneConsensus};
 
 /// Record status — a one-way walk. `PENDING` means the executor is
-/// mid-flight OR died mid-flight (the caller retries with a new
-/// `operation_id`, or keeps polling `GetZoneOperation`).
+/// mid-flight or stopped before recording its outcome. Callers can query
+/// the original ID with `GetZoneOperation`.
 pub(crate) const STATUS_PENDING: &str = "PENDING";
 pub(crate) const STATUS_COMPLETED: &str = "COMPLETED";
 pub(crate) const STATUS_REJECTED: &str = "REJECTED";
+
+/// Target address and native operation ID selected by the original control journal claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountRetirement {
+    pub target: [u8; 16],
+    pub operation: [u8; 16],
+}
 
 /// One journal entry under `zone-ops/{operation_id}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +70,8 @@ pub struct JournalRecord {
     /// Human-readable refusal reason — present iff status == REJECTED.
     pub error: Option<String>,
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_retirement: Option<MountRetirement>,
 }
 
 impl JournalRecord {
@@ -119,7 +129,7 @@ impl ZoneOpJournal {
         kind: &str,
         zone_id: &str,
     ) -> Result<BeginOutcome, JournalError> {
-        let outcome = self.claim(operation_id, request_hash, kind, zone_id)?;
+        let outcome = self.claim(operation_id, request_hash, kind, zone_id, None)?;
         if let BeginOutcome::AlreadyInProgress(record) = &outcome {
             if !record.matches(operation_id, kind, zone_id, request_hash) {
                 return Err(JournalError::Conflict(format!(
@@ -138,6 +148,7 @@ impl ZoneOpJournal {
         request_hash: u64,
         kind: &str,
         zone_id: &str,
+        mount_retirement: Option<MountRetirement>,
     ) -> Result<BeginOutcome, JournalError> {
         let pending = JournalRecord {
             operation_id: operation_id.to_string(),
@@ -148,6 +159,7 @@ impl ZoneOpJournal {
             receipt: None,
             error: None,
             updated_at_ms: now_ms(),
+            mount_retirement,
         };
         let bytes = serde_json::to_vec(&pending)
             .map_err(|e| JournalError::Store(format!("journal encode: {e}")))?;

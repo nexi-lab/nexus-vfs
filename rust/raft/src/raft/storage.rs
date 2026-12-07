@@ -16,6 +16,7 @@ use crate::storage::{RedbStore, RedbTree};
 use super::{RaftError, Result};
 
 // Storage tree names
+const RAFT_DB_FILE: &str = "raft.redb";
 const TREE_ENTRIES: &str = "raft_entries";
 const TREE_STATE: &str = "raft_state";
 
@@ -92,7 +93,7 @@ impl RaftStorage {
     /// Appends `raft.redb` to the path so callers can pass a directory
     /// (sled used the path as a directory; redb uses it as a file).
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let store = RedbStore::open(path.as_ref().join("raft.redb"))?;
+        let store = RedbStore::open(path.as_ref().join(RAFT_DB_FILE))?;
         Self::new(store)
     }
 

@@ -23,7 +23,7 @@ use crate::raft::{
 use crate::transport::{
     NodeAddress, SharedPeerMap, TlsConfig, TransportError, ZoneTasks, ZonesStopped,
 };
-use crate::zone_deletion_registry::DeletionEpochSource;
+use crate::zone_deletion_registry::{DeletionEpochSource, ReplicaDeletion};
 use dashmap::DashMap;
 use lib::rt::block_on_via as bridge_block_on;
 use std::collections::HashMap;
@@ -52,6 +52,12 @@ fn now_ms() -> u64 {
 enum ZoneOp {
     Creating,
     Removing,
+}
+
+pub(crate) enum ReplicaRemoval {
+    Local,
+    LegacyGlobal,
+    Published(ReplicaDeletion),
 }
 
 const AUTO_JOIN_REMOVAL_SUPPRESSION: Duration = Duration::from_secs(60);
@@ -455,106 +461,90 @@ impl ZoneRaftRegistry {
             .deletion_epoch(zone_id)
     }
 
-    /// R12's single epoch comparison, the ONE implementation every guard
-    /// shares: does the recorded deletion outrank this replica's on-disk
-    /// `.creation-epoch`? True ⇒ this is (or must never become) a live
-    /// replica of a deprovisioned zone. Used by the materialize gate below,
-    /// the boot/D9 guards and the CLI guard (via the `ZoneManager` facade)
-    /// so the judgment can never drift between call sites. A zone
-    /// re-founded through the `--force` escape hatch carries a FRESH
-    /// creation epoch, which makes this false again — that ordering is the
-    /// recovery semantics, no un-delete API exists.
-    pub fn deletion_outranks_disk(&self, zone_id: &str) -> bool {
-        let Some(deletion_epoch) = self.deletion_epoch(zone_id) else {
-            return false;
-        };
-        let creation_epoch =
-            ZonePersistence::read_creation_epoch(&self.base_path, zone_id).unwrap_or(0);
-        deletion_epoch > creation_epoch
+    fn replica_deletion(&self, zone: &str) -> Option<ReplicaDeletion> {
+        self.deletion_epoch_source
+            .read()
+            .unwrap()
+            .clone()?
+            .replica_deletion(zone)
     }
 
-    /// R12 sweep: destroy every CATALOGUED zone dir whose replicated
-    /// deletion epoch is newer than its local creation epoch.
-    ///
-    /// `index_persisted_zones` runs inside `open_zone_manager`, BEFORE the
-    /// control zone (the epoch home) is reachable — so the per-zone check
-    /// there can only fire for a source wired mid-boot. Boot calls this
-    /// sweep once the deletion source IS wired, closing the window for a
-    /// stale replica that re-indexed before the source existed. The daemon
-    /// ALSO runs it on a periodic timer: the boot-time sweep only sees the
-    /// local control-zone replica, so a node whose replica was behind at
-    /// boot needs the runtime pass to self-heal once it catches up.
-    ///
-    /// A RESIDENT (materialized) deleted zone — possible when the boot
-    /// resume path ran while the local deletion record was not yet visible
-    /// — is torn down through the regular `remove_zone` path (concurrency
-    /// guard, transport shutdown, Windows handle release, then destroy),
-    /// NEVER a bare `remove_dir_all` over a live runtime. Cold
-    /// (unmaterialized) dirs are cleaned directly.
+    pub(crate) fn deletion_matches(
+        &self,
+        zone: &str,
+        decision: ReplicaDeletion,
+    ) -> Result<bool, TransportError> {
+        match decision {
+            ReplicaDeletion::CreatedBefore(epoch) => {
+                if epoch <= ZonePersistence::read_creation_epoch(&self.base_path, zone).unwrap_or(0)
+                {
+                    return Ok(false);
+                }
+                self.requires_mount_retirement(zone)
+                    .map(|prepared| !prepared)
+            }
+            ReplicaDeletion::MountTarget(target) => {
+                let local = if let Some(entry) = self.zones.get(zone) {
+                    entry.node.local_mount_target()
+                } else {
+                    let group = ZonePersistence::open(&self.base_path, zone)
+                        .map_err(|error| TransportError::Connection(error.to_string()))?;
+                    super::mount_references::cold_target(&group.sm_path())
+                }
+                .map_err(|error| TransportError::Connection(error.to_string()))?;
+                local.map(|id| id == target).ok_or_else(|| {
+                    TransportError::Connection(format!(
+                        "replica '{zone}' has no confirmed mount target incarnation"
+                    ))
+                })
+            }
+        }
+    }
+
+    pub(crate) fn requires_mount_retirement(&self, zone: &str) -> Result<bool, TransportError> {
+        if let Some(entry) = self.zones.get(zone) {
+            return Ok(entry.node.mount_reference_reader_prepared());
+        }
+        let replica = ZonePersistence::open(&self.base_path, zone)
+            .map_err(|error| TransportError::Connection(error.to_string()))?;
+        RaftStorage::cold_mount_reader_required(&replica.raft_path())
+            .map_err(|error| TransportError::Connection(error.to_string()))
+    }
+
+    pub(crate) fn check_legacy_global_removal(&self, zone: &str) -> Result<(), TransportError> {
+        if self.requires_mount_retirement(zone)? {
+            return Err(TransportError::Connection(format!(
+                "zone '{zone}' requires a physical mount retirement decision"
+            )));
+        }
+        Ok(())
+    }
+
+    /// A replica with unresolved identity must do no work under a published deletion.
+    pub fn deletion_outranks_disk(&self, zone_id: &str) -> bool {
+        self.replica_deletion(zone_id)
+            .is_some_and(|decision| self.deletion_matches(zone_id, decision).unwrap_or(true))
+    }
+
+    /// Sweep catalogued replicas under the same per-zone ownership as setup and removal.
     pub fn purge_deleted_zones(&self, rt: &tokio::runtime::Handle) {
-        let Some(source) = self.deletion_epoch_source.read().unwrap().clone() else {
-            return;
-        };
-        for zone_id in self.hosted.iter().map(|z| z.clone()).collect::<Vec<_>>() {
-            let Some(deletion_epoch) = source.deletion_epoch(&zone_id) else {
+        let hosted: Vec<_> = self
+            .hosted
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        for zone in hosted {
+            let Some(decision) = self.replica_deletion(&zone) else {
                 continue;
             };
-            let creation_epoch =
-                ZonePersistence::read_creation_epoch(&self.base_path, &zone_id).unwrap_or(0);
-            if deletion_epoch <= creation_epoch {
+            if matches!(self.deletion_matches(&zone, decision), Ok(false)) {
                 continue;
             }
-            tracing::error!(
-                zone = %zone_id,
-                deletion_epoch,
-                creation_epoch,
-                "catalogued zone predates a recorded deletion — destroying the stale \
-                 replica instead of resurrecting the deleted zone",
-            );
-            if self.zones.contains_key(&zone_id) {
-                // Live runtime: regular teardown. `remove_zone` also drops
-                // the catalog entry and writes the epoch-bearing tombstone.
-                match bridge_block_on(rt, self.remove_zone(&zone_id)) {
-                    Ok(()) => tracing::info!(
-                        zone = %zone_id,
-                        "Tore down resident replica of deleted zone"
-                    ),
-                    Err(e) => tracing::warn!(
-                        zone = %zone_id,
-                        error = %e,
-                        "Failed to tear down resident replica of deleted zone; retrying \
-                         on the next sweep",
-                    ),
-                }
-                continue;
-            }
-            // A concurrent setup_zone owns this zone's dir right now — it
-            // holds the `creating` guard for the milliseconds of its setup
-            // window (the live branch above is safe: remove_zone itself
-            // serializes on the same guard). Removing the dir from under a
-            // setup in progress would silently destroy a zone being brought
-            // up; skip and let the next sweep re-evaluate. Read-only check
-            // on purpose — the sweep never inserts into `creating`, and the
-            // check-then-act window is closed by the next sweep.
-            if self.creating.contains_key(&zone_id) {
-                tracing::warn!(
-                    zone = %zone_id,
-                    "skipping purge of deleted zone: a concurrent setup/remove owns it this \
-                     instant; the next sweep re-evaluates"
-                );
-                continue;
-            }
-            match ZonePersistence::cleanup_tombstoned(&self.base_path, &zone_id) {
-                Ok(()) => {
-                    self.hosted.remove(&zone_id);
-                    tracing::info!(zone = %zone_id, "Destroyed stale replica of deleted zone");
-                }
-                Err(e) => tracing::warn!(
-                    zone = %zone_id,
-                    error = %e,
-                    "Failed to destroy stale replica of deleted zone; it stays catalogued \
-                     this boot (remove the dir manually if this recurs)",
-                ),
+            if let Err(error) = bridge_block_on(
+                rt,
+                self.remove_zone_for(&zone, ReplicaRemoval::Published(decision)),
+            ) {
+                tracing::warn!(%zone, %error, "replica deletion pending");
             }
         }
     }
@@ -817,9 +807,8 @@ impl ZoneRaftRegistry {
     /// Is `zone_id` present + resumable on disk? Finishes an interrupted
     /// removal (tombstone) rather than resurrecting a zombie zone that would
     /// send raft messages to peers who — correctly — return NotFound.
-    /// R12: a zone the replicated registry says is DELETED (epoch greater
-    /// than this dir's creation epoch) is a stale replica that missed the
-    /// deprovision fan-out — destroy it, never materialize it.
+    /// Keep cataloguing and physical retirement separate. The deletion sweep
+    /// serializes removal with creation and checks the selected replica.
     fn index_persisted_zone_if_present(&self, zone_id: &str) -> bool {
         if ZonePersistence::has_tombstone(&self.base_path, zone_id) {
             match ZonePersistence::cleanup_tombstoned(&self.base_path, zone_id) {
@@ -833,38 +822,6 @@ impl ZoneRaftRegistry {
                 ),
             }
             return false;
-        }
-        // Replicated deletion check (the anti-resurrection ladder's step 2):
-        // no LOCAL tombstone, but the control zone recorded a deletion
-        // NEWER than this dir's creation. Store unreachable / not wired ⇒
-        // `None` ⇒ unchanged pre-R12 behavior (step 3 of the ladder).
-        if let Some(source) = self.deletion_epoch_source.read().unwrap().clone() {
-            if let Some(deletion_epoch) = source.deletion_epoch(zone_id) {
-                let creation_epoch =
-                    ZonePersistence::read_creation_epoch(&self.base_path, zone_id).unwrap_or(0);
-                if deletion_epoch > creation_epoch {
-                    tracing::error!(
-                        zone = %zone_id,
-                        deletion_epoch,
-                        creation_epoch,
-                        "persisted zone dir predates a recorded deletion — destroying the \
-                         stale replica instead of resurrecting the deleted zone",
-                    );
-                    match ZonePersistence::cleanup_tombstoned(&self.base_path, zone_id) {
-                        Ok(()) => tracing::info!(
-                            zone = %zone_id,
-                            "Destroyed stale replica of deleted zone at startup"
-                        ),
-                        Err(e) => tracing::warn!(
-                            zone = %zone_id,
-                            error = %e,
-                            "Failed to destroy stale replica of deleted zone; it stays \
-                             un-indexed (not materialized) this boot",
-                        ),
-                    }
-                    return false;
-                }
-            }
         }
         // If `{zone}/raft/` doesn't exist, this isn't a persisted zone — skip.
         // Matches `RaftStorage::open`, which is what creates that subdir.
@@ -890,6 +847,9 @@ impl ZoneRaftRegistry {
                 continue;
             }
             self.hosted.insert(zone_id.clone());
+            if self.deletion_outranks_disk(zone_id) {
+                continue;
+            }
             self.open_persisted_zone(zone_id, runtime_handle)?;
             count += 1;
         }
@@ -1332,6 +1292,15 @@ impl ZoneRaftRegistry {
     /// 5. `persistence.destroy()` — the `rmdir -r`.
     #[allow(clippy::result_large_err)]
     pub async fn remove_zone(&self, zone_id: &str) -> Result<(), TransportError> {
+        self.remove_zone_for(zone_id, ReplicaRemoval::LegacyGlobal)
+            .await
+    }
+
+    pub(crate) async fn remove_zone_for(
+        &self,
+        zone_id: &str,
+        removal: ReplicaRemoval,
+    ) -> Result<(), TransportError> {
         // R12 bottom-layer guard: the reserved zones are the substrate the
         // deletion itself rides on (the control store lives IN the control
         // zone) — destroying them is never a valid zone operation.
@@ -1369,6 +1338,21 @@ impl ZoneRaftRegistry {
             creating: &self.creating,
             zone_id: zone_id.to_string(),
         };
+
+        if matches!(removal, ReplicaRemoval::LegacyGlobal) {
+            self.check_legacy_global_removal(zone_id)?;
+        }
+        if let ReplicaRemoval::Published(decision) = removal {
+            if !self.deletion_matches(zone_id, decision)? {
+                return Ok(());
+            }
+            if !self.zones.contains_key(zone_id) {
+                ZonePersistence::cleanup_tombstoned(&self.base_path, zone_id)
+                    .map_err(|error| TransportError::Connection(error.to_string()))?;
+                self.hosted.remove(zone_id);
+                return Ok(());
+            }
+        }
 
         let (entry, removal_lifetime) = {
             let mut completions = self.shutdown_tasks.write().unwrap();
@@ -1724,6 +1708,41 @@ mod tests {
             !reg.deletion_outranks_disk("victim"),
             "deletion older than the replica's creation: a pre-deletion copy is not stale"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepared_replica_without_applied_target_survives_legacy_deletion() {
+        let tmp = TempDir::new().unwrap();
+        let reg = ZoneRaftRegistry::new(tmp.path().into(), 1);
+        let rt = tokio::runtime::Handle::current();
+        reg.create_zone("prepared", &rt).unwrap();
+        reg.shutdown().released().await;
+        drop(reg);
+        let group = ZonePersistence::open(tmp.path(), "prepared").unwrap();
+        RaftStorage::open(group.raft_path())
+            .unwrap()
+            .prepare_mount_reference_reader()
+            .unwrap();
+
+        let reopened = ZoneRaftRegistry::new(tmp.path().into(), 1);
+        reopened.set_deletion_epoch_source(Arc::new(StubEpochSource(Some(u64::MAX))));
+        assert_eq!(reopened.index_persisted_zones().unwrap(), 1);
+        reopened.purge_deleted_zones(&rt);
+        assert!(group.zone_path().is_dir());
+        assert!(reopened.resident_zones().is_empty());
+        reopened.open_persisted_zone("prepared", &rt).unwrap();
+        let refused = reopened.remove_zone("prepared").await.unwrap_err();
+        assert!(
+            refused.to_string().contains("physical mount retirement"),
+            "{refused}"
+        );
+        reopened.purge_deleted_zones(&rt);
+        assert!(reopened.hosts("prepared"));
+        reopened
+            .remove_zone_for("prepared", ReplicaRemoval::Local)
+            .await
+            .unwrap();
+        assert!(!group.zone_path().exists());
     }
 
     #[tokio::test]
