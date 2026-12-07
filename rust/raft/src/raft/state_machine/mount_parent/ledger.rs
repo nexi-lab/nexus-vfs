@@ -36,10 +36,13 @@ struct Generation {
 }
 
 impl Generation {
-    fn matches(&self, intent: &Intent, action: Action) -> bool {
+    fn matches(&self, id: u64, intent: &Intent, action: Action) -> bool {
         match (intent, action) {
             (Intent::Mount { path, selection }, Action::Mount) => {
                 self.path == *path && self.selection == *selection
+            }
+            (Intent::UnmountAt { path, generation }, Action::Unmount) => {
+                self.path == *path && *generation == Some(id)
             }
             (Intent::Unmount { path }, Action::Unmount) => self.path == *path,
             _ => false,
@@ -70,6 +73,14 @@ fn key(name: &str) -> Vec<u8> {
 fn generation_key(index: u64) -> Vec<u8> {
     key(&format!("generation/{index:016x}"))
 }
+fn count_key(generation: u64, action: Action) -> Vec<u8> {
+    let prefix = match action {
+        Action::Mount => "granted",
+        Action::Unmount => "released",
+    };
+    key(&format!("{prefix}/{generation:016x}"))
+}
+
 fn queue_prefix(target: Id) -> String {
     format!("queue/{}/", uuid::Uuid::from_bytes(target).simple())
 }
@@ -131,7 +142,72 @@ fn head(
         .transpose()
 }
 
+fn require_parent(
+    rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    parent: Id,
+) -> Result<()> {
+    if read::<Parent>(rows, &identity_key())?.is_some_and(|p| p.id == parent) {
+        Ok(())
+    } else {
+        Err(crate::raft::RaftError::InvalidState(
+            "original mount parent is unavailable".into(),
+        ))
+    }
+}
+
 impl FullStateMachine {
+    pub(crate) fn mount_generation_at(&self, parent: Id, path: &str) -> Result<Option<u64>> {
+        let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
+        let rows = txn
+            .open_table(TableDefinition::new(self.control_state.name()))
+            .map_err(failed)?;
+        require_parent(&rows, parent)?;
+        read(&rows, &slot_key(path))
+    }
+
+    pub(crate) fn recorded_mount(
+        &self,
+        parent: Id,
+        id: &str,
+        intent: &Intent,
+    ) -> Result<Option<RecordedMount>> {
+        let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
+        let rows = txn
+            .open_table(TableDefinition::new(self.control_state.name()))
+            .map_err(failed)?;
+        require_parent(&rows, parent)?;
+        match read::<Binding>(&rows, &key(&format!("request/{id}")))? {
+            Some(Binding::Accepted {
+                generation: id,
+                action,
+            }) => {
+                let fact = generation(&rows, id)?;
+                Ok(Some(RecordedMount {
+                    status: if fact.matches(id, intent, action) {
+                        fact.outcome(id, action).status
+                    } else {
+                        Status::RequestConflict
+                    },
+                    selection: Some(fact.selection),
+                    links: read(&rows, &count_key(id, action))?,
+                }))
+            }
+            Some(Binding::Refused {
+                status,
+                intent: original,
+            }) => Ok(Some(RecordedMount {
+                status: if original == *intent {
+                    status
+                } else {
+                    Status::RequestConflict
+                },
+                selection: None,
+                links: None,
+            })),
+            None => Ok(None),
+        }
+    }
+
     pub(crate) fn pending_mount_transfer(
         &self,
         target: Id,
@@ -192,13 +268,32 @@ impl FullStateMachine {
                 let Some(owner) = existing.filter(|p| p.id == *parent) else {
                     return Ok(Outcome::new(Status::WrongParent));
                 };
+                if matches!(intent, Intent::UnmountAt { .. }) && !Self::reports_mounts_in(&rows)? {
+                    return Ok(Outcome::new(Status::Invalid));
+                }
                 self.accept_mount(txn, &mut rows, &owner, index, operation_id, intent)
             }
-            Operation::Settle(receipt) => {
+            Operation::EnableReceipts { parent } => {
+                if existing.is_none_or(|owner| owner.id != *parent) {
+                    return Ok(Outcome::new(Status::WrongParent));
+                }
+                drop(rows);
+                self.require_mount_receipts(txn)?;
+                Ok(Outcome::new(Status::Founded))
+            }
+            Operation::Settle(receipt) | Operation::SettleObserved { receipt, .. } => {
                 let Some(owner) = existing else {
                     return Ok(Outcome::new(Status::WrongParent));
                 };
-                self.settle_mount(txn, &mut rows, &owner, receipt)
+                let reported = Self::reports_mounts_in(&rows)?;
+                let links = match op {
+                    Operation::SettleObserved { links, .. } if reported && *links >= 0 => {
+                        Some(*links)
+                    }
+                    Operation::Settle(_) if !reported => None,
+                    _ => return Ok(Outcome::new(Status::Invalid)),
+                };
+                self.settle_mount(txn, &mut rows, &owner, receipt, links)
             }
         }
     }
@@ -235,7 +330,7 @@ impl FullStateMachine {
                     action,
                 } => {
                     let fact = generation(rows, id)?;
-                    if fact.matches(intent, action) {
+                    if fact.matches(id, intent, action) {
                         fact.outcome(id, action)
                     } else {
                         Outcome::new(Status::RequestConflict)
@@ -251,6 +346,9 @@ impl FullStateMachine {
         let slot = slot_key(path);
         let occupied = read::<u64>(rows, &slot)?;
         let bound = match (intent, occupied) {
+            (Intent::UnmountAt { generation, .. }, actual) if *generation != actual => {
+                Err(Status::Occupied)
+            }
             (Intent::Mount { selection, .. }, None)
                 if !super::super::protected_metadata::protected_in_table(rows, path)?
                     && self.mount_slot_available(txn, path)?
@@ -295,7 +393,7 @@ impl FullStateMachine {
                     Err(Status::Occupied)
                 }
             }
-            (Intent::Unmount { .. }, Some(id)) => {
+            (Intent::Unmount { .. } | Intent::UnmountAt { .. }, Some(id)) => {
                 let mut fact = generation(rows, id)?;
                 if fact.grant != Some(Decision::Accepted) {
                     Err(Status::Occupied)
@@ -329,7 +427,7 @@ impl FullStateMachine {
                 }
             }
             (Intent::Mount { .. }, None) => Err(Status::Occupied),
-            (Intent::Unmount { .. }, None) => Err(Status::Missing),
+            (Intent::Unmount { .. } | Intent::UnmountAt { .. }, None) => Err(Status::Missing),
         };
         match bound {
             Ok((id, action, fact, row)) => {
@@ -365,6 +463,7 @@ impl FullStateMachine {
         rows: &mut Rows<'_>,
         owner: &Parent,
         receipt: &Receipt,
+        links: Option<i64>,
     ) -> Result<Outcome> {
         let TargetOp::Transfer { target, change } = receipt.operation else {
             return Ok(Outcome::new(Status::UnmatchedReceipt));
@@ -382,6 +481,9 @@ impl FullStateMachine {
         let mut row = None;
         let action = match (change.effect, receipt.decision) {
             (Effect::Grant { .. }, Decision::Accepted) => {
+                if links == Some(0) {
+                    return Ok(Outcome::new(Status::Invalid));
+                }
                 if !self.mount_slot_available(txn, &fact.path)? {
                     return Ok(Outcome::new(Status::Occupied));
                 }
@@ -408,6 +510,9 @@ impl FullStateMachine {
             }
             _ => return Ok(Outcome::new(Status::UnmatchedReceipt)),
         };
+        if let Some(links) = links {
+            put(rows, &count_key(change.generation, action), &links)?;
+        }
         put(rows, &generation_key(change.generation), &fact)?;
         rows.remove(queue_key(target, change.sequence).as_slice())
             .map_err(failed)?;

@@ -23,10 +23,12 @@ pub(super) enum StorageFormat {
 // Mount-reference decoding and the protected-record dialect are independent.
 const MOUNT_READER: &[u8] = b"mount-references-v1\0";
 
+const RECEIPT_READER: &[u8] = b"mount-receipts-v1\0";
 const PARENT_READER: &[u8] = b"mount-parent-v1\0";
 
 #[derive(Default)]
 struct ReaderDomains<'a> {
+    reported: bool,
     parent: bool,
     target: bool,
     records: Option<&'a [u8]>,
@@ -37,11 +39,14 @@ impl<'a> ReaderDomains<'a> {
         let Some(bytes) = bytes else {
             return Self::default();
         };
+        let reports = bytes.strip_prefix(RECEIPT_READER);
+        let bytes = reports.unwrap_or(bytes);
         let inner = bytes.strip_prefix(PARENT_READER);
         let records = inner.unwrap_or(bytes);
         let target_inner = records.strip_prefix(MOUNT_READER);
         let records = target_inner.unwrap_or(records);
         Self {
+            reported: reports.is_some(),
             parent: inner.is_some(),
             target: target_inner.is_some(),
             records: if records.is_empty() && (inner.is_some() || target_inner.is_some()) {
@@ -54,6 +59,9 @@ impl<'a> ReaderDomains<'a> {
 
     fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
+        if self.reported {
+            bytes.extend_from_slice(RECEIPT_READER);
+        }
         if self.parent {
             bytes.extend_from_slice(PARENT_READER);
         }
@@ -136,7 +144,15 @@ fn validate_requirement(
     policy: MembershipPolicy,
     readers: StorageReaders,
 ) -> Result<()> {
-    if ReaderDomains::decode(bytes).parent
+    let domains = ReaderDomains::decode(bytes);
+    if domains.reported
+        && (!domains.parent || (policy != MembershipPolicy::FixedLocal && !readers.mount_receipts))
+    {
+        return Err(RaftError::Config(
+            "mount receipt storage requires a qualified parent reader".into(),
+        ));
+    }
+    if domains.parent
         && ((policy != MembershipPolicy::FixedLocal && !readers.parent_mounts)
             || !cfg!(all(feature = "grpc", has_protos)))
     {
@@ -144,10 +160,7 @@ fn validate_requirement(
             "parent mount storage requires a qualified namespace reader".into(),
         ));
     }
-    if ReaderDomains::decode(bytes).target
-        && policy != MembershipPolicy::FixedLocal
-        && !readers.mount_references
-    {
+    if domains.target && policy != MembershipPolicy::FixedLocal && !readers.mount_references {
         return Err(RaftError::Config(
             "mount-reference storage requires qualified target membership".into(),
         ));
@@ -221,15 +234,38 @@ impl FullStateMachine {
     }
 
     pub(super) fn require_mount_reader(&self, txn: &redb::WriteTransaction) -> Result<()> {
-        self.require_namespace_reader(txn, false)
+        self.require_namespace_reader(txn, |d| &mut d.target)
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
     pub(super) fn require_parent_reader(&self, txn: &redb::WriteTransaction) -> Result<()> {
-        self.require_namespace_reader(txn, true)
+        self.require_namespace_reader(txn, |d| &mut d.parent)
     }
 
-    fn require_namespace_reader(&self, txn: &redb::WriteTransaction, parent: bool) -> Result<()> {
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn require_mount_receipts(&self, txn: &redb::WriteTransaction) -> Result<()> {
+        self.require_namespace_reader(txn, |d| &mut d.reported)
+    }
+
+    pub(crate) fn reports_mounts(&self) -> Result<bool> {
+        Ok(ReaderDomains::decode(self.control_state.get(&requirement_key())?.as_deref()).reported)
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn reports_mounts_in(
+        rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    ) -> Result<bool> {
+        let marker = rows
+            .get(requirement_key().as_slice())
+            .map_err(storage_error)?;
+        Ok(ReaderDomains::decode(marker.as_ref().map(|v| v.value())).reported)
+    }
+
+    fn require_namespace_reader(
+        &self,
+        txn: &redb::WriteTransaction,
+        select: impl for<'a, 'b> FnOnce(&'a mut ReaderDomains<'b>) -> &'a mut bool,
+    ) -> Result<()> {
         let mut rows = txn
             .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
                 self.control_state.name(),
@@ -240,11 +276,7 @@ impl FullStateMachine {
         let bytes = current.as_ref().map(|value| value.value());
         StorageFormat::decode(bytes)?;
         let mut domains = ReaderDomains::decode(bytes);
-        let selected = if parent {
-            &mut domains.parent
-        } else {
-            &mut domains.target
-        };
+        let selected = select(&mut domains);
         if *selected {
             return Ok(());
         }
@@ -318,22 +350,20 @@ impl FullStateMachine {
             .get(&parent_key)
             .map(|v| bincode::deserialize::<super::mount_parent::Parent>(v))
             .transpose()?;
-        let required =
-            ReaderDomains::decode(snapshot.control_state.get(&marker).map(Vec::as_slice)).parent;
-        if required != incoming.is_some()
+        let domains = ReaderDomains::decode(snapshot.control_state.get(&marker).map(Vec::as_slice));
+        if domains.parent != incoming.is_some()
+            || domains.reported && !domains.parent
             || (snapshot.last_applied >= self.last_applied_index()
-                && self
+                && (self
                     .mount_parent_identity()?
-                    .is_some_and(|parent| incoming.as_ref() != Some(&parent)))
+                    .is_some_and(|parent| incoming.as_ref() != Some(&parent))
+                    || self.reports_mounts()? && !domains.reported))
         {
             return Err(storage_error(
-                "snapshot changes the committed mount parent identity",
+                "snapshot changes the committed mount parent identity or receipt format",
             ));
         }
-        self.validate_mount_snapshot(
-            snapshot,
-            ReaderDomains::decode(snapshot.control_state.get(&marker).map(Vec::as_slice)).target,
-        )?;
+        self.validate_mount_snapshot(snapshot, domains.target)?;
         let incoming = snapshot_activation(snapshot)?;
         if self
             .read_replica_control_activation()?

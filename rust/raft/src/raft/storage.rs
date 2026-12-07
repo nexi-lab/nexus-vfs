@@ -681,6 +681,33 @@ mod tests {
     }
 
     #[test]
+    fn only_a_fresh_founder_can_stage_a_mount_identity_before_election() {
+        use crate::raft::{mount_references::Operation, Command};
+        let (store, directory) = create_test_storage();
+        let original = [13; 16];
+        store.bootstrap_empty_store(41, Some(original)).unwrap();
+        drop(store);
+
+        let store = RaftStorage::open(directory.path()).unwrap();
+        store.bootstrap_empty_store(42, Some([27; 16])).unwrap();
+        let state = store.initial_state().unwrap();
+        assert_eq!(state.hard_state.commit, 1);
+        assert_eq!(state.conf_state.voters, vec![41]);
+        assert_eq!(store.last_index().unwrap(), 2);
+        assert!(store.mount_reference_reader_required().unwrap());
+        let entry = store.get_entry(2).unwrap().unwrap();
+        assert_eq!((entry.term, entry.index), (1, 2));
+        assert!(matches!(Command::from_log_data(&entry.data).unwrap().1,
+            Command::MountReference(Operation::Found { target }) if target == original));
+
+        let (legacy, _directory) = create_test_storage();
+        legacy.bootstrap_empty_store(41, None).unwrap();
+        legacy.bootstrap_empty_store(41, Some(original)).unwrap();
+        assert_eq!(legacy.last_index().unwrap(), 1);
+        assert!(!legacy.mount_reference_reader_required().unwrap());
+    }
+
+    #[test]
     fn test_initial_state() {
         let (storage, _dir) = create_test_storage();
 

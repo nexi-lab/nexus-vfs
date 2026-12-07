@@ -370,3 +370,119 @@ fn snapshot_and_reader_admission_preserve_the_original_parent_and_independent_ta
         .iter()
         .any(|cmd| matches!(cmd, Command::SetMetadata {key, ..} if key == "/second")));
 }
+
+#[test]
+fn public_receipts_follow_the_original_generation_across_release_and_snapshot() {
+    use crate::raft::state_machine::Snapshot;
+    use crate::raft::{MembershipPolicy, StorageReaders};
+
+    let store = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&store).unwrap();
+    apply(&mut sm, Operation::Found(owner()));
+    let mut earlier = Snapshot::decode(&sm.snapshot().unwrap()).unwrap();
+    let first = mount("/books");
+    let id = apply(&mut sm, accept("publish", first.clone()))
+        .generation
+        .unwrap();
+    let release = Intent::UnmountAt {
+        path: "/books".into(),
+        generation: Some(id),
+    };
+    assert_eq!(
+        apply(&mut sm, accept("release", release.clone())).status,
+        Status::Invalid
+    );
+    apply(&mut sm, Operation::EnableReceipts { parent: P });
+    let operation = sm.pending_mount_transfer(T, "library").unwrap().unwrap();
+    let receipt = Receipt {
+        operation,
+        decision: Decision::Accepted,
+    };
+    assert_eq!(
+        apply(&mut sm, Operation::Settle(receipt.clone())).status,
+        Status::Invalid
+    );
+    assert_eq!(
+        apply(
+            &mut sm,
+            Operation::SettleObserved {
+                receipt: receipt.clone(),
+                links: 0
+            }
+        )
+        .status,
+        Status::Invalid
+    );
+    assert!(sm.get_metadata("/books").unwrap().is_none());
+    assert_eq!(
+        apply(&mut sm, Operation::SettleObserved { receipt, links: 7 }).status,
+        Status::Mounted
+    );
+    assert_eq!(
+        apply(&mut sm, accept("release", release.clone())).status,
+        Status::Pending
+    );
+    let operation = sm.pending_mount_transfer(T, "library").unwrap().unwrap();
+    let receipt = Receipt {
+        operation,
+        decision: Decision::Accepted,
+    };
+    assert_eq!(
+        apply(&mut sm, Operation::SettleObserved { receipt, links: 6 }).status,
+        Status::Unmounted
+    );
+    let next = apply(&mut sm, accept("next", first.clone()))
+        .generation
+        .unwrap();
+    assert_ne!(id, next);
+    let supported = StorageReaders {
+        parent_mounts: true,
+        mount_receipts: true,
+        ..Default::default()
+    };
+    earlier.last_applied = sm.last_applied_index() + 1;
+    assert!(sm
+        .validate_snapshot_reader(
+            &earlier.encode().unwrap(),
+            MembershipPolicy::Managed,
+            supported
+        )
+        .is_err());
+    let snapshot = sm.snapshot().unwrap();
+    let old = StorageReaders {
+        parent_mounts: true,
+        ..Default::default()
+    };
+    assert!(sm
+        .validate_snapshot_reader(&snapshot, MembershipPolicy::Managed, old)
+        .is_err());
+    let restored_store = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&restored_store).unwrap();
+    restored.restore_snapshot(&snapshot).unwrap();
+    let granted = restored
+        .recorded_mount(P, "publish", &first)
+        .unwrap()
+        .unwrap();
+    assert_eq!((granted.status, granted.links), (Status::Mounted, Some(7)));
+    let removed = restored
+        .recorded_mount(P, "release", &release)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (removed.status, removed.links),
+        (Status::Unmounted, Some(6))
+    );
+    assert_eq!(
+        restored
+            .recorded_mount(P, "release", &first)
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::RequestConflict
+    );
+    assert!(restored.recorded_mount(T, "publish", &first).is_err());
+    assert_eq!(
+        restored.mount_generation_at(P, "/books").unwrap(),
+        Some(next)
+    );
+}

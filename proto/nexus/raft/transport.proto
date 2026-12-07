@@ -307,10 +307,19 @@ enum StorageReader {
   // A full member can admit, apply and recover the managed target ledger.
   STORAGE_READER_MANAGED_MOUNT_TARGET_V1 = 2;
   STORAGE_READER_MANAGED_MOUNT_PARENT_V1 = 3;
+  STORAGE_READER_MOUNT_RECEIPTS = 4;
+}
+// The membership leader is qualifying this specific candidate before proposing
+// a configuration change. A missing candidate keeps preparation inspect-only
+// with respect to which zones the receiver hosts.
+message JoiningStorageMember {
+  uint64 member_id = 1;
+  bool learner = 2;
 }
 message PrepareStorageReaderRequest {
   string zone_id = 1;
   StorageReader reader = 2;
+  JoiningStorageMember joining = 3;
 }
 message PrepareStorageReaderResponse {
   StorageReader prepared = 1;
@@ -318,6 +327,7 @@ message PrepareStorageReaderResponse {
 
 message PrepareFileReaderRequest {
   string zone_id = 1;
+  JoiningStorageMember joining = 2;
 }
 message PrepareFileReaderResponse {
   bool prepared = 1;

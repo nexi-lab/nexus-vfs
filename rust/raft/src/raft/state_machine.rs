@@ -394,6 +394,14 @@ impl Command {
         }
     }
 
+    #[cfg(feature = "consensus")]
+    pub(crate) fn frame_log_data(proposal: u64, payload: &[u8]) -> Vec<u8> {
+        let mut entry = Vec::with_capacity(8 + payload.len());
+        entry.extend_from_slice(&proposal.to_be_bytes());
+        entry.extend_from_slice(payload);
+        entry
+    }
+
     /// Normal entries carry the proposal ID followed by the serialized command.
     #[cfg(feature = "consensus")]
     pub(crate) fn from_log_data(data: &[u8]) -> Result<(u64, Self)> {

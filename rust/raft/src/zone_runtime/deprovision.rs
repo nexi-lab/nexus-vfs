@@ -110,11 +110,14 @@ impl ZoneRuntimeBackend {
                 hash,
                 "deprovision",
                 &req.zone_id,
-                binding,
+                binding.map_or(
+                    crate::zone_op_journal::ClaimBinding::Ordinary,
+                    crate::zone_op_journal::ClaimBinding::Retirement,
+                ),
             )
             .map_err(journal_error)?
         {
-            return self.replay_deprovision(&header.operation_id, hash, &req.zone_id, record);
+            return self.replay_deprovision(&header.operation_id, hash, &req.zone_id, *record);
         }
 
         let admission = view.and_then(|view| {

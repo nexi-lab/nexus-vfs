@@ -8,7 +8,7 @@ fn ordinary_write_cost_across_mount_parent_sizes() {
     const SAMPLES: usize = 240;
     let tmp = tempfile::tempdir().unwrap();
     let databases = ["ordinary", "empty-parent", "populated-parent"]
-        .map(|name| RedbStore::open(&tmp.path().join(name)).unwrap());
+        .map(|name| RedbStore::open(tmp.path().join(name)).unwrap());
     let mut machines = databases
         .each_ref()
         .map(|db| FullStateMachine::new(db).unwrap());

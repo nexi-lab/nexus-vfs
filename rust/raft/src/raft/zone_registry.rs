@@ -197,6 +197,12 @@ struct ZoneEntry {
     persistence: ZonePersistence,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NewZone {
+    Plain,
+    MountTarget,
+}
+
 /// Registry of multiple Raft zones running in a single process.
 ///
 /// Thread-safe: all operations are safe to call from multiple threads concurrently.
@@ -630,6 +636,16 @@ impl ZoneRaftRegistry {
         zone_id: &str,
         runtime_handle: &tokio::runtime::Handle,
     ) -> Result<ZoneConsensus<FullStateMachine>, TransportError> {
+        self.create_zone_with(zone_id, runtime_handle, NewZone::Plain)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn create_zone_with(
+        &self,
+        zone_id: &str,
+        runtime_handle: &tokio::runtime::Handle,
+        origin: NewZone,
+    ) -> Result<ZoneConsensus<FullStateMachine>, TransportError> {
         self.clear_auto_join_suppression(zone_id);
         let config = RaftConfig {
             id: self.node_id_for_zone(zone_id),
@@ -642,6 +658,7 @@ impl ZoneRaftRegistry {
             config,
             runtime_handle,
             crate::identity::IdentityZoneRole::Voter,
+            origin,
         )
     }
 
@@ -686,7 +703,13 @@ impl ZoneRaftRegistry {
         } else {
             crate::identity::IdentityZoneRole::Voter
         };
-        self.setup_zone(zone_id, config, runtime_handle, intended_role)
+        self.setup_zone(
+            zone_id,
+            config,
+            runtime_handle,
+            intended_role,
+            NewZone::Plain,
+        )
     }
 
     /// Open a previously-persisted zone from disk WITHOUT bootstrapping.
@@ -714,7 +737,13 @@ impl ZoneRaftRegistry {
         };
         // Restart preserves the persisted role intent (SSOT) — don't re-guess.
         let intended_role = self.persisted_intent(zone_id);
-        let node = self.setup_zone(zone_id, config, runtime_handle, intended_role)?;
+        let node = self.setup_zone(
+            zone_id,
+            config,
+            runtime_handle,
+            intended_role,
+            NewZone::Plain,
+        )?;
         // Deliberately not fatal here, and deliberately not re-logged: the wait
         // itself warns with the zone and both indices, and this path has no
         // error variant that could carry them (`TransportError` is tier-neutral,
@@ -869,6 +898,7 @@ impl ZoneRaftRegistry {
         // want"; the achieved role is ConfState-derived and never
         // persisted. See `identity::persist_zone_intent`.
         intended_role: crate::identity::IdentityZoneRole,
+        origin: NewZone,
     ) -> Result<ZoneConsensus<FullStateMachine>, TransportError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(TransportError::Connection(
@@ -1019,6 +1049,18 @@ impl ZoneRaftRegistry {
         } else {
             None
         };
+
+        if origin == NewZone::MountTarget
+            && is_fresh_zone
+            && !config.skip_bootstrap
+            && config.membership_policy == super::MembershipPolicy::Managed
+        {
+            raft_storage
+                .bootstrap_empty_store(config.id, Some(*uuid::Uuid::now_v7().as_bytes()))
+                .map_err(|e| {
+                    TransportError::Connection(format!("cannot found mount target: {e}"))
+                })?;
+        }
 
         // Create ZoneConsensus handle + driver
         let (mut handle, driver) =

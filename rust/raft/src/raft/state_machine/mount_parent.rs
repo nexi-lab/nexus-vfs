@@ -21,15 +21,26 @@ pub struct Selection {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Intent {
-    Mount { path: String, selection: Selection },
-    Unmount { path: String },
+    Mount {
+        path: String,
+        selection: Selection,
+    },
+    Unmount {
+        path: String,
+    },
+    UnmountAt {
+        path: String,
+        generation: Option<u64>,
+    },
 }
 
 #[cfg(all(feature = "grpc", has_protos))]
 impl Intent {
-    fn path(&self) -> &str {
+    pub(crate) fn path(&self) -> &str {
         match self {
-            Self::Mount { path, .. } | Self::Unmount { path } => path,
+            Self::Mount { path, .. } | Self::Unmount { path } | Self::UnmountAt { path, .. } => {
+                path
+            }
         }
     }
 }
@@ -43,6 +54,34 @@ pub enum Operation {
         intent: Intent,
     },
     Settle(Receipt),
+    EnableReceipts {
+        parent: Id,
+    },
+    SettleObserved {
+        receipt: Receipt,
+        links: i64,
+    },
+}
+
+impl Operation {
+    pub(crate) fn requires_receipt_reader(&self) -> bool {
+        matches!(
+            self,
+            Self::EnableReceipts { .. }
+                | Self::SettleObserved { .. }
+                | Self::Accept {
+                    intent: Intent::UnmountAt { .. },
+                    ..
+                }
+        )
+    }
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) struct RecordedMount {
+    pub status: Status,
+    pub selection: Option<Selection>,
+    pub links: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

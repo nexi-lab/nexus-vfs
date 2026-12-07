@@ -47,7 +47,7 @@ pub mod replication_log;
 mod state_machine;
 mod storage_protocol;
 #[cfg(feature = "consensus")]
-pub(crate) use storage_protocol::MemberReader;
+pub use storage_protocol::MemberReader;
 #[cfg(all(feature = "grpc", has_protos))]
 pub mod zone_persistence;
 
@@ -113,6 +113,8 @@ pub use storage::RaftStorage;
 pub use zone_persistence::{DeletionRecord, ZonePersistence};
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use zone_registry::wait_until_caught_up;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use zone_registry::NewZone;
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use zone_registry::ReplicaRemoval;
 #[cfg(all(feature = "grpc", has_protos))]

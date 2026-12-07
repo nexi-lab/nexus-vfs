@@ -16,7 +16,11 @@ fn decode_index(bytes: &[u8]) -> Result<u64> {
 impl RaftStorage {
     /// Publish the founding voter, indexed entry and durable commit together.
     /// Any existing Raft history or explicitly configured seed owns this store.
-    pub(in crate::raft) fn bootstrap_empty_store(&self, id: u64) -> Result<()> {
+    pub(in crate::raft) fn bootstrap_empty_store(
+        &self,
+        id: u64,
+        mount_target: Option<[u8; 16]>,
+    ) -> Result<()> {
         use protobuf::Message as _;
         use raft::eraftpb::{ConfChange, ConfChangeType, EntryType};
         let txn = self.state.raw_db().begin_write().map_err(storage_error)?;
@@ -71,6 +75,37 @@ impl RaftStorage {
                     entry.write_to_bytes().map_err(storage_error)?.as_slice(),
                 )
                 .map_err(storage_error)?;
+            if let Some(target) = mount_target {
+                // Only the founding membership is committed at genesis. Election of the
+                // first leader commits the target identity through Raft's current-term entry.
+                let command = crate::raft::Command::MountReference(
+                    crate::raft::mount_references::Operation::Found { target },
+                );
+                let proposal = Entry {
+                    index: 2,
+                    term: 1,
+                    data: crate::raft::Command::frame_log_data(0, &bincode::serialize(&command)?)
+                        .into(),
+                    ..Default::default()
+                };
+                entries
+                    .insert(
+                        2u64.to_be_bytes().as_slice(),
+                        proposal.write_to_bytes().map_err(storage_error)?.as_slice(),
+                    )
+                    .map_err(storage_error)?;
+                let boundary = reader_format::LogBoundary::decode(
+                    state
+                        .get(KEY_FIRST_INDEX)
+                        .map_err(storage_error)?
+                        .as_ref()
+                        .map(|v| v.value()),
+                )?
+                .with_reader(crate::raft::MemberReader::MountReferences);
+                state
+                    .insert(KEY_FIRST_INDEX, boundary.as_slice())
+                    .map_err(storage_error)?;
+            }
             state
                 .insert(
                     KEY_CONF_STATE,
