@@ -43,6 +43,8 @@ For qualified groups, the target's Raft apply checks for any grant and closes th
 
 The existing registry publishes the terminal decision for that exact incarnation before replicas are removed. Publication and retries must name the incarnation that closed. If the registry is unavailable, keep the target closed and its storage intact so publication can resume. A removal notification may remove only a matching local incarnation. A node returning with an older replica needs an authoritative incarnation check before serving it. Re-creating the logical name allocates a fresh incarnation. Replaying an old notification against it must preserve its data and grants.
 
+#692 covers reconstruction of an operation receipt after the registry has published the deletion decision. The control group records the decision's original operation ID. On a pending retry it can confirm the epoch and original timestamp for that ID. An ambiguous pending removal remains unresolved. A pre-upgrade writer or a subsequent deletion can leave a record that no longer identifies the pending operation. Publication of a historical receipt and eligibility to tear down the currently hosted replica are distinct decisions.
+
 Acceptance must drive both orders of a final grant racing retirement, lose each reply independently, and reopen after a crash between target closure and registry publication. Repeat delayed publication and replica removal after re-creating the same name, including a returning node with a skewed clock.
 
 ## Recovery and storage cost
