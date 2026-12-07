@@ -16,6 +16,7 @@ use nexus_raft::transport::{
 use nexus_raft::ZoneManager;
 use raft_member::Member;
 
+const BOOT_ZONE: &str = "personal";
 const ZONE: &str = "rolling-files";
 const KEY: &str = "/original";
 const TIMEOUT: Duration = Duration::from_secs(45);
@@ -94,13 +95,13 @@ fn upgrade_member(voter: bool) {
     };
     let (current, extra) = rt.block_on(async {
         let auxiliary = if let Some(third) = &third {
-            let daemon = third.start(common::bin(), "personal", TIMEOUT).await;
+            let daemon = third.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
             third.join(&leader_url, ZONE, true, TIMEOUT).await;
             Some(daemon)
         } else {
             None
         };
-        let old = rolling.start(&previous, "personal", TIMEOUT).await;
+        let old = rolling.start(&previous, BOOT_ZONE, TIMEOUT).await;
         assert_previous_file_query_unsupported(&rolling).await;
         rolling.join(&leader_url, ZONE, true, TIMEOUT).await;
         let mut writer = client(&leader_url, &config).await;
@@ -155,7 +156,7 @@ fn upgrade_member(voter: bool) {
             let (_, _, mut writer) = elected(&[&founder, &rolling], &config).await;
             write_marker(&mut writer, "old-voter-majority").await;
             await_local_marker(&mut reader, "old-voter-majority").await;
-            extra = Some(third.start(common::bin(), "personal", TIMEOUT).await);
+            extra = Some(third.start(common::bin(), BOOT_ZONE, TIMEOUT).await);
             let mut recovered = client(&third.endpoint(), &config).await;
             await_local_marker(&mut recovered, "old-voter-majority").await;
         }
@@ -167,7 +168,7 @@ fn upgrade_member(voter: bool) {
             let mut remaining = client(&third.endpoint(), &config).await;
             await_local_marker(&mut remaining, expected).await;
         }
-        let current = rolling.start(common::bin(), "personal", TIMEOUT).await;
+        let current = rolling.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
         let mut reader = client(&peer_url, &config).await;
         await_local_marker(&mut reader, expected).await;
         let mut online = vec![&founder, &rolling];
@@ -229,7 +230,7 @@ async fn assert_previous_file_query_unsupported(member: &Member) {
     let mut previous = RaftApiClient::connect(&member.endpoint(), config)
         .await
         .unwrap()
-        .with_zone_id("personal".into());
+        .with_zone_id(BOOT_ZONE.into());
     tokio::time::timeout(TIMEOUT, async {
         loop {
             let info = previous.get_cluster_info().await.unwrap();
@@ -249,7 +250,7 @@ async fn assert_previous_file_query_unsupported(member: &Member) {
     );
     let binary =
         std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into());
-    let failed = member.confirm_publication(&binary, ZONE, uuid::Uuid::now_v7());
+    let failed = member.confirm_publication(&binary, BOOT_ZONE, uuid::Uuid::now_v7());
     assert!(!failed.status.success() && failed.stdout.is_empty());
     assert!(
         String::from_utf8_lossy(&failed.stderr).contains("Unknown query"),
@@ -371,7 +372,7 @@ fn verify_activation_after_election(
     upgraded.shutdown();
     drop(upgraded);
     members[0].1.runtime_handle().block_on(async {
-        let daemon = rolling.start(common::bin(), "personal", TIMEOUT).await;
+        let daemon = rolling.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
         let mut reader = client(&rolling.endpoint(), config).await;
         await_local_marker(&mut reader, "after-activation").await;
         drop(daemon);
