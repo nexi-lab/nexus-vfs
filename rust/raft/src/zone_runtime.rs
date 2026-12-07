@@ -93,16 +93,14 @@ pub(crate) const OUTCOME_DEPROVISIONED: &str = "DEPROVISIONED";
 /// coordinator's federation replay).
 const CATCHUP_BUDGET: Duration = Duration::from_secs(10);
 
-/// A PENDING journal record may only be TAKEN OVER by a same-hash retry
-/// once it is at least this old — before that the original executor is
-/// assumed alive and a retry is a hard conflict. Engineering value, not a
-/// precise bound: the slowest legitimate mutation is a deprovision fan-out
-/// (10 s per peer, serial) plus a 10 s read-back budget, so 120 s covers
-/// roughly a ten-peer cluster. A cluster with peers enough to stretch a
-/// live deprovision past the grace can still see a stuck executor taken
-/// over mid-flight (the mutation layer is idempotent; the journal warns on
-/// the resulting terminal-state race). The taker-over re-stamps the record
-/// (`ZoneOpJournal::refresh`) so its own execution window is protected.
+/// These journal records identify a path, which may have been reused since execution.
+fn is_mount_operation(kind: &str) -> bool {
+    matches!(kind, "mount" | "unmount")
+}
+
+/// Time before a pending operation can be considered for recovery by another
+/// executor. Mount operations require reconciliation at this point because
+/// their journal records do not identify a declaration generation.
 const PENDING_TAKEOVER_GRACE_MS: i64 = 120_000;
 
 pub struct ZoneRuntimeBackend {
@@ -510,13 +508,11 @@ impl ZoneRuntimeBackend {
                     && meta.target_subtree == contracts::VFS_ROOT
             });
         if mounted_entry.is_none() {
-            // A concurrent unmount may have replaced the entry after this
-            // mount committed: the outcome is not a refusal, so do NOT journal
-            // REJECTED — the record stays PENDING and the caller is told to
-            // query or retry under a fresh operation id (mount is idempotent).
+            // A concurrent unmount may have replaced the committed entry.
+            // Keep the original operation pending for reconciliation.
             let e = ZoneRuntimeError::Internal(format!(
                 "mount read-back: no DT_MOUNT → {} at '{}' in '{}' after the mount \
-                 committed; query GetZoneOperation or retry with a new operation_id",
+                 committed; query GetZoneOperation and inspect the current declaration",
                 req.target_zone_id, req.mount_path, req.parent_zone_id
             ));
             tracing::error!(zone = %req.target_zone_id, "zone runtime mount read-back: {e}");
@@ -590,7 +586,7 @@ impl ZoneRuntimeBackend {
                 // stays PENDING (mirrors the mount read-back semantics).
                 let e = ZoneRuntimeError::Internal(format!(
                     "unmount read-back: '{}' in '{}' is a DT_MOUNT again after the unmount \
-                     committed; query GetZoneOperation or retry with a new operation_id",
+                     committed; query GetZoneOperation and inspect the current declaration",
                     req.mount_path, req.parent_zone_id
                 ));
                 tracing::error!(zone = %req.parent_zone_id, "zone runtime unmount read-back: {e}");
@@ -942,26 +938,28 @@ impl ZoneRuntimeBackend {
             return Ok(Some(receipt));
         }
         let now = wall_now_ms();
-        if self.take_stopped(&rec) {
-            tracing::info!(
-                operation_id,
-                zone_id,
-                "driving a PENDING operation again: its execution on this node stopped \
-                             without an outcome and no executor has claimed it since",
-            );
-        } else if pending_takeover_allowed(&rec, now) {
-            tracing::warn!(
-                operation_id,
-                zone_id,
-                "taking over an orphaned PENDING journal record (crash between begin and complete)"
-            );
-        } else {
+        let mount_operation = is_mount_operation(&rec.kind);
+        let stopped_here = !mount_operation && self.take_stopped(&rec);
+        if !stopped_here && !pending_takeover_allowed(&rec, now) {
             return Err(ZoneRuntimeError::InFlight(format!(
                 "operation_id '{operation_id}' is still in flight (PENDING for \
                  {} ms); query GetZoneOperation or retry this operation after {PENDING_TAKEOVER_GRACE_MS} ms",
                 now - rec.updated_at_ms
             )));
         }
+        if mount_operation {
+            return Err(ZoneRuntimeError::RecoveryRequired(format!(
+                "operation_id '{operation_id}' has a pending {} with no recorded mount generation; \
+                 query GetZoneOperation and reconcile the original declaration before changing the path",
+                rec.kind
+            )));
+        }
+        tracing::info!(
+            operation_id,
+            zone_id,
+            stopped_here,
+            "resuming a pending zone operation"
+        );
         // Restart the grace window: this execution is protected
         // like any other.
         if let Err(e) = self.journal.refresh(operation_id) {
@@ -1020,9 +1018,11 @@ impl ZoneRuntimeBackend {
             // business refusal. Keep the original intent PENDING so polling and
             // a same-operation takeover can recover it after the grace period.
             tracing::error!(zone = %zone_id, kind = %kind, "zone runtime mutation outcome unknown: {err}");
-            self.stopped
-                .lock()
-                .insert(operation_id.to_string(), wall_now_ms());
+            if !is_mount_operation(kind) {
+                self.stopped
+                    .lock()
+                    .insert(operation_id.to_string(), wall_now_ms());
+            }
             return Err(err);
         }
         if let Err(journal_err) = self.journal.reject(operation_id, &err.to_string()) {
@@ -1282,10 +1282,15 @@ mod tests {
     /// journal handle sharing the same store for assertions.
     fn make_backend() -> (ZoneRuntimeBackend, ZoneOpJournal, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().expect("tempdir");
+        let (backend, probe) = open_backend(dir.path());
+        (backend, probe, dir)
+    }
+
+    fn open_backend(dir: &std::path::Path) -> (ZoneRuntimeBackend, ZoneOpJournal) {
         let zm = ZoneManager::with_node_id(
             "takeover-test",
             1,
-            dir.path().to_str().expect("utf-8"),
+            dir.to_str().expect("utf-8"),
             vec![],
             "127.0.0.1:0",
             None,
@@ -1302,7 +1307,7 @@ mod tests {
         let probe = ZoneOpJournal::new(node.clone(), handle.clone());
         let deletions = Arc::new(ZoneDeletionRegistry::new(node, handle, 1));
         let backend = ZoneRuntimeBackend::new(zm, journal, deletions);
-        (backend, probe, dir)
+        (backend, probe)
     }
 
     fn store_put_record(backend: &ZoneRuntimeBackend, operation_id: &str, rec: &JournalRecord) {
@@ -1324,12 +1329,12 @@ mod tests {
     #[test]
     fn an_aged_pending_record_is_taken_over_and_restamped() {
         let (backend, probe, _dir) = make_backend();
-        let hash = request_hash(b"mount", &["root", "/agents", "tenant-a"]);
+        let hash = request_hash(b"create", &["tenant-a"]);
         let old = wall_now_ms() - (PENDING_TAKEOVER_GRACE_MS + 5_000);
         let rec = JournalRecord {
             operation_id: "op-takeover-aged".to_string(),
             request_hash: hash,
-            kind: "mount".to_string(),
+            kind: "create".to_string(),
             zone_id: "tenant-a".to_string(),
             status: crate::zone_op_journal::STATUS_PENDING.to_string(),
             receipt: None,
@@ -1338,7 +1343,7 @@ mod tests {
         };
         store_put_record(&backend, "op-takeover-aged", &rec);
 
-        let outcome = backend.begin_or_replay("op-takeover-aged", hash, "mount", "tenant-a");
+        let outcome = backend.begin_or_replay("op-takeover-aged", hash, "create", "tenant-a");
         assert!(
             outcome.is_ok(),
             "an over-grace PENDING record with the same hash must be taken over: {:?}",
