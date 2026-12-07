@@ -25,8 +25,7 @@ impl Command {
         match self {
             Self::PutControlState { namespace, key, .. }
             | Self::DeleteControlState { namespace, key } => {
-                namespace == NAMESPACE
-                    || namespace == super::crl_control::NAMESPACE
+                super::owned_control_namespace(namespace)
                     || crate::crl_records::is_crl_record(namespace, key)
             }
             _ => false,

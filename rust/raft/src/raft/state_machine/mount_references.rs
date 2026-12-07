@@ -1,0 +1,266 @@
+//! Target-side mount grants and retirement share one committed transaction.
+use super::{control_key, file_format, CommandResult, FullStateMachine, Result, Snapshot};
+use crate::raft::{RaftError, StateMachine};
+use redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use uuid::Uuid;
+
+pub(super) const NAMESPACE: &str = "zone-mount-references-v1";
+type Id = [u8; 16];
+type Rows<'a> = Table<'a, &'static [u8], &'static [u8]>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Effect {
+    Grant { publication: Option<Id> },
+    Release,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub parent: Id,
+    pub sequence: u64,
+    pub generation: u64,
+    pub effect: Effect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Operation {
+    Found { target: Id },
+    Transfer { target: Id, change: Change },
+    Retire { target: Id, operation: Id },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Decision {
+    Accepted,
+    WrongTarget,
+    Uninitialized,
+    Closed,
+    InUse,
+    SequenceGap,
+    SequenceConflict,
+    Superseded,
+    PublicationMismatch,
+}
+
+/// The source can settle only the matching head of its own transfer queue.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub operation: Operation,
+    pub decision: Decision,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Lifecycle {
+    target: Id,
+    closed_by: Option<Id>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Cursor {
+    change: Change,
+    decision: Decision,
+}
+
+fn failed(error: impl std::fmt::Display) -> RaftError {
+    RaftError::Storage(format!("mount references: {error}"))
+}
+
+fn key(name: &str) -> Vec<u8> {
+    control_key(NAMESPACE, name)
+}
+
+fn read<T: DeserializeOwned>(rows: &Rows<'_>, key: &[u8]) -> Result<Option<T>> {
+    rows.get(key)
+        .map_err(failed)?
+        .map(|row| bincode::deserialize(row.value()).map_err(failed))
+        .transpose()
+}
+
+fn put<T: Serialize>(rows: &mut Rows<'_>, key: &[u8], value: &T) -> Result<()> {
+    rows.insert(key, bincode::serialize(value)?.as_slice())
+        .map_err(failed)?;
+    Ok(())
+}
+
+impl FullStateMachine {
+    fn mount_lifecycle(&self) -> Result<Option<Lifecycle>> {
+        self.control_state
+            .get(&key("lifecycle"))?
+            .map(|bytes| bincode::deserialize(&bytes).map_err(failed))
+            .transpose()
+    }
+
+    pub(super) fn validate_mount_storage(&self, required: bool) -> Result<()> {
+        if self.mount_lifecycle()?.is_some() != required {
+            return Err(failed("target incarnation and reader requirement disagree"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_mount_snapshot(&self, image: &Snapshot, required: bool) -> Result<()> {
+        let lifecycle_key = String::from_utf8(key("lifecycle")).map_err(failed)?;
+        let incoming = image
+            .control_state
+            .get(&lifecycle_key)
+            .map(|row| bincode::deserialize::<Lifecycle>(row))
+            .transpose()?;
+        if required != incoming.is_some() {
+            return Err(failed(
+                "snapshot incarnation and reader requirement disagree",
+            ));
+        }
+        if let Some(current) = self.mount_lifecycle()? {
+            if image.last_applied >= self.last_applied_index()
+                && !incoming.is_some_and(|next| {
+                    next.target == current.target
+                        && (current.closed_by.is_none() || next.closed_by == current.closed_by)
+                })
+            {
+                return Err(failed(
+                    "snapshot replaces the target incarnation or reopens it",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn restoring_older_mount_history(&self, index: u64) -> Result<bool> {
+        Ok(index < self.last_applied_index() && self.mount_lifecycle()?.is_some())
+    }
+
+    pub(super) fn apply_mount_reference(
+        &self,
+        txn: &WriteTransaction,
+        op: &Operation,
+    ) -> Result<CommandResult> {
+        let def = TableDefinition::new(self.control_state.name());
+        let mut rows = txn.open_table(def).map_err(failed)?;
+        let life_key = key("lifecycle");
+        let life: Option<Lifecycle> = read(&rows, &life_key)?;
+        let decision = match (life, op) {
+            (None, Operation::Found { target }) => {
+                put(
+                    &mut rows,
+                    &life_key,
+                    &Lifecycle {
+                        target: *target,
+                        closed_by: None,
+                    },
+                )?;
+                drop(rows);
+                self.require_mount_reader(txn)?;
+                Decision::Accepted
+            }
+            (None, _) => Decision::Uninitialized,
+            (
+                Some(life),
+                Operation::Found { target }
+                | Operation::Transfer { target, .. }
+                | Operation::Retire { target, .. },
+            ) if life.target != *target => Decision::WrongTarget,
+            (Some(_), Operation::Found { .. }) => Decision::Accepted,
+            (Some(life), Operation::Retire { operation, .. }) => {
+                if let Some(original) = life.closed_by {
+                    if original == *operation {
+                        Decision::Accepted
+                    } else {
+                        Decision::Closed
+                    }
+                } else {
+                    let prefix = key("grant/");
+                    let first = rows
+                        .range(prefix.as_slice()..)
+                        .map_err(failed)?
+                        .next()
+                        .transpose()
+                        .map_err(failed)?;
+                    let in_use = first
+                        .as_ref()
+                        .is_some_and(|(k, _)| k.value().starts_with(&prefix));
+                    drop(first);
+                    if in_use {
+                        Decision::InUse
+                    } else {
+                        put(
+                            &mut rows,
+                            &life_key,
+                            &Lifecycle {
+                                closed_by: Some(*operation),
+                                ..life
+                            },
+                        )?;
+                        Decision::Accepted
+                    }
+                }
+            }
+            (Some(life), Operation::Transfer { change, .. }) => {
+                self.apply_mount_transfer(txn, &mut rows, &life, *change)?
+            }
+        };
+        Ok(CommandResult::Value(bincode::serialize(&Receipt {
+            operation: *op,
+            decision,
+        })?))
+    }
+
+    fn apply_mount_transfer(
+        &self,
+        txn: &WriteTransaction,
+        rows: &mut Rows<'_>,
+        life: &Lifecycle,
+        change: Change,
+    ) -> Result<Decision> {
+        let parent = Uuid::from_bytes(change.parent).simple();
+        let cursor_key = key(&format!("cursor/{parent}"));
+        let previous: Option<Cursor> = read(rows, &cursor_key)?;
+        if let Some(last) = &previous {
+            if last.change.sequence == change.sequence {
+                return Ok(if last.change == change {
+                    last.decision
+                } else {
+                    Decision::SequenceConflict
+                });
+            }
+        }
+        let last = previous.map_or(0, |cursor| cursor.change.sequence);
+        if change.sequence <= last {
+            return Ok(Decision::Superseded);
+        }
+        if last.checked_add(1) != Some(change.sequence) {
+            return Ok(Decision::SequenceGap);
+        }
+        let grant = key(&format!("grant/{parent}/{:016x}", change.generation));
+        let decision = match change.effect {
+            Effect::Grant { .. } if life.closed_by.is_some() => Decision::Closed,
+            Effect::Grant {
+                publication: Some(id),
+            } if self.mount_publication(txn)? != Some(id) => Decision::PublicationMismatch,
+            Effect::Grant { .. } => {
+                rows.insert(grant.as_slice(), &[][..]).map_err(failed)?;
+                Decision::Accepted
+            }
+            Effect::Release => {
+                rows.remove(grant.as_slice()).map_err(failed)?;
+                Decision::Accepted
+            }
+        };
+        put(rows, &cursor_key, &Cursor { change, decision })?;
+        Ok(decision)
+    }
+
+    fn mount_publication(&self, txn: &WriteTransaction) -> Result<Option<Id>> {
+        let rows = txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(
+                self.file_versions.name(),
+            ))
+            .map_err(failed)?;
+        Ok(
+            read::<file_format::FileActivation>(&rows, file_format::ZONE_PUBLICATION)?
+                .map(|fact| fact.lineage),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests;

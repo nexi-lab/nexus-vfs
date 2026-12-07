@@ -1522,6 +1522,10 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 self.supports_replica_binding().await?,
                 "replica binding protocol is not activated",
             ),
+            StorageProtocol::MountReferences => (
+                self.config.membership_policy == super::MembershipPolicy::FixedLocal,
+                "mount references require qualified target membership",
+            ),
             StorageProtocol::ConditionalMetadata | StorageProtocol::RecordLifetime => (
                 self.supports_conditional_metadata(),
                 "conditional metadata requires fixed local membership",

@@ -11,6 +11,7 @@ pub(crate) enum StorageProtocol {
     ReplicaControl,
     SignedCrl,
     Files,
+    MountReferences,
 }
 
 impl Command {
@@ -32,6 +33,7 @@ impl Command {
             | Self::ReserveNodeIdentity(_)
             | Self::ApplyReplicaIssuance(_)
             | Self::ActivateReplicaControl { .. } => Some(StorageProtocol::ReplicaControl),
+            Self::MountReference(_) => Some(StorageProtocol::MountReferences),
             Self::ApplyCrlControl(_) => Some(StorageProtocol::SignedCrl),
             Self::EnableFileFormat | Self::FileVersion(_) => Some(StorageProtocol::Files),
             _ => None,
