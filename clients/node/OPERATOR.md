@@ -63,6 +63,15 @@ The report reads current observations without enrolling agents, acquiring
 receiver seats or sending messages. Receiver attachment and running builds
 require evidence from the receiver's host.
 
+To check enrollment, record which Node served `nexusd-cluster auth list`.
+Its live daemon reads its locally applied control-zone records. A disconnected
+learner can return a successful list that omits an actor already issued on the
+voter. If that is the only observation, leave the actor's enrollment unknown.
+For an operator-issued binding, present the original claim on stdin to
+`nexus-agent-enroll --receipt-only --grant /private/node-grant.json` on the
+enrollment host. A matching receipt verifies issuance for that actor and
+operation. [Enrollment command and receipt format](https://github.com/nexi-lab/nexus-vfs/blob/main/docs/operator-agent-enrollment.md).
+
 ## Replica controller calls
 
 The trusted controller uses `controlReplica`, `issueReplicaCsr` and
