@@ -373,13 +373,14 @@ fn snapshot_and_reader_admission_preserve_the_original_parent_and_independent_ta
 
 #[test]
 fn public_receipts_follow_the_original_generation_across_release_and_snapshot() {
-    use crate::raft::state_machine::Snapshot;
+    use crate::raft::state_machine::SnapshotView;
     use crate::raft::{MembershipPolicy, StorageReaders};
 
     let store = RedbStore::open_temporary().unwrap();
     let mut sm = FullStateMachine::new(&store).unwrap();
     apply(&mut sm, Operation::Found(owner()));
-    let mut earlier = Snapshot::decode(&sm.snapshot().unwrap()).unwrap();
+    let image = sm.snapshot().unwrap();
+    let mut earlier = SnapshotView::decode(&image).unwrap();
     let first = mount("/books");
     let id = apply(&mut sm, accept("publish", first.clone()))
         .generation
@@ -531,7 +532,7 @@ fn declarations_require_a_reader_floor_and_reuse_the_reserved_generation() {
         .is_err());
     sm.validate_snapshot_reader(&image, MembershipPolicy::Managed, new)
         .unwrap();
-    let mut missing = crate::raft::state_machine::Snapshot::decode(&before).unwrap();
+    let mut missing = crate::raft::state_machine::SnapshotView::decode(&before).unwrap();
     missing.last_applied = sm.last_applied_index() + 1;
     assert!(sm
         .validate_snapshot_reader(&missing.encode().unwrap(), MembershipPolicy::Managed, new)

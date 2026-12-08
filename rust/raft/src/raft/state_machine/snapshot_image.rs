@@ -1,9 +1,9 @@
-use super::Snapshot;
+use super::{Snapshot, SnapshotView};
 use crate::raft::{RaftError, Result};
 use bincode::Options;
 use std::collections::BTreeMap;
 
-pub(super) type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+pub(super) type Rows<V> = BTreeMap<Vec<u8>, V>;
 
 // The legacy header would declare one metadata key containing one invalid UTF-8
 // byte. Every legacy reader rejects it before it can install a partial image.
@@ -19,7 +19,7 @@ pub(crate) fn file_snapshot_image(image: &[u8]) -> bool {
     image.starts_with(SENTINEL)
 }
 
-impl Snapshot {
+impl<V: serde::Serialize> Snapshot<V> {
     pub(super) fn encode(&self) -> Result<Vec<u8>> {
         if self.file_versions.is_empty() {
             return Ok(bincode::serialize(self)?);
@@ -30,8 +30,10 @@ impl Snapshot {
         bincode::serialize_into(&mut image, &(self, &self.file_versions))?;
         Ok(image)
     }
+}
 
-    pub(super) fn decode(image: &[u8]) -> Result<Self> {
+impl<'image> SnapshotView<'image> {
+    pub(super) fn decode(image: &'image [u8]) -> Result<Self> {
         let Some(versioned) = image.strip_prefix(SENTINEL) else {
             return Ok(bincode::deserialize(image)?);
         };
@@ -39,12 +41,12 @@ impl Snapshot {
         let Some((&FILE_VERSION, contents)) = versioned.split_first() else {
             return Err(storage_error("unsupported file snapshot version"));
         };
-        let (mut snapshot, rows): (Snapshot, Rows) = bincode::DefaultOptions::new()
+        let (mut snapshot, rows): (Self, Rows<&[u8]>) = bincode::DefaultOptions::new()
             .with_fixint_encoding()
             .with_limit(contents.len() as u64)
             .reject_trailing_bytes()
             .deserialize(contents)?;
-        if rows.get(super::file_format::FILE_FORMAT).map(Vec::as_slice) != Some([1u8].as_slice()) {
+        if rows.get(super::file_format::FILE_FORMAT).copied() != Some([1u8].as_slice()) {
             return Err(storage_error(
                 "file snapshot has no supported format declaration",
             ));
@@ -69,7 +71,7 @@ mod tests {
         let mut state = FullStateMachine::new(&store).unwrap();
         state.apply(1, &Command::Noop).unwrap();
         let before = state.snapshot().unwrap();
-        let snapshot = Snapshot::decode(&before).unwrap();
+        let snapshot = SnapshotView::decode(&before).unwrap();
         let rows = Rows::from([(super::super::file_format::FILE_FORMAT.to_vec(), vec![1])]);
         let mut image = SENTINEL.to_vec();
         image.push(FILE_VERSION);
@@ -96,7 +98,7 @@ mod tests {
         let db = RedbStore::open_temporary().unwrap();
         let mut state = FullStateMachine::new(&db).unwrap();
         let legacy = state.snapshot().unwrap();
-        assert!(bincode::deserialize::<Snapshot>(&legacy).is_ok());
+        assert!(bincode::deserialize::<SnapshotView<'_>>(&legacy).is_ok());
         {
             let txn = db.raw().begin_write().unwrap();
             state.enable_file_format(&txn).unwrap();
@@ -119,9 +121,20 @@ mod tests {
             CommandResult::Value(_)
         ));
         let image = state.snapshot().unwrap();
-        assert!(bincode::deserialize::<Snapshot>(&image).is_err());
-        let expected = Snapshot::decode(&image).unwrap().file_versions;
+        assert!(bincode::deserialize::<SnapshotView<'_>>(&image).is_err());
+        let expected = SnapshotView::decode(&image).unwrap().file_versions;
         assert_eq!(expected.len(), 4);
+        // The existing version-7 file table reader owns each byte vector.
+        let contents = &image[SENTINEL.len() + 1..];
+        let (header, owned_rows): (SnapshotView<'_>, Rows<Vec<u8>>) =
+            bincode::deserialize(contents).unwrap();
+        assert_eq!(owned_rows.len(), expected.len());
+        for (key, value) in &owned_rows {
+            assert_eq!(expected.get(key).copied(), Some(value.as_slice()));
+        }
+        let mut existing_image = image[..SENTINEL.len() + 1].to_vec();
+        bincode::serialize_into(&mut existing_image, &(header, owned_rows)).unwrap();
+        state.restore_snapshot(&existing_image).unwrap();
         let truncated = &image[..image.len() - 1];
         assert!(state.restore_snapshot(truncated).is_err());
         for version in [1, 2, 3, 4, 5, 6, FILE_VERSION + 1] {
@@ -130,21 +143,21 @@ mod tests {
             assert!(state.restore_snapshot(&unsupported).is_err());
         }
         assert_eq!(
-            Snapshot::decode(&state.snapshot().unwrap())
+            SnapshotView::decode(&state.snapshot().unwrap())
                 .unwrap()
                 .file_versions,
             expected
         );
         assert_eq!(state.last_applied_index(), 2);
         state.restore_snapshot(&legacy).unwrap();
-        assert!(Snapshot::decode(&state.snapshot().unwrap())
+        assert!(SnapshotView::decode(&state.snapshot().unwrap())
             .unwrap()
             .file_versions
             .is_empty());
         assert_eq!(state.last_applied_index(), 0);
         state.restore_snapshot(&image).unwrap();
         assert_eq!(
-            Snapshot::decode(&state.snapshot().unwrap())
+            SnapshotView::decode(&state.snapshot().unwrap())
                 .unwrap()
                 .file_versions,
             expected
