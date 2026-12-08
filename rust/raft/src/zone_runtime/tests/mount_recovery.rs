@@ -7,23 +7,25 @@ use crate::raft::{
 use crate::zone_op_journal::{ClaimBinding, NamespaceMount, STATUS_PENDING};
 use kernel::kernel::vfs_proto::ZoneMutationHeader;
 
+fn open_mount_backend(dir: &std::path::Path, parent: &str, target: &str) -> ZoneRuntimeBackend {
+    let (backend, _) = open_backend(dir);
+    for zone in [parent, target] {
+        let handle = backend
+            .zm
+            .create_zone_with(zone, NewZone::MountTarget)
+            .unwrap();
+        assert!(handle.wait_for_leader(Duration::from_secs(10)));
+    }
+    backend
+}
+
 #[test]
 fn losing_each_target_reply_recovers_the_original_mount_and_release_after_restart() {
     const PARENT: &str = "library-parent";
     const TARGET: &str = "library-target";
     const PATH: &str = "/books";
     let directory = tempfile::tempdir().unwrap();
-    let open = || {
-        let (backend, _) = open_backend(directory.path());
-        for name in [PARENT, TARGET] {
-            let handle = backend
-                .zm
-                .create_zone_with(name, NewZone::MountTarget)
-                .unwrap();
-            assert!(handle.wait_for_leader(Duration::from_secs(10)));
-        }
-        backend
-    };
+    let open = || open_mount_backend(directory.path(), PARENT, TARGET);
 
     for (kind, id, expected_links) in [("mount", "grant-books", 1), ("unmount", "release-books", 0)]
     {
@@ -137,4 +139,79 @@ fn losing_each_target_reply_recovers_the_original_mount_and_release_after_restar
         );
         backend.zm.shutdown();
     }
+}
+
+#[test]
+fn two_physical_aliases_keep_independent_grants_across_a_cold_reopen() {
+    const PARENT: &str = "library";
+    const TARGET: &str = "teams";
+    let directory = tempfile::tempdir().unwrap();
+    let open = || open_mount_backend(directory.path(), PARENT, TARGET);
+    let header = |id: &str| {
+        Some(ZoneMutationHeader {
+            operation_id: id.into(),
+            ..Default::default()
+        })
+    };
+    let backend = open();
+    let parent = backend.zm.get_zone(PARENT).unwrap();
+    let generations = |handle: &crate::ZoneHandle| {
+        handle
+            .runtime_handle()
+            .block_on(handle.consensus_node().confirmed_read(|state| {
+                let id = state.mount_parent_identity()?.expect("committed parent").id;
+                Ok((
+                    id,
+                    state.mount_generation_at(id, "/team")?,
+                    state.mount_generation_at(id, "/public/team")?,
+                ))
+            }))
+            .unwrap()
+    };
+    for (id, path, count) in [("standalone", "/team", 1), ("subtree", "/public/team", 2)] {
+        let receipt = backend
+            .zone_mount(&ZoneMountRequest {
+                parent_zone_id: PARENT.into(),
+                mount_path: path.into(),
+                target_zone_id: TARGET.into(),
+                mutation: header(id),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(receipt.mount.unwrap().i_links_count, count);
+    }
+    let initial = generations(&parent);
+    assert_ne!(initial.1.unwrap(), initial.2.unwrap());
+    drop(parent);
+    backend.zm.shutdown();
+    drop(backend);
+
+    let backend = open();
+    let parent = backend.zm.get_zone(PARENT).unwrap();
+    assert_eq!(generations(&parent), initial);
+    let original = parent.get_metadata("/team").unwrap().unwrap();
+    let release = backend
+        .zone_unmount(&ZoneUnmountRequest {
+            parent_zone_id: PARENT.into(),
+            mount_path: "/public/team".into(),
+            mutation: header("release-subtree"),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(release.mount.unwrap().i_links_count, 1);
+    assert_eq!(generations(&parent), (initial.0, initial.1, None));
+    assert_eq!(parent.get_metadata("/team").unwrap(), Some(original));
+    assert_eq!(
+        backend.zm.get_links_count_linearizable(TARGET).unwrap(),
+        Some(1)
+    );
+    let target = backend.zm.get_zone(TARGET).unwrap();
+    let legacy = target
+        .get_metadata(crate::zone_manager::I_LINKS_COUNT_KEY)
+        .unwrap();
+    assert_eq!(
+        crate::zone_manager::decode_links_count(legacy.as_deref()).unwrap(),
+        0
+    );
+    backend.zm.shutdown();
 }
