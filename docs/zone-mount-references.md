@@ -89,3 +89,13 @@ Before enabling the public path, exercise these orders on disposable old and new
 | A target with a committed grant cold-reopens and receives public deprovision | The public call refuses and the original data remains readable. After the grant is released, a fresh deprovision may close the target. |
 
 At f266f3c32, a target-only rollout failed all three orders. The public deprovision test reopened the original store in the cluster daemon. The target had refused native retirement with an outstanding grant. The public endpoint subsequently recorded a deletion and removed the replica. Keep physical removal behind the rollout gate until the same test passes through the public API.
+
+### Reconcile a boot declaration
+
+A boot declaration describes a desired path, physical target and subtree. It has no caller waiting for a historical operation receipt. The parent should use its existing slot and generation to reconcile that declaration. If the same selection is already published, verifying the slot completes this boot step. If its grant is pending, resume the existing queue head. If the slot is vacant, reserve a new generation and use the same target grant and parent settlement as an operator mount. A different selection at an occupied slot requires the normal replacement decision. Repeated boots of an unchanged deployment should issue no new grant and retain no new operation IDs.
+
+Resolve a nested declaration through its confirmed parent. When the outer grant is pending, leave the nested declaration pending too. A restart may rebuild the in-memory list of boot declarations. The durable parent reservation, target receipt and published path identify the work that survived the restart.
+
+The boot and runtime entries must agree even in a single-voter deployment. In the regression on #685, a runtime mount survived a cold restart. Applying one new static declaration for the same target exposed two distinct paths through DiscoverZones. The target reported one reference. Removing the original path left the static path visible with a count of zero. The static reconciler computes a minimum from the declarations in its current batch, which omits already published runtime paths. Recounting the current boot batch cannot establish the complete set of grants. The test ends after reading the surviving path and its count.
+
+For adoption, include this mixed history in each participating parent's inventory. Verify the result across a second boot with unchanged declarations, an interrupted target grant, an unavailable outer mount with a nested declaration, and a disappearing parent during inventory. The completion check compares the surviving parent paths and their exact target grants before permitting retirement.
