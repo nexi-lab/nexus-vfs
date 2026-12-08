@@ -5,16 +5,30 @@ use raft_proto::eraftpb::{Message, MessageType};
 #[test]
 #[ignore = "requires the previous release executable in NEXUS_FILE_PRIOR_BINARY"]
 fn released_learner_can_rejoin_after_failed_target_founding_and_leadership_transfer() {
-    repeat_admission_after_election(false);
+    repeat_admission_after_election(Qualification::Interrupted);
 }
 
 #[test]
 #[ignore = "requires the previous release executable in NEXUS_FILE_PRIOR_BINARY"]
 fn replaced_learner_disk_still_requires_the_completed_format_after_leadership_transfer() {
-    repeat_admission_after_election(true);
+    repeat_admission_after_election(Qualification::Completed);
 }
 
-fn repeat_admission_after_election(complete_preparation: bool) {
+#[test]
+#[ignore = "requires the previous release executable in NEXUS_FILE_PRIOR_BINARY"]
+fn explicit_selection_preserves_an_earlier_local_requirement_after_a_different_voter_is_elected() {
+    repeat_admission_after_election(Qualification::CompletedFromPriorFloor);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Qualification {
+    Interrupted,
+    Completed,
+    CompletedFromPriorFloor,
+}
+
+fn repeat_admission_after_election(history: Qualification) {
+    let complete_preparation = history != Qualification::Interrupted;
     let previous = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
     let directory = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
@@ -86,6 +100,23 @@ fn repeat_admission_after_election(complete_preparation: bool) {
         previous_member
             .join(&initial.endpoint(), ZONE, true, TIMEOUT)
             .await;
+        if history == Qualification::CompletedFromPriorFloor {
+            // The previous draft's Node RPC writes a local requirement. This
+            // voter has no physical reader marker from the interrupted attempt.
+            let pool = RaftClientPool::with_config(config.clone());
+            let mut original = pool
+                .get_node(&NodeAddress::new(initial.id, initial.endpoint()))
+                .await
+                .unwrap();
+            original.prepare_mount_reference_reader(ZONE).await.unwrap();
+            let group = initial_handle
+                .consensus_node()
+                .read_linearizable(|sm| sm.required_member_readers())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(group, 0);
+        }
         let mut selection_index = None;
         let old = if complete_preparation {
             drop(old);
