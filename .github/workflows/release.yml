@@ -165,7 +165,17 @@ jobs:
           else
             tar -xzf "$archive" -C "$extracted"
           fi
+          source_tree="$PWD"
           cd "$extracted/${{ matrix.package_dir }}"
+          while IFS= read -r -d '' file; do
+            case "${file#./}" in
+              "${{ matrix.bin }}"|nexus-agent-enroll|nexus-agent-enroll.exe) continue ;;
+            esac
+            if ! git -C "$source_tree" cat-file blob "HEAD:${file#./}" | cmp -s - "$file"; then
+              echo "::error::Packaged file differs from the release source: $file"
+              exit 1
+            fi
+          done < <(find . -type f -print0)
           export NEXUSD_BIN="$PWD/${{ matrix.bin }}"
           export NEXUS_DATA_DIR="$PWD/temp/data" NEXUS_IDENTITY_DIR="$PWD/temp/identity"
           export NEXUS_ADVERTISE_ADDR=127.0.0.1:2126 NEXUS_RECORD_PYTHON="$python"
