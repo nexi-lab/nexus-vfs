@@ -2789,6 +2789,8 @@ fn wire_mount_impl(
 mod tests {
     use super::*;
 
+    mod managed_unlink;
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retirement_detaches_mount_publishers_while_a_request_holds_the_image() {
         let tmp = tempfile::tempdir().unwrap();
