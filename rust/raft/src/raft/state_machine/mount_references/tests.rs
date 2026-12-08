@@ -8,6 +8,121 @@ const OTHER: Id = [3; 16];
 const CLOSE: Id = [4; 16];
 const GRANT: Effect = Effect::Grant { publication: None };
 
+#[cfg(all(feature = "grpc", has_protos))]
+#[test]
+#[ignore = "measures local receipt lookup with increasing active mount grants"]
+fn measure_receipt_and_link_count() {
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = RedbStore::open(dir.path().join("state")).unwrap();
+    let mut state = FullStateMachine::new(&store).unwrap();
+    assert_eq!(
+        apply(&mut state, Operation::Found { target: TARGET }),
+        Decision::Accepted
+    );
+    let grant = |sequence| Operation::Transfer {
+        target: TARGET,
+        change: Change {
+            parent: PARENT,
+            sequence,
+            generation: sequence,
+            effect: GRANT,
+        },
+    };
+    let mut previous = 0;
+    for grants in [1, 128, 1024, 8192, 32768] {
+        let txn = store.raw().begin_write().unwrap();
+        for seq in previous + 1..=grants {
+            state.apply_mount_reference(&txn, &grant(seq)).unwrap();
+        }
+        txn.commit().unwrap();
+        previous = grants;
+
+        let operation = grant(grants);
+        let expected = Receipt {
+            operation,
+            decision: Decision::Accepted,
+        };
+        let mut samples = [Vec::new(), Vec::new()];
+        let mut open_times = Vec::new();
+        for i in 0..110 {
+            for method in [i % 2, 1 - i % 2] {
+                let start = Instant::now();
+                let (receipt, count) = if method == 0 {
+                    (
+                        state.retained_mount_receipt(operation).unwrap().unwrap(),
+                        None,
+                    )
+                } else {
+                    let view = state.mount_reference_view().unwrap();
+                    let open_nanos = start.elapsed().as_nanos();
+                    let (receipt, count) = view.receipt_with_links(operation).unwrap().unwrap();
+                    if i >= 10 {
+                        open_times.push(open_nanos);
+                    }
+                    (receipt, Some(count))
+                };
+                let nanos = start.elapsed().as_nanos();
+                assert_eq!(receipt, expected);
+                if let Some(count) = count {
+                    assert_eq!(count, grants as i64);
+                }
+                if i >= 10 {
+                    samples[method].push(nanos);
+                }
+            }
+        }
+        for (lookup, mut times) in ["receipt", "receipt_and_count"].into_iter().zip(samples) {
+            times.sort_unstable();
+            println!(
+                "grants={grants} lookup={lookup} n=100 p50_ns={} p95_ns={}",
+                times[49], times[94]
+            );
+        }
+        open_times.sort_unstable();
+        println!(
+            "grants={grants} lookup=open_view n=100 p50_ns={} p95_ns={}",
+            open_times[49], open_times[94]
+        );
+    }
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+#[test]
+fn an_open_mount_view_keeps_its_receipt_and_count_across_a_committed_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RedbStore::open(dir.path().join("state")).unwrap();
+    let mut state = FullStateMachine::new(&store).unwrap();
+    let granted = transfer(PARENT, 1, GRANT);
+    let released = transfer(PARENT, 2, Effect::Release);
+    assert_eq!(
+        apply(&mut state, Operation::Found { target: TARGET }),
+        Decision::Accepted
+    );
+    assert_eq!(apply(&mut state, granted), Decision::Accepted);
+    let before = state.mount_reference_view().unwrap();
+    assert_eq!(apply(&mut state, released), Decision::Accepted);
+    let after = state.mount_reference_view().unwrap();
+    for (view, present, absent, count) in [
+        (before, granted, released, 1),
+        (after, released, granted, 0),
+    ] {
+        assert!(view.receipt_with_links(absent).unwrap().is_none());
+        assert_eq!(
+            view.receipt_with_links(present).unwrap(),
+            Some((
+                Receipt {
+                    operation: present,
+                    decision: Decision::Accepted,
+                },
+                count
+            ))
+        );
+        assert_eq!(view.link_count().unwrap(), count);
+    }
+}
+
 fn apply(state: &mut FullStateMachine, operation: Operation) -> Decision {
     let idx = state.last_applied_index() + 1;
     match state

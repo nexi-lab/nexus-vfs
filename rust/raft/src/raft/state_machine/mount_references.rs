@@ -6,6 +6,9 @@ use redb::{ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[cfg(all(feature = "grpc", has_protos))]
+mod view;
+
 pub(super) const NAMESPACE: &str = "zone-mount-references-v1";
 type Id = [u8; 16];
 
@@ -101,60 +104,6 @@ impl FullStateMachine {
 
     pub(crate) fn mount_reference_target(&self) -> Result<Option<[u8; 16]>> {
         Ok(self.mount_lifecycle()?.map(|life| life.target))
-    }
-
-    #[cfg(all(feature = "grpc", has_protos))]
-    pub(crate) fn mount_receipt_with_links(
-        &self,
-        operation: Operation,
-    ) -> Result<Option<(Receipt, i64)>> {
-        let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
-        let rows = txn
-            .open_table(TableDefinition::new(self.control_state.name()))
-            .map_err(failed)?;
-        let Some(receipt) = Self::receipt_in(&rows, operation)? else {
-            return Ok(None);
-        };
-        Ok(Some((receipt, self.link_count_in(&txn, &rows)?)))
-    }
-
-    #[cfg(all(feature = "grpc", has_protos))]
-    pub(crate) fn mount_link_count(&self) -> Result<i64> {
-        let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
-        let rows = txn
-            .open_table(TableDefinition::new(self.control_state.name()))
-            .map_err(failed)?;
-        self.link_count_in(&txn, &rows)
-    }
-
-    #[cfg(all(feature = "grpc", has_protos))]
-    fn link_count_in(
-        &self,
-        txn: &redb::ReadTransaction,
-        rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
-    ) -> Result<i64> {
-        let prefix = key("grant/");
-        let mut count = 0i64;
-        for row in rows.range(prefix.as_slice()..).map_err(failed)? {
-            if !row.map_err(failed)?.0.value().starts_with(&prefix) {
-                break;
-            }
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| failed("mount reference count overflow"))?;
-        }
-        // The legacy counter remains authoritative for declarations awaiting adoption.
-        let metadata = txn
-            .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
-            .map_err(failed)?;
-        let raw = metadata
-            .get(crate::zone_manager::I_LINKS_COUNT_KEY.as_bytes())
-            .map_err(failed)?;
-        let legacy = crate::zone_manager::decode_links_count(raw.as_ref().map(|v| v.value()))?;
-        let links = count
-            .checked_add(legacy)
-            .ok_or_else(|| failed("invalid mount reference count"))?;
-        Ok(links)
     }
 
     /// A retained decision must belong to both the physical target and the exact request.

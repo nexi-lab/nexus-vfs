@@ -1,7 +1,7 @@
 //! A target follower routes a queued transfer to the elected voter and reads its committed result.
 use super::{RaftError, Result, ZoneConsensus};
 use crate::raft::mount_references::{Operation, Receipt};
-use crate::raft::{FullStateMachine, StateMachine};
+use crate::raft::FullStateMachine;
 use crate::transport::{proto::QueuedMountTransfer, RaftClient};
 
 impl ZoneConsensus<FullStateMachine> {
@@ -50,17 +50,19 @@ impl ZoneConsensus<FullStateMachine> {
         };
 
         // The target can have committed even when its reply did not arrive.
-        let observed = self
-            .confirmed_read(|sm| {
-                if report_count {
-                    Ok(sm
-                        .mount_receipt_with_links(operation)?
-                        .map(|(r, count)| (r, Some(count))))
-                } else {
-                    Ok(sm.mount_reference_receipt(operation)?.map(|r| (r, None)))
-                }
-            })
-            .await?;
+        let observed = if report_count {
+            let view = self
+                .confirmed_read(FullStateMachine::mount_reference_view)
+                .await?;
+            tokio::task::spawn_blocking(move || view.receipt_with_links(operation))
+                .await
+                .map_err(|e| RaftError::ProposalOutcomeUnknown(e.to_string()))??
+                .map(|(receipt, count)| (receipt, Some(count)))
+        } else {
+            self.read_mount_reference_receipt(operation)
+                .await?
+                .map(|r| (r, None))
+        };
         let Some((receipt, count)) = observed else {
             dispatch?;
             return Err(RaftError::ProposalOutcomeUnknown(
