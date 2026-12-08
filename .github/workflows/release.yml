@@ -127,7 +127,7 @@ jobs:
           operator_binary="nexus-agent-enroll"
           if [ "$RUNNER_OS" = "Windows" ]; then operator_binary="$operator_binary.exe"; fi
           cp "$BIN_DIR/$operator_binary" "dist/${{ matrix.package_dir }}/$operator_binary"
-          git archive --format=tar HEAD -- README.md docs/operator-agent-enrollment.md \
+          git -c core.autocrlf=false archive --format=tar HEAD -- README.md docs/operator-agent-enrollment.md \
             proto scripts/cluster/README.md 'scripts/cluster/start-*.sh' \
             scripts/cluster/publish-node-record.py scripts/cluster/test_node_record.py \
             | tar -xf - -C "dist/${{ matrix.package_dir }}"
