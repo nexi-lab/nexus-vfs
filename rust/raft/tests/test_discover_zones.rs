@@ -64,6 +64,18 @@ async fn make_node(node_id: u64, dir: &std::path::Path) -> (std::sync::Arc<ZoneM
     (zm, bind_str)
 }
 
+fn mounted_at(zone: &nexus_raft::ZoneHandle, path: &str) -> Option<(String, String)> {
+    use nexus_raft::transport::proto::nexus::core::FileMetadata;
+    use prost::Message;
+
+    tokio::task::block_in_place(|| zone.get_metadata(path))
+        .unwrap()
+        .map(|bytes| {
+            let row = FileMetadata::decode(bytes.as_slice()).unwrap();
+            (row.target_zone_id, row.target_subtree)
+        })
+}
+
 async fn drive_apply_topology_to_convergence(zm: &std::sync::Arc<ZoneManager>, root_zone_id: &str) {
     for _ in 0..50 {
         if zm
@@ -80,9 +92,6 @@ async fn drive_apply_topology_to_convergence(zm: &std::sync::Arc<ZoneManager>, r
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_nested_boot_mount_uses_the_published_ancestor_after_restart_and_retry() {
-    use nexus_raft::transport::proto::nexus::core::FileMetadata;
-    use prost::Message;
-
     let dir = TempDir::new().unwrap();
     let id = mint_random_id();
     write_node_id(dir.path(), id);
@@ -127,25 +136,17 @@ async fn a_nested_boot_mount_uses_the_published_ancestor_after_restart_and_retry
         .wait_for_leader(Duration::from_secs(10)));
     drive_apply_topology_to_convergence(&manager, "root").await;
 
-    let mount = |zone: &nexus_raft::ZoneHandle, path: &str| {
-        tokio::task::block_in_place(|| zone.get_metadata(path))
-            .unwrap()
-            .map(|bytes| {
-                let row = FileMetadata::decode(bytes.as_slice()).unwrap();
-                (row.target_zone_id, row.target_subtree)
-            })
-    };
     assert_eq!(
-        mount(&library, "/public/team"),
+        mounted_at(&library, "/public/team"),
         Some(("teams".into(), "/east".into()))
     );
     assert_eq!(
-        mount(&teams, "/east/docs"),
+        mounted_at(&teams, "/east/docs"),
         Some(("docs".into(), "/".into()))
     );
-    assert_eq!(mount(&root, "/desk/team"), None);
-    assert_eq!(mount(&root, "/desk/team/docs"), None);
-    assert_eq!(mount(&teams, "/docs"), None);
+    assert_eq!(mounted_at(&root, "/desk/team"), None);
+    assert_eq!(mounted_at(&root, "/desk/team/docs"), None);
+    assert_eq!(mounted_at(&teams, "/docs"), None);
     manager.shutdown_async().await;
 }
 
@@ -331,4 +332,124 @@ async fn discover_zones_picks_up_dt_mount_entries_added_at_runtime() {
         second_map, expected,
         "runtime-added DT_MOUNT must be visible without any cache-invalidation call"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shadowed_parent_slot_keeps_the_new_boot_declaration_pending() {
+    let dir = TempDir::new().unwrap();
+    let id = mint_random_id();
+    write_node_id(dir.path(), id);
+    {
+        let (manager, _) = make_node(id, dir.path()).await;
+        for zone in ["root", "library", "teams"] {
+            assert!(manager
+                .create_zone(zone)
+                .unwrap()
+                .wait_for_leader(Duration::from_secs(10)));
+        }
+        // The old boot publisher wrote the nested slot to this physical parent.
+        manager
+            .mount_subtree_async("root", "/desk", "library", "/public", true)
+            .await
+            .unwrap();
+        manager
+            .mount_subtree_async("root", "/desk/team", "teams", "/east", true)
+            .await
+            .unwrap();
+        manager.shutdown_async().await;
+    }
+
+    let (manager, _) = make_node(id, dir.path()).await;
+    for zone in ["root", "library", "teams"] {
+        assert!(manager
+            .get_zone(zone)
+            .unwrap()
+            .wait_for_leader(Duration::from_secs(10)));
+    }
+    let root = manager.get_zone("root").unwrap();
+    let library = manager.get_zone("library").unwrap();
+    let target = Some(("teams".to_owned(), "/east".to_owned()));
+    assert_eq!(mounted_at(&root, "/desk/team"), target);
+    assert_eq!(mounted_at(&library, "/public/team"), None);
+    let declaration =
+        BTreeMap::from([("/desk/team".into(), MountDecl::subtree_of("teams", "/east"))]);
+    manager
+        .bootstrap_static_async(vec![], declaration)
+        .await
+        .unwrap();
+    let converged = manager.apply_topology_async("root").await.unwrap();
+    let observed = (
+        converged,
+        manager.pending_mounts().contains_key("/desk/team"),
+        mounted_at(&root, "/desk/team"),
+        mounted_at(&library, "/public/team"),
+        manager.get_links_count_linearizable("teams").unwrap(),
+    );
+    manager.shutdown_async().await;
+    assert_eq!(
+        observed,
+        (false, true, target, None, Some(1)),
+        "retain the physical slot and its reference until adoption resolves the two parents"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_covered_ancestor_holds_only_declarations_with_conflicting_physical_slots() {
+    let dir = TempDir::new().unwrap();
+    let id = mint_random_id();
+    write_node_id(dir.path(), id);
+    let (manager, _) = make_node(id, dir.path()).await;
+    for zone in ["root", "library", "teams", "docs"] {
+        assert!(manager
+            .create_zone(zone)
+            .unwrap()
+            .wait_for_leader(Duration::from_secs(10)));
+    }
+    for (parent, key, target, subtree) in [
+        ("root", "/desk", "library", "/public"),
+        ("library", "/public/team", "teams", "/east"),
+        ("library", "/public/team/hidden", "docs", "/"),
+        ("library", "/public/back", "root", "/desk/back"),
+        ("root", "/desk/back/preserved", "docs", "/archive"),
+    ] {
+        manager
+            .mount_subtree_async(parent, key, target, subtree, true)
+            .await
+            .unwrap();
+    }
+    let declarations = BTreeMap::from([
+        (
+            "/desk/team/hidden/report".into(),
+            MountDecl::whole_zone("docs"),
+        ),
+        (
+            "/desk/team/hidden-sibling".into(),
+            MountDecl::whole_zone("docs"),
+        ),
+        (
+            "/desk/back/preserved".into(),
+            MountDecl::subtree_of("docs", "/archive"),
+        ),
+    ]);
+    manager
+        .bootstrap_static_async(vec![], declarations)
+        .await
+        .unwrap();
+    let converged = manager.apply_topology_async("root").await.unwrap();
+    let team = manager.get_zone("teams").unwrap();
+    assert_eq!(
+        manager.pending_mounts().keys().collect::<Vec<_>>(),
+        ["/desk/team/hidden/report"]
+    );
+    assert!(!converged);
+    assert_eq!(mounted_at(&team, "/east/hidden/report"), None);
+    assert_eq!(
+        mounted_at(&team, "/east/hidden-sibling"),
+        Some(("docs".into(), "/".into()))
+    );
+    assert_eq!(
+        mounted_at(&manager.get_zone("root").unwrap(), "/desk/back/preserved"),
+        Some(("docs".into(), "/archive".into()))
+    );
+    manager.shutdown_async().await;
 }
