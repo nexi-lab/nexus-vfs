@@ -37,6 +37,32 @@ The existing `test:zone-api-live` CI route builds the current daemon and checks
 Node-versus-Agent authorization through its actual control store. Product
 acceptance also exercises controller installation and session recovery.
 
+## Observe runtime presence on selected nodes
+
+`list-runtime-presence` takes the operator configuration above, a zone ID, and
+optionally other Node endpoints in the same cluster. A single-node deployment
+needs only the first two arguments.
+
+```sh
+nexus-node-operator list-runtime-presence /private/operator.json sharedzone
+nexus-node-operator list-runtime-presence /private/operator.json sharedzone peer.example:2126
+```
+
+Each selected endpoint receives one read of its local runtime registry. Each
+successful row identifies the responding registry, the time the operator
+received its reply, and the agents observed there. An agent is `online` if
+any of its local instances reported online. An agent with only `unknown`
+observations stays `unknown`. An empty array means that registry returned no
+instances for the zone. Agents can hold an identity or receive mailbox
+messages without publishing runtime presence.
+
+An unavailable node, incomplete scope or incompatible reply gets an error
+row and a nonzero process exit. Successful rows remain in the JSON report.
+Repeated observations from the same registry can be identified by `registryId`.
+The report reads current observations without enrolling agents, acquiring
+receiver seats or sending messages. Receiver attachment and running builds
+require evidence from the receiver's host.
+
 ## Replica controller calls
 
 The trusted controller uses `controlReplica`, `issueReplicaCsr` and
