@@ -7,6 +7,10 @@ const ALIAS: &str = "/shared-library";
 const OPERATION_ID: &str = "publish-shared-library";
 
 async fn read_alias(client: &mut RaftApiClient) -> Option<FileMetadata> {
+    read_parent_alias(client, PARENT).await
+}
+
+async fn read_parent_alias(client: &mut RaftApiClient, parent: &str) -> Option<FileMetadata> {
     tokio::time::timeout(TIMEOUT, async {
         while !client.get_cluster_info().await.unwrap().is_leader {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -14,7 +18,7 @@ async fn read_alias(client: &mut RaftApiClient) -> Option<FileMetadata> {
     })
     .await
     .expect("independent parent elects its sole voter");
-    let reply = client.get_metadata(ALIAS, PARENT, true).await.unwrap();
+    let reply = client.get_metadata(ALIAS, parent, true).await.unwrap();
     assert!(reply.success, "{reply:?}");
     match reply.result.unwrap().result.unwrap() {
         raft_query_response::Result::GetMetadataResult(result) => result.metadata,
@@ -254,9 +258,41 @@ async fn a_prior_reader_cannot_reopen_a_parent_with_committed_public_receipts() 
 
 #[test]
 fn operator_mount_on_a_target_learner_reaches_the_elected_voter() {
+    mount_from_learner(LearnerZone::Target);
+}
+
+#[test]
+fn operator_mount_on_a_parent_learner_reaches_the_elected_voter() {
+    mount_from_learner(LearnerZone::NewParent);
+}
+
+#[test]
+fn operator_mount_on_an_enrolled_parent_learner_reaches_the_elected_voter() {
+    mount_from_learner(LearnerZone::EnrolledParent);
+}
+
+enum LearnerZone {
+    Target,
+    NewParent,
+    EnrolledParent,
+}
+
+fn mount_from_learner(role: LearnerZone) {
     let directory = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
     let [ingress, voter] = [41, 42].map(|id| Member::new(directory.path(), id, &ca, &key));
+    let parent_is_remote = !matches!(role, LearnerZone::Target);
+    let (parent_zone, target_zone, parent_member) = if parent_is_remote {
+        (ZONE, PARENT, &voter)
+    } else {
+        (PARENT, ZONE, &ingress)
+    };
+    if parent_is_remote {
+        // The parent and ingress operators share one control journal. Only its
+        // founder holds the CA signing key in this disposable deployment.
+        let host = nexus_raft::node_storage::host_directory(&ingress.data).unwrap();
+        std::fs::remove_file(host.join("tls").join("ca-key.pem")).unwrap();
+    }
     let joining = ingress.open_manager();
     joining.join_zone(ZONE, true).unwrap();
     joining.shutdown();
@@ -274,15 +310,53 @@ fn operator_mount_on_a_target_learner_reaches_the_elected_voter() {
         let (_voter, mut owner) =
             super::managed_mount_target::reopen_public_api(&voter, common::bin()).await;
         owner
-            .zone_create(ZONE, "create-remote-mount-target", "")
+            .zone_create(ZONE, "create-voter-zone", "")
             .await
             .unwrap();
-        let (_ingress, mut operator) =
-            super::managed_mount_target::reopen_public_api(&ingress, common::bin()).await;
+        if matches!(role, LearnerZone::EnrolledParent) {
+            let witness_target = "first-mount-target";
+            owner
+                .zone_create(witness_target, "create-first-target", "")
+                .await
+                .unwrap();
+            let first = owner
+                .zone_mount(parent_zone, "/first", witness_target, "found-parent", "")
+                .await
+                .unwrap();
+            assert_eq!(first.mount.unwrap().i_links_count, 1);
+            let released = owner
+                .zone_unmount(parent_zone, "/first", "release-first", "")
+                .await
+                .unwrap();
+            assert_eq!(released.mount.unwrap().i_links_count, 0);
+        }
+        let (_ingress, mut operator) = if parent_is_remote {
+            let mut daemon = ingress.discover(common::bin(), &voter, TIMEOUT).await;
+            daemon
+                .wait_for_log("ZoneRuntimeService live", TIMEOUT)
+                .await
+                .unwrap();
+            let mut api = super::managed_mount_target::public_api(&ingress).await;
+            let created = api
+                .get_zone_operation("create-voter-zone", "")
+                .await
+                .unwrap();
+            assert_eq!(created.status, "COMPLETED");
+            (daemon, api)
+        } else {
+            super::managed_mount_target::reopen_public_api(&ingress, common::bin()).await
+        };
         operator
-            .zone_create(PARENT, "create-ingress-parent", "")
+            .zone_create(PARENT, "create-ingress-zone", "")
             .await
             .unwrap();
+        if parent_is_remote {
+            let created = owner
+                .get_zone_operation("create-ingress-zone", "")
+                .await
+                .unwrap();
+            assert_eq!(created.status, "COMPLETED");
+        }
         ingress.join(&voter.endpoint(), ZONE, true, TIMEOUT).await;
         let mut writer = client(&voter.endpoint(), &config).await;
         let mut learner = client(&ingress.endpoint(), &config).await;
@@ -290,6 +364,7 @@ fn operator_mount_on_a_target_learner_reaches_the_elected_voter() {
         await_local_marker(&mut learner, "leader-and-learner").await;
         let view = learner.get_cluster_info().await.unwrap();
         assert!(!view.is_leader);
+        assert_eq!(view.leader_id, voter.id);
         let membership = view.config.unwrap();
         assert_eq!(
             membership.voters.iter().map(|m| m.id).collect::<Vec<_>>(),
@@ -299,21 +374,35 @@ fn operator_mount_on_a_target_learner_reaches_the_elected_voter() {
             membership.learners.iter().map(|m| m.id).collect::<Vec<_>>(),
             [ingress.id]
         );
-        let mut reader = RaftApiClient::connect(&ingress.endpoint(), config)
+        let mut reader = RaftApiClient::connect(&parent_member.endpoint(), config)
             .await
             .unwrap()
-            .with_zone_id(PARENT.into());
-        assert!(read_alias(&mut reader).await.is_none());
-        let receipt = operator
-            .zone_mount(PARENT, ALIAS, ZONE, OPERATION_ID, "")
-            .await
-            .expect("a healthy learner submits its fresh transfer to its sole target voter");
+            .with_zone_id(parent_zone.into());
+        assert!(read_parent_alias(&mut reader, parent_zone).await.is_none());
+        let result = operator
+            .zone_mount(parent_zone, ALIAS, target_zone, OPERATION_ID, "")
+            .await;
+        let receipt = match result {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let record = operator.get_zone_operation(OPERATION_ID, "").await;
+                let published = read_parent_alias(&mut reader, parent_zone).await.is_some();
+                panic!("mount through learner failed: {error}, original operation: {record:?}, alias published: {published}");
+            }
+        };
         assert_eq!(receipt.mount.unwrap().i_links_count, 1);
-        assert_eq!(read_alias(&mut reader).await.unwrap().target_zone_id, ZONE);
+        assert_eq!(
+            read_parent_alias(&mut reader, parent_zone)
+                .await
+                .unwrap()
+                .target_zone_id,
+            target_zone
+        );
         let receipt = operator
-            .zone_unmount(PARENT, ALIAS, "release-from-learner", "")
+            .zone_unmount(parent_zone, ALIAS, "release-from-learner", "")
             .await
             .unwrap();
         assert_eq!(receipt.mount.unwrap().i_links_count, 0);
+        assert!(read_parent_alias(&mut reader, parent_zone).await.is_none());
     });
 }
