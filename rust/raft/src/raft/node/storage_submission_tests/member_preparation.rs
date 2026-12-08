@@ -485,3 +485,96 @@ async fn managed_follower_installs_selected_readers_and_keeps_them_after_restart
         .mount_target_initialized()
         .unwrap());
 }
+
+#[tokio::test]
+async fn newly_elected_leader_fences_membership_across_an_inherited_reader_proposal() {
+    let (source, mut previous, directory) = node(MembershipPolicy::Managed);
+    drive(&mut previous, source.campaign()).await.unwrap();
+    drive(
+        &mut previous,
+        source.propose_conf_change(ConfChangeType::AddNode, 2, vec![]),
+    )
+    .await
+    .unwrap();
+    let reader = MemberReader::MountReferences;
+    drive(&mut previous, source.prepare_reader_store(reader, true))
+        .await
+        .unwrap();
+    let observed = previous.storage_activation_view().unwrap();
+    let (tx, _unconfirmed) = oneshot::channel();
+    source
+        .msg_tx
+        .try_send(RaftMsg::ProposeStorage {
+            submission: StorageSubmission {
+                command: Command::RequireMemberReader(reader),
+                protocol: StorageProtocol::MemberReaders,
+                configuration: Some(observed),
+            },
+            tx,
+        })
+        .unwrap();
+    previous.process_messages();
+    previous.advance().await.unwrap();
+    let suffix = previous.raw_node.store().last_index_impl().unwrap();
+    assert!(
+        suffix
+            > previous
+                .raw_node
+                .store()
+                .initial_state_impl()
+                .unwrap()
+                .hard_state
+                .commit
+    );
+    let config = source.config().clone();
+    drop((source, previous));
+
+    let disk = RaftStorage::open(directory.path()).unwrap();
+    let store = RedbStore::open(directory.path().join("state")).unwrap();
+    let (reopened, mut leader) =
+        ZoneConsensus::new(config, disk, FullStateMachine::new(&store).unwrap(), None).unwrap();
+    let addition = ConfChange {
+        node_id: 3,
+        change_type: ConfChangeType::AddLearnerNode,
+        ..Default::default()
+    };
+    let stale = reopened.prepare_member(addition).await.unwrap();
+    // Drive raft-rs through election, stopping before a majority can acknowledge
+    // the first entry of the new term.
+    leader.raw_node.raft.become_candidate();
+    leader.raw_node.raft.become_leader();
+    assert!(!leader.reader_selection_pending());
+    assert_eq!(leader.raw_node.raft.pending_conf_index, suffix);
+    assert!(leader.storage_activation_view().is_err());
+    assert!(leader
+        .admit_member(stale)
+        .unwrap_err()
+        .to_string()
+        .contains("pending"));
+
+    leader.advance().await.unwrap();
+    let ack = Message {
+        msg_type: raft::eraftpb::MessageType::MsgAppendResponse,
+        from: 2,
+        to: 1,
+        term: leader.raw_node.raft.term,
+        index: leader.raw_node.store().last_index_impl().unwrap(),
+        ..Default::default()
+    };
+    leader.raw_node.step(ack).unwrap();
+    while leader.has_ready() {
+        leader.advance().await.unwrap();
+    }
+    assert!(reader.included(
+        reopened
+            .state_machine
+            .read()
+            .await
+            .required_member_readers()
+            .unwrap()
+    ));
+    assert_eq!(
+        leader.storage_activation_view().unwrap().member_ids(),
+        [1, 2]
+    );
+}
