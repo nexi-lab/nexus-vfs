@@ -488,3 +488,102 @@ fn mount_from_learner(role: LearnerZone) {
         ));
     });
 }
+
+#[test]
+fn kernel_unlink_through_a_parent_learner_releases_only_the_original_alias() {
+    use kernel::kernel::{Kernel, OperationContext, UnlinkRequest};
+    use nexus_raft::distributed_coordinator::RaftDistributedCoordinator;
+    use nexus_raft::zone_meta_store::ZoneMetaStore;
+    use std::sync::Arc;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [voter, learner] = [41, 42].map(|id| Member::new(directory.path(), id, &ca, &key));
+    let owner = voter.open_manager();
+    let ingress = learner.open_manager();
+    let root = owner.create_zone("root").unwrap();
+    let archive = owner.create_zone(ZONE).unwrap();
+    assert!(root.wait_for_leader(TIMEOUT));
+    assert!(archive.wait_for_leader(TIMEOUT));
+    let rt = owner.runtime_handle();
+    let receipt = rt
+        .block_on(
+            archive
+                .consensus_node()
+                .commit_mount_reference(Operation::Found { target: [31; 16] }),
+        )
+        .unwrap();
+    assert_eq!(receipt.decision, Decision::Accepted);
+    for path in [ALIAS, "/survivor"] {
+        owner.mount("root", path, ZONE, true).unwrap();
+    }
+    for zone in [ZONE, "root"] {
+        ingress.join_zone(zone, true).unwrap();
+        rt.block_on(learner.join(&voter.endpoint(), zone, true, TIMEOUT));
+    }
+    let parent = ingress.get_zone("root").unwrap();
+    let expected = root.get_metadata(ALIAS).unwrap().unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while parent.get_metadata(ALIAS).unwrap().as_deref() != Some(expected.as_slice()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the learner must apply the original alias before unlink"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let node = parent.consensus_node();
+    assert_eq!(node.leader_id(), Some(voter.id));
+    assert!(rt
+        .block_on(node.membership())
+        .unwrap()
+        .learners
+        .contains(&learner.id));
+    let survivor = root.get_metadata("/survivor").unwrap().unwrap();
+    let kernel = Arc::new(Kernel::new());
+    let runtime = ingress.runtime_handle();
+    let router = kernel.vfs_router_arc();
+    router.add_mount("/", "root", None, false);
+    router.install_metastore(
+        &Kernel::canonical_mount_key("/", "root"),
+        Arc::new(ZoneMetaStore::new(node, runtime.clone(), "/".into())),
+    );
+    let peers = Arc::new(transport::federation::FederationClient::new(
+        runtime.clone(),
+        Some(learner.tls.clone()),
+    ));
+    Arc::new(RaftDistributedCoordinator::new()).install_with_kernel(
+        ingress.clone(),
+        runtime,
+        &learner.endpoint(),
+        &kernel,
+        peers,
+    );
+    assert_eq!(owner.get_links_count_linearizable(ZONE).unwrap(), Some(2));
+    let result = kernel
+        .sys_unlink(
+            &[UnlinkRequest {
+                path: ALIAS.to_owned(),
+                recursive: false,
+            }],
+            &OperationContext::new("librarian", "root", true, None, true),
+        )
+        .pop()
+        .unwrap();
+    let count = owner.get_links_count_linearizable(ZONE).unwrap();
+    let retained = root.get_metadata(ALIAS).unwrap().as_deref() == Some(expected.as_slice());
+    let visible = kernel
+        .try_stat(ALIAS, "root")
+        .unwrap()
+        .map(|s| s.entry_type);
+    assert_eq!(root.get_metadata("/survivor").unwrap(), Some(survivor));
+    ingress.shutdown();
+    owner.shutdown();
+    let unlink = result.unwrap_or_else(|error| {
+        panic!("learner unlink: {error}; original retained={retained}, links={count:?}")
+    });
+    assert!(unlink.hit);
+    assert_eq!(unlink.entry_type, kernel::meta_store::DT_MOUNT);
+    assert!(!retained);
+    assert_ne!(visible, Some(kernel::meta_store::DT_MOUNT));
+    assert_eq!(count, Some(1));
+}
