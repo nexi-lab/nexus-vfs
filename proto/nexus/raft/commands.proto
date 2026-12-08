@@ -98,6 +98,7 @@ message RaftQuery {
     GetMetadata get_metadata = 1;
     ListMetadata list_metadata = 2;
     GetLockInfo get_lock_info = 3;
+    GetLockOccupancy get_lock_occupancy = 4;
     GetFilePublication get_file_publication = 5;
   }
 }
@@ -132,6 +133,12 @@ message GetLockInfo {
   string zone_id = 2;
 }
 
+// Sample expiry for 1 through 256 lock keys in the outer request's zone.
+// Requires Node mTLS and read_from_leader. Keys are in the zone's namespace.
+message GetLockOccupancy {
+  repeated string lock_ids = 1;
+}
+
 // === Query Response ===
 
 // RaftQueryResponse is returned for read queries.
@@ -142,6 +149,7 @@ message RaftQueryResponse {
     GetMetadataResult get_metadata_result = 3;
     ListMetadataResult list_metadata_result = 4;
     LockInfoResult lock_info_result = 5;
+    LockOccupancyResult lock_occupancy_result = 6;
     FilePublicationResult file_publication = 7;
   }
 }
@@ -165,4 +173,10 @@ message LockInfoResult {
   int64 expires_at_ms = 3;
   int32 max_holders = 4;
   int32 current_holders = 5;
+}
+
+// Counts correspond to the request keys in order at one quorum-backed read.
+message LockOccupancyResult {
+  uint64 observed_at_unix_secs = 1;
+  repeated uint32 unexpired_holders = 2;
 }

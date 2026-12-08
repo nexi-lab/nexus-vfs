@@ -6,6 +6,8 @@ mod common;
 mod enrollment;
 #[path = "node_rpc_boundaries/listener_start.rs"]
 mod listener_start;
+#[path = "node_rpc_boundaries/lock_occupancy.rs"]
+mod lock_occupancy;
 #[path = "node_rpc_boundaries/member_preparation.rs"]
 mod member_preparation;
 #[path = "node_rpc_boundaries/mount_transfer.rs"]
