@@ -76,18 +76,22 @@ async fn same_name_after_refounding_does_not_confirm_a_retired_publication() {
         BUDGET,
     )
     .await;
-    runtime
+    let second = runtime
         .zone_mount("root", "/second", ZONE, "publish-original", "")
         .await
         .unwrap();
-    for (path, operation) in [
-        ("/second", "withdraw-original"),
-        ("/shared", "withdraw-shared"),
+    assert_eq!(second.mount.unwrap().i_links_count, 2);
+    for (path, operation, remaining) in [
+        ("/second", "withdraw-original", 1),
+        ("/shared", "withdraw-shared", 0),
     ] {
-        runtime
+        let released = runtime
             .zone_unmount("root", path, operation, "")
             .await
             .unwrap();
+        let mount = released.mount.unwrap();
+        assert_eq!(mount.target_zone_id, ZONE);
+        assert_eq!(mount.i_links_count, remaining);
     }
     let gone = runtime
         .zone_deprovision(ZONE, "retire-original", "")
