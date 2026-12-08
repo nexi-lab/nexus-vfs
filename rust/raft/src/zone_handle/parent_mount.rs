@@ -1,7 +1,7 @@
 //! Bind a namespace to its zone and drive the next change against its selected target.
 use super::ZoneHandle;
 use crate::raft::{
-    mount_parent::{Id, Intent, Operation, Outcome, Parent, Selection, Status},
+    mount_parent::{DeclaredSlot, Id, Intent, Operation, Outcome, Parent, Selection, Status},
     RaftError, Result, StorageActivationView,
 };
 
@@ -159,28 +159,23 @@ impl ZoneHandle {
         target_open: bool,
     ) -> Result<bool> {
         let observe = || {
-            self.node.confirmed_read(|sm| {
-                let Some(owner) = sm.mount_parent_identity()? else {
-                    if sm.has_unenrolled_mounts()? {
-                        return Err(RaftError::InvalidState(
-                            "existing mounts require parent enrollment".into(),
-                        ));
-                    }
-                    return Ok(None);
-                };
-                if owner.zone != self.zone_id() {
-                    return Err(RaftError::InvalidState("wrong parent zone".into()));
-                }
-                Ok(Some((
-                    owner.id,
-                    sm.declared_mount_status(owner.id, path, &selection)?,
-                )))
-            })
+            self.node
+                .confirmed_read(|sm| sm.declared_slot(self.zone_id(), path, &selection))
         };
         let (parent, slot) = match observe().await? {
-            Some(observed) => observed,
-            None if !target_open => return Ok(false),
-            None => (self.ensure_mount_parent().await?.id, None),
+            DeclaredSlot::Owned(parent, slot) => (parent, slot),
+            DeclaredSlot::Unenrolled(_) if !target_open => return Ok(false),
+            DeclaredSlot::Unenrolled(inventory) => {
+                let occupied = tokio::task::spawn_blocking(move || inventory.contains_mount())
+                    .await
+                    .map_err(|error| RaftError::Storage(error.to_string()))??;
+                if occupied {
+                    return Err(RaftError::InvalidState(
+                        "existing mounts require parent enrollment".into(),
+                    ));
+                }
+                (self.ensure_mount_parent().await?.id, None)
+            }
         };
         let status = match slot {
             Some(status) => status,
@@ -213,7 +208,9 @@ impl ZoneHandle {
             return Ok(status == Status::Mounted);
         }
         self.settle_next_mount(selection.target, target).await?;
-        Ok(observe().await? == Some((parent, Some(Status::Mounted))))
+        Ok(
+            matches!(observe().await?, DeclaredSlot::Owned(id, Some(Status::Mounted)) if id == parent),
+        )
     }
 
     pub async fn accept_parent_mount(
