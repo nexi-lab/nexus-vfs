@@ -347,6 +347,8 @@ fn addr_in_use(e: &(dyn std::error::Error + 'static)) -> bool {
 
 /// Multi-zone raft registry owner (pure Rust, kernel-internal).
 pub struct ZoneManager {
+    /// Format selected when this listener explicitly founds a federation data zone.
+    federation_origin: crate::raft::NewZone,
     pub(crate) mount_projection: Arc<kernel::vfs_router::MountProjection>,
     registry: Arc<ZoneRaftRegistry>,
     /// The runtime every zone's `transport_loop` and the gRPC server run on.
@@ -552,6 +554,19 @@ impl PreparedZoneManager {
             foreign_ca_verifier,
             prepared_listener,
         } = self;
+        // A managed home already requires a format-aware daemon. In a flat
+        // installation, upgrading a default mount here would also upgrade root
+        // and prevent the prior daemon from serving any of its other zones.
+        let root = std::path::Path::new(base_path);
+        let federation_origin = if tls_config.is_some()
+            && crate::node_storage::host_directory(root)
+                .map_err(|e| RaftError::Storage(format!("resolve node home: {e}")))?
+                != root
+        {
+            crate::raft::NewZone::MountTarget
+        } else {
+            crate::raft::NewZone::Plain
+        };
         let bind_addr = bind_socket.to_string();
         // This runtime hosts BOTH the tonic gRPC server (accept loop +
         // per-connection HTTP/2 handshakes for raft and VFS) and every
@@ -741,6 +756,7 @@ impl PreparedZoneManager {
         );
 
         let manager = Arc::new(ZoneManager {
+            federation_origin,
             mount_projection: Arc::default(),
             registry,
             runtime,
@@ -1131,12 +1147,21 @@ impl ZoneManager {
         self.registry.seeds()
     }
 
-    /// Get an existing zone handle, or create the zone and return a handle to
-    /// it. Called from `Kernel::sys_setattr(DT_MOUNT)` leader path.
-    /// Idempotent: subsequent calls for an existing zone skip the raft
-    /// ConfState bootstrap and return the cached node.
+    /// Open an existing Raft group or create one with its ordinary initial format.
     pub fn get_or_create_zone(&self, zone_id: &str) -> Result<Arc<ZoneHandle>> {
         self.create_zone(zone_id)
+    }
+
+    /// Found a named federation data zone or reopen its existing group. A fresh
+    /// authenticated founder in a managed home publishes its own physical
+    /// mount identity. Existing stores retain their founding format.
+    pub fn found_federation_zone(&self, zone_id: &str) -> Result<Arc<ZoneHandle>> {
+        let origin = if contracts::RESERVED_ZONE_IDS.contains(&zone_id) {
+            crate::raft::NewZone::Plain
+        } else {
+            self.federation_origin
+        };
+        self.create_zone_with(zone_id, origin)
     }
 
     /// The network replica ID. Per-zone status reports the root's local ID.
@@ -1400,7 +1425,7 @@ impl ZoneManager {
                 deprovisioned.insert(zone_id.clone());
                 continue;
             }
-            self.create_zone(zone_id)?;
+            self.found_federation_zone(zone_id)?;
         }
         let mut pending = BTreeMap::new();
         for (path, decl) in mounts {
@@ -2763,6 +2788,93 @@ mod tests {
         )
         .expect("ZoneManager");
         (zm, dir)
+    }
+
+    #[test]
+    fn data_zone_genesis_preserves_the_original_format_across_reopen() {
+        fn target(zone: Arc<ZoneHandle>) -> Option<[u8; 16]> {
+            assert!(zone.wait_for_leader(std::time::Duration::from_secs(10)));
+            zone.runtime_handle()
+                .block_on(
+                    zone.consensus_node()
+                        .confirmed_read(crate::raft::FullStateMachine::mount_reference_target),
+                )
+                .unwrap()
+        }
+
+        let directory = TempDir::new().unwrap();
+        let managed = directory.path().join("managed");
+        let id = crate::raft::prepare_empty_node(&managed, None).unwrap();
+        let (ca_pem, ca_key) = crate::transport::generate_zone_ca("root").unwrap();
+        let (cert_pem, key_pem) =
+            crate::transport::generate_node_cert(id, "root", &ca_pem, &ca_key, &[], None).unwrap();
+        let tls = Some(TlsConfig {
+            cert_pem,
+            key_pem,
+            ca_pem,
+        });
+        let open = |path: &std::path::Path, identity| {
+            ZoneManager::with_node_id_profile(
+                "test-host",
+                id,
+                path.to_str().unwrap(),
+                Vec::new(),
+                "127.0.0.1:0",
+                SharedTlsConfig::new(identity),
+                None,
+                None,
+                ZoneLoadPolicy::OnDemand,
+                RuntimeProfile::Networked,
+            )
+            .unwrap()
+        };
+        let flat = open(&directory.path().join("flat"), tls.clone());
+        assert_eq!(
+            target(flat.found_federation_zone("documents").unwrap()),
+            None
+        );
+        flat.shutdown();
+        drop(flat);
+        let secured = open(&managed, tls.clone());
+        assert_eq!(target(secured.create_zone("existing").unwrap()), None);
+        assert_eq!(
+            target(secured.found_federation_zone("existing").unwrap()),
+            None
+        );
+        for zone in contracts::RESERVED_ZONE_IDS {
+            assert_eq!(target(secured.found_federation_zone(zone).unwrap()), None);
+        }
+        let original = target(secured.found_federation_zone("documents").unwrap())
+            .expect("fresh federation data zone has a physical target");
+        secured.shutdown();
+        drop(secured);
+
+        let reopened = open(&managed, None);
+        assert_eq!(
+            target(reopened.found_federation_zone("existing").unwrap()),
+            None
+        );
+        assert_eq!(
+            target(reopened.found_federation_zone("documents").unwrap()),
+            Some(original)
+        );
+        assert_eq!(
+            target(reopened.found_federation_zone("plain").unwrap()),
+            None
+        );
+        reopened.shutdown();
+        drop(reopened);
+
+        let restored = open(&managed, tls);
+        assert_eq!(
+            target(restored.found_federation_zone("plain").unwrap()),
+            None
+        );
+        assert_eq!(
+            target(restored.found_federation_zone("documents").unwrap()),
+            Some(original)
+        );
+        restored.shutdown();
     }
 
     #[test]

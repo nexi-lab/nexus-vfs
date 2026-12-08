@@ -1,4 +1,4 @@
-use super::{common, initialize, operator};
+use super::{common, initialize, mint_reader, operator};
 use std::{path::Path, process::Output, time::Duration};
 
 const ZONE: &str = "library";
@@ -47,6 +47,10 @@ async fn same_name_after_refounding_does_not_confirm_a_retired_publication() {
     };
     let mut original = boot(false);
     original.wait_ready(BUDGET).await.unwrap();
+    drop(original);
+    let agent = mint_reader(home, &data);
+    let mut original = boot(false);
+    original.wait_ready(BUDGET).await.unwrap();
     let confirmed = inspect(home, &data, &address, Some(expected));
     assert!(
         confirmed.status.success(),
@@ -76,25 +80,41 @@ async fn same_name_after_refounding_does_not_confirm_a_retired_publication() {
         BUDGET,
     )
     .await;
-    runtime
+    let second = runtime
         .zone_mount("root", "/second", ZONE, "publish-original", "")
         .await
         .unwrap();
-    for (path, operation) in [
-        ("/second", "withdraw-original"),
-        ("/shared", "withdraw-shared"),
+    assert_eq!(second.mount.unwrap().i_links_count, 2);
+    let mut client = common::Vfs::connect_as_agent(port, &agent, BUDGET).await;
+    let payload = b"same publication through either alias";
+    client
+        .write_file("/second/report", payload, "")
+        .await
+        .unwrap();
+    for (path, operation, remaining) in [
+        ("/second", "withdraw-original", 1),
+        ("/shared", "withdraw-shared", 0),
     ] {
-        runtime
+        let released = runtime
             .zone_unmount("root", path, operation, "")
             .await
             .unwrap();
+        let mount = released.mount.unwrap();
+        assert_eq!(mount.target_zone_id, ZONE);
+        assert_eq!(mount.i_links_count, remaining);
+        if remaining == 1 {
+            assert_eq!(
+                client.read_file("/shared/report", "").await.unwrap(),
+                payload
+            );
+        }
     }
     let gone = runtime
         .zone_deprovision(ZONE, "retire-original", "")
         .await
         .unwrap();
     assert_eq!(gone.outcome, "DEPROVISIONED");
-    drop((runtime, original));
+    drop((client, runtime, original));
 
     let mut replacement = boot(true);
     replacement.wait_ready(BUDGET).await.unwrap();

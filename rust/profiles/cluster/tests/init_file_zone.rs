@@ -40,6 +40,30 @@ fn initialize(root: &Path, data: &Path) -> Command {
     cmd
 }
 
+fn mint_reader(root: &Path, data: &Path) -> lib::transport_primitives::LoadedCredential {
+    let minted = operator(root, data)
+        .args([
+            "auth",
+            "mint",
+            "--subject-type",
+            "agent",
+            "--subject-id",
+            "reader",
+            "--name",
+            "reader",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        minted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&minted.stderr)
+    );
+    common::agent_credential(Path::new(
+        std::str::from_utf8(&minted.stdout).unwrap().trim(),
+    ))
+}
+
 fn serve_mount(root: &Path, data: &Path, zone: &str, address: &str) -> common::Daemon {
     let child = operator(root, data)
         .env("RUST_LOG", "info")
@@ -78,27 +102,7 @@ async fn serve_fresh_zone(zone: &str) {
     let mut founder = serve();
     founder.wait_ready(BUDGET).await.unwrap();
     drop(founder);
-    let minted = operator(root.path(), &data)
-        .args([
-            "auth",
-            "mint",
-            "--subject-type",
-            "agent",
-            "--subject-id",
-            "reader",
-            "--name",
-            "reader",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        minted.status.success(),
-        "{}",
-        String::from_utf8_lossy(&minted.stderr)
-    );
-    let agent = common::agent_credential(Path::new(
-        std::str::from_utf8(&minted.stdout).unwrap().trim(),
-    ));
+    let agent = mint_reader(root.path(), &data);
 
     let mut founder = serve();
     founder.wait_ready(BUDGET).await.unwrap();
