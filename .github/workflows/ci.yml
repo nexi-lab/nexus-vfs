@@ -49,6 +49,8 @@ jobs:
       - name: Recover membership without the gRPC transport
         if: runner.os == 'Linux'
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --no-default-features --features consensus --test test_membership_recovery
+      - name: Recover nested mounts through the published namespace
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --test test_discover_zones --test test_zone_manager_under_tokio_main
       - name: "Database bootstrap: Committed record notifications on the native filesystem"
         run: 'cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata -- record_wakeup::'
       - name: "Database bootstrap: Owned WAL I/O and background retirement on the native filesystem"
