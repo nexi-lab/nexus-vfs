@@ -72,7 +72,7 @@ jobs:
         if: runner.os != 'Linux'
         run: |
           cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib -- transport::snapshot_transfer::tests raft::node::tests::snapshot_retention
-          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_append_backlog_slow_link --test test_snapshot_transfer_compaction
+          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_append_backlog_slow_link --test test_snapshot_transfer_compaction --test test_offline_snapshot_recovery
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test test_snapshot_redelivery --test advisory_locks_follow_shared_mounts
       - name: "CAS publication: Kernel boot and CAS publication on the native filesystem"
         run: cargo --config .github/ci/functional-tests.toml test -p kernel --test cas_publication --test boot_metastore

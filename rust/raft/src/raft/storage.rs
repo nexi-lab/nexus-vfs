@@ -52,6 +52,8 @@ const KEY_LOG_BOUNDARY_TERM: &[u8] = b"log_boundary_term";
 ///     └── first_index -> u64
 /// ```
 ///
+/// Cloned handles refer to the same redb database and tables.
+#[derive(Clone)]
 pub struct RaftStorage {
     /// Underlying redb store.
     store: RedbStore,

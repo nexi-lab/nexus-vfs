@@ -67,7 +67,7 @@ pub(super) fn recover<S: StateMachine>(
             config.membership_policy,
             storage.replica_control_reader_required()?,
         )?;
-        apply_witness_snapshot_cut(config, state, base)?;
+        apply_witness_snapshot_cut(config.is_witness, state, base)?;
         if state.last_applied_index() < base {
             return Err(RaftError::InvalidState(format!(
                 "snapshot did not restore application index {base}"
@@ -140,11 +140,11 @@ pub(super) fn recover<S: StateMachine>(
 
 /// A witness acknowledges the snapshot cut without materializing its application data.
 pub(super) fn apply_witness_snapshot_cut<S: StateMachine>(
-    config: &RaftConfig,
+    is_witness: bool,
     state: &mut S,
     index: u64,
 ) -> Result<()> {
-    if config.is_witness && state.last_applied_index() < index {
+    if is_witness && state.last_applied_index() < index {
         state.apply(index, &Command::Noop)?;
     }
     Ok(())
