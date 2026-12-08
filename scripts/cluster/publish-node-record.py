@@ -83,18 +83,32 @@ def assert_private(path):
             raise ValueError(f'node record path is not private to the owner: {path}')
 
 
-def publish(record, target):
-    if not target.parent.exists():
+def create_private_directory(path):
+    if path.is_dir():
+        return
+    try:
         if os.name == 'nt':
-            private_windows_create(target.parent, directory=True)
+            private_windows_create(path, directory=True)
         else:
-            target.parent.mkdir(mode=0o700)
+            path.mkdir(mode=0o700)
+    except FileExistsError:
+        if not path.is_dir():
+            raise
+
+
+def existing_record(record, target):
+    assert_private(target)
+    if json.loads(target.read_text(encoding='utf-8')) != record:
+        raise ValueError('another node record already exists; refusing to retarget it')
+    return 'already-published'
+
+
+def publish(record, target):
+    create_private_directory(target.parent.parent)
+    create_private_directory(target.parent)
     assert_private(target.parent)
     if target.exists():
-        assert_private(target)
-        if json.loads(target.read_text(encoding='utf-8')) != record:
-            raise ValueError('another node record already exists; refusing to retarget it')
-        return 'already-published'
+        return existing_record(record, target)
     temporary = target.with_name('.node.json.' + uuid.uuid4().hex + '.tmp')
     payload = (json.dumps(record, indent=2) + '\n').encode('utf-8')
     try:
@@ -108,7 +122,10 @@ def publish(record, target):
                 os.fsync(stream.fileno())
         assert_private(temporary)
         # Atomic, no-clobber first publication. A competing owner cannot be replaced.
-        os.link(temporary, target)
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            return existing_record(record, target)
         assert_private(target)
     finally:
         temporary.unlink(missing_ok=True)
