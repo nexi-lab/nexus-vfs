@@ -6,8 +6,8 @@ import { NexusNodeOperatorClient, NexusOperatorOutcomeUnknown } from '../dist/in
 import { runtimePresence } from './runtime-presence.mjs'
 
 const [operation, configFile, argument, ...peers] = process.argv.slice(2)
-assert(['list-session-minters', 'ensure-session-minter', 'list-runtime-presence'].includes(operation),
-  'Expected list-session-minters, ensure-session-minter or list-runtime-presence')
+assert(['list-session-minters', 'ensure-session-minter', 'list-runtime-presence', 'list-registered-agents'].includes(operation),
+  'Expected list-session-minters, ensure-session-minter, list-runtime-presence or list-registered-agents')
 assert(configFile, 'Supply a private operator configuration file')
 if (process.platform !== 'win32') {
   const metadata = statSync(configFile)
@@ -24,9 +24,14 @@ try {
     if (result.nodes.some(node => node.error !== undefined)) process.exitCode = 1
   } else {
     client = new NexusNodeOperatorClient(config.endpoint, config.tls)
-    result = operation === 'list-session-minters'
-      ? { agentIds: await client.listSessionMinters(), mutationSubmitted: false }
-      : await client.ensureSessionMinter(argument)
+    if (operation === 'list-registered-agents') {
+      if (argument !== undefined) throw new Error('list-registered-agents takes only the operator configuration')
+      result = { endpoint: config.endpoint, agentNames: await client.listRegisteredAgents() }
+    } else if (operation === 'list-session-minters') {
+      result = { agentIds: await client.listSessionMinters(), mutationSubmitted: false }
+    } else {
+      result = await client.ensureSessionMinter(argument)
+    }
   }
   console.log(JSON.stringify(result))
 } catch (error) {

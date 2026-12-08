@@ -14,6 +14,8 @@ mod mount_transfer;
 mod reader_capability;
 #[path = "node_rpc_boundaries/reader_preparation.rs"]
 mod reader_preparation;
+#[path = "node_rpc_boundaries/registered_agents.rs"]
+mod registered_agents;
 #[path = "node_rpc_boundaries/replica_join.rs"]
 mod replica_join;
 #[path = "node_rpc_boundaries/replica_transport.rs"]

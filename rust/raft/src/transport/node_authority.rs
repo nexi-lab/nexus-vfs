@@ -65,8 +65,7 @@ pub(super) fn current_replica_id(extensions: &http::Extensions) -> Result<Option
     }
 }
 
-/// Storage format preparation requires Node authority even on a development
-/// listener. Numeric replica identity alone carries no control authority.
+/// Require a local Node mTLS identity for privileged control-plane operations.
 pub(super) fn require_authenticated_control_node(
     extensions: &http::Extensions,
 ) -> Result<(), Status> {
@@ -77,7 +76,7 @@ pub(super) fn control_node_id(extensions: &http::Extensions) -> Result<u64, Stat
     match authenticated_peer(extensions)? {
         Some(AuthenticatedPeer::Node(id)) => Ok(id),
         _ => Err(Status::permission_denied(
-            "control operation requires a cluster Node mTLS connection",
+            "operation requires a cluster Node mTLS connection",
         )),
     }
 }
