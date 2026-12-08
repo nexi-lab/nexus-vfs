@@ -162,6 +162,27 @@ pub(crate) fn path_matches_prefix(path: &str, normalized_prefix: &str) -> bool {
     }
 }
 
+fn plain_mount_entry(
+    handle: &tokio::runtime::Handle,
+    parent_node: &ZoneConsensus<FullStateMachine>,
+    path: &str,
+) -> Result<Option<crate::transport::proto::nexus::core::FileMetadata>> {
+    bridge_block_on(
+        handle,
+        parent_node.confirmed_read(|sm| {
+            if sm.mount_parent_identity()?.is_some() {
+                return Err(RaftError::InvalidState(
+                    "qualified parent requires an enrolled mount target".into(),
+                ));
+            }
+            sm.get_metadata(path)
+        }),
+    )?
+    .map(|bytes| decode_file_metadata(&bytes))
+    .transpose()
+    .map_err(|e| RaftError::Storage(format!("decode mount point {path}: {e}")))
+}
+
 fn propose_set_metadata(
     handle: &tokio::runtime::Handle,
     node: &ZoneConsensus<FullStateMachine>,
@@ -1589,21 +1610,7 @@ impl ZoneManager {
         })?;
         let handle = self.rt().handle().clone();
 
-        let existing = bridge_block_on(
-            &handle,
-            parent_node.confirmed_read(|sm| {
-                if sm.mount_parent_identity()?.is_some() {
-                    return Err(RaftError::InvalidState(
-                        "qualified parent requires an enrolled mount target".into(),
-                    ));
-                }
-                sm.get_metadata(local_path)
-            }),
-        )
-        .map_err(|e| RaftError::Raft(format!("get_metadata: {}", e)))?
-        .map(|bytes| decode_file_metadata(&bytes))
-        .transpose()
-        .map_err(|e| RaftError::Raft(format!("decode existing: {}", e)))?;
+        let existing = plain_mount_entry(&handle, &parent_node, local_path)?;
 
         if let Some(ref meta) = existing {
             // The subtree is part of what this record SAYS, so a declaration
@@ -1906,11 +1913,9 @@ impl ZoneManager {
 
     /// Mount target zone at `mount_path` inside parent zone (NFS-style).
     ///
-    /// Writes a DT_MOUNT FileMetadata entry at `mount_path` in the
-    /// parent zone's raft-replicated metastore, then bumps the target
-    /// zone's `__i_links_count__`. Auto-creates a DT_DIR at
-    /// `mount_path` if absent. Idempotent when already DT_MOUNT to the
-    /// same target.
+    /// An enrolled target grants one reference per physical parent slot.
+    /// Repeating the same selection reuses its grant. For scalar-accounted
+    /// targets, `increment_links` controls the counter update.
     pub fn mount(
         &self,
         parent_zone_id: &str,
@@ -1943,10 +1948,10 @@ impl ZoneManager {
         target_subtree: &str,
         increment_links: bool,
     ) -> Result<()> {
-        let parent_node = self.try_get_node(parent_zone_id)?.ok_or_else(|| {
+        let parent = self.try_get_zone(parent_zone_id)?.ok_or_else(|| {
             RaftError::InvalidState(format!("Parent zone '{}' not found", parent_zone_id))
         })?;
-        let target_node = self.try_get_node(target_zone_id)?.ok_or_else(|| {
+        let target = self.try_get_zone(target_zone_id)?.ok_or_else(|| {
             RaftError::InvalidState(format!("Target zone '{}' not found", target_zone_id))
         })?;
         // R12: a deprovisioned target must not gain a mount. A RESIDENT
@@ -1965,14 +1970,16 @@ impl ZoneManager {
 
         let handle = self.rt().handle().clone();
 
-        let existing = bridge_block_on(
-            &handle,
-            parent_node.with_state_machine(|sm: &FullStateMachine| sm.get_metadata(mount_path)),
-        )
-        .map_err(|e| RaftError::Raft(format!("get_metadata: {}", e)))?
-        .map(|bytes| decode_file_metadata(&bytes))
-        .transpose()
-        .map_err(|e| RaftError::Raft(format!("decode existing: {}", e)))?;
+        match bridge_block_on(&handle, parent.publish_mount(mount_path, &target, target_subtree))? {
+            Some(crate::raft::mount_parent::Status::Mounted) => return Ok(()),
+            Some(status) => return Err(RaftError::InvalidState(format!(
+                "mount {parent_zone_id}:{mount_path} could not publish {target_zone_id}:{target_subtree}: {status:?}"
+            ))),
+            None => {}
+        }
+        let parent_node = parent.consensus_node();
+        let target_node = target.consensus_node();
+        let existing = plain_mount_entry(&handle, &parent_node, mount_path)?;
 
         if let Some(ref meta) = existing {
             if meta.entry_type == DT_MOUNT {

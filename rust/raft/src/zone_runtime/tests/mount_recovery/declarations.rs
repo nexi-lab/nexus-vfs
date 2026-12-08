@@ -155,10 +155,22 @@ fn populated_parent_keeps_its_original_slot_while_declaration_awaits_adoption() 
     let dir = tempfile::tempdir().unwrap();
     let open = || open_mount_backend(dir.path(), PARENT, TARGET);
     let backend = open();
+    // Seed the two independent durable facts written by a scalar publisher.
+    let parent = backend.zm.get_zone(PARENT).unwrap();
+    parent
+        .set_metadata(
+            "/team",
+            crate::zone_manager::encode_mount_metadata("/team", PARENT, TARGET, "/east"),
+            crate::zone_handle::Consistency::Sc,
+        )
+        .unwrap();
     backend
         .zm
-        .mount_subtree(PARENT, "/team", TARGET, "/east", true)
+        .get_zone(TARGET)
+        .unwrap()
+        .adjust_counter(crate::zone_manager::I_LINKS_COUNT_KEY, 1)
         .unwrap();
+    drop(parent);
     let original = backend
         .zm
         .get_zone(PARENT)

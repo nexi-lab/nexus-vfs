@@ -2,7 +2,7 @@
 use super::{
     bridge_block_on, decode_file_metadata, MountDecl, RaftError, Result, ZoneManager, DT_MOUNT,
 };
-use crate::raft::FullStateMachine;
+use crate::raft::{mount_parent::Status, FullStateMachine};
 use crate::zone_meta_store::compose_zone_key;
 use std::collections::BTreeMap;
 
@@ -51,32 +51,19 @@ impl ZoneManager {
         let Some(target) = self.try_get_zone(&decl.zone)? else {
             return Ok(false);
         };
-        let handle = self.rt().handle();
-        let physical = bridge_block_on(
-            handle,
-            target
-                .consensus_node()
-                .confirmed_read(FullStateMachine::mount_target_for_declaration),
-        )?;
-        if let Some((id, open)) = physical {
-            let Some(parent) = self.try_get_zone(&zone)? else {
-                return Ok(false);
-            };
-            let selection = crate::raft::mount_parent::Selection {
-                target: id,
-                zone: decl.zone.clone(),
-                subtree: decl.subtree.clone(),
-                publication: None,
-            };
-            if !bridge_block_on(
-                handle,
-                parent.reconcile_declared_mount(&key, selection, &target, open),
-            )? {
-                return Ok(false);
+        let Some(parent) = self.try_get_zone(&zone)? else {
+            return Ok(false);
+        };
+        match bridge_block_on(
+            self.rt().handle(),
+            parent.publish_mount(&key, &target, &decl.subtree),
+        )? {
+            Some(Status::Mounted) => {}
+            Some(_) => return Ok(false),
+            None => {
+                self.write_mount_entry(&zone, &key, &decl.zone, &decl.subtree)?;
+                self.ensure_links_count(&decl.zone, expected)?;
             }
-        } else {
-            self.write_mount_entry(&zone, &key, &decl.zone, &decl.subtree)?;
-            self.ensure_links_count(&decl.zone, expected)?;
         }
         if decl.subtree == contracts::VFS_ROOT {
             Ok(true)
