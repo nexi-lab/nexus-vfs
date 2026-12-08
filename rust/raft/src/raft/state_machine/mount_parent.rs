@@ -98,6 +98,35 @@ impl Operation {
 }
 
 #[cfg(all(feature = "grpc", has_protos))]
+pub(crate) enum DeclaredSlot {
+    Owned(Id, Option<Status>),
+    Unenrolled(guard::MountInventory),
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+impl super::FullStateMachine {
+    pub(crate) fn declared_slot(
+        &self,
+        zone: &str,
+        path: &str,
+        selection: &Selection,
+    ) -> crate::raft::Result<DeclaredSlot> {
+        let Some(owner) = self.mount_parent_identity()? else {
+            return Ok(DeclaredSlot::Unenrolled(self.mount_inventory()?));
+        };
+        if owner.zone != zone {
+            return Err(crate::raft::RaftError::InvalidState(
+                "wrong parent zone".into(),
+            ));
+        }
+        Ok(DeclaredSlot::Owned(
+            owner.id,
+            self.declared_mount_status(owner.id, path, selection)?,
+        ))
+    }
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
 pub(super) struct ReaderFeatures {
     pub receipts: bool,
     pub declarations: bool,

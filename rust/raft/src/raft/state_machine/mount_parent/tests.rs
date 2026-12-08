@@ -554,3 +554,31 @@ fn declarations_require_a_reader_floor_and_reuse_the_reserved_generation() {
     );
     assert_eq!(sm.pending_mount_transfer(T, "library").unwrap(), None);
 }
+
+#[test]
+fn unenrolled_inventory_keeps_its_read_point_across_namespace_apply() {
+    let store = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&store).unwrap();
+    let select = || match mount("/team") {
+        Intent::Mount { selection, .. } => selection,
+        _ => unreachable!(),
+    };
+    let observe =
+        |sm: &FullStateMachine| match sm.declared_slot("root", "/alias", &select()).unwrap() {
+            DeclaredSlot::Unenrolled(inventory) => inventory,
+            DeclaredSlot::Owned(..) => panic!("unexpected parent owner"),
+        };
+    let empty = observe(&sm);
+    let result = sm
+        .apply(
+            1,
+            &Command::SetMetadata {
+                key: "/team".into(),
+                value: crate::zone_manager::encode_mount_metadata("/team", "root", "team", "/"),
+            },
+        )
+        .unwrap();
+    assert!(matches!(result, CommandResult::Success));
+    assert!(!empty.contains_mount().unwrap());
+    assert!(observe(&sm).contains_mount().unwrap());
+}

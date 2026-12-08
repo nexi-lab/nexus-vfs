@@ -2,7 +2,7 @@
 use super::slot_key;
 use crate::raft::state_machine::{file_format, mount_rows::failed, table_has_prefix};
 use crate::raft::{Command, FullStateMachine, Result};
-use redb::{ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{ReadOnlyTable, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 
 pub(super) fn overlaps_slot(
     rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
@@ -25,6 +25,14 @@ pub(super) fn overlaps_slot(
     key.truncate(prefix_len + path.trim_end_matches('/').len());
     key.push(b'/');
     table_has_prefix(rows, &key)
+}
+
+pub(crate) struct MountInventory(ReadOnlyTable<&'static [u8], &'static [u8]>);
+
+impl MountInventory {
+    pub(crate) fn contains_mount(&self) -> Result<bool> {
+        contains_mount(&self.0)
+    }
 }
 
 fn contains_mount(rows: &impl ReadableTable<&'static [u8], &'static [u8]>) -> Result<bool> {
@@ -128,12 +136,12 @@ impl FullStateMachine {
         contains_mount(&rows)
     }
 
-    pub(crate) fn has_unenrolled_mounts(&self) -> Result<bool> {
+    pub(super) fn mount_inventory(&self) -> Result<MountInventory> {
         let txn = self.metadata.raw_db().begin_read().map_err(failed)?;
         let rows = txn
-            .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
+            .open_table(TableDefinition::new(self.metadata.name()))
             .map_err(failed)?;
-        contains_mount(&rows)
+        Ok(MountInventory(rows))
     }
 
     pub(in crate::raft::state_machine) fn refuses_parent_namespace_write(
