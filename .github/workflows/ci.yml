@@ -96,7 +96,7 @@ jobs:
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone --test file_publication --test three_voter_survives_founder_loss -- --test-threads=2
       - name: "Managed mount grants across failover and public deprovision"
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade managed_mount_target
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- managed_mount_target reader_preparation_quorum --test-threads=1
       - name: "Parent mount visibility and operator replay across quorum loss, restart and learner ingress"
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: >

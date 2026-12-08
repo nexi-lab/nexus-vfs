@@ -201,6 +201,10 @@ again.
   the server supplied no observation. Reopening the store preserves its
   reader requirements. Replacing it can change them even at the same address
   and node ID. Membership and format activation have their own Raft decisions.
+- Before asking a member to prepare a durable reader format, the coordinator
+  confirms its leadership through ReadIndex and rechecks the term and
+  configuration. This also applies when qualifying a joining store. A loss of
+  quorum during later peer calls can still leave individual disks prepared.
 - After promoting learners, a successful `JoinZone` reports the configuration
   applied at the leader. Before a planned shutdown of the founder, query
   `GetClusterInfo` on the voters that will stay online. Check that they each
