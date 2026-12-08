@@ -512,6 +512,79 @@ async fn heartbeats_and_appends_are_answered_while_a_snapshot_is_in_flight() {
     receiver.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_disk_writer_cannot_hold_the_admission_reply_on_the_runtime() {
+    use crate::raft::{MembershipPolicy, RaftConfig, RaftStorage};
+    use std::future::Future;
+    use std::sync::mpsc;
+    use std::task::{Context, Waker};
+
+    for hold_raft_store in [true, false] {
+        let log = RedbStore::open_temporary().unwrap();
+        let application = RedbStore::open_temporary().unwrap();
+        let config = RaftConfig {
+            id: RECEIVER,
+            membership_policy: MembershipPolicy::Managed,
+            skip_bootstrap: true,
+            ..Default::default()
+        };
+        let (node, mut driver) = ZoneConsensus::new(
+            config,
+            RaftStorage::new(log.clone()).unwrap(),
+            FullStateMachine::new(&application).unwrap(),
+            None,
+        )
+        .unwrap();
+        let image = ZoneSnapshot::of(3, 64);
+        let mut admission =
+            Box::pin(node.step_transport(image.message(), RaftMessageProtocol::Legacy));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(admission.as_mut().poll(&mut context).is_pending());
+        driver.process_messages();
+
+        let db = if hold_raft_store { log } else { application };
+        let (locked, acquired) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let txn = db.raw().begin_write().unwrap();
+            locked.send(()).unwrap();
+            let replied = released.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(txn);
+            replied
+        });
+        acquired.recv().unwrap();
+        let mut ready = Box::pin(driver.advance());
+        // Poll on the same single-thread runtime that must deliver the RPC reply.
+        // The outside writer's timeout bounds the failing implementation.
+        let install = ready.as_mut().poll(&mut context);
+        assert!(install.is_pending());
+        drop(ready);
+        let mut campaign = Box::pin(node.campaign());
+        assert!(campaign.as_mut().poll(&mut context).is_pending());
+        driver.process_messages();
+        driver.report_unreachable(SENDER);
+        assert!(campaign.as_mut().poll(&mut context).is_pending());
+        admission.await.expect("Raft admitted the snapshot");
+        assert!(node.applied_index() < image.index);
+        let _ = release.send(());
+        assert!(
+            writer.join().unwrap(),
+            "the reply waited for the blocked disk"
+        );
+        let messages = driver.advance().await.unwrap();
+        driver.process_messages();
+        assert!(campaign.as_mut().poll(&mut context).is_ready());
+        assert!(messages.iter().any(|message| message.get_msg_type()
+            == MessageType::MsgAppendResponse
+            && message.index == image.index));
+        assert_eq!(node.applied_index(), image.index);
+        assert!(
+            node.with_state_machine(|sm| sm.get_metadata(&image.last_key).unwrap().is_some())
+                .await
+        );
+    }
+}
+
 /// A snapshot larger than the largest gRPC message any endpoint accepts
 /// installs, at production pacing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

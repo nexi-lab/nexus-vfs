@@ -1,0 +1,91 @@
+use super::{recovery, RaftError, RaftMsg, Result, StateMachine, ZoneConsensusDriver};
+use raft::Ready;
+use tokio::task::JoinHandle;
+
+struct InstalledApplication {
+    replica_control_active: Option<bool>,
+    applied: u64,
+}
+
+/// The driver owns this Ready until both durable stores have installed its snapshot.
+pub(super) struct InstallingSnapshot {
+    ready: Ready,
+    worker: JoinHandle<Result<Option<InstalledApplication>>>,
+    pub(super) transport_reports: Vec<RaftMsg>,
+}
+
+impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
+    pub(super) async fn take_installed_ready(&mut self) -> Result<(Ready, Vec<RaftMsg>)> {
+        if self.installing_snapshot.is_none() {
+            let ready = self.raw_node.ready();
+            let snapshot = ready.snapshot();
+            if snapshot.is_empty() {
+                return Ok((ready, Vec::new()));
+            }
+            let meta = snapshot.get_metadata();
+            let voters = &meta.get_conf_state().voters;
+            tracing::info!(
+                index = meta.index,
+                term = meta.term,
+                ?voters,
+                voter_count = voters.len(),
+                "Applying snapshot from leader"
+            );
+
+            let image = snapshot.clone();
+            let log = self.raw_node.store().clone();
+            let application = self.state_machine.clone();
+            let is_witness = self.config.is_witness;
+            let worker = tokio::task::spawn_blocking(move || {
+                log.apply_snapshot(&image)?;
+                if image.data.is_empty() && !is_witness {
+                    return Ok(None);
+                }
+                let mut state = application.blocking_write();
+                let replica_control_active = if image.data.is_empty() {
+                    None
+                } else {
+                    state
+                        .restore_snapshot(&image.data)
+                        .map_err(|e| RaftError::Storage(format!("restore snapshot: {e}")))?;
+                    Some(state.replica_control_activation()?.is_some())
+                };
+                recovery::apply_witness_snapshot_cut(
+                    is_witness,
+                    &mut *state,
+                    image.get_metadata().index,
+                )?;
+                Ok(Some(InstalledApplication {
+                    replica_control_active,
+                    applied: state.last_applied_index(),
+                }))
+            });
+            self.installing_snapshot = Some(InstallingSnapshot {
+                ready,
+                worker,
+                transport_reports: Vec::new(),
+            });
+        }
+
+        // A caller can drop its advance future while disk I/O is outstanding.
+        // The next advance rejoins the same job before asking RawNode for another Ready.
+        let pending = self
+            .installing_snapshot
+            .as_mut()
+            .expect("snapshot install started");
+        let result = (&mut pending.worker).await;
+        let completed = self
+            .installing_snapshot
+            .take()
+            .expect("finished snapshot install");
+        if let Some(state) =
+            result.map_err(|e| RaftError::Storage(format!("snapshot worker: {e}")))??
+        {
+            if let Some(active) = state.replica_control_active {
+                self.replica_control_active = active;
+            }
+            self.publish_applied_progress(|| state.applied);
+        }
+        Ok((completed.ready, completed.transport_reports))
+    }
+}
