@@ -91,3 +91,9 @@ runs:
         PYTHONDONTWRITEBYTECODE=1 "$python" scripts/cluster/test_node_record.py
         protoc -I proto --include_imports --descriptor_set_out=services.pb \
           nexus/grpc/vfs/vfs.proto nexus/grpc/vfs/zone_runtime.proto nexus/raft/transport.proto
+
+        if [[ "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]; then
+          (cd "$source_tree" && cargo build --locked --release -p nexus-cluster --example mailbox_cli)
+          "$python" "$source_tree/scripts/e2e/cluster_node_record.py" --package "$PWD" \
+            --client "$source_tree/$BINARY_DIR/examples/mailbox_cli"
+        fi
