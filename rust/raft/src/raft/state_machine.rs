@@ -611,6 +611,17 @@ pub trait StateMachine: Send + Sync {
     /// when the node is far behind or just joined the cluster).
     fn restore_snapshot(&mut self, data: &[u8]) -> Result<()>;
 
+    /// Install a snapshot using the membership policy and readers of the receiving store.
+    fn restore_snapshot_for_reader(
+        &mut self,
+        data: &[u8],
+        policy: super::MembershipPolicy,
+        readers: super::StorageReaders,
+    ) -> Result<()> {
+        self.validate_snapshot_reader(data, policy, readers)?;
+        self.restore_snapshot(data)
+    }
+
     /// Apply the state-machine effect of a committed membership entry at
     /// `index`: the member-address `commands` derived from its ConfChange,
     /// committed in one transaction with the applied-index marker. An entry
@@ -3188,11 +3199,21 @@ impl StateMachine for FullStateMachine {
     }
 
     fn restore_snapshot(&mut self, data: &[u8]) -> Result<()> {
-        let snapshot = Snapshot::decode(data)?;
+        self.restore_snapshot_for_reader(
+            data,
+            super::MembershipPolicy::FixedLocal,
+            Default::default(),
+        )
+    }
 
-        // Check the reader format and original activation before replacing any
-        // durable state. The owning driver also checks its membership policy.
-        self.validate_owned_snapshot_policy(&snapshot, super::MembershipPolicy::FixedLocal)?;
+    fn restore_snapshot_for_reader(
+        &mut self,
+        data: &[u8],
+        policy: super::MembershipPolicy,
+        readers: super::StorageReaders,
+    ) -> Result<()> {
+        let snapshot = Snapshot::decode(data)?;
+        self.validate_owned_snapshot_reader(&snapshot, policy, readers)?;
         if self.snapshot_predates_protected_history(snapshot.last_applied)? {
             return Err(super::RaftError::InvalidState(
                 "snapshot predates committed mount or membership history".into(),

@@ -131,22 +131,25 @@ fn repeat_admission_after_election(complete_preparation: bool) {
             old
         };
         let before = writer.get_cluster_info().await.unwrap().config.unwrap();
-        let mut transfer = Message::default();
-        transfer.set_msg_type(MessageType::MsgTransferLeader);
-        transfer.from = next.id;
-        transfer.to = initial.id;
-        initial_handle
-            .consensus_node()
-            .step(transfer)
+        let transfer_to_next = || async {
+            let mut transfer = Message::default();
+            transfer.set_msg_type(MessageType::MsgTransferLeader);
+            transfer.from = next.id;
+            transfer.to = initial.id;
+            initial_handle
+                .consensus_node()
+                .step(transfer)
+                .await
+                .unwrap();
+            tokio::time::timeout(TIMEOUT, async {
+                while !next_node.is_leader() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
             .await
-            .unwrap();
-        tokio::time::timeout(TIMEOUT, async {
-            while !next_node.is_leader() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("target voter elected");
+            .expect("target voter elected");
+        };
+        transfer_to_next().await;
         let (now, new_term, mut writer) = elected(&members, &config).await;
         assert_eq!(now.id, next.id);
         assert!(new_term > term);
@@ -173,17 +176,33 @@ fn repeat_admission_after_election(complete_preparation: bool) {
             writer.get_cluster_info().await.unwrap().config.unwrap(),
             before
         );
-        let reply = call_join_zone_rpc(
-            &now.endpoint(),
-            ZONE,
-            previous_member.id,
-            previous_member.endpoint().trim_start_matches("https://"),
-            true,
-            Some(previous_member.tls.clone()),
-            8,
-        )
+        // A voter may lose its term between the quorum read and JoinZone. Only
+        // a real redirect permits another transfer; any reader refusal is final.
+        let reply = tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let reply = call_join_zone_rpc(
+                    &next.endpoint(),
+                    ZONE,
+                    previous_member.id,
+                    previous_member.endpoint().trim_start_matches("https://"),
+                    true,
+                    Some(previous_member.tls.clone()),
+                    8,
+                )
+                .await
+                .unwrap();
+                if reply.error.as_deref() != Some("not leader") {
+                    return reply;
+                }
+                let (current, current_term, _) = elected(&members, &config).await;
+                assert!(current_term >= new_term);
+                if current.id == initial.id {
+                    transfer_to_next().await;
+                }
+            }
+        })
         .await
-        .unwrap();
+        .expect("target voter must finish the rejoin check during its own term");
         if complete_preparation {
             assert!(!reply.success, "restored disk was admitted: {reply:?}");
             assert!(reply

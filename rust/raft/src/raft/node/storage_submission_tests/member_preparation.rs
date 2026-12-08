@@ -432,3 +432,56 @@ async fn pending_reader_selection_blocks_membership_until_the_decision_is_applie
             .unwrap()
     ));
 }
+
+#[tokio::test]
+async fn managed_follower_installs_selected_readers_and_keeps_them_after_restart() {
+    use raft::Storage as _;
+    let (source, mut leader, _origin) = node(MembershipPolicy::Managed);
+    leader.set_snapshot_threshold(1);
+    drive(&mut leader, source.campaign()).await.unwrap();
+    drive(&mut leader, source.prepare_mount_reference_members())
+        .await
+        .unwrap();
+    let index = source.applied_index();
+    let image = leader.raw_node.store().snapshot(index, 0).unwrap();
+    assert_eq!(image.get_metadata().index, index);
+
+    let (local, mut follower, directory) = node(MembershipPolicy::Managed);
+    let reader = MemberReader::MountReferences;
+    drive(&mut follower, local.prepare_reader_store(reader, true))
+        .await
+        .unwrap();
+    let msg = Message {
+        msg_type: raft::eraftpb::MessageType::MsgSnapshot,
+        from: 2,
+        to: local.id(),
+        term: leader.raw_node.raft.term + 1,
+        snapshot: protobuf::SingularPtrField::some(image),
+        ..Default::default()
+    };
+    local.step(msg).await.unwrap();
+    follower.process_messages();
+    follower.advance().await.unwrap();
+    assert_eq!(local.applied_index(), index);
+    assert_eq!(
+        local.required_member_readers.load(Ordering::Acquire),
+        reader as u8
+    );
+    let config = local.config().clone();
+    drop((local, follower));
+    let disk = RaftStorage::open(directory.path()).unwrap();
+    let store = RedbStore::open(directory.path().join("state")).unwrap();
+    let (cold, _driver) =
+        ZoneConsensus::new(config, disk, FullStateMachine::new(&store).unwrap(), None).unwrap();
+    assert_eq!(cold.applied_index(), index);
+    assert_eq!(
+        cold.required_member_readers.load(Ordering::Acquire),
+        reader as u8
+    );
+    assert!(!cold
+        .state_machine
+        .read()
+        .await
+        .mount_target_initialized()
+        .unwrap());
+}
