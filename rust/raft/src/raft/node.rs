@@ -2144,7 +2144,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// decides to sleep, so a zone that still owes an append / apply / send
     /// never parks on it.
     pub fn has_ready(&self) -> bool {
-        self.raw_node.has_ready()
+        self.installing_snapshot.is_some() || self.raw_node.has_ready()
     }
 
     /// Whether ticking this zone right now is **provably unobservable**, so the
