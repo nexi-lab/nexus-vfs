@@ -3,9 +3,11 @@
 import assert from 'node:assert/strict'
 import { readFileSync, statSync } from 'node:fs'
 import { NexusNodeOperatorClient, NexusOperatorOutcomeUnknown } from '../dist/index.js'
+import { runtimePresence } from './runtime-presence.mjs'
 
-const [operation, configFile, agentId] = process.argv.slice(2)
-assert(['list-session-minters','ensure-session-minter'].includes(operation), 'Expected list-session-minters or ensure-session-minter')
+const [operation, configFile, argument, ...peers] = process.argv.slice(2)
+assert(['list-session-minters', 'ensure-session-minter', 'list-runtime-presence'].includes(operation),
+  'Expected list-session-minters, ensure-session-minter or list-runtime-presence')
 assert(configFile, 'Supply a private operator configuration file')
 if (process.platform !== 'win32') {
   const metadata = statSync(configFile)
@@ -14,11 +16,18 @@ if (process.platform !== 'win32') {
 }
 const config = JSON.parse(readFileSync(configFile, 'utf8'))
 assert(typeof config.endpoint === 'string' && config.tls, 'Explicit endpoint and native Node mTLS are required')
-const client = new NexusNodeOperatorClient(config.endpoint, config.tls)
+let client
 try {
-  const result = operation === 'list-session-minters'
-    ? { agentIds: await client.listSessionMinters(), mutationSubmitted: false }
-    : await client.ensureSessionMinter(agentId)
+  let result
+  if (operation === 'list-runtime-presence') {
+    result = await runtimePresence(config, argument, peers)
+    if (result.nodes.some(node => node.error !== undefined)) process.exitCode = 1
+  } else {
+    client = new NexusNodeOperatorClient(config.endpoint, config.tls)
+    result = operation === 'list-session-minters'
+      ? { agentIds: await client.listSessionMinters(), mutationSubmitted: false }
+      : await client.ensureSessionMinter(argument)
+  }
   console.log(JSON.stringify(result))
 } catch (error) {
   const diagnostic = value => value instanceof Error
@@ -28,4 +37,4 @@ try {
     ? { outcome:'unknown',mutationError:diagnostic(error.mutationError),reconciliationError:diagnostic(error.reconciliationError) }
     : {}) }))
   process.exitCode = 1
-} finally { client.close() }
+} finally { client?.close() }
