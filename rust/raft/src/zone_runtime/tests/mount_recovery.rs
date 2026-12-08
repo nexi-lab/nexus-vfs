@@ -231,3 +231,74 @@ fn two_physical_aliases_keep_independent_grants_across_a_cold_reopen() {
     );
     backend.zm.shutdown();
 }
+
+#[test]
+fn missing_mount_refusal_survives_restart_and_later_use_of_the_slot() {
+    let directory = tempfile::tempdir().unwrap();
+    let open = || open_mount_backend(directory.path(), "library", "teams");
+    let header = |id: &str| {
+        Some(ZoneMutationHeader {
+            operation_id: id.into(),
+            ..Default::default()
+        })
+    };
+    let remove = ZoneUnmountRequest {
+        mutation: header("remove-missing"),
+        parent_zone_id: "library".into(),
+        mount_path: "/books".into(),
+        ..Default::default()
+    };
+    let failed_record = {
+        let backend = open();
+        assert!(matches!(
+            backend.zone_unmount(&remove),
+            Err(ZoneRuntimeError::Conflict(_))
+        ));
+        let record = backend.journal.lookup("remove-missing").unwrap().unwrap();
+        assert_eq!(record.status, crate::zone_op_journal::STATUS_REJECTED);
+        assert!(record
+            .error
+            .as_deref()
+            .is_some_and(|message| !message.is_empty()));
+        backend.zm.shutdown();
+        record
+    };
+    let backend = open();
+    let grant = backend
+        .zone_mount(&ZoneMountRequest {
+            mutation: header("publish-after-refusal"),
+            parent_zone_id: "library".into(),
+            target_zone_id: "teams".into(),
+            mount_path: "/books".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .mount
+        .unwrap();
+    assert_eq!(grant.i_links_count, 1);
+    assert!(matches!(
+        backend.zone_unmount(&remove),
+        Err(ZoneRuntimeError::Conflict(_))
+    ));
+    let retained = backend.journal.lookup("remove-missing").unwrap().unwrap();
+    assert_eq!(retained.error, failed_record.error);
+    assert_eq!(retained.status, failed_record.status);
+    let row = backend
+        .zm
+        .get_zone("library")
+        .unwrap()
+        .get_metadata("/books")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        crate::zone_manager::decode_file_metadata(&row)
+            .unwrap()
+            .target_zone_id,
+        "teams"
+    );
+    assert_eq!(
+        backend.zm.get_links_count_linearizable("teams").unwrap(),
+        Some(1)
+    );
+    backend.zm.shutdown();
+}
