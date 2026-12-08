@@ -87,6 +87,29 @@ For an operator-issued binding, present the original claim on stdin to
 enrollment host. A matching receipt verifies issuance for that actor and
 operation. [Enrollment command and receipt format](https://github.com/nexi-lab/nexus-vfs/blob/main/docs/operator-agent-enrollment.md).
 
+## Observe advisory lock occupancy
+
+Supply a zone and 1 through 256 exact lock keys in its namespace. For a mounted
+directory, use the deployment's mount target subtree when translating its paths
+to zone keys. For example, if `/agents` mounts the zone's root, the receiver
+seat at `/agents/sample/receiver.lock` has the zone key `/sample/receiver.lock`.
+
+```sh
+nexus-node-operator observe-locks /private/operator.json sharedzone /sample/receiver.lock /other/receiver.lock
+```
+
+The response identifies the serving endpoint, zone, leader clock sample in
+Unix seconds, and unexpired holder count for each requested key in order.
+Zero means the key had no unexpired lease at that sample. A count of one for
+an exclusive receiver seat confirms occupancy at that time. Identifying the
+connected process and its running build requires the receiver's own evidence.
+
+The operator follows one authenticated leader redirect using the same cluster
+TLS settings and deadline. The leader confirms a Raft ReadIndex and samples
+the whole batch under one lock. An older node, unavailable quorum, incomplete
+reply or leadership change can leave the observation unknown. The command
+then exits with an error. Query again for a later observation.
+
 ## Replica controller calls
 
 The trusted controller uses `controlReplica`, `issueReplicaCsr` and
