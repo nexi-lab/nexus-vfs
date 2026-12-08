@@ -43,6 +43,19 @@ impl PreparedReplicaControl {
 }
 
 impl<S: StateMachine + 'static> ZoneConsensus<S> {
+    /// Confirm this leader and configuration before requesting a durable change
+    /// to another member's disk. A term or roster change across ReadIndex
+    /// invalidates the original observation.
+    pub(super) async fn confirmed_preparation_view(&self) -> Result<StorageActivationView> {
+        let before = self.storage_activation_view().await?;
+        tokio::time::timeout(super::REPLICA_READ_BUDGET, self.applied_read_barrier())
+            .await
+            .map_err(|_| RaftError::ReadBarrierTimeout)??;
+        let after = self.storage_activation_view().await?;
+        after.confirm(&before)?;
+        Ok(after)
+    }
+
     /// Prepare all members from one driver-owned configuration observation.
     ///
     /// Routes and exact Node channels come from this handle's existing zone
@@ -114,7 +127,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         &self,
         reader: ReaderPreparation,
     ) -> std::result::Result<StorageActivationView, ReplicaPreparationError> {
-        let observed = self.storage_activation_view().await?;
+        let observed = self.confirmed_preparation_view().await?;
         let members = observed.member_ids();
         let mut remote = Vec::new();
         // Resolve the original set before making any preparation request. Peer

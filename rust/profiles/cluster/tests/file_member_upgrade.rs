@@ -427,6 +427,8 @@ mod managed_mount_target;
 mod mount_reference_readers;
 #[path = "file_member_upgrade/mount_reference_reconnect.rs"]
 mod mount_reference_reconnect;
+#[path = "file_member_upgrade/reader_preparation_quorum.rs"]
+mod reader_preparation_quorum;
 
 #[path = "file_member_upgrade/parent_mount.rs"]
 mod parent_mount;

@@ -52,7 +52,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         }
         #[cfg(all(feature = "grpc", has_protos))]
         {
-            let configuration = self.storage_activation_view().await?;
+            let configuration = self.confirmed_preparation_view().await?;
             let context = self.forward_ctx.as_ref().ok_or_else(|| {
                 RaftError::Config("storage member preparation requires the zone transport".into())
             })?;
