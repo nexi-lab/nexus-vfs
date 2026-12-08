@@ -189,6 +189,68 @@ async fn lost_activation_reply_reconciles_the_original_operation() {
 }
 
 #[tokio::test]
+async fn live_snapshot_install_refreshes_the_drivers_replica_control_activation() {
+    let (leader, mut source, _source_dir) = node(MembershipPolicy::Managed);
+    drive(&mut source, leader.campaign()).await.unwrap();
+    let original = activate(&leader, &mut source, "live-snapshot").await;
+    drive(
+        &mut source,
+        leader.propose_conf_change(ConfChangeType::AddLearnerNode, 2, vec![]),
+    )
+    .await
+    .unwrap();
+    source.snapshot_threshold = 1;
+    source.maybe_snapshot_and_compact().await.unwrap();
+    let snapshot = source.raw_node.store().snapshot(0, 2).unwrap();
+    assert!(snapshot
+        .get_metadata()
+        .get_conf_state()
+        .learners
+        .contains(&2));
+    let database = RedbStore::open_temporary().unwrap();
+    let (learner, mut receiver) = ZoneConsensus::new(
+        RaftConfig {
+            id: 2,
+            skip_bootstrap: true,
+            membership_policy: MembershipPolicy::Managed,
+            ..Default::default()
+        },
+        RaftStorage::new(RedbStore::open_temporary().unwrap()).unwrap(),
+        FullStateMachine::new(&database).unwrap(),
+        None,
+    )
+    .unwrap();
+    let mut message = Message::default();
+    message.set_msg_type(raft::eraftpb::MessageType::MsgSnapshot);
+    message.from = 1;
+    message.to = 2;
+    message.term = source.raw_node.raft.term;
+    message.set_snapshot(snapshot);
+    let submission = StorageSubmission {
+        protocol: StorageProtocol::ReplicaControl,
+        command: replica(),
+        configuration: None,
+    };
+    assert!(receiver.validate_storage_submission(&submission).is_err());
+    drive(
+        &mut receiver,
+        learner.step_transport(message, RaftMessageProtocol::ReplicaControlV1),
+    )
+    .await
+    .unwrap();
+    receiver.validate_storage_submission(&submission).unwrap();
+    assert_eq!(
+        learner
+            .state_machine
+            .read()
+            .await
+            .replica_control_activation()
+            .unwrap(),
+        Some(original)
+    );
+}
+
+#[tokio::test]
 async fn active_image_requires_local_reader_before_boot_and_snapshot_admission() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
     drive(&mut driver, handle.campaign()).await.unwrap();
