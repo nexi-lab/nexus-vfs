@@ -29,6 +29,19 @@ async function serve(t, handlers, service = 'nexus.raft.ZoneApiService') {
   return `127.0.0.1:${port}`
 }
 
+test('registration read preserves an old server error and a confirmed empty snapshot', async t => {
+  const absentMethod = await serve(t, {})
+  const old = new NexusNodeOperatorClient(absentMethod, tls('minter'))
+  t.after(() => old.close())
+  await assert.rejects(old.listRegisteredAgents(), error =>
+    error instanceof NexusRpcError && error.code === grpc.status.UNIMPLEMENTED)
+
+  const current = await serve(t, { ListRegisteredAgents(_call, reply) { reply(null, { agent_names: [] }) } })
+  const client = new NexusNodeOperatorClient(current, tls('minter'))
+  t.after(() => client.close())
+  assert.deepEqual(await client.listRegisteredAgents(), [])
+})
+
 test('the operator CLI preserves runtime observations when another registry cannot answer', async t => {
   const calls = []
   const zone = 'test-zone'
@@ -100,7 +113,7 @@ test('operator is separate and an already-present grant performs no mutation', a
   const agent = NexusZoneApiClient.withMtls(endpoint,tls('minter'))
   t.after(() => { operator.close(); agent.close() })
   for (const method of ['allowSessionMinter','denySessionMinter','listSessionMinters','ensureSessionMinter',
-    'controlReplica','issueReplicaCsr','queryReplicaCsr']) assert.equal(agent[method],undefined)
+    'controlReplica','issueReplicaCsr','queryReplicaCsr','listRegisteredAgents']) assert.equal(agent[method],undefined)
   const result = await operator.ensureSessionMinter('moss')
   assert.equal(result.mutationSubmitted,false)
   assert.equal(result.mutationResponse,'not-needed')
