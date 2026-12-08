@@ -1959,6 +1959,7 @@ impl FullStateMachine {
     }
 
     /// Pin the permanent name index. Iteration copies names only, outside Raft apply.
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn registered_agent_names(
         &self,
     ) -> Result<impl Iterator<Item = Result<String>> + Send + 'static> {
