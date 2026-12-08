@@ -6,6 +6,7 @@
 
 #![cfg(all(feature = "grpc", has_protos))]
 
+mod journaled_mount;
 mod parent_mount;
 
 use std::sync::Arc;

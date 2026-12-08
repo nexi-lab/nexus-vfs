@@ -1,6 +1,8 @@
 use super::*;
 use nexus_raft::raft::mount_references::{Decision, Operation};
-use nexus_raft::transport::proto::{queued_mount_transfer::Effect, QueuedMountTransfer};
+use nexus_raft::transport::proto::{
+    queued_mount_transfer::Effect, JournaledMountRequest, QueuedMountTransfer,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mount_transfer_checks_transport_role_membership_and_committed_parent_work() {
@@ -25,6 +27,11 @@ async fn mount_transfer_checks_transport_role_membership_and_committed_parent_wo
         effect: Some(Effect::Release(true)),
     };
 
+    let request = JournaledMountRequest {
+        parent_zone: work.parent_zone.clone(),
+        parent_id: work.parent_id.clone(),
+        operation_id: "pending-mount-check".into(),
+    };
     let unregistered = reader_preparation::node_tls(&ca, &key, 99);
     for (cert, private_key) in [
         generate_agent_cert("observer", &ca, &key).unwrap(),
@@ -49,6 +56,22 @@ async fn mount_transfer_checks_transport_role_membership_and_committed_parent_wo
                 .code(),
             tonic::Code::PermissionDenied
         );
+        assert_eq!(
+            client
+                .advance_journaled_mount(request.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .resolve_mount_target(work.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
     }
 
     let voter = reader_preparation::node_tls(&ca, &key, 7);
@@ -62,6 +85,32 @@ async fn mount_transfer_checks_transport_role_membership_and_committed_parent_wo
             .into_inner()
             .confirmed
     );
+    let control = server
+        .registry
+        .create_zone(
+            contracts::CONTROL_ZONE_ID,
+            &tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+    control.campaign().await.unwrap();
+    assert!(control.wait_for_leader(Duration::from_secs(10)));
+    assert_eq!(
+        client
+            .advance_journaled_mount(request)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        client
+            .resolve_mount_target(work.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    drop(control);
     let mut malformed = work;
     malformed.effect = None;
     assert_eq!(

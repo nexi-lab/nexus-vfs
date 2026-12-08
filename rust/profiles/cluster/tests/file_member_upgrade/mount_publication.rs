@@ -274,10 +274,16 @@ fn operator_mount_on_an_enrolled_parent_learner_reaches_the_elected_voter() {
     mount_from_learner(LearnerZone::EnrolledParent);
 }
 
+#[test]
+fn operator_mount_with_both_leaders_on_the_other_node() {
+    mount_from_learner(LearnerZone::Both);
+}
+
 enum LearnerZone {
     Target,
     NewParent,
     EnrolledParent,
+    Both,
 }
 
 fn mount_from_learner(role: LearnerZone) {
@@ -349,11 +355,41 @@ fn mount_from_learner(role: LearnerZone) {
         } else {
             super::managed_mount_target::reopen_public_api(&ingress, common::bin()).await
         };
-        operator
-            .zone_create(PARENT, "create-ingress-zone", "")
+        if matches!(role, LearnerZone::Both) {
+            owner
+                .zone_create(target_zone, "create-shared-target", "")
+                .await
+                .unwrap();
+            let joined = operator
+                .zone_join(target_zone, true, "join-shared-target", "")
+                .await
+                .unwrap();
+            assert_eq!(joined.outcome, "JOINED");
+            let mut local = client(&ingress.endpoint(), &config)
+                .await
+                .with_zone_id(target_zone.into());
+            tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    let target = local.get_cluster_info().await.unwrap();
+                    if target.leader_id == voter.id
+                        && target.config.is_some_and(|config| {
+                            config.learners.iter().any(|member| member.id == ingress.id)
+                        })
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
             .await
-            .unwrap();
-        if parent_is_remote {
+            .expect("ingress applies its target learner membership");
+        } else {
+            operator
+                .zone_create(PARENT, "create-ingress-zone", "")
+                .await
+                .unwrap();
+        }
+        if matches!(role, LearnerZone::NewParent | LearnerZone::EnrolledParent) {
             let created = owner
                 .get_zone_operation("create-ingress-zone", "")
                 .await
@@ -382,18 +418,45 @@ fn mount_from_learner(role: LearnerZone) {
             .unwrap()
             .with_zone_id(parent_zone.into());
         assert!(read_parent_alias(&mut reader, parent_zone).await.is_none());
-        let result = operator
-            .zone_mount(parent_zone, ALIAS, target_zone, OPERATION_ID, "")
-            .await;
-        let receipt = match result {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                let record = operator.get_zone_operation(OPERATION_ID, "").await;
-                let mounted = published(&read_parent_alias(&mut reader, parent_zone).await);
-                panic!("mount through learner failed: {error}, original operation: {record:?}, alias published: {mounted}");
-            }
+        let grant = if parent_is_remote {
+            // Discard the caller's response. An independent operator on the parent
+            // voter must recover the exact result using only the original ID.
+            let mut first_caller = operator.clone();
+            let attempt = tokio::spawn(async move {
+                let _ = first_caller
+                    .zone_mount(parent_zone, ALIAS, target_zone, OPERATION_ID, "")
+                    .await;
+            });
+            let stored = tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    match owner.get_zone_operation(OPERATION_ID, "").await {
+                        Ok(record) if record.status == "COMPLETED" => {
+                            break record.receipt.unwrap()
+                        }
+                        Ok(record) => assert_eq!(record.status, "PENDING"),
+                        Err(status) if status.code() == tonic::Code::NotFound => {}
+                        Err(status) => panic!("could not read the original mount: {status}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the shared journal records the original mount");
+            attempt.await.unwrap();
+            let retried = owner
+                .zone_mount(parent_zone, ALIAS, target_zone, OPERATION_ID, "")
+                .await
+                .unwrap();
+            assert!(retried.replayed);
+            assert_eq!(retried.mount, stored.mount);
+            retried
+        } else {
+            operator
+                .zone_mount(parent_zone, ALIAS, target_zone, OPERATION_ID, "")
+                .await
+                .unwrap()
         };
-        assert_eq!(receipt.mount.unwrap().i_links_count, 1);
+        assert_eq!(grant.mount.as_ref().unwrap().i_links_count, 1);
         assert_eq!(
             read_parent_alias(&mut reader, parent_zone)
                 .await
@@ -405,7 +468,23 @@ fn mount_from_learner(role: LearnerZone) {
             .zone_unmount(parent_zone, ALIAS, "release-from-learner", "")
             .await
             .unwrap();
-        assert_eq!(receipt.mount.unwrap().i_links_count, 0);
-        assert!(!published(&read_parent_alias(&mut reader, parent_zone).await));
+        assert_eq!(receipt.mount.as_ref().unwrap().i_links_count, 0);
+        if parent_is_remote {
+            let previous = owner
+                .zone_mount(parent_zone, ALIAS, target_zone, OPERATION_ID, "")
+                .await
+                .unwrap();
+            assert!(previous.replayed);
+            assert_eq!(previous.mount, grant.mount);
+            let released = owner
+                .zone_unmount(parent_zone, ALIAS, "release-from-learner", "")
+                .await
+                .unwrap();
+            assert!(released.replayed);
+            assert_eq!(released.mount, receipt.mount);
+        }
+        assert!(!published(
+            &read_parent_alias(&mut reader, parent_zone).await
+        ));
     });
 }

@@ -49,6 +49,11 @@ service ZoneTransportService {
   rpc ConfirmQueuedMount(QueuedMountTransfer) returns (QueuedMountConfirmation);
   // A target voter can apply only the work confirmed by the parent.
   rpc ApplyQueuedMount(QueuedMountTransfer) returns (QueuedMountConfirmation);
+  // Only the owning parent leader reads the original operation from its control journal.
+  rpc AdvanceJournaledMount(JournaledMountRequest) returns (QueuedMountConfirmation);
+  // Resolve an exact committed parent queue head at a member that hosts the target.
+  rpc ResolveMountTarget(QueuedMountTransfer) returns (MountTargetObservation);
+
 
   // Acknowledge the exact durable reader floor for this zone.
   rpc PrepareStorageReader(PrepareStorageReaderRequest) returns (PrepareStorageReaderResponse);
@@ -326,6 +331,16 @@ message QueuedMountTransfer {
     bytes grant = 7;
     bool release = 8;
   }
+}
+message JournaledMountRequest {
+  string parent_zone = 1;
+  bytes parent_id = 2;
+  string operation_id = 3;
+}
+message MountTargetObservation {
+  // The native target receipt encodes the complete transfer and its decision.
+  bytes receipt = 1;
+  optional int64 links = 2;
 }
 message QueuedMountConfirmation {
   bool confirmed = 1;

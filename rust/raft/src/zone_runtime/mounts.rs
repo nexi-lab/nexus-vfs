@@ -65,27 +65,24 @@ impl ZoneRuntimeBackend {
             None
         };
         let source = self.mount_group(zone)?;
-        let parent = block_on_via(&rt, source.public_mount_parent()).map_err(unavailable)?;
+        let (parent, generation) = block_on_via(
+            &rt,
+            source.select_mount_parent(target.is_none().then_some(path)),
+        )
+        .map_err(unavailable)?;
         let intent = if let Some(selection) = selection {
             Intent::Mount {
                 path: path.into(),
                 selection,
             }
         } else {
-            let generation = block_on_via(
-                &rt,
-                source
-                    .consensus_node()
-                    .confirmed_read(|sm| sm.mount_generation_at(parent.id, path)),
-            )
-            .map_err(unavailable)?;
             Intent::UnmountAt {
                 path: path.into(),
                 generation,
             }
         };
         let binding = NamespaceMount {
-            parent: parent.id,
+            parent,
             zone: zone.into(),
             intent,
         };
@@ -142,46 +139,33 @@ impl ZoneRuntimeBackend {
         let source = self.mount_group(&binding.zone).map_err(unavailable)?;
         let node = source.consensus_node();
         let observed = block_on_via(&self.zm.runtime_handle(), async {
-            let recorded =
-                || node.confirmed_read(|sm| sm.recorded_mount(binding.parent, id, &binding.intent));
-            let mut fact = recorded().await.map_err(unavailable)?;
-            if fact.is_none() {
-                let accepted = source
-                    .accept_parent_mount(binding.parent, id.into(), binding.intent.clone())
-                    .await
-                    .map_err(unavailable)?;
-                if matches!(
-                    accepted.status,
-                    Status::WrongParent | Status::RequestConflict | Status::Invalid
-                ) {
-                    return Err(ZoneRuntimeError::RecoveryRequired(format!(
-                        "original namespace cannot accept operation '{id}': {:?}",
-                        accepted.status
-                    )));
+            if let Some(leader) = node.leader_id().filter(|id| *id != node.id()) {
+                let routed = node
+                    .advance_mount_at_leader(leader, &binding.zone, binding.parent, id)
+                    .await;
+                if let Some(result) = source.journaled_mount_result(id, binding).await? {
+                    if result.status != Status::Pending {
+                        return Ok(result);
+                    }
                 }
-                fact = recorded().await.map_err(unavailable)?;
+                routed?;
+                return Err(RaftError::ProposalOutcomeUnknown(
+                    "original parent mount is still pending".into(),
+                ));
             }
-            let mut fact =
-                fact.ok_or_else(|| unavailable("original mount binding is unavailable"))?;
-            // A retry drives one durable queue head. Other pending operations stay bounded
-            // even when many independent requests selected the same target.
-            if fact.status == Status::Pending {
-                let selection = fact
-                    .selection
-                    .as_ref()
-                    .ok_or_else(|| unavailable("pending mount has no target"))?;
-                let target = self.mount_group(&selection.zone).map_err(unavailable)?;
-                let settlement = source.settle_next_mount(selection.target, &target).await;
-                fact = recorded()
-                    .await
-                    .map_err(unavailable)?
-                    .ok_or_else(|| unavailable("original mount binding is unavailable"))?;
-                if fact.status == Status::Pending {
-                    settlement.map_err(unavailable)?;
-                }
-            }
-            Ok(fact)
-        })?;
+            source
+                .advance_journaled_mount(id, binding, None, |zone, work| async move {
+                    let target = self.zm.try_get_zone(&zone)?.ok_or_else(|| {
+                        RaftError::InvalidState(format!("zone '{zone}' is not hosted here"))
+                    })?;
+                    target
+                        .consensus_node()
+                        .resolve_public_mount(&binding.zone, &zone, work)
+                        .await
+                })
+                .await
+        })
+        .map_err(unavailable)?;
         let RecordedMount {
             status,
             selection,

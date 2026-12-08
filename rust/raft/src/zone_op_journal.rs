@@ -251,11 +251,18 @@ impl ZoneOpJournal {
     /// Resolve a recovery lookup at a quorum-confirmed read point.
     pub(crate) fn lookup(&self, operation_id: &str) -> Result<Option<JournalRecord>, String> {
         let key = operation_id.to_owned();
-        let value = self.store.read_linearizable(move |sm| {
-            sm.get_control_state(CONTROL_NS_ZONE_OPS, &key)
-                .map_err(|e| e.to_string())
-        })??;
-        Self::decode(operation_id, value)
+        self.store
+            .read_linearizable(move |sm| Self::read_record(sm, &key))?
+    }
+
+    pub(crate) fn read_record(
+        sm: &FullStateMachine,
+        id: &str,
+    ) -> Result<Option<JournalRecord>, String> {
+        let value = sm
+            .get_control_state(CONTROL_NS_ZONE_OPS, id)
+            .map_err(|e| e.to_string())?;
+        Self::decode(id, value)
     }
 
     fn decode(operation_id: &str, value: Option<Vec<u8>>) -> Result<Option<JournalRecord>, String> {

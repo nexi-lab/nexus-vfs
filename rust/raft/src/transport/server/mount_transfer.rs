@@ -32,7 +32,7 @@ impl QueuedMountTransfer {
         }
     }
 
-    fn transfer(&self) -> Result<(Id, Change), Status> {
+    pub(super) fn transfer(&self) -> Result<(Id, Change), Status> {
         fn identity(bytes: &[u8]) -> Result<Id, Status> {
             bytes
                 .try_into()
@@ -74,7 +74,7 @@ impl QueuedMountTransfer {
     }
 }
 
-fn unavailable(error: impl std::fmt::Display) -> Status {
+pub(super) fn unavailable(error: impl std::fmt::Display) -> Status {
     Status::unavailable(error.to_string())
 }
 
@@ -108,7 +108,20 @@ pub(super) async fn confirm_queued_mount(
         return Err(unavailable("target leader changed"));
     }
     let parent = get_zone_node(registry, &work.parent_zone)?;
-    let confirmed = parent
+    let confirmed = parent_queue_matches(&parent, &work, target, change).await?;
+    if group.leader_id() != Some(peer) {
+        return Err(unavailable("target leader changed"));
+    }
+    Ok(confirmed)
+}
+
+pub(super) async fn parent_queue_matches(
+    parent: &ZoneConsensus<FullStateMachine>,
+    work: &QueuedMountTransfer,
+    target: Id,
+    change: Change,
+) -> Result<bool, Status> {
+    parent
         .confirmed_read(|sm| {
             if !sm
                 .mount_parent_identity()?
@@ -120,11 +133,7 @@ pub(super) async fn confirm_queued_mount(
                 == Some(Operation::Transfer { target, change }))
         })
         .await
-        .map_err(unavailable)?;
-    if group.leader_id() != Some(peer) {
-        return Err(unavailable("target leader changed"));
-    }
-    Ok(confirmed)
+        .map_err(unavailable)
 }
 
 pub(super) async fn apply_queued_mount(

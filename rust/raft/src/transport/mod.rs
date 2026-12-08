@@ -666,6 +666,13 @@ impl PeerMap {
         self.cached_route(id)
     }
 
+    /// The selected member supplies the TLS identity; the route supplies its endpoint.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn member_address(&self, member: u64) -> Option<NodeAddress> {
+        self.route(member)
+            .map(|route| NodeAddress::new(member, route.endpoint.clone()))
+    }
+
     fn cached_route(&self, id: u64) -> Option<&NodeAddress> {
         self.observed.get(&id).or_else(|| self.registered.get(&id))
     }

@@ -1,4 +1,4 @@
-//! A target follower routes a queued transfer to the elected voter and reads its committed result.
+//! Route journaled parent operations and queued target transfers to the responsible voter.
 use super::{RaftError, Result, ZoneConsensus};
 use crate::raft::mount_references::{Operation, Receipt};
 use crate::raft::FullStateMachine;
@@ -9,18 +9,32 @@ impl ZoneConsensus<FullStateMachine> {
         let ctx = self
             .forward_ctx
             .as_ref()
-            .ok_or_else(|| RaftError::Transport("target member has no peer transport".into()))?;
+            .ok_or_else(|| RaftError::Transport("zone has no peer transport".into()))?;
         let address = ctx
             .peers
             .read()
-            .map_err(|_| RaftError::InvalidState("target routes unavailable".into()))?
-            .route(peer)
-            .cloned()
-            .ok_or_else(|| RaftError::Transport(format!("target member {peer} has no route")))?;
+            .map_err(|_| RaftError::InvalidState("zone routes unavailable".into()))?
+            .member_address(peer)
+            .ok_or_else(|| RaftError::Transport(format!("zone member {peer} has no route")))?;
         ctx.client_pool
             .get_node(&address)
             .await
             .map_err(|error| RaftError::Transport(error.to_string()))
+    }
+
+    pub(crate) async fn resolve_public_mount(
+        &self,
+        parent: &str,
+        zone: &str,
+        transfer: Operation,
+    ) -> Result<(Receipt, i64)> {
+        let (receipt, links) = self
+            .commit_queued_mount(parent, zone, transfer, true)
+            .await?;
+        Ok((
+            receipt,
+            links.ok_or_else(|| RaftError::InvalidState("missing target mount count".into()))?,
+        ))
     }
 
     pub(crate) async fn commit_queued_mount(
@@ -77,6 +91,42 @@ impl ZoneConsensus<FullStateMachine> {
             }
         }
         Ok((receipt, count))
+    }
+
+    pub(crate) async fn advance_mount_at_leader(
+        &self,
+        leader: u64,
+        zone: &str,
+        parent: [u8; 16],
+        id: &str,
+    ) -> Result<()> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(crate::raft::PROPOSAL_TIMEOUT_SECS),
+            async {
+                let acknowledged = self
+                    .mount_peer(leader)
+                    .await?
+                    .advance_journaled_mount(crate::transport::proto::JournaledMountRequest {
+                        parent_zone: zone.into(),
+                        parent_id: parent.to_vec(),
+                        operation_id: id.into(),
+                    })
+                    .await
+                    .map_err(|e| RaftError::Transport(e.to_string()))?;
+                if !acknowledged {
+                    return Err(RaftError::ProposalOutcomeUnknown(
+                        "parent operation is pending".into(),
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await
+        .map_err(|_| {
+            RaftError::ProposalOutcomeUnknown(
+                "parent leader did not answer before the deadline".into(),
+            )
+        })?
     }
 
     async fn dispatch_queued_mount(&self, leader: u64, work: QueuedMountTransfer) -> Result<()> {
