@@ -1,15 +1,31 @@
 //! A lock on a shared subtree must contend across nodes and mount aliases,
 //! while node-local root locks and other subtrees stay independent.
+//! For rolling-upgrade checks, set NEXUS_LOCK_TEST_VOTER_BINARY and/or
+//! NEXUS_LOCK_TEST_LEARNER_BINARY to the cluster executable for that role.
+//! Cargo's current binary supplies each unspecified role.
 mod common;
 
 use std::time::Duration;
 
-use common::{cli, free_port, Daemon, Vfs, LOG_FILTER};
+use common::{bin, cli_binary, free_port, Daemon, Vfs, ZoneRuntime, LOG_FILTER};
+use tokio::{
+    io,
+    net::{TcpListener, TcpStream},
+    sync::broadcast,
+};
 
 const BUDGET: Duration = Duration::from_secs(60);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_shared_receiver_has_one_holder_across_nodes_and_aliases() {
+struct SharedPair {
+    founder: Vfs,
+    learner: Vfs,
+    learner_port: u16,
+    _founder_process: Daemon,
+    _learner_process: Daemon,
+    _data: tempfile::TempDir,
+}
+
+async fn shared_pair(fp: u16, advertised_founder: &str) -> SharedPair {
     let temp = tempfile::tempdir().unwrap();
     let fdata = temp
         .path()
@@ -27,14 +43,13 @@ async fn a_shared_receiver_has_one_holder_across_nodes_and_aliases() {
         .to_string_lossy()
         .into_owned();
     let jid = temp.path().join("joiner-id").to_string_lossy().into_owned();
-    let fp = free_port();
     let jp = free_port();
     let faddr = format!("127.0.0.1:{fp}");
     let jaddr = format!("127.0.0.1:{jp}");
     let fenv = [
         ("NEXUS_DATA_DIR", fdata.as_str()),
         ("NEXUS_IDENTITY_DIR", fid.as_str()),
-        ("NEXUS_ADVERTISE_ADDR", faddr.as_str()),
+        ("NEXUS_ADVERTISE_ADDR", advertised_founder),
         ("NEXUS_CLUSTER_INIT", "sharedzone"),
         ("NEXUS_CLUSTER_INIT_MOUNTS", "/alias=sharedzone"),
         ("NEXUS_NO_TLS", "true"),
@@ -44,20 +59,25 @@ async fn a_shared_receiver_has_one_holder_across_nodes_and_aliases() {
         ("NEXUS_DATA_DIR", jdata.as_str()),
         ("NEXUS_IDENTITY_DIR", jid.as_str()),
         ("NEXUS_ADVERTISE_ADDR", jaddr.as_str()),
-        ("NEXUS_PEERS", faddr.as_str()),
+        ("NEXUS_PEERS", advertised_founder),
         ("NEXUS_NO_TLS", "true"),
         ("RUST_LOG", LOG_FILTER),
     ];
-    let mut founder = Daemon::spawn(&["--bind-addr", &faddr], &fenv);
+    let voter_binary =
+        std::env::var("NEXUS_LOCK_TEST_VOTER_BINARY").unwrap_or_else(|_| bin().into());
+    let learner_binary =
+        std::env::var("NEXUS_LOCK_TEST_LEARNER_BINARY").unwrap_or_else(|_| bin().into());
+    let mut founder = Daemon::spawn_binary(&voter_binary, &["--bind-addr", &faddr], &fenv);
     founder
         .wait_for_log("VFS data plane ready", BUDGET)
         .await
         .unwrap();
-    let (ok, _, err) = cli(
+    let (ok, _, err) = cli_binary(
+        &learner_binary,
         &jenv,
         &[
             "join",
-            &faddr,
+            advertised_founder,
             "sharedzone",
             "/sharedzone",
             "--as",
@@ -65,13 +85,26 @@ async fn a_shared_receiver_has_one_holder_across_nodes_and_aliases() {
         ],
     );
     assert!(ok, "learner prejoin: {err}");
-    let mut joiner = Daemon::spawn(&["--bind-addr", &jaddr], &jenv);
+    let mut joiner = Daemon::spawn_binary(&learner_binary, &["--bind-addr", &jaddr], &jenv);
     joiner
         .wait_for_log("VFS data plane ready", BUDGET)
         .await
         .unwrap();
-    let mut f = Vfs::dial_ready(fp, BUDGET).await;
-    let mut j = Vfs::dial_ready(jp, BUDGET).await;
+    SharedPair {
+        founder: Vfs::dial_ready(fp, BUDGET).await,
+        learner: Vfs::dial_ready(jp, BUDGET).await,
+        learner_port: jp,
+        _founder_process: founder,
+        _learner_process: joiner,
+        _data: temp,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_receiver_has_one_holder_across_nodes_and_aliases() {
+    let port = free_port();
+    let mut pair = shared_pair(port, &format!("127.0.0.1:{port}")).await;
+    let (f, j) = (&mut pair.founder, &mut pair.learner);
 
     let path = "/agents/worker/receiver";
     let alias = "/alias/agents/worker/receiver";
@@ -121,4 +154,99 @@ async fn a_shared_receiver_has_one_holder_across_nodes_and_aliases() {
         .await
         .unwrap()
         .is_some());
+}
+
+// A link interruption can leave an established HTTP/2 connection unable to
+// receive replies even when a new connection to the same endpoint works.
+async fn relay(listener: TcpListener, port: u16, interrupt: broadcast::Sender<()>) {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (incoming, _) = accepted.unwrap();
+                let mut interrupted = interrupt.subscribe();
+                connections.spawn(async move {
+                    let Ok(upstream) = TcpStream::connect(("127.0.0.1", port)).await else { return };
+                    let (mut request, mut reply) = incoming.into_split();
+                    let (mut response, mut forward) = upstream.into_split();
+                    let replies = async {
+                        tokio::select! {
+                            biased;
+                            _ = interrupted.recv() => std::future::pending::<()>().await,
+                            _ = io::copy(&mut response, &mut reply) => {},
+                        }
+                    };
+                    tokio::select! {
+                        _ = io::copy(&mut request, &mut forward) => {},
+                        _ = replies => {},
+                    }
+                });
+            }
+            Some(result) = connections.join_next(), if !connections.is_empty() => result.unwrap(),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caught_up_learner_can_forward_a_new_lock_after_losing_a_reply() {
+    let founder_port = free_port();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let advertised = listener.local_addr().unwrap().to_string();
+    let (interrupt, _) = broadcast::channel(1);
+    let router = tokio::spawn(relay(listener, founder_port, interrupt.clone()));
+    let mut pair = shared_pair(founder_port, &advertised).await;
+    let (leader, learner) = (&mut pair.founder, &mut pair.learner);
+    let seat = "/agents/worker/receiver";
+
+    let warm = learner.try_lock(seat, "", 60_000).await.unwrap().unwrap();
+    assert!(learner.unlock(seat, &warm).await.unwrap());
+    interrupt.send(()).unwrap();
+
+    let lost = tokio::time::timeout(BUDGET, learner.try_lock(seat, "", 60_000))
+        .await
+        .expect("the RPC must return an outcome");
+    assert!(lost.is_err(), "the reply should be unavailable: {lost:?}");
+    assert_eq!(
+        leader.try_lock(seat, "", 60_000).await.unwrap(),
+        None,
+        "the original acquisition must already hold the lock at the voter"
+    );
+
+    let mut voter_status = ZoneRuntime::dial_ready(founder_port, BUDGET).await;
+    let committed = voter_status
+        .zone_status("sharedzone", "")
+        .await
+        .unwrap()
+        .cluster
+        .unwrap()
+        .commit_index;
+    let mut learner_status = ZoneRuntime::dial_ready(pair.learner_port, BUDGET).await;
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let status = learner_status.zone_status("sharedzone", "").await.unwrap();
+            if status.cluster.unwrap().applied_index >= committed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the original learner must apply the observed voter commit");
+
+    let other = "/agents/other/receiver";
+    let holder = learner
+        .try_lock(other, "", 60_000)
+        .await
+        .expect("the same learner must forward a fresh lock to the reachable voter")
+        .unwrap();
+    assert_eq!(
+        leader
+            .try_lock(other, &holder, 60_000)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(holder.as_str())
+    );
+    assert!(learner.unlock(other, &holder).await.unwrap());
+    router.abort();
 }
