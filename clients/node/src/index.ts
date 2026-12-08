@@ -1345,6 +1345,7 @@ export class NexusZoneApiClient {
 interface SessionMinterResult { success: boolean; error?: string }
 interface SessionMinterList extends SessionMinterResult { agent_ids: string[] }
 interface NodeOperatorMethods {
+  DiscoverZones: GrpcMethod<Record<string, never>, { zones: Array<{ zone_id: string; mount_path: string; target_subtree: string }> }>
   Query: GrpcMethod<LockOccupancyQuery, LockOccupancyReply>
   ListRegisteredAgents: GrpcMethod<Record<string, never>, { agent_names: string[] }>
   ControlReplicaV1: GrpcMethod<NexusReplicaControlRequest, unknown>
@@ -1452,6 +1453,13 @@ export class NexusNodeOperatorClient {
     const reply = await invoke(this.client, this.client.ListRegisteredAgents, 'list registered agents',
       {}, this.timeout, this.calls)
     return reply.agent_names
+  }
+
+  /** Federation mounts published by this endpoint's own root namespace. */
+  async listZoneMounts(): Promise<Array<{ zone: string; mountPath: string; targetSubtree: string }>> {
+    this.open()
+    const reply = await invoke(this.client, this.client.DiscoverZones, 'list zone mounts', {}, this.timeout, this.calls)
+    return reply.zones.map(row => ({ zone: row.zone_id, mountPath: row.mount_path, targetSubtree: row.target_subtree || '/' }))
   }
 
   async listSessionMinters(): Promise<string[]> {

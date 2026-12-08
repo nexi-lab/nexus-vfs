@@ -29,6 +29,19 @@ async function serve(t, handlers, service = 'nexus.raft.ZoneApiService') {
   return `127.0.0.1:${port}`
 }
 
+test('zone mount discovery preserves the published path and target subtree', async t => {
+  const seed = await serve(t, { DiscoverZones(_call, done) { done(null, { zones: [
+    { zone_id: 'shared', mount_path: '/agents', target_subtree: '/home/agents' },
+    { zone_id: 'another', mount_path: '/nested' }
+  ] }) } })
+  const client = new NexusNodeOperatorClient(seed, tls('minter'))
+  t.after(() => client.close())
+  assert.deepEqual(await client.listZoneMounts(), [
+    { zone: 'shared', mountPath: '/agents', targetSubtree: '/home/agents' },
+    { zone: 'another', mountPath: '/nested', targetSubtree: '/' }
+  ])
+})
+
 test('registration read preserves an old server error and a confirmed empty snapshot', async t => {
   const absentMethod = await serve(t, {})
   const old = new NexusNodeOperatorClient(absentMethod, tls('minter'))
