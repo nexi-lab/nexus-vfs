@@ -93,25 +93,13 @@ impl ZoneHandle {
         let Some(operation) = operation else {
             return Ok(None);
         };
-        let receipt = target_group.node.commit_mount_reference(operation).await?;
-        let settlement = if reported {
-            let (observed, links) = target_group
-                .node
-                .confirmed_read(|sm| sm.mount_receipt_with_links(operation))
-                .await?
-                .ok_or_else(|| {
-                    RaftError::ProposalOutcomeUnknown(
-                        "target transfer no longer has its retained receipt".into(),
-                    )
-                })?;
-            if observed != receipt {
-                return Err(RaftError::InvalidState(
-                    "target receipt disagrees with committed decision".into(),
-                ));
-            }
-            Operation::SettleObserved { receipt, links }
-        } else {
-            Operation::Settle(receipt)
+        let (receipt, count) = target_group
+            .node
+            .commit_queued_mount(self.zone_id(), target_group.zone_id(), operation, reported)
+            .await?;
+        let settlement = match count {
+            Some(links) => Operation::SettleObserved { receipt, links },
+            None => Operation::Settle(receipt),
         };
         self.node.commit_parent_mount(settlement).await.map(Some)
     }
