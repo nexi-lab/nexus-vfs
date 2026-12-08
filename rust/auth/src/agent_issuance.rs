@@ -16,7 +16,8 @@ pub const CREDENTIAL_LIFECYCLE_KEY_PREFIX: &str = "credential-";
 pub const FINAL_CERTIFICATE_KEY_PREFIX: &str = "credential-final:";
 
 pub fn is_reserved_lifecycle_key(key: &str) -> bool {
-    key.starts_with("agent:") || key.starts_with(CREDENTIAL_LIFECYCLE_KEY_PREFIX)
+    key.starts_with(contracts::constants::REGISTERED_AGENT_KEY_PREFIX)
+        || key.starts_with(CREDENTIAL_LIFECYCLE_KEY_PREFIX)
 }
 
 /// Per-request policy from the composition root. Implementations must derive

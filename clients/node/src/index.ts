@@ -1342,6 +1342,7 @@ export class NexusZoneApiClient {
 interface SessionMinterResult { success: boolean; error?: string }
 interface SessionMinterList extends SessionMinterResult { agent_ids: string[] }
 interface NodeOperatorMethods {
+  ListRegisteredAgents: GrpcMethod<Record<string, never>, { agent_names: string[] }>
   ControlReplicaV1: GrpcMethod<NexusReplicaControlRequest, unknown>
   IssueReplicaCsrV1: GrpcMethod<NexusReplicaCsrRequest, unknown>
   QueryReplicaCsrV1: GrpcMethod<NexusReplicaCsrRequest, unknown>
@@ -1413,6 +1414,14 @@ export class NexusNodeOperatorClient {
     const response = await invoke(this.client, this.client.QueryReplicaCsrV1, 'query replica CSR', original,
       this.timeout, this.calls)
     return decodeReplicaCsrResponse(response)
+  }
+
+  /** Permanent names at one control-zone ReadIndex. RPC failures leave the roster unknown. */
+  async listRegisteredAgents(): Promise<string[]> {
+    this.open()
+    const reply = await invoke(this.client, this.client.ListRegisteredAgents, 'list registered agents',
+      {}, this.timeout, this.calls)
+    return reply.agent_names
   }
 
   async listSessionMinters(): Promise<string[]> {
