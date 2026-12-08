@@ -820,6 +820,20 @@ pub mod proto {
     // Re-export for convenience
     pub use nexus::core::*;
     pub use nexus::raft::*;
+
+    impl From<crate::raft::MemberReader> for StorageReader {
+        fn from(reader: crate::raft::MemberReader) -> Self {
+            use crate::raft::MemberReader;
+            match reader {
+                MemberReader::Files => Self::FileBodiesV7,
+                MemberReader::MountReferences => Self::ManagedMountTargetV1,
+                MemberReader::ParentMounts => Self::ManagedMountParentV1,
+                MemberReader::MountReceipts => Self::MountReceipts,
+                MemberReader::MountDeclarations => Self::MountDeclarations,
+                MemberReader::MountWithdrawals => Self::MountWithdrawals,
+            }
+        }
+    }
 }
 
 // Tests for PeerAddress, NodeAddress, hostname_to_node_id now live in transport.

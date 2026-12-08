@@ -323,6 +323,7 @@ enum StorageReader {
   STORAGE_READER_MOUNT_RECEIPTS = 4;
   STORAGE_READER_MOUNT_DECLARATIONS = 5;
   STORAGE_READER_MOUNT_WITHDRAWALS = 6;
+  STORAGE_READER_FILE_BODIES_V7 = 7;
 }
 // Identifies one committed parent queue head. Only a grant or release can be selected.
 message QueuedMountTransfer {
@@ -582,6 +583,11 @@ message GetClusterInfoRequest {
   string zone_id = 1;
 }
 
+// Durable data formats on this node's open store for the requested zone.
+message MemberStorageReaders {
+  repeated StorageReader prepared = 1;
+}
+
 // GetClusterInfoResponse returns cluster information.
 message GetClusterInfoResponse {
   uint64 node_id = 1;
@@ -590,6 +596,9 @@ message GetClusterInfoResponse {
   ClusterConfig config = 4;
   bool is_leader = 5;
   optional string leader_address = 6;
+  // Absent on earlier servers. An empty message identifies a store with no
+  // prepared data readers. This observation is local to the responding node.
+  MemberStorageReaders storage_readers = 7;
 }
 
 // JoinZoneRequest is sent by a new node to an existing zone member.

@@ -657,14 +657,13 @@ fn requested_storage_reader(
     requested: i32,
 ) -> std::result::Result<crate::raft::MemberReader, Status> {
     use super::proto::StorageReader;
-    match StorageReader::try_from(requested) {
-        Ok(StorageReader::ManagedMountTargetV1) => Ok(crate::raft::MemberReader::MountReferences),
-        Ok(StorageReader::ManagedMountParentV1) => Ok(crate::raft::MemberReader::ParentMounts),
-        Ok(StorageReader::MountReceipts) => Ok(crate::raft::MemberReader::MountReceipts),
-        Ok(StorageReader::MountDeclarations) => Ok(crate::raft::MemberReader::MountDeclarations),
-        Ok(StorageReader::MountWithdrawals) => Ok(crate::raft::MemberReader::MountWithdrawals),
-        _ => Err(Status::invalid_argument("unknown storage reader")),
-    }
+    crate::raft::MemberReader::ALL
+        .into_iter()
+        .find(|&reader| {
+            reader != crate::raft::MemberReader::Files
+                && StorageReader::from(reader) as i32 == requested
+        })
+        .ok_or_else(|| Status::invalid_argument("unknown storage reader"))
 }
 
 fn check_joining_recipient(
@@ -1717,6 +1716,12 @@ impl ZoneApiService for ZoneApiServiceImpl {
         let config = cluster_config(&addresses, &membership.voters, &membership.learners);
 
         Ok(Response::new(GetClusterInfoResponse {
+            storage_readers: Some(super::proto::MemberStorageReaders {
+                prepared: node
+                    .prepared_member_readers()
+                    .map(|reader| super::proto::StorageReader::from(reader) as i32)
+                    .collect(),
+            }),
             node_id,
             leader_id,
             term,

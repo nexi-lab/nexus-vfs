@@ -543,15 +543,8 @@ impl RaftClient {
         }
         use super::proto::StorageReader;
         use crate::raft::MemberReader;
-        let requested = match reader {
-            MemberReader::Files => None,
-            MemberReader::MountReferences => Some(StorageReader::ManagedMountTargetV1),
-            MemberReader::ParentMounts => Some(StorageReader::ManagedMountParentV1),
-            MemberReader::MountReceipts => Some(StorageReader::MountReceipts),
-            MemberReader::MountDeclarations => Some(StorageReader::MountDeclarations),
-            MemberReader::MountWithdrawals => Some(StorageReader::MountWithdrawals),
-        };
-        let acknowledged = if let Some(requested) = requested {
+        let acknowledged = if reader != MemberReader::Files {
+            let requested = StorageReader::from(reader);
             self.inner_mut()?
                 .prepare_storage_reader(super::proto::PrepareStorageReaderRequest {
                     zone_id: zone_id.to_owned(),
@@ -1086,6 +1079,7 @@ impl RaftApiClient {
             is_leader: resp.is_leader,
             leader_address: resp.leader_address,
             config: resp.config,
+            storage_readers: resp.storage_readers,
         })
     }
 }
@@ -1133,6 +1127,8 @@ pub struct ClusterInfoResult {
     /// Authoritative local membership, including learners. This does not
     /// certify reachability or support for a particular feature.
     pub config: Option<super::proto::nexus::raft::ClusterConfig>,
+    /// Durable data readers of this node's store. An older server omits the observation.
+    pub storage_readers: Option<super::proto::MemberStorageReaders>,
 }
 
 // =============================================================================

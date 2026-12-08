@@ -217,17 +217,15 @@ async fn reader_preparation_refuses_agent_replica_and_plaintext_without_durable_
         .await
         .unwrap();
     let mut ordinary = ZoneApiServiceClient::new(channel.clone());
-    assert_eq!(
-        ordinary
-            .get_cluster_info(GetClusterInfoRequest {
-                zone_id: "root".into()
-            })
-            .await
-            .unwrap()
-            .into_inner()
-            .node_id,
-        7
-    );
+    let observation = ordinary
+        .get_cluster_info(GetClusterInfoRequest {
+            zone_id: "root".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(observation.node_id, 7);
+    assert!(observation.storage_readers.unwrap().prepared.is_empty());
     let mut raw = ZoneTransportServiceClient::new(channel);
     let error = raw
         .prepare_replica_control_reader_v1(PrepareReplicaControlReaderRequest {
@@ -377,4 +375,96 @@ async fn reader_preparation_acknowledges_original_witness_store_without_leadersh
     assert!(!store.mount_reference_reader_required().unwrap());
     assert!(store.replica_control_reader_required().unwrap());
     assert_eq!(store.last_index_impl().unwrap(), last);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cluster_info_observes_the_requested_store_across_restart_and_replacement() {
+    use nexus_raft::transport::proto::{PrepareStorageReaderRequest, StorageReader};
+
+    async fn observe(
+        client: &mut ZoneApiServiceClient<Channel>,
+        zone: &str,
+    ) -> Result<(u64, Vec<i32>), tonic::Status> {
+        let info = client
+            .get_cluster_info(GetClusterInfoRequest {
+                zone_id: zone.into(),
+            })
+            .await?
+            .into_inner();
+        Ok((
+            info.node_id,
+            info.storage_readers
+                .expect("this node reports its own store")
+                .prepared,
+        ))
+    }
+
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let identity = node_tls(&ca, &key, 7);
+    let address = common::node_bind_addr();
+    let dial = || {
+        connect(
+            &address,
+            &ca,
+            identity.cert_pem.clone(),
+            identity.key_pem.clone(),
+        )
+    };
+    let start = |directory| PeerServer::start_at(identity.clone(), directory, address.clone());
+    let server = start(tempfile::tempdir().unwrap()).await;
+    let mut info = ZoneApiServiceClient::new(dial().await);
+    assert_eq!(observe(&mut info, "root").await.unwrap(), (7, vec![]));
+    assert_eq!(
+        observe(&mut info, "absent").await.unwrap_err().code(),
+        tonic::Code::NotFound
+    );
+    assert!(!server._directory.path().join("absent").exists());
+
+    server
+        .registry
+        .create_zone("other", &tokio::runtime::Handle::current())
+        .unwrap();
+    let mut control = ZoneTransportServiceClient::new(dial().await);
+    let required = vec![
+        StorageReader::ManagedMountTargetV1 as i32,
+        StorageReader::MountReceipts as i32,
+    ];
+    for &requested in &required {
+        let receipt = control
+            .prepare_storage_reader(PrepareStorageReaderRequest {
+                zone_id: "root".into(),
+                reader: requested,
+                joining: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(receipt.prepared, requested);
+    }
+    let root = server.registry.get_node("root").unwrap();
+    assert!(root.wait_for_leader(Duration::from_secs(5)));
+    let last = root.last_index();
+    assert_eq!(
+        observe(&mut info, "root").await.unwrap(),
+        (7, required.clone())
+    );
+    assert_eq!(observe(&mut info, "other").await.unwrap(), (7, vec![]));
+    assert_eq!(root.last_index(), last);
+    drop((root, control, info));
+
+    let directory = server.shutdown_preserving_storage().await;
+    let restarted = start(directory).await;
+    let mut info = ZoneApiServiceClient::new(dial().await);
+    assert_eq!(observe(&mut info, "root").await.unwrap(), (7, required));
+    drop(info);
+    let original = restarted.shutdown_preserving_storage().await;
+
+    let replacement = start(tempfile::tempdir().unwrap()).await;
+    let mut info = ZoneApiServiceClient::new(dial().await);
+    assert_eq!(observe(&mut info, "root").await.unwrap(), (7, vec![]));
+    drop(info);
+    replacement.shutdown().await;
+    assert!(reopened(original.path())
+        .mount_reference_reader_required()
+        .unwrap());
 }
