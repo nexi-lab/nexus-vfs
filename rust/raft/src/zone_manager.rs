@@ -1697,8 +1697,9 @@ impl ZoneManager {
         };
         bridge_block_on(
             self.rt().handle(),
-            node.with_state_machine(FullStateMachine::mount_link_count),
-        )
+            node.with_state_machine(FullStateMachine::mount_reference_view),
+        )?
+        .link_count()
         .map(Some)
     }
 
@@ -1714,8 +1715,9 @@ impl ZoneManager {
         };
         bridge_block_on(
             self.rt().handle(),
-            node.read_linearizable(FullStateMachine::mount_link_count),
-        )?
+            node.read_linearizable(FullStateMachine::mount_reference_view),
+        )??
+        .link_count()
         .map(Some)
     }
 
