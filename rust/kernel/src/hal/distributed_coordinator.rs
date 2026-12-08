@@ -235,6 +235,18 @@ pub trait DistributedCoordinator: Send + Sync + 'static {
 
     // ── Mount wiring ──────────────────────────────────────────────────
 
+    /// Release the selected cross-zone mount through its physical parent.
+    /// A parent using plain directory entries leaves the unlink to its metastore.
+    fn release_mount(
+        &self,
+        _parent_zone: &str,
+        _store_id: usize,
+        _key: &str,
+        _target_zone: &str,
+    ) -> CoordinatorResult<bool> {
+        Ok(false)
+    }
+
     /// Wire a federation mount: register the dcache coherence callback,
     /// install the per-mount metastore, and seed the DCache entry.
     /// Leader-side fast-path; the apply-cb on the state machine is

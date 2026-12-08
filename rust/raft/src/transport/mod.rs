@@ -463,6 +463,7 @@ pub(crate) struct StartedZone {
 /// when the member registers — its member-address registration.
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) struct ZoneTasks {
+    lifetime: tokio::sync::watch::Sender<bool>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     transport: tokio::task::JoinHandle<()>,
     registration: Option<tokio::task::JoinHandle<()>>,
@@ -471,6 +472,20 @@ pub(crate) struct ZoneTasks {
 
 #[cfg(all(feature = "grpc", has_protos))]
 impl ZoneTasks {
+    /// Register work that must release its database handles before zone removal.
+    pub(crate) fn spawn<F: std::future::Future<Output = ()> + Send + 'static>(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        run: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> F,
+    ) -> tokio::task::JoinHandle<()> {
+        let lifetime = self.lifetime.clone();
+        let work = run(self.shutdown_tx.subscribe());
+        runtime.spawn(async move {
+            let _lifetime = lifetime;
+            work.await;
+        })
+    }
+
     /// Observe task lifetimes before extracting a zone for removal.
     pub(crate) fn completion(&self) -> tokio::sync::watch::Receiver<bool> {
         self.completion.clone()
@@ -579,13 +594,15 @@ pub(crate) fn start_zone<S: crate::raft::StateMachine + 'static>(
             registration.await;
         })
     });
+    let transport_lifetime = task_lifetime.clone();
     let transport_handle = runtime_handle.spawn(async move {
-        let _lifetime = task_lifetime;
+        let _lifetime = transport_lifetime;
         transport_loop.run(shutdown_rx).await;
     });
     StartedZone {
         peers,
         tasks: ZoneTasks {
+            lifetime: task_lifetime,
             shutdown_tx,
             transport: transport_handle,
             registration,

@@ -582,3 +582,86 @@ fn unenrolled_inventory_keeps_its_read_point_across_namespace_apply() {
     assert!(!empty.contains_mount().unwrap());
     assert!(observe(&sm).contains_mount().unwrap());
 }
+
+#[test]
+fn withdrawal_survives_snapshot_and_cannot_release_a_replacement() {
+    use crate::raft::{MembershipPolicy, StorageReaders};
+    let db = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&db).unwrap();
+    apply(&mut sm, Operation::Found(owner()));
+    let path = "/shelf";
+    let id = apply(&mut sm, accept("install", mount(path)))
+        .generation
+        .unwrap();
+    let grant = sm.pending_mount_transfer(T, "library").unwrap().unwrap();
+    settle(&mut sm, grant, Decision::Accepted);
+    assert!(sm.select_withdrawal("root", path, Some("other")).is_err());
+    let selected = sm
+        .select_withdrawal("root", path, Some("library"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.generation, id);
+    assert!(!selected.enabled);
+    let withdraw = Operation::Withdraw {
+        parent: P,
+        path: path.into(),
+        generation: id,
+    };
+    assert_eq!(apply(&mut sm, withdraw.clone()).status, Status::Invalid);
+    apply(&mut sm, Operation::EnableWithdrawals { parent: P });
+    assert_eq!(apply(&mut sm, withdraw.clone()).status, Status::Pending);
+    let release = sm.pending_mount_transfer(T, "library").unwrap().unwrap();
+    let image = sm.snapshot().unwrap();
+    let readers = StorageReaders {
+        parent_mounts: true,
+        ..Default::default()
+    };
+    assert!(sm
+        .validate_snapshot_reader(&image, MembershipPolicy::Managed, readers)
+        .is_err());
+    sm.validate_snapshot_reader(
+        &image,
+        MembershipPolicy::Managed,
+        StorageReaders {
+            mount_withdrawals: true,
+            ..readers
+        },
+    )
+    .unwrap();
+
+    let cold = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&cold).unwrap();
+    sm.restore_snapshot(&image).unwrap();
+    assert!(
+        sm.select_withdrawal("root", path, None)
+            .unwrap()
+            .unwrap()
+            .pending
+    );
+    assert_eq!(apply(&mut sm, withdraw.clone()).generation, Some(id));
+    assert_eq!(
+        sm.pending_mount_transfer(T, "library").unwrap(),
+        Some(release)
+    );
+    assert_eq!(
+        settle(&mut sm, release, Decision::Accepted).status,
+        Status::Unmounted
+    );
+    let replacement = apply(&mut sm, accept("replacement", mount(path)))
+        .generation
+        .unwrap();
+    assert_ne!(id, replacement);
+    let grant = sm.pending_mount_transfer(T, "library").unwrap().unwrap();
+    settle(&mut sm, grant, Decision::Accepted);
+    assert_eq!(apply(&mut sm, withdraw).status, Status::Occupied);
+    assert!(sm.mount_release_settled(P, id).unwrap());
+    assert!(!sm.mount_release_settled(P, replacement).unwrap());
+    assert_eq!(
+        sm.select_withdrawal("root", path, None)
+            .unwrap()
+            .unwrap()
+            .generation,
+        replacement
+    );
+    assert!(sm.pending_mount_transfer(T, "library").unwrap().is_none());
+}

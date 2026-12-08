@@ -661,6 +661,7 @@ fn requested_storage_reader(
         Ok(StorageReader::ManagedMountParentV1) => Ok(crate::raft::MemberReader::ParentMounts),
         Ok(StorageReader::MountReceipts) => Ok(crate::raft::MemberReader::MountReceipts),
         Ok(StorageReader::MountDeclarations) => Ok(crate::raft::MemberReader::MountDeclarations),
+        Ok(StorageReader::MountWithdrawals) => Ok(crate::raft::MemberReader::MountWithdrawals),
         _ => Err(Status::invalid_argument("unknown storage reader")),
     }
 }

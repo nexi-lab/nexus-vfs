@@ -318,6 +318,7 @@ enum StorageReader {
   STORAGE_READER_MANAGED_MOUNT_PARENT_V1 = 3;
   STORAGE_READER_MOUNT_RECEIPTS = 4;
   STORAGE_READER_MOUNT_DECLARATIONS = 5;
+  STORAGE_READER_MOUNT_WITHDRAWALS = 6;
 }
 // Identifies one committed parent queue head. Only a grant or release can be selected.
 message QueuedMountTransfer {

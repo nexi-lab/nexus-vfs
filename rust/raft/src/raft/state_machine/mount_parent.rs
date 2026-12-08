@@ -69,6 +69,14 @@ pub enum Operation {
         path: String,
         selection: Selection,
     },
+    EnableWithdrawals {
+        parent: Id,
+    },
+    Withdraw {
+        parent: Id,
+        path: String,
+        generation: u64,
+    },
 }
 
 #[cfg(feature = "consensus")]
@@ -76,6 +84,9 @@ impl Operation {
     pub(crate) fn reader(&self) -> crate::raft::MemberReader {
         use crate::raft::MemberReader;
         match self {
+            Self::EnableWithdrawals { .. } | Self::Withdraw { .. } => {
+                MemberReader::MountWithdrawals
+            }
             Self::EnableDeclarations { .. } | Self::Declare { .. } => {
                 MemberReader::MountDeclarations
             }
@@ -92,9 +103,21 @@ impl Operation {
     pub(crate) fn activates_reader(&self) -> bool {
         matches!(
             self,
-            Self::Found(_) | Self::EnableReceipts { .. } | Self::EnableDeclarations { .. }
+            Self::Found(_)
+                | Self::EnableReceipts { .. }
+                | Self::EnableDeclarations { .. }
+                | Self::EnableWithdrawals { .. }
         )
     }
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) struct MountWithdrawal {
+    pub parent: Id,
+    pub generation: u64,
+    pub target: Selection,
+    pub pending: bool,
+    pub enabled: bool,
 }
 
 #[cfg(all(feature = "grpc", has_protos))]
@@ -130,6 +153,7 @@ impl super::FullStateMachine {
 pub(super) struct ReaderFeatures {
     pub receipts: bool,
     pub declarations: bool,
+    pub withdrawals: bool,
 }
 
 #[cfg(all(feature = "grpc", has_protos))]
@@ -152,6 +176,16 @@ pub enum Status {
     Invalid,
     RequestConflict,
     UnmatchedReceipt,
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+impl Status {
+    pub(crate) fn settled_transfer(self) -> bool {
+        matches!(
+            self,
+            Self::Mounted | Self::Unmounted | Self::TargetRefused(_)
+        )
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
