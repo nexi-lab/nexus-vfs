@@ -867,7 +867,7 @@ fn create_founder_zone(
          what a peer discovers is what is MOUNTED in the root zone, reported at the \
          end of boot.",
     );
-    zm.get_or_create_zone(zone_id)
+    zm.found_federation_zone(zone_id)
         .map_err(|e| format!("create_zone({zone_id}): {e}"))
         .map(|_| ())
 }
@@ -1757,7 +1757,7 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
             .is_some_and(|h| h.is_leader());
         if am_root_leader {
             let zone_handle = zm
-                .get_or_create_zone(zone_id)
+                .found_federation_zone(zone_id)
                 .map_err(|e| format!("create_zone({zone_id}): {e}"))?;
             self.install_apply_cb_for_zone(kernel, zone_id);
 
@@ -1991,7 +1991,7 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
         }
         // Atomic create + copy + register: materialise the zone first
         // so it is visible to followers before content lands.
-        zm.get_or_create_zone(new_zone_id)
+        zm.found_federation_zone(new_zone_id)
             .map_err(|e| e.to_string())?;
         self.install_apply_cb_for_zone(kernel, new_zone_id);
         // Decompose `local_path` via VFSRouter — the closest mount

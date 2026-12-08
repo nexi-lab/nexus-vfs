@@ -4008,8 +4008,10 @@ async fn run_share(
     }
 
     if zm.get_zone(new_zone_id).is_none() {
-        zm.create_zone_async(new_zone_id)
-            .await
+        let manager = std::sync::Arc::clone(&zm);
+        let zone = new_zone_id.to_owned();
+        tokio::task::spawn_blocking(move || manager.found_federation_zone(&zone))
+            .await?
             .map_err(|e| anyhow::anyhow!("create_zone({}): {}", new_zone_id, e))?;
     }
 
