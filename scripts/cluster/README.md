@@ -60,11 +60,12 @@ the daemon:
 bash scripts/cluster/start-joiner.sh --publish-node-record \
   --zone sharedzone --agent "$AGENT" \
   --grpcurl /absolute/path/to/grpcurl \
-  --proto "$PWD/proto/nexus/grpc/vfs/vfs.proto" \
   --node-id-sha256 SHA256_OF_THIS_DATA_DIRECTORY_NODE_ID
 ```
 
-The public proto must match the running revision. grpcurl uses the existing
+The publisher uses the release's own `proto/nexus/grpc/vfs/vfs.proto`. If the
+daemon runs a different revision, pass its schema with `--proto /absolute/path/to/vfs.proto`.
+grpcurl uses the existing
 bundle's CA, certificate, key and `server_name` for mTLS. Each of `/agents`,
 `/conversations`, and `/sessions` must pass Stat and Readdir; each Stat must
 report the exact requested zone. They are distinct subtrees, not aliases of
