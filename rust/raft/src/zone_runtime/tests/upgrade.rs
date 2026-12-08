@@ -131,6 +131,67 @@ fn upgraded_pending_membership_keeps_its_original_configuration() {
 }
 
 #[test]
+fn journaled_mount_selection_preserves_an_existing_parent_identity() {
+    use crate::raft::mount_parent::{Operation, Parent, Status};
+    use crate::raft::NewZone;
+
+    let (backend, _, _dir) = make_backend();
+    let zone = "ordinary-parent";
+    let handle = backend
+        .zm
+        .create_zone_with(zone, NewZone::MountTarget)
+        .unwrap();
+    assert!(handle.wait_for_leader(Duration::from_secs(10)));
+    let node = handle.consensus_node();
+    handle.runtime_handle().block_on(async {
+        let physical = node
+            .confirmed_read(|sm| sm.mount_reference_target())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            handle.select_mount_parent(None).await.unwrap(),
+            (physical, None)
+        );
+        let mut earlier_parent = physical;
+        earlier_parent[0] ^= 1;
+        assert!(handle
+            .qualify_mount_parent(earlier_parent, None)
+            .await
+            .is_err());
+        assert!(node
+            .confirmed_read(|sm| sm.mount_parent_identity())
+            .await
+            .unwrap()
+            .is_none());
+
+        // Earlier readers could found a separate namespace identity on this target.
+        let founded = node
+            .commit_parent_mount(Operation::Found(Parent {
+                zone: zone.into(),
+                id: earlier_parent,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(founded.status, Status::Founded);
+        assert_eq!(
+            handle.select_mount_parent(Some("/absent")).await.unwrap(),
+            (earlier_parent, None)
+        );
+        assert!(handle.qualify_mount_parent(physical, None).await.is_err());
+        assert!(!node.confirmed_read(|sm| sm.reports_mounts()).await.unwrap());
+        handle
+            .qualify_mount_parent(earlier_parent, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.ensure_mount_parent().await.unwrap().id,
+            earlier_parent
+        );
+    });
+}
+
+#[test]
 fn recovering_a_pending_unmount_preserves_a_reused_path() {
     use kernel::kernel::vfs_proto::ZoneMutationHeader;
 

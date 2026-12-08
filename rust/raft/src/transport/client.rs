@@ -442,6 +442,29 @@ impl RaftClient {
         self.inner_mut()
     }
 
+    pub(crate) async fn advance_journaled_mount(
+        &mut self,
+        work: super::proto::JournaledMountRequest,
+    ) -> Result<bool> {
+        Ok(self
+            .mount_channel()?
+            .advance_journaled_mount(work)
+            .await?
+            .into_inner()
+            .confirmed)
+    }
+
+    pub(crate) async fn resolve_mount_target(
+        &mut self,
+        work: super::proto::QueuedMountTransfer,
+    ) -> Result<super::proto::MountTargetObservation> {
+        Ok(self
+            .mount_channel()?
+            .resolve_mount_target(work)
+            .await?
+            .into_inner())
+    }
+
     pub(crate) async fn confirm_queued_mount(
         &mut self,
         work: super::proto::QueuedMountTransfer,

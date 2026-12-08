@@ -4,6 +4,7 @@
 //! `ZoneRaftRegistry`. There is no separate "single-zone" code path —
 //! a single-zone deployment is simply a registry with one zone.
 
+mod journaled_mount;
 mod mount_transfer;
 
 use super::proto::nexus::raft::{
@@ -850,6 +851,30 @@ impl ZoneTransportServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for ZoneTransportServiceImpl {
+    async fn advance_journaled_mount(
+        &self,
+        request: Request<super::proto::JournaledMountRequest>,
+    ) -> std::result::Result<Response<super::proto::QueuedMountConfirmation>, Status> {
+        let peer = super::node_authority::control_node_id(request.extensions())?;
+        let result =
+            journaled_mount::advance_journaled_mount(&self.registry, peer, request.into_inner())
+                .await?;
+        Ok(Response::new(super::proto::QueuedMountConfirmation {
+            confirmed: result,
+        }))
+    }
+
+    async fn resolve_mount_target(
+        &self,
+        request: Request<super::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<super::proto::MountTargetObservation>, Status> {
+        let peer = super::node_authority::control_node_id(request.extensions())?;
+        let result =
+            journaled_mount::resolve_mount_target(&self.registry, peer, request.into_inner())
+                .await?;
+        Ok(Response::new(result))
+    }
+
     async fn confirm_queued_mount(
         &self,
         request: Request<super::proto::QueuedMountTransfer>,
@@ -3389,6 +3414,26 @@ impl WitnessServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for WitnessServiceImpl {
+    async fn advance_journaled_mount(
+        &self,
+        request: Request<super::proto::JournaledMountRequest>,
+    ) -> std::result::Result<Response<super::proto::QueuedMountConfirmation>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        Err(Status::failed_precondition(
+            "mount transfers require a full member",
+        ))
+    }
+
+    async fn resolve_mount_target(
+        &self,
+        request: Request<super::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<super::proto::MountTargetObservation>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        Err(Status::failed_precondition(
+            "mount transfers require a full member",
+        ))
+    }
+
     async fn confirm_queued_mount(
         &self,
         request: Request<super::proto::QueuedMountTransfer>,

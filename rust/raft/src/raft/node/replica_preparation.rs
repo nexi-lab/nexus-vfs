@@ -131,8 +131,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 .peers
                 .read()
                 .map_err(|_| RaftError::Config("zone peer routes are unavailable".into()))?
-                .route(member)
-                .map(|route| crate::transport::NodeAddress::new(member, route.endpoint.clone()))
+                .member_address(member)
                 .ok_or_else(|| {
                     RaftError::Config(format!("configured member {member} has no route"))
                 })?;

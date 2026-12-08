@@ -203,7 +203,9 @@ A managed home keeps each zone at `<home>/<zone>/` and the host filesystem, TLS 
 
 Use `--node-home` in the service command and in `doctor`, including after a binary rollback. Releases predating this option refuse it during argument parsing. A fresh joining node uses `--node-home <new-home> --peers <founder-address> --token <join-token>` and follows normal membership admission. Its bootstrap creates the host identity without founding a local data-zone voter. An explicit `--root-path` may select an independent directory or the managed public filesystem. All other locations inside the node home belong to the node.
 
-Existing mount reconciliation and populated-volume migration remain under design. An existing `ZoneCreate` receipt confirms zone creation. Older servers accept unknown protobuf fields on `ZoneCreate` and can return `CREATED` for an ordinary zone. A replayed `ZoneMount` receipt describes the original operation even after a later unmount.
+Existing mount reconciliation and populated-volume migration remain under design. An existing `ZoneCreate` receipt confirms zone creation. Older servers accept unknown protobuf fields on `ZoneCreate` and can return `CREATED` for an ordinary zone. For a managed parent and target, `ZoneMount` binds its operation ID to the physical parent and target. The parent publishes the alias after the target quorum confirms its grant. `ZoneUnmount` captures the selected path generation. A target quorum outage can leave either request pending. Query `GetZoneOperation` or repeat the same request with its original ID. A completed receipt includes the target link count observed for that operation, even after the path is reused.
+
+An ingress that hosts both zone groups can accept the request as a learner. Routing through a remote parent voter requires Node mTLS, a shared control journal, and sufficiently current readers on the parent members. A learner may need to catch up before its confirmed read can return the outcome.
 
 #### Qualifying a native source replacement
 
