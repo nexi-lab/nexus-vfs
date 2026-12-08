@@ -201,9 +201,11 @@ impl FullStateMachine {
         Ok(())
     }
 
-    pub(super) fn restoring_older_mount_history(&self, index: u64) -> Result<bool> {
+    pub(super) fn snapshot_predates_protected_history(&self, index: u64) -> Result<bool> {
         Ok(index < self.last_applied_index()
-            && (self.mount_lifecycle()?.is_some() || self.mount_parent_identity()?.is_some()))
+            && (self.mount_lifecycle()?.is_some()
+                || self.mount_parent_identity()?.is_some()
+                || self.has_selected_member_readers()?))
     }
 
     pub(super) fn apply_mount_reference(

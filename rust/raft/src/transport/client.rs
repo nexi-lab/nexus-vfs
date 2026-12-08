@@ -530,6 +530,35 @@ impl RaftClient {
         self.prepare_reader_for(zone_id, reader, None).await
     }
 
+    pub(crate) async fn prepare_local_reader_for(
+        &mut self,
+        zone_id: &str,
+        reader: crate::raft::MemberReader,
+        joining: Option<super::proto::JoiningStorageMember>,
+    ) -> Result<()> {
+        if !self.is_node_channel {
+            return Err(TransportError::Connection(
+                "reader preparation requires an exact cluster Node channel".into(),
+            ));
+        }
+        let requested = super::proto::StorageReader::from(reader) as i32;
+        let reply = self
+            .inner_mut()?
+            .prepare_local_storage_reader(super::proto::PrepareStorageReaderRequest {
+                zone_id: zone_id.to_owned(),
+                reader: requested,
+                joining,
+            })
+            .await?
+            .into_inner();
+        if reply.prepared != requested {
+            return Err(TransportError::Rpc(format!(
+                "peer did not acknowledge the requested {reader:?} reader"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn prepare_reader_for(
         &mut self,
         zone_id: &str,

@@ -335,7 +335,7 @@ async fn mount_reader_admission_rechecks_the_floor_before_adding_a_learner() {
         .unwrap_err()
         .to_string()
         .contains("readers changed"));
-    assert_eq!(handle.last_index(), original);
+    assert_eq!(handle.last_index(), original + 1);
     assert!(!handle.file_reader_prepared());
     let mut config = handle.config().clone();
     config.is_witness = true;
@@ -363,4 +363,72 @@ async fn mount_reader_admission_rechecks_the_floor_before_adding_a_learner() {
         .unwrap()
         .to_string()
         .contains("full managed member"));
+}
+
+#[tokio::test]
+async fn pending_reader_selection_blocks_membership_until_the_decision_is_applied() {
+    let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
+    drive(&mut driver, handle.campaign()).await.unwrap();
+    let reader = MemberReader::MountReferences;
+    drive(&mut driver, handle.prepare_reader_store(reader, true))
+        .await
+        .unwrap();
+    let observed = drive(&mut driver, handle.storage_activation_view())
+        .await
+        .unwrap();
+    let change = ConfChange {
+        node_id: 2,
+        change_type: ConfChangeType::AddLearnerNode,
+        ..Default::default()
+    };
+    let unqualified = handle.prepare_member(change).await.unwrap();
+    let (tx, rx) = oneshot::channel();
+    handle
+        .msg_tx
+        .try_send(RaftMsg::ProposeStorage {
+            submission: StorageSubmission {
+                command: Command::RequireMemberReader(reader),
+                protocol: StorageProtocol::MemberReaders,
+                configuration: Some(observed),
+            },
+            tx,
+        })
+        .unwrap();
+    driver.process_messages();
+    assert!(driver.reader_selection_pending());
+    assert_eq!(
+        handle
+            .state_machine
+            .read()
+            .await
+            .required_member_readers()
+            .unwrap(),
+        0
+    );
+    assert!(driver
+        .admit_member(unqualified)
+        .unwrap_err()
+        .to_string()
+        .contains("pending"));
+    let mut forwarded = Message::default();
+    forwarded.set_msg_type(raft::eraftpb::MessageType::MsgPropose);
+    let mut entry = raft::eraftpb::Entry::default();
+    entry.set_entry_type(EntryType::EntryConfChange);
+    forwarded.mut_entries().push(entry);
+    assert!(driver.check_forwarded_membership(&forwarded).is_err());
+    assert!(driver.storage_activation_view().is_err());
+    assert!(matches!(
+        drive(&mut driver, rx).await.unwrap().unwrap(),
+        CommandResult::Success
+    ));
+    assert!(!driver.reader_selection_pending());
+    assert_eq!(driver.storage_activation_view().unwrap().member_ids(), [1]);
+    assert!(reader.included(
+        handle
+            .state_machine
+            .read()
+            .await
+            .required_member_readers()
+            .unwrap()
+    ));
 }

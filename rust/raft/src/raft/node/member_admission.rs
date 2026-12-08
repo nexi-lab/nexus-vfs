@@ -25,15 +25,27 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     }
 
     pub(super) async fn prepare_member(&self, change: ConfChange) -> Result<MembershipSubmission> {
-        let configuration = if change.get_change_type() == ConfChangeType::RemoveNode {
+        let configuration = if change.get_change_type() == ConfChangeType::RemoveNode
+            || self.required_member_readers.load(Ordering::Acquire) == 0
+        {
             None
         } else {
-            self.prepare_joining_readers(
-                change.node_id,
-                &change.context,
-                change.get_change_type() == ConfChangeType::AddLearnerNode,
-            )
-            .await?
+            #[cfg(all(feature = "grpc", has_protos))]
+            {
+                let observed = self.confirmed_preparation_view().await?;
+                self.prepare_joining_readers(
+                    &observed,
+                    change.node_id,
+                    &change.context,
+                    change.get_change_type() == ConfChangeType::AddLearnerNode,
+                )
+                .await?;
+                Some(Box::new(observed))
+            }
+            #[cfg(not(all(feature = "grpc", has_protos)))]
+            return Err(RaftError::UnsupportedOperation(
+                "storage member preparation requires authenticated transport",
+            ));
         };
         Ok(MembershipSubmission {
             change,
@@ -41,58 +53,50 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         })
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
     async fn prepare_joining_readers(
         &self,
+        configuration: &StorageActivationView,
         member: u64,
         address: &[u8],
         learner: bool,
-    ) -> Result<Option<Box<StorageActivationView>>> {
-        if self.member_reader_mask.load(Ordering::Acquire) == 0 {
-            return Ok(None);
+    ) -> Result<()> {
+        if configuration.member_readers == 0 {
+            return Ok(());
         }
-        #[cfg(all(feature = "grpc", has_protos))]
-        {
-            let configuration = self.confirmed_preparation_view().await?;
-            let context = self.forward_ctx.as_ref().ok_or_else(|| {
-                RaftError::Config("storage member preparation requires the zone transport".into())
+        let context = self.forward_ctx.as_ref().ok_or_else(|| {
+            RaftError::Config("storage member preparation requires the zone transport".into())
+        })?;
+        let target = std::str::from_utf8(address)
+            .ok()
+            .and_then(crate::raft::member_address::canonical)
+            .and_then(|address| crate::raft::member_address::endpoint(member, &address, true))
+            .ok_or_else(|| {
+                RaftError::Config("member preparation requires its dial address".into())
             })?;
-            let target = std::str::from_utf8(address)
-                .ok()
-                .and_then(crate::raft::member_address::canonical)
-                .and_then(|address| crate::raft::member_address::endpoint(member, &address, true))
-                .ok_or_else(|| {
-                    RaftError::Config("member preparation requires its dial address".into())
-                })?;
-            let remote_error =
-                |error| RaftError::Config(format!("prepare storage member {}: {error}", target.id));
-            let mut client = context
-                .client_pool
-                .get_node(&target)
+        let remote_error =
+            |error| RaftError::Config(format!("prepare storage member {}: {error}", target.id));
+        let mut client = context
+            .client_pool
+            .get_node(&target)
+            .await
+            .map_err(remote_error)?;
+        for reader in MemberReader::in_mask(configuration.member_readers) {
+            client
+                .prepare_local_reader_for(
+                    &context.zone_id,
+                    reader,
+                    Some(crate::transport::proto::JoiningStorageMember {
+                        member_id: member,
+                        learner,
+                    }),
+                )
                 .await
                 .map_err(remote_error)?;
-            for reader in MemberReader::in_mask(configuration.member_readers) {
-                client
-                    .prepare_reader_for(
-                        &context.zone_id,
-                        reader,
-                        Some(crate::transport::proto::JoiningStorageMember {
-                            member_id: member,
-                            learner,
-                        }),
-                    )
-                    .await
-                    .map_err(remote_error)?;
-            }
-            Ok(Some(Box::new(configuration)))
         }
-        #[cfg(not(all(feature = "grpc", has_protos)))]
-        {
-            let _ = (member, address, learner);
-            Err(RaftError::UnsupportedOperation(
-                "storage member preparation requires authenticated transport",
-            ))
-        }
+        Ok(())
     }
+
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn confirm_joined_readers(
         &self,
@@ -100,12 +104,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         address: &[u8],
         as_learner: bool,
     ) -> Result<()> {
-        let Some(observed) = self
-            .prepare_joining_readers(member, address, as_learner)
-            .await?
-        else {
-            return Ok(());
-        };
+        let observed = self.confirmed_preparation_view().await?;
+        self.prepare_joining_readers(&observed, member, address, as_learner)
+            .await?;
         self.storage_activation_view()
             .await?
             .confirm_rejoin(&observed, member, as_learner)
@@ -113,8 +114,22 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
 }
 
 impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
+    pub(super) fn reader_selection_pending(&self) -> bool {
+        self.pending_reader_selection.is_some_and(|(term, index)| {
+            term == self.raw_node.raft.term && index > self.raw_node.raft.raft_log.applied
+        })
+    }
+
     pub(super) fn admit_member(&self, submission: MembershipSubmission) -> Result<ConfChange> {
-        let required = self.member_reader_mask.load(Ordering::Acquire);
+        if submission.change.get_change_type() != ConfChangeType::RemoveNode
+            && (self.reader_selection_pending()
+                || self.raw_node.raft.pending_conf_index > self.raw_node.raft.raft_log.applied)
+        {
+            return Err(RaftError::ProposalRejected(
+                "membership waits for the pending Raft configuration or reader selection".into(),
+            ));
+        }
+        let required = self.required_member_readers.load(Ordering::Acquire);
         if submission.change.get_change_type() != ConfChangeType::RemoveNode && required != 0 {
             let view = submission
                 .configuration
@@ -129,7 +144,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     }
 
     pub(super) fn check_forwarded_membership(&self, msg: &Message) -> Result<()> {
-        if self.member_reader_mask.load(Ordering::Acquire) != 0
+        if (self.required_member_readers.load(Ordering::Acquire) != 0
+            || self.reader_selection_pending()
+            || (self.is_leader()
+                && self.raw_node.raft.pending_conf_index > self.raw_node.raft.raft_log.applied))
             && msg.get_msg_type() == raft::eraftpb::MessageType::MsgPropose
             && msg.entries.iter().any(|entry| {
                 matches!(

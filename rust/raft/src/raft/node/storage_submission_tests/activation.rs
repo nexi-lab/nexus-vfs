@@ -14,7 +14,9 @@ async fn membership_queued_before_file_preparation_is_checked_before_proposal() 
     ));
     assert!(poll(&mut earlier).is_pending());
     let last = driver.raw_node.raft.raft_log.last_index();
-    driver.prepare_member_reader(MemberReader::Files).unwrap();
+    driver
+        .prepare_reader_store(MemberReader::Files, false)
+        .unwrap();
     driver.process_messages();
     assert!(matches!(earlier.await, Err(RaftError::Config(_))));
     assert_eq!(driver.raw_node.raft.raft_log.last_index(), last);

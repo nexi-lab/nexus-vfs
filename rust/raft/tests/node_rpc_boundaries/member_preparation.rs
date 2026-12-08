@@ -133,19 +133,23 @@ async fn all_configured_learners_prepare_but_unconfigured_routes_do_not() {
         zone.into(),
     );
     let before = node.last_index();
-    let state_before = log_state(&node).await;
+    let committed_before = node.leader_commit_index().await.unwrap();
     let prepared = node.prepare_replica_control_members().await.unwrap();
     assert_eq!(prepared.member_ids(), vec![1, 2, 3]);
+    assert_eq!(
+        node.last_index(),
+        before,
+        "replica control preparation appended a command"
+    );
     assert_eq!(
         node.prepare_mount_reference_members().await.unwrap(),
         [1, 2, 3]
     );
     assert_eq!(pool.connection_count().await, 2);
     assert_eq!(
-        node.last_index(),
-        before,
-        "preparation appended to the log: before {state_before}; after {}",
-        log_state(&node).await
+        node.leader_commit_index().await.unwrap(),
+        committed_before + 1,
+        "the mount membership decision needs one committed log entry"
     );
     for current in [&node, &second_node, &third_node] {
         no_activation(current).await;

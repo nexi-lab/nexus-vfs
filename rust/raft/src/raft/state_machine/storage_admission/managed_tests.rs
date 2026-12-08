@@ -140,3 +140,83 @@ fn witness_checks_replica_snapshot_reader_without_storing_business_activation() 
     assert!(witness.replica_control_activation().unwrap().is_none());
     assert!(witness.snapshot().unwrap().is_empty());
 }
+
+#[cfg(feature = "consensus")]
+#[test]
+fn membership_selection_survives_snapshot_reopen_without_founding_a_target() {
+    use crate::raft::MemberReader;
+    let source = RedbStore::open_temporary().unwrap();
+    let mut state = FullStateMachine::new(&source).unwrap();
+    let readers = StorageReaders {
+        mount_references: true,
+        files: true,
+        ..Default::default()
+    };
+    state
+        .apply(
+            1,
+            &Command::RequireMemberReader(MemberReader::MountReferences),
+        )
+        .unwrap();
+    let first = state.snapshot().unwrap();
+    state
+        .apply(2, &Command::RequireMemberReader(MemberReader::Files))
+        .unwrap();
+    state
+        .apply(
+            3,
+            &Command::RequireMemberReader(MemberReader::MountReferences),
+        )
+        .unwrap();
+    let snapshot = state.snapshot().unwrap();
+    let selected = MemberReader::MountReferences as u8 | MemberReader::Files as u8;
+    assert_eq!(state.required_member_readers().unwrap(), selected);
+    assert!(!state.mount_target_initialized().unwrap());
+    assert!(!state.file_format_enabled().unwrap());
+    state
+        .validate_storage_reader(MembershipPolicy::Managed, readers)
+        .unwrap();
+    let spare = RedbStore::open_temporary().unwrap();
+    let mut recovered = FullStateMachine::new(&spare).unwrap();
+    recovered
+        .validate_snapshot_reader(&snapshot, MembershipPolicy::Managed, readers)
+        .unwrap();
+    assert!(recovered
+        .validate_snapshot_reader(
+            &snapshot,
+            MembershipPolicy::Managed,
+            StorageReaders {
+                files: true,
+                ..Default::default()
+            }
+        )
+        .is_err());
+    assert!(recovered
+        .validate_snapshot_reader(&snapshot, MembershipPolicy::FixedLocal, readers)
+        .is_err());
+    recovered.restore_snapshot(&snapshot).unwrap();
+    drop(recovered);
+    let mut reopened = FullStateMachine::new(&spare).unwrap();
+    assert_eq!(reopened.required_member_readers().unwrap(), selected);
+    assert!(!reopened.mount_target_initialized().unwrap());
+    let mut historical = raft::eraftpb::Snapshot::default();
+    historical.mut_metadata().index = 1;
+    historical.data = first.clone().into();
+    reopened
+        .recover_snapshot(&historical, MembershipPolicy::Managed, readers)
+        .unwrap();
+    assert_eq!(reopened.snapshot().unwrap(), snapshot);
+    assert!(reopened.restore_snapshot(&first).is_err());
+    let mut newer = Snapshot::decode(&first).unwrap();
+    newer.last_applied = 4;
+    assert!(reopened.restore_snapshot(&newer.encode().unwrap()).is_err());
+    assert_eq!(reopened.snapshot().unwrap(), snapshot);
+}
+
+#[test]
+fn reserved_membership_reader_marker_rejects_unknown_bits_and_truncation() {
+    for suffix in [vec![], vec![0], vec![1], vec![128], vec![4, 255]] {
+        let bytes = [MEMBER_READERS, &suffix].concat();
+        assert!(StorageFormat::decode(Some(&bytes)).is_err());
+    }
+}
