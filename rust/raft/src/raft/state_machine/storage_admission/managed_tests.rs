@@ -194,7 +194,10 @@ fn membership_selection_survives_snapshot_reopen_without_founding_a_target() {
     assert!(recovered
         .validate_snapshot_reader(&snapshot, MembershipPolicy::FixedLocal, readers)
         .is_err());
-    recovered.restore_snapshot(&snapshot).unwrap();
+    assert!(recovered.restore_snapshot(&snapshot).is_err());
+    recovered
+        .restore_snapshot_for_reader(&snapshot, MembershipPolicy::Managed, readers)
+        .unwrap();
     drop(recovered);
     let mut reopened = FullStateMachine::new(&spare).unwrap();
     assert_eq!(reopened.required_member_readers().unwrap(), selected);
@@ -206,10 +209,14 @@ fn membership_selection_survives_snapshot_reopen_without_founding_a_target() {
         .recover_snapshot(&historical, MembershipPolicy::Managed, readers)
         .unwrap();
     assert_eq!(reopened.snapshot().unwrap(), snapshot);
-    assert!(reopened.restore_snapshot(&first).is_err());
+    assert!(reopened
+        .restore_snapshot_for_reader(&first, MembershipPolicy::Managed, readers)
+        .is_err());
     let mut newer = Snapshot::decode(&first).unwrap();
     newer.last_applied = 4;
-    assert!(reopened.restore_snapshot(&newer.encode().unwrap()).is_err());
+    assert!(reopened
+        .restore_snapshot_for_reader(&newer.encode().unwrap(), MembershipPolicy::Managed, readers)
+        .is_err());
     assert_eq!(reopened.snapshot().unwrap(), snapshot);
 }
 

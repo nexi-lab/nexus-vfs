@@ -2088,6 +2088,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         self.prepare_reader_store(reader, false).await
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn prepare_reader_store(
         &self,
         reader: MemberReader,
@@ -2800,8 +2801,15 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             // application must restore its state from the snapshot).
             if !snapshot.data.is_empty() {
                 let mut sm = self.state_machine.write().await;
-                sm.restore_snapshot(&snapshot.data)
-                    .map_err(|e| RaftError::Storage(format!("restore snapshot: {e}")))?;
+                sm.restore_snapshot_for_reader(
+                    &snapshot.data,
+                    self.config.membership_policy,
+                    super::StorageReaders::for_member(
+                        self.replica_control_reader_prepared,
+                        self.member_reader_mask.load(Ordering::Acquire),
+                    ),
+                )
+                .map_err(|e| RaftError::Storage(format!("restore snapshot: {e}")))?;
                 self.replica_control_active = sm.replica_control_activation()?.is_some();
                 self.required_member_readers.store(
                     self.raw_node.store().membership_reader_baseline()?
