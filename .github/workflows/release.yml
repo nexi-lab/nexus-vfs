@@ -181,6 +181,7 @@ jobs:
           export NEXUS_ADVERTISE_ADDR=127.0.0.1:2126 NEXUS_RECORD_PYTHON="$python"
           NEXUS_CLUSTER_INIT=example bash scripts/cluster/start-founder.sh --publish-node-record --help
           NEXUS_PEERS=127.0.0.1:2128 bash scripts/cluster/start-joiner.sh --publish-node-record --help
+          PYTHONDONTWRITEBYTECODE=1 "$python" scripts/cluster/test_node_record.py
           protoc -I proto --include_imports --descriptor_set_out=services.pb \
             nexus/grpc/vfs/vfs.proto nexus/grpc/vfs/zone_runtime.proto nexus/raft/transport.proto
 
