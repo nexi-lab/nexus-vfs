@@ -2023,6 +2023,7 @@ impl FullStateMachine {
     }
 
     /// Sample all requested keys with one clock reading while holding the advisory map.
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn lock_occupancy(&self, keys: &[String]) -> (u64, Vec<u32>) {
         let state = self.advisory.lock();
         let now = Self::now();
