@@ -25,6 +25,8 @@ use lib::rt::block_on_via as bridge_block_on;
 use lib::rt::OwnedRuntime;
 use lib::transport_primitives::SharedTlsConfig;
 
+mod static_mounts;
+
 /// Preserve storage admission failures across eager, lazy and join opens.
 fn zone_open_error(
     error: crate::transport::TransportError,
@@ -1407,10 +1409,8 @@ impl ZoneManager {
     ///      (needs root-zone leader).
     ///   2. Walk pending mounts in path-depth order (parents first).
     ///      For each:
-    ///        * Resolve the actual parent zone via longest-prefix
-    ///          match against already-applied mounts (nested mount
-    ///          handling: e.g. `/corp/eng` is owned by `corp`, not
-    ///          root).
+    ///        * Follow published ancestor mounts to the zone and subtree
+    ///          that own this directory entry.
     ///        * Step 1 — DT_MOUNT write: write DT_DIR + DT_MOUNT in
     ///          the parent zone. Skipped if a DT_MOUNT to the same
     ///          target is already present (idempotency).
@@ -1442,46 +1442,31 @@ impl ZoneManager {
             *expected.entry(decl.zone.clone()).or_insert(0) += 1;
         }
 
-        // `active` maps an applied mount path to the ZONE it mounts, which is
-        // what longest-prefix parent resolution needs; `remaining` keeps the
-        // whole declaration, because a retry must re-apply the same subtree.
-        let mut active: BTreeMap<String, String> = BTreeMap::new();
         let mut remaining: BTreeMap<String, MountDecl> = BTreeMap::new();
 
         for (global_path, decl) in &sorted {
             let target_zone = decl.zone.as_str();
-            // Resolve the parent zone via longest-prefix match against
-            // already-applied mounts. Falls back to root.
-            let mut parent_zone = root_zone_id.to_string();
-            let mut local_path = global_path.clone();
-            for (mp, mz) in active.iter().rev() {
-                if global_path.len() > mp.len()
-                    && global_path.starts_with(mp.as_str())
-                    && global_path.as_bytes()[mp.len()] == b'/'
-                {
-                    parent_zone = mz.clone();
-                    local_path = global_path[mp.len()..].to_string();
-                    break;
-                }
+            if static_mounts::ancestors(global_path)
+                .any(|ancestor| remaining.contains_key(ancestor))
+            {
+                remaining.insert(global_path.clone(), decl.clone());
+                continue;
             }
 
-            // Step 1: DT_MOUNT in parent zone, carrying the DECLARED subtree.
-            // This is what keeps several mounts of one zone from aliasing.
-            if let Err(err) =
-                self.write_mount_entry(&parent_zone, &local_path, target_zone, &decl.subtree)
-            {
+            let publication = self
+                .static_mount_parent(root_zone_id, global_path)
+                .and_then(|(zone, path)| {
+                    self.write_mount_entry(&zone, &path, target_zone, &decl.subtree)
+                });
+            if let Err(err) = publication {
                 tracing::debug!(
-                    "DT_MOUNT write deferred for {} (parent={} target={} subtree={}): {}",
+                    "DT_MOUNT write deferred for {} (target={} subtree={}): {}",
                     global_path,
-                    parent_zone,
                     target_zone,
                     decl.subtree,
                     err
                 );
                 remaining.insert(global_path.clone(), decl.clone());
-                // Still treat as active so deeper mounts route correctly
-                // once the DT_MOUNT write lands on a later tick.
-                active.insert(global_path.clone(), target_zone.to_string());
                 continue;
             }
 
@@ -1495,7 +1480,6 @@ impl ZoneManager {
                 && !self.ensure_dir_entry(target_zone, &decl.subtree)?
             {
                 remaining.insert(global_path.clone(), decl.clone());
-                active.insert(global_path.clone(), target_zone.to_string());
                 continue;
             }
 
@@ -1509,11 +1493,8 @@ impl ZoneManager {
                     err
                 );
                 remaining.insert(global_path.clone(), decl.clone());
-                active.insert(global_path.clone(), target_zone.to_string());
                 continue;
             }
-
-            active.insert(global_path.clone(), target_zone.to_string());
         }
 
         let total = sorted.len();
