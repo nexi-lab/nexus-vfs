@@ -1,4 +1,4 @@
-"""Verify owner publication from an extracted package against two enrolled Nodes."""
+"""Verify Node-owner and enrolled-client discovery from an extracted package."""
 
 import argparse
 from contextlib import ExitStack
@@ -41,6 +41,44 @@ def cli(binary, env, *args):
     if result.returncode:
         raise RuntimeError(f"fixture command {args[0]} exited {result.returncode}")
     return result.stdout.decode().strip()
+
+
+def qualify_client(package, root, issued_bundle, ca_digest, address, probe_option, probe_path):
+    home = root / "client home"
+    agents = home / "agents"
+    actor = issued_bundle.name
+    shutil.copytree(issued_bundle, agents / actor)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("NEXUS_")}
+    profile = root / "separate OS profile"
+    profile.mkdir()
+    env.update(HOME=str(home), USERPROFILE=str(profile))
+    target = home / ".nexus/run/node.json"
+    service = "localhost:" + address.rsplit(":", 1)[1]
+    command = [sys.executable, package / "scripts/cluster/publish-node-record.py", "--role", "client",
+               "--endpoint", service, "--zone", "sharedzone", "--agent", actor,
+               "--agents-dir", agents, probe_option, probe_path, "--ca-cert-sha256"]
+
+    def publish(digest, *flags):
+        return subprocess.run([*command, digest, *flags], env=env, cwd=home,
+                              capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+
+    for digest, flags, error in [("0" * 64, [], "CA certificate differs"),
+                                 (ca_digest, ["--mount-zone", "/sessions=other"], "expected mounted zone")]:
+        rejected = publish(digest, *flags, "--publish")
+        assert rejected.returncode and error in rejected.stderr, rejected.stderr
+        assert not target.exists()
+    for status, flags in [("validated-not-published", []), ("published", ["--publish"]),
+                          ("already-published", ["--publish"])]:
+        result = publish(ca_digest, *flags)
+        assert result.returncode == 0, result.stderr
+        receipt = json.loads(result.stdout)
+        assert Path(receipt["target"]) == target, "publisher and client selected different homes"
+        assert receipt["status"] == status and len(receipt["authenticatedProbes"]) == 6
+        assert target.exists() == bool(flags)
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "version": 1, "endpoint": service, "agents_dir": str(agents), "role": "client", "zone": "sharedzone"}
+    assert not (home / ".node_id").exists()
+    assert not (profile / ".nexus").exists()
 
 
 def qualify(package, probe_option, probe_path, root):
@@ -104,7 +142,12 @@ def qualify(package, probe_option, probe_path, root):
                 assert receipt["record"]["endpoint"] == address
             else:
                 assert not record.exists()
-        print("Verified the local Node, refused its enrolled peer and published idempotently.")
+        actor = "remote-reader"
+        cli(binary, owner, "auth", "mint", "--subject-type", "agent", "--subject-id", actor,
+            "--name", "Enrolled client check")
+        ca_digest = hashlib.sha256((data / "tls/ca.pem").read_bytes()).hexdigest()
+        qualify_client(package, root, data / "agents" / actor, ca_digest, address, probe_option, probe_path)
+        print("Verified owner and client publication, refused the other Node, wrong CA and wrong Stat zone.")
 
 
 if __name__ == "__main__":

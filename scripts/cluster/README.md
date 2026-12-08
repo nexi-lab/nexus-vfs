@@ -79,10 +79,40 @@ A different Node in the same cluster can accept the same agent credential.
 The `--client` helper must support `node-id` and zone-aware `stat`. Existing
 installations with an older helper can select `--grpcurl`.
 
-The record is `$HOME/.nexus/run/node.json` for the node-owning OS user, outside
+### Enrolled client devices
+
+A client device can connect to an existing deployment with its own issued Agent
+bundle, the operator's independently supplied public CA PEM digest, and a reachable
+mTLS endpoint. Only the service host needs to run a Node. From the extracted
+release on the client, validate its configuration:
+
+```bash
+python3 scripts/cluster/publish-node-record.py --role client \
+  --endpoint "$SERVICE_HOST_PORT" --zone "$ZONE" --agent "$AGENT" \
+  --agents-dir "$AGENTS_DIR" --grpcurl "$GRPCURL" --ca-cert-sha256 "$CA_PEM_SHA256"
+```
+
+`AGENTS_DIR` and `GRPCURL` are absolute paths. Use the client's intended Agent
+name and put its issued bundle in `$AGENTS_DIR/$AGENT/`. The digest covers
+the exact public CA PEM bytes obtained from the operator. The endpoint accepts
+a DNS name, IPv4 address or bracketed IPv6 address with a port. An existing
+loopback transport can also supply this address. The credential bundle supplies
+the TLS server name.
+
+The three directory probes use `--zone` by default. For a deployment where
+one subtree reports a different Stat zone, declare it explicitly, for example
+`--mount-zone /agents=root`. The validation receipt records the expected zones
+and actual replies. The service owns its mount routing and permissions.
+After inspecting the receipt, run the same command with `--publish`.
+Repeating the same publication is idempotent.
+
+The publisher and the receiver select `HOME`, or `USERPROFILE` when `HOME`
+is unset. Use an absolute home directory. The record is `.nexus/run/node.json`
+under that directory, outside
 both the legacy `~/.nexus-vfs` service root and sudocode configuration. Version 1
 contains `endpoint`, `agents_dir`, `role`, and `zone`. The publisher checks the
-expected `.node_id` hash, creates a private directory and file (0700/0600 on
+local `.node_id` hash for a Node owner or the operator's CA hash for a client.
+It creates a private directory and file (0700/0600 on
 POSIX; protected current-user-only DACL on Windows), and uses no-clobber atomic
 publication. Repeating the same declaration is idempotent; a different record
 is refused. It never retargets another owner's existing record.
