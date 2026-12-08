@@ -385,10 +385,11 @@ fn rollback_cannot_reopen_a_retired_target_or_edit_it_through_metadata() {
     assert_eq!(apply(&mut state, close()), Decision::Accepted);
     assert!(state.restore_snapshot(&legacy).is_err());
     assert!(state.restore_snapshot(&open).is_err());
-    let mut future = Snapshot::decode(&open).unwrap();
+    let mut future = SnapshotView::decode(&open).unwrap();
     future.last_applied = 10;
     assert!(state.restore_snapshot(&future.encode().unwrap()).is_err());
-    let mut no_floor = Snapshot::decode(&state.snapshot().unwrap()).unwrap();
+    let image = state.snapshot().unwrap();
+    let mut no_floor = SnapshotView::decode(&image).unwrap();
     no_floor
         .control_state
         .remove(&String::from_utf8(super::super::storage_admission::requirement_key()).unwrap());

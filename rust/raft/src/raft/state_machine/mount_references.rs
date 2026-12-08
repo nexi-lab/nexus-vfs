@@ -1,6 +1,6 @@
 //! Target-side mount grants and retirement share one committed transaction.
 use super::mount_rows::{failed, put, read, Rows};
-use super::{control_key, file_format, CommandResult, FullStateMachine, Result, Snapshot};
+use super::{control_key, file_format, CommandResult, FullStateMachine, Result, SnapshotView};
 use crate::raft::StateMachine;
 use redb::{ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
@@ -221,7 +221,11 @@ impl FullStateMachine {
         Ok(())
     }
 
-    pub(super) fn validate_mount_snapshot(&self, image: &Snapshot, required: bool) -> Result<()> {
+    pub(super) fn validate_mount_snapshot(
+        &self,
+        image: &SnapshotView<'_>,
+        required: bool,
+    ) -> Result<()> {
         let lifecycle_key = String::from_utf8(key("lifecycle")).map_err(failed)?;
         let incoming = image
             .control_state

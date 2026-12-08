@@ -1,4 +1,6 @@
-use super::{Command, CommandResult, FullStateMachine, GuardedRecordMutation, MountDecl, Snapshot};
+use super::{
+    Command, CommandResult, FullStateMachine, GuardedRecordMutation, MountDecl, SnapshotView,
+};
 use crate::raft::Result;
 use crate::transport::proto::nexus::core::FileMetadata;
 use prost::Message;
@@ -95,7 +97,7 @@ impl FullStateMachine {
         Ok(found)
     }
 
-    pub(super) fn snapshot_mounts(snapshot: &Snapshot) -> BTreeMap<String, MountDecl> {
+    pub(super) fn snapshot_mounts(snapshot: &SnapshotView<'_>) -> BTreeMap<String, MountDecl> {
         snapshot
             .metadata
             .iter()

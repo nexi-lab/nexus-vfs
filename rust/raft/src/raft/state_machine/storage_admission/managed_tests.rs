@@ -213,7 +213,7 @@ fn membership_selection_survives_snapshot_reopen_without_founding_a_target() {
     assert!(reopened
         .restore_snapshot_for_reader(&first, MembershipPolicy::Managed, readers)
         .is_err());
-    let mut newer = Snapshot::decode(&first).unwrap();
+    let mut newer = SnapshotView::decode(&first).unwrap();
     newer.last_applied = 4;
     assert!(reopened
         .restore_snapshot_for_reader(&newer.encode().unwrap(), MembershipPolicy::Managed, readers)
