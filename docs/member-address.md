@@ -194,7 +194,10 @@ again.
 - `GetClusterInfo` lists voters and learners, and the leader address, with the
   addresses the local state machine records for them, including the local
   node. A member without a record appears with an empty address. JoinZone's
-  returned configuration uses the same records.
+  returned configuration uses the same records. A successful membership
+  change reports the applied roles and addresses together. A repeated join
+  for an existing role confirms the configuration through Raft ReadIndex.
+  Without a majority the endpoint cannot confirm that admission.
 - The transport warns once when a member has no registered or observed route,
   and again only after its route has existed and gone.
 - `ZoneStatus` cluster facts carry `leader_contact_age_ms`: the time since this

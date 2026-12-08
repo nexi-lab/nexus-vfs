@@ -45,6 +45,139 @@ async fn write_batch(founder: &ZoneManager, indices: Range<usize>) {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_joins_require_a_current_membership_receipt() {
+    use nexus_raft::transport::proto::nexus::raft::{
+        zone_api_service_client::ZoneApiServiceClient, JoinZoneRequest,
+    };
+
+    configure_compaction();
+    let founder = Node::new();
+    let voter = Node::new();
+    let learner = Node::new();
+    let leader = found(&founder, vec![]).await;
+    let second = voter.start(vec![founder.bind.clone()]).await;
+    let observer = learner.start(vec![founder.bind.clone()]).await;
+    join_as_learner(&second, &voter, &founder, &voter.bind).await;
+    join_as_learner(&observer, &learner, &founder, &learner.bind).await;
+
+    let mut client = ZoneApiServiceClient::connect(founder.endpoint())
+        .await
+        .unwrap();
+    let join = |node: &Node, as_learner| JoinZoneRequest {
+        zone_id: ZONE.into(),
+        node_id: node.id,
+        node_address: node.bind.clone(),
+        as_learner,
+    };
+    eventually("promote the second voter", || {
+        let mut client = client.clone();
+        let request = join(&voter, false);
+        async move {
+            client
+                .join_zone(request)
+                .await
+                .unwrap()
+                .into_inner()
+                .success
+        }
+    })
+    .await;
+    eventually(
+        "both voters to apply the two-voter configuration",
+        || async {
+            consensus(&second)
+                .membership()
+                .await
+                .unwrap()
+                .is_voter(voter.id)
+                && consensus(&leader)
+                    .membership()
+                    .await
+                    .unwrap()
+                    .is_voter(voter.id)
+        },
+    )
+    .await;
+
+    let requests = [join(&voter, false), join(&learner, true)];
+    let check_roster = |config: nexus_raft::transport::proto::nexus::raft::ClusterConfig| {
+        assert_eq!(config.voters.len(), 2);
+        for expected in [&founder, &voter] {
+            assert!(config
+                .voters
+                .iter()
+                .any(|node| node.id == expected.id && node.address == expected.endpoint()));
+        }
+        assert_eq!(config.learners.len(), 1);
+        assert_eq!(
+            (config.learners[0].id, &config.learners[0].address),
+            (learner.id, &learner.endpoint())
+        );
+    };
+    for request in &requests {
+        let reply = client
+            .join_zone(request.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(reply.success, "{:?}", reply.error);
+        check_roster(reply.config.unwrap());
+    }
+
+    stop(second).await;
+    assert!(
+        consensus(&leader).is_leader(),
+        "test the former majority's still-serving leader"
+    );
+    let repeat = |request| {
+        let mut client = client.clone();
+        async move {
+            let reply = tokio::time::timeout(Duration::from_secs(15), client.join_zone(request))
+                .await
+                .expect("bounded membership read");
+            match reply {
+                Ok(reply) => assert!(
+                    !reply.into_inner().success,
+                    "join acknowledged without a majority"
+                ),
+                Err(status) => assert_eq!(status.code(), tonic::Code::Unavailable),
+            }
+        }
+    };
+    tokio::join!(repeat(requests[0].clone()), repeat(requests[1].clone()));
+
+    let second = restart_member(&voter, vec![founder.bind.clone()]).await;
+    eventually("one of the two voters to lead", || async {
+        consensus(&leader).is_leader() || consensus(&second).is_leader()
+    })
+    .await;
+    eventually("a confirmed roster after quorum recovery", || {
+        let endpoint = if consensus(&leader).is_leader() {
+            founder.endpoint()
+        } else {
+            voter.endpoint()
+        };
+        let request = join(&learner, true);
+        async move {
+            let mut client = ZoneApiServiceClient::connect(endpoint).await.unwrap();
+            let Ok(reply) = client.join_zone(request).await else {
+                return false;
+            };
+            let reply = reply.into_inner();
+            if !reply.success {
+                return false;
+            }
+            check_roster(reply.config.unwrap());
+            true
+        }
+    })
+    .await;
+    stop(observer).await;
+    stop(second).await;
+    stop(leader).await;
+}
+
 /// The production failure, end to end: compaction drops the learner's
 /// membership entry from the founder's log, the founder restarts alone
 /// with no seeds, and its next write still reaches the learner — routed by
