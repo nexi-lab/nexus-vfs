@@ -79,23 +79,9 @@ pub(super) async fn advance_journaled_mount(
                             .await;
                     }
                 }
-                let Operation::Transfer { target, change } = transfer else {
-                    return Err(RaftError::InvalidState(
-                        "expected a queued mount transfer".into(),
-                    ));
-                };
-                let work = QueuedMountTransfer::from_change(&binding.zone, &zone, target, change);
-                let observation = group
-                    .mount_peer(peer)
-                    .await?
-                    .resolve_mount_target(work)
+                group
+                    .resolve_mount_on_peer(peer, &binding.zone, &zone, transfer)
                     .await
-                    .map_err(|e| RaftError::Transport(e.to_string()))?;
-                let links = observation
-                    .links
-                    .ok_or_else(|| RaftError::InvalidState("target count absent".into()))?;
-                let receipt = bincode::deserialize(&observation.receipt)?;
-                Ok((receipt, links))
             },
         )
         .await

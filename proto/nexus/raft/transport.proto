@@ -51,6 +51,10 @@ service ZoneTransportService {
   rpc ApplyQueuedMount(QueuedMountTransfer) returns (QueuedMountConfirmation);
   // Only the owning parent leader reads the original operation from its control journal.
   rpc AdvanceJournaledMount(JournaledMountRequest) returns (QueuedMountConfirmation);
+  // Drive a live kernel request at the elected parent. Its origin supplies the
+  // authorized physical selection over the reverse authenticated Node connection.
+  rpc WithdrawMount(MountWithdrawalCall) returns (QueuedMountConfirmation);
+  rpc GetMountWithdrawal(MountWithdrawalCall) returns (MountWithdrawalSelection);
   // Resolve an exact committed parent queue head at a member that hosts the target.
   rpc ResolveMountTarget(QueuedMountTransfer) returns (MountTargetObservation);
 
@@ -334,6 +338,16 @@ message QueuedMountTransfer {
     bool release = 8;
   }
 }
+message MountWithdrawalCall {
+  string parent_zone = 1;
+  bytes call_id = 2;
+}
+message MountWithdrawalSelection {
+  bytes parent_id = 1;
+  string path = 2;
+  uint64 generation = 3;
+}
+
 message JournaledMountRequest {
   string parent_zone = 1;
   bytes parent_id = 2;

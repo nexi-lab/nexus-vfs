@@ -2,7 +2,7 @@
 use super::ZoneHandle;
 use crate::raft::{
     mount_parent::{DeclaredSlot, Id, Intent, Operation, Outcome, Parent, Selection, Status},
-    mount_references::Decision,
+    mount_references::{Decision, Operation as Transfer, Receipt},
     FullStateMachine, RaftError, Result, StorageActivationView,
 };
 
@@ -252,11 +252,38 @@ impl ZoneHandle {
         target: Id,
         target_group: &ZoneHandle,
     ) -> Result<Option<Outcome>> {
+        self.settle_mount_with(
+            target,
+            target_group.zone_id(),
+            None,
+            |transfer, reported| {
+                target_group.node.commit_queued_mount(
+                    self.zone_id(),
+                    target_group.zone_id(),
+                    transfer,
+                    reported,
+                )
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn settle_mount_with<F, Fut>(
+        &self,
+        target: Id,
+        zone: &str,
+        authority: Option<&StorageActivationView>,
+        resolve: F,
+    ) -> Result<Option<Outcome>>
+    where
+        F: FnOnce(Transfer, bool) -> Fut,
+        Fut: std::future::Future<Output = Result<(Receipt, Option<i64>)>>,
+    {
         let (operation, reported) = self
             .node
             .confirmed_read(|sm| {
                 Ok((
-                    sm.pending_mount_transfer(target, target_group.zone_id())?,
+                    sm.pending_mount_transfer(target, zone)?,
                     sm.reports_mounts()?,
                 ))
             })
@@ -264,14 +291,22 @@ impl ZoneHandle {
         let Some(operation) = operation else {
             return Ok(None);
         };
-        let (receipt, count) = target_group
-            .node
-            .commit_queued_mount(self.zone_id(), target_group.zone_id(), operation, reported)
-            .await?;
+        let (receipt, count) = resolve(operation, reported).await?;
+        if receipt.operation != operation
+            || count.is_some() != reported
+            || count.is_some_and(|n| n < 0)
+        {
+            return Err(RaftError::InvalidState(
+                "invalid target mount observation".into(),
+            ));
+        }
         let settlement = match count {
             Some(links) => Operation::SettleObserved { receipt, links },
             None => Operation::Settle(receipt),
         };
-        self.node.commit_parent_mount(settlement).await.map(Some)
+        self.node
+            .commit_parent_mount_in(settlement, authority)
+            .await
+            .map(Some)
     }
 }

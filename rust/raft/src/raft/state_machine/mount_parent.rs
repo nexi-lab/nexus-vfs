@@ -192,12 +192,18 @@ impl Status {
 pub struct Outcome {
     pub status: Status,
     pub generation: Option<u64>,
-    // Only a command that actually changed a directory entry notifies the mount projection.
-    pub(super) row: Option<(String, Vec<u8>)>,
+    row: Option<(String, Vec<u8>)>,
 }
 
-#[cfg(all(feature = "grpc", has_protos))]
 impl Outcome {
+    #[cfg(feature = "grpc")]
+    pub(crate) fn applied_row(&self) -> Option<(&str, &[u8])> {
+        self.row
+            .as_ref()
+            .map(|(key, bytes)| (key.as_str(), bytes.as_slice()))
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
     fn new(status: Status) -> Self {
         Self {
             status,

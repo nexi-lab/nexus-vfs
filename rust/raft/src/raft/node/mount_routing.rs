@@ -93,6 +93,31 @@ impl ZoneConsensus<FullStateMachine> {
         Ok((receipt, count))
     }
 
+    pub(crate) async fn resolve_mount_on_peer(
+        &self,
+        peer: u64,
+        parent: &str,
+        zone: &str,
+        operation: Operation,
+    ) -> Result<(Receipt, i64)> {
+        let Operation::Transfer { target, change } = operation else {
+            return Err(RaftError::InvalidState(
+                "expected a queued mount transfer".into(),
+            ));
+        };
+        let work = QueuedMountTransfer::from_change(parent, zone, target, change);
+        let observation = self
+            .mount_peer(peer)
+            .await?
+            .resolve_mount_target(work)
+            .await
+            .map_err(|error| RaftError::Transport(error.to_string()))?;
+        let links = observation
+            .links
+            .ok_or_else(|| RaftError::InvalidState("target count absent".into()))?;
+        Ok((bincode::deserialize(&observation.receipt)?, links))
+    }
+
     pub(crate) async fn advance_mount_at_leader(
         &self,
         leader: u64,

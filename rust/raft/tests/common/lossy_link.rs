@@ -155,6 +155,32 @@ impl LossyLink {
 
 #[tonic::async_trait]
 impl ZoneTransportService for LossyLink {
+    async fn withdraw_mount(
+        &self,
+        request: tonic::Request<nexus_raft::transport::proto::MountWithdrawalCall>,
+    ) -> std::result::Result<
+        tonic::Response<nexus_raft::transport::proto::QueuedMountConfirmation>,
+        tonic::Status,
+    > {
+        self.target
+            .clone()
+            .withdraw_mount(request.into_inner())
+            .await
+    }
+
+    async fn get_mount_withdrawal(
+        &self,
+        request: tonic::Request<nexus_raft::transport::proto::MountWithdrawalCall>,
+    ) -> std::result::Result<
+        tonic::Response<nexus_raft::transport::proto::MountWithdrawalSelection>,
+        tonic::Status,
+    > {
+        self.target
+            .clone()
+            .get_mount_withdrawal(request.into_inner())
+            .await
+    }
+
     async fn advance_journaled_mount(
         &self,
         request: tonic::Request<nexus_raft::transport::proto::JournaledMountRequest>,

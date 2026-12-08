@@ -2172,7 +2172,7 @@ impl FullStateMachine {
             #[cfg(all(feature = "grpc", has_protos))]
             Command::ParentMount(op) => {
                 let outcome = self.apply_parent_mount(txn, index, op)?;
-                if let Some((path, _)) = &outcome.row {
+                if let Some((path, _)) = outcome.applied_row() {
                     self.refresh_tracked_version(txn, path)?;
                 }
                 Ok(CommandResult::ParentMount(outcome))

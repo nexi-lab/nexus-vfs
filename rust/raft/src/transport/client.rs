@@ -442,6 +442,29 @@ impl RaftClient {
         self.inner_mut()
     }
 
+    pub(crate) async fn withdraw_mount(
+        &mut self,
+        work: super::proto::MountWithdrawalCall,
+    ) -> Result<bool> {
+        Ok(self
+            .mount_channel()?
+            .withdraw_mount(work)
+            .await?
+            .into_inner()
+            .confirmed)
+    }
+
+    pub(crate) async fn get_mount_withdrawal(
+        &mut self,
+        work: super::proto::MountWithdrawalCall,
+    ) -> Result<super::proto::MountWithdrawalSelection> {
+        Ok(self
+            .mount_channel()?
+            .get_mount_withdrawal(work)
+            .await?
+            .into_inner())
+    }
+
     pub(crate) async fn advance_journaled_mount(
         &mut self,
         work: super::proto::JournaledMountRequest,

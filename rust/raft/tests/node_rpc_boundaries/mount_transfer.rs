@@ -1,7 +1,7 @@
 use super::*;
 use nexus_raft::raft::mount_references::{Decision, Operation};
 use nexus_raft::transport::proto::{
-    queued_mount_transfer::Effect, JournaledMountRequest, QueuedMountTransfer,
+    queued_mount_transfer::Effect, JournaledMountRequest, MountWithdrawalCall, QueuedMountTransfer,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -32,6 +32,10 @@ async fn mount_transfer_checks_transport_role_membership_and_committed_parent_wo
         parent_id: work.parent_id.clone(),
         operation_id: "pending-mount-check".into(),
     };
+    let withdrawal = MountWithdrawalCall {
+        parent_zone: work.parent_zone.clone(),
+        call_id: vec![11; 16],
+    };
     let unregistered = reader_preparation::node_tls(&ca, &key, 99);
     for (cert, private_key) in [
         generate_agent_cert("observer", &ca, &key).unwrap(),
@@ -40,6 +44,22 @@ async fn mount_transfer_checks_transport_role_membership_and_committed_parent_wo
     ] {
         let mut client =
             ZoneTransportServiceClient::new(connect(address, &ca, cert, private_key).await);
+        assert_eq!(
+            client
+                .withdraw_mount(withdrawal.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .get_mount_withdrawal(withdrawal.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
         assert_eq!(
             client
                 .confirm_queued_mount(work.clone())
@@ -77,6 +97,14 @@ async fn mount_transfer_checks_transport_role_membership_and_committed_parent_wo
     let voter = reader_preparation::node_tls(&ca, &key, 7);
     let mut client =
         ZoneTransportServiceClient::new(connect(address, &ca, voter.cert_pem, voter.key_pem).await);
+    assert_eq!(
+        client
+            .get_mount_withdrawal(withdrawal)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
     assert!(
         !client
             .confirm_queued_mount(work.clone())

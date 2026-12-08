@@ -735,6 +735,20 @@ impl Forgetful {
 
 #[tonic::async_trait]
 impl wire::zone_transport_service_server::ZoneTransportService for Forgetful {
+    async fn withdraw_mount(
+        &self,
+        _request: tonic::Request<wire::MountWithdrawalCall>,
+    ) -> std::result::Result<tonic::Response<wire::QueuedMountConfirmation>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
+    async fn get_mount_withdrawal(
+        &self,
+        _request: tonic::Request<wire::MountWithdrawalCall>,
+    ) -> std::result::Result<tonic::Response<wire::MountWithdrawalSelection>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
     async fn advance_journaled_mount(
         &self,
         _request: tonic::Request<wire::JournaledMountRequest>,
