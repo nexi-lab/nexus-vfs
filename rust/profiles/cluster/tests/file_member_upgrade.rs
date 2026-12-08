@@ -1,6 +1,8 @@
 //! Exercise file-format activation across an in-place upgrade of a live member.
 
 mod common;
+#[path = "file_member_upgrade/partial_reader_election.rs"]
+mod partial_reader_election;
 #[path = "common/raft_member.rs"]
 mod raft_member;
 
