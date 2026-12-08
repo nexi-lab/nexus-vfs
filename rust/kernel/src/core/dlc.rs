@@ -343,6 +343,8 @@ impl DriverLifecycleCoordinator {
         lookup_zone: &str,
         zone_id: &str,
     ) -> Result<bool, KernelError> {
+        let surface = mount_point.trim_end_matches('/');
+        let mount_point = if surface.is_empty() { "/" } else { surface };
         // The mounted path resolves into the target. Resolve its parent
         // in the caller's namespace to find the declaration that owns it.
         let route = parent_mount_route(kernel, mount_point, lookup_zone, None)?;

@@ -133,7 +133,7 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
     let unlink = kernel
         .sys_unlink(
             &[UnlinkRequest {
-                path: "/east".into(),
+                path: "/east/".into(),
                 recursive: true,
             }],
             &context,
