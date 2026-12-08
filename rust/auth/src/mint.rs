@@ -107,7 +107,10 @@ pub fn mint_key(
 /// this namespace disjoint from the hex `key_hash` keys [`mint_key`] writes,
 /// so the two credential kinds share one store without collision.
 pub fn agent_store_key(name: &str) -> String {
-    format!("agent:{name}")
+    format!(
+        "{}{name}",
+        contracts::constants::REGISTERED_AGENT_KEY_PREFIX
+    )
 }
 
 /// Reserve the stable name and audit record for a cert-authenticated agent.
