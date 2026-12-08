@@ -63,7 +63,22 @@ The report reads current observations without enrolling agents, acquiring
 receiver seats or sending messages. Receiver attachment and running builds
 require evidence from the receiver's host.
 
-To check enrollment, record which Node served `nexusd-cluster auth list`.
+To look up permanent name registrations across the cluster, run:
+
+```sh
+nexus-node-operator list-registered-agents /private/operator.json
+```
+
+A successful result contains the endpoint and every registered name at one
+control-zone ReadIndex. The same command works on a voter or learner that can
+reach quorum and apply that index. An empty list means the snapshot contained
+no registered names. An older endpoint or an unavailable quorum returns an
+error and a nonzero exit. Keep the registration result unknown in that case.
+A name remains registered through certificate expiry, disconnection and any
+unfinished credential delivery. Check the original issuance receipt to confirm
+a particular enrollment operation.
+
+When inspecting the local replica, record which Node served `nexusd-cluster auth list`.
 Its live daemon reads its locally applied control-zone records. A disconnected
 learner can return a successful list that omits an actor already issued on the
 voter. If that is the only observation, leave the actor's enrollment unknown.
