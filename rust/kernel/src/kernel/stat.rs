@@ -58,7 +58,7 @@ impl Kernel {
             return self.unmounted_stat(path).map(StatTarget::Observed);
         };
         let route = self.capture_metastore_route(route);
-        if route.backend_path.is_empty() {
+        if route.is_mount_point(path) {
             return Ok(StatTarget::Observed(Some(directory(
                 path, &route, DT_MOUNT,
             ))));

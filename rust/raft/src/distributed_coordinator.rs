@@ -1559,6 +1559,25 @@ fn join_runtime() -> Result<tokio::runtime::Runtime, String> {
 }
 
 impl DistributedCoordinator for RaftDistributedCoordinator {
+    fn release_mount(
+        &self,
+        parent_zone: &str,
+        store_id: usize,
+        key: &str,
+        target_zone: &str,
+    ) -> CoordinatorResult<bool> {
+        let manager = self.zm().ok_or("federation not active")?;
+        let parent = manager
+            .try_get_zone(parent_zone)
+            .map_err(|e| e.to_string())?
+            .filter(|p| p.consensus_node().coherence_id() == store_id)
+            .ok_or_else(|| format!("mount parent {parent_zone} changed"))?;
+        manager
+            .withdraw_mount(&parent, key, Some(target_zone))
+            .map(|target| target.is_some())
+            .map_err(|e| e.to_string())
+    }
+
     fn list_zones(&self, _kernel: &Kernel) -> Vec<String> {
         self.zm().map(|zm| zm.list_zones()).unwrap_or_default()
     }

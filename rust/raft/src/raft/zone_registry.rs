@@ -1528,12 +1528,20 @@ impl ZoneRaftRegistry {
         zone_id: &str,
         init: impl FnOnce(&ZoneConsensus<FullStateMachine>) -> T,
     ) -> Option<Arc<T>> {
+        self.resident_resource_with_tasks(zone_id, |node, _| init(node))
+    }
+
+    pub(crate) fn resident_resource_with_tasks<T: Send + Sync + 'static>(
+        &self,
+        zone_id: &str,
+        init: impl FnOnce(&ZoneConsensus<FullStateMachine>, &ZoneTasks) -> T,
+    ) -> Option<Arc<T>> {
         let zone = self.zones.get(zone_id)?;
         let resource = zone
             .resources
             .lock()
             .entry(std::any::TypeId::of::<T>())
-            .or_insert_with(|| Arc::new(init(&zone.node)))
+            .or_insert_with(|| Arc::new(init(&zone.node, &zone.tasks)))
             .clone()
             .downcast::<T>()
             .expect("resource keyed by its concrete type");

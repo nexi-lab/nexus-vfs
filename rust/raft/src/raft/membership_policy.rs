@@ -28,6 +28,7 @@ pub struct StorageReaders {
     pub parent_mounts: bool,
     pub mount_receipts: bool,
     pub mount_declarations: bool,
+    pub mount_withdrawals: bool,
 }
 
 impl StorageReaders {
@@ -40,6 +41,7 @@ impl StorageReaders {
             MemberReader::ParentMounts => self.parent_mounts,
             MemberReader::MountReceipts => self.mount_receipts,
             MemberReader::MountDeclarations => self.mount_declarations,
+            MemberReader::MountWithdrawals => self.mount_withdrawals,
         }
     }
 
@@ -52,6 +54,7 @@ impl StorageReaders {
             parent_mounts: super::MemberReader::ParentMounts.included(mask),
             mount_receipts: super::MemberReader::MountReceipts.included(mask),
             mount_declarations: super::MemberReader::MountDeclarations.included(mask),
+            mount_withdrawals: super::MemberReader::MountWithdrawals.included(mask),
         }
     }
 }
@@ -143,7 +146,8 @@ impl MembershipPolicy {
         let prepared = storage.member_reader_mask()?;
         if (super::MemberReader::ParentMounts.included(prepared)
             || super::MemberReader::MountReceipts.included(prepared)
-            || super::MemberReader::MountDeclarations.included(prepared))
+            || super::MemberReader::MountDeclarations.included(prepared)
+            || super::MemberReader::MountWithdrawals.included(prepared))
             && (config.is_witness
                 || self != Self::Managed
                 || !cfg!(all(feature = "grpc", has_protos)))

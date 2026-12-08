@@ -109,6 +109,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             MemberReader::ParentMounts
                 | MemberReader::MountReceipts
                 | MemberReader::MountDeclarations
+                | MemberReader::MountWithdrawals
         ) && !cfg!(all(feature = "grpc", has_protos))
         {
             return Err(RaftError::UnsupportedOperation(
@@ -148,6 +149,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             || MemberReader::ParentMounts.included(readers)
             || MemberReader::MountReceipts.included(readers)
             || MemberReader::MountDeclarations.included(readers)
+            || MemberReader::MountWithdrawals.included(readers)
     }
 
     /// The outbound dialect follows the original durable reader floor.
@@ -262,9 +264,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             use super::super::mount_parent::Operation as ParentOp;
             let active = match op.as_ref() {
                 ParentOp::Found(_) => None,
-                ParentOp::EnableDeclarations { .. } | ParentOp::EnableReceipts { .. } => {
-                    Some(MemberReader::ParentMounts)
-                }
+                ParentOp::EnableWithdrawals { .. }
+                | ParentOp::EnableDeclarations { .. }
+                | ParentOp::EnableReceipts { .. } => Some(MemberReader::ParentMounts),
                 op => Some(op.reader()),
             };
             if let Some(required) = active {

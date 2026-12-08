@@ -261,6 +261,21 @@ impl RouteResult {
         }
     }
 
+    /// Match the visible mount point even when it exposes a non-root target subtree.
+    pub(crate) fn is_mount_point(&self, visible: &str) -> bool {
+        let (_, path) = split_mount_key(&self.mount_point);
+        path.trim_end_matches('/') == visible.trim_end_matches('/')
+    }
+
+    /// Zone-local key for an immediate child of the routed directory.
+    pub(crate) fn child_key(&self, visible_child: &str) -> String {
+        let (directory, name) = visible_child
+            .rsplit_once('/')
+            .unwrap_or(("", visible_child));
+        let parent = self.logical_path(if directory.is_empty() { "/" } else { directory });
+        format!("{}/{name}", parent.trim_end_matches('/'))
+    }
+
     /// The filesystem whose native names are exposed by this route.
     pub(crate) fn namespace_backend(&self) -> Option<&dyn ObjectStore> {
         match self.backend_role {
@@ -1196,10 +1211,15 @@ pub fn canonicalize_mount_path(path: &str, zone_id: &str) -> String {
 /// - `"/root/workspace/file.txt"` → `("root", "/workspace/file.txt")`
 /// - `"/zone-beta"` → `("zone-beta", "/")`
 pub fn extract_zone_from_canonical(canonical: &str) -> (String, String) {
+    let (zone, path) = split_mount_key(canonical);
+    (zone.to_owned(), path.to_owned())
+}
+
+fn split_mount_key(canonical: &str) -> (&str, &str) {
     let trimmed = canonical.trim_start_matches('/');
-    match trimmed.split_once('/') {
-        Some((zone, rest)) => (zone.to_string(), format!("/{}", rest)),
-        None => (trimmed.to_string(), "/".to_string()),
+    match trimmed.find('/') {
+        Some(end) => trimmed.split_at(end),
+        None => (trimmed, "/"),
     }
 }
 

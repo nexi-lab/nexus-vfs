@@ -23,12 +23,14 @@ pub(super) enum StorageFormat {
 // Mount-reference decoding and the protected-record dialect are independent.
 const MOUNT_READER: &[u8] = b"mount-references-v1\0";
 
+const WITHDRAWAL_READER: &[u8] = b"mount-withdrawals-v1\0";
 const DECLARATION_READER: &[u8] = b"mount-declarations-v1\0";
 const RECEIPT_READER: &[u8] = b"mount-receipts-v1\0";
 const PARENT_READER: &[u8] = b"mount-parent-v1\0";
 
 #[derive(Default)]
 struct ReaderDomains<'a> {
+    withdrawals: bool,
     declarations: bool,
     reported: bool,
     parent: bool,
@@ -41,6 +43,8 @@ impl<'a> ReaderDomains<'a> {
         let Some(bytes) = bytes else {
             return Self::default();
         };
+        let withdrawals = bytes.strip_prefix(WITHDRAWAL_READER);
+        let bytes = withdrawals.unwrap_or(bytes);
         let declarations = bytes.strip_prefix(DECLARATION_READER);
         let bytes = declarations.unwrap_or(bytes);
         let reports = bytes.strip_prefix(RECEIPT_READER);
@@ -50,6 +54,7 @@ impl<'a> ReaderDomains<'a> {
         let target_inner = records.strip_prefix(MOUNT_READER);
         let records = target_inner.unwrap_or(records);
         Self {
+            withdrawals: withdrawals.is_some(),
             declarations: declarations.is_some(),
             reported: reports.is_some(),
             parent: inner.is_some(),
@@ -64,6 +69,9 @@ impl<'a> ReaderDomains<'a> {
 
     fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
+        if self.withdrawals {
+            bytes.extend_from_slice(WITHDRAWAL_READER);
+        }
         if self.declarations {
             bytes.extend_from_slice(DECLARATION_READER);
         }
@@ -153,6 +161,14 @@ fn validate_requirement(
     readers: StorageReaders,
 ) -> Result<()> {
     let domains = ReaderDomains::decode(bytes);
+    if domains.withdrawals
+        && (!domains.parent
+            || (policy != MembershipPolicy::FixedLocal && !readers.mount_withdrawals))
+    {
+        return Err(RaftError::Config(
+            "mount withdrawals require a qualified parent reader".into(),
+        ));
+    }
     if domains.declarations
         && (!domains.parent
             || (policy != MembershipPolicy::FixedLocal && !readers.mount_declarations))
@@ -264,6 +280,11 @@ impl FullStateMachine {
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn require_mount_withdrawals(&self, txn: &redb::WriteTransaction) -> Result<()> {
+        self.require_namespace_reader(txn, |d| &mut d.withdrawals)
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(super) fn require_mount_declarations(&self, txn: &redb::WriteTransaction) -> Result<()> {
         self.require_namespace_reader(txn, |d| &mut d.declarations)
     }
@@ -279,9 +300,17 @@ impl FullStateMachine {
         Ok(match reader {
             MemberReader::ParentMounts => domains.parent,
             MemberReader::MountReceipts => domains.reported,
+            MemberReader::MountWithdrawals => domains.withdrawals,
             MemberReader::MountDeclarations => domains.declarations,
             _ => false,
         })
+    }
+
+    pub(crate) fn accepts_mount_withdrawals(&self) -> Result<bool> {
+        Ok(
+            ReaderDomains::decode(self.control_state.get(&requirement_key())?.as_deref())
+                .withdrawals,
+        )
     }
 
     pub(crate) fn accepts_mount_declarations(&self) -> Result<bool> {
@@ -306,6 +335,7 @@ impl FullStateMachine {
         Ok(super::mount_parent::ReaderFeatures {
             receipts: domains.reported,
             declarations: domains.declarations,
+            withdrawals: domains.withdrawals,
         })
     }
 
@@ -400,13 +430,14 @@ impl FullStateMachine {
             .transpose()?;
         let domains = ReaderDomains::decode(snapshot.control_state.get(&marker).map(Vec::as_slice));
         if domains.parent != incoming.is_some()
-            || (domains.reported || domains.declarations) && !domains.parent
+            || (domains.reported || domains.declarations || domains.withdrawals) && !domains.parent
             || (snapshot.last_applied >= self.last_applied_index()
                 && (self
                     .mount_parent_identity()?
                     .is_some_and(|parent| incoming.as_ref() != Some(&parent))
                     || self.reports_mounts()? && !domains.reported
-                    || self.accepts_mount_declarations()? && !domains.declarations))
+                    || self.accepts_mount_declarations()? && !domains.declarations
+                    || self.accepts_mount_withdrawals()? && !domains.withdrawals))
         {
             return Err(storage_error(
                 "snapshot changes the committed mount parent identity or receipt format",

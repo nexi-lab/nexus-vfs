@@ -25,6 +25,8 @@ use lib::rt::block_on_via as bridge_block_on;
 use lib::rt::OwnedRuntime;
 use lib::transport_primitives::SharedTlsConfig;
 
+mod mount_release_worker;
+mod mount_withdrawal;
 mod static_mounts;
 
 /// Preserve storage admission failures across eager, lazy and join opens.
@@ -738,7 +740,7 @@ impl PreparedZoneManager {
             use_tls,
         );
 
-        Ok(Arc::new(ZoneManager {
+        let manager = Arc::new(ZoneManager {
             mount_projection: Arc::default(),
             registry,
             runtime,
@@ -756,7 +758,9 @@ impl PreparedZoneManager {
             local_node_renewer_slot,
             pending_mounts: parking_lot::Mutex::new(BTreeMap::new()),
             local_zone_operation: parking_lot::Mutex::new(()),
-        }))
+        });
+        manager.observe_mount_releases();
+        Ok(manager)
     }
 }
 
@@ -2033,12 +2037,15 @@ impl ZoneManager {
         Ok(())
     }
 
-    /// Remove a mount point, restoring DT_DIR. Returns the former
-    /// target zone id so the caller can decrement remote links.
+    /// Release one mount, restore its directory and return the former target zone.
     pub fn unmount(&self, parent_zone_id: &str, mount_path: &str) -> Result<Option<String>> {
-        let parent_node = self.try_get_node(parent_zone_id)?.ok_or_else(|| {
-            RaftError::InvalidState(format!("Parent zone '{}' not found", parent_zone_id))
+        let parent = self.try_get_zone(parent_zone_id)?.ok_or_else(|| {
+            RaftError::InvalidState(format!("Parent zone '{parent_zone_id}' not found"))
         })?;
+        if let Some(target) = self.withdraw_mount(&parent, mount_path, None)? {
+            return Ok(Some(target));
+        }
+        let parent_node = parent.consensus_node();
         let handle = self.rt().handle().clone();
 
         let existing = bridge_block_on(

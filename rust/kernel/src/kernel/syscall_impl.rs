@@ -1515,18 +1515,11 @@ impl Kernel {
             None => return miss(0),
         };
 
-        // 2.5. Mount-point synthesis: ``sys_unlink`` on a federation mount
-        // root runs the full unmount lifecycle (``dlc.unmount``). The
-        // DT_MOUNT inode lives in the *parent* zone's metastore, which
-        // routing skips — synthesize a DT_MOUNT entry directly from
-        // routing structure when the path IS the federation mount point
-        // (parent canonical zone differs from the routed target zone).
-        // Mirrors the ``sys_stat`` synthesis above.
-        let (parent_zone, _user_mp) =
-            crate::vfs_router::extract_zone_from_canonical(&route.mount_point);
+        // A mount's directory entry belongs to its parent. The target can expose
+        // a subtree with its own nonempty backend path and directory contents.
         let mut file_owner = None;
-        let entry = if route.backend_path.is_empty()
-            && (parent_zone != route.zone_id || route.driver_zone_path.is_some())
+        let entry = if route.is_mount_point(path)
+            && (route.target_zone_id.is_some() || route.driver_zone_path.is_some())
         {
             FileMetadata {
                 path: path.to_string(),
@@ -1768,7 +1761,7 @@ impl Kernel {
                 // on the next restart/replay. A row WITHOUT a live route
                 // is the normal pre-replay shape and unlinks row-only —
                 // `removed` reflects whether anything actually went away.
-                let removed = self.dlc.unmount(self, path, &zone_id)?;
+                let removed = self.dlc.unmount(self, path, &ctx.zone_id, &zone_id)?;
                 return Ok(SysUnlinkResult {
                     hit: removed,
                     entry_type: DT_MOUNT,
@@ -2809,7 +2802,7 @@ impl Kernel {
         // Honour parents=True first — the caller may rely on
         // ensure_parent_directories materialising the mount-point's
         // parent path (caught by tests/unit/core/test_mount_directory_creation).
-        if route.backend_path.is_empty() {
+        if route.is_mount_point(path) {
             if parents {
                 self.ensure_parent_directories(path, ctx)?;
             }

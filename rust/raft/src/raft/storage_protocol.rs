@@ -25,6 +25,7 @@ pub enum MemberReader {
     ParentMounts = 8,
     MountReceipts = 16,
     MountDeclarations = 32,
+    MountWithdrawals = 64,
 }
 
 #[cfg(feature = "consensus")]

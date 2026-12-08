@@ -358,3 +358,55 @@ async fn preparing_one_parent_reader_cannot_append_a_declaration_before_activati
         Status::Pending
     );
 }
+
+#[cfg(all(feature = "grpc", has_protos))]
+#[tokio::test]
+async fn prepared_withdrawal_reader_requires_committed_activation_before_append() {
+    use super::member_preparation::drive;
+    use crate::raft::mount_parent::{Operation as ParentOp, Parent, Status};
+    let (node, mut driver, _dir) = node(MembershipPolicy::Managed);
+    drive(&mut driver, node.campaign()).await.unwrap();
+    let parent = [1; 16];
+    drive(
+        &mut driver,
+        node.commit_parent_mount(ParentOp::Found(Parent {
+            id: parent,
+            zone: "root".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    drive(
+        &mut driver,
+        node.prepare_member_reader(MemberReader::MountWithdrawals),
+    )
+    .await
+    .unwrap();
+    let op = ParentOp::Withdraw {
+        parent,
+        path: "/absent".into(),
+        generation: 1,
+    };
+    let index = node.last_index();
+    let error = drive(&mut driver, node.commit_parent_mount(op.clone()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, RaftError::ProposalRejected(ref message) if message.contains("has not been activated")),
+        "{error}"
+    );
+    assert_eq!(node.last_index(), index);
+    drive(
+        &mut driver,
+        node.commit_parent_mount(ParentOp::EnableWithdrawals { parent }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        drive(&mut driver, node.commit_parent_mount(op))
+            .await
+            .unwrap()
+            .status,
+        Status::Occupied
+    );
+}

@@ -12,7 +12,8 @@ const ALL_READERS: u8 = BOTH
     | MOUNT_REFERENCES
     | MemberReader::ParentMounts as u8
     | MemberReader::MountReceipts as u8
-    | MemberReader::MountDeclarations as u8;
+    | MemberReader::MountDeclarations as u8
+    | MemberReader::MountWithdrawals as u8;
 const BOTH: u8 = REPLICA_CONTROL | FILE_BODIES;
 const VERSIONED_INDEX: &[u8; 8] = b"NXRIDX01";
 
