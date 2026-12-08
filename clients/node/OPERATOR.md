@@ -128,6 +128,11 @@ that original operation for recovery. Current native authorization and durable
 binding checks govern readiness; the controller verifies returned credentials
 before installation.
 
+`nexus-node-operator list-zone-mounts CONFIG` reads the seed's existing
+`DiscoverZones` manifest. Each entry identifies the public mount path, its
+zone, and the target subtree within that zone. An empty list means the queried
+endpoint publishes no entries. The response describes that endpoint's namespace.
+
 `npm run package:operator -- /absolute/new-runtime.tgz` builds a portable
 runtime archive from clean producer source. It includes the normal compiled
 SDK, canonical CLI and exact lockfile-installed production dependencies, with
