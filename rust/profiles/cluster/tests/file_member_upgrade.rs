@@ -438,3 +438,6 @@ mod mount_publication;
 
 #[path = "file_member_upgrade/kernel_mount_withdrawal.rs"]
 mod kernel_mount_withdrawal;
+
+#[path = "file_member_upgrade/partial_reader_election.rs"]
+mod partial_reader_election;

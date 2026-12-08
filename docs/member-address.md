@@ -205,6 +205,12 @@ again.
   confirms its leadership through ReadIndex and rechecks the term and
   configuration. This also applies when qualifying a joining store. A loss of
   quorum during later peer calls can still leave individual disks prepared.
+  For a standalone mount-target reader upgrade, the leader rechecks the
+  configuration and commits the membership requirement after every configured
+  disk acknowledges preparation. Subsequent leaders use that committed
+  requirement to check joining and returning disks. Retrying a completed
+  upgrade checks the current disks again. Founding the target is a separate
+  operation.
 - After promoting learners, a successful `JoinZone` reports the configuration
   applied at the leader. Before a planned shutdown of the founder, query
   `GetClusterInfo` on the voters that will stay online. Check that they each

@@ -655,12 +655,13 @@ async fn prepare_replica_control_reader<S: crate::raft::StateMachine + Send + Sy
 
 fn requested_storage_reader(
     requested: i32,
+    include_files: bool,
 ) -> std::result::Result<crate::raft::MemberReader, Status> {
     use super::proto::StorageReader;
     crate::raft::MemberReader::ALL
         .into_iter()
         .find(|&reader| {
-            reader != crate::raft::MemberReader::Files
+            (include_files || reader != crate::raft::MemberReader::Files)
                 && StorageReader::from(reader) as i32 == requested
         })
         .ok_or_else(|| Status::invalid_argument("unknown storage reader"))
@@ -683,10 +684,13 @@ async fn prepare_storage_reader<S: crate::raft::StateMachine + Send + Sync + 'st
     node: ZoneConsensus<S>,
     requested: i32,
     reader: crate::raft::MemberReader,
+    local_only: bool,
 ) -> std::result::Result<Response<super::proto::PrepareStorageReaderResponse>, Status> {
-    node.prepare_member_reader(reader).await.map_err(|error| {
-        Status::failed_precondition(format!("{reader:?} reader preparation failed: {error}"))
-    })?;
+    node.prepare_reader_store(reader, local_only)
+        .await
+        .map_err(|error| {
+            Status::failed_precondition(format!("{reader:?} reader preparation failed: {error}"))
+        })?;
     Ok(Response::new(super::proto::PrepareStorageReaderResponse {
         prepared: requested,
     }))
@@ -925,15 +929,26 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
         }))
     }
 
+    async fn prepare_local_storage_reader(
+        &self,
+        request: Request<super::proto::PrepareStorageReaderRequest>,
+    ) -> std::result::Result<Response<super::proto::PrepareStorageReaderResponse>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        let request = request.into_inner();
+        let reader = requested_storage_reader(request.reader, true)?;
+        let node = self.preparation_zone(&request.zone_id, request.joining.as_ref())?;
+        prepare_storage_reader(node, request.reader, reader, true).await
+    }
+
     async fn prepare_storage_reader(
         &self,
         request: Request<super::proto::PrepareStorageReaderRequest>,
     ) -> std::result::Result<Response<super::proto::PrepareStorageReaderResponse>, Status> {
         super::node_authority::require_authenticated_control_node(request.extensions())?;
         let request = request.into_inner();
-        let reader = requested_storage_reader(request.reader)?;
+        let reader = requested_storage_reader(request.reader, false)?;
         let node = self.preparation_zone(&request.zone_id, request.joining.as_ref())?;
-        prepare_storage_reader(node, request.reader, reader).await
+        prepare_storage_reader(node, request.reader, reader, false).await
     }
 
     async fn prepare_file_reader_v7(
@@ -3505,6 +3520,26 @@ impl ZoneTransportService for WitnessServiceImpl {
         ))
     }
 
+    async fn prepare_local_storage_reader(
+        &self,
+        request: Request<super::proto::PrepareStorageReaderRequest>,
+    ) -> std::result::Result<Response<super::proto::PrepareStorageReaderResponse>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        let request = request.into_inner();
+        let node = self
+            .registry
+            .get_node(&request.zone_id)
+            .ok_or_else(|| Status::not_found("zone is not hosted on this witness"))?;
+        check_joining_recipient(request.joining.as_ref(), node.id())?;
+        prepare_storage_reader(
+            node,
+            request.reader,
+            requested_storage_reader(request.reader, true)?,
+            true,
+        )
+        .await
+    }
+
     async fn prepare_storage_reader(
         &self,
         request: Request<super::proto::PrepareStorageReaderRequest>,
@@ -3519,7 +3554,8 @@ impl ZoneTransportService for WitnessServiceImpl {
         prepare_storage_reader(
             node,
             request.reader,
-            requested_storage_reader(request.reader)?,
+            requested_storage_reader(request.reader, false)?,
+            false,
         )
         .await
     }

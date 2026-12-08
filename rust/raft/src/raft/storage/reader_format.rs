@@ -15,12 +15,14 @@ const ALL_READERS: u8 = BOTH
     | MemberReader::MountDeclarations as u8
     | MemberReader::MountWithdrawals as u8;
 const BOTH: u8 = REPLICA_CONTROL | FILE_BODIES;
+const MEMBER_FORMAT: &[u8; 8] = b"NXRMEM01";
 const VERSIONED_INDEX: &[u8; 8] = b"NXRIDX01";
 
 #[derive(Clone, Copy)]
 pub(super) struct LogBoundary {
     pub(super) index: u64,
     requirements: u8,
+    legacy_membership: Option<u8>,
 }
 
 impl LogBoundary {
@@ -29,8 +31,26 @@ impl LogBoundary {
             return Ok(Self {
                 index: 1,
                 requirements: 0,
+                legacy_membership: None,
             });
         };
+        if bytes.len() == 18 && bytes.starts_with(MEMBER_FORMAT) {
+            let required = bytes[8];
+            let legacy = bytes[9];
+            if required & !ALL_READERS != 0
+                || required & !REPLICA_CONTROL == 0
+                || legacy & (REPLICA_CONTROL | !required) != 0
+            {
+                return Err(RaftError::Storage(
+                    "invalid Raft membership reader bits".into(),
+                ));
+            }
+            return Ok(Self {
+                index: u64::from_be_bytes(bytes[10..].try_into().expect("validated index width")),
+                requirements: required,
+                legacy_membership: Some(legacy),
+            });
+        }
         let (index, requirements) = match bytes.len() {
             8 => (bytes, 0),
             16 if bytes.starts_with(VERSIONED_INDEX) => (&bytes[8..], REPLICA_CONTROL),
@@ -51,6 +71,7 @@ impl LogBoundary {
         Ok(Self {
             index: u64::from_be_bytes(index.try_into().expect("validated index width")),
             requirements,
+            legacy_membership: None,
         })
     }
 
@@ -60,7 +81,13 @@ impl LogBoundary {
     }
 
     fn encode(self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(17);
+        let mut bytes = Vec::with_capacity(18);
+        if let Some(legacy) = self.legacy_membership {
+            bytes.extend_from_slice(MEMBER_FORMAT);
+            bytes.extend_from_slice(&[self.requirements, legacy]);
+            bytes.extend_from_slice(&self.index.to_be_bytes());
+            return bytes;
+        }
         match self.requirements {
             0 => {}
             REPLICA_CONTROL => bytes.extend_from_slice(VERSIONED_INDEX),
@@ -134,6 +161,21 @@ impl RaftStorage {
         Ok(MemberReader::MountReferences.included(boundary.requirements))
     }
 
+    pub(crate) fn membership_reader_baseline(&self) -> Result<u8> {
+        let boundary = LogBoundary::decode(self.state.get(KEY_FIRST_INDEX)?.as_deref())?;
+        Ok(boundary
+            .legacy_membership
+            .unwrap_or(boundary.requirements & !REPLICA_CONTROL))
+    }
+
+    pub(crate) fn prepare_local_reader(&self, reader: MemberReader) -> Result<()> {
+        let boundary = LogBoundary::decode(self.state.get(KEY_FIRST_INDEX)?.as_deref())?;
+        if boundary.legacy_membership.is_some() && reader.included(boundary.requirements) {
+            return Ok(());
+        }
+        self.write_boundary(None, reader as u8, true)
+    }
+
     pub(crate) fn member_reader_mask(&self) -> Result<u8> {
         let all = LogBoundary::decode(self.state.get(KEY_FIRST_INDEX)?.as_deref())?.requirements;
         Ok(all & (ALL_READERS & !REPLICA_CONTROL))
@@ -148,6 +190,10 @@ impl RaftStorage {
     }
 
     pub(super) fn update_log_boundary(&self, index: Option<u64>, upgrade: u8) -> Result<()> {
+        self.write_boundary(index, upgrade, false)
+    }
+
+    fn write_boundary(&self, index: Option<u64>, upgrade: u8, local_only: bool) -> Result<()> {
         let txn = self
             .state
             .raw_db()
@@ -163,6 +209,13 @@ impl RaftStorage {
             let mut boundary = LogBoundary::decode(current.as_ref().map(|value| value.value()))?;
             drop(current);
             boundary.index = index.unwrap_or(boundary.index);
+            if local_only {
+                boundary
+                    .legacy_membership
+                    .get_or_insert(boundary.requirements & !REPLICA_CONTROL);
+            } else if let Some(legacy) = &mut boundary.legacy_membership {
+                *legacy |= upgrade & !REPLICA_CONTROL;
+            }
             boundary.requirements |= upgrade;
             table
                 .insert(KEY_FIRST_INDEX, boundary.encode().as_slice())

@@ -60,6 +60,8 @@ service ZoneTransportService {
 
 
   // Acknowledge the exact durable reader floor for this zone.
+  // Prepare the local decoder independently of the zone's committed membership requirements.
+  rpc PrepareLocalStorageReader(PrepareStorageReaderRequest) returns (PrepareStorageReaderResponse);
   rpc PrepareStorageReader(PrepareStorageReaderRequest) returns (PrepareStorageReaderResponse);
   // Durably prepare the hosted zone store to open replicated file bodies.
   rpc PrepareFileReaderV7(PrepareFileReaderRequest) returns (PrepareFileReaderResponse);

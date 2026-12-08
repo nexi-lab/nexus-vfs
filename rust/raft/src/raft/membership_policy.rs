@@ -32,8 +32,7 @@ pub struct StorageReaders {
 }
 
 impl StorageReaders {
-    #[cfg(feature = "consensus")]
-    fn supports(self, reader: super::MemberReader) -> bool {
+    pub(super) fn supports(self, reader: super::MemberReader) -> bool {
         use super::MemberReader;
         match reader {
             MemberReader::Files => self.files,
@@ -78,6 +77,14 @@ impl MembershipPolicy {
         if entry.get_entry_type() == EntryType::EntryNormal && !entry.data.is_empty() {
             let (_, command) = Command::from_log_data(&entry.data)?;
             let protocol = command.storage_protocol();
+            if let Command::RequireMemberReader(reader) = &command {
+                if self == Self::Managed && readers.supports(*reader) {
+                    return Ok(());
+                }
+                return Err(RaftError::Config(
+                    "membership selection requires a prepared managed member".into(),
+                ));
+            }
             let qualified_replica = readers.replica_control
                 && protocol == Some(super::storage_protocol::StorageProtocol::ReplicaControl);
             if let Command::ParentMount(op) = &command {

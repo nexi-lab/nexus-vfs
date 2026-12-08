@@ -409,6 +409,7 @@ pub enum RaftMsg {
     PrepareReplicaControlReader { tx: oneshot::Sender<Result<()>> },
     PrepareMemberReader {
         reader: MemberReader,
+        local_only: bool,
         tx: oneshot::Sender<Result<()>>,
     },
 
@@ -492,6 +493,7 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     /// Node configuration.
     config: RaftConfig,
     member_reader_mask: Arc<AtomicU8>,
+    required_member_readers: Arc<AtomicU8>,
     file_format_active: Arc<AtomicBool>,
     /// Cached leader ID, updated by driver after each advance().  SSOT
     /// for [`Self::is_leader`] — `is_leader() = leader_id() == Some(self.id)`.
@@ -611,6 +613,7 @@ impl<S: StateMachine + 'static> Clone for ZoneConsensus<S> {
             state_machine: self.state_machine.clone(),
             config: self.config.clone(),
             member_reader_mask: self.member_reader_mask.clone(),
+            required_member_readers: self.required_member_readers.clone(),
             file_format_active: self.file_format_active.clone(),
             cached_leader_id: self.cached_leader_id.clone(),
             cached_term: self.cached_term.clone(),
@@ -655,10 +658,13 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     /// Derived from the mandatory Raft reader floor; updated after its commit.
     replica_control_reader_prepared: bool,
     member_reader_mask: Arc<AtomicU8>,
+    required_member_readers: Arc<AtomicU8>,
     file_format_active: Arc<AtomicBool>,
     /// Derived from committed state at boot, apply and snapshot installation.
     replica_control_active: bool,
     mount_target_active: bool,
+    // Last reader selection proposed by this leader in this term.
+    pending_reader_selection: Option<(u64, u64)>,
     /// Shared state machine (shared with handle for reads).
     state_machine: Arc<RwLock<S>>,
     /// Node configuration.
@@ -840,6 +846,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         // durable past bootstrap milestone" invariant against the
         // legitimate just-loaded case.  One call to the SSOT mapping
         // helper pins all four atoms to truth from t=0.
+        let group_readers = state_machine.required_member_readers()?;
         let mount_target_active = state_machine.mount_target_initialized()?;
         let file_format_active = Arc::new(AtomicBool::new(state_machine.file_format_enabled()?));
         let replica_control_active = state_machine.replica_control_activation()?.is_some();
@@ -864,9 +871,13 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         // Bounded channel with backpressure
         let (msg_tx, msg_rx) = mpsc::channel(DRIVER_CHANNEL_CAPACITY);
 
+        let required_member_readers = Arc::new(AtomicU8::new(
+            raw_node.store().membership_reader_baseline()? | group_readers,
+        ));
         let member_reader_mask = Arc::new(AtomicU8::new(raw_node.store().member_reader_mask()?));
         let handle = ZoneConsensus {
             member_reader_mask: member_reader_mask.clone(),
+            required_member_readers: required_member_readers.clone(),
             file_format_active: file_format_active.clone(),
             msg_tx,
             state_machine: state_machine.clone(),
@@ -903,9 +914,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             membership_epoch: Some(0),
             replica_control_reader_prepared,
             member_reader_mask,
+            required_member_readers,
             file_format_active,
             replica_control_active,
             mount_target_active,
+            pending_reader_selection: None,
             state_machine,
             config,
             receipts: ProposalReceipts::default(),
@@ -1514,6 +1527,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             ));
         }
         let (supported, refusal) = match protocol {
+            StorageProtocol::MemberReaders => {
+                return Err(RaftError::UnsupportedOperation(
+                    "member format selection requires a qualified configuration",
+                ))
+            }
             StorageProtocol::Files => {
                 return Err(RaftError::UnsupportedOperation(
                     "file format requires a prepared member configuration",
@@ -2067,9 +2085,21 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
 
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn prepare_member_reader(&self, reader: MemberReader) -> Result<()> {
+        self.prepare_reader_store(reader, false).await
+    }
+
+    pub(crate) async fn prepare_reader_store(
+        &self,
+        reader: MemberReader,
+        local_only: bool,
+    ) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx
-            .try_send(RaftMsg::PrepareMemberReader { reader, tx })
+            .try_send(RaftMsg::PrepareMemberReader {
+                reader,
+                local_only,
+                tx,
+            })
             .map_err(channel_try_send_err)?;
         rx.await.map_err(|_| RaftError::ChannelClosed)?
     }
@@ -2439,6 +2469,14 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     return;
                 }
                 match bincode::serialize(&submission.command) {
+                    Ok(data) if submission.command.selects_member_reader() => {
+                        let before = self.raw_node.raft.raft_log.last_index();
+                        self.propose_data(data, tx);
+                        let index = self.raw_node.raft.raft_log.last_index();
+                        if index > before {
+                            self.pending_reader_selection = Some((self.raw_node.raft.term, index));
+                        }
+                    }
                     Ok(data) => self.propose_data(data, tx),
                     Err(error) => {
                         let _ = tx.send(Err(RaftError::ProposalRejected(error.to_string())));
@@ -2463,8 +2501,12 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             RaftMsg::PrepareReplicaControlReader { tx } => {
                 let _ = tx.send(self.prepare_replica_control_reader());
             }
-            RaftMsg::PrepareMemberReader { reader, tx } => {
-                let _ = tx.send(self.prepare_member_reader(reader));
+            RaftMsg::PrepareMemberReader {
+                reader,
+                local_only,
+                tx,
+            } => {
+                let _ = tx.send(self.prepare_reader_store(reader, local_only));
             }
 
             RaftMsg::ProposeConfChange { submission, tx } => {
@@ -2761,6 +2803,11 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 sm.restore_snapshot(&snapshot.data)
                     .map_err(|e| RaftError::Storage(format!("restore snapshot: {e}")))?;
                 self.replica_control_active = sm.replica_control_activation()?.is_some();
+                self.required_member_readers.store(
+                    self.raw_node.store().membership_reader_baseline()?
+                        | sm.required_member_readers()?,
+                    Ordering::Release,
+                );
                 self.mount_target_active = sm.mount_target_initialized()?;
                 self.file_format_active
                     .store(sm.file_format_enabled()?, Ordering::Release);
@@ -3060,6 +3107,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                         Command::MountReference(super::mount_references::Operation::Found { .. })
                     ) {
                         self.mount_target_active = sm.mount_target_initialized()?;
+                    }
+                    if command.selects_member_reader() {
+                        self.required_member_readers
+                            .fetch_or(sm.required_member_readers()?, Ordering::Release);
                     }
                     if matches!(command, Command::EnableFileFormat) {
                         self.file_format_active
