@@ -6,8 +6,8 @@ import { NexusNodeOperatorClient, NexusOperatorOutcomeUnknown } from '../dist/in
 import { runtimePresence } from './runtime-presence.mjs'
 
 const [operation, configFile, argument, ...peers] = process.argv.slice(2)
-assert(['list-session-minters', 'ensure-session-minter', 'list-runtime-presence', 'list-registered-agents', 'observe-locks'].includes(operation),
-  'Expected list-session-minters, ensure-session-minter, list-runtime-presence, list-registered-agents or observe-locks')
+const operations = ['list-session-minters', 'ensure-session-minter', 'list-runtime-presence', 'list-registered-agents', 'observe-locks', 'list-zone-mounts']
+assert(operations.includes(operation), 'Expected one of ' + operations.join(', '))
 assert(configFile, 'Supply a private operator configuration file')
 if (process.platform !== 'win32') {
   const metadata = statSync(configFile)
@@ -26,6 +26,9 @@ try {
     client = new NexusNodeOperatorClient(config.endpoint, config.tls)
     if (operation === 'observe-locks') {
       result = await client.observeLockOccupancy(argument, peers)
+    } else if (operation === 'list-zone-mounts') {
+      if (argument !== undefined) throw new Error('list-zone-mounts takes only the operator configuration')
+      result = { endpoint: config.endpoint, mounts: await client.listZoneMounts() }
     } else if (operation === 'list-registered-agents') {
       if (argument !== undefined) throw new Error('list-registered-agents takes only the operator configuration')
       result = { endpoint: config.endpoint, agentNames: await client.listRegisteredAgents() }
