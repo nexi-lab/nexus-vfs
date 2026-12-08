@@ -275,6 +275,10 @@ service ZoneApiService {
   // records (hashes are not secrets); the CLI decodes + renders.
   rpc ListKeys(ListKeysRequest) returns (ListKeysResponse);
 
+  // One quorum-confirmed control-zone snapshot of permanently registered names.
+  // Available to local Node identities. Credentials and receiver state are separate.
+  rpc ListRegisteredAgents(ListRegisteredAgentsRequest) returns (ListRegisteredAgentsResponse);
+
   // RegisterForeignCa records a cross-org CA anchor (trust_domain + CA cert) in
   // the control zone through the live daemon, so a foreign org's agents become
   // trusted at the mTLS handshake WITHOUT a restart (the apply observer hot-swaps
@@ -765,6 +769,11 @@ message RevokeKeyResponse {
 // ListKeysRequest enumerates all credential records (no filter). Empty by
 // design; a namespace filter can be added later without breaking the wire.
 message ListKeysRequest {}
+
+message ListRegisteredAgentsRequest {}
+message ListRegisteredAgentsResponse {
+  repeated string agent_names = 1;
+}
 
 // One credential record: its lookup hash + the opaque serialized record the
 // CLI decodes. The hash is not a secret.
