@@ -210,6 +210,75 @@ async fn configured_identity_controls_dial_even_when_route_carries_another_node_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prepared_learner_reports_its_own_store_in_the_same_raft_configuration() {
+    use nexus_raft::transport::proto::{GetClusterInfoRequest, StorageReader};
+
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let identity = node_tls(&ca, &key, 1);
+    let first = RunningNode::start(1, identity.clone()).await;
+    let second = RunningNode::start(2, node_tls(&ca, &key, 2)).await;
+    let zone = "learner-store";
+    let peer = second
+        .registry
+        .join_zone(zone, false, &tokio::runtime::Handle::current())
+        .unwrap();
+    let node = settled_leader(&first, zone, &[2]).await;
+    assert!(first.registry.learn_peer_address(zone, 2, &second.address));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while peer.applied_index() < node.commit_index() || peer.leader_id() != Some(1) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let clients = pool(identity.clone());
+    let address = NodeAddress::new(2, format!("http://{}", second.address));
+    let mut learner = clients.get_node(&address).await.unwrap();
+    learner.prepare_mount_reference_reader(zone).await.unwrap();
+    for (server, id, readers) in [
+        (&first, 1, vec![]),
+        (&second, 2, vec![StorageReader::ManagedMountTargetV1 as i32]),
+    ] {
+        let channel = connect(
+            &server.address,
+            &ca,
+            identity.cert_pem.clone(),
+            identity.key_pem.clone(),
+        )
+        .await;
+        let info = ZoneApiServiceClient::new(channel)
+            .get_cluster_info(GetClusterInfoRequest {
+                zone_id: zone.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            (info.node_id, info.leader_id, info.term),
+            (id, 1, node.term())
+        );
+        let config = info.config.unwrap();
+        assert_eq!(
+            config.voters.iter().map(|node| node.id).collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(
+            config
+                .learners
+                .iter()
+                .map(|node| node.id)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+        assert_eq!(info.storage_readers.unwrap().prepared, readers);
+    }
+    drop((node, peer, learner, clients));
+    first.stop().await;
+    second.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn qualified_members_activate_and_replicate_native_identity_before_voter_promotion() {
     use contracts::node_identity::{NodeIdentity, NodeIdentityRequest};
     use nexus_raft::replica_binding_store::RaftReplicaBindingStore;

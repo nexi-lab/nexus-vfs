@@ -114,8 +114,11 @@ struct PeerServer {
 
 impl PeerServer {
     async fn start(tls: TlsConfig) -> Self {
+        Self::start_at(tls, tempfile::tempdir().unwrap(), common::node_bind_addr()).await
+    }
+
+    async fn start_at(tls: TlsConfig, directory: tempfile::TempDir, address: String) -> Self {
         lib::transport_primitives::ensure_crypto_provider();
-        let directory = tempfile::tempdir().unwrap();
         let registry = Arc::new(ZoneRaftRegistry::with_tls(
             directory.path().to_path_buf(),
             7,
@@ -125,7 +128,6 @@ impl PeerServer {
             .create_zone("root", &tokio::runtime::Handle::current())
             .unwrap();
         root.campaign().await.unwrap();
-        let address = common::node_bind_addr();
         let server = RaftGrpcServer::new(
             registry.clone(),
             ServerConfig {

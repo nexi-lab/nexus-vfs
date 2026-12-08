@@ -195,6 +195,12 @@ again.
   addresses the local state machine records for them, including the local
   node. A member without a record appears with an empty address. JoinZone's
   returned configuration uses the same records.
+- `GetClusterInfo.storage_readers` reports the data formats prepared on the
+  responding node's store for the requested zone. An empty list inside the
+  field means that store has no prepared data formats. A missing field means
+  the server supplied no observation. Reopening the store preserves its
+  reader requirements. Replacing it can change them even at the same address
+  and node ID. Membership and format activation have their own Raft decisions.
 - After promoting learners, a successful `JoinZone` reports the configuration
   applied at the leader. Before a planned shutdown of the founder, query
   `GetClusterInfo` on the voters that will stay online. Check that they each
