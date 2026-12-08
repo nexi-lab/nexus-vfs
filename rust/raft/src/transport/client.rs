@@ -433,6 +433,39 @@ impl RaftClient {
         })
     }
 
+    fn mount_channel(&mut self) -> Result<&mut ZoneTransportServiceClient<Channel>> {
+        if !self.is_node_channel {
+            return Err(TransportError::Connection(
+                "mount transfer requires an exact cluster Node channel".into(),
+            ));
+        }
+        self.inner_mut()
+    }
+
+    pub(crate) async fn confirm_queued_mount(
+        &mut self,
+        work: super::proto::QueuedMountTransfer,
+    ) -> Result<bool> {
+        Ok(self
+            .mount_channel()?
+            .confirm_queued_mount(work)
+            .await?
+            .into_inner()
+            .confirmed)
+    }
+
+    pub(crate) async fn apply_queued_mount(
+        &mut self,
+        work: super::proto::QueuedMountTransfer,
+    ) -> Result<bool> {
+        Ok(self
+            .mount_channel()?
+            .apply_queued_mount(work)
+            .await?
+            .into_inner()
+            .confirmed)
+    }
+
     pub async fn prepare_mount_reference_reader(&mut self, zone_id: &str) -> Result<()> {
         self.prepare_member_reader(zone_id, crate::raft::MemberReader::MountReferences)
             .await

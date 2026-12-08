@@ -23,6 +23,25 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         } else {
             None
         };
+        self.submit_mount_reference(operation, configuration).await
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) async fn commit_confirmed_transfer(
+        &self,
+        target: [u8; 16],
+        change: crate::raft::mount_references::Change,
+        view: super::StorageActivationView,
+    ) -> Result<Receipt> {
+        self.submit_mount_reference(Operation::Transfer { target, change }, Some(view))
+            .await
+    }
+
+    async fn submit_mount_reference(
+        &self,
+        operation: Operation,
+        configuration: Option<super::StorageActivationView>,
+    ) -> Result<Receipt> {
         let submission = self
             .enqueue_storage(StorageSubmission {
                 command: Command::MountReference(operation),

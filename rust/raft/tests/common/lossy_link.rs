@@ -155,6 +155,28 @@ impl LossyLink {
 
 #[tonic::async_trait]
 impl ZoneTransportService for LossyLink {
+    async fn confirm_queued_mount(
+        &self,
+        request: Request<nexus_raft::transport::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<nexus_raft::transport::proto::QueuedMountConfirmation>, Status>
+    {
+        self.target
+            .clone()
+            .confirm_queued_mount(request.into_inner())
+            .await
+    }
+
+    async fn apply_queued_mount(
+        &self,
+        request: Request<nexus_raft::transport::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<nexus_raft::transport::proto::QueuedMountConfirmation>, Status>
+    {
+        self.target
+            .clone()
+            .apply_queued_mount(request.into_inner())
+            .await
+    }
+
     async fn step_message(
         &self,
         request: Request<StepMessageRequest>,

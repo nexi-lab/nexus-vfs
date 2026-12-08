@@ -98,6 +98,8 @@ pub use storage_activation::{RaftMessageProtocol, StorageActivationView, Storage
 #[cfg(all(feature = "grpc", has_protos))]
 mod mount_references;
 #[cfg(all(feature = "grpc", has_protos))]
+mod mount_routing;
+#[cfg(all(feature = "grpc", has_protos))]
 mod parent_mount;
 #[cfg(all(feature = "grpc", has_protos))]
 mod replica_preparation;

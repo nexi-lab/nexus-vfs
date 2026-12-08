@@ -70,10 +70,14 @@ pub(super) fn current_replica_id(extensions: &http::Extensions) -> Result<Option
 pub(super) fn require_authenticated_control_node(
     extensions: &http::Extensions,
 ) -> Result<(), Status> {
+    control_node_id(extensions).map(|_| ())
+}
+
+pub(super) fn control_node_id(extensions: &http::Extensions) -> Result<u64, Status> {
     match authenticated_peer(extensions)? {
-        Some(AuthenticatedPeer::Node(_)) => Ok(()),
+        Some(AuthenticatedPeer::Node(id)) => Ok(id),
         _ => Err(Status::permission_denied(
-            "storage reader preparation requires a cluster Node mTLS connection",
+            "control operation requires a cluster Node mTLS connection",
         )),
     }
 }
