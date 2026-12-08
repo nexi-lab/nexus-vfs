@@ -221,3 +221,68 @@ async fn discover_zones_picks_up_dt_mount_entries_added_at_runtime() {
         "runtime-added DT_MOUNT must be visible without any cache-invalidation call"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_static_mount_counts_the_runtime_alias_retained_across_restart() {
+    const TARGET: &str = "library";
+    let dir = TempDir::new().unwrap();
+    let id = mint_random_id();
+    write_node_id(dir.path(), id);
+    {
+        let (manager, _) = make_node(id, dir.path()).await;
+        for zone in ["root", TARGET] {
+            let handle = manager.create_zone(zone).unwrap();
+            assert!(handle.wait_for_leader(Duration::from_secs(10)));
+        }
+        manager
+            .mount_async("root", "/runtime", TARGET, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.get_links_count_linearizable(TARGET).unwrap(),
+            Some(1)
+        );
+        manager.shutdown_async().await;
+    }
+
+    let (manager, bind) = make_node(id, dir.path()).await;
+    for zone in ["root", TARGET] {
+        assert!(manager
+            .get_zone(zone)
+            .unwrap()
+            .wait_for_leader(Duration::from_secs(10)));
+    }
+    let declaration = BTreeMap::from([("/static".into(), MountDecl::whole_zone(TARGET))]);
+    manager
+        .bootstrap_static_async(vec![TARGET.into()], declaration)
+        .await
+        .unwrap();
+    drive_apply_topology_to_convergence(&manager, "root").await;
+
+    let endpoint = format!("http://{bind}");
+    let visible = || async {
+        let mut paths: Vec<_> = call_discover_zones_rpc(&endpoint, None, 5)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.zone_id == TARGET)
+            .map(|entry| entry.mount_path)
+            .collect();
+        paths.sort();
+        paths
+    };
+    assert_eq!(visible().await, ["/runtime", "/static"]);
+    let before = manager.get_links_count_linearizable(TARGET).unwrap();
+    assert_eq!(
+        manager.unmount("root", "/runtime").unwrap().as_deref(),
+        Some(TARGET)
+    );
+    assert_eq!(visible().await, ["/static"]);
+    let after = manager.get_links_count_linearizable(TARGET).unwrap();
+    manager.shutdown_async().await;
+    assert_eq!(
+        (before, after),
+        (Some(2), Some(1)),
+        "the discovered target had two live aliases before unmount and one afterwards"
+    );
+}
