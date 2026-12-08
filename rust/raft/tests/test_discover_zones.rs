@@ -286,3 +286,72 @@ async fn a_new_static_mount_counts_the_runtime_alias_retained_across_restart() {
         "the discovered target had two live aliases before unmount and one afterwards"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shadowed_parent_slot_keeps_the_new_boot_declaration_pending() {
+    use nexus_raft::transport::proto::nexus::core::FileMetadata;
+    use prost::Message;
+
+    let dir = TempDir::new().unwrap();
+    let id = mint_random_id();
+    write_node_id(dir.path(), id);
+    {
+        let (manager, _) = make_node(id, dir.path()).await;
+        for zone in ["root", "library", "teams"] {
+            assert!(manager
+                .create_zone(zone)
+                .unwrap()
+                .wait_for_leader(Duration::from_secs(10)));
+        }
+        // The old boot publisher wrote the nested slot to this physical parent.
+        manager
+            .mount_subtree_async("root", "/desk", "library", "/public", true)
+            .await
+            .unwrap();
+        manager
+            .mount_subtree_async("root", "/desk/team", "teams", "/east", true)
+            .await
+            .unwrap();
+        manager.shutdown_async().await;
+    }
+
+    let (manager, _) = make_node(id, dir.path()).await;
+    for zone in ["root", "library", "teams"] {
+        assert!(manager
+            .get_zone(zone)
+            .unwrap()
+            .wait_for_leader(Duration::from_secs(10)));
+    }
+    let selection = |zone: &str, path: &str| {
+        let handle = manager.get_zone(zone).unwrap();
+        tokio::task::block_in_place(|| handle.get_metadata(path))
+            .unwrap()
+            .map(|bytes| {
+                let row = FileMetadata::decode(bytes.as_slice()).unwrap();
+                (row.target_zone_id, row.target_subtree)
+            })
+    };
+    let target = Some(("teams".to_owned(), "/east".to_owned()));
+    assert_eq!(selection("root", "/desk/team"), target);
+    assert_eq!(selection("library", "/public/team"), None);
+    let declaration =
+        BTreeMap::from([("/desk/team".into(), MountDecl::subtree_of("teams", "/east"))]);
+    manager
+        .bootstrap_static_async(vec![], declaration)
+        .await
+        .unwrap();
+    let converged = manager.apply_topology_async("root").await.unwrap();
+    let observed = (
+        converged,
+        manager.pending_mounts().contains_key("/desk/team"),
+        selection("root", "/desk/team"),
+        selection("library", "/public/team"),
+        manager.get_links_count_linearizable("teams").unwrap(),
+    );
+    manager.shutdown_async().await;
+    assert_eq!(
+        observed,
+        (false, true, target, None, Some(1)),
+        "retain the physical slot and its reference until adoption resolves the two parents"
+    );
+}
