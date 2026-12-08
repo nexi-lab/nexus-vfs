@@ -1,5 +1,6 @@
 //! A lock on a shared subtree must contend across nodes and mount aliases,
-//! while node-local root locks and other subtrees stay independent.
+//! while node-local root locks and other subtrees stay independent. A learner
+//! must recover after losing a reply to a receiver lock or a mailbox append.
 //! For rolling-upgrade checks, set NEXUS_LOCK_TEST_VOTER_BINARY and/or
 //! NEXUS_LOCK_TEST_LEARNER_BINARY to the cluster executable for that role.
 //! Cargo's current binary supplies each unspecified role.
@@ -19,6 +20,7 @@ const BUDGET: Duration = Duration::from_secs(60);
 struct SharedPair {
     founder: Vfs,
     learner: Vfs,
+    founder_port: u16,
     learner_port: u16,
     _founder_process: Daemon,
     _learner_process: Daemon,
@@ -93,6 +95,7 @@ async fn shared_pair(fp: u16, advertised_founder: &str) -> SharedPair {
     SharedPair {
         founder: Vfs::dial_ready(fp, BUDGET).await,
         learner: Vfs::dial_ready(jp, BUDGET).await,
+        founder_port: fp,
         learner_port: jp,
         _founder_process: founder,
         _learner_process: joiner,
@@ -187,14 +190,46 @@ async fn relay(listener: TcpListener, port: u16, interrupt: broadcast::Sender<()
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_caught_up_learner_can_forward_a_new_lock_after_losing_a_reply() {
+async fn relayed_pair() -> (
+    SharedPair,
+    broadcast::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
     let founder_port = free_port();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let advertised = listener.local_addr().unwrap().to_string();
     let (interrupt, _) = broadcast::channel(1);
     let router = tokio::spawn(relay(listener, founder_port, interrupt.clone()));
-    let mut pair = shared_pair(founder_port, &advertised).await;
+    let pair = shared_pair(founder_port, &advertised).await;
+    (pair, interrupt, router)
+}
+
+async fn wait_for_replication(founder_port: u16, learner_port: u16) {
+    let mut voter_status = ZoneRuntime::dial_ready(founder_port, BUDGET).await;
+    let committed = voter_status
+        .zone_status("sharedzone", "")
+        .await
+        .unwrap()
+        .cluster
+        .unwrap()
+        .commit_index;
+    let mut learner_status = ZoneRuntime::dial_ready(learner_port, BUDGET).await;
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let status = learner_status.zone_status("sharedzone", "").await.unwrap();
+            if status.cluster.unwrap().applied_index >= committed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the original learner must apply the observed voter commit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caught_up_learner_can_forward_a_new_lock_after_losing_a_reply() {
+    let (mut pair, interrupt, router) = relayed_pair().await;
     let (leader, learner) = (&mut pair.founder, &mut pair.learner);
     let seat = "/agents/worker/receiver";
 
@@ -212,26 +247,7 @@ async fn a_caught_up_learner_can_forward_a_new_lock_after_losing_a_reply() {
         "the original acquisition must already hold the lock at the voter"
     );
 
-    let mut voter_status = ZoneRuntime::dial_ready(founder_port, BUDGET).await;
-    let committed = voter_status
-        .zone_status("sharedzone", "")
-        .await
-        .unwrap()
-        .cluster
-        .unwrap()
-        .commit_index;
-    let mut learner_status = ZoneRuntime::dial_ready(pair.learner_port, BUDGET).await;
-    tokio::time::timeout(BUDGET, async {
-        loop {
-            let status = learner_status.zone_status("sharedzone", "").await.unwrap();
-            if status.cluster.unwrap().applied_index >= committed {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("the original learner must apply the observed voter commit");
+    wait_for_replication(pair.founder_port, pair.learner_port).await;
 
     let other = "/agents/other/receiver";
     let holder = learner
@@ -248,5 +264,54 @@ async fn a_caught_up_learner_can_forward_a_new_lock_after_losing_a_reply() {
         Some(holder.as_str())
     );
     assert!(learner.unlock(other, &holder).await.unwrap());
+    router.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unanswered_mailbox_append_remains_unknown_and_is_not_replayed() {
+    let (mut pair, interrupt, router) = relayed_pair().await;
+    let (leader, learner) = (&mut pair.founder, &mut pair.learner);
+    // An acquisition can hide a second submission through contention. Stream
+    // offsets expose every committed append, including an accidental replay.
+    let path = "/conversations/transcript";
+    let original = br#"{"send_id":"original"}"#;
+    let later = br#"{"send_id":"later"}"#;
+    learner.create_stream(path, "").await.unwrap();
+    assert_eq!(learner.stream_write(path, b"ready", "").await.unwrap(), 0);
+    interrupt.send(()).unwrap();
+    let reply = tokio::time::timeout(BUDGET, learner.stream_write_raw(path, original, ""))
+        .await
+        .expect("the unanswered append must return")
+        .unwrap();
+    assert!(reply.is_error, "append with a lost reply: {reply:?}");
+    let envelope: serde_json::Value = serde_json::from_slice(&reply.error_payload).unwrap();
+    assert_eq!(
+        envelope["code"].as_i64(),
+        Some(transport::grpc::RpcErrorCode::OutcomeUnknown as i64),
+        "{envelope}"
+    );
+    let confirmed = leader.stream_read_at(path, 1, "").await.unwrap();
+    assert!(!confirmed.is_error, "{}", confirmed.error_payload);
+    assert_eq!(confirmed.data, original);
+
+    assert_eq!(learner.stream_write(path, later, "").await.unwrap(), 2);
+    wait_for_replication(pair.founder_port, pair.learner_port).await;
+    for reader in [leader, learner] {
+        for (offset, expected) in [b"ready".as_slice(), original, later]
+            .into_iter()
+            .enumerate()
+        {
+            let read = reader
+                .stream_read_at(path, offset as u64, "")
+                .await
+                .unwrap();
+            assert!(!read.is_error, "{}", read.error_payload);
+            assert_eq!(read.data, expected);
+            assert_eq!(read.next_offset, offset as u64 + 1);
+        }
+        let end = reader.stream_read_at(path, 3, "").await.unwrap();
+        assert!(!end.is_error, "{}", end.error_payload);
+        assert!(end.eof && end.data.is_empty());
+    }
     router.abort();
 }
