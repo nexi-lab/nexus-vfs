@@ -165,6 +165,30 @@ impl FullStateMachine {
         read(&rows, &slot_key(path))
     }
 
+    pub(crate) fn declared_mount_status(
+        &self,
+        parent: Id,
+        path: &str,
+        selected: &Selection,
+    ) -> Result<Option<Status>> {
+        let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
+        let rows = txn
+            .open_table(TableDefinition::new(self.control_state.name()))
+            .map_err(failed)?;
+        require_parent(&rows, parent)?;
+        let Some(id) = read(&rows, &slot_key(path))? else {
+            return Ok(None);
+        };
+        let fact = generation(&rows, id)?;
+        Ok(Some(
+            if fact.selection == *selected && fact.release == Release::Idle {
+                fact.outcome(id, Action::Mount).status
+            } else {
+                Status::Occupied
+            },
+        ))
+    }
+
     pub(crate) fn recorded_mount(
         &self,
         parent: Id,
@@ -268,10 +292,67 @@ impl FullStateMachine {
                 let Some(owner) = existing.filter(|p| p.id == *parent) else {
                     return Ok(Outcome::new(Status::WrongParent));
                 };
-                if matches!(intent, Intent::UnmountAt { .. }) && !Self::reports_mounts_in(&rows)? {
+                if matches!(intent, Intent::UnmountAt { .. })
+                    && !Self::mount_readers_in(&rows)?.receipts
+                {
                     return Ok(Outcome::new(Status::Invalid));
                 }
-                self.accept_mount(txn, &mut rows, &owner, index, operation_id, intent)
+                self.accept_mount(txn, &mut rows, &owner, index, Some(operation_id), intent)
+            }
+            Operation::Declare {
+                parent,
+                path,
+                selection,
+            } => {
+                let Some(owner) = existing.filter(|p| p.id == *parent) else {
+                    return Ok(Outcome::new(Status::WrongParent));
+                };
+                if !Self::mount_readers_in(&rows)?.declarations {
+                    return Ok(Outcome::new(Status::Invalid));
+                }
+                let intent = Intent::Mount {
+                    path: path.clone(),
+                    selection: selection.clone(),
+                };
+                self.accept_mount(txn, &mut rows, &owner, index, None, &intent)
+            }
+            Operation::EnableDeclarations { parent } => {
+                let Some(owner) = existing.filter(|owner| owner.id == *parent) else {
+                    return Ok(Outcome::new(Status::WrongParent));
+                };
+                let root = contracts::VFS_ROOT;
+                let mut outcome = Outcome::new(Status::Founded);
+                if let Some(bytes) = self.metadata_in_txn(txn, root)? {
+                    if crate::zone_manager::decode_file_metadata(&bytes)
+                        .ok()
+                        .is_none_or(|row| row.entry_type != crate::zone_manager::DT_DIR)
+                    {
+                        return Ok(Outcome::new(Status::Occupied));
+                    }
+                } else {
+                    let bytes = crate::zone_manager::encode_file_metadata(
+                        root,
+                        crate::zone_manager::DT_DIR,
+                        &owner.zone,
+                        "",
+                    );
+                    if super::super::protected_metadata::protected_in_table(&rows, root)?
+                        || self.requires_file_publisher(
+                            txn,
+                            &crate::raft::Command::SetMetadata {
+                                key: root.into(),
+                                value: bytes.clone(),
+                            },
+                        )?
+                    {
+                        return Ok(Outcome::new(Status::Occupied));
+                    }
+                    self.replace_parent_row(txn, root, &bytes)?;
+                    outcome.row = Some((root.into(), bytes));
+                }
+                drop(rows);
+                self.require_mount_declarations(txn)?;
+                Ok(outcome)
             }
             Operation::EnableReceipts { parent } => {
                 if existing.is_none_or(|owner| owner.id != *parent) {
@@ -285,7 +366,7 @@ impl FullStateMachine {
                 let Some(owner) = existing else {
                     return Ok(Outcome::new(Status::WrongParent));
                 };
-                let reported = Self::reports_mounts_in(&rows)?;
+                let reported = Self::mount_readers_in(&rows)?.receipts;
                 let links = match op {
                     Operation::SettleObserved { links, .. } if reported && *links >= 0 => {
                         Some(*links)
@@ -304,11 +385,11 @@ impl FullStateMachine {
         rows: &mut Rows<'_>,
         parent: &Parent,
         index: u64,
-        id: &str,
+        id: Option<&str>,
         intent: &Intent,
     ) -> Result<Outcome> {
         let path = intent.path();
-        if contracts::validate_operation_id(id).is_err()
+        if id.is_some_and(|id| contracts::validate_operation_id(id).is_err())
             || path == "/"
             || contracts::validate_zone_wire_path(path).is_err()
         {
@@ -322,8 +403,13 @@ impl FullStateMachine {
                 return Ok(Outcome::new(Status::Invalid));
             }
         }
-        let request = key(&format!("request/{id}"));
-        if let Some(binding) = read::<Binding>(rows, &request)? {
+        let request = id.map(|id| key(&format!("request/{id}")));
+        if let Some(binding) = request
+            .as_ref()
+            .map(|key| read::<Binding>(rows, key))
+            .transpose()?
+            .flatten()
+        {
             return Ok(match binding {
                 Binding::Accepted {
                     generation: id,
@@ -431,27 +517,31 @@ impl FullStateMachine {
         };
         match bound {
             Ok((id, action, fact, row)) => {
-                put(
-                    rows,
-                    &request,
-                    &Binding::Accepted {
-                        generation: id,
-                        action,
-                    },
-                )?;
+                if let Some(request) = request {
+                    put(
+                        rows,
+                        &request,
+                        &Binding::Accepted {
+                            generation: id,
+                            action,
+                        },
+                    )?;
+                }
                 let mut out = fact.outcome(id, action);
                 out.row = row;
                 Ok(out)
             }
             Err(status) => {
-                put(
-                    rows,
-                    &request,
-                    &Binding::Refused {
-                        intent: intent.clone(),
-                        status,
-                    },
-                )?;
+                if let Some(request) = request {
+                    put(
+                        rows,
+                        &request,
+                        &Binding::Refused {
+                            intent: intent.clone(),
+                            status,
+                        },
+                    )?;
+                }
                 Ok(Outcome::new(status))
             }
         }

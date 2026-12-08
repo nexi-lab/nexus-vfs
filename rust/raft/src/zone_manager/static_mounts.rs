@@ -40,7 +40,52 @@ fn check_location(
 }
 
 impl ZoneManager {
-    pub(super) fn static_mount_parent(&self, root: &str, path: &str) -> Result<(String, String)> {
+    pub(super) fn apply_static_mount(
+        &self,
+        root: &str,
+        path: &str,
+        decl: &MountDecl,
+        expected: i64,
+    ) -> Result<bool> {
+        let (zone, key) = self.static_mount_parent(root, path)?;
+        let Some(target) = self.try_get_zone(&decl.zone)? else {
+            return Ok(false);
+        };
+        let handle = self.rt().handle();
+        let physical = bridge_block_on(
+            handle,
+            target
+                .consensus_node()
+                .confirmed_read(FullStateMachine::mount_target_for_declaration),
+        )?;
+        if let Some((id, open)) = physical {
+            let Some(parent) = self.try_get_zone(&zone)? else {
+                return Ok(false);
+            };
+            let selection = crate::raft::mount_parent::Selection {
+                target: id,
+                zone: decl.zone.clone(),
+                subtree: decl.subtree.clone(),
+                publication: None,
+            };
+            if !bridge_block_on(
+                handle,
+                parent.reconcile_declared_mount(&key, selection, &target, open),
+            )? {
+                return Ok(false);
+            }
+        } else {
+            self.write_mount_entry(&zone, &key, &decl.zone, &decl.subtree)?;
+            self.ensure_links_count(&decl.zone, expected)?;
+        }
+        if decl.subtree == contracts::VFS_ROOT {
+            Ok(true)
+        } else {
+            self.ensure_dir_entry(&decl.zone, &decl.subtree)
+        }
+    }
+
+    fn static_mount_parent(&self, root: &str, path: &str) -> Result<(String, String)> {
         let mut prefixes = ancestors(path).peekable();
         let mut mount_point = contracts::VFS_ROOT;
         let mut parent = MountDecl::whole_zone(root);

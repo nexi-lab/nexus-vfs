@@ -525,6 +525,7 @@ impl RaftClient {
             MemberReader::MountReferences => Some(StorageReader::ManagedMountTargetV1),
             MemberReader::ParentMounts => Some(StorageReader::ManagedMountParentV1),
             MemberReader::MountReceipts => Some(StorageReader::MountReceipts),
+            MemberReader::MountDeclarations => Some(StorageReader::MountDeclarations),
         };
         let acknowledged = if let Some(requested) = requested {
             self.inner_mut()?

@@ -1,7 +1,7 @@
 //! Bind a namespace to its zone and drive the next change against its selected target.
 use super::ZoneHandle;
 use crate::raft::{
-    mount_parent::{Id, Intent, Operation, Outcome, Parent, Status},
+    mount_parent::{Id, Intent, Operation, Outcome, Parent, Selection, Status},
     RaftError, Result, StorageActivationView,
 };
 
@@ -148,6 +148,72 @@ impl ZoneHandle {
             ));
         }
         Ok(())
+    }
+
+    /// Reconcile a desired physical slot. A boot has no historical request to replay.
+    pub(crate) async fn reconcile_declared_mount(
+        &self,
+        path: &str,
+        selection: Selection,
+        target: &ZoneHandle,
+        target_open: bool,
+    ) -> Result<bool> {
+        let observe = || {
+            self.node.confirmed_read(|sm| {
+                let Some(owner) = sm.mount_parent_identity()? else {
+                    if sm.has_unenrolled_mounts()? {
+                        return Err(RaftError::InvalidState(
+                            "existing mounts require parent enrollment".into(),
+                        ));
+                    }
+                    return Ok(None);
+                };
+                if owner.zone != self.zone_id() {
+                    return Err(RaftError::InvalidState("wrong parent zone".into()));
+                }
+                Ok(Some((
+                    owner.id,
+                    sm.declared_mount_status(owner.id, path, &selection)?,
+                )))
+            })
+        };
+        let (parent, slot) = match observe().await? {
+            Some(observed) => observed,
+            None if !target_open => return Ok(false),
+            None => (self.ensure_mount_parent().await?.id, None),
+        };
+        let status = match slot {
+            Some(status) => status,
+            None if !target_open => return Ok(false),
+            None => {
+                if !self
+                    .node
+                    .confirmed_read(|sm| sm.accepts_mount_declarations())
+                    .await?
+                {
+                    let activation = self
+                        .node
+                        .commit_parent_mount(Operation::EnableDeclarations { parent })
+                        .await?;
+                    if activation.status != Status::Founded {
+                        return Ok(false);
+                    }
+                }
+                self.node
+                    .commit_parent_mount(Operation::Declare {
+                        parent,
+                        path: path.to_owned(),
+                        selection: selection.clone(),
+                    })
+                    .await?
+                    .status
+            }
+        };
+        if status != Status::Pending {
+            return Ok(status == Status::Mounted);
+        }
+        self.settle_next_mount(selection.target, target).await?;
+        Ok(observe().await? == Some((parent, Some(Status::Mounted))))
     }
 
     pub async fn accept_parent_mount(

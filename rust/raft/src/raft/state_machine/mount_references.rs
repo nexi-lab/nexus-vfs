@@ -121,6 +121,13 @@ impl FullStateMachine {
         Ok(self.mount_lifecycle()?.map(|life| life.target))
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn mount_target_for_declaration(&self) -> Result<Option<(Id, bool)>> {
+        Ok(self
+            .mount_lifecycle()?
+            .map(|life| (life.target, life.closed_by.is_none())))
+    }
+
     /// A retained decision must belong to both the physical target and the exact request.
     pub(super) fn retained_mount_receipt(&self, operation: Operation) -> Result<Option<Receipt>> {
         let txn = self.control_state.raw_db().begin_read().map_err(failed)?;

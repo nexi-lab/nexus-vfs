@@ -23,11 +23,13 @@ pub(super) enum StorageFormat {
 // Mount-reference decoding and the protected-record dialect are independent.
 const MOUNT_READER: &[u8] = b"mount-references-v1\0";
 
+const DECLARATION_READER: &[u8] = b"mount-declarations-v1\0";
 const RECEIPT_READER: &[u8] = b"mount-receipts-v1\0";
 const PARENT_READER: &[u8] = b"mount-parent-v1\0";
 
 #[derive(Default)]
 struct ReaderDomains<'a> {
+    declarations: bool,
     reported: bool,
     parent: bool,
     target: bool,
@@ -39,6 +41,8 @@ impl<'a> ReaderDomains<'a> {
         let Some(bytes) = bytes else {
             return Self::default();
         };
+        let declarations = bytes.strip_prefix(DECLARATION_READER);
+        let bytes = declarations.unwrap_or(bytes);
         let reports = bytes.strip_prefix(RECEIPT_READER);
         let bytes = reports.unwrap_or(bytes);
         let inner = bytes.strip_prefix(PARENT_READER);
@@ -46,6 +50,7 @@ impl<'a> ReaderDomains<'a> {
         let target_inner = records.strip_prefix(MOUNT_READER);
         let records = target_inner.unwrap_or(records);
         Self {
+            declarations: declarations.is_some(),
             reported: reports.is_some(),
             parent: inner.is_some(),
             target: target_inner.is_some(),
@@ -59,6 +64,9 @@ impl<'a> ReaderDomains<'a> {
 
     fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
+        if self.declarations {
+            bytes.extend_from_slice(DECLARATION_READER);
+        }
         if self.reported {
             bytes.extend_from_slice(RECEIPT_READER);
         }
@@ -145,6 +153,14 @@ fn validate_requirement(
     readers: StorageReaders,
 ) -> Result<()> {
     let domains = ReaderDomains::decode(bytes);
+    if domains.declarations
+        && (!domains.parent
+            || (policy != MembershipPolicy::FixedLocal && !readers.mount_declarations))
+    {
+        return Err(RaftError::Config(
+            "mount declarations require a qualified parent reader".into(),
+        ));
+    }
     if domains.reported
         && (!domains.parent || (policy != MembershipPolicy::FixedLocal && !readers.mount_receipts))
     {
@@ -247,18 +263,50 @@ impl FullStateMachine {
         self.require_namespace_reader(txn, |d| &mut d.reported)
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn require_mount_declarations(&self, txn: &redb::WriteTransaction) -> Result<()> {
+        self.require_namespace_reader(txn, |d| &mut d.declarations)
+    }
+
+    #[cfg(feature = "consensus")]
+    pub(super) fn committed_parent_reader(
+        &self,
+        reader: crate::raft::MemberReader,
+    ) -> Result<bool> {
+        use crate::raft::MemberReader;
+        let marker = self.control_state.get(&requirement_key())?;
+        let domains = ReaderDomains::decode(marker.as_deref());
+        Ok(match reader {
+            MemberReader::ParentMounts => domains.parent,
+            MemberReader::MountReceipts => domains.reported,
+            MemberReader::MountDeclarations => domains.declarations,
+            _ => false,
+        })
+    }
+
+    pub(crate) fn accepts_mount_declarations(&self) -> Result<bool> {
+        Ok(
+            ReaderDomains::decode(self.control_state.get(&requirement_key())?.as_deref())
+                .declarations,
+        )
+    }
+
     pub(crate) fn reports_mounts(&self) -> Result<bool> {
         Ok(ReaderDomains::decode(self.control_state.get(&requirement_key())?.as_deref()).reported)
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
-    pub(super) fn reports_mounts_in(
+    pub(super) fn mount_readers_in(
         rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
-    ) -> Result<bool> {
+    ) -> Result<super::mount_parent::ReaderFeatures> {
         let marker = rows
             .get(requirement_key().as_slice())
             .map_err(storage_error)?;
-        Ok(ReaderDomains::decode(marker.as_ref().map(|v| v.value())).reported)
+        let domains = ReaderDomains::decode(marker.as_ref().map(|v| v.value()));
+        Ok(super::mount_parent::ReaderFeatures {
+            receipts: domains.reported,
+            declarations: domains.declarations,
+        })
     }
 
     fn require_namespace_reader(
@@ -352,12 +400,13 @@ impl FullStateMachine {
             .transpose()?;
         let domains = ReaderDomains::decode(snapshot.control_state.get(&marker).map(Vec::as_slice));
         if domains.parent != incoming.is_some()
-            || domains.reported && !domains.parent
+            || (domains.reported || domains.declarations) && !domains.parent
             || (snapshot.last_applied >= self.last_applied_index()
                 && (self
                     .mount_parent_identity()?
                     .is_some_and(|parent| incoming.as_ref() != Some(&parent))
-                    || self.reports_mounts()? && !domains.reported))
+                    || self.reports_mounts()? && !domains.reported
+                    || self.accepts_mount_declarations()? && !domains.declarations))
         {
             return Err(storage_error(
                 "snapshot changes the committed mount parent identity or receipt format",

@@ -472,6 +472,11 @@ pub enum CommandResult {
 /// File content is NOT stored in the state machine - it remains in
 /// the content-addressable storage (CAS) backend (S3, GCS, local).
 pub trait StateMachine: Send + Sync {
+    #[cfg(feature = "consensus")]
+    fn parent_reader_active(&self, _reader: super::MemberReader) -> Result<bool> {
+        Ok(false)
+    }
+
     fn mount_target_initialized(&self) -> Result<bool> {
         Ok(false)
     }
@@ -2651,6 +2656,11 @@ impl FullStateMachine {
 }
 
 impl StateMachine for FullStateMachine {
+    #[cfg(feature = "consensus")]
+    fn parent_reader_active(&self, reader: super::MemberReader) -> Result<bool> {
+        self.committed_parent_reader(reader)
+    }
+
     fn mount_target_initialized(&self) -> Result<bool> {
         Ok(self.mount_reference_target()?.is_some())
     }

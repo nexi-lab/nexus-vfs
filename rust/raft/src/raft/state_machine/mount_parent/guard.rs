@@ -27,6 +27,22 @@ pub(super) fn overlaps_slot(
     table_has_prefix(rows, &key)
 }
 
+fn contains_mount(rows: &impl ReadableTable<&'static [u8], &'static [u8]>) -> Result<bool> {
+    for row in rows.range(&b"/"[..]..).map_err(failed)? {
+        let (key, value) = row.map_err(failed)?;
+        if !key.value().starts_with(b"/") {
+            break;
+        }
+        if crate::zone_manager::decode_file_metadata(value.value())
+            .ok()
+            .is_some_and(|m| m.entry_type == crate::zone_manager::DT_MOUNT)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Command {
     fn parent_paths(&self) -> Option<(&str, Option<&str>)> {
         use file_format::Operation as File;
@@ -109,19 +125,15 @@ impl FullStateMachine {
         let rows = txn
             .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
             .map_err(failed)?;
-        for row in rows.range(&b"/"[..]..).map_err(failed)? {
-            let (key, value) = row.map_err(failed)?;
-            if !key.value().starts_with(b"/") {
-                break;
-            }
-            if crate::zone_manager::decode_file_metadata(value.value())
-                .ok()
-                .is_some_and(|m| m.entry_type == crate::zone_manager::DT_MOUNT)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        contains_mount(&rows)
+    }
+
+    pub(crate) fn has_unenrolled_mounts(&self) -> Result<bool> {
+        let txn = self.metadata.raw_db().begin_read().map_err(failed)?;
+        let rows = txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
+            .map_err(failed)?;
+        contains_mount(&rows)
     }
 
     pub(in crate::raft::state_machine) fn refuses_parent_namespace_write(

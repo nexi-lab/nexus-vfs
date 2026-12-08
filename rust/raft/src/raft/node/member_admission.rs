@@ -70,6 +70,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 MemberReader::MountReferences,
                 MemberReader::ParentMounts,
                 MemberReader::MountReceipts,
+                MemberReader::MountDeclarations,
             ] {
                 if reader.included(configuration.member_readers) {
                     client
