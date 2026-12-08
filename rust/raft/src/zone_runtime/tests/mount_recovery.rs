@@ -304,3 +304,4 @@ fn missing_mount_refusal_survives_restart_and_later_use_of_the_slot() {
 }
 
 mod declarations;
+mod runtime;
