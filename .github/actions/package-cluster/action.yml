@@ -1,0 +1,93 @@
+name: Package the cluster release
+description: Assemble a native distribution and verify its extracted owner tools and schemas
+inputs:
+  binary-dir:
+    description: Directory containing the optimized daemon and enrollment client
+    required: true
+  package-dir:
+    description: Top-level directory in the release archive
+    required: true
+outputs:
+  archive:
+    description: Path to the verified archive relative to the checkout
+    value: ${{ steps.stage.outputs.archive }}
+runs:
+  using: composite
+  steps:
+    - name: Stage release payload
+      id: stage
+      shell: bash
+      env:
+        BINARY_DIR: ${{ inputs.binary-dir }}
+        PACKAGE_DIR: ${{ inputs.package-dir }}
+      run: |
+        set -euo pipefail
+        mkdir -p dist
+        mkdir "dist/$PACKAGE_DIR"
+        suffix='' extension=tar.gz
+        if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; extension=zip; fi
+        for binary in "nexusd-cluster$suffix" "nexus-agent-enroll$suffix"; do
+          cp "$BINARY_DIR/$binary" "dist/$PACKAGE_DIR/$binary"
+          if [[ "$RUNNER_OS" != Windows ]]; then chmod +x "dist/$PACKAGE_DIR/$binary"; fi
+        done
+        git -c core.autocrlf=false archive --format=tar HEAD -- README.md docs/operator-agent-enrollment.md \
+          proto scripts/cluster/README.md 'scripts/cluster/start-*.sh' \
+          scripts/cluster/publish-node-record.py scripts/cluster/test_node_record.py \
+          | tar -xf - -C "dist/$PACKAGE_DIR"
+        echo "archive=dist/$PACKAGE_DIR.$extension" >> "$GITHUB_OUTPUT"
+
+    - name: Archive release payload (tar.gz)
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        PACKAGE_DIR: ${{ inputs.package-dir }}
+        ARCHIVE: ${{ steps.stage.outputs.archive }}
+      run: COPYFILE_DISABLE=1 tar -C dist -czf "$ARCHIVE" "$PACKAGE_DIR"
+
+    - name: Archive release payload (zip)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        PACKAGE_DIR: ${{ inputs.package-dir }}
+        ARCHIVE: ${{ steps.stage.outputs.archive }}
+      run: Compress-Archive -Path "dist/$env:PACKAGE_DIR" -DestinationPath $env:ARCHIVE
+
+    - name: Verify the extracted owner entrypoints and service schemas
+      shell: bash
+      env:
+        BINARY_DIR: ${{ inputs.binary-dir }}
+        PACKAGE_DIR: ${{ inputs.package-dir }}
+        ARCHIVE: ${{ steps.stage.outputs.archive }}
+      run: |
+        set -euo pipefail
+        extracted="$(mktemp -d)"
+        trap 'rm -rf "$extracted"' EXIT
+        python=python3 suffix=''
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          python=python suffix=.exe
+          "$python" -m zipfile -e "$ARCHIVE" "$extracted"
+        else
+          tar -xzf "$ARCHIVE" -C "$extracted"
+        fi
+        source_tree="$PWD"
+        cd "$extracted/$PACKAGE_DIR"
+        for binary in "nexusd-cluster$suffix" "nexus-agent-enroll$suffix"; do
+          cmp "$source_tree/$BINARY_DIR/$binary" "$binary"
+        done
+        while IFS= read -r -d '' file; do
+          case "${file#./}" in
+            "nexusd-cluster$suffix"|"nexus-agent-enroll$suffix") continue ;;
+          esac
+          if ! git -C "$source_tree" cat-file blob "HEAD:${file#./}" | cmp -s - "$file"; then
+            echo "::error::Packaged file differs from the release source: $file"
+            exit 1
+          fi
+        done < <(find . -type f -print0)
+        export NEXUSD_BIN="$PWD/nexusd-cluster$suffix"
+        export NEXUS_DATA_DIR="$PWD/temp/data" NEXUS_IDENTITY_DIR="$PWD/temp/identity"
+        export NEXUS_ADVERTISE_ADDR=127.0.0.1:2126 NEXUS_RECORD_PYTHON="$python"
+        NEXUS_CLUSTER_INIT=example bash scripts/cluster/start-founder.sh --publish-node-record --help
+        NEXUS_PEERS=127.0.0.1:2128 bash scripts/cluster/start-joiner.sh --publish-node-record --help
+        PYTHONDONTWRITEBYTECODE=1 "$python" scripts/cluster/test_node_record.py
+        protoc -I proto --include_imports --descriptor_set_out=services.pb \
+          nexus/grpc/vfs/vfs.proto nexus/grpc/vfs/zone_runtime.proto nexus/raft/transport.proto
