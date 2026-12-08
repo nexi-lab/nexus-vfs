@@ -184,9 +184,8 @@ impl ZoneRuntimeBackend {
                     ))
                 })?,
             ),
-            Status::Missing if kind == "unmount" => (OUTCOME_UNMOUNTED, 0),
             Status::Pending => return Err(unavailable("target transfer is pending")),
-            Status::Occupied | Status::TargetRefused(_) => {
+            Status::Missing | Status::Occupied | Status::TargetRefused(_) => {
                 return self.fail(
                     id,
                     ZoneRuntimeError::Conflict(format!(
@@ -202,10 +201,15 @@ impl ZoneRuntimeBackend {
                 )))
             }
         };
+        let target = selection.ok_or_else(|| {
+            ZoneRuntimeError::RecoveryRequired(format!(
+                "operation '{id}' has no retained mount target"
+            ))
+        })?;
         let mut receipt = base_receipt(id, zone, kind, outcome);
         receipt.mount = Some(MountFacts {
             mount_path: binding.intent.path().into(),
-            target_zone_id: selection.map(|s| s.zone).unwrap_or_default(),
+            target_zone_id: target.zone,
             i_links_count: count,
         });
         receipt.evidence = vec![format!(
