@@ -355,3 +355,82 @@ async fn a_shadowed_parent_slot_keeps_the_new_boot_declaration_pending() {
         "retain the physical slot and its reference until adoption resolves the two parents"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subtree_declaration_preserves_an_independent_physical_alias_and_its_reference() {
+    use nexus_raft::transport::proto::nexus::core::FileMetadata;
+    use prost::Message;
+
+    let dir = TempDir::new().unwrap();
+    let id = mint_random_id();
+    write_node_id(dir.path(), id);
+    let original = {
+        let (manager, _) = make_node(id, dir.path()).await;
+        for zone in ["root", "library", "teams"] {
+            assert!(manager
+                .create_zone(zone)
+                .unwrap()
+                .wait_for_leader(Duration::from_secs(10)));
+        }
+        for (parent, path, selection) in [
+            ("root", "/desk", MountDecl::subtree_of("library", "/public")),
+            ("library", "/team", MountDecl::subtree_of("teams", "/east")),
+        ] {
+            manager
+                .bootstrap_static_async(vec![], BTreeMap::from([(path.into(), selection)]))
+                .await
+                .unwrap();
+            drive_apply_topology_to_convergence(&manager, parent).await;
+        }
+        let library = manager.get_zone("library").unwrap();
+        let row = tokio::task::block_in_place(|| library.get_metadata("/team"))
+            .unwrap()
+            .expect("independent alias");
+        assert_eq!(
+            manager.get_links_count_linearizable("teams").unwrap(),
+            Some(1)
+        );
+        manager.shutdown_async().await;
+        row
+    };
+    let (manager, _) = make_node(id, dir.path()).await;
+    for zone in ["root", "library", "teams"] {
+        assert!(manager
+            .get_zone(zone)
+            .unwrap()
+            .wait_for_leader(Duration::from_secs(10)));
+    }
+    let declarations = BTreeMap::from([
+        ("/desk".into(), MountDecl::subtree_of("library", "/public")),
+        ("/desk/team".into(), MountDecl::subtree_of("teams", "/east")),
+    ]);
+    manager
+        .bootstrap_static_async(vec![], declarations)
+        .await
+        .unwrap();
+    let converged = manager.apply_topology_async("root").await.unwrap();
+    let library = manager.get_zone("library").unwrap();
+    let read = |key| tokio::task::block_in_place(|| library.get_metadata(key)).unwrap();
+    assert_eq!(read("/team"), Some(original));
+    let published = read("/public/team").map(|bytes| {
+        let row = FileMetadata::decode(bytes.as_slice()).unwrap();
+        (row.entry_type, row.target_zone_id, row.target_subtree)
+    });
+    let links = manager.get_links_count_linearizable("teams").unwrap();
+    let pending = manager.pending_mounts().contains_key("/desk/team");
+    manager.shutdown_async().await;
+    assert_eq!(pending, !converged);
+    assert_eq!(
+        published,
+        converged.then(|| (
+            i32::from(kernel::meta_store::DT_MOUNT),
+            "teams".to_owned(),
+            "/east".to_owned()
+        ))
+    );
+    assert_eq!(
+        links,
+        Some(if converged { 2 } else { 1 }),
+        "each surviving physical alias needs its own target reference"
+    );
+}
