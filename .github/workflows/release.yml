@@ -36,35 +36,23 @@ jobs:
         include:
           - name: linux-x86_64
             os: ubuntu-22.04
-            bin: nexusd-cluster
             package_dir: nexusd-cluster-linux-x86_64
-            archive_name: nexusd-cluster-linux-x86_64.tar.gz
           - name: linux-aarch64
             os: ubuntu-22.04-arm
-            bin: nexusd-cluster
             package_dir: nexusd-cluster-linux-aarch64
-            archive_name: nexusd-cluster-linux-aarch64.tar.gz
           - name: macos-aarch64
             os: macos-15
-            bin: nexusd-cluster
             package_dir: nexusd-cluster-macos-aarch64
-            archive_name: nexusd-cluster-macos-aarch64.tar.gz
           - name: macos-x86_64
             os: macos-15
-            bin: nexusd-cluster
             target: x86_64-apple-darwin
             package_dir: nexusd-cluster-macos-x86_64
-            archive_name: nexusd-cluster-macos-x86_64.tar.gz
           - name: windows-x86_64
             os: windows-2022
-            bin: nexusd-cluster.exe
             package_dir: nexusd-cluster-windows-x86_64
-            archive_name: nexusd-cluster-windows-x86_64.zip
           - name: windows-aarch64
             os: windows-11-arm
-            bin: nexusd-cluster.exe
             package_dir: nexusd-cluster-windows-aarch64
-            archive_name: nexusd-cluster-windows-aarch64.zip
 
     steps:
       - name: Checkout code
@@ -117,79 +105,18 @@ jobs:
           path: ${{ runner.temp }}/release-enrollment
           if-no-files-found: error
 
-      - name: Stage release payload
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "dist/${{ matrix.package_dir }}"
-          BIN_DIR="target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release"
-          cp "$BIN_DIR/${{ matrix.bin }}" "dist/${{ matrix.package_dir }}/${{ matrix.bin }}"
-          operator_binary="nexus-agent-enroll"
-          if [ "$RUNNER_OS" = "Windows" ]; then operator_binary="$operator_binary.exe"; fi
-          cp "$BIN_DIR/$operator_binary" "dist/${{ matrix.package_dir }}/$operator_binary"
-          git -c core.autocrlf=false archive --format=tar HEAD -- README.md docs/operator-agent-enrollment.md \
-            proto scripts/cluster/README.md 'scripts/cluster/start-*.sh' \
-            scripts/cluster/publish-node-record.py scripts/cluster/test_node_record.py \
-            | tar -xf - -C "dist/${{ matrix.package_dir }}"
-          if [[ "${{ runner.os }}" != "Windows" ]]; then
-            chmod +x "dist/${{ matrix.package_dir }}/${{ matrix.bin }}"
-            chmod +x "dist/${{ matrix.package_dir }}/$operator_binary"
-          fi
-
-      - name: Archive release payload (tar.gz)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${{ matrix.archive_name }}" "${{ matrix.package_dir }}"
-
-      - name: Archive release payload (zip)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Compress-Archive `
-            -Path "dist/${{ matrix.package_dir }}" `
-            -DestinationPath "dist/${{ matrix.archive_name }}" `
-            -Force
-
-      - name: Verify the extracted owner entrypoints and service schemas
-        shell: bash
-        run: |
-          set -euo pipefail
-          extracted="$(mktemp -d)"
-          archive="dist/${{ matrix.archive_name }}"
-          python=python3
-          if [[ "$archive" == *.zip ]]; then
-            python=python
-            "$python" -m zipfile -e "$archive" "$extracted"
-          else
-            tar -xzf "$archive" -C "$extracted"
-          fi
-          source_tree="$PWD"
-          cd "$extracted/${{ matrix.package_dir }}"
-          while IFS= read -r -d '' file; do
-            case "${file#./}" in
-              "${{ matrix.bin }}"|nexus-agent-enroll|nexus-agent-enroll.exe) continue ;;
-            esac
-            if ! git -C "$source_tree" cat-file blob "HEAD:${file#./}" | cmp -s - "$file"; then
-              echo "::error::Packaged file differs from the release source: $file"
-              exit 1
-            fi
-          done < <(find . -type f -print0)
-          export NEXUSD_BIN="$PWD/${{ matrix.bin }}"
-          export NEXUS_DATA_DIR="$PWD/temp/data" NEXUS_IDENTITY_DIR="$PWD/temp/identity"
-          export NEXUS_ADVERTISE_ADDR=127.0.0.1:2126 NEXUS_RECORD_PYTHON="$python"
-          NEXUS_CLUSTER_INIT=example bash scripts/cluster/start-founder.sh --publish-node-record --help
-          NEXUS_PEERS=127.0.0.1:2128 bash scripts/cluster/start-joiner.sh --publish-node-record --help
-          PYTHONDONTWRITEBYTECODE=1 "$python" scripts/cluster/test_node_record.py
-          protoc -I proto --include_imports --descriptor_set_out=services.pb \
-            nexus/grpc/vfs/vfs.proto nexus/grpc/vfs/zone_runtime.proto nexus/raft/transport.proto
+      - name: Package and verify the cluster release
+        id: package
+        uses: ./.github/actions/package-cluster
+        with:
+          binary-dir: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
+          package-dir: ${{ matrix.package_dir }}
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.package_dir }}
-          path: dist/${{ matrix.archive_name }}
+          path: ${{ steps.package.outputs.archive }}
           if-no-files-found: error
 
   publish-github-release:
