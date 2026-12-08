@@ -27,9 +27,22 @@ pub struct StorageReaders {
     pub mount_references: bool,
     pub parent_mounts: bool,
     pub mount_receipts: bool,
+    pub mount_declarations: bool,
 }
 
 impl StorageReaders {
+    #[cfg(feature = "consensus")]
+    fn supports(self, reader: super::MemberReader) -> bool {
+        use super::MemberReader;
+        match reader {
+            MemberReader::Files => self.files,
+            MemberReader::MountReferences => self.mount_references,
+            MemberReader::ParentMounts => self.parent_mounts,
+            MemberReader::MountReceipts => self.mount_receipts,
+            MemberReader::MountDeclarations => self.mount_declarations,
+        }
+    }
+
     #[cfg(feature = "consensus")]
     pub(crate) fn for_member(replica_control: bool, mask: u8) -> Self {
         Self {
@@ -38,6 +51,7 @@ impl StorageReaders {
             mount_references: super::MemberReader::MountReferences.included(mask),
             parent_mounts: super::MemberReader::ParentMounts.included(mask),
             mount_receipts: super::MemberReader::MountReceipts.included(mask),
+            mount_declarations: super::MemberReader::MountDeclarations.included(mask),
         }
     }
 }
@@ -63,12 +77,10 @@ impl MembershipPolicy {
             let protocol = command.storage_protocol();
             let qualified_replica = readers.replica_control
                 && protocol == Some(super::storage_protocol::StorageProtocol::ReplicaControl);
-            if protocol == Some(super::storage_protocol::StorageProtocol::ParentMounts) {
-                let reported =
-                    matches!(&command, Command::ParentMount(op) if op.requires_receipt_reader());
+            if let Command::ParentMount(op) = &command {
                 if cfg!(all(feature = "grpc", has_protos))
                     && (self == Self::FixedLocal
-                        || (readers.parent_mounts && (!reported || readers.mount_receipts)))
+                        || (readers.parent_mounts && readers.supports(op.reader())))
                 {
                     return Ok(());
                 }
@@ -130,7 +142,8 @@ impl MembershipPolicy {
     ) -> Result<()> {
         let prepared = storage.member_reader_mask()?;
         if (super::MemberReader::ParentMounts.included(prepared)
-            || super::MemberReader::MountReceipts.included(prepared))
+            || super::MemberReader::MountReceipts.included(prepared)
+            || super::MemberReader::MountDeclarations.included(prepared))
             && (config.is_witness
                 || self != Self::Managed
                 || !cfg!(all(feature = "grpc", has_protos)))

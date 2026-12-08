@@ -106,7 +106,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         self.config.membership_policy.require_managed()?;
         if matches!(
             reader,
-            MemberReader::ParentMounts | MemberReader::MountReceipts
+            MemberReader::ParentMounts
+                | MemberReader::MountReceipts
+                | MemberReader::MountDeclarations
         ) && !cfg!(all(feature = "grpc", has_protos))
         {
             return Err(RaftError::UnsupportedOperation(
@@ -145,6 +147,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         MemberReader::MountReferences.included(readers)
             || MemberReader::ParentMounts.included(readers)
             || MemberReader::MountReceipts.included(readers)
+            || MemberReader::MountDeclarations.included(readers)
     }
 
     /// The outbound dialect follows the original durable reader floor.
@@ -249,23 +252,35 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if self.config.membership_policy == MembershipPolicy::Managed
             && submission.protocol == StorageProtocol::ParentMounts
         {
-            if let Command::ParentMount(op) = &submission.command {
-                if op.requires_receipt_reader()
-                    && (!MemberReader::MountReceipts
-                        .included(self.member_reader_mask.load(Ordering::Acquire))
-                        || (matches!(
-                            op.as_ref(),
-                            super::super::mount_parent::Operation::EnableReceipts { .. }
-                        ) && submission.configuration.is_none()))
-                {
+            let Command::ParentMount(op) = &submission.command else {
+                return Err(RaftError::InvalidState(
+                    "unexpected namespace command".into(),
+                ));
+            };
+            // A failed member probe can leave this disk prepared while the
+            // group still contains an incompatible reader.
+            use super::super::mount_parent::Operation as ParentOp;
+            let active = match op.as_ref() {
+                ParentOp::Found(_) => None,
+                ParentOp::EnableDeclarations { .. } | ParentOp::EnableReceipts { .. } => {
+                    Some(MemberReader::ParentMounts)
+                }
+                op => Some(op.reader()),
+            };
+            if let Some(required) = active {
+                let state = self.state_machine.try_read().map_err(|_| {
+                    RaftError::ProposalRejected("parent namespace is applying a change".into())
+                })?;
+                if !state.parent_reader_active(required)? {
                     return Err(RaftError::UnsupportedOperation(
-                        "parent receipt reader requires qualified members",
+                        "parent namespace reader has not been activated",
                     ));
                 }
             }
-            let founding = matches!(&submission.command, Command::ParentMount(op) if matches!(op.as_ref(), super::super::mount_parent::Operation::Found(_)));
-            if !MemberReader::ParentMounts.included(self.member_reader_mask.load(Ordering::Acquire))
-                || (founding && submission.configuration.is_none())
+            let readers = self.member_reader_mask.load(Ordering::Acquire);
+            if !MemberReader::ParentMounts.included(readers)
+                || !op.reader().included(readers)
+                || (op.activates_reader() && submission.configuration.is_none())
             {
                 return Err(RaftError::UnsupportedOperation(
                     "parent mounts require qualified namespace members",

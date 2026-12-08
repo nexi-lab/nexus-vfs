@@ -17,17 +17,9 @@ impl ZoneConsensus<FullStateMachine> {
     ) -> Result<Outcome> {
         let configuration = if self.config.membership_policy
             == crate::raft::MembershipPolicy::Managed
-            && matches!(
-                operation,
-                Operation::Found(_) | Operation::EnableReceipts { .. }
-            ) {
-            let prepared = self
-                .prepare_full_member_readers(if operation.requires_receipt_reader() {
-                    crate::raft::MemberReader::MountReceipts
-                } else {
-                    crate::raft::MemberReader::ParentMounts
-                })
-                .await?;
+            && operation.activates_reader()
+        {
+            let prepared = self.prepare_full_member_readers(operation.reader()).await?;
             if let Some(view) = authority {
                 view.confirm(&prepared)?;
             }

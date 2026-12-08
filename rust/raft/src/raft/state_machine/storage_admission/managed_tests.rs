@@ -7,6 +7,7 @@ const REPLICA_READER: StorageReaders = StorageReaders {
     files: false,
     mount_references: false,
     mount_receipts: false,
+    mount_declarations: false,
     parent_mounts: false,
 };
 
