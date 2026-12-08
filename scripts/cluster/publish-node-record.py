@@ -3,6 +3,7 @@ from pathlib import Path
 import argparse
 import ctypes
 import hashlib
+import ipaddress
 import json
 import os
 import stat
@@ -132,15 +133,37 @@ def publish(record, target):
     return 'published'
 
 
+def loopback_endpoint(value):
+    host, separator, port = value.rpartition(':')
+    try:
+        if not separator or not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
+            raise ValueError
+        bracketed = host.startswith('[') and host.endswith(']')
+        ip = ipaddress.ip_address(host[1:-1] if bracketed else host)
+        if not ip.is_loopback or bracketed != (ip.version == 6) or '%' in host:
+            raise ValueError
+    except ValueError:
+        raise argparse.ArgumentTypeError('expected a numeric loopback address and port (1-65535)') from None
+    return f'[{ip}]:{int(port)}' if bracketed else f'{ip}:{int(port)}'
+
+
+def probe(command, operation):
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    if result.returncode:
+        raise RuntimeError(f'{operation} failed: {result.stderr.strip()}')
+    return result.stdout.strip()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--role', choices=['founder', 'joiner'], required=True)
     parser.add_argument('--agents-dir', type=Path, required=True)
-    parser.add_argument('--endpoint', default='127.0.0.1:2126')
+    parser.add_argument('--endpoint', type=loopback_endpoint, default='127.0.0.1:2126',
+                        help='local mTLS dial address (default: %(default)s)')
     parser.add_argument('--zone', required=True)
     parser.add_argument('--agent', required=True)
     client = parser.add_mutually_exclusive_group(required=True)
-    client.add_argument('--client', type=Path, help='existing mailbox_cli with zone-capable stat output')
+    client.add_argument('--client', type=Path, help='mailbox_cli with node-id and zone-capable stat')
     client.add_argument('--grpcurl', type=Path, help='verified standard grpcurl binary; avoids rebuilding an old helper')
     parser.add_argument('--proto', type=Path,
                         default=Path(__file__).resolve().parents[2] / 'proto/nexus/grpc/vfs/vfs.proto',
@@ -152,42 +175,45 @@ def main():
         parser.error('agents-dir and client must be absolute paths')
     if args.grpcurl and (not args.proto.is_absolute() or not args.proto.is_file()):
         parser.error('grpcurl requires the packaged schema or an existing absolute --proto path')
-    if '://' in args.endpoint or args.endpoint != '127.0.0.1:2126':
-        parser.error('this shared-machine record uses the verified loopback mTLS endpoint 127.0.0.1:2126')
-    node_id = args.agents_dir.parent / '.node_id'
-    if hashlib.sha256(node_id.read_bytes()).hexdigest().lower() != args.node_id_sha256.lower():
+    node_id = (args.agents_dir.parent / '.node_id').read_bytes()
+    if len(node_id) != 8 or hashlib.sha256(node_id).hexdigest() != args.node_id_sha256.lower():
         parser.error('node identity does not match the verified owner receipt')
     bundle = args.agents_dir / args.agent
     credential = json.loads((bundle / 'credential.json').read_text(encoding='utf-8'))
     if credential['agent'] != args.agent:
         parser.error('credential identity differs from the requested agent')
+    if args.grpcurl:
+        grpc = [str(args.grpcurl), '-max-time', '12', '-authority', credential['server_name'],
+                '-cacert', str(bundle / credential['ca']), '-cert', str(bundle / credential['cert']),
+                '-key', str(bundle / credential['key'])]
+        runtime_schema = Path(__file__).resolve().parents[2] / 'proto/nexus/grpc/vfs/zone_runtime.proto'
+        reply = json.loads(probe([*grpc, '-import-path', str(runtime_schema.parent), '-proto', runtime_schema.name,
+                                 '-d', '{}', args.endpoint, 'nexus.grpc.vfs.ZoneRuntimeService/GetRuntimeCapabilities'],
+                                'GetRuntimeCapabilities'))
+        observed_node = reply.get('nodeId') if reply.get('dataPlaneReady') is True else None
+    else:
+        client = [str(args.client), args.endpoint, str(bundle)]
+        observed_node = probe([*client, 'node-id'], 'read the serving Node ID')
+    if observed_node != str(int.from_bytes(node_id, 'big')):
+        parser.error('the ready endpoint does not identify the Node in the verified data directory')
+
     probes = []
     for path in ['/agents', '/conversations', '/sessions']:
         for operation in ['stat', 'readdir']:
             if args.grpcurl:
-                # A standard mTLS client and the daemon's exact public schema;
-                # no private protocol implementation or authentication bypass.
-                command = [str(args.grpcurl), '-max-time', '12',
-                           '-authority', credential['server_name'],
-                           '-cacert', str(bundle / credential['ca']),
-                           '-cert', str(bundle / credential['cert']),
-                           '-key', str(bundle / credential['key']),
-                           '-import-path', str(args.proto.parent), '-proto', args.proto.name,
+                command = [*grpc, '-import-path', str(args.proto.parent), '-proto', args.proto.name,
                            '-d', json.dumps({'path': path}), args.endpoint,
                            'nexus.grpc.vfs.NexusVFSService/' + operation.capitalize()]
             else:
-                command = [str(args.client), args.endpoint, str(bundle), operation, path]
-            result = subprocess.run(command, capture_output=True, text=True, timeout=15)
-            if result.returncode:
-                raise RuntimeError(f'{operation} {path} failed: {result.stderr.strip()}')
+                command = [*client, operation, path]
+            output = probe(command, f'{operation} {path}')
             if args.grpcurl:
-                output = json.loads(result.stdout)
+                output = json.loads(output)
                 if output.get('isError'):
                     raise RuntimeError(f'{operation} {path} returned an application error: {output}')
                 if operation == 'stat' and not (output.get('found') and output.get('zoneId') == args.zone):
                     raise RuntimeError(f'{path} is not on the expected mounted zone')
             else:
-                output = result.stdout.strip()
                 if operation == 'stat' and not (
                         f'zone={args.zone}' in output.split() and 'found=true' in output.split()):
                     raise RuntimeError(f'{path} is not on the expected mounted zone')
@@ -195,7 +221,7 @@ def main():
     record = dict(version=1, endpoint=args.endpoint, agents_dir=str(args.agents_dir), role=args.role, zone=args.zone)
     target = Path.home() / '.nexus/run/node.json'
     status = publish(record, target) if args.publish else 'validated-not-published'
-    print(json.dumps({'status': status, 'target': str(target), 'record': record, 'authenticatedProbes': probes}, indent=2))
+    print(json.dumps({'status': status, 'target': str(target), 'record': record, 'servingNodeId': observed_node, 'authenticatedProbes': probes}, indent=2))
 
 
 if __name__ == '__main__':

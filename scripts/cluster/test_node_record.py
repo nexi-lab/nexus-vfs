@@ -1,4 +1,5 @@
 """Portable real-filesystem checks; never activate the user's node record."""
+import argparse
 import importlib.util
 import json
 import os
@@ -19,6 +20,17 @@ RECORD = dict(version=1, endpoint='127.0.0.1:2126',
 
 
 class Publication(unittest.TestCase):
+    def test_owner_endpoint_is_a_canonical_loopback_socket(self):
+        for value, expected in [('127.0.0.1:2126', '127.0.0.1:2126'),
+                                ('127.0.0.2:0042', '127.0.0.2:42'),
+                                ('[0:0:0:0:0:0:0:1]:65535', '[::1]:65535')]:
+            self.assertEqual(publisher.loopback_endpoint(value), expected)
+        for value in ['127.0.0.1:0', '[::1]:65536', '::1:2126', 'localhost:2126',
+                      '192.0.2.7:2126', '0.0.0.0:2126', '[::]:2126', 'https://127.0.0.1:2126',
+                      '[::1%lo]:2126', '127.0.0.1:+80', '127.0.0.1:42/path']:
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                publisher.loopback_endpoint(value)
+
     @unittest.skipUnless(os.name == 'nt', 'Windows PowerShell module discovery')
     def test_windows_acl_ignores_parent_powershell_module_path(self):
         with tempfile.TemporaryDirectory(prefix='nexus-record-modules-') as temporary:

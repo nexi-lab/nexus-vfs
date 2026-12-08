@@ -69,8 +69,15 @@ grpcurl uses the existing
 bundle's CA, certificate, key and `server_name` for mTLS. Each of `/agents`,
 `/conversations`, and `/sessions` must pass Stat and Readdir; each Stat must
 report the exact requested zone. They are distinct subtrees, not aliases of
-one storage path. The dial endpoint is `127.0.0.1:2126`; TLS authenticates the
-bundle's server name rather than assuming an IP SAN.
+one storage path. The default local dial endpoint is `127.0.0.1:2126`. For a different local
+listener pass, for example, `--endpoint 127.0.0.1:32000` or
+`--endpoint '[::1]:32000'`. This is the address the local client will dial.
+TLS verifies the credential bundle's server name. Before checking the
+directories, the publisher reads the serving Node ID over that connection
+using `GetRuntimeCapabilities` and compares it to the verified data directory.
+A different Node in the same cluster can accept the same agent credential.
+The `--client` helper must support `node-id` and zone-aware `stat`. Existing
+installations with an older helper can select `--grpcurl`.
 
 The record is `$HOME/.nexus/run/node.json` for the node-owning OS user, outside
 both the legacy `~/.nexus-vfs` service root and sudocode configuration. Version 1
