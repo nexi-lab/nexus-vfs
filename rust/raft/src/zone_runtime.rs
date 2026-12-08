@@ -981,6 +981,7 @@ fn pending_takeover_allowed(rec: &JournalRecord, now_ms: i64) -> bool {
 mod tests {
     use super::*;
 
+    mod mount_recovery;
     mod upgrade;
 
     fn record_stamped(updated_at_ms: i64) -> JournalRecord {
