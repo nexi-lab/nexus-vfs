@@ -34,11 +34,12 @@ use std::time::Duration;
 
 use lossy_link::LossyLink;
 use nexus_raft::prelude::Command;
-use nexus_raft::raft::{PeerReplication, RaftStorage, ReplicationState};
+use nexus_raft::raft::{PeerReplication, RaftStorage, ReplicationState, RETAINED_LOG_THRESHOLDS};
 use nexus_raft::ZoneManager;
 use throttled_link::ThrottledLink;
 use zone_cluster::{
-    consensus, eventually, first_retained_index, found, has_key, join_as_learner, stop, write, Node,
+    await_leader, consensus, eventually, first_retained_index, found, has_key, join_as_learner,
+    restart_member, stop, write, Node,
 };
 
 const SNAPSHOT_THRESHOLD: u64 = 16;
@@ -60,14 +61,19 @@ fn learner_progress(leader: &ZoneManager, learner_id: u64) -> Option<PeerReplica
         .find(|peer| peer.node_id == learner_id)
 }
 
+fn configure_snapshot_threshold() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        std::env::set_var(
+            "NEXUS_SC_SNAPSHOT_THRESHOLD",
+            SNAPSHOT_THRESHOLD.to_string(),
+        )
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compaction_during_a_snapshot_transfer_does_not_strand_the_peer() {
-    // This binary's own process: no other test reads the variable.
-    std::env::set_var(
-        "NEXUS_SC_SNAPSHOT_THRESHOLD",
-        SNAPSHOT_THRESHOLD.to_string(),
-    );
-
+    configure_snapshot_threshold();
     let leader_node = Node::new();
     let leader = found(&leader_node, vec![]).await;
     for i in 0..VALUES {
@@ -185,4 +191,52 @@ async fn compaction_during_a_snapshot_transfer_does_not_strand_the_peer() {
         "the leader's snapshot moved from {transferred} to {stored} meanwhile"
     );
     assert!(first_retained_index(&leader_node.raft_dir()) > transferred);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returning_learner_restores_from_snapshot_on_its_original_disk() {
+    configure_snapshot_threshold();
+    let founder = Node::new();
+    let learner_node = Node::new();
+    let leader = found(&founder, vec![]).await;
+    let learner = learner_node.start(vec![founder.bind.clone()]).await;
+    join_as_learner(&learner, &learner_node, &founder, &learner_node.endpoint()).await;
+
+    write(&leader, "/before").await;
+    eventually("the learner applies its original entry", || {
+        has_key(&learner, "/before")
+    })
+    .await;
+    stop(learner).await;
+    // The stopped disk's last entry is the highest index a restart can replay locally.
+    let offline_last = {
+        let storage = RaftStorage::open(learner_node.raft_dir()).unwrap();
+        raft::Storage::last_index(&storage).unwrap()
+    };
+    for i in 0..(RETAINED_LOG_THRESHOLDS + 2) * SNAPSHOT_THRESHOLD {
+        write(&leader, &format!("/offline/{i}")).await;
+    }
+    write(&leader, "/end").await;
+    let committed = consensus(&leader).commit_index();
+    stop(leader).await;
+    assert!(first_retained_index(&founder.raft_dir()) > offline_last + 1);
+
+    let learner = restart_member(&learner_node, vec![founder.bind.clone()]).await;
+    assert!(has_key(&learner, "/before").await);
+    assert!(!has_key(&learner, "/end").await);
+    let leader = restart_member(&founder, Vec::new()).await;
+    await_leader(&leader, founder.id).await;
+    eventually(
+        "the returning learner applies the confirmed writes",
+        || async { consensus(&learner).applied_index() >= committed },
+    )
+    .await;
+    for key in ["/before", "/offline/0", "/end"] {
+        let row = consensus(&learner)
+            .with_state_machine(|sm| sm.get_metadata(key).unwrap())
+            .await;
+        assert_eq!(row.as_deref(), Some(key.as_bytes()));
+    }
+    stop(learner).await;
+    stop(leader).await;
 }
