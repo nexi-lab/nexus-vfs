@@ -347,6 +347,8 @@ fn addr_in_use(e: &(dyn std::error::Error + 'static)) -> bool {
 
 /// Multi-zone raft registry owner (pure Rust, kernel-internal).
 pub struct ZoneManager {
+    /// Format selected when this listener explicitly founds a federation data zone.
+    federation_origin: crate::raft::NewZone,
     pub(crate) mount_projection: Arc<kernel::vfs_router::MountProjection>,
     registry: Arc<ZoneRaftRegistry>,
     /// The runtime every zone's `transport_loop` and the gRPC server run on.
@@ -741,6 +743,11 @@ impl PreparedZoneManager {
         );
 
         let manager = Arc::new(ZoneManager {
+            federation_origin: if use_tls {
+                crate::raft::NewZone::MountTarget
+            } else {
+                crate::raft::NewZone::Plain
+            },
             mount_projection: Arc::default(),
             registry,
             runtime,
@@ -1131,12 +1138,16 @@ impl ZoneManager {
         self.registry.seeds()
     }
 
-    /// Get an existing zone handle, or create the zone and return a handle to
-    /// it. Called from `Kernel::sys_setattr(DT_MOUNT)` leader path.
-    /// Idempotent: subsequent calls for an existing zone skip the raft
-    /// ConfState bootstrap and return the cached node.
+    /// Found a named federation data zone or reopen its existing group. A fresh
+    /// authenticated founder publishes its own physical mount identity. Reserved
+    /// groups and plaintext deployments retain their ordinary Raft format.
     pub fn get_or_create_zone(&self, zone_id: &str) -> Result<Arc<ZoneHandle>> {
-        self.create_zone(zone_id)
+        let origin = if contracts::RESERVED_ZONE_IDS.contains(&zone_id) {
+            crate::raft::NewZone::Plain
+        } else {
+            self.federation_origin
+        };
+        self.create_zone_with(zone_id, origin)
     }
 
     /// The network replica ID. Per-zone status reports the root's local ID.
@@ -1400,7 +1411,7 @@ impl ZoneManager {
                 deprovisioned.insert(zone_id.clone());
                 continue;
             }
-            self.create_zone(zone_id)?;
+            self.get_or_create_zone(zone_id)?;
         }
         let mut pending = BTreeMap::new();
         for (path, decl) in mounts {
@@ -2437,11 +2448,11 @@ impl ZoneManager {
         .map_err(|e| RaftError::InvalidState(format!("mount_subtree_async task panicked: {e}")))?
     }
 
-    /// Async wrapper for [`Self::create_zone`].
+    /// Found or reopen a federation data zone from an async caller.
     pub async fn create_zone_async(self: &Arc<Self>, zone_id: &str) -> Result<Arc<ZoneHandle>> {
         let this = Arc::clone(self);
         let zone_id = zone_id.to_string();
-        tokio::task::spawn_blocking(move || this.create_zone(&zone_id))
+        tokio::task::spawn_blocking(move || this.get_or_create_zone(&zone_id))
             .await
             .map_err(|e| RaftError::InvalidState(format!("create_zone_async task panicked: {e}")))?
     }
@@ -2763,6 +2774,73 @@ mod tests {
         )
         .expect("ZoneManager");
         (zm, dir)
+    }
+
+    #[test]
+    fn data_zone_genesis_preserves_the_original_format_across_reopen() {
+        fn target(zone: Arc<ZoneHandle>) -> Option<[u8; 16]> {
+            assert!(zone.wait_for_leader(std::time::Duration::from_secs(10)));
+            zone.runtime_handle()
+                .block_on(
+                    zone.consensus_node()
+                        .confirmed_read(crate::raft::FullStateMachine::mount_reference_target),
+                )
+                .unwrap()
+        }
+
+        let (directory, secured, _, _) = renewal_fixture();
+        assert_eq!(target(secured.create_zone("existing").unwrap()), None);
+        assert_eq!(
+            target(secured.get_or_create_zone("existing").unwrap()),
+            None
+        );
+        for zone in contracts::RESERVED_ZONE_IDS {
+            assert_eq!(target(secured.get_or_create_zone(zone).unwrap()), None);
+        }
+        let original = target(secured.get_or_create_zone("documents").unwrap())
+            .expect("fresh federation data zone has a physical target");
+        secured.shutdown();
+        drop(secured);
+
+        let open = |tls| {
+            ZoneManager::with_node_id(
+                "test-host",
+                7,
+                directory.path().join("data").to_str().unwrap(),
+                vec![],
+                "127.0.0.1:0",
+                tls,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let reopened = open(None);
+        assert_eq!(
+            target(reopened.get_or_create_zone("existing").unwrap()),
+            None
+        );
+        assert_eq!(
+            target(reopened.get_or_create_zone("documents").unwrap()),
+            Some(original)
+        );
+        assert_eq!(target(reopened.get_or_create_zone("plain").unwrap()), None);
+        reopened.shutdown();
+        drop(reopened);
+
+        let restored = open(Some(TlsFiles {
+            cert_path: directory.path().join("node.pem"),
+            key_path: directory.path().join("node-key.pem"),
+            ca_path: directory.path().join("ca.pem"),
+            ca_key_path: None,
+            join_token_hash: None,
+        }));
+        assert_eq!(target(restored.get_or_create_zone("plain").unwrap()), None);
+        assert_eq!(
+            target(restored.get_or_create_zone("documents").unwrap()),
+            Some(original)
+        );
+        restored.shutdown();
     }
 
     #[test]

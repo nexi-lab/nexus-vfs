@@ -1,6 +1,6 @@
 use super::{
     file_versions::{ImportManifest, Operation},
-    Command, CommandResult, FullStateMachine, RaftError, Result, ZoneRaftRegistry,
+    Command, CommandResult, FullStateMachine, NewZone, RaftError, Result, ZoneRaftRegistry,
 };
 use std::{path::Path, time::Duration};
 
@@ -97,7 +97,11 @@ pub async fn prepare_file_founder(
     // The private registry has no listener, peer seeds, published aliases or native drivers.
     let registry = ZoneRaftRegistry::new(root.to_path_buf(), node_id);
     let member = registry
-        .create_zone(zone, &tokio::runtime::Handle::current())
+        .create_zone_with(
+            zone,
+            &tokio::runtime::Handle::current(),
+            NewZone::MountTarget,
+        )
         .map_err(|e| RaftError::Storage(e.to_string()))?;
     let result = async {
         let electing = member.clone();

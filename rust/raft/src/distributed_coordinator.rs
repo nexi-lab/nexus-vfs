@@ -867,7 +867,7 @@ fn create_founder_zone(
          what a peer discovers is what is MOUNTED in the root zone, reported at the \
          end of boot.",
     );
-    zm.create_zone(zone_id)
+    zm.get_or_create_zone(zone_id)
         .map_err(|e| format!("create_zone({zone_id}): {e}"))
         .map(|_| ())
 }
@@ -1757,7 +1757,7 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
             .is_some_and(|h| h.is_leader());
         if am_root_leader {
             let zone_handle = zm
-                .create_zone(zone_id)
+                .get_or_create_zone(zone_id)
                 .map_err(|e| format!("create_zone({zone_id}): {e}"))?;
             self.install_apply_cb_for_zone(kernel, zone_id);
 
