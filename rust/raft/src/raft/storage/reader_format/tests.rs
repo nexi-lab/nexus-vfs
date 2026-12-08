@@ -256,6 +256,34 @@ fn mount_reader_floor_survives_compaction_snapshot_and_reopen_in_every_combinati
 }
 
 #[test]
+fn observing_a_v1_mount_store_preserves_its_encoding_until_explicit_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = 1u64.to_be_bytes();
+    let previous = [b"NXRMNT01\x04".as_slice(), &index].concat();
+    let storage = RaftStorage::open(dir.path()).unwrap();
+    storage.state.set(KEY_FIRST_INDEX, &previous).unwrap();
+    drop(storage);
+
+    let storage = RaftStorage::open(dir.path()).unwrap();
+    let reader = MemberReader::MountReferences;
+    assert!(storage.mount_reference_reader_required().unwrap());
+    assert_eq!(storage.membership_reader_baseline().unwrap(), reader as u8);
+    assert_eq!(
+        storage.state.get(KEY_FIRST_INDEX).unwrap().unwrap(),
+        previous
+    );
+
+    storage.prepare_local_reader(reader).unwrap();
+    drop(storage);
+    let storage = RaftStorage::open(dir.path()).unwrap();
+    assert_eq!(storage.membership_reader_baseline().unwrap(), reader as u8);
+    assert_eq!(
+        storage.state.get(KEY_FIRST_INDEX).unwrap().unwrap(),
+        [b"NXRMEM01\x04\x04".as_slice(), &index].concat()
+    );
+}
+
+#[test]
 fn local_reader_preparation_preserves_prior_membership_floors_through_compaction_and_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let storage = RaftStorage::open(directory.path()).unwrap();

@@ -201,6 +201,18 @@ again.
   the server supplied no observation. Reopening the store preserves its
   reader requirements. Replacing it can change them even at the same address
   and node ID. Membership and format activation have their own Raft decisions.
+- During a rolling upgrade, reader receipts apply to the exact RPC and enum
+  value requested. An older server can return `Unimplemented` for
+  `PrepareLocalStorageReader` or `InvalidArgument` for an unsupported reader.
+  Stop preparation at that member. The authorized coordinator can retry after
+  the member is upgraded.
+- A disk previously prepared for the V1 mount reader can open with the current
+  binary and serve its original bytes. Opening or inspecting that disk preserves
+  its prior encoding. Explicit local preparation advances the disk format, even
+  when `GetClusterInfo.storage_readers` lists the same reader before and after.
+  A V1 binary then refuses to open the zone. For a rollback rehearsal, use a
+  stopped copy taken before preparation and check its contents with the intended
+  binary. Qualification of the whole group requires its own Raft decision.
 - Before asking a member to prepare a durable reader format, the coordinator
   confirms its leadership through ReadIndex and rechecks the term and
   configuration. This also applies when qualifying a joining store. A loss of
