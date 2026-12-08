@@ -17,6 +17,8 @@
 
 #![cfg(all(feature = "grpc", has_protos))]
 
+#[path = "common/zone_cluster.rs"]
+mod cluster;
 mod common;
 
 use std::time::Duration;
@@ -303,4 +305,60 @@ fn concurrent_first_boots_return_the_persisted_node_id() {
         observations.iter().all(|id| id.as_ref() == Ok(&persisted)),
         "persisted {persisted}, callers observed {observations:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zone_create_joins_plaintext_learner_after_wipe() {
+    use kernel::kernel::vfs_proto::{ZoneCreateRequest, ZoneMutationHeader};
+    use nexus_raft::{ZoneDeletionRegistry, ZoneOpJournal, ZoneRuntimeBackend};
+    use std::sync::Arc;
+
+    let founder = cluster::Node::new();
+    let owner = founder.start(Vec::new()).await;
+    let manager = Arc::clone(&owner);
+    let receipt = tokio::task::spawn_blocking(move || {
+        // The plaintext profile keeps its operator journal in the founder's root.
+        let root = manager.create_zone(contracts::ROOT_ZONE_ID).unwrap();
+        assert!(root.wait_for_leader(cluster::BUDGET));
+        let node = root.consensus_node();
+        let runtime = root.runtime_handle();
+        let journal = ZoneOpJournal::new(node.clone(), runtime.clone());
+        let deletions = Arc::new(ZoneDeletionRegistry::new(node, runtime, manager.node_id()));
+        ZoneRuntimeBackend::new(manager, journal, deletions).zone_create(&ZoneCreateRequest {
+            zone_id: cluster::ZONE.into(),
+            mutation: Some(ZoneMutationHeader {
+                operation_id: "create-sharedzone".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(receipt.outcome, "CREATED");
+    cluster::await_leader(&owner, founder.id).await;
+
+    let first = cluster::Node::new();
+    let initial = first.start(vec![founder.bind.clone()]).await;
+    cluster::join_as_learner(&initial, &first, &founder, &first.bind).await;
+    cluster::write(&owner, "/before-wipe").await;
+    cluster::eventually("first learner applied the marker", || {
+        cluster::has_key(&initial, "/before-wipe")
+    })
+    .await;
+    cluster::stop(initial).await;
+
+    cluster::write(&owner, "/while-offline").await;
+    let replacement = cluster::Node::new();
+    let rejoined = replacement.start(vec![founder.bind.clone()]).await;
+    cluster::join_as_learner(&rejoined, &replacement, &founder, &replacement.bind).await;
+    cluster::eventually("new learner applied both committed markers", || async {
+        cluster::has_key(&rejoined, "/before-wipe").await
+            && cluster::has_key(&rejoined, "/while-offline").await
+    })
+    .await;
+    assert_eq!(owner.cluster_status(cluster::ZONE).voter_count, 1);
+    cluster::stop(rejoined).await;
+    cluster::stop(owner).await;
 }
