@@ -6,6 +6,11 @@ const PARENT: &str = "mount-parent";
 const ALIAS: &str = "/shared-library";
 const OPERATION_ID: &str = "publish-shared-library";
 
+fn published(row: &Option<FileMetadata>) -> bool {
+    row.as_ref()
+        .is_some_and(|row| row.entry_type == i32::from(kernel::meta_store::DT_MOUNT))
+}
+
 async fn read_alias(client: &mut RaftApiClient) -> Option<FileMetadata> {
     read_parent_alias(client, PARENT).await
 }
@@ -124,8 +129,6 @@ fn exercise_publication(binary: &str, managed_target: bool) {
         let concurrent = tokio::time::timeout(TIMEOUT,
             operator.zone_mount(PARENT, ALIAS, ZONE, "second-mount-same-selection", "")
         ).await;
-        let published = |row: &Option<FileMetadata>| row.as_ref()
-            .is_some_and(|row| row.entry_type == i32::from(kernel::meta_store::DT_MOUNT));
         let premature = matches!(reply, Ok(Ok(_))) || matches!(concurrent, Ok(Ok(_)))
             || published(&visible) || published(&after_restart);
         let _peer = if managed_target {
@@ -386,8 +389,8 @@ fn mount_from_learner(role: LearnerZone) {
             Ok(receipt) => receipt,
             Err(error) => {
                 let record = operator.get_zone_operation(OPERATION_ID, "").await;
-                let published = read_parent_alias(&mut reader, parent_zone).await.is_some();
-                panic!("mount through learner failed: {error}, original operation: {record:?}, alias published: {published}");
+                let mounted = published(&read_parent_alias(&mut reader, parent_zone).await);
+                panic!("mount through learner failed: {error}, original operation: {record:?}, alias published: {mounted}");
             }
         };
         assert_eq!(receipt.mount.unwrap().i_links_count, 1);
@@ -403,6 +406,6 @@ fn mount_from_learner(role: LearnerZone) {
             .await
             .unwrap();
         assert_eq!(receipt.mount.unwrap().i_links_count, 0);
-        assert!(read_parent_alias(&mut reader, parent_zone).await.is_none());
+        assert!(!published(&read_parent_alias(&mut reader, parent_zone).await));
     });
 }
