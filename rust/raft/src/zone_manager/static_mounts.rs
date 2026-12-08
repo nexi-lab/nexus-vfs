@@ -16,7 +16,7 @@ fn mount_at(state: &FullStateMachine, key: &str) -> Result<Option<MountDecl>> {
     };
     let row =
         decode_file_metadata(&bytes).map_err(|error| RaftError::Storage(error.to_string()))?;
-    Ok((row.entry_type == DT_MOUNT).then(|| MountDecl {
+    Ok((row.entry_type == DT_MOUNT).then_some(MountDecl {
         zone: row.target_zone_id,
         subtree: row.target_subtree,
     }))
