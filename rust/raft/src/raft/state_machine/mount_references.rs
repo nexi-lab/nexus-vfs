@@ -69,6 +69,13 @@ fn key(name: &str) -> Vec<u8> {
     control_key(NAMESPACE, name)
 }
 
+fn grant_key(parent: Id, generation: u64) -> Vec<u8> {
+    key(&format!(
+        "grant/{}/{generation:016x}",
+        Uuid::from_bytes(parent).simple()
+    ))
+}
+
 fn cursor_key(parent: Id) -> Vec<u8> {
     key(&format!("cursor/{}", Uuid::from_bytes(parent).simple()))
 }
@@ -95,6 +102,14 @@ pub(crate) fn cold_target(path: &std::path::Path) -> Result<Option<Id>> {
 }
 
 impl FullStateMachine {
+    #[cfg(all(test, feature = "grpc", has_protos))]
+    pub(crate) fn has_mount_grant(&self, parent: Id, generation: u64) -> Result<bool> {
+        Ok(self
+            .control_state
+            .get(&grant_key(parent, generation))?
+            .is_some())
+    }
+
     fn mount_lifecycle(&self) -> Result<Option<Lifecycle>> {
         self.control_state
             .get(&key("lifecycle"))?
@@ -266,7 +281,6 @@ impl FullStateMachine {
         life: &Lifecycle,
         change: Change,
     ) -> Result<Decision> {
-        let parent = Uuid::from_bytes(change.parent).simple();
         let cursor_key = cursor_key(change.parent);
         let previous: Option<Cursor> = read(rows, &cursor_key)?;
         if let Some(last) = &previous {
@@ -285,7 +299,7 @@ impl FullStateMachine {
         if last.checked_add(1) != Some(change.sequence) {
             return Ok(Decision::SequenceGap);
         }
-        let grant = key(&format!("grant/{parent}/{:016x}", change.generation));
+        let grant = grant_key(change.parent, change.generation);
         let decision = match change.effect {
             Effect::Grant { .. } if life.closed_by.is_some() => Decision::Closed,
             Effect::Grant {

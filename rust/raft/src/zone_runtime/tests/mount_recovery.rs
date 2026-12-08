@@ -181,7 +181,21 @@ fn two_physical_aliases_keep_independent_grants_across_a_cold_reopen() {
         assert_eq!(receipt.mount.unwrap().i_links_count, count);
     }
     let initial = generations(&parent);
-    assert_ne!(initial.1.unwrap(), initial.2.unwrap());
+    let first = initial.1.unwrap();
+    let second = initial.2.unwrap();
+    assert_ne!(first, second);
+    let grants = |handle: &crate::ZoneHandle| {
+        handle
+            .runtime_handle()
+            .block_on(handle.consensus_node().confirmed_read(|state| {
+                Ok((
+                    state.has_mount_grant(initial.0, first)?,
+                    state.has_mount_grant(initial.0, second)?,
+                ))
+            }))
+            .unwrap()
+    };
+    assert_eq!(grants(&backend.zm.get_zone(TARGET).unwrap()), (true, true));
     drop(parent);
     backend.zm.shutdown();
     drop(backend);
@@ -189,6 +203,8 @@ fn two_physical_aliases_keep_independent_grants_across_a_cold_reopen() {
     let backend = open();
     let parent = backend.zm.get_zone(PARENT).unwrap();
     assert_eq!(generations(&parent), initial);
+    let target = backend.zm.get_zone(TARGET).unwrap();
+    assert_eq!(grants(&target), (true, true));
     let original = parent.get_metadata("/team").unwrap().unwrap();
     let release = backend
         .zone_unmount(&ZoneUnmountRequest {
@@ -205,7 +221,7 @@ fn two_physical_aliases_keep_independent_grants_across_a_cold_reopen() {
         backend.zm.get_links_count_linearizable(TARGET).unwrap(),
         Some(1)
     );
-    let target = backend.zm.get_zone(TARGET).unwrap();
+    assert_eq!(grants(&target), (true, false));
     let legacy = target
         .get_metadata(crate::zone_manager::I_LINKS_COUNT_KEY)
         .unwrap();
