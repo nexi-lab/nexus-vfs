@@ -5,6 +5,16 @@ use raft_proto::eraftpb::{Message, MessageType};
 #[test]
 #[ignore = "requires the previous release executable in NEXUS_FILE_PRIOR_BINARY"]
 fn released_learner_can_rejoin_after_failed_target_founding_and_leadership_transfer() {
+    repeat_admission_after_election(false);
+}
+
+#[test]
+#[ignore = "requires the previous release executable in NEXUS_FILE_PRIOR_BINARY"]
+fn replaced_learner_disk_still_requires_the_completed_format_after_leadership_transfer() {
+    repeat_admission_after_election(true);
+}
+
+fn repeat_admission_after_election(complete_preparation: bool) {
     let previous = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
     let directory = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
@@ -76,6 +86,33 @@ fn released_learner_can_rejoin_after_failed_target_founding_and_leadership_trans
         previous_member
             .join(&initial.endpoint(), ZONE, true, TIMEOUT)
             .await;
+        let old = if complete_preparation {
+            drop(old);
+            let original = directory.path().join("original-learner");
+            super::mount_reference_readers::copy_stopped_data(&previous_member.data, &original);
+            let upgraded = previous_member
+                .start(common::bin(), BOOT_ZONE, TIMEOUT)
+                .await;
+            let mut current = client(&previous_member.endpoint(), &config).await;
+            await_local_marker(&mut current, "agreed").await;
+            let authority = initial_handle.consensus_node();
+            let before = authority.leader_commit_index().await.unwrap();
+            assert_eq!(
+                authority.prepare_mount_reference_members().await.unwrap(),
+                [41, 42, 43]
+            );
+            assert_eq!(authority.leader_commit_index().await.unwrap(), before);
+            drop((upgraded, current));
+            std::fs::rename(
+                &previous_member.data,
+                directory.path().join("upgraded-learner"),
+            )
+            .unwrap();
+            std::fs::rename(original, &previous_member.data).unwrap();
+            previous_member.start(&previous, BOOT_ZONE, TIMEOUT).await
+        } else {
+            old
+        };
         let before = writer.get_cluster_info().await.unwrap().config.unwrap();
         let mut transfer = Message::default();
         transfer.set_msg_type(MessageType::MsgTransferLeader);
@@ -117,11 +154,19 @@ fn released_learner_can_rejoin_after_failed_target_founding_and_leadership_trans
         )
         .await
         .unwrap();
-        assert!(
-            reply.success,
-            "learner {} read the write in term {new_term} after the failed format change in term {term}, but JoinZone returned {reply:?}",
-            previous_member.id,
-        );
+        if complete_preparation {
+            assert!(!reply.success, "restored disk was admitted: {reply:?}");
+            assert!(reply
+                .error
+                .unwrap()
+                .contains(&tonic::Code::Unimplemented.to_string()));
+        } else {
+            assert!(
+                reply.success,
+                "learner {} read the write in term {new_term} after the failed format change in term {term}, but JoinZone returned {reply:?}",
+                previous_member.id,
+            );
+        }
         drop(old);
     };
     owner.runtime_handle().block_on(journey);
