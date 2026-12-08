@@ -125,14 +125,16 @@ def main():
     client = parser.add_mutually_exclusive_group(required=True)
     client.add_argument('--client', type=Path, help='existing mailbox_cli with zone-capable stat output')
     client.add_argument('--grpcurl', type=Path, help='verified standard grpcurl binary; avoids rebuilding an old helper')
-    parser.add_argument('--proto', type=Path, help='the running Nexus revision public vfs.proto, for grpcurl')
+    parser.add_argument('--proto', type=Path,
+                        default=Path(__file__).resolve().parents[2] / 'proto/nexus/grpc/vfs/vfs.proto',
+                        help='public vfs.proto for grpcurl (defaults to the schema beside this launcher)')
     parser.add_argument('--node-id-sha256', required=True)
     parser.add_argument('--publish', action='store_true', help='activate only after old peer mailboxes are drained')
     args = parser.parse_args()
     if not args.agents_dir.is_absolute() or not (args.client or args.grpcurl).is_absolute():
         parser.error('agents-dir and client must be absolute paths')
-    if args.grpcurl and (not args.proto or not args.proto.is_absolute()):
-        parser.error('grpcurl requires an absolute --proto path')
+    if args.grpcurl and (not args.proto.is_absolute() or not args.proto.is_file()):
+        parser.error('grpcurl requires the packaged schema or an existing absolute --proto path')
     if '://' in args.endpoint or args.endpoint != '127.0.0.1:2126':
         parser.error('this shared-machine record uses the verified loopback mTLS endpoint 127.0.0.1:2126')
     node_id = args.agents_dir.parent / '.node_id'
