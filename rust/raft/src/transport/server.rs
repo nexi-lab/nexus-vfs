@@ -18,14 +18,15 @@ use super::proto::nexus::raft::{
     ForeignCaEntry, GetClusterInfoRequest, GetClusterInfoResponse, GetCrlRequest, GetCrlResponse,
     GetMetadataResult, GetSearchCapabilitiesRequest, JoinClusterRequest, JoinClusterResponse,
     JoinZoneRequest, JoinZoneResponse, ListForeignCasRequest, ListForeignCasResponse,
-    ListKeysRequest, ListKeysResponse, ListMetadataResult, ListSessionMintersRequest,
-    ListSessionMintersResponse, ListedKey, LockInfoResult, LockResult, MintAgentRequest,
-    MintAgentResponse, MintKeyRequest, MintKeyResponse, MintSessionAgentRequest,
-    MintSessionAgentResponse, NodeInfo as ProtoNodeInfo, PrepareReplicaControlReaderRequest,
-    PrepareReplicaControlReaderResponse, ProposeRequest, ProposeResponse, QueryRequest,
-    QueryResponse, RaftCommand, RaftQueryResponse, RaftResponse, ReadBlobRequest, ReadBlobResponse,
-    ReadZoneBlobRequest, RegisterForeignCaRequest, RegisterForeignCaResponse, RemoveVoterRequest,
-    RemoveVoterResponse, RenewLocalNodeCertificateRequest, RenewLocalNodeCertificateResponse,
+    ListKeysRequest, ListKeysResponse, ListMetadataResult, ListRegisteredAgentsRequest,
+    ListRegisteredAgentsResponse, ListSessionMintersRequest, ListSessionMintersResponse, ListedKey,
+    LockInfoResult, LockResult, MintAgentRequest, MintAgentResponse, MintKeyRequest,
+    MintKeyResponse, MintSessionAgentRequest, MintSessionAgentResponse, NodeInfo as ProtoNodeInfo,
+    PrepareReplicaControlReaderRequest, PrepareReplicaControlReaderResponse, ProposeRequest,
+    ProposeResponse, QueryRequest, QueryResponse, RaftCommand, RaftQueryResponse, RaftResponse,
+    ReadBlobRequest, ReadBlobResponse, ReadZoneBlobRequest, RegisterForeignCaRequest,
+    RegisterForeignCaResponse, RemoveVoterRequest, RemoveVoterResponse,
+    RenewLocalNodeCertificateRequest, RenewLocalNodeCertificateResponse,
     RenewNodeCertificateRequest, RenewNodeCertificateResponse, RenewSessionAgentRequest,
     ReplicateEntriesRequest, ReplicateEntriesResponse, RevokeAgentCertRequest,
     RevokeAgentCertResponse, RevokeKeyRequest, RevokeKeyResponse, SearchCapabilities,
@@ -2379,6 +2380,40 @@ impl ZoneApiService for ZoneApiServiceImpl {
             })),
             Err(e) => Ok(err_resp(e)),
         }
+    }
+
+    async fn list_registered_agents(
+        &self,
+        request: Request<ListRegisteredAgentsRequest>,
+    ) -> std::result::Result<Response<ListRegisteredAgentsResponse>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        let node = get_zone_node(&self.registry, contracts::CONTROL_ZONE_ID)?;
+        let names = tokio::time::timeout(
+            crate::raft::REPLICA_READ_BUDGET,
+            node.read_linearizable(|sm| sm.registered_agent_names()),
+        )
+        .await
+        .map_err(|_| Status::unavailable("agent registration read barrier timed out"))?
+        .map_err(|error| Status::unavailable(error.to_string()))?
+        .map_err(|error| Status::internal(error.to_string()))?;
+        let reply = tokio::task::spawn_blocking(move || {
+            let mut agent_names = Vec::new();
+            let mut bytes = 0;
+            for name in names {
+                let name = name.map_err(|error| Status::internal(error.to_string()))?;
+                bytes += 1 + prost::length_delimiter_len(name.len()) + name.len();
+                if bytes > contracts::MAX_GRPC_MESSAGE_BYTES {
+                    return Err(Status::resource_exhausted(
+                        "registered agent list exceeds the response limit",
+                    ));
+                }
+                agent_names.push(name);
+            }
+            Ok(ListRegisteredAgentsResponse { agent_names })
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))??;
+        Ok(Response::new(reply))
     }
 
     async fn list_keys(
