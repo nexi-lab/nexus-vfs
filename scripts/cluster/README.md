@@ -14,7 +14,7 @@ when restarting. Set `NEXUS_ADVERTISE_ADDR` to this node's reachable overlay
 export NEXUSD_BIN=/absolute/path/to/nexusd-cluster
 export NEXUS_DATA_DIR=/absolute/path/to/node/data
 export NEXUS_IDENTITY_DIR=/absolute/path/to/node/identity
-export NEXUS_ADVERTISE_ADDR=100.64.0.27:2126
+export NEXUS_ADVERTISE_ADDR=192.0.2.10:2126
 export NEXUS_CLUSTER_INIT=sharedzone
 bash scripts/cluster/start-founder.sh
 ```
@@ -34,13 +34,14 @@ membership mutation.
 ## Explicit local discovery publication
 
 Publication is a separate owner action after authenticated readiness and the
-participating clients' natural old-mailbox drain. A client does not publish the
-node record. This command validates first and leaves discovery unchanged:
+participating clients' natural old-mailbox drain. Set `AGENT` to the name of
+an enrolled agent whose bundle resides under this node's data directory.
+Run the following from the extracted release directory or the repository root:
 
 ```bash
 export NEXUS_RECORD_PYTHON=/absolute/path/to/python3
 bash scripts/cluster/start-founder.sh --publish-node-record \
-  --agent nexus-win-codex \
+  --agent "$AGENT" \
   --client /absolute/path/to/mailbox_cli \
   --node-id-sha256 SHA256_OF_THIS_DATA_DIRECTORY_NODE_ID
 ```
@@ -57,9 +58,9 @@ the daemon:
 
 ```bash
 bash scripts/cluster/start-joiner.sh --publish-node-record \
-  --zone sharedzone --agent nexus-mac-codex \
+  --zone sharedzone --agent "$AGENT" \
   --grpcurl /absolute/path/to/grpcurl \
-  --proto /absolute/path/to/exact-revision/vfs.proto \
+  --proto "$PWD/proto/nexus/grpc/vfs/vfs.proto" \
   --node-id-sha256 SHA256_OF_THIS_DATA_DIRECTORY_NODE_ID
 ```
 
