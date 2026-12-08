@@ -19,6 +19,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         MemberReader::Files.included(self.member_reader_mask.load(Ordering::Acquire))
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn prepared_member_readers(&self) -> impl Iterator<Item = MemberReader> {
+        MemberReader::in_mask(self.member_reader_mask.load(Ordering::Acquire))
+    }
+
     pub(super) async fn prepare_member(&self, change: ConfChange) -> Result<MembershipSubmission> {
         let configuration = if change.get_change_type() == ConfChangeType::RemoveNode {
             None
@@ -65,27 +70,18 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 .get_node(&target)
                 .await
                 .map_err(remote_error)?;
-            for reader in [
-                MemberReader::Files,
-                MemberReader::MountReferences,
-                MemberReader::ParentMounts,
-                MemberReader::MountReceipts,
-                MemberReader::MountDeclarations,
-                MemberReader::MountWithdrawals,
-            ] {
-                if reader.included(configuration.member_readers) {
-                    client
-                        .prepare_reader_for(
-                            &context.zone_id,
-                            reader,
-                            Some(crate::transport::proto::JoiningStorageMember {
-                                member_id: member,
-                                learner,
-                            }),
-                        )
-                        .await
-                        .map_err(remote_error)?;
-                }
+            for reader in MemberReader::in_mask(configuration.member_readers) {
+                client
+                    .prepare_reader_for(
+                        &context.zone_id,
+                        reader,
+                        Some(crate::transport::proto::JoiningStorageMember {
+                            member_id: member,
+                            learner,
+                        }),
+                    )
+                    .await
+                    .map_err(remote_error)?;
             }
             Ok(Some(Box::new(configuration)))
         }

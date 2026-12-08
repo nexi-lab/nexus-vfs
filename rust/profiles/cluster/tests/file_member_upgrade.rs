@@ -109,6 +109,9 @@ fn upgrade_member(voter: bool) {
         assert_eq!(writer.get_file_publication().await.unwrap(), None);
         write_marker(&mut writer, "before-upgrade").await;
         await_local_marker(&mut reader, "before-upgrade").await;
+        let prior = reader.get_cluster_info().await.unwrap();
+        assert_eq!(prior.node_id, rolling.id);
+        assert!(prior.storage_readers.is_none(), "the prior release supplies no storage observation");
         let peers = RaftClientPool::with_config(config.clone());
         let mut peer = peers
             .get_node(&NodeAddress::new(rolling.id, peer_url.clone()))
@@ -178,6 +181,7 @@ fn upgrade_member(voter: bool) {
         await_local_marker(&mut reader, "restarted").await;
         let info = reader.get_cluster_info().await.unwrap();
         assert_eq!(info.node_id, rolling.id);
+        assert!(info.storage_readers.unwrap().prepared.is_empty(), "the upgraded process reopened the original unprepared disk");
         let roster = info.config.unwrap();
         assert!(roster.voters.iter().any(|peer| peer.id == info.leader_id));
         assert_eq!(roster.learners.iter().any(|node| node.id == rolling.id), !voter);
@@ -402,6 +406,16 @@ fn activate(manager: &ZoneManager, write_url: &str, read_url: &str, config: &Cli
             "enabling the reader format alone must not select file bodies"
         );
         let mut reader = client(read_url, config).await;
+        let prepared = reader
+            .get_cluster_info()
+            .await
+            .unwrap()
+            .storage_readers
+            .unwrap()
+            .prepared;
+        assert!(
+            prepared.contains(&(nexus_raft::transport::proto::StorageReader::FileBodiesV7 as i32))
+        );
         write_marker(&mut writer, "after-activation").await;
         await_local_marker(&mut reader, "after-activation").await;
     });

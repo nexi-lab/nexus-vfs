@@ -30,6 +30,23 @@ pub enum MemberReader {
 
 #[cfg(feature = "consensus")]
 impl MemberReader {
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Files,
+        Self::MountReferences,
+        Self::ParentMounts,
+        Self::MountReceipts,
+        Self::MountDeclarations,
+        Self::MountWithdrawals,
+    ];
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn in_mask(mask: u8) -> impl Iterator<Item = Self> {
+        Self::ALL
+            .into_iter()
+            .filter(move |reader| reader.included(mask))
+    }
+
     pub(crate) fn included(self, mask: u8) -> bool {
         mask & self as u8 != 0
     }
