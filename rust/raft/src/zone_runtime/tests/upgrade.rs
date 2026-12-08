@@ -329,6 +329,26 @@ fn deletion_recovery_uses_the_published_decision_across_cold_reopen() {
         zone_id: zone.into(),
         ..Default::default()
     };
+    let write_old_decision = |backend: &ZoneRuntimeBackend, id: Option<&str>, epoch: u64| {
+        let control = backend.zm.get_zone(contracts::CONTROL_ZONE_ID).unwrap();
+        let store = crate::control_state_store::ControlStateStore::new(
+            control.consensus_node(),
+            control.runtime_handle(),
+            contracts::CONTROL_NS_ZONE_REGISTRY,
+        );
+        let mut record = serde_json::json!({
+            "deletion_epoch": epoch, "deleted_at_ms": epoch, "initiated_by_node": 1,
+        });
+        if let Some(id) = id {
+            record["operation_id"] = id.into();
+        }
+        store
+            .put(
+                &format!("deleted/{zone}"),
+                &serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+    };
     let expected = {
         let (backend, _) = open_backend(dir.path());
         let control = backend.zm.get_zone(contracts::CONTROL_ZONE_ID).unwrap();
@@ -358,10 +378,12 @@ fn deletion_recovery_uses_the_published_decision_across_cold_reopen() {
                 },
             );
         }
+        write_old_decision(&backend, Some(operation), 111);
         let decision = backend
             .deletion_authority()
             .unwrap()
-            .publish_deletion(zone, Some(operation), None)
+            .deletion_for_operation(zone, operation, None)
+            .unwrap()
             .unwrap();
         let receipt = deprovision_receipt(operation, zone, &decision);
         backend.zm.shutdown();
@@ -430,7 +452,8 @@ fn deletion_recovery_uses_the_published_decision_across_cold_reopen() {
     // An existing untagged epoch still protects this name, but cannot prove
     // which operation committed. The completed original receipt survives it.
     let registry = backend.deletion_authority().unwrap();
-    let legacy = registry.mark_deleted(zone).unwrap();
+    let legacy = 112;
+    write_old_decision(&backend, None, legacy);
     assert_eq!(registry.deletion_epoch_checked(zone).unwrap(), Some(legacy));
     assert!(registry
         .deletion_for_operation(zone, operation, None)
