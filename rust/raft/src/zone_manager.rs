@@ -1138,10 +1138,15 @@ impl ZoneManager {
         self.registry.seeds()
     }
 
+    /// Open an existing Raft group or create one with its ordinary initial format.
+    pub fn get_or_create_zone(&self, zone_id: &str) -> Result<Arc<ZoneHandle>> {
+        self.create_zone(zone_id)
+    }
+
     /// Found a named federation data zone or reopen its existing group. A fresh
     /// authenticated founder publishes its own physical mount identity. Reserved
     /// groups and plaintext deployments retain their ordinary Raft format.
-    pub fn get_or_create_zone(&self, zone_id: &str) -> Result<Arc<ZoneHandle>> {
+    pub fn found_federation_zone(&self, zone_id: &str) -> Result<Arc<ZoneHandle>> {
         let origin = if contracts::RESERVED_ZONE_IDS.contains(&zone_id) {
             crate::raft::NewZone::Plain
         } else {
@@ -1411,7 +1416,7 @@ impl ZoneManager {
                 deprovisioned.insert(zone_id.clone());
                 continue;
             }
-            self.get_or_create_zone(zone_id)?;
+            self.found_federation_zone(zone_id)?;
         }
         let mut pending = BTreeMap::new();
         for (path, decl) in mounts {
@@ -2448,11 +2453,11 @@ impl ZoneManager {
         .map_err(|e| RaftError::InvalidState(format!("mount_subtree_async task panicked: {e}")))?
     }
 
-    /// Found or reopen a federation data zone from an async caller.
+    /// Async wrapper for [`Self::create_zone`].
     pub async fn create_zone_async(self: &Arc<Self>, zone_id: &str) -> Result<Arc<ZoneHandle>> {
         let this = Arc::clone(self);
         let zone_id = zone_id.to_string();
-        tokio::task::spawn_blocking(move || this.get_or_create_zone(&zone_id))
+        tokio::task::spawn_blocking(move || this.create_zone(&zone_id))
             .await
             .map_err(|e| RaftError::InvalidState(format!("create_zone_async task panicked: {e}")))?
     }
@@ -2791,13 +2796,13 @@ mod tests {
         let (directory, secured, _, _) = renewal_fixture();
         assert_eq!(target(secured.create_zone("existing").unwrap()), None);
         assert_eq!(
-            target(secured.get_or_create_zone("existing").unwrap()),
+            target(secured.found_federation_zone("existing").unwrap()),
             None
         );
         for zone in contracts::RESERVED_ZONE_IDS {
-            assert_eq!(target(secured.get_or_create_zone(zone).unwrap()), None);
+            assert_eq!(target(secured.found_federation_zone(zone).unwrap()), None);
         }
-        let original = target(secured.get_or_create_zone("documents").unwrap())
+        let original = target(secured.found_federation_zone("documents").unwrap())
             .expect("fresh federation data zone has a physical target");
         secured.shutdown();
         drop(secured);
@@ -2817,14 +2822,17 @@ mod tests {
         };
         let reopened = open(None);
         assert_eq!(
-            target(reopened.get_or_create_zone("existing").unwrap()),
+            target(reopened.found_federation_zone("existing").unwrap()),
             None
         );
         assert_eq!(
-            target(reopened.get_or_create_zone("documents").unwrap()),
+            target(reopened.found_federation_zone("documents").unwrap()),
             Some(original)
         );
-        assert_eq!(target(reopened.get_or_create_zone("plain").unwrap()), None);
+        assert_eq!(
+            target(reopened.found_federation_zone("plain").unwrap()),
+            None
+        );
         reopened.shutdown();
         drop(reopened);
 
@@ -2835,9 +2843,12 @@ mod tests {
             ca_key_path: None,
             join_token_hash: None,
         }));
-        assert_eq!(target(restored.get_or_create_zone("plain").unwrap()), None);
         assert_eq!(
-            target(restored.get_or_create_zone("documents").unwrap()),
+            target(restored.found_federation_zone("plain").unwrap()),
+            None
+        );
+        assert_eq!(
+            target(restored.found_federation_zone("documents").unwrap()),
             Some(original)
         );
         restored.shutdown();
