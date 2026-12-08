@@ -127,9 +127,10 @@ jobs:
           operator_binary="nexus-agent-enroll"
           if [ "$RUNNER_OS" = "Windows" ]; then operator_binary="$operator_binary.exe"; fi
           cp "$BIN_DIR/$operator_binary" "dist/${{ matrix.package_dir }}/$operator_binary"
-          if [ -f README.md ]; then
-            cp README.md "dist/${{ matrix.package_dir }}/README.md"
-          fi
+          git archive --format=tar HEAD -- README.md docs/operator-agent-enrollment.md \
+            proto scripts/cluster/README.md 'scripts/cluster/start-*.sh' \
+            scripts/cluster/publish-node-record.py scripts/cluster/test_node_record.py \
+            | tar -xf - -C "dist/${{ matrix.package_dir }}"
           if [[ "${{ runner.os }}" != "Windows" ]]; then
             chmod +x "dist/${{ matrix.package_dir }}/${{ matrix.bin }}"
             chmod +x "dist/${{ matrix.package_dir }}/$operator_binary"
@@ -150,6 +151,28 @@ jobs:
             -Path "dist/${{ matrix.package_dir }}" `
             -DestinationPath "dist/${{ matrix.archive_name }}" `
             -Force
+
+      - name: Verify the extracted owner entrypoints and service schemas
+        shell: bash
+        run: |
+          set -euo pipefail
+          extracted="$(mktemp -d)"
+          archive="dist/${{ matrix.archive_name }}"
+          python=python3
+          if [[ "$archive" == *.zip ]]; then
+            python=python
+            "$python" -m zipfile -e "$archive" "$extracted"
+          else
+            tar -xzf "$archive" -C "$extracted"
+          fi
+          cd "$extracted/${{ matrix.package_dir }}"
+          export NEXUSD_BIN="$PWD/${{ matrix.bin }}"
+          export NEXUS_DATA_DIR="$PWD/temp/data" NEXUS_IDENTITY_DIR="$PWD/temp/identity"
+          export NEXUS_ADVERTISE_ADDR=127.0.0.1:2126 NEXUS_RECORD_PYTHON="$python"
+          NEXUS_CLUSTER_INIT=example bash scripts/cluster/start-founder.sh --publish-node-record --help
+          NEXUS_PEERS=127.0.0.1:2128 bash scripts/cluster/start-joiner.sh --publish-node-record --help
+          protoc -I proto --include_imports --descriptor_set_out=services.pb \
+            nexus/grpc/vfs/vfs.proto nexus/grpc/vfs/zone_runtime.proto nexus/raft/transport.proto
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
