@@ -419,3 +419,6 @@ mod parent_mount;
 
 #[path = "file_member_upgrade/mount_publication.rs"]
 mod mount_publication;
+
+#[path = "file_member_upgrade/kernel_mount_withdrawal.rs"]
+mod kernel_mount_withdrawal;

@@ -6,6 +6,7 @@
 
 mod journaled_mount;
 mod mount_transfer;
+mod mount_withdrawal;
 
 use super::proto::nexus::raft::{
     node_enrollment_service_server::{NodeEnrollmentService, NodeEnrollmentServiceServer},
@@ -853,6 +854,29 @@ impl ZoneTransportServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for ZoneTransportServiceImpl {
+    async fn withdraw_mount(
+        &self,
+        request: Request<super::proto::MountWithdrawalCall>,
+    ) -> std::result::Result<Response<super::proto::QueuedMountConfirmation>, Status> {
+        let peer = super::node_authority::control_node_id(request.extensions())?;
+        let result =
+            mount_withdrawal::withdraw_mount(&self.registry, peer, request.into_inner()).await?;
+        Ok(Response::new(super::proto::QueuedMountConfirmation {
+            confirmed: result,
+        }))
+    }
+
+    async fn get_mount_withdrawal(
+        &self,
+        request: Request<super::proto::MountWithdrawalCall>,
+    ) -> std::result::Result<Response<super::proto::MountWithdrawalSelection>, Status> {
+        let peer = super::node_authority::control_node_id(request.extensions())?;
+        let result =
+            mount_withdrawal::get_mount_withdrawal(&self.registry, peer, request.into_inner())
+                .await?;
+        Ok(Response::new(result))
+    }
+
     async fn advance_journaled_mount(
         &self,
         request: Request<super::proto::JournaledMountRequest>,
@@ -3416,6 +3440,26 @@ impl WitnessServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for WitnessServiceImpl {
+    async fn withdraw_mount(
+        &self,
+        request: Request<super::proto::MountWithdrawalCall>,
+    ) -> std::result::Result<Response<super::proto::QueuedMountConfirmation>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        Err(Status::failed_precondition(
+            "mount transfers require a full member",
+        ))
+    }
+
+    async fn get_mount_withdrawal(
+        &self,
+        request: Request<super::proto::MountWithdrawalCall>,
+    ) -> std::result::Result<Response<super::proto::MountWithdrawalSelection>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        Err(Status::failed_precondition(
+            "mount transfers require a full member",
+        ))
+    }
+
     async fn advance_journaled_mount(
         &self,
         request: Request<super::proto::JournaledMountRequest>,

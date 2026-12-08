@@ -97,25 +97,15 @@ async fn settle_releases(
             break;
         }
         let registry = zones.upgrade().ok_or(RaftError::ChannelClosed)?;
-        let name = zone.clone();
-        let target = tokio::task::spawn_blocking(move || registry.try_get_node(&name))
+        match parent
+            .settle_withdrawal_target(&registry, id, &zone, None, None)
             .await
-            .map_err(|e| RaftError::Storage(e.to_string()))?;
-        match target {
-            Ok(Some(node)) => {
-                let group = ZoneHandle::new(node, parent.runtime_handle(), zone);
-                match parent.settle_next_mount(id, &group).await {
-                    Ok(Some(out)) if out.status.settled_transfer() => result = Pass::Advanced,
-                    Err(error) => {
-                        tracing::debug!(parent = parent.zone_id(), target = group.zone_id(), %error, "target mount receipt pending")
-                    }
-                    _ => {}
-                }
-            }
-            Ok(None) => {}
+        {
+            Ok(Some(out)) if out.status.settled_transfer() => result = Pass::Advanced,
             Err(error) => {
-                tracing::debug!(parent = parent.zone_id(), %zone, %error, "mount target unavailable")
+                tracing::debug!(parent = parent.zone_id(), target = %zone, %error, "target mount receipt pending");
             }
+            _ => {}
         }
     }
     Ok(result)

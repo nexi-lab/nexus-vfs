@@ -187,6 +187,15 @@ fn register_cache_invalidator(
             return;
         }
         let zone_key = match entry.command {
+            Command::ParentMount(_) => {
+                let CommandResult::ParentMount(outcome) = entry.result else {
+                    return;
+                };
+                let Some((key, _)) = outcome.applied_row() else {
+                    return;
+                };
+                key
+            }
             Command::FileVersion(operation) => match operation.metadata_key() {
                 Some(key) => key,
                 None => return,

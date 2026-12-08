@@ -2654,9 +2654,8 @@ fn install_mount_apply_cb_impl(
     parent_zone_id: &str,
     consensus: &crate::raft::ZoneConsensus<crate::raft::FullStateMachine>,
 ) {
-    let vfs_router = Arc::clone(vfs_router);
-    let lock_manager = Arc::clone(lock_manager);
-    let registry = Arc::clone(registry);
+    let vfs_router = Arc::downgrade(vfs_router);
+    let lock_manager = Arc::downgrade(lock_manager);
     let install_runtime = runtime.clone();
     let runtime = runtime.clone();
     let cross_zone_mounts = Arc::clone(cross_zone_mounts);
@@ -2672,6 +2671,7 @@ fn install_mount_apply_cb_impl(
         return;
     }
     let declarations = Arc::downgrade(&resident);
+    let registry = Arc::downgrade(registry);
     let cb = Arc::new(move |update: MountUpdate| {
         let Some(resident) = declarations.upgrade() else {
             return;
@@ -2686,8 +2686,16 @@ fn install_mount_apply_cb_impl(
         if !resident.image.update(key, target.as_ref()) {
             return;
         }
+        let Some(vfs_router) = vfs_router.upgrade() else {
+            return;
+        };
         match target {
             Some(decl) => {
+                let (Some(registry), Some(lock_manager)) =
+                    (registry.upgrade(), lock_manager.upgrade())
+                else {
+                    return;
+                };
                 if let Err(e) = wire_mount_core(
                     &vfs_router,
                     &lock_manager,

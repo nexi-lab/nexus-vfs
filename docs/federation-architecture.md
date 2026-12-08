@@ -207,6 +207,10 @@ Existing mount reconciliation and populated-volume migration remain under design
 
 An ingress that hosts both zone groups can accept the request as a learner. Routing through a remote parent voter requires Node mTLS, a shared control journal, and sufficiently current readers on the parent members. A learner may need to catch up before its confirmed read can return the outcome.
 
+For a kernel unlink of a managed mount, the ingress checks the caller's write permission and selects the physical parent, path and generation through a quorum read. When the ingress is a learner, the elected parent obtains that selection from the live call over Node mTLS. The call ID exists only in memory. Once the parent accepts the release, its Raft queue survives a client disconnect or restart. The target commits its decision and the parent records the matching receipt. The ingress reports success after applying settlement for the selected generation. A later mount at the same path keeps its own grant.
+
+If the parent leader does not host the target, a parent member that also hosts the target can confirm the queued transfer. Recovery rediscovers that member from the current parent membership. A target outage can therefore leave the directory visible on the parent while release of the target reference remains pending.
+
 #### Qualifying a native source replacement
 
 Changing the directory behind a connector can leave its entire configuration identical. A peer can finish reading directory A after the mount has selected B and returned to A. The old read may return its captured bytes. Publishing a new shared index row requires the data zone to compare the selection revision captured by that read with the current selection, check the destination and its reservations, and commit the result together. A successful create must survive snapshot transfer and reopen. A previously published row also needs provenance so a later selection can replace its observations while preserving files authored through the VFS.
