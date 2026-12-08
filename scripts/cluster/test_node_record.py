@@ -1,5 +1,4 @@
 """Portable real-filesystem checks; never activate the user's node record."""
-import argparse
 import importlib.util
 import json
 import os
@@ -20,16 +19,45 @@ RECORD = dict(version=1, endpoint='127.0.0.1:2126',
 
 
 class Publication(unittest.TestCase):
+    def test_discovery_uses_the_receiver_home(self):
+        first, second = (Path.cwd() / name for name in ('home', 'profile'))
+        with patch.dict(os.environ, {'HOME': str(first), 'USERPROFILE': str(second)}, clear=True):
+            self.assertEqual(publisher.discovery_path(), first / '.nexus/run/node.json')
+            del os.environ['HOME']
+            self.assertEqual(publisher.discovery_path(), second / '.nexus/run/node.json')
+            for invalid in ('', 'relative'):
+                os.environ['HOME'] = invalid
+                with self.assertRaises(ValueError):
+                    publisher.discovery_path()
+
     def test_owner_endpoint_is_a_canonical_loopback_socket(self):
         for value, expected in [('127.0.0.1:2126', '127.0.0.1:2126'),
                                 ('127.0.0.2:0042', '127.0.0.2:42'),
                                 ('[0:0:0:0:0:0:0:1]:65535', '[::1]:65535')]:
-            self.assertEqual(publisher.loopback_endpoint(value), expected)
+            self.assertEqual(publisher.dial_endpoint(value, local_node=True), expected)
         for value in ['127.0.0.1:0', '[::1]:65536', '::1:2126', 'localhost:2126',
                       '192.0.2.7:2126', '0.0.0.0:2126', '[::]:2126', 'https://127.0.0.1:2126',
                       '[::1%lo]:2126', '127.0.0.1:+80', '127.0.0.1:42/path']:
-            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
-                publisher.loopback_endpoint(value)
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                publisher.dial_endpoint(value, local_node=True)
+
+    def test_client_endpoint_can_identify_a_remote_service(self):
+        for value, expected in [('Zone.Example:443', 'zone.example:443'),
+                                ('[2001:db8::1]:2126', '[2001:db8::1]:2126'),
+                                ('192.0.2.10:2126', '192.0.2.10:2126')]:
+            self.assertEqual(publisher.dial_endpoint(value, local_node=False), expected)
+        for value in ['@zone:443', 'https://zone:443', 'zone/path:443', 'zone:443?user',
+                      '[::]:1', '0.0.0.0:2126', '*.example:443', '', 'zone', 'zone:0',
+                      'zone:65536', 'zone:42\n', 'unbracketed::1:23', 'zone%00:443']:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                publisher.dial_endpoint(value, local_node=False)
+
+    def test_client_mount_declarations_are_exact_and_unique(self):
+        self.assertEqual(publisher.expected_stat_zones('shared', ['/agents=root']),
+                         {'/agents': 'root', '/conversations': 'shared', '/sessions': 'shared'})
+        for declarations in [['/agents='], ['/other=root'], ['/agents'], ['/agents=root', '/agents=root']]:
+            with self.subTest(declarations=declarations), self.assertRaises(ValueError):
+                publisher.expected_stat_zones('shared', declarations)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows PowerShell module discovery')
     def test_windows_acl_ignores_parent_powershell_module_path(self):
