@@ -23,6 +23,7 @@ use std::sync::Arc;
 fn parent_mount_route(
     kernel: &Kernel,
     mount_point: &str,
+    lookup_zone: &str,
     installing_zone: Option<&str>,
 ) -> Result<Option<crate::vfs_router::RouteResult>, KernelError> {
     let root = contracts::ROOT_ZONE_ID;
@@ -37,7 +38,7 @@ fn parent_mount_route(
             format!("resolve parent of mount {mount_point}: {error}"),
         )
     };
-    let mut route = router.try_route(parent, root).map_err(failed)?;
+    let mut route = router.try_route(parent, lookup_zone).map_err(failed)?;
     if let (Some(parent), Some(ns)) = (&mut route, router.mount_namespace.get()) {
         // The boot filesystem can keep its ordinary files in a local store.
         // Its cross-zone declarations belong to the applied root zone.
@@ -123,7 +124,8 @@ impl DriverLifecycleCoordinator {
         // restart the parent store would replay a stale or missing
         // entry. Walk up to the parent path first so longest-prefix
         // routing skips this mount and finds the actual parent.
-        let route = parent_mount_route(kernel, mount_point, Some(zone_id))?;
+        let route =
+            parent_mount_route(kernel, mount_point, contracts::ROOT_ZONE_ID, Some(zone_id))?;
         if route.is_none() && mount_point != "/" && !kernel.vfs_router_arc().is_empty() {
             // Fail closed (#4343): with EXISTING topology, a non-root
             // mount whose parent cannot be routed has nowhere to persist
@@ -331,36 +333,21 @@ impl DriverLifecycleCoordinator {
         Ok(())
     }
 
-    /// Unmount with full lifecycle: metastore delete + routing remove.
-    ///
-    /// Returns `Ok(true)` when something was actually removed (durable
-    /// row, live route, or both), `Ok(false)` when neither existed.
-    ///
-    /// Fail-closed semantics (#4343): the durable row is the
-    /// authoritative state. When its delete FAILS, the live route is
-    /// NOT removed and the error propagates — otherwise the unmount
-    /// looks successful while the stale row resurrects the mount on the
-    /// next restart/replay. A row WITHOUT a live route is, by contrast,
-    /// a normal shape (post-restart rows exist before any replay wires
-    /// routes back), so unlinking it succeeds row-only with a debug log
-    /// rather than an error.
+    /// Remove the selected mount from its parent namespace. Managed mounts
+    /// return success after the target release has settled. A plain mount
+    /// retires its durable directory entry before its live route.
     pub fn unmount(
         &self,
         kernel: &Kernel,
         mount_point: &str,
+        lookup_zone: &str,
         zone_id: &str,
     ) -> Result<bool, KernelError> {
-        // 1. Delete the DT_MOUNT metadata from the PARENT zone (the one
-        //    that "owns" `mount_point`).  Symmetric with `mount()`:
-        //    federation's apply-cb on the parent zone fires
-        //    `unwire_mount_core` on every peer when this raft-replicated
-        //    DeleteMetadata applies, so cross-node routing cleanup
-        //    propagates the same way it was set up.  Looking up via
-        //    `mount_point` itself routes through the new mount (the one
-        //    being unmounted) and lands in the wrong state machine.
-        //    Walk up to the parent path first so longest-prefix routing
-        //    skips this mount and finds the actual parent.
-        let route = parent_mount_route(kernel, mount_point, None)?;
+        let surface = mount_point.trim_end_matches('/');
+        let mount_point = if surface.is_empty() { "/" } else { surface };
+        // The mounted path resolves into the target. Resolve its parent
+        // in the caller's namespace to find the declaration that owns it.
+        let route = parent_mount_route(kernel, mount_point, lookup_zone, None)?;
         let mut row_existed = false;
         if let Some(parent_route) = route {
             if owns_root_declarations(&parent_route) {
@@ -376,8 +363,30 @@ impl DriverLifecycleCoordinator {
                             .target_zone_id
                             .filter(|zone| zone != contracts::ROOT_ZONE_ID)
                         {
+                            if zone != zone_id {
+                                return Err(KernelError::Federation(format!(
+                                    "mount {mount_point} changed target"
+                                )));
+                            }
                             kernel.retire_mount_copy(mount_point, &zone)?;
                         }
+                    }
+                }
+            }
+            if mount_point != "/" {
+                if let Some(store_id) = parent_route
+                    .metastore
+                    .as_ref()
+                    .and_then(|store| store.coherence_key())
+                {
+                    let key = parent_route.child_key(mount_point);
+                    if kernel
+                        .distributed_coordinator()
+                        .release_mount(&parent_route.zone_id, store_id, &key, zone_id)
+                        .map_err(KernelError::Federation)?
+                    {
+                        // Applying the parent declaration updates the routing projection.
+                        return Ok(true);
                     }
                 }
             }

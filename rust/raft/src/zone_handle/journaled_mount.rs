@@ -76,25 +76,18 @@ impl ZoneHandle {
             .selection
             .as_ref()
             .ok_or_else(|| RaftError::InvalidState("pending mount has no target".into()))?;
-        let head = self
-            .node
-            .confirmed_read(|sm| sm.pending_mount_transfer(selected.target, &selected.zone))
-            .await?;
-        let settlement = async {
-            if let Some(transfer) = head {
-                let (receipt, links) = resolve(selected.zone.clone(), transfer).await?;
-                if receipt.operation != transfer || links < 0 {
-                    return Err(RaftError::InvalidState(
-                        "invalid target mount observation".into(),
-                    ));
-                }
-                self.node
-                    .commit_parent_mount_in(Operation::SettleObserved { receipt, links }, authority)
-                    .await?;
-            }
-            Ok(())
-        }
-        .await;
+        let settlement = self
+            .settle_mount_with(
+                selected.target,
+                &selected.zone,
+                authority,
+                |transfer, _| async move {
+                    resolve(selected.zone.clone(), transfer)
+                        .await
+                        .map(|(receipt, links)| (receipt, Some(links)))
+                },
+            )
+            .await;
         // Another reconciler can complete the operation while a transfer reply is lost.
         let result = recorded().await?.ok_or_else(missing)?;
         if result.status == Status::Pending {

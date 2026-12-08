@@ -261,6 +261,27 @@ impl RouteResult {
         }
     }
 
+    /// Match the visible mount point even when it exposes a non-root target subtree.
+    pub(crate) fn is_mount_point(&self, visible: &str) -> bool {
+        let canonical = self.mount_point.trim_end_matches('/');
+        let Some(prefix) = canonical.strip_suffix(visible.trim_end_matches('/')) else {
+            return false;
+        };
+        // The canonical key has exactly one component before the visible surface.
+        prefix
+            .strip_prefix('/')
+            .is_some_and(|zone| !zone.contains('/'))
+    }
+
+    /// Zone-local key for an immediate child of the routed directory.
+    pub(crate) fn child_key(&self, visible_child: &str) -> String {
+        let (directory, name) = visible_child
+            .rsplit_once('/')
+            .unwrap_or(("", visible_child));
+        let parent = self.logical_path(if directory.is_empty() { "/" } else { directory });
+        format!("{}/{name}", parent.trim_end_matches('/'))
+    }
+
     /// The filesystem whose native names are exposed by this route.
     pub(crate) fn namespace_backend(&self) -> Option<&dyn ObjectStore> {
         match self.backend_role {
@@ -1341,6 +1362,20 @@ mod tests {
         );
         assert_eq!(canonicalize_mount_path("/", "root"), "/root");
         assert_eq!(canonicalize_mount_path("/a/b/c", "zone-1"), "/zone-1/a/b/c");
+    }
+
+    #[test]
+    fn mount_point_comparison_uses_the_complete_visible_path() {
+        let router = VFSRouter::new();
+        router.add_mount("/", "root", None, false);
+        router.add_mount("/desk/shelf", "root", None, false);
+        let root = router.try_route("/", "root").unwrap().unwrap();
+        assert!(root.is_mount_point("/"));
+        assert!(!root.is_mount_point("/root"));
+        let shelf = router.try_route("/desk/shelf", "root").unwrap().unwrap();
+        assert!(shelf.is_mount_point("/desk/shelf/"));
+        assert!(!shelf.is_mount_point("/shelf"));
+        assert!(!shelf.is_mount_point("/desk/shelf/file"));
     }
 
     #[test]

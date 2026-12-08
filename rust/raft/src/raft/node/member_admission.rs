@@ -71,6 +71,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 MemberReader::ParentMounts,
                 MemberReader::MountReceipts,
                 MemberReader::MountDeclarations,
+                MemberReader::MountWithdrawals,
             ] {
                 if reader.included(configuration.member_readers) {
                     client

@@ -8,6 +8,7 @@
 
 mod journaled_mount;
 mod parent_mount;
+pub(crate) mod withdrawal;
 
 use std::sync::Arc;
 

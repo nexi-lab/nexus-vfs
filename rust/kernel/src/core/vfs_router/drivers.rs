@@ -425,9 +425,7 @@ impl MountNamespace {
                 parent.zone_id
             )));
         }
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let dir = parent.logical_path(if dir.is_empty() { "/" } else { dir });
-        let key = format!("{}/{name}", dir.trim_end_matches('/'));
+        let key = parent.child_key(path);
         Ok(Some(DriverSite {
             image,
             zone: zone.into(),

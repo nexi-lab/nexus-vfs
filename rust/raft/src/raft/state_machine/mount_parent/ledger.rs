@@ -155,7 +155,39 @@ fn require_parent(
     }
 }
 
+/// A pinned view of unsettled work. Scanning it does not hold the state-machine lock.
+pub(crate) struct ReleaseQueue(redb::ReadOnlyTable<&'static [u8], &'static [u8]>);
+
+impl ReleaseQueue {
+    pub(crate) fn targets(self) -> Result<std::collections::BTreeMap<Id, String>> {
+        let mut found = std::collections::BTreeMap::new();
+        let prefix = key("queue/");
+        for item in self.0.range(prefix.as_slice()..).map_err(failed)? {
+            let (k, value) = item.map_err(failed)?;
+            if !k.value().starts_with(&prefix) {
+                break;
+            }
+            let change: Change = bincode::deserialize(value.value())?;
+            if change.effect == Effect::Release {
+                let selected = generation(&self.0, change.generation)?.selection;
+                found.insert(selected.target, selected.zone);
+            }
+        }
+        Ok(found)
+    }
+}
+
 impl FullStateMachine {
+    pub(crate) fn release_queue(&self) -> Result<Option<ReleaseQueue>> {
+        let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
+        let rows = txn
+            .open_table(TableDefinition::new(self.control_state.name()))
+            .map_err(failed)?;
+        Ok(Self::mount_readers_in(&rows)?
+            .withdrawals
+            .then_some(ReleaseQueue(rows)))
+    }
+
     pub(crate) fn mount_generation_at(&self, parent: Id, path: &str) -> Result<Option<u64>> {
         let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
         let rows = txn
@@ -163,6 +195,51 @@ impl FullStateMachine {
             .map_err(failed)?;
         require_parent(&rows, parent)?;
         read(&rows, &slot_key(path))
+    }
+
+    pub(crate) fn select_withdrawal(
+        &self,
+        zone: &str,
+        path: &str,
+        expected_target: Option<&str>,
+    ) -> Result<Option<MountWithdrawal>> {
+        let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
+        let rows = txn
+            .open_table(TableDefinition::new(self.control_state.name()))
+            .map_err(failed)?;
+        let Some(owner) = read::<Parent>(&rows, &identity_key())? else {
+            return Ok(None);
+        };
+        let changed =
+            || crate::raft::RaftError::InvalidState(format!("mount {zone}:{path} changed"));
+        if owner.zone != zone {
+            return Err(changed());
+        }
+        let id = read(&rows, &slot_key(path))?.ok_or_else(changed)?;
+        let fact = generation(&rows, id)?;
+        if fact.path != path
+            || fact.grant != Some(Decision::Accepted)
+            || fact.release == Release::Accepted
+            || expected_target.is_some_and(|name| name != fact.selection.zone)
+        {
+            return Err(changed());
+        }
+        Ok(Some(MountWithdrawal {
+            parent: owner.id,
+            generation: id,
+            target: fact.selection,
+            pending: fact.release == Release::Pending,
+            enabled: Self::mount_readers_in(&rows)?.withdrawals,
+        }))
+    }
+
+    pub(crate) fn mount_release_settled(&self, parent: Id, id: u64) -> Result<bool> {
+        let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
+        let rows = txn
+            .open_table(TableDefinition::new(self.control_state.name()))
+            .map_err(failed)?;
+        require_parent(&rows, parent)?;
+        Ok(generation(&rows, id)?.release == Release::Accepted)
     }
 
     pub(crate) fn declared_mount_status(
@@ -353,6 +430,31 @@ impl FullStateMachine {
                 drop(rows);
                 self.require_mount_declarations(txn)?;
                 Ok(outcome)
+            }
+            Operation::Withdraw {
+                parent,
+                path,
+                generation,
+            } => {
+                let Some(owner) = existing.filter(|owner| owner.id == *parent) else {
+                    return Ok(Outcome::new(Status::WrongParent));
+                };
+                if !Self::mount_readers_in(&rows)?.withdrawals {
+                    return Ok(Outcome::new(Status::Invalid));
+                }
+                let intent = Intent::UnmountAt {
+                    path: path.clone(),
+                    generation: Some(*generation),
+                };
+                self.accept_mount(txn, &mut rows, &owner, index, None, &intent)
+            }
+            Operation::EnableWithdrawals { parent } => {
+                if existing.is_none_or(|owner| owner.id != *parent) {
+                    return Ok(Outcome::new(Status::WrongParent));
+                }
+                drop(rows);
+                self.require_mount_withdrawals(txn)?;
+                Ok(Outcome::new(Status::Founded))
             }
             Operation::EnableReceipts { parent } => {
                 if existing.is_none_or(|owner| owner.id != *parent) {

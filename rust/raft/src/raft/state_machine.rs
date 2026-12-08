@@ -1211,6 +1211,8 @@ pub struct FullStateMachine {
     control_state: RedbTree,
     #[cfg(all(feature = "grpc", has_protos))]
     mount_parent_active: std::sync::atomic::AtomicBool,
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) mount_withdrawal_wakeup: Arc<tokio::sync::Notify>,
     file_versions: RedbTree,
     /// Advisory lock SSOT — shared with the kernel's `LockManager`.
     advisory: Arc<Mutex<LockState>>,
@@ -1333,6 +1335,8 @@ impl FullStateMachine {
             metadata,
             stream_entries,
             #[cfg(all(feature = "grpc", has_protos))]
+            mount_withdrawal_wakeup: Default::default(),
+            #[cfg(all(feature = "grpc", has_protos))]
             mount_parent_active: std::sync::atomic::AtomicBool::new(
                 control_state.get(&mount_parent::identity_key())?.is_some(),
             ),
@@ -1427,6 +1431,12 @@ impl FullStateMachine {
             if let Some(sink) = sink {
                 mount_projection::publish_row(&sink, command, result);
             }
+        }
+        #[cfg(all(feature = "grpc", has_protos))]
+        if matches!(command, Command::ParentMount(op) if matches!(**op, mount_parent::Operation::Withdraw { .. }))
+            && matches!(result, CommandResult::ParentMount(out) if out.status == mount_parent::Status::Pending)
+        {
+            self.mount_withdrawal_wakeup.notify_one();
         }
         // Snapshot the observer vec under the read lock, release before
         // invoking — observers must never reacquire this lock (a future
@@ -2162,7 +2172,7 @@ impl FullStateMachine {
             #[cfg(all(feature = "grpc", has_protos))]
             Command::ParentMount(op) => {
                 let outcome = self.apply_parent_mount(txn, index, op)?;
-                if let Some((path, _)) = &outcome.row {
+                if let Some((path, _)) = outcome.applied_row() {
                     self.refresh_tracked_version(txn, path)?;
                 }
                 Ok(CommandResult::ParentMount(outcome))
@@ -3350,6 +3360,8 @@ impl FullStateMachine {
         // Update in-memory state only after both writes succeed.
         self.last_applied
             .store(snapshot.last_applied, Ordering::Release);
+        #[cfg(all(feature = "grpc", has_protos))]
+        self.mount_withdrawal_wakeup.notify_one();
 
         Ok(())
     }

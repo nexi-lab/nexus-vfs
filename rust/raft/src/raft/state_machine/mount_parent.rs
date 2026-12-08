@@ -69,6 +69,14 @@ pub enum Operation {
         path: String,
         selection: Selection,
     },
+    EnableWithdrawals {
+        parent: Id,
+    },
+    Withdraw {
+        parent: Id,
+        path: String,
+        generation: u64,
+    },
 }
 
 #[cfg(feature = "consensus")]
@@ -76,6 +84,9 @@ impl Operation {
     pub(crate) fn reader(&self) -> crate::raft::MemberReader {
         use crate::raft::MemberReader;
         match self {
+            Self::EnableWithdrawals { .. } | Self::Withdraw { .. } => {
+                MemberReader::MountWithdrawals
+            }
             Self::EnableDeclarations { .. } | Self::Declare { .. } => {
                 MemberReader::MountDeclarations
             }
@@ -92,9 +103,21 @@ impl Operation {
     pub(crate) fn activates_reader(&self) -> bool {
         matches!(
             self,
-            Self::Found(_) | Self::EnableReceipts { .. } | Self::EnableDeclarations { .. }
+            Self::Found(_)
+                | Self::EnableReceipts { .. }
+                | Self::EnableDeclarations { .. }
+                | Self::EnableWithdrawals { .. }
         )
     }
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) struct MountWithdrawal {
+    pub parent: Id,
+    pub generation: u64,
+    pub target: Selection,
+    pub pending: bool,
+    pub enabled: bool,
 }
 
 #[cfg(all(feature = "grpc", has_protos))]
@@ -130,6 +153,7 @@ impl super::FullStateMachine {
 pub(super) struct ReaderFeatures {
     pub receipts: bool,
     pub declarations: bool,
+    pub withdrawals: bool,
 }
 
 #[cfg(all(feature = "grpc", has_protos))]
@@ -154,16 +178,32 @@ pub enum Status {
     UnmatchedReceipt,
 }
 
+#[cfg(all(feature = "grpc", has_protos))]
+impl Status {
+    pub(crate) fn settled_transfer(self) -> bool {
+        matches!(
+            self,
+            Self::Mounted | Self::Unmounted | Self::TargetRefused(_)
+        )
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Outcome {
     pub status: Status,
     pub generation: Option<u64>,
-    // Only a command that actually changed a directory entry notifies the mount projection.
-    pub(super) row: Option<(String, Vec<u8>)>,
+    row: Option<(String, Vec<u8>)>,
 }
 
-#[cfg(all(feature = "grpc", has_protos))]
 impl Outcome {
+    #[cfg(feature = "grpc")]
+    pub(crate) fn applied_row(&self) -> Option<(&str, &[u8])> {
+        self.row
+            .as_ref()
+            .map(|(key, bytes)| (key.as_str(), bytes.as_slice()))
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
     fn new(status: Status) -> Self {
         Self {
             status,
