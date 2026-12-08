@@ -106,6 +106,16 @@ and actual replies. The service owns its mount routing and permissions.
 After inspecting the receipt, run the same command with `--publish`.
 Repeating the same publication is idempotent.
 
+To verify offline delivery on a fresh deployment, issue a distinct Agent to
+each of two clients. Start the first client and send a unique marker while
+the second is closed. Start the second, read the marker, acknowledge its
+frame and record the exclusive end offset. Close the first client and send
+a reply from the second. In a disposable deployment, stop both clients and
+restart the service on its original data and identity directories. Publish
+the first Agent's configuration in a fresh home and verify the reply there.
+For each ACK, read the conversation's `readers/<actor>` record from the
+service and check that `read_offset` reached the recorded end.
+
 The publisher and the receiver select `HOME`, or `USERPROFILE` when `HOME`
 is unset. Use an absolute home directory. The record is `.nexus/run/node.json`
 under that directory, outside
