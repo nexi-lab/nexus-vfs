@@ -559,6 +559,7 @@ async fn a_disk_writer_cannot_hold_the_admission_reply_on_the_runtime() {
         let install = ready.as_mut().poll(&mut context);
         assert!(install.is_pending());
         drop(ready);
+        assert!(driver.has_ready());
         let mut campaign = Box::pin(node.campaign());
         assert!(campaign.as_mut().poll(&mut context).is_pending());
         driver.process_messages();
