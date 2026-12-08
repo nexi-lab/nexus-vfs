@@ -981,6 +981,7 @@ fn pending_takeover_allowed(rec: &JournalRecord, now_ms: i64) -> bool {
 mod tests {
     use super::*;
 
+    mod deprovision;
     mod mount_recovery;
     mod upgrade;
 
@@ -1054,10 +1055,11 @@ mod tests {
                 Consistency::Sc,
             )
             .unwrap();
-        assert_eq!(
-            deprovision("short-count").unwrap().outcome,
-            OUTCOME_DEPROVISIONED
-        );
+        assert!(matches!(
+            deprovision("short-count"),
+            Err(ZoneRuntimeError::RecoveryRequired(_))
+        ));
+        assert!(backend.journal.lookup("short-count").unwrap().is_none());
     }
 
     #[test]
