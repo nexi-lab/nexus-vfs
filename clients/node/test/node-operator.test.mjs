@@ -1,21 +1,26 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import test from 'node:test'
 import grpc from '@grpc/grpc-js'
 import protoLoader from '@grpc/proto-loader'
 import protobuf from 'protobufjs'
 import { NexusNodeOperatorClient, NexusZoneApiClient, NexusRpcError, NexusOperatorOutcomeUnknown } from '../dist/index.js'
-import { CORE_METADATA_PROTO, RAFT_COMMANDS_PROTO, RAFT_TRANSPORT_PROTO } from '../dist/generated/proto.js'
+import { CORE_METADATA_PROTO, RAFT_COMMANDS_PROTO, RAFT_TRANSPORT_PROTO, VFS_PROTO } from '../dist/generated/proto.js'
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/renewal-tls.json', import.meta.url), 'utf8'))
 const tls = name => ({ ca: Buffer.from(fixture.ca), cert: Buffer.from(fixture[name].cert), key: Buffer.from(fixture[name].key) })
-async function serve(t, handlers) {
+async function serve(t, handlers, service = 'nexus.raft.ZoneApiService') {
   const root = new protobuf.Root()
-  for (const source of [CORE_METADATA_PROTO,RAFT_COMMANDS_PROTO,RAFT_TRANSPORT_PROTO]) protobuf.parse(source,root,{ keepCase:true })
+  for (const source of [CORE_METADATA_PROTO,RAFT_COMMANDS_PROTO,RAFT_TRANSPORT_PROTO,VFS_PROTO]) protobuf.parse(source,root,{ keepCase:true })
   root.resolveAll()
   const definitions = protoLoader.fromJSON(root.toJSON(), { keepCase:true,longs:String,defaults:true })
   const server = new grpc.Server()
-  server.addService(definitions['nexus.raft.ZoneApiService'], handlers)
+  server.addService(definitions[service], handlers)
   const material = tls('server')
   const port = await new Promise((resolve,reject) => server.bindAsync('127.0.0.1:0',
     grpc.ServerCredentials.createSsl(material.ca,[{ private_key:material.key,cert_chain:material.cert }],true),
@@ -23,6 +28,65 @@ async function serve(t, handlers) {
   t.after(() => server.forceShutdown())
   return `127.0.0.1:${port}`
 }
+
+test('the operator CLI preserves runtime observations when another registry cannot answer', async t => {
+  const calls = []
+  const zone = 'test-zone'
+  const instance = (agent_id, presence) => ({
+    agent_id, presence, instance: { registry_id: 'one' }, update: { session_id: 'private-session' },
+  })
+  const inventory = {
+    version: 1, scope: { complete: true, registry_id: 'one', owner_id: null, zone_id: zone },
+    instances: [instance('b', 'unknown'), instance('b', 'online'), instance('a', 'unknown'), instance('b', 'unknown')],
+  }
+  async function registry(result) {
+    return serve(t, { Call(call, reply) {
+      calls.push([call.request.method, JSON.parse(call.request.payload.toString()), call.request.auth_token])
+      if (!result) return reply({ code: grpc.status.PERMISSION_DENIED, details: 'private denial detail' })
+      reply(null, { payload: Buffer.from(JSON.stringify({ result })) })
+    } }, 'nexus.grpc.vfs.NexusVFSService')
+  }
+  const source = await registry(inventory)
+  const empty = await registry({ ...inventory, scope: { ...inventory.scope, registry_id: 'two' }, instances: [] })
+  const refused = await registry(null)
+  const scoped = await registry({ ...inventory, scope: { ...inventory.scope, owner_id: 'only-one-owner' } })
+  const foreignRow = await registry({ ...inventory, scope: { ...inventory.scope, registry_id: 'other-registry' } })
+  const dir = mkdtempSync(join(tmpdir(), 'node-runtime-presence-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const config = join(dir, 'operator.json')
+  const paths = {}
+  for (const [name, bytes] of Object.entries(tls('minter'))) {
+    paths[name] = join(dir, name + '.pem')
+    writeFileSync(paths[name], bytes, { mode: 0o600 })
+  }
+  writeFileSync(config, JSON.stringify({ endpoint: source, tls: paths }), { mode: 0o600 })
+  const cli = fileURLToPath(new URL('../bin/nexus-node-operator.mjs', import.meta.url))
+  const run = (...peers) => promisify(execFile)(process.execPath, [cli, 'list-runtime-presence', config, zone, ...peers])
+  const single = JSON.parse((await run()).stdout)
+  assert.equal(single.zone, zone)
+  assert.equal(single.nodes.length, 1)
+  const observed = single.nodes[0]
+  assert.equal(observed.endpoint, source)
+  assert.equal(observed.registryId, 'one')
+  assert.ok(Number.isFinite(Date.parse(observed.observedAt)))
+  assert.deepEqual(observed.agents, [{ agent: 'a', presence: 'unknown' }, { agent: 'b', presence: 'online' }])
+  assert.equal(calls.length, 1)
+  await assert.rejects(run(empty, refused, scoped, foreignRow, source), error => {
+    assert.equal(error.code, 1)
+    assert.doesNotMatch(error.stdout, /private-session|private denial detail/)
+    const { nodes } = JSON.parse(error.stdout)
+    assert.deepEqual(nodes.map(node => node.endpoint), [source, empty, refused, scoped, foreignRow])
+    assert.deepEqual(nodes[0].agents, observed.agents)
+    assert.deepEqual(nodes[1].agents, [])
+    assert.equal(nodes[1].registryId, 'two')
+    for (const node of nodes.slice(2)) {
+      assert.ok(node.error)
+      assert.equal(node.agents, undefined)
+    }
+    return true
+  })
+  assert.deepEqual(calls, Array(6).fill(['agent_runtime_list_v1', { zone_id: zone }, '']))
+})
 
 // Real mTLS transport/proto fixtures; native Node authorization is a separate
 // daemon acceptance gate, never established by this scripted server.
