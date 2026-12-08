@@ -263,8 +263,14 @@ impl RouteResult {
 
     /// Match the visible mount point even when it exposes a non-root target subtree.
     pub(crate) fn is_mount_point(&self, visible: &str) -> bool {
-        let (_, path) = split_mount_key(&self.mount_point);
-        path.trim_end_matches('/') == visible.trim_end_matches('/')
+        let canonical = self.mount_point.trim_end_matches('/');
+        let Some(prefix) = canonical.strip_suffix(visible.trim_end_matches('/')) else {
+            return false;
+        };
+        // The canonical key has exactly one component before the visible surface.
+        prefix
+            .strip_prefix('/')
+            .is_some_and(|zone| !zone.contains('/'))
     }
 
     /// Zone-local key for an immediate child of the routed directory.
@@ -1211,15 +1217,10 @@ pub fn canonicalize_mount_path(path: &str, zone_id: &str) -> String {
 /// - `"/root/workspace/file.txt"` → `("root", "/workspace/file.txt")`
 /// - `"/zone-beta"` → `("zone-beta", "/")`
 pub fn extract_zone_from_canonical(canonical: &str) -> (String, String) {
-    let (zone, path) = split_mount_key(canonical);
-    (zone.to_owned(), path.to_owned())
-}
-
-fn split_mount_key(canonical: &str) -> (&str, &str) {
     let trimmed = canonical.trim_start_matches('/');
-    match trimmed.find('/') {
-        Some(end) => trimmed.split_at(end),
-        None => (trimmed, "/"),
+    match trimmed.split_once('/') {
+        Some((zone, rest)) => (zone.to_string(), format!("/{}", rest)),
+        None => (trimmed.to_string(), "/".to_string()),
     }
 }
 
@@ -1361,6 +1362,20 @@ mod tests {
         );
         assert_eq!(canonicalize_mount_path("/", "root"), "/root");
         assert_eq!(canonicalize_mount_path("/a/b/c", "zone-1"), "/zone-1/a/b/c");
+    }
+
+    #[test]
+    fn mount_point_comparison_uses_the_complete_visible_path() {
+        let router = VFSRouter::new();
+        router.add_mount("/", "root", None, false);
+        router.add_mount("/desk/shelf", "root", None, false);
+        let root = router.try_route("/", "root").unwrap().unwrap();
+        assert!(root.is_mount_point("/"));
+        assert!(!root.is_mount_point("/root"));
+        let shelf = router.try_route("/desk/shelf", "root").unwrap().unwrap();
+        assert!(shelf.is_mount_point("/desk/shelf/"));
+        assert!(!shelf.is_mount_point("/shelf"));
+        assert!(!shelf.is_mount_point("/desk/shelf/file"));
     }
 
     #[test]
