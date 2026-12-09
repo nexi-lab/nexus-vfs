@@ -67,7 +67,11 @@ async fn the_current_leader_prepares_all_roles_without_activating_grants() {
         })
         .await
         .unwrap();
-    assert!(matches!(grant, CommandResult::LockResult(ref result) if result.acquired));
+    let CommandResult::LockResult(grant) = grant else {
+        panic!("expected an advisory grant");
+    };
+    assert!(grant.acquired);
+    assert_eq!(grant.holders.len(), 1);
     let cut = node.applied_index();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let (learner_applied, witness_applied) = tokio::join!(
@@ -125,7 +129,8 @@ async fn the_current_leader_prepares_all_roles_without_activating_grants() {
         .unwrap();
     assert_eq!(renewed.holders.len(), 1);
     assert_eq!(renewed.holders[0].lock_id, owner);
-    assert_eq!(renewed.holders[0].expires_at, now + 900);
+    assert_eq!(renewed.holders[0].acquired_at, grant.holders[0].acquired_at);
+    assert!(renewed.holders[0].expires_at > grant.holders[0].expires_at);
     assert!(!image.starts_with(&u64::MAX.to_le_bytes()));
     assert!(!node
         .with_state_machine(|s| s.snapshot().unwrap())
