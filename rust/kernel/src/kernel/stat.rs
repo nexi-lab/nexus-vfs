@@ -308,7 +308,7 @@ impl Kernel {
                 return Ok(None);
             };
             let mut stat = StatResult::from(entry);
-            stat.lock = self.advisory_lock_info(path, zone_id);
+            stat.lock = self.advisory_lock_info(path, zone_id, Some(&route));
             attrs.apply(&mut stat);
             return Ok(Some(stat));
         }
@@ -324,7 +324,7 @@ impl Kernel {
                 .filter(|m| m.is_dir)
             {
                 let mut stat = StatResult::from(entry);
-                stat.lock = self.advisory_lock_info(path, zone_id);
+                stat.lock = self.advisory_lock_info(path, zone_id, Some(&route));
                 FileAttributes::Full(metadata).apply(&mut stat);
                 return Ok(Some(stat));
             }
@@ -345,7 +345,7 @@ impl Kernel {
         if stat.path != path {
             stat.path = path.to_owned();
         }
-        stat.lock = self.advisory_lock_info(path, zone_id);
+        stat.lock = self.advisory_lock_info(path, zone_id, Some(route));
         if stat.entry_type == DT_STREAM {
             let key = super::StreamAddress::from_route(path, zone_id, Some(route)).key();
             if let Some(tail) = self.stream_manager.tail(&key) {

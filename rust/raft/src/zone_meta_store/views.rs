@@ -14,6 +14,11 @@ pub(crate) struct ResidentMountDeclarations {
     views: Arc<MountedViews>,
 }
 
+pub(crate) struct MountRouteRead {
+    image: Weak<kernel::vfs_router::MountDeclarations>,
+    view: crate::raft::mount_parent::NamespaceView,
+}
+
 impl ResidentMountDeclarations {
     pub(crate) fn new(
         node: &ZoneConsensus<FullStateMachine>,
@@ -43,6 +48,7 @@ impl ResidentMountDeclarations {
 
     pub(crate) fn confirm_route(
         &self,
+        previous: &mut Option<MountRouteRead>,
         parent: &Self,
         source: &kernel::vfs_router::MountSource<'_>,
         zone: &str,
@@ -54,17 +60,29 @@ impl ResidentMountDeclarations {
             ));
         }
         let confirmed = lib::rt::block_on_via(runtime, async {
-            let slot = parent
-                .views
-                .node
-                .confirmed_read(|sm| {
-                    sm.namespace_view()?
-                        .routed_slot(source.zone, source.path, zone, source.subtree)
-                })
-                .await?;
+            let select = |view: &crate::raft::mount_parent::NamespaceView| {
+                view.routed_slot(source.zone, source.path, zone, source.subtree)
+            };
+            let slot = match previous.take() {
+                Some(read) if std::ptr::eq(read.image.as_ptr(), source.image) => {
+                    select(&read.view)?
+                }
+                Some(_) => {
+                    return Err(super::RaftError::InvalidState(
+                        "mount parent was replaced".into(),
+                    ))
+                }
+                None => {
+                    parent
+                        .views
+                        .node
+                        .confirmed_read(|sm| select(&sm.namespace_view()?))
+                        .await?
+                }
+            };
             self.views
                 .node
-                .confirms_mount_source(source.zone, zone, slot.as_ref())
+                .read_mount_source(source.zone, zone, slot.as_ref(), |sm| sm.namespace_view())
                 .await
         })
         .map_err(|error| match error {
@@ -74,12 +92,16 @@ impl ResidentMountDeclarations {
             super::RaftError::Storage(_) => MetaStoreError::IOError(error.to_string()),
             _ => super::metadata_error(&error, error.to_string(), MetaStoreError::Unavailable),
         })?;
-        if !confirmed {
-            return Err(MetaStoreError::Unavailable(format!(
+        let view = confirmed.ok_or_else(|| {
+            MetaStoreError::Unavailable(format!(
                 "target '{zone}' cannot confirm the published mount '{}:{}'",
                 source.zone, source.path
-            )));
-        }
+            ))
+        })?;
+        *previous = Some(MountRouteRead {
+            image: Arc::downgrade(&self.image),
+            view,
+        });
         Ok(())
     }
 }

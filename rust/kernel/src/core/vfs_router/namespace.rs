@@ -37,7 +37,9 @@ pub enum ZoneLookup<'a> {
     Through(MountSource<'a>),
 }
 
-type OpenZone = dyn Fn(&str, ZoneLookup<'_>) -> Result<ZoneImage, MetaStoreError> + Send + Sync;
+type LookupResult = Result<ZoneImage, MetaStoreError>;
+type OpenZone = dyn Fn(&str, ZoneLookup<'_>) -> LookupResult + Send + Sync;
+type RouteReader = dyn FnMut(&str, ZoneLookup<'_>) -> LookupResult;
 
 /// A projection of the applied mount rows of one live zone instance.
 pub struct MountDeclarations {
@@ -145,6 +147,7 @@ impl MountDeclarations {
 pub struct MountNamespace {
     pub(super) host: Arc<DriverHost>,
     pub(super) open_zone: Box<OpenZone>,
+    begin_route: Box<dyn Fn() -> Box<RouteReader> + Send + Sync>,
     pub(super) projection: Arc<super::MountProjection>,
 }
 
@@ -161,10 +164,27 @@ pub(super) enum Resolution {
 
 impl MountNamespace {
     pub fn new(projection: Arc<super::MountProjection>, open_zone: Box<OpenZone>) -> Self {
+        Self::with_route_reader(projection, move |_: &mut (), name, lookup| {
+            open_zone(name, lookup)
+        })
+    }
+
+    /// Each path walk owns its reader until it returns. Individual lookups start fresh.
+    pub fn with_route_reader<S: Default + 'static>(
+        projection: Arc<super::MountProjection>,
+        read: impl Fn(&mut S, &str, ZoneLookup<'_>) -> LookupResult + Send + Sync + 'static,
+    ) -> Self {
+        let read = Arc::new(read);
+        let once = read.clone();
         Self {
             projection,
             host: Default::default(),
-            open_zone,
+            open_zone: Box::new(move |zone, lookup| once(&mut S::default(), zone, lookup)),
+            begin_route: Box::new(move || {
+                let read = read.clone();
+                let mut state = S::default();
+                Box::new(move |zone, lookup| read(&mut state, zone, lookup))
+            }),
         }
     }
 
@@ -224,6 +244,7 @@ impl MountNamespace {
         let mut selection = None;
         let mut components = path.split('/').filter(|c| !c.is_empty());
         let mut redirects = BTreeSet::new();
+        let mut reader = None;
         let first = if allow_open {
             ZoneLookup::Open
         } else {
@@ -274,14 +295,12 @@ impl MountNamespace {
                         path: &key,
                         subtree: &target.subtree,
                     };
-                    current = (self.open_zone)(
-                        &target.zone,
-                        if allow_open {
-                            ZoneLookup::Through(source)
-                        } else {
-                            ZoneLookup::Resident
-                        },
-                    )?;
+                    current = if allow_open {
+                        let read = reader.get_or_insert_with(|| (self.begin_route)());
+                        read(&target.zone, ZoneLookup::Through(source))?
+                    } else {
+                        (self.open_zone)(&target.zone, ZoneLookup::Resident)?
+                    };
                     zone.clone_from(&target.zone);
                     key.clone_from(&target.subtree);
                     selection = Some((surface.to_owned(), target));
@@ -389,11 +408,12 @@ mod tests {
         )]));
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
-        let namespace = MountNamespace::new(
+        let namespace = MountNamespace::with_route_reader(
             Default::default(),
-            Box::new(move |zone, lookup| match (zone, lookup) {
+            move |previous: &mut Option<&'static str>, zone, lookup| match (zone, lookup) {
                 ("root", ZoneLookup::Open) => Ok(ZoneImage::Ready(root.clone())),
                 ("catalog", ZoneLookup::Through(source)) => {
+                    assert!(previous.replace("catalog").is_none());
                     assert!(std::ptr::eq(source.image, root.as_ref()));
                     assert_eq!(
                         (source.zone, source.path, source.subtree),
@@ -404,6 +424,7 @@ mod tests {
                     Ok(ZoneImage::Ready(catalog.clone()))
                 }
                 ("library", ZoneLookup::Through(source)) => {
+                    assert_eq!(previous.take(), Some("catalog"));
                     assert!(std::ptr::eq(source.image, catalog.as_ref()));
                     assert_eq!(
                         (source.zone, source.path, source.subtree),
@@ -414,7 +435,7 @@ mod tests {
                     Err(MetaStoreError::Unavailable("target is catching up".into()))
                 }
                 _ => panic!("unexpected lookup for {zone}"),
-            }),
+            },
         );
         let router = VFSRouter::new();
         assert!(router.mount_namespace.set(Arc::new(namespace)).is_ok());
