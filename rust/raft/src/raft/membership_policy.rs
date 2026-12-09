@@ -19,8 +19,35 @@ pub enum MembershipPolicy {
     FixedLocal,
 }
 
+/// Snapshot formats this recovery may install, after checking the local disk
+/// and the zone's membership policy.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SnapshotReaders {
+    pub(super) replica_control: bool,
+    pub(super) advisory_leases: bool,
+}
+
+impl SnapshotReaders {
+    pub fn admits_replica_control(self) -> bool {
+        self.replica_control
+    }
+    pub fn admits_advisory_leases(self) -> bool {
+        self.advisory_leases
+    }
+}
+
 #[cfg(feature = "consensus")]
 impl MembershipPolicy {
+    pub(crate) fn recovery_readers(self, storage: &RaftStorage) -> Result<SnapshotReaders> {
+        Ok(SnapshotReaders {
+            replica_control: storage.replica_control_reader_required()?,
+            // Fixed-local admission verifies the sole local voter and excludes
+            // remote changes. Managed membership needs a negotiated lease dialect.
+            advisory_leases: self == Self::FixedLocal
+                && storage.advisory_lease_reader_required()?,
+        })
+    }
+
     pub(crate) fn require_managed(self) -> Result<()> {
         if self == Self::FixedLocal {
             return Err(RaftError::Config(

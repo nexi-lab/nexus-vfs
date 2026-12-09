@@ -65,7 +65,7 @@ pub(super) fn recover<S: StateMachine>(
         let records = state.recover_snapshot(
             &image,
             config.membership_policy,
-            storage.replica_control_reader_required()?,
+            config.membership_policy.recovery_readers(storage)?,
         )?;
         if config.is_witness && state.last_applied_index() < base {
             state.apply(base, &Command::Noop)?;
