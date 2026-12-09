@@ -50,8 +50,10 @@ impl StateMachine for Machine {
     }
     fn apply(&mut self, index: u64, c: &Command) -> Result<CommandResult> {
         self.index = index;
-        let Command::SetMetadata { key, value } = c else {
-            return Ok(CommandResult::Success);
+        let (key, value) = match c {
+            Command::Noop => return Ok(CommandResult::Success),
+            Command::SetMetadata { key, value } => (key, value),
+            _ => panic!("unexpected fixture command {c:?}"),
         };
         assert_eq!(key, "/lease-fixture");
         let a: Action = bincode::deserialize(value)?;
@@ -189,25 +191,48 @@ impl Group {
             .await
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Ticket {
+    incarnation: Arc<()>,
     term: u64,
     revision: u64,
     due: u64,
 }
+#[derive(Clone)]
 struct Serving {
+    incarnation: Arc<()>,
     term: u64,
     active_at: u64,
     barrier: u64,
 }
 impl Serving {
+    fn observe(cached: &mut Option<Self>, d: &Driver, now: u64) -> Option<Self> {
+        if let Some(current) = cached.as_ref() {
+            if current.matches(d) {
+                return Some(current.clone());
+            }
+        }
+        *cached = Self::enter(d, now);
+        cached.clone()
+    }
+    fn matches(&self, d: &Driver) -> bool {
+        !d.failed
+            && d.is_leader()
+            && self.term == d.raw_node.raft.term
+            && Arc::ptr_eq(&self.incarnation, &d.incarnation)
+    }
     fn enter(d: &Driver, now: u64) -> Option<Self> {
         let raft = &d.raw_node.raft;
         let log = &raft.raft_log;
-        if !d.is_leader() || log.applied == 0 || log.term(log.applied).ok() != Some(raft.term) {
+        if d.failed
+            || !d.is_leader()
+            || log.applied == 0
+            || log.term(log.applied).ok() != Some(raft.term)
+        {
             return None;
         }
         Some(Self {
+            incarnation: Arc::clone(&d.incarnation),
             term: raft.term,
             active_at: now,
             barrier: log.applied,
@@ -220,16 +245,18 @@ impl Serving {
             applied_at.expect("new grant applied in this term")
         };
         Ticket {
+            incarnation: Arc::clone(&self.incarnation),
             term: self.term,
             revision: g.revision,
             due: start + g.duration,
         }
     }
-    fn expire(d: &mut Driver, t: Ticket, now: u64) -> Option<Reply> {
+    fn expire(d: &mut Driver, t: &Ticket, now: u64) -> Option<Reply> {
         let raft = &d.raw_node.raft;
-        if !d.is_leader()
+        if d.failed
+            || !d.is_leader()
+            || !Arc::ptr_eq(&t.incarnation, &d.incarnation)
             || t.term != raft.term
-            || raft.raft_log.term(raft.raft_log.applied).ok() != Some(t.term)
             || now < t.due
         {
             return None;
@@ -243,7 +270,8 @@ impl Serving {
 async fn lease_term_candidate_delayed_commit_election_and_cold_recovery() {
     let mut set = Group::new();
     set.elect(0).await;
-    let old = Serving::enter(&set.drivers[0], 0).unwrap();
+    let mut observed = None;
+    let old = Serving::observe(&mut observed, &set.drivers[0], 0).unwrap();
     let mut grant = set.submit(0, Action::Acquire(19, 30));
     set.round().await;
     set.at(40);
@@ -258,25 +286,27 @@ async fn lease_term_candidate_delayed_commit_election_and_cold_recovery() {
     let first = g.unwrap();
     let first_ticket = old.ticket(first, applied_at);
     assert_eq!(first_ticket.due, 70);
-    assert!(Serving::expire(&mut set.drivers[0], first_ticket, 40).is_none());
+    assert!(Serving::expire(&mut set.drivers[0], &first_ticket, 40).is_none());
     assert!(matches!(
         set.apply(0, Action::Acquire(22, 30)).await,
         CommandResult::Error(_)
     ));
     set.at(55);
     set.elect(1).await;
-    let new = Serving::enter(&set.drivers[1], 55).unwrap();
+    let new = Serving::observe(&mut observed, &set.drivers[1], 55).unwrap();
     let next_ticket = new.ticket(first, set.state(1).await.1);
     assert_eq!(next_ticket.due, 85);
     set.at(71);
-    assert!(Serving::expire(&mut set.drivers[1], first_ticket, 71).is_none());
-    assert!(Serving::expire(&mut set.drivers[1], next_ticket, 71).is_none());
+    let repeated = Serving::observe(&mut observed, &set.drivers[1], 71).unwrap();
+    assert_eq!(repeated.ticket(first, None).due, 85);
+    assert!(Serving::expire(&mut set.drivers[1], &first_ticket, 71).is_none());
+    assert!(Serving::expire(&mut set.drivers[1], &next_ticket, 71).is_none());
     set.at(85);
     // A renewal has already been appended when the timer fires. The actor's
     // term check is still true; application must compare the grant revision.
     let renewed = set.submit(1, Action::Renew(19, 10));
     set.drivers[1].process_messages();
-    let obsolete = Serving::expire(&mut set.drivers[1], next_ticket, 85).unwrap();
+    let obsolete = Serving::expire(&mut set.drivers[1], &next_ticket, 85).unwrap();
     set.drain().await;
     assert!(matches!(
         renewed.await.unwrap().unwrap(),
@@ -302,15 +332,15 @@ async fn lease_term_candidate_delayed_commit_election_and_cold_recovery() {
     set.ticks = Arc::new(AtomicU64::new(3));
     set.open(false);
     set.elect(2).await;
-    let cold = Serving::enter(&set.drivers[2], 3).unwrap();
+    let cold = Serving::observe(&mut observed, &set.drivers[2], 3).unwrap();
     let (recovered, stamp) = set.state(2).await;
     assert_eq!(recovered, Some(renewed));
     assert!(stamp.is_none());
     let cold_ticket = cold.ticket(recovered.unwrap(), stamp);
     assert_eq!(cold_ticket.due, 13);
-    assert!(Serving::expire(&mut set.drivers[2], cold_ticket, 12).is_none());
+    assert!(Serving::expire(&mut set.drivers[2], &cold_ticket, 12).is_none());
     set.at(13);
-    let mut expired = Serving::expire(&mut set.drivers[2], cold_ticket, 13).unwrap();
+    let mut expired = Serving::expire(&mut set.drivers[2], &cold_ticket, 13).unwrap();
     set.round().await;
     assert!(expired.try_recv().is_err());
     assert_eq!(set.state(2).await.0, Some(renewed));
@@ -347,7 +377,7 @@ async fn prior_term_expiry_settles_at_the_real_current_term_barrier() {
         let grant = grant.unwrap();
         let ticket = old.ticket(grant, at);
         set.at(5);
-        let mut pending = Serving::expire(&mut set.drivers[0], ticket, 5).unwrap();
+        let mut pending = Serving::expire(&mut set.drivers[0], &ticket, 5).unwrap();
         for _ in 0..3 {
             set.route(|m| retained && m.to == 2).await;
         }
@@ -381,7 +411,7 @@ async fn prior_term_expiry_settles_at_the_real_current_term_barrier() {
         }
         assert!(leader_before_barrier);
         let active = Serving::enter(&set.drivers[1], 5).unwrap();
-        assert!(Serving::expire(&mut set.drivers[1], ticket, 5).is_none());
+        assert!(Serving::expire(&mut set.drivers[1], &ticket, 5).is_none());
         let result = pending.try_recv().unwrap();
         if retained {
             assert!(matches!(result, Ok(CommandResult::Success)));
@@ -399,9 +429,9 @@ async fn prior_term_expiry_settles_at_the_real_current_term_barrier() {
         }
         if !retained {
             let inherited = active.ticket(grant, None);
-            assert!(Serving::expire(&mut set.drivers[1], inherited, 9).is_none());
+            assert!(Serving::expire(&mut set.drivers[1], &inherited, 9).is_none());
             set.at(10);
-            let expires = Serving::expire(&mut set.drivers[1], inherited, 10).unwrap();
+            let expires = Serving::expire(&mut set.drivers[1], &inherited, 10).unwrap();
             set.drain().await;
             assert!(matches!(
                 expires.await.unwrap().unwrap(),
