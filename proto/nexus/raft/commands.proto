@@ -72,6 +72,9 @@ message RaftResponse {
     // the same value the leader computed (else `CommandResult::Value` flattens
     // to `Success` on the forwarded path).
     bytes value_result = 5;
+    // The version returned by the applied metadata comparison. The success
+    // field carries its match result. Version zero is a reported value.
+    uint32 cas_version = 6;
   }
 }
 

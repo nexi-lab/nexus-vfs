@@ -389,14 +389,15 @@ fn proto_result_to_command_result(
     let Some(resp) = result else {
         return CommandResult::Success;
     };
-    if !resp.success {
-        return CommandResult::Error(
+    match resp.result {
+        Some(ProtoVariant::CasVersion(current_version)) => CommandResult::CasResult {
+            success: resp.success,
+            current_version,
+        },
+        _ if !resp.success => CommandResult::Error(
             resp.error
                 .unwrap_or_else(|| "raft command refused".to_string()),
-        );
-    }
-
-    match resp.result {
+        ),
         Some(ProtoVariant::LockResult(lr)) => {
             let holders = if lr.acquired {
                 vec![HolderInfo {
