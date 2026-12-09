@@ -32,7 +32,7 @@ runs:
         done
         git -c core.autocrlf=false archive --format=tar HEAD -- README.md docs/operator-agent-enrollment.md \
           proto scripts/cluster/README.md 'scripts/cluster/start-*.sh' \
-          scripts/cluster/publish-node-record.py scripts/cluster/test_node_record.py \
+          scripts/cluster/publish-node-record.py scripts/cluster/node_record_windows.py scripts/cluster/test_node_record.py \
           | tar -xf - -C "dist/$PACKAGE_DIR"
         echo "archive=dist/$PACKAGE_DIR.$extension" >> "$GITHUB_OUTPUT"
 

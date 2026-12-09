@@ -59,19 +59,14 @@ class Publication(unittest.TestCase):
             with self.subTest(declarations=declarations), self.assertRaises(ValueError):
                 publisher.expected_stat_zones('shared', declarations)
 
-    @unittest.skipUnless(os.name == 'nt', 'Windows PowerShell module discovery')
-    def test_windows_acl_ignores_parent_powershell_module_path(self):
-        with tempfile.TemporaryDirectory(prefix='nexus-record-modules-') as temporary:
-            module = Path(temporary) / 'Microsoft.PowerShell.Security'
-            module.mkdir()
-            (module / 'Microsoft.PowerShell.Security.psd1').write_text(
-                "@{RootModule='missing.psm1';ModuleVersion='99.0';"
-                "GUID='ce5b150c-b777-4426-822d-a714f62f2a02';"
-                "CmdletsToExport=@('Get-Acl')}\n", encoding='utf-8')
-            # A pwsh parent can export modules that Windows PowerShell cannot
-            # load. The publisher must use its own native module environment.
-            with patch.dict(os.environ, {'PSModulePath': temporary}):
-                self.assertTrue(publisher.windows_acl(Path(temporary))['current'])
+    @unittest.skipUnless(os.name == 'nt', 'Windows security descriptors')
+    def test_windows_publication_uses_only_native_file_operations(self):
+        with tempfile.TemporaryDirectory(prefix='nexus-record-native-') as temporary:
+            target = Path(temporary) / '.nexus' / 'run' / 'node.json'
+            with patch.object(subprocess, 'run', side_effect=AssertionError('unexpected helper process')):
+                self.assertEqual(publisher.publish(RECORD, target), 'published')
+                self.assertEqual(publisher.publish(RECORD, target), 'already-published')
+                publisher.assert_private(target)
 
     def test_private_idempotent_and_no_clobber(self):
         with tempfile.TemporaryDirectory(prefix='nexus-record-') as temporary:
@@ -91,7 +86,8 @@ class Publication(unittest.TestCase):
     def test_public_existing_parent_is_refused(self):
         with tempfile.TemporaryDirectory(prefix='nexus-record-') as temporary:
             parent = Path(temporary) / 'run'
-            parent.mkdir(mode=0o700)
+            publisher.create_private_directory(parent)
+            publisher.assert_private(parent)
             if os.name == 'nt':
                 # Modify only this fixture DACL, without querying or setting SACL.
                 subprocess.run(['icacls.exe', str(parent), '/grant', '*S-1-1-0:(RX)'],
