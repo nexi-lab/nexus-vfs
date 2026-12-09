@@ -62,8 +62,14 @@ impl ColdRead {
         inspect: impl FnOnce(redb::ReadTransaction) -> super::Result<T>,
     ) -> super::Result<T> {
         use redb::{Database, DatabaseError, ReadOnlyDatabase, ReadableDatabase};
+        let source_locked = || super::RaftError::DataDirLocked(path.display().to_string());
         let error = |err: DatabaseError| {
-            super::RaftError::Storage(format!("open {}: {err}", path.display()))
+            let err = crate::storage::StorageError::from(err);
+            if err.is_data_dir_locked() {
+                source_locked()
+            } else {
+                super::RaftError::Storage(format!("open {}: {err}", path.display()))
+            }
         };
         let read = |database: &dyn ReadableDatabase| {
             let txn = database
@@ -80,17 +86,29 @@ impl ColdRead {
                     super::RaftError::Storage(format!("inspect {}: {err}", path.display()))
                 };
                 let mut source = std::fs::File::open(path).map_err(source_error)?;
-                source
-                    .try_lock_shared()
-                    .map_err(|err| source_error(err.into()))?;
-                let scratch = tempfile::tempdir().map_err(source_error)?;
+                source.try_lock_shared().map_err(|err| match err {
+                    std::fs::TryLockError::WouldBlock => source_locked(),
+                    std::fs::TryLockError::Error(err) => source_error(err),
+                })?;
+                let scratch_error = |err: io::Error| {
+                    super::RaftError::Storage(format!(
+                        "prepare temporary recovery copy of {}: {err}",
+                        path.display()
+                    ))
+                };
+                let scratch = tempfile::tempdir().map_err(scratch_error)?;
                 let copy = scratch.path().join("copy.redb");
                 io::copy(
                     &mut source,
-                    &mut std::fs::File::create(&copy).map_err(source_error)?,
+                    &mut std::fs::File::create(&copy).map_err(scratch_error)?,
                 )
-                .map_err(source_error)?;
-                let db = Database::open(copy).map_err(error)?;
+                .map_err(scratch_error)?;
+                let db = Database::open(copy).map_err(|err| {
+                    super::RaftError::Storage(format!(
+                        "recover temporary copy of {}: {err}",
+                        path.display()
+                    ))
+                })?;
                 read(&db)
             }
             Err(DatabaseError::RepairAborted) if matches!(self, Self::Recover) => {

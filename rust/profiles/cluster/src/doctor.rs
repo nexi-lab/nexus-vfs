@@ -348,7 +348,12 @@ fn audit_zones(
             Ok(s) => s,
             Err(e) => {
                 println!("## zone '{zone_id}'");
-                println!("  ALARM  STORAGE_LOCKED: could not open raft storage at {} — is the daemon still running?  {e}", raft_dir.display());
+                match e {
+                    nexus_raft::raft::RaftError::DataDirLocked(_) => {
+                        println!("  ALARM  STORAGE_LOCKED: {e}");
+                    }
+                    _ => println!("  ALARM  STORAGE_UNREADABLE: {e}"),
+                }
                 println!();
                 alarmed += 1;
                 continue;

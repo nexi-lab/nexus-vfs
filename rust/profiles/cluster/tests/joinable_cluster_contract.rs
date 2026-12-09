@@ -80,6 +80,28 @@ fn env<'a>(data: &'a str, id: &'a str, adv: &'a str) -> Vec<(&'a str, &'a str)> 
     ]
 }
 
+#[test]
+fn doctor_identifies_an_unreadable_log_and_preserves_the_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log_dir = tmp.path().join("parent/raft");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log = log_dir.join("raft.redb");
+    let bytes = b"invalid database header";
+    std::fs::write(&log, bytes).unwrap();
+    let (ok, out, err) = cli(
+        &[],
+        &[
+            "doctor",
+            "--data-dir",
+            tmp.path().to_str().unwrap(),
+            "--zone",
+            "parent",
+        ],
+    );
+    assert!(!ok && out.contains("STORAGE_UNREADABLE"), "{out} {err}");
+    assert_eq!(std::fs::read(log).unwrap(), bytes);
+}
+
 /// A plain daemon — no `--cluster-init*` — must say it publishes nothing.
 ///
 /// This is the state that looked healthy: root bootstrapped, "Static topology applied:
@@ -372,6 +394,17 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
     )
     .await
     .unwrap();
+    let (ok, out, err) = cli(
+        &e,
+        &[
+            "doctor",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--zone",
+            "original",
+        ],
+    );
+    assert!(!ok && out.contains("STORAGE_LOCKED"), "{out} {err}");
     let (ok, out, err) = cli(
         &e,
         &[
