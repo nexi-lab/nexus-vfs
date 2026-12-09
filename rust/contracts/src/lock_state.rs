@@ -20,6 +20,9 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+mod committed;
+pub use committed::{AppliedLease, CommittedHolder, CommittedLockState};
+
 // ── Types ───────────────────────────────────────────────────────────
 
 /// Information about a single advisory lock holder.
@@ -31,6 +34,12 @@ pub struct HolderInfo {
     pub acquired_at: u64,
     /// Unix seconds.
     pub expires_at: u64,
+}
+
+impl AsRef<HolderInfo> for HolderInfo {
+    fn as_ref(&self) -> &HolderInfo {
+        self
+    }
 }
 
 /// Persistent lock record — transport type for `get_lock` / `list_locks`.
@@ -53,15 +62,33 @@ pub struct LockAcquireResult {
 
 /// Per-path entry in the SSOT map. Advisory-lock only — I/O lock state
 /// stays in the kernel and never replicates.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
-pub struct LockEntry {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename = "LockEntry")]
+pub struct PathHolders<H> {
     pub max_holders: u32,
-    pub holders: Vec<HolderInfo>,
+    pub holders: Vec<H>,
 }
 
-impl LockEntry {
+pub type LockEntry = PathHolders<HolderInfo>;
+
+impl<H> Default for PathHolders<H> {
+    fn default() -> Self {
+        Self {
+            max_holders: 0,
+            holders: Vec::new(),
+        }
+    }
+}
+
+impl<H> PathHolders<H> {
     pub fn is_empty(&self) -> bool {
         self.holders.is_empty()
+    }
+}
+
+impl<H: AsRef<HolderInfo>> PathHolders<H> {
+    fn holder_info(&self) -> Vec<HolderInfo> {
+        self.holders.iter().map(|h| h.as_ref().clone()).collect()
     }
 }
 
@@ -73,9 +100,20 @@ impl LockEntry {
 /// surrounding `Arc<parking_lot::Mutex<LockState>>` — this struct
 /// doesn't ship its own locking so kernel and raft can share a single
 /// lock discipline.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct LockState {
-    pub locks: BTreeMap<String, LockEntry>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename = "LockState")]
+pub struct HolderTable<H> {
+    pub locks: BTreeMap<String, PathHolders<H>>,
+}
+
+pub type LockState = HolderTable<HolderInfo>;
+
+impl<H> Default for HolderTable<H> {
+    fn default() -> Self {
+        Self {
+            locks: BTreeMap::new(),
+        }
+    }
 }
 
 // ── Hierarchy helpers ───────────────────────────────────────────────
@@ -119,15 +157,65 @@ impl LockState {
         Self::default()
     }
 
-    /// Drop expired holders across the whole map and prune now-empty entries.
-    /// Used by apply paths to keep the map compact.
-    fn prune_expired(&mut self, now_secs: u64) {
+    /// Remove holders whose recorded wall-clock deadline has elapsed.
+    pub fn gc_expired(&mut self, now_secs: u64) {
         self.locks.retain(|_, entry| {
             entry.holders.retain(|h| h.expires_at > now_secs);
             !entry.is_empty()
         });
     }
 
+    pub fn apply_acquire(
+        &mut self,
+        path: &str,
+        lock_id: &str,
+        max_holders: u32,
+        ttl_secs: u32,
+        holder_info: &str,
+        now_secs: u64,
+    ) -> LockAcquireResult {
+        self.acquire_with(path, lock_id, max_holders, holder_info, now_secs, ttl_secs)
+    }
+
+    pub fn apply_extend(
+        &mut self,
+        path: &str,
+        lock_id: &str,
+        ttl_secs: u32,
+        now_secs: u64,
+    ) -> bool {
+        self.extend_with(path, lock_id, now_secs, ttl_secs)
+    }
+}
+
+// The stamp comes from the apply command. Each record determines how that
+// stamp changes its lifetime and which rows can be removed by wall time.
+trait GrantStamp<H>: Copy {
+    const STRICT_ROOT: bool;
+    fn duration(self) -> u32;
+    fn live(row: &H, now: u64) -> bool;
+    fn grant(self, info: HolderInfo) -> H;
+    fn renew(self, row: &mut H, expires_at: u64);
+}
+
+impl GrantStamp<HolderInfo> for u32 {
+    // The original Raft command's root range includes the root row on replay.
+    const STRICT_ROOT: bool = false;
+    fn duration(self) -> u32 {
+        self
+    }
+    fn live(row: &HolderInfo, now: u64) -> bool {
+        row.expires_at > now
+    }
+    fn grant(self, info: HolderInfo) -> HolderInfo {
+        info
+    }
+    fn renew(self, row: &mut HolderInfo, expires_at: u64) {
+        row.expires_at = expires_at;
+    }
+}
+
+impl<H: AsRef<HolderInfo>> HolderTable<H> {
     /// Any holder on a strict ancestor blocks descendant acquires.
     /// Hierarchical lock = "I'm using this subtree, leave it alone."
     fn ancestor_conflict(&self, path: &str) -> bool {
@@ -137,22 +225,30 @@ impl LockState {
     }
 
     /// Any holder on a strict descendant blocks ancestor acquires.
-    fn descendant_conflict(&self, path: &str) -> bool {
+    fn descendant_conflict(&self, path: &str, strict_root: bool) -> bool {
+        use std::ops::Bound::{Excluded, Included};
         let (lo, hi) = descendant_range(path);
-        self.locks.range(lo..hi).any(|(_, entry)| !entry.is_empty())
+        let lower = if strict_root && path == "/" {
+            Excluded(lo)
+        } else {
+            Included(lo)
+        };
+        self.locks
+            .range((lower, Excluded(hi)))
+            .any(|(_, entry)| !entry.is_empty())
     }
 
     /// Capacity check: room remaining under `max_holders`.
-    fn accepts_new_holder(entry: &LockEntry) -> bool {
+    fn accepts_new_holder(entry: &PathHolders<H>) -> bool {
         (entry.holders.len() as u32) < entry.max_holders
     }
 
-    fn to_result(entry: &LockEntry, acquired: bool) -> LockAcquireResult {
+    fn to_result(entry: &PathHolders<H>, acquired: bool) -> LockAcquireResult {
         LockAcquireResult {
             acquired,
             current_holders: entry.holders.len() as u32,
             max_holders: entry.max_holders,
-            holders: entry.holders.clone(),
+            holders: entry.holder_info(),
         }
     }
 
@@ -172,29 +268,33 @@ impl LockState {
     /// Does hierarchy conflict detection, idempotent re-acquire, and
     /// capacity matching. `max_holders` parametrizes the lock shape:
     /// `1` is a mutex, `> 1` is a counting semaphore.
-    pub fn apply_acquire(
+    fn acquire_with<S: GrantStamp<H>>(
         &mut self,
         path: &str,
         lock_id: &str,
         max_holders: u32,
-        ttl_secs: u32,
         holder_info: &str,
         now_secs: u64,
+        stamp: S,
     ) -> LockAcquireResult {
         // Hierarchy conflict: reject without creating a dangling entry.
-        if self.ancestor_conflict(path) || self.descendant_conflict(path) {
+        if self.ancestor_conflict(path) || self.descendant_conflict(path, S::STRICT_ROOT) {
             return Self::empty_result(max_holders);
         }
 
-        let expires_at = now_secs.saturating_add(ttl_secs as u64);
+        let expires_at = now_secs.saturating_add(u64::from(stamp.duration()));
         let entry = self.locks.entry(path.to_string()).or_default();
 
         // Prune expired holders before checking capacity.
-        entry.holders.retain(|h| h.expires_at > now_secs);
+        entry.holders.retain(|h| S::live(h, now_secs));
 
         // Idempotent re-acquire by same lock_id — bump TTL.
-        if let Some(h) = entry.holders.iter_mut().find(|h| h.lock_id == lock_id) {
-            h.expires_at = expires_at;
+        if let Some(h) = entry
+            .holders
+            .iter_mut()
+            .find(|h| h.as_ref().lock_id == lock_id)
+        {
+            stamp.renew(h, expires_at);
             return Self::to_result(entry, true);
         }
 
@@ -206,12 +306,12 @@ impl LockState {
         }
 
         if Self::accepts_new_holder(entry) {
-            entry.holders.push(HolderInfo {
+            entry.holders.push(stamp.grant(HolderInfo {
                 lock_id: lock_id.to_string(),
                 holder_info: holder_info.to_string(),
                 acquired_at: now_secs,
                 expires_at,
-            });
+            }));
             Self::to_result(entry, true)
         } else {
             Self::to_result(entry, false)
@@ -220,9 +320,13 @@ impl LockState {
 
     /// Release one holder. Returns `true` if found.
     pub fn apply_release(&mut self, path: &str, lock_id: &str) -> bool {
+        self.remove_holder(path, |h| h.as_ref().lock_id == lock_id)
+    }
+
+    fn remove_holder(&mut self, path: &str, matches: impl Fn(&H) -> bool) -> bool {
         if let Some(entry) = self.locks.get_mut(path) {
             let before = entry.holders.len();
-            entry.holders.retain(|h| h.lock_id != lock_id);
+            entry.holders.retain(|h| !matches(h));
             let removed = entry.holders.len() < before;
             if entry.is_empty() {
                 self.locks.remove(path);
@@ -240,18 +344,22 @@ impl LockState {
     }
 
     /// Extend a specific holder's TTL. Returns `true` if extended.
-    pub fn apply_extend(
+    fn extend_with<S: GrantStamp<H>>(
         &mut self,
         path: &str,
         lock_id: &str,
-        new_ttl_secs: u32,
         now_secs: u64,
+        stamp: S,
     ) -> bool {
-        let new_expires = now_secs.saturating_add(new_ttl_secs as u64);
+        let new_expires = now_secs.saturating_add(u64::from(stamp.duration()));
         if let Some(entry) = self.locks.get_mut(path) {
-            entry.holders.retain(|h| h.expires_at > now_secs);
-            if let Some(h) = entry.holders.iter_mut().find(|h| h.lock_id == lock_id) {
-                h.expires_at = new_expires;
+            entry.holders.retain(|h| S::live(h, now_secs));
+            if let Some(h) = entry
+                .holders
+                .iter_mut()
+                .find(|h| h.as_ref().lock_id == lock_id)
+            {
+                stamp.renew(h, new_expires);
                 return true;
             }
             if entry.is_empty() {
@@ -261,19 +369,7 @@ impl LockState {
         false
     }
 
-    // ── Reads ────────────────────────────────────────────────────────
-    //
-    // Reads do not prune expired holders. Apply paths
-    // (``apply_acquire``/``apply_extend``) prune before each
-    // mutation, so any stale entry that survives is by definition
-    // an unmutated path that nobody currently cares about. A
-    // periodic background sweeper (or an explicit ``gc_expired``
-    // call) handles long-term cleanup. Doing an O(N) full-table
-    // sweep on every read was the previous shape and produced both
-    // a perf hit and a SSOT divergence (``LocalLocks::get_lock``
-    // skipped the sweep, the federation-side impl did it on every
-    // call).
-
+    // Reads project the current rows. Only state transitions remove a holder.
     pub fn get_lock(&self, path: &str) -> Option<LockInfo> {
         self.locks.get(path).and_then(|entry| {
             if entry.holders.is_empty() {
@@ -282,7 +378,7 @@ impl LockState {
                 Some(LockInfo {
                     path: path.to_string(),
                     max_holders: entry.max_holders,
-                    holders: entry.holders.clone(),
+                    holders: entry.holder_info(),
                 })
             }
         })
@@ -298,19 +394,11 @@ impl LockState {
                 out.push(LockInfo {
                     path: key.clone(),
                     max_holders: entry.max_holders,
-                    holders: entry.holders.clone(),
+                    holders: entry.holder_info(),
                 });
             }
         }
         out
-    }
-
-    /// Public read-side helper for expiry pruning (used by tests and
-    /// future background reapers). apply_* paths already inline this
-    /// on their own writes; this is the cold-path "compact the map"
-    /// hook for callers who want explicit cleanup.
-    pub fn gc_expired(&mut self, now_secs: u64) {
-        self.prune_expired(now_secs);
     }
 }
 
