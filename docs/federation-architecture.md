@@ -563,6 +563,8 @@ Documented in `document-ai/notes/` discussions; brief summary for reference:
 
 ### 7f. Federation Content CRUD: Implementation & Caveats
 
+This section describes mounts that write file contents on the originating host and fetch them from that host on a peer read. For path-addressed files, keep the writer reachable at its recorded advertised address across restarts. Changing that address can leave Stat reporting the original version while Read still contacts the old endpoint. A zone initialized with `init-file-zone` serves its regular files from the Raft publication. A surviving single voter can reopen the same disk at a new endpoint and read the original version. [Writer address tracking](https://github.com/nexi-lab/nexus-vfs/issues/743).
+
 #### Architecture Alignment: HDFS/GFS, Not UNIX ext4
 
 Nexus's metadata/content separation (Metastore + ObjectStore) aligns with distributed filesystem
@@ -588,7 +590,7 @@ what the router hands back.
 | Plane | Mechanism |
 |-------|-----------|
 | **Metadata** | The mount carries `target_zone_id` + `target_subtree`; `VFSRouter::route` resolves to the target zone and the mount's per-zone `ZoneMetaStore` keys the entry raft-replicated. |
-| **Content** | `RouteResult.backend_path` addresses bytes in the mount's backend. When metadata says the bytes live on another node (`last_writer_address`), `Kernel::try_remote_fetch` pulls them with the peer's `ReadBlob`. |
+| **Content** | `RouteResult.backend_path` addresses bytes in the mount's backend. When metadata selects another byte host, `Kernel::try_remote_fetch` requests the canonical zone path from the recorded writer with `ReadZoneBlob`. |
 
 **One rule for both.** `vfs_router::zone_relative_path(path, mount_point,
 target_subtree)` is the single definition of where a path sits inside its zone,
@@ -604,13 +606,10 @@ place. The subtree is declared per mount (`add_federation_mount(..,
 target_subtree, ..)`), never derived from the local mount path — two nodes may
 mount one zone at different local paths and must still agree on its keys.
 
-**Cross-node content fetch addresses by PATH.** `try_remote_fetch` sends the
-caller-facing global path, never the local `content_id`. A `content_id` is a
-backend-internal address (a CAS hash, or a path-addressed mount's
-`backend_path`), and the peer resolves the path against ITS OWN metadata to get
-whichever content_id its backends understand. That indirection names strictly
-more than the writer's own address could, and it keeps a backend-internal
-identifier from crossing a node boundary.
+**Cross-node content fetch.** `try_remote_fetch` sends the owning zone and
+its canonical backing path. The peer resolves that pair through its own mount
+and metadata to obtain the backend's `content_id`. Peers can therefore publish
+the same target subtree under different local path names.
 
 **Zone-backed A2A mailboxes.** The mounted metadata store proposes directory
 updates and WAL stream appends through Raft. A mailbox append needs a
