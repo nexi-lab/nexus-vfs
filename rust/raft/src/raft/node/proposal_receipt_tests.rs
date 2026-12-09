@@ -179,23 +179,46 @@ async fn installed_snapshot_releases_covered_receipts_with_unknown_outcome() {
 #[tokio::test]
 async fn concurrent_membership_requests_for_the_same_member_get_their_own_outcomes() {
     use super::{test_cluster::poll, ConfChangeType};
+    use std::task::Poll;
 
     let mut cluster = Cluster::new();
     cluster.elect(0).await;
     let leader = cluster.handles[0].clone();
+    let before = cluster.drivers[0].raw_node.raft.raft_log.last_index();
     let mut add =
         Box::pin(leader.propose_conf_change(ConfChangeType::AddLearnerNode, 4, Vec::new()));
     let mut remove =
         Box::pin(leader.propose_conf_change(ConfChangeType::RemoveNode, 4, Vec::new()));
     assert!(poll(&mut add).is_pending());
     assert!(poll(&mut remove).is_pending());
+    cluster.round(|_| false).await;
+    assert!(poll(&mut add).is_pending());
+    assert_eq!(
+        cluster.drivers[0].raw_node.raft.raft_log.last_index(),
+        before + 1
+    );
+    assert!(matches!(
+        poll(&mut remove),
+        Poll::Ready(Err(RaftError::ProposalRejected(_)))
+    ));
+
+    // A normal write can still reach the quorum and commit the original addition.
+    let write = leader.submit_to_channel(&put("/during-change")).unwrap();
     for _ in 0..15 {
         cluster.round(|message| message.to <= 3).await;
     }
+    assert!(matches!(write.await, Ok(Ok(CommandResult::Success))));
     assert!(add.await.unwrap().learners.contains(&4));
-    let refused = remove.await.unwrap_err();
-    assert!(!refused.proposal_outcome_unknown());
     for driver in &cluster.drivers {
         assert!(super::learner_ids_from_raw_node(&driver.raw_node).contains(&4));
+    }
+    let mut retry = Box::pin(leader.propose_conf_change(ConfChangeType::RemoveNode, 4, Vec::new()));
+    assert!(poll(&mut retry).is_pending());
+    for _ in 0..15 {
+        cluster.round(|message| message.to <= 3).await;
+    }
+    assert!(!retry.await.unwrap().learners.contains(&4));
+    for driver in &cluster.drivers {
+        assert!(!super::learner_ids_from_raw_node(&driver.raw_node).contains(&4));
     }
 }
