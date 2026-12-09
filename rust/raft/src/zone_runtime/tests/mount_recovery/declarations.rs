@@ -62,8 +62,8 @@ fn boot_declaration_and_operator_keep_separate_grants_across_restarts() {
             .runtime_handle()
             .block_on(group.consensus_node().confirmed_read(|sm| {
                 Ok((
-                    sm.has_mount_grant(parent, original)?,
-                    sm.has_mount_grant(parent, second)?,
+                    sm.has_mount_grant(parent, original, None)?,
+                    sm.has_mount_grant(parent, second, None)?,
                     crate::zone_manager::read_links_count(sm)?,
                 ))
             }))

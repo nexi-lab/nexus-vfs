@@ -106,7 +106,7 @@ jobs:
       - name: Boot mount grants, physical routing and cold recovery
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: |
-          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --lib -- zone_runtime::tests::mount_recovery:: distributed_coordinator::tests::managed_unlink:: raft::state_machine::mount_parent:: preparing_one_parent_reader --test-threads=2
+          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --lib -- zone_runtime::tests::mount_recovery:: zone_runtime::tests::share:: private_grants_and_receipts_follow_the_allocation_across_target_recovery distributed_coordinator::tests::managed_unlink:: raft::state_machine::mount_parent:: preparing_one_parent_reader --test-threads=2
           cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --test test_discover_zones -- --test-threads=2
       - name: "File format admission with a running rc.21 voter or learner"
         if: runner.os == 'Linux'

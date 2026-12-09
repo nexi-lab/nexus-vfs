@@ -139,17 +139,16 @@ pub(crate) fn cold_target(
 }
 
 impl FullStateMachine {
-    #[cfg(all(test, feature = "grpc", has_protos))]
-    pub(crate) fn has_mount_grant(&self, parent: Id, generation: u64) -> Result<bool> {
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn has_mount_grant(
+        &self,
+        parent: Id,
+        generation: u64,
+        replica: Option<std::num::NonZeroU64>,
+    ) -> Result<bool> {
         Ok(self
             .control_state
-            .get(
-                &Origin {
-                    parent,
-                    replica: None,
-                }
-                .grant_key(generation),
-            )?
+            .get(&Origin { parent, replica }.grant_key(generation))?
             .is_some())
     }
 
