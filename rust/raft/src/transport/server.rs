@@ -517,14 +517,17 @@ fn command_result_to_proto(result: &CommandResult) -> RaftResponse {
                 })),
             }
         }
-        CommandResult::CasResult { success, .. } => RaftResponse {
+        CommandResult::CasResult {
+            success,
+            current_version,
+        } => RaftResponse {
             success: *success,
             error: if *success {
                 None
             } else {
                 Some("CAS conflict".to_string())
             },
-            result: None,
+            result: Some(ProtoResponseResultVariant::CasVersion(*current_version)),
         },
         CommandResult::Error(e) => RaftResponse {
             success: false,
@@ -3696,6 +3699,38 @@ impl ZoneTransportService for WitnessServiceImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_comparison_responses_preserve_their_status_without_a_version() {
+        use prost::Message;
+
+        // The two fields an older server emitted for a metadata comparison.
+        #[derive(Clone, PartialEq, Message)]
+        struct Unversioned {
+            #[prost(bool, tag = "1")]
+            success: bool,
+            #[prost(string, optional, tag = "2")]
+            error: Option<String>,
+        }
+
+        for success in [true, false] {
+            let current = command_result_to_proto(&CommandResult::CasResult {
+                success,
+                current_version: 0,
+            });
+            let old = Unversioned::decode(current.encode_to_vec().as_slice()).unwrap();
+            assert_eq!(old.success, success);
+            assert_eq!(old.error.as_deref(), (!success).then_some("CAS conflict"));
+
+            let wire = RaftResponse::decode(old.encode_to_vec().as_slice()).unwrap();
+            let result = super::super::proto_result_to_command_result(Some(wire));
+            if success {
+                assert!(matches!(result, CommandResult::Success));
+            } else {
+                assert!(matches!(result, CommandResult::Error(e) if e == "CAS conflict"));
+            }
+        }
+    }
 
     #[test]
     fn test_server_config_default() {

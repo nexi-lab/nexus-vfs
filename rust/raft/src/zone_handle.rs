@@ -152,13 +152,18 @@ impl ZoneHandle {
             value,
             expected_version,
         };
-        match self.propose_raw(cmd)? {
+        Self::comparison_result(self.propose_raw(cmd)?)
+    }
+
+    fn comparison_result(result: CommandResult) -> Result<(bool, u32)> {
+        match result {
             CommandResult::CasResult {
                 success,
                 current_version,
             } => Ok((success, current_version)),
-            _ => Err(RaftError::InvalidState(
-                "Unexpected CAS result type".to_string(),
+            CommandResult::Error(reason) => Err(RaftError::InvalidState(reason)),
+            _ => Err(RaftError::ProposalOutcomeUnknown(
+                "metadata comparison reply omitted the applied version".into(),
             )),
         }
     }
@@ -329,5 +334,19 @@ impl ZoneHandle {
         let node = self.node.clone();
         self.runtime_handle
             .block_on(async move { node.propose(cmd).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unversioned_comparison_reply_cannot_confirm_a_retry_is_safe() {
+        let missing = ZoneHandle::comparison_result(CommandResult::Success).unwrap_err();
+        assert!(missing.proposal_outcome_unknown());
+        let refused =
+            ZoneHandle::comparison_result(CommandResult::Error("CAS conflict".into())).unwrap_err();
+        assert!(!refused.proposal_outcome_unknown());
     }
 }
