@@ -13,11 +13,11 @@
 //!
 //! Epoch semantics: wall-clock-based and monotone per zone under the
 //! single-writer conditions deprovision actually runs under —
-//! `mark_deleted` takes `max(previous + 1, now_ms)`. Preconditions worth
+//! `publish_retirement` takes `max(previous + 1, now_ms)`. Preconditions worth
 //! stating plainly:
 //!
 //! * The read-judge-write is NOT a cross-node CAS: two concurrent
-//!   `mark_deleted` calls for one zone (different nodes, different
+//!   `publish_retirement` calls for one zone (different nodes, different
 //!   operation ids) can interleave such that the later-applied write
 //!   carries the SMALLER epoch under clock skew — the value can regress.
 //!   Deprovision is an admin-rate operation and the journal already
@@ -108,22 +108,12 @@ impl ZoneDeletionRegistry {
         }
     }
 
-    /// Record (or re-record) `zone_id` as deleted, returning the new
-    /// epoch. Idempotent in effect — repeated calls keep bumping the
-    /// epoch, which is harmless (any epoch > a stale replica's creation
-    /// epoch suppresses it). Monotone under the single-writer conditions
-    /// of the module doc. The previous epoch comes from a quorum read.
-    /// Concurrent publishers can still race before the upsert.
-    pub fn mark_deleted(&self, zone_id: &str) -> Result<u64, String> {
-        self.publish_deletion(zone_id, None, None)
-            .map(|info| info.deletion_epoch)
-    }
-
-    pub(crate) fn publish_deletion(
+    /// Publish the retirement that the selected target committed for this request.
+    pub(crate) fn publish_retirement(
         &self,
         zone_id: &str,
-        operation_id: Option<&str>,
-        mount_retirement: Option<MountRetirement>,
+        operation_id: &str,
+        retirement: MountRetirement,
     ) -> Result<DeletedZoneInfo, String> {
         let previous = self
             .committed_record(zone_id)?
@@ -134,14 +124,14 @@ impl ZoneDeletionRegistry {
             deletion_epoch: epoch,
             deleted_at_ms: now,
             initiated_by_node: self.node_id,
-            operation_id: operation_id.map(str::to_owned),
-            mount_retirement,
+            operation_id: Some(operation_id.to_owned()),
+            mount_retirement: Some(retirement),
         };
         let bytes =
             serde_json::to_vec(&record).map_err(|e| format!("deletion record encode: {e}"))?;
         self.store
             .put(&Self::key(zone_id), &bytes)
-            .map_err(|e| format!("mark_deleted({zone_id}): {e}"))?;
+            .map_err(|e| format!("publish_retirement({zone_id}): {e}"))?;
         Ok(record.info())
     }
 

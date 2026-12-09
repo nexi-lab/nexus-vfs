@@ -35,9 +35,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-/// Wall-clock ms — the epoch space both the creation marker and the
-/// replicated deletion epoch live in (strictly increasing via
-/// `mark_deleted`'s `max(prev + 1, now)`).
+/// Creation time of a newly founded replica, in the deletion registry's epoch units.
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

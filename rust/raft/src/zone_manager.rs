@@ -1760,41 +1760,6 @@ impl ZoneManager {
             .map_err(|e| RaftError::Raft(e.to_string()))
     }
 
-    /// R12 deprovision leg 1: best-effort peer fan-out of the local-destroy
-    /// `DeleteZone` RPC. Unlike [`Self::remove_zone`]'s fail-hard fan-out,
-    /// an unreachable peer is EXPECTED — a replica that was down when the
-    /// zone was deprovisioned self-cleans at boot from the deletion epoch
-    /// (the epoch is the authority; this call is only the fast path).
-    pub(crate) fn fan_out_delete_best_effort(&self, zone_id: &str, force: bool) {
-        let peers = self.registry.get_peers(zone_id).unwrap_or_default();
-        let self_id = self.registry.node_id();
-        let zid = zone_id.to_string();
-        let handle = self.rt().handle().clone();
-        bridge_block_on(&handle, async move {
-            for (peer_id, peer) in peers {
-                if peer_id == self_id || peer.hostname.to_ascii_lowercase().starts_with("witness") {
-                    continue;
-                }
-                let tls = match self.registry.tls_config() {
-                    Ok(tls) => tls,
-                    Err(error) => {
-                        tracing::warn!(zone = %zid, error = %error, "deprovision credentials unavailable");
-                        return;
-                    }
-                };
-                if let Err(e) = call_delete_zone(&peer.endpoint, &zid, force, tls, 10).await {
-                    tracing::warn!(
-                        zone = %zid,
-                        peer = %peer.endpoint,
-                        error = %e,
-                        "deprovision fan-out missed a peer (it self-cleans from the \
-                         deletion epoch at next boot)",
-                    );
-                }
-            }
-        });
-    }
-
     /// Remove this node's replica, enforcing the reference guard unless forced.
     /// Other members keep their storage and committed membership.
     pub fn remove_local_replica(&self, zone_id: &str, force: bool) -> Result<()> {

@@ -7,8 +7,7 @@ use lib::rt::block_on_via;
 
 struct RetirementTarget {
     node: ZoneConsensus<FullStateMachine>,
-    links: i64,
-    incarnation: Option<[u8; 16]>,
+    retirement: MountRetirement,
 }
 
 impl ZoneRuntimeBackend {
@@ -39,10 +38,22 @@ impl ZoneRuntimeBackend {
                 "zone '{zone}' has prepared the mount reader but its target is not yet confirmed"
             )));
         }
+        if links > 0 {
+            return Err(ZoneRuntimeError::Conflict(format!(
+                "zone '{zone}' still has {links} reference(s) (i_links_count > 0); unmount all references first"
+            )));
+        }
+        let target = target.ok_or_else(|| {
+            ZoneRuntimeError::RecoveryRequired(format!(
+                "zone '{zone}' requires mount reference enrollment before retirement"
+            ))
+        })?;
         Ok(RetirementTarget {
             node,
-            links,
-            incarnation: target,
+            retirement: MountRetirement {
+                target,
+                operation: *uuid::Uuid::now_v7().as_bytes(),
+            },
         })
     }
 
@@ -90,19 +101,14 @@ impl ZoneRuntimeBackend {
         }
 
         let view = match self.deprovision_view(&req.zone_id) {
-            // No mutation has been proposed. A transient read failure cannot
-            // bind this operation to a legacy or unidentified physical target.
-            Err(error @ (ZoneRuntimeError::Unavailable(_) | ZoneRuntimeError::Internal(_))) => {
-                return Err(error);
-            }
-            result => result,
+            result @ (Ok(_)
+            | Err(ZoneRuntimeError::NotFound(_) | ZoneRuntimeError::Conflict(_))) => result,
+            Err(error) => return Err(error),
         };
-        let binding = view.as_ref().ok().and_then(|view| {
-            view.incarnation.map(|target| MountRetirement {
-                target,
-                operation: *uuid::Uuid::now_v7().as_bytes(),
-            })
-        });
+        let binding = match &view {
+            Ok(view) => crate::zone_op_journal::ClaimBinding::Retirement(view.retirement),
+            Err(_) => crate::zone_op_journal::ClaimBinding::Ordinary,
+        };
         if let BeginOutcome::AlreadyInProgress(record) = self
             .journal
             .claim(
@@ -110,10 +116,7 @@ impl ZoneRuntimeBackend {
                 hash,
                 "deprovision",
                 &req.zone_id,
-                binding.map_or(
-                    crate::zone_op_journal::ClaimBinding::Ordinary,
-                    crate::zone_op_journal::ClaimBinding::Retirement,
-                ),
+                binding,
             )
             .map_err(journal_error)?
         {
@@ -121,56 +124,49 @@ impl ZoneRuntimeBackend {
         }
 
         let admission = view.and_then(|view| {
-            if view.links > 0 {
-                return Err(ZoneRuntimeError::Conflict(format!(
-                    "zone '{}' still has {} reference(s) (i_links_count > 0); unmount all references first",
-                    req.zone_id, view.links
-                )));
-            }
-            let Some(binding) = binding else { return Ok(()) };
             let operation = Operation::Retire {
-                target: binding.target,
-                operation: binding.operation,
+                target: view.retirement.target,
+                operation: view.retirement.operation,
             };
             let receipt = block_on_via(
                 &self.zm.runtime_handle(),
                 view.node.commit_mount_reference(operation),
-            ).map_err(|error| {
-                ZoneRuntimeError::Unavailable(format!("could not confirm target retirement: {error}"))
+            )
+            .map_err(|error| {
+                ZoneRuntimeError::Unavailable(format!(
+                    "could not confirm target retirement: {error}"
+                ))
             })?;
             match receipt.decision {
-                Decision::Accepted => Ok(()),
+                Decision::Accepted => Ok(view.retirement),
                 Decision::InUse => Err(ZoneRuntimeError::Conflict(format!(
-                    "zone '{}' has outstanding mount grants", req.zone_id
+                    "zone '{}' has outstanding mount grants",
+                    req.zone_id
                 ))),
                 other => Err(ZoneRuntimeError::Conflict(format!(
-                    "zone '{}' refused retirement of the selected target: {other:?}", req.zone_id
+                    "zone '{}' refused retirement of the selected target: {other:?}",
+                    req.zone_id
                 ))),
             }
         });
-        if let Err(error) = admission {
-            return self.fail(&header.operation_id, error, "deprovision", &req.zone_id);
-        }
-
-        // Record the deletion FIRST: the epoch must exist in the replicated
-        // registry before any replica tears down, so a crash mid-fan-out
-        // still leaves the anti-resurrection authority in place.
+        let retirement = match admission {
+            Ok(retirement) => retirement,
+            Err(error) => {
+                return self.fail(&header.operation_id, error, "deprovision", &req.zone_id)
+            }
+        };
         let decision =
-            match deletions.publish_deletion(&req.zone_id, Some(&header.operation_id), binding) {
+            match deletions.publish_retirement(&req.zone_id, &header.operation_id, retirement) {
                 Ok(decision) => decision,
-                Err(e) => {
+                Err(error) => {
                     return self.fail(
                         &header.operation_id,
-                        ZoneRuntimeError::Internal(format!("mark_deleted: {e}")),
+                        ZoneRuntimeError::Internal(error),
                         "deprovision",
                         &req.zone_id,
                     )
                 }
             };
-        // Managed peers consume the scoped decision from the control zone.
-        if binding.is_none() {
-            self.zm.fan_out_delete_best_effort(&req.zone_id, false);
-        }
         let removed = self
             .zm
             .remove_retired_replica(&req.zone_id, decision.replica_deletion());
