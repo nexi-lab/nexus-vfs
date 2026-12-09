@@ -4,6 +4,9 @@
 //! `ZoneRaftRegistry`. There is no separate "single-zone" code path —
 //! a single-zone deployment is simply a registry with one zone.
 
+mod journaled_mount;
+mod mount_transfer;
+
 use super::proto::nexus::raft::{
     node_enrollment_service_server::{NodeEnrollmentService, NodeEnrollmentServiceServer},
     raft_command::Command as ProtoCommandVariant,
@@ -649,16 +652,36 @@ async fn prepare_replica_control_reader<S: crate::raft::StateMachine + Send + Sy
     }))
 }
 
+fn requested_storage_reader(
+    requested: i32,
+) -> std::result::Result<crate::raft::MemberReader, Status> {
+    use super::proto::StorageReader;
+    match StorageReader::try_from(requested) {
+        Ok(StorageReader::ManagedMountTargetV1) => Ok(crate::raft::MemberReader::MountReferences),
+        Ok(StorageReader::ManagedMountParentV1) => Ok(crate::raft::MemberReader::ParentMounts),
+        Ok(StorageReader::MountReceipts) => Ok(crate::raft::MemberReader::MountReceipts),
+        _ => Err(Status::invalid_argument("unknown storage reader")),
+    }
+}
+
+fn check_joining_recipient(
+    joining: Option<&super::proto::JoiningStorageMember>,
+    local_id: u64,
+) -> std::result::Result<(), Status> {
+    if joining.is_some_and(|candidate| candidate.member_id == 0 || candidate.member_id != local_id)
+    {
+        return Err(Status::failed_precondition(
+            "joining member does not identify this receiver",
+        ));
+    }
+    Ok(())
+}
+
 async fn prepare_storage_reader<S: crate::raft::StateMachine + Send + Sync + 'static>(
     node: ZoneConsensus<S>,
     requested: i32,
+    reader: crate::raft::MemberReader,
 ) -> std::result::Result<Response<super::proto::PrepareStorageReaderResponse>, Status> {
-    use super::proto::StorageReader;
-    let reader = match StorageReader::try_from(requested) {
-        Ok(StorageReader::ManagedMountTargetV1) => crate::raft::MemberReader::MountReferences,
-        Ok(StorageReader::ManagedMountParentV1) => crate::raft::MemberReader::ParentMounts,
-        _ => return Err(Status::invalid_argument("unknown storage reader")),
-    };
     node.prepare_member_reader(reader).await.map_err(|error| {
         Status::failed_precondition(format!("{reader:?} reader preparation failed: {error}"))
     })?;
@@ -712,9 +735,10 @@ impl ZoneTransportServiceImpl {
     // outside the future polled for every Raft message on both wire versions.
     #[cold]
     #[inline(never)]
-    fn join_step_zone(
+    fn join_admitted_zone(
         &self,
         zone_id: &str,
+        learner: bool,
     ) -> std::result::Result<ZoneConsensus<FullStateMachine>, Status> {
         if !self.registry.permits_automatic_zone_join() {
             return Err(Status::not_found("zone is not admitted on this runtime"));
@@ -733,7 +757,7 @@ impl ZoneTransportServiceImpl {
         // admission and membership rules.
         let handle = tokio::runtime::Handle::current();
         self.registry
-            .join_zone(zone_id, false, &handle)
+            .join_zone(zone_id, learner, &handle)
             .map_err(|e| Status::internal(format!("failed to auto-join zone '{zone_id}': {e}")))
     }
 
@@ -759,8 +783,23 @@ impl ZoneTransportServiceImpl {
     ) -> std::result::Result<ZoneConsensus<FullStateMachine>, Status> {
         match local_zone_node(&self.registry, zone_id)? {
             Some(node) => Ok(node),
-            None => self.join_step_zone(zone_id),
+            None => self.join_admitted_zone(zone_id, false),
         }
+    }
+
+    fn preparation_zone(
+        &self,
+        zone: &str,
+        joining: Option<&super::proto::JoiningStorageMember>,
+    ) -> std::result::Result<ZoneConsensus<FullStateMachine>, Status> {
+        check_joining_recipient(joining, self.registry.node_id_for_zone(zone))?;
+        if let Some(candidate) = joining {
+            if let Some(node) = local_zone_node(&self.registry, zone)? {
+                return Ok(node);
+            }
+            return self.join_admitted_zone(zone, candidate.learner);
+        }
+        get_zone_node(&self.registry, zone)
     }
 
     /// Step a decoded message from an admitted caller. Every raft message
@@ -812,14 +851,64 @@ impl ZoneTransportServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for ZoneTransportServiceImpl {
+    async fn advance_journaled_mount(
+        &self,
+        request: Request<super::proto::JournaledMountRequest>,
+    ) -> std::result::Result<Response<super::proto::QueuedMountConfirmation>, Status> {
+        let peer = super::node_authority::control_node_id(request.extensions())?;
+        let result =
+            journaled_mount::advance_journaled_mount(&self.registry, peer, request.into_inner())
+                .await?;
+        Ok(Response::new(super::proto::QueuedMountConfirmation {
+            confirmed: result,
+        }))
+    }
+
+    async fn resolve_mount_target(
+        &self,
+        request: Request<super::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<super::proto::MountTargetObservation>, Status> {
+        let peer = super::node_authority::control_node_id(request.extensions())?;
+        let result =
+            journaled_mount::resolve_mount_target(&self.registry, peer, request.into_inner())
+                .await?;
+        Ok(Response::new(result))
+    }
+
+    async fn confirm_queued_mount(
+        &self,
+        request: Request<super::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<super::proto::QueuedMountConfirmation>, Status> {
+        let peer = super::node_authority::control_node_id(request.extensions())?;
+        let confirmed =
+            mount_transfer::confirm_queued_mount(&self.registry, peer, request.into_inner())
+                .await?;
+        Ok(Response::new(super::proto::QueuedMountConfirmation {
+            confirmed,
+        }))
+    }
+
+    async fn apply_queued_mount(
+        &self,
+        request: Request<super::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<super::proto::QueuedMountConfirmation>, Status> {
+        let peer = super::node_authority::control_node_id(request.extensions())?;
+        let confirmed =
+            mount_transfer::apply_queued_mount(&self.registry, peer, request.into_inner()).await?;
+        Ok(Response::new(super::proto::QueuedMountConfirmation {
+            confirmed,
+        }))
+    }
+
     async fn prepare_storage_reader(
         &self,
         request: Request<super::proto::PrepareStorageReaderRequest>,
     ) -> std::result::Result<Response<super::proto::PrepareStorageReaderResponse>, Status> {
         super::node_authority::require_authenticated_control_node(request.extensions())?;
         let request = request.into_inner();
-        let node = get_zone_node(&self.registry, &request.zone_id)?;
-        prepare_storage_reader(node, request.reader).await
+        let reader = requested_storage_reader(request.reader)?;
+        let node = self.preparation_zone(&request.zone_id, request.joining.as_ref())?;
+        prepare_storage_reader(node, request.reader, reader).await
     }
 
     async fn prepare_file_reader_v7(
@@ -827,7 +916,8 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
         request: Request<super::proto::PrepareFileReaderRequest>,
     ) -> std::result::Result<Response<super::proto::PrepareFileReaderResponse>, Status> {
         super::node_authority::require_authenticated_control_node(request.extensions())?;
-        let node = get_zone_node(&self.registry, &request.get_ref().zone_id)?;
+        let req = request.into_inner();
+        let node = self.preparation_zone(&req.zone_id, req.joining.as_ref())?;
         prepare_file_reader(node).await
     }
 
@@ -3324,6 +3414,46 @@ impl WitnessServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for WitnessServiceImpl {
+    async fn advance_journaled_mount(
+        &self,
+        request: Request<super::proto::JournaledMountRequest>,
+    ) -> std::result::Result<Response<super::proto::QueuedMountConfirmation>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        Err(Status::failed_precondition(
+            "mount transfers require a full member",
+        ))
+    }
+
+    async fn resolve_mount_target(
+        &self,
+        request: Request<super::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<super::proto::MountTargetObservation>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        Err(Status::failed_precondition(
+            "mount transfers require a full member",
+        ))
+    }
+
+    async fn confirm_queued_mount(
+        &self,
+        request: Request<super::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<super::proto::QueuedMountConfirmation>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        Err(Status::failed_precondition(
+            "mount transfers require a full member",
+        ))
+    }
+
+    async fn apply_queued_mount(
+        &self,
+        request: Request<super::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<super::proto::QueuedMountConfirmation>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        Err(Status::failed_precondition(
+            "mount transfers require a full member",
+        ))
+    }
+
     async fn prepare_storage_reader(
         &self,
         request: Request<super::proto::PrepareStorageReaderRequest>,
@@ -3334,7 +3464,13 @@ impl ZoneTransportService for WitnessServiceImpl {
             .registry
             .get_node(&request.zone_id)
             .ok_or_else(|| Status::not_found("zone is not hosted on this witness"))?;
-        prepare_storage_reader(node, request.reader).await
+        check_joining_recipient(request.joining.as_ref(), node.id())?;
+        prepare_storage_reader(
+            node,
+            request.reader,
+            requested_storage_reader(request.reader)?,
+        )
+        .await
     }
 
     async fn prepare_file_reader_v7(
@@ -3346,6 +3482,7 @@ impl ZoneTransportService for WitnessServiceImpl {
             .registry
             .get_node(&request.get_ref().zone_id)
             .ok_or_else(|| Status::not_found("zone is not hosted on this witness"))?;
+        check_joining_recipient(request.get_ref().joining.as_ref(), node.id())?;
         prepare_file_reader(node).await
     }
 

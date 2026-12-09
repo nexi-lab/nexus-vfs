@@ -45,10 +45,19 @@ service ZoneTransportService {
   rpc PrepareReplicaControlReaderV1(PrepareReplicaControlReaderRequest)
       returns (PrepareReplicaControlReaderResponse);
 
-  // Durably prepare the hosted zone store to open replicated-file bodies.
-  // The acknowledged node must still qualify for its assigned membership role.
+  // The target leader verifies the selected queue head through the original parent.
+  rpc ConfirmQueuedMount(QueuedMountTransfer) returns (QueuedMountConfirmation);
+  // A target voter can apply only the work confirmed by the parent.
+  rpc ApplyQueuedMount(QueuedMountTransfer) returns (QueuedMountConfirmation);
+  // Only the owning parent leader reads the original operation from its control journal.
+  rpc AdvanceJournaledMount(JournaledMountRequest) returns (QueuedMountConfirmation);
+  // Resolve an exact committed parent queue head at a member that hosts the target.
+  rpc ResolveMountTarget(QueuedMountTransfer) returns (MountTargetObservation);
+
+
   // Acknowledge the exact durable reader floor for this zone.
   rpc PrepareStorageReader(PrepareStorageReaderRequest) returns (PrepareStorageReaderResponse);
+  // Durably prepare the hosted zone store to open replicated file bodies.
   rpc PrepareFileReaderV7(PrepareFileReaderRequest) returns (PrepareFileReaderResponse);
 
   // ReplicateEntries sends EC (eventually consistent) entries to a peer.
@@ -307,10 +316,47 @@ enum StorageReader {
   // A full member can admit, apply and recover the managed target ledger.
   STORAGE_READER_MANAGED_MOUNT_TARGET_V1 = 2;
   STORAGE_READER_MANAGED_MOUNT_PARENT_V1 = 3;
+  STORAGE_READER_MOUNT_RECEIPTS = 4;
+}
+// Identifies one committed parent queue head. Only a grant or release can be selected.
+message QueuedMountTransfer {
+  string parent_zone = 1;
+  string target_zone = 2;
+  bytes parent_id = 3;
+  bytes target_id = 4;
+  uint64 generation = 5;
+  uint64 sequence = 6;
+  oneof effect {
+    // Empty grants the zone. A 16-byte value requires that publication.
+    bytes grant = 7;
+    bool release = 8;
+  }
+}
+message JournaledMountRequest {
+  string parent_zone = 1;
+  bytes parent_id = 2;
+  string operation_id = 3;
+}
+message MountTargetObservation {
+  // The native target receipt encodes the complete transfer and its decision.
+  bytes receipt = 1;
+  optional int64 links = 2;
+}
+message QueuedMountConfirmation {
+  bool confirmed = 1;
+}
+
+// The membership leader is qualifying this specific candidate before proposing
+// a configuration change. A missing candidate keeps preparation inspect-only
+// with respect to which zones the receiver hosts.
+message JoiningStorageMember {
+  uint64 member_id = 1;
+  bool learner = 2;
 }
 message PrepareStorageReaderRequest {
   string zone_id = 1;
   StorageReader reader = 2;
+  JoiningStorageMember joining = 3;
 }
 message PrepareStorageReaderResponse {
   StorageReader prepared = 1;
@@ -318,6 +364,7 @@ message PrepareStorageReaderResponse {
 
 message PrepareFileReaderRequest {
   string zone_id = 1;
+  JoiningStorageMember joining = 2;
 }
 message PrepareFileReaderResponse {
   bool prepared = 1;

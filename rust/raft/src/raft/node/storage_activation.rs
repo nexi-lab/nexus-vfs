@@ -104,7 +104,11 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
 
     pub(super) fn prepare_member_reader(&mut self, reader: MemberReader) -> Result<()> {
         self.config.membership_policy.require_managed()?;
-        if reader == MemberReader::ParentMounts && !cfg!(all(feature = "grpc", has_protos)) {
+        if matches!(
+            reader,
+            MemberReader::ParentMounts | MemberReader::MountReceipts
+        ) && !cfg!(all(feature = "grpc", has_protos))
+        {
             return Err(RaftError::UnsupportedOperation(
                 "parent mount codec unavailable",
             ));
@@ -135,10 +139,12 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         )
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn requires_checked_append(&self) -> bool {
         let readers = self.member_reader_mask.load(Ordering::Acquire);
         MemberReader::MountReferences.included(readers)
             || MemberReader::ParentMounts.included(readers)
+            || MemberReader::MountReceipts.included(readers)
     }
 
     /// The outbound dialect follows the original durable reader floor.
@@ -243,6 +249,20 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if self.config.membership_policy == MembershipPolicy::Managed
             && submission.protocol == StorageProtocol::ParentMounts
         {
+            if let Command::ParentMount(op) = &submission.command {
+                if op.requires_receipt_reader()
+                    && (!MemberReader::MountReceipts
+                        .included(self.member_reader_mask.load(Ordering::Acquire))
+                        || (matches!(
+                            op.as_ref(),
+                            super::super::mount_parent::Operation::EnableReceipts { .. }
+                        ) && submission.configuration.is_none()))
+                {
+                    return Err(RaftError::UnsupportedOperation(
+                        "parent receipt reader requires qualified members",
+                    ));
+                }
+            }
             let founding = matches!(&submission.command, Command::ParentMount(op) if matches!(op.as_ref(), super::super::mount_parent::Operation::Found(_)));
             if !MemberReader::ParentMounts.included(self.member_reader_mask.load(Ordering::Acquire))
                 || (founding && submission.configuration.is_none())

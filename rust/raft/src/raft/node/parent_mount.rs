@@ -7,16 +7,33 @@ use crate::raft::{
 
 impl ZoneConsensus<FullStateMachine> {
     pub(crate) async fn commit_parent_mount(&self, operation: Operation) -> Result<Outcome> {
+        self.commit_parent_mount_in(operation, None).await
+    }
+
+    pub(crate) async fn commit_parent_mount_in(
+        &self,
+        operation: Operation,
+        authority: Option<&super::StorageActivationView>,
+    ) -> Result<Outcome> {
         let configuration = if self.config.membership_policy
             == crate::raft::MembershipPolicy::Managed
-            && matches!(operation, Operation::Found(_))
-        {
-            Some(
-                self.prepare_full_member_readers(crate::raft::MemberReader::ParentMounts)
-                    .await?,
-            )
+            && matches!(
+                operation,
+                Operation::Found(_) | Operation::EnableReceipts { .. }
+            ) {
+            let prepared = self
+                .prepare_full_member_readers(if operation.requires_receipt_reader() {
+                    crate::raft::MemberReader::MountReceipts
+                } else {
+                    crate::raft::MemberReader::ParentMounts
+                })
+                .await?;
+            if let Some(view) = authority {
+                view.confirm(&prepared)?;
+            }
+            Some(prepared)
         } else {
-            None
+            authority.cloned()
         };
         match self
             .enqueue_storage(super::StorageSubmission {

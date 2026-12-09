@@ -48,11 +48,14 @@ pub(crate) const DT_MOUNT: i32 = 2;
 pub(crate) const I_LINKS_COUNT_KEY: &str = "__i_links_count__";
 
 pub(crate) fn read_links_count(state: &FullStateMachine) -> Result<i64> {
-    let Some(bytes) = state.get_metadata(I_LINKS_COUNT_KEY)? else {
+    decode_links_count(state.get_metadata(I_LINKS_COUNT_KEY)?.as_deref())
+}
+
+pub(crate) fn decode_links_count(bytes: Option<&[u8]>) -> Result<i64> {
+    let Some(bytes) = bytes else {
         return Ok(0);
     };
     let value: [u8; 8] = bytes
-        .as_slice()
         .try_into()
         .map_err(|_| RaftError::Storage(format!("invalid i_links_count length {}", bytes.len())))?;
     let count = i64::from_be_bytes(value);
@@ -1235,12 +1238,20 @@ impl ZoneManager {
     /// Create a new zone (raft group) on this node, founded with this node
     /// as its sole voter. Idempotent — an existing zone returns its handle.
     pub fn create_zone(&self, zone_id: &str) -> Result<Arc<ZoneHandle>> {
+        self.create_zone_with(zone_id, crate::raft::NewZone::Plain)
+    }
+
+    pub(crate) fn create_zone_with(
+        &self,
+        zone_id: &str,
+        origin: crate::raft::NewZone,
+    ) -> Result<Arc<ZoneHandle>> {
         if let Some(existing) = self.try_get_zone(zone_id)? {
             return Ok(existing);
         }
         let node = self
             .registry
-            .create_zone(zone_id, self.rt().handle())
+            .create_zone_with(zone_id, self.rt().handle(), origin)
             .map_err(|e| zone_open_error(e, "Failed to create zone"))?;
 
         Ok(ZoneHandle::new(
@@ -1686,8 +1697,9 @@ impl ZoneManager {
         };
         bridge_block_on(
             self.rt().handle(),
-            node.with_state_machine(read_links_count),
-        )
+            node.with_state_machine(FullStateMachine::mount_reference_view),
+        )?
+        .link_count()
         .map(Some)
     }
 
@@ -1701,7 +1713,12 @@ impl ZoneManager {
         let Some(node) = self.try_get_node(zone_id)? else {
             return Ok(None);
         };
-        bridge_block_on(self.rt().handle(), node.read_linearizable(read_links_count))?.map(Some)
+        bridge_block_on(
+            self.rt().handle(),
+            node.read_linearizable(FullStateMachine::mount_reference_view),
+        )??
+        .link_count()
+        .map(Some)
     }
 
     /// Remove a zone — shut down transport loop, delete on-disk dir.

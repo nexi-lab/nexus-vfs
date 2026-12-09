@@ -2,31 +2,54 @@
 use super::ZoneHandle;
 use crate::raft::{
     mount_parent::{Id, Intent, Operation, Outcome, Parent, Status},
-    RaftError, Result,
+    RaftError, Result, StorageActivationView,
 };
 
 impl ZoneHandle {
     /// Bind a namespace to one physical history. Concurrent founders and cold
     /// retries use the committed identity of that history.
     pub async fn ensure_mount_parent(&self) -> Result<Parent> {
+        self.found_mount_parent(None, None).await
+    }
+
+    async fn found_mount_parent(
+        &self,
+        expected: Option<Id>,
+        authority: Option<&StorageActivationView>,
+    ) -> Result<Parent> {
         let zone = self.zone_id();
-        let existing = self
+        let (existing, physical) = self
             .node
-            .confirmed_read(|sm| sm.mount_parent_identity())
+            .confirmed_read(|sm| {
+                let parent = sm.mount_parent_identity()?;
+                let target = if parent.is_none() {
+                    sm.mount_reference_target()?
+                } else {
+                    None
+                };
+                Ok((parent, target))
+            })
             .await?;
         if let Some(parent) = existing {
-            if parent.zone == zone {
+            if parent.zone == zone && expected.is_none_or(|id| id == parent.id) {
                 return Ok(parent);
             }
-            return Err(RaftError::InvalidState("wrong parent zone".into()));
+            return Err(RaftError::InvalidState(
+                "original mount parent changed".into(),
+            ));
+        }
+        if expected.is_some() && expected != physical {
+            return Err(RaftError::InvalidState(
+                "original mount parent changed".into(),
+            ));
         }
         let proposed = Parent {
-            id: *uuid::Uuid::now_v7().as_bytes(),
+            id: physical.unwrap_or_else(|| *uuid::Uuid::now_v7().as_bytes()),
             zone: zone.into(),
         };
         let status = self
             .node
-            .commit_parent_mount(Operation::Found(proposed.clone()))
+            .commit_parent_mount_in(Operation::Found(proposed.clone()), authority)
             .await?
             .status;
         match status {
@@ -35,12 +58,96 @@ impl ZoneHandle {
                 .node
                 .confirmed_read(|sm| sm.mount_parent_identity())
                 .await?
-                .filter(|parent| parent.zone == zone)
+                .filter(|parent| parent.zone == zone && expected.is_none_or(|id| parent.id == id))
                 .ok_or_else(|| RaftError::InvalidState("conflicting mount parent identity".into())),
             _ => Err(RaftError::ProposalRejected(format!(
                 "cannot found parent namespace: {status:?}"
             ))),
         }
+    }
+
+    /// Capture the original physical history and, for unmount, its path generation
+    /// at one applied read point. A new managed data zone already has a committed
+    /// identity even when it has never published a mount.
+    pub(crate) async fn select_mount_parent(
+        &self,
+        unmount_path: Option<&str>,
+    ) -> Result<(Id, Option<u64>)> {
+        let selected = self
+            .node
+            .confirmed_read(|sm| {
+                if let Some(parent) = sm.mount_parent_identity()? {
+                    if parent.zone != self.zone_id() {
+                        return Err(RaftError::InvalidState("wrong parent zone".into()));
+                    }
+                    let generation = unmount_path
+                        .map(|path| sm.mount_generation_at(parent.id, path))
+                        .transpose()?
+                        .flatten();
+                    return Ok(Some((parent.id, generation)));
+                }
+                if let Some(id) = sm.mount_reference_target()? {
+                    if let Some(path) = unmount_path {
+                        if let Some(bytes) = sm.get_metadata(path)? {
+                            let row = crate::zone_manager::decode_file_metadata(&bytes)
+                                .map_err(|e| RaftError::Storage(e.to_string()))?;
+                            if row.entry_type == crate::zone_manager::DT_MOUNT {
+                                return Err(RaftError::InvalidState(
+                                    "original mount has no enrolled generation".into(),
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(Some((id, None)));
+                }
+                Ok(None)
+            })
+            .await?;
+        if let Some(selected) = selected {
+            return Ok(selected);
+        }
+        // A private root or older history can have neither physical identifier.
+        // Commit one before its journal can bind an operation to this history.
+        let parent = self.ensure_mount_parent().await?;
+        let generation = match unmount_path {
+            Some(path) => {
+                self.node
+                    .confirmed_read(|sm| sm.mount_generation_at(parent.id, path))
+                    .await?
+            }
+            None => None,
+        };
+        Ok((parent.id, generation))
+    }
+
+    pub(crate) async fn qualify_mount_parent(
+        &self,
+        expected: Id,
+        authority: Option<&StorageActivationView>,
+    ) -> Result<()> {
+        if self
+            .node
+            .confirmed_read(|sm| {
+                Ok(sm.reports_mounts()?
+                    && sm
+                        .mount_parent_identity()?
+                        .is_some_and(|p| p.zone == self.zone_id() && p.id == expected))
+            })
+            .await?
+        {
+            return Ok(());
+        }
+        self.found_mount_parent(Some(expected), authority).await?;
+        let activation = self
+            .node
+            .commit_parent_mount_in(Operation::EnableReceipts { parent: expected }, authority)
+            .await?;
+        if activation.status != Status::Founded {
+            return Err(RaftError::InvalidState(
+                "original mount parent changed during qualification".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub async fn accept_parent_mount(
@@ -65,17 +172,26 @@ impl ZoneHandle {
         target: Id,
         target_group: &ZoneHandle,
     ) -> Result<Option<Outcome>> {
-        let Some(operation) = self
+        let (operation, reported) = self
             .node
-            .confirmed_read(|sm| sm.pending_mount_transfer(target, target_group.zone_id()))
-            .await?
-        else {
+            .confirmed_read(|sm| {
+                Ok((
+                    sm.pending_mount_transfer(target, target_group.zone_id())?,
+                    sm.reports_mounts()?,
+                ))
+            })
+            .await?;
+        let Some(operation) = operation else {
             return Ok(None);
         };
-        let receipt = target_group.node.commit_mount_reference(operation).await?;
-        self.node
-            .commit_parent_mount(Operation::Settle(receipt))
-            .await
-            .map(Some)
+        let (receipt, count) = target_group
+            .node
+            .commit_queued_mount(self.zone_id(), target_group.zone_id(), operation, reported)
+            .await?;
+        let settlement = match count {
+            Some(links) => Operation::SettleObserved { receipt, links },
+            None => Operation::Settle(receipt),
+        };
+        self.node.commit_parent_mount(settlement).await.map(Some)
     }
 }

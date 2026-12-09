@@ -8,6 +8,8 @@ mod enrollment;
 mod listener_start;
 #[path = "node_rpc_boundaries/member_preparation.rs"]
 mod member_preparation;
+#[path = "node_rpc_boundaries/mount_transfer.rs"]
+mod mount_transfer;
 #[path = "node_rpc_boundaries/reader_capability.rs"]
 mod reader_capability;
 #[path = "node_rpc_boundaries/reader_preparation.rs"]

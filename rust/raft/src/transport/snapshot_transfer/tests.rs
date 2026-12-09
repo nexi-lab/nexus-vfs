@@ -735,6 +735,34 @@ impl Forgetful {
 
 #[tonic::async_trait]
 impl wire::zone_transport_service_server::ZoneTransportService for Forgetful {
+    async fn advance_journaled_mount(
+        &self,
+        _request: tonic::Request<wire::JournaledMountRequest>,
+    ) -> std::result::Result<tonic::Response<wire::QueuedMountConfirmation>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
+    async fn resolve_mount_target(
+        &self,
+        _request: tonic::Request<wire::QueuedMountTransfer>,
+    ) -> std::result::Result<tonic::Response<wire::MountTargetObservation>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
+    async fn confirm_queued_mount(
+        &self,
+        _request: tonic::Request<wire::QueuedMountTransfer>,
+    ) -> std::result::Result<tonic::Response<wire::QueuedMountConfirmation>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
+    async fn apply_queued_mount(
+        &self,
+        _request: tonic::Request<wire::QueuedMountTransfer>,
+    ) -> std::result::Result<tonic::Response<wire::QueuedMountConfirmation>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
     async fn snapshot_chunk(
         &self,
         request: tonic::Request<SnapshotChunkRequest>,

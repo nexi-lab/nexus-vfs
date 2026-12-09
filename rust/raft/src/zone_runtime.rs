@@ -25,10 +25,11 @@ use prost::Message;
 
 use crate::raft::{wait_until_caught_up, RaftError};
 use crate::zone_deletion_registry::ZoneDeletionRegistry;
-use crate::zone_manager::{decode_file_metadata, ZoneManager, ZonePresence, DT_MOUNT};
+use crate::zone_manager::{ZoneManager, ZonePresence};
 use crate::zone_op_journal::{BeginOutcome, JournalError, JournalRecord, ZoneOpJournal};
 
 mod deprovision;
+mod mounts;
 
 #[cfg(test)]
 #[path = "zone_runtime/local_root_tests.rs"]
@@ -239,7 +240,10 @@ impl ZoneRuntimeBackend {
         // CREATED/ALREADY_PRESENT wording may differ from what a peer would
         // report — the cluster-facts read-back below is the physical truth.
         let existed = self.zm.get_zone(&req.zone_id).is_some();
-        if let Err(e) = self.zm.create_zone(&req.zone_id) {
+        if let Err(e) = self
+            .zm
+            .create_zone_with(&req.zone_id, crate::raft::NewZone::MountTarget)
+        {
             return self.fail(
                 &header.operation_id,
                 map_raft_err(e),
@@ -424,8 +428,7 @@ impl ZoneRuntimeBackend {
         Ok(resp)
     }
 
-    /// Mount target under parent (R11 zone-level layer) + DT_MOUNT
-    /// read-back into MountFacts.
+    /// Publish a mount after the physical target commits its reference.
     pub fn zone_mount(&self, req: &ZoneMountRequest) -> Result<ZoneReceipt, ZoneRuntimeError> {
         let _execution = self.local_execution()?;
         self.check_mount_parent(&req.parent_zone_id)?;
@@ -455,97 +458,13 @@ impl ZoneRuntimeBackend {
             &[&req.parent_zone_id, &req.mount_path, &req.target_zone_id],
         );
 
-        if let Some(replay) =
-            self.begin_or_replay(&header.operation_id, hash, "mount", &req.target_zone_id)?
-        {
-            return Ok(replay);
-        }
-        // Same ordering rule as zone_create: replay first, then the
-        // time-varying deletion check — a mount onto a deprovisioned
-        // target would outlive it and leave a dangling DT_MOUNT. The
-        // judgment is the epoch comparison (`deleted_newer_than_disk`), NOT
-        // `refuse_if_deleted`'s "a record exists": a `--force` re-found
-        // zone keeps its deletion RECORD forever (recorded-epoch
-        // semantics) while its bumped creation epoch outranks it, and
-        // mounting the re-found zone is exactly the supported recovery.
-        if self.zm.deleted_newer_than_disk(&req.target_zone_id) {
-            // fail(), not `?`: the claim is already pinned, so the refusal
-            // must write the REJECTED terminal state like every other
-            // post-claim rejection — a bare Err would strand the record
-            // PENDING forever (still-in-flight retries, endless takeover).
-            let err = ZoneRuntimeError::Conflict(format!(
-                "zone '{}' was deprovisioned (the recorded deletion outranks its \
-                 replica); mounting it is refused — re-founding requires the \
-                 operator-supervised recovery (founder boot with --force)",
-                req.target_zone_id
-            ));
-            return self.fail(&header.operation_id, err, "mount", &req.target_zone_id);
-        }
-
-        if let Err(e) = self.zm.mount(
+        self.namespace_request(
+            &header.operation_id,
+            hash,
             &req.parent_zone_id,
             &req.mount_path,
-            &req.target_zone_id,
-            true,
-        ) {
-            return self.fail(
-                &header.operation_id,
-                map_raft_err(e),
-                "mount",
-                &req.target_zone_id,
-            );
-        }
-        // Physical read-back: the parent's state machine must now hold a
-        // DT_MOUNT at mount_path pointing at the target. `zm.mount` returned
-        // only after THIS replica applied both of its writes (the parent's
-        // DT_MOUNT and the target's i_links counter), so one read observes
-        // them; a write still lagging here failed the mount above instead.
-        let parent = self
-            .zm
-            .get_zone(&req.parent_zone_id)
-            .ok_or_else(|| ZoneRuntimeError::Internal("parent zone vanished after mount".into()))?;
-        let mounted_entry = parent
-            .get_metadata(&req.mount_path)
-            .ok()
-            .flatten()
-            .and_then(|bytes| decode_file_metadata(&bytes).ok())
-            .filter(|meta| {
-                // The subtree is part of the mount's identity: this RPC
-                // mounts the WHOLE zone (mount_subtree with VFS_ROOT), so a
-                // same-target subtree mount left by join/CLI must not
-                // satisfy the read-back as if it were this one.
-                meta.entry_type == DT_MOUNT
-                    && meta.target_zone_id == req.target_zone_id
-                    && meta.target_subtree == contracts::VFS_ROOT
-            });
-        if mounted_entry.is_none() {
-            // A concurrent unmount may have replaced the committed entry.
-            // Keep the original operation pending for reconciliation.
-            let e = ZoneRuntimeError::Internal(format!(
-                "mount read-back: no DT_MOUNT → {} at '{}' in '{}' after the mount \
-                 committed; query GetZoneOperation and inspect the current declaration",
-                req.target_zone_id, req.mount_path, req.parent_zone_id
-            ));
-            tracing::error!(zone = %req.target_zone_id, "zone runtime mount read-back: {e}");
-            return Err(e);
-        }
-        let links = self.zm.get_links_count(&req.target_zone_id).unwrap_or(None);
-        let mut receipt = base_receipt(
-            &header.operation_id,
-            &req.target_zone_id,
-            "mount",
-            OUTCOME_MOUNTED,
-        );
-        receipt.mount = Some(MountFacts {
-            mount_path: req.mount_path.clone(),
-            target_zone_id: req.target_zone_id.clone(),
-            i_links_count: links.unwrap_or(0),
-        });
-        receipt.evidence = vec![format!(
-            "DT_MOUNT entry re-read from parent '{}' at '{}' → '{}'",
-            req.parent_zone_id, req.mount_path, req.target_zone_id
-        )];
-        self.complete(&header.operation_id, &req.target_zone_id, receipt)
+            Some(&req.target_zone_id),
+        )
     }
 
     /// Unmount, restoring DT_DIR; MountFacts carries the post-unmount
@@ -561,70 +480,13 @@ impl ZoneRuntimeBackend {
             .map_err(|e| ZoneRuntimeError::Invalid(format!("mount_path: {e}")))?;
         let hash = request_hash(b"unmount", &[&req.parent_zone_id, &req.mount_path]);
 
-        if let Some(replay) =
-            self.begin_or_replay(&header.operation_id, hash, "unmount", &req.parent_zone_id)?
-        {
-            return Ok(replay);
-        }
-
-        let former_target = match self.zm.unmount(&req.parent_zone_id, &req.mount_path) {
-            Ok(t) => t,
-            Err(e) => {
-                return self.fail(
-                    &header.operation_id,
-                    map_raft_err(e),
-                    "unmount",
-                    &req.parent_zone_id,
-                )
-            }
-        };
-        // Physical read-back (see `zone_mount`): the mount point is no longer
-        // a DT_MOUNT in the parent, and the target's i_links has moved —
-        // both applied here before `zm.unmount` returned.
-        if former_target.is_some() {
-            let parent = self.zm.get_zone(&req.parent_zone_id);
-            let gone = parent.is_some_and(|parent| {
-                !parent
-                    .get_metadata(&req.mount_path)
-                    .ok()
-                    .flatten()
-                    .and_then(|bytes| decode_file_metadata(&bytes).ok())
-                    .is_some_and(|meta| meta.entry_type == DT_MOUNT)
-            });
-            if !gone {
-                // A concurrent mount may have replaced the entry after this
-                // unmount committed: not a refusal — no REJECTED, the record
-                // stays PENDING (mirrors the mount read-back semantics).
-                let e = ZoneRuntimeError::Internal(format!(
-                    "unmount read-back: '{}' in '{}' is a DT_MOUNT again after the unmount \
-                     committed; query GetZoneOperation and inspect the current declaration",
-                    req.mount_path, req.parent_zone_id
-                ));
-                tracing::error!(zone = %req.parent_zone_id, "zone runtime unmount read-back: {e}");
-                return Err(e);
-            }
-        }
-        let links = former_target
-            .as_deref()
-            .and_then(|t| self.zm.get_links_count(t).unwrap_or(None));
-        let mut receipt = base_receipt(
+        self.namespace_request(
             &header.operation_id,
+            hash,
             &req.parent_zone_id,
-            "unmount",
-            OUTCOME_UNMOUNTED,
-        );
-        receipt.mount = Some(MountFacts {
-            mount_path: req.mount_path.clone(),
-            target_zone_id: former_target.clone().unwrap_or_default(),
-            i_links_count: links.unwrap_or(0),
-        });
-        receipt.evidence = vec![format!(
-            "mount point '{}' in '{}' restored to DT_DIR (former target: '{}')",
-            req.mount_path,
-            req.parent_zone_id,
-            former_target.as_deref().unwrap_or("<none>")
-        )];
-        self.complete(&header.operation_id, &req.parent_zone_id, receipt)
+            &req.mount_path,
+            None,
+        )
     }
 
     /// Destroy this node's replica, preserving other members and the shared
@@ -712,16 +574,22 @@ impl ZoneRuntimeBackend {
         let record = if peers.is_empty() {
             match self
                 .journal
-                .claim(operation_id, hash, kind, zone_id, None)
+                .claim(
+                    operation_id,
+                    hash,
+                    kind,
+                    zone_id,
+                    crate::zone_op_journal::ClaimBinding::Ordinary,
+                )
                 .map_err(journal_error)?
             {
                 BeginOutcome::Begin => return Ok(None),
                 BeginOutcome::AlreadyInProgress(record)
                     if record.matches(operation_id, kind, zone_id, hash) =>
                 {
-                    return self.resume_operation(operation_id, zone_id, record);
+                    return self.resume_operation(operation_id, zone_id, *record);
                 }
-                BeginOutcome::AlreadyInProgress(record) => record,
+                BeginOutcome::AlreadyInProgress(record) => *record,
             }
         } else {
             if peers
@@ -780,7 +648,7 @@ impl ZoneRuntimeBackend {
         {
             BeginOutcome::Begin => Ok(None),
             BeginOutcome::AlreadyInProgress(record) => {
-                self.resume_operation(operation_id, zone_id, record)
+                self.resume_operation(operation_id, zone_id, *record)
             }
         }
     }
@@ -1113,6 +981,7 @@ fn pending_takeover_allowed(rec: &JournalRecord, now_ms: i64) -> bool {
 mod tests {
     use super::*;
 
+    mod mount_recovery;
     mod upgrade;
 
     fn record_stamped(updated_at_ms: i64) -> JournalRecord {
@@ -1126,6 +995,7 @@ mod tests {
             error: None,
             updated_at_ms,
             mount_retirement: None,
+            namespace_mount: None,
         }
     }
 
@@ -1284,6 +1154,7 @@ mod tests {
             error: None,
             updated_at_ms: old,
             mount_retirement: None,
+            namespace_mount: None,
         };
         store_put_record(&backend, "op-takeover-aged", &rec);
 
@@ -1325,6 +1196,7 @@ mod tests {
             error: None,
             updated_at_ms: wall_now_ms(),
             mount_retirement: None,
+            namespace_mount: None,
         };
         store_put_record(&backend, "op-takeover-fresh", &rec);
 

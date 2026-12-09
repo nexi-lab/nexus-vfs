@@ -155,6 +155,54 @@ impl LossyLink {
 
 #[tonic::async_trait]
 impl ZoneTransportService for LossyLink {
+    async fn advance_journaled_mount(
+        &self,
+        request: tonic::Request<nexus_raft::transport::proto::JournaledMountRequest>,
+    ) -> std::result::Result<
+        tonic::Response<nexus_raft::transport::proto::QueuedMountConfirmation>,
+        tonic::Status,
+    > {
+        self.target
+            .clone()
+            .advance_journaled_mount(request.into_inner())
+            .await
+    }
+
+    async fn resolve_mount_target(
+        &self,
+        request: tonic::Request<nexus_raft::transport::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<
+        tonic::Response<nexus_raft::transport::proto::MountTargetObservation>,
+        tonic::Status,
+    > {
+        self.target
+            .clone()
+            .resolve_mount_target(request.into_inner())
+            .await
+    }
+
+    async fn confirm_queued_mount(
+        &self,
+        request: Request<nexus_raft::transport::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<nexus_raft::transport::proto::QueuedMountConfirmation>, Status>
+    {
+        self.target
+            .clone()
+            .confirm_queued_mount(request.into_inner())
+            .await
+    }
+
+    async fn apply_queued_mount(
+        &self,
+        request: Request<nexus_raft::transport::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<nexus_raft::transport::proto::QueuedMountConfirmation>, Status>
+    {
+        self.target
+            .clone()
+            .apply_queued_mount(request.into_inner())
+            .await
+    }
+
     async fn step_message(
         &self,
         request: Request<StepMessageRequest>,

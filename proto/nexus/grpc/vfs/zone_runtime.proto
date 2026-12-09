@@ -200,7 +200,7 @@ message PeerReplication {
   string last_send_error = 10;
 }
 
-// Mount facts re-read from the parent zone's state machine post-mount.
+// The parent retains the selected path and the target reference count observed at settlement.
 message MountFacts {
   string mount_path = 1;
   string target_zone_id = 2;

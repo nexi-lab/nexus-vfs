@@ -98,6 +98,8 @@ pub use storage_activation::{RaftMessageProtocol, StorageActivationView, Storage
 #[cfg(all(feature = "grpc", has_protos))]
 mod mount_references;
 #[cfg(all(feature = "grpc", has_protos))]
+mod mount_routing;
+#[cfg(all(feature = "grpc", has_protos))]
 mod parent_mount;
 #[cfg(all(feature = "grpc", has_protos))]
 mod replica_preparation;
@@ -368,9 +370,7 @@ impl Membership {
 /// sender for the caller to await the result.
 pub enum RaftMsg {
     /// Feed an inbound Raft message (from a peer) into raft-rs.
-    Step {
-        msg: Message,
-    },
+    Step { msg: Message },
     /// A network exchange acknowledges the driver's serialized admission.
     StepTransport {
         msg: Message,
@@ -406,18 +406,12 @@ pub enum RaftMsg {
         tx: oneshot::Sender<Result<CommandResult>>,
     },
     /// Durably prepare this driver's local reader before member qualification.
-    PrepareReplicaControlReader {
+    PrepareReplicaControlReader { tx: oneshot::Sender<Result<()>> },
+    PrepareMemberReader {
+        reader: MemberReader,
         tx: oneshot::Sender<Result<()>>,
     },
-    PrepareParentMountReader {
-        tx: oneshot::Sender<Result<()>>,
-    },
-    PrepareMountReferenceReader {
-        tx: oneshot::Sender<Result<()>>,
-    },
-    PrepareFileReader {
-        tx: oneshot::Sender<Result<()>>,
-    },
+
     /// Propose a configuration change (add/remove node).
     /// The tx resolves after the ConfChange is **committed and applied** (not just enqueued).
     ProposeConfChange {
@@ -425,21 +419,15 @@ pub enum RaftMsg {
         tx: oneshot::Sender<Result<ConfState>>,
     },
     /// Campaign to become leader.
-    Campaign {
-        tx: oneshot::Sender<Result<()>>,
-    },
+    Campaign { tx: oneshot::Sender<Result<()>> },
     /// Linearizable read request (ReadIndex).
     ///
     /// Wait for a quorum round issued after admission and for the local
     /// state machine to apply through its confirmed index.
-    ReadIndex {
-        tx: oneshot::Sender<Result<()>>,
-    },
+    ReadIndex { tx: oneshot::Sender<Result<()>> },
     /// ReadIndex without the apply wait: resolve `tx` with the leader's
     /// commit index once raft-rs confirms it.
-    LeaderCommit {
-        tx: oneshot::Sender<Result<u64>>,
-    },
+    LeaderCommit { tx: oneshot::Sender<Result<u64>> },
     /// Resolve `tx` once the local state machine has applied through
     /// `index`. The second half of ReadIndex, offered on its own to callers
     /// that already know the index they need: a write forwarded to the
@@ -453,9 +441,7 @@ pub enum RaftMsg {
     /// `ProgressTracker`.  A cheap point read used by the JoinZone handler
     /// to classify an incoming join and decide promotion statelessly,
     /// without holding the RPC open to wait for catch-up.
-    Membership {
-        tx: oneshot::Sender<Membership>,
-    },
+    Membership { tx: oneshot::Sender<Membership> },
     /// Capture applied membership and its address records in one actor turn.
     #[cfg(all(feature = "grpc", has_protos))]
     MemberAddressView {
@@ -805,7 +791,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             .membership_policy
             .validate_storage(&config, &storage, &state_machine)?;
         if !config.skip_bootstrap && state_machine.last_applied_index() == 0 {
-            storage.bootstrap_empty_store(config.id)?;
+            storage.bootstrap_empty_store(config.id, None)?;
         }
         let logger = Logger::root(slog::Discard, o!());
         raft_config.applied = recovery::recover(&config, &storage, &mut state_machine, &logger)?;
@@ -2079,11 +2065,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     pub(crate) async fn prepare_member_reader(&self, reader: MemberReader) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx
-            .try_send(match reader {
-                MemberReader::ParentMounts => RaftMsg::PrepareParentMountReader { tx },
-                MemberReader::Files => RaftMsg::PrepareFileReader { tx },
-                MemberReader::MountReferences => RaftMsg::PrepareMountReferenceReader { tx },
-            })
+            .try_send(RaftMsg::PrepareMemberReader { reader, tx })
             .map_err(channel_try_send_err)?;
         rx.await.map_err(|_| RaftError::ChannelClosed)?
     }
@@ -2477,15 +2459,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             RaftMsg::PrepareReplicaControlReader { tx } => {
                 let _ = tx.send(self.prepare_replica_control_reader());
             }
-            RaftMsg::PrepareParentMountReader { tx } => {
-                let _ = tx.send(self.prepare_member_reader(MemberReader::ParentMounts));
+            RaftMsg::PrepareMemberReader { reader, tx } => {
+                let _ = tx.send(self.prepare_member_reader(reader));
             }
-            RaftMsg::PrepareMountReferenceReader { tx } => {
-                let _ = tx.send(self.prepare_member_reader(MemberReader::MountReferences));
-            }
-            RaftMsg::PrepareFileReader { tx } => {
-                let _ = tx.send(self.prepare_member_reader(MemberReader::Files));
-            }
+
             RaftMsg::ProposeConfChange { submission, tx } => {
                 if let Err(error) = self.config.membership_policy.require_managed() {
                     let _ = tx.send(Err(error));
@@ -2613,10 +2590,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         // Generate the real proposal ID here in the driver
         let id = self.proposal_id.fetch_add(1, Ordering::SeqCst);
 
-        // Prepend proposal ID to the data
-        let mut proposal_data = Vec::with_capacity(8 + data.len());
-        proposal_data.extend_from_slice(&id.to_be_bytes());
-        proposal_data.extend_from_slice(&data);
+        let proposal_data = Command::frame_log_data(id, &data);
 
         tracing::debug!(proposal_id = id, "raft.driver.propose");
         match self.raw_node.propose(vec![], proposal_data) {
