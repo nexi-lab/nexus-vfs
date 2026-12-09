@@ -1,7 +1,6 @@
 """Publish verified Nexus discovery for a local Node or an enrolled client."""
 from pathlib import Path
 import argparse
-import ctypes
 import hashlib
 import ipaddress
 import json
@@ -12,72 +11,15 @@ import subprocess
 import uuid
 
 
-def windows_acl(path):
-    command = r'''$s=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$a=Get-Acl -LiteralPath $env:NEXUS_RECORD_ACL_TARGET
-[pscustomobject]@{current=$s;owner=$a.GetOwner([Security.Principal.SecurityIdentifier]).Value;protected=$a.AreAccessRulesProtected;rules=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object {[pscustomobject]@{sid=$_.IdentityReference.Value;type=$_.AccessControlType.ToString()}})} | ConvertTo-Json -Depth 4 -Compress'''
-    # A PowerShell 7 host exports its own PSModulePath. Passing that to
-    # Windows PowerShell 5 can select an incompatible Security module and
-    # make Get-Acl unavailable. Let this child resolve its native modules.
-    environment = {key: value for key, value in os.environ.items()
-                   if key.upper() != 'PSMODULEPATH'}
-    environment['NEXUS_RECORD_ACL_TARGET'] = str(path)
-    result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command],
-                            env=environment,
-                            capture_output=True, text=True, timeout=10)
-    if result.returncode:
-        raise OSError(f'Windows ACL query failed: {result.stderr.strip()}')
-    return json.loads(result.stdout)
-
-
-def private_windows_create(path, *, directory=False, payload=None):
-    import msvcrt
-    from ctypes import wintypes as w
-    # Read the current identity from the already-existing parent, without changing it.
-    sid = windows_acl(path.parent)['current']
-    descriptor = ctypes.c_void_p()
-    adv = ctypes.WinDLL('advapi32', use_last_error=True)
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    convert = adv.ConvertStringSecurityDescriptorToSecurityDescriptorW
-    convert.argtypes = [w.LPCWSTR, w.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-    convert.restype = w.BOOL
-    inherit = 'OICI' if directory else ''
-    if not convert(f'O:{sid}D:P(A;{inherit};FA;;;{sid})', 1, ctypes.byref(descriptor), None):
-        raise ctypes.WinError(ctypes.get_last_error())
-    class Attributes(ctypes.Structure):
-        _fields_ = [('length', w.DWORD), ('descriptor', ctypes.c_void_p), ('inherit', w.BOOL)]
-    attributes = Attributes(ctypes.sizeof(Attributes), descriptor, False)
-    try:
-        if directory:
-            create = kernel.CreateDirectoryW
-            create.argtypes = [w.LPCWSTR, ctypes.POINTER(Attributes)]
-            create.restype = w.BOOL
-            if not create(str(path), ctypes.byref(attributes)):
-                raise ctypes.WinError(ctypes.get_last_error())
-        else:
-            create = kernel.CreateFileW
-            create.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.POINTER(Attributes), w.DWORD, w.DWORD, w.HANDLE]
-            create.restype = w.HANDLE
-            handle = create(str(path), 0x40000000, 0, ctypes.byref(attributes), 1, 0x80, None)
-            if handle == ctypes.c_void_p(-1).value:
-                raise ctypes.WinError(ctypes.get_last_error())
-            fd = msvcrt.open_osfhandle(handle, os.O_WRONLY)
-            with os.fdopen(fd, 'wb') as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-    finally:
-        kernel.LocalFree.argtypes = [ctypes.c_void_p]
-        kernel.LocalFree(descriptor)
+if os.name == 'nt':
+    import node_record_windows
 
 
 def assert_private(path):
     if path.is_symlink():
         raise ValueError(f'node record path is a symlink: {path}')
     if os.name == 'nt':
-        acl = windows_acl(path)
-        if not (acl['owner'] == acl['current'] and acl['protected'] and acl['rules']
-                and all(rule['sid'] == acl['current'] and rule['type'] == 'Allow' for rule in acl['rules'])):
+        if not node_record_windows.owner_only(path):
             raise ValueError(f'node record path is not private to the owner: {path}')
     else:
         info = path.stat()
@@ -90,7 +32,7 @@ def create_private_directory(path):
         return
     try:
         if os.name == 'nt':
-            private_windows_create(path, directory=True)
+            node_record_windows.create(path, directory=True)
         else:
             path.mkdir(mode=0o700)
     except FileExistsError:
@@ -115,7 +57,7 @@ def publish(record, target):
     payload = (json.dumps(record, indent=2) + '\n').encode('utf-8')
     try:
         if os.name == 'nt':
-            private_windows_create(temporary, payload=payload)
+            node_record_windows.create(temporary, payload=payload)
         else:
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, 'wb') as stream:
