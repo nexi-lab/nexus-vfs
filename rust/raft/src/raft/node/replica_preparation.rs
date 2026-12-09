@@ -35,8 +35,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     pub async fn prepare_replica_control_members(
         &self,
     ) -> std::result::Result<PreparedReplicaControl, ReplicaPreparationError> {
-        let observed = self.storage_activation_view().await?;
-        self.prepare_remote_readers(&observed, MemberReader::ReplicaControl)
+        let observed = self
+            .prepare_remote_readers(MemberReader::ReplicaControl)
             .await?;
         self.prepare_replica_control_reader().await?;
         let (tx, rx) = oneshot::channel();

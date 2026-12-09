@@ -120,10 +120,13 @@ commands. A prepared fixed-local replica can reopen a versioned snapshot whose
 grants also carry their last applied revision and promised duration. In that
 format a projected wall-clock expiry alone cannot free a revisioned holder.
 The leader can prepare the readers of a managed group while the group continues
-to use its existing lock format. It contacts every configured member, including
+to use its existing lock format. Before contacting any member, the leader
+obtains an applied Raft ReadIndex and rechecks the original term and member
+configuration. It then contacts every configured member, including
 learners and witnesses, using that member's authenticated Node channel. Each
 member checks the sender against its locally recognized leader and applied term
-before recording the disk requirement. A retry can reuse a prepared disk.
+before recording the disk requirement. If quorum disappears after confirmation,
+some disks can have completed preparation. A retry can reuse those disks.
 Completion checks the original term and membership again on the same driver.
 An older member or a change in membership requires a fresh attempt. Live
 replication of the revisioned format and admission of future members still need

@@ -23,8 +23,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     pub async fn prepare_advisory_lease_members(
         &self,
     ) -> std::result::Result<PreparedAdvisoryLeaseReaders, ReplicaPreparationError> {
-        let observed = self.storage_activation_view().await?;
-        self.prepare_remote_readers(&observed, MemberReader::AdvisoryLease)
+        let observed = self
+            .prepare_remote_readers(MemberReader::AdvisoryLease)
             .await?;
         let (tx, rx) = oneshot::channel();
         self.msg_tx
