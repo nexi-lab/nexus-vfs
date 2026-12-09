@@ -128,6 +128,13 @@ Federated advisory state belongs to each zone's consensus. Mount wiring never
 copies local holders into a replicated map or installs the first zone as the
 backend for every other zone.
 
+A shared grant survives a leader change and recovery of a voting majority
+from its original stores. While the grant remains valid, its holder can renew
+it through another mounted endpoint using the same ID. The replicated record
+contains an absolute expiration in Unix seconds. After an election, a new leader
+whose clock differs can report a different remaining duration for the same
+stored expiration. [Lease timing across nodes](https://github.com/nexi-lab/nexus-vfs/issues/729).
+
 This is advisory exclusion, not a fenced write transaction. A successful renew
 followed by a separate write does not stop a paused old holder from writing after
 lease takeover. Consumers that persist cursors need an atomic conditional commit
