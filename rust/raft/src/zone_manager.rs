@@ -136,8 +136,6 @@ pub(crate) fn decode_file_metadata(
     ProtoFileMetadata::decode(bytes)
 }
 
-/// The prefix form the metadata scan and [`path_matches_prefix`] both expect.
-///
 /// One normalizer so a subtree means the same thing to every caller: trailing slashes
 /// are noise (`/agents/` and `/agents` are one subtree), and `""` means the whole zone —
 /// which only `"/"` may ask for, because an empty argument anywhere else is a caller
@@ -152,24 +150,22 @@ fn normalize_subtree_prefix(prefix: &str) -> Result<String> {
     Ok(normalized)
 }
 
-/// Is `path` either `normalized_prefix` or a descendant at `/` boundary?
-pub(crate) fn path_matches_prefix(path: &str, normalized_prefix: &str) -> bool {
-    if normalized_prefix.is_empty() {
-        true
-    } else {
-        path == normalized_prefix || {
-            path.len() > normalized_prefix.len()
-                && path.starts_with(normalized_prefix)
-                && path.as_bytes()[normalized_prefix.len()] == b'/'
-        }
-    }
-}
-
 fn plain_mount_entry(
     handle: &tokio::runtime::Handle,
     parent_node: &ZoneConsensus<FullStateMachine>,
     path: &str,
 ) -> Result<Option<crate::transport::proto::nexus::core::FileMetadata>> {
+    plain_mount_image(handle, parent_node, path)?
+        .map(|bytes| decode_file_metadata(&bytes))
+        .transpose()
+        .map_err(|e| RaftError::Storage(format!("decode mount point {path}: {e}")))
+}
+
+fn plain_mount_image(
+    handle: &tokio::runtime::Handle,
+    parent_node: &ZoneConsensus<FullStateMachine>,
+    path: &str,
+) -> Result<Option<Vec<u8>>> {
     bridge_block_on(
         handle,
         parent_node.confirmed_read(|sm| {
@@ -180,10 +176,7 @@ fn plain_mount_entry(
             }
             sm.get_metadata(path)
         }),
-    )?
-    .map(|bytes| decode_file_metadata(&bytes))
-    .transpose()
-    .map_err(|e| RaftError::Storage(format!("decode mount point {path}: {e}")))
+    )
 }
 
 fn propose_set_metadata(

@@ -79,6 +79,8 @@ pub(crate) use state_machine::file_versions;
 #[cfg(all(feature = "file-publication-test-support", has_protos))]
 #[doc(hidden)]
 pub mod file_publication_trials;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use state_machine::metadata_image;
 #[cfg(feature = "grpc")]
 pub use state_machine::MountApplyEvent;
 pub use state_machine::MountDecl;

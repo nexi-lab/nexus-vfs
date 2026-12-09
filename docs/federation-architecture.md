@@ -164,6 +164,8 @@ Creates a **new independent zone**.  Permissions (read-only vs read-write) live 
 
 If the shared subtree contains a nested mount, keep its target available to the sharing node. For a target with a physical identity, the destination obtains a reference to the original target and file publication before it exposes the copied path. A target with the same name and a different identity cannot satisfy that reference. Sharing proceeds entry by entry. After an interruption, restore access to the original target and repeat the same command with the same destination zone. A settled managed mount keeps its single reference on retry.
 
+Sharing preserves file attributes, including protobuf fields introduced by a newer writer. The copy sets the destination path and zone on each row and makes the shared root a directory. If a source path or metadata row cannot be decoded, the copy reports the error before writing subtree entries. An unreadable row at a destination path also requires repair before that path can be copied.
+
 A founder can publish a specific subtree with `--cluster-init-subtree /shelf=library:/volumes/a`. The mount record carries both the zone and its source path. On restart, changing the source to `library:/volumes/b` selects B. Switching back exposes the zone files already stored under A. To adopt populated data, use its existing path relative to the zone root. The daemon reads this option from its command line so a binary that predates it rejects the configuration on startup. To roll back, use the earlier binary and its original mount arguments. Existing files retain their paths within the zone.
 
 #### Qualifying the replicated regular-file format
