@@ -380,12 +380,8 @@ impl ZoneRuntimeBackend {
             zone_id: req.zone_id.clone(),
             ..Default::default()
         };
-        // Deleted (R12) outranks the local ladder: a recorded replicated
-        // deletion answers DELETED regardless of what local disk holds
-        // (a stale replica that missed the fan-out still hosts the dir).
-        // Checked variant — a store fault fails the RPC rather than
-        // degrading to "not deleted" (the control zone is resident by the
-        // time an RPC is answered).
+        // A target-bound decision covers the matching incarnation and an absent
+        // replica. A different local incarnation still reports its own presence.
         if let Some(info) = self
             .deletions
             .as_ref()
@@ -395,12 +391,12 @@ impl ZoneRuntimeBackend {
             .flatten()
         {
             let applies = match info.mount_retirement {
-                Some(_) if self.zm.hosts_zone(&req.zone_id) => self
+                Some(binding) => self
                     .zm
                     .registry()
-                    .deletion_matches(&req.zone_id, info.replica_deletion())
+                    .reports_retirement(&req.zone_id, binding.target)
                     .map_err(|error| ZoneRuntimeError::Unavailable(error.to_string()))?,
-                _ => true,
+                None => true,
             };
             if applies {
                 resp.presence = Presence::Deleted.into();

@@ -53,6 +53,7 @@ fn now_ms() -> u64 {
 enum ZoneOp {
     Creating,
     Removing,
+    Retiring([u8; 16]),
 }
 
 pub(crate) enum ReplicaRemoval {
@@ -476,7 +477,35 @@ impl ZoneRaftRegistry {
             .replica_deletion(zone)
     }
 
-    pub(crate) fn deletion_matches(
+    /// Report an exact published retirement while its local replica is being removed.
+    pub(crate) fn reports_retirement(
+        &self,
+        zone: &str,
+        target: [u8; 16],
+    ) -> Result<bool, TransportError> {
+        if !self.hosts(zone) {
+            return Ok(true);
+        }
+        match self.deletion_matches(zone, ReplicaDeletion::MountTarget(target)) {
+            Err(error) => {
+                // The removal owner may have closed the database or unlinked the
+                // directory since the catalog lookup. Its match remains valid
+                // until the catalog entry is gone and the owner releases the zone.
+                let retiring = self
+                    .creating
+                    .get(zone)
+                    .is_some_and(|op| *op == ZoneOp::Retiring(target));
+                if retiring || !self.hosts(zone) {
+                    Ok(true)
+                } else {
+                    Err(error)
+                }
+            }
+            result => result,
+        }
+    }
+
+    fn deletion_matches(
         &self,
         zone: &str,
         decision: ReplicaDeletion,
@@ -1399,6 +1428,10 @@ impl ZoneRaftRegistry {
             if !self.inspect_deletion(zone_id, decision, ColdRead::Recover)? {
                 return Ok(());
             }
+            if let ReplicaDeletion::MountTarget(target) = decision {
+                self.creating
+                    .insert(zone_id.to_owned(), ZoneOp::Retiring(target));
+            }
             if !self.zones.contains_key(zone_id) {
                 ZonePersistence::cleanup_tombstoned(&self.base_path, zone_id)
                     .map_err(|error| TransportError::Connection(error.to_string()))?;
@@ -1769,6 +1802,26 @@ mod tests {
             !reg.deletion_outranks_disk("victim"),
             "deletion older than the replica's creation: a pre-deletion copy is not stale"
         );
+    }
+
+    #[test]
+    fn retirement_status_survives_unlink_before_catalog_removal() {
+        let dir = TempDir::new().unwrap();
+        let reg = ZoneRaftRegistry::new(dir.path().to_owned(), 1);
+        let target = [1; 16];
+        reg.hosted.insert("victim".to_owned());
+        reg.creating.insert("victim".to_owned(), ZoneOp::Removing);
+        assert!(reg.reports_retirement("victim", target).is_err());
+
+        // The sweeper has matched the original target and unlinked its disk.
+        reg.creating
+            .insert("victim".to_owned(), ZoneOp::Retiring(target));
+        assert!(reg.reports_retirement("victim", target).unwrap());
+        assert!(reg.reports_retirement("victim", [2; 16]).is_err());
+
+        reg.hosted.remove("victim");
+        reg.creating.remove("victim");
+        assert!(reg.reports_retirement("victim", target).unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
