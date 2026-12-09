@@ -979,6 +979,7 @@ mod tests {
 
     mod mount_recovery;
     mod retirement;
+    mod share;
     mod upgrade;
 
     fn record_stamped(updated_at_ms: i64) -> JournalRecord {

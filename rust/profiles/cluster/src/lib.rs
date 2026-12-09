@@ -4015,10 +4015,6 @@ async fn run_share(
             .map_err(|e| anyhow::anyhow!("create_zone({}): {}", new_zone_id, e))?;
     }
 
-    // No leader-wait dance here — ``share_subtree_core`` owns its
-    // leadership precondition internally (waits on ``new_zone_id``,
-    // the actual write target).  Reads on ``parent_zone`` are local
-    // sequential-consistency, no leader required.
     let copied = zm
         .share_subtree_core_async(parent_zone, path, new_zone_id)
         .await
