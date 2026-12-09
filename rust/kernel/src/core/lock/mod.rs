@@ -232,13 +232,6 @@ pub struct LockManager {
     /// Wrapped in ``RwLock`` so the install-time swap is atomic without
     /// blocking concurrent readers beyond one Arc clone.
     ///
-    /// The shared advisory-state Arc is NOT stored separately — it
-    /// lives inside the backend and is reached via
-    /// ``Locks::shared_state_arc``. The previous ``RwLock<Arc<Mutex
-    /// <LockState>>>`` field was a dual-storage SSOT violation: the
-    /// install path had to update both the backend slot and the state
-    /// slot in the right order, and a caller passing a mismatched
-    /// state Arc to ``install_locks`` would corrupt the read-side.
     locks: RwLock<Arc<dyn Locks>>,
     /// First-wins guard for ``install_locks``. Once the replicated
     /// HAL backend is wired, further installs are no-ops.
@@ -281,11 +274,6 @@ impl LockManager {
     /// first replicated mount the kernel sees); swapping HAL backends
     /// mid-flight would orphan committed holders.
     ///
-    /// The backend's ``shared_state_arc()`` is the new authoritative
-    /// advisory-state Arc — the HAL impl is responsible for merging
-    /// any existing local holders into it BEFORE the swap (the impl
-    /// does this in its own constructor).
-    ///
     /// Returns ``true`` if the backend was installed, ``false`` if a
     /// previous backend was already in place.
     pub fn install_locks(&self, backend: Arc<dyn Locks>) -> bool {
@@ -294,14 +282,6 @@ impl LockManager {
         }
         *self.locks.write() = backend;
         true
-    }
-
-    /// Snapshot the current advisory-state Arc — the distributed-
-    /// coordinator HAL setup path calls this to merge any existing
-    /// local holders into its own (replicated) map before the
-    /// install swap.
-    pub fn advisory_state_arc(&self) -> Arc<Mutex<SharedLockState>> {
-        self.locks.read().shared_state_arc()
     }
 
     /// True once ``install_locks`` has been called. Fast-path gate

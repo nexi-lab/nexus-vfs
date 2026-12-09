@@ -175,17 +175,17 @@ impl FullStateMachine {
         self.validate_owned_storage_reader(policy, false)
     }
 
-    pub(super) fn validate_owned_snapshot_policy(
+    pub(super) fn validate_owned_snapshot_policy<A>(
         &self,
-        snapshot: &Snapshot,
+        snapshot: &Snapshot<A>,
         policy: MembershipPolicy,
     ) -> Result<()> {
         self.validate_owned_snapshot_reader(snapshot, policy, false)
     }
 
-    pub(super) fn validate_owned_snapshot_reader(
+    pub(super) fn validate_owned_snapshot_reader<A>(
         &self,
-        snapshot: &Snapshot,
+        snapshot: &Snapshot<A>,
         policy: MembershipPolicy,
         replica_reader: bool,
     ) -> Result<()> {
@@ -202,7 +202,9 @@ impl FullStateMachine {
     }
 }
 
-fn snapshot_activation(snapshot: &Snapshot) -> Result<Option<super::ReplicaControlActivation>> {
+fn snapshot_activation<A>(
+    snapshot: &Snapshot<A>,
+) -> Result<Option<super::ReplicaControlActivation>> {
     let key = String::from_utf8(requirement_key()).map_err(storage_error)?;
     let activation_key =
         String::from_utf8(super::replica_activation::activation_key()).map_err(storage_error)?;
@@ -216,8 +218,8 @@ fn snapshot_activation(snapshot: &Snapshot) -> Result<Option<super::ReplicaContr
 }
 
 /// Full replicas and witnesses validate the same incoming reader requirements.
-pub(super) fn validate_snapshot_reader(
-    snapshot: &Snapshot,
+pub(super) fn validate_snapshot_reader<A>(
+    snapshot: &Snapshot<A>,
     policy: MembershipPolicy,
     replica_reader: bool,
 ) -> Result<()> {

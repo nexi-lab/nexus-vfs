@@ -549,9 +549,9 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     /// identity stays constant for the life of the state machine; only
     /// inner contents change (snapshot restore replaces ``*guard``, not
     /// the Arc). State machines without advisory state (witness, tests)
-    /// leave this ``None`` and ``advisory_state_blocking`` is unreachable
+    /// leave this ``None`` and ``advisory_view`` is unreachable
     /// for them.
-    advisory_handle: Option<Arc<parking_lot::Mutex<super::state_machine::LockState>>>,
+    advisory_handle: Option<super::ZoneLockView>,
 }
 
 impl<S: StateMachine + 'static> Clone for ZoneConsensus<S> {
@@ -751,11 +751,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         // / ``register_apply_observer`` are called from sync contexts
         // (kernel federation-mount install, DCache coherence).
         let apply_observers_slot = state_machine.apply_observers_slot();
-        // And for the advisory-lock state Arc — captured here so
-        // ``advisory_state_blocking`` returns the SSOT Arc directly
-        // without ``RwLock::blocking_read`` (which panics from inside
-        // a tokio runtime, e.g. the mount-apply callback that
-        // constructs ``DistributedLocks::new``).
+        // Mount callbacks can acquire this read view on a runtime worker.
         let advisory_handle = state_machine.advisory_handle();
         // The state machine is the SSOT for applied index — borrow its
         // atomic so sync readers can observe it without acquiring the
@@ -3237,26 +3233,11 @@ impl ZoneConsensus<super::state_machine::FullStateMachine> {
         sm.iter_dt_mount_entries()
     }
 
-    /// Sync handle to the state machine's shared advisory lock state.
-    ///
-    /// Returns a clone of the SSOT ``Arc<Mutex<LockState>>`` cached at
-    /// ``ZoneConsensus`` construction. No async lock involved — the
-    /// previous implementation called ``state_machine.blocking_read()``
-    /// which panics when invoked from inside a tokio runtime worker
-    /// (e.g. the mount-apply callback that constructs
-    /// ``DistributedLocks::new``).
-    ///
-    /// Sound because ``FullStateMachine.advisory`` holds the same Arc
-    /// for life — snapshot restore swaps inner ``LockState`` under the
-    /// existing parking_lot mutex (see ``FullStateMachine::restore_snapshot``).
-    pub fn advisory_state_blocking(
-        &self,
-    ) -> Arc<parking_lot::Mutex<crate::raft::state_machine::LockState>> {
-        Arc::clone(
-            self.advisory_handle
-                .as_ref()
-                .expect("FullStateMachine always returns Some(advisory_handle)"),
-        )
+    /// The mount reads applied grants from this zone without acquiring the async driver lock.
+    pub fn advisory_view(&self) -> super::ZoneLockView {
+        self.advisory_handle
+            .clone()
+            .expect("full replica owns an advisory table")
     }
 }
 

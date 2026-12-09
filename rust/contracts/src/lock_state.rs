@@ -1,23 +1,10 @@
-//! Advisory lock state — shared SSOT between kernel and raft.
+//! Advisory lock holders, hierarchy and capacity rules.
 //!
-//! After R14, advisory-lock state lives in exactly one place: a
-//! `BTreeMap<String, LockEntry>` wrapped in `Arc<parking_lot::Mutex<LockState>>`
-//! and shared between the kernel's `LockManager` and the raft crate's
-//! `FullStateMachine`. The `apply_*` methods are the state-transition
-//! primitives; raft apply and local-mode acquires both call them under
-//! the same mutex, so there is no divergence window between writers and
-//! readers. This matches the raft invariant that apply is an atomic
-//! commit point, not a tuple of writes that could partially observe
-//! each other.
-//!
-//! I/O locks (blocking read/write serialization) are kept local in the
-//! kernel's `LockManager` — they never replicate and are orthogonal to
-//! advisory locks.
+//! Kernel-local writers and the Raft state machine use the same transitions.
+//! The owning backend synchronizes its table and serves queries from it.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 mod committed;
@@ -414,7 +401,7 @@ impl<H: AsRef<HolderInfo>> HolderTable<H> {
 //     single-node deployments).
 //   - ``nexus_raft::federation::DistributedLocks`` — proposes a
 //     ``Command::{Acquire,Release,Force,Extend}Lock`` through a raft
-//     consensus node; apply writes into the shared ``LockState``.
+//     consensus node. Committed entries update its zone-local table.
 //
 // The trait lives in ``contracts`` because both kernel and raft crates
 // depend on ``contracts`` already, and the trait avoids a cyclic
@@ -450,26 +437,10 @@ pub trait Locks: Send + Sync {
     fn extend(&self, path: &str, lock_id: &str, ttl_secs: u32) -> Result<bool, String>;
 
     /// Read the full advisory lock record (or ``None`` if unlocked).
-    /// Implementations should route through ``LockState::get_lock`` so
-    /// expiry pruning is uniform across backends.
     fn get_lock(&self, path: &str) -> Option<LockInfo>;
 
     /// Enumerate locks under ``prefix``, capped at ``limit``.
-    /// Implementations should route through ``LockState::list_locks``
-    /// so expiry pruning is uniform across backends.
     fn list_locks(&self, prefix: &str, limit: usize) -> Vec<LockInfo>;
-
-    /// Return the shared advisory state Arc this backend reads and
-    /// writes against.
-    ///
-    /// ``LockManager::install_locks`` uses this to atomically swap the
-    /// kernel's read-side state Arc together with the backend — the
-    /// two MUST stay paired (every backend's reads/writes target its
-    /// own state Arc). Exposing it on the trait lets the install path
-    /// derive the new state Arc from the backend itself, removing a
-    /// caller-side mismatch foot-gun where the caller would otherwise
-    /// have to remember to pass the matching state Arc separately.
-    fn shared_state_arc(&self) -> Arc<Mutex<LockState>>;
 }
 
 // ── Tests ───────────────────────────────────────────────────────────

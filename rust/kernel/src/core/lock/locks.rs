@@ -32,8 +32,7 @@ impl LocalLocks {
         Self { state }
     }
 
-    /// Snapshot the shared state Arc — kept for symmetry with the
-    /// trait method ``shared_state_arc``; both surface the same Arc.
+    /// The local backend’s shared advisory state.
     pub fn state(&self) -> Arc<Mutex<LockState>> {
         self.state.clone()
     }
@@ -73,10 +72,6 @@ impl Locks for LocalLocks {
 
     fn list_locks(&self, prefix: &str, limit: usize) -> Vec<LockInfo> {
         self.state.lock().list_locks(prefix, limit)
-    }
-
-    fn shared_state_arc(&self) -> Arc<Mutex<LockState>> {
-        self.state.clone()
     }
 }
 

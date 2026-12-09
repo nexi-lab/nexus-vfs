@@ -171,12 +171,9 @@ Exposed via kernel syscalls:
 advisory lock (user-facing, TTL-based) are fundamentally different.
 Like Linux `i_rwsem` vs `flock(2)`.
 
-**D2: Advisory locks are metadata** — stored in redb `sm_locks` table (separate from
-FileMetadata), queryable, Raft-replicated in federation. Like HDFS leases in NameNode.
+**D2. Advisory lock state** lives in the owning backend's holder table. A replicated zone rebuilds its table from its Raft snapshot and committed log suffix.
 
-**D3: Kernel-owned, not service-owned** — Rust `Kernel::new()` constructs `LockManager`.
-Federation auto-upgrades via `upgrade_to_distributed()` at DLC mount time when
-Raft handle is provided — no Python factory wiring needed.
+**D3. Mount routing** selects the zone and subtree for advisory operations. The distributed coordinator supplies that zone’s lock backend. The local backend serves node-private paths.
 Exposed via kernel syscalls: `sys_lock`/`sys_unlock` (Tier 1), `lock_acquire`/`lock()`/`locked()` (Tier 2).
 Lock info via `sys_stat(include_lock=True)`, lock listing via `sys_readdir("/__sys__/locks/")`.
 
