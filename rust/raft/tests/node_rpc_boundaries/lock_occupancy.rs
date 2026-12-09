@@ -32,14 +32,16 @@ async fn leader_samples_live_holders_in_one_read_without_mutating_expired_record
     let mut client =
         ZoneApiServiceClient::new(connect(endpoint, &ca, tls.cert_pem, tls.key_pem).await);
     let now = nexus_raft::prelude::FullStateMachine::now();
-    for (holder, ttl_secs) in [("expired", 5), ("fresh", 3600)] {
+    // A zero-duration grant expires at the serving leader's grant time.
+    // Insert it last so no subsequent acquisition prunes the record.
+    for (holder, ttl_secs) in [("fresh", 3600), ("expired", 0)] {
         zone.propose(Command::AcquireLock {
             path: "/seat".into(),
             lock_id: holder.into(),
             max_holders: 2,
             ttl_secs,
             holder_info: holder.into(),
-            now_secs: now - 10,
+            now_secs: now,
         })
         .await
         .unwrap();
