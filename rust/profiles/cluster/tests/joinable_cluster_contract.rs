@@ -394,6 +394,18 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
     )
     .await
     .unwrap();
+    for (path, target) in [("/original", "original"), ("/shared", "shared")] {
+        rt.zone_mount("root", path, target, &format!("publish-{target}"), "")
+            .await
+            .unwrap();
+    }
+    let mut client = common::Vfs::dial_ready(port, BUDGET).await;
+    let path = "/original/tree/shelf/title";
+    let bytes = b"first edition on the original shelf";
+    client.write_file(path, bytes, "").await.unwrap();
+    let before = client.stat(path, "").await.unwrap();
+    assert!(before.found && !before.is_error && !before.content_id.is_empty());
+    drop(client);
     let (ok, out, err) = cli(
         &e,
         &[
@@ -458,9 +470,24 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
         assert!(ok, "{out} {err}");
     }
 
+    let published_parent = data.join("shared");
+    let backup = tmp.path().join("published-parent-backup");
+    std::fs::rename(&published_parent, &backup).unwrap();
+    common::copy_stopped_data(&backup, &published_parent);
+
     let mut founder = Daemon::spawn(&["--bind-addr", &adv], &e);
     founder.wait_ready(BUDGET).await.unwrap();
     let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+    let mut client = common::Vfs::dial_ready(port, BUDGET).await;
+    for spelling in [path, "/shared/shelf/title"] {
+        assert_eq!(client.read_file(spelling, "").await.unwrap(), bytes);
+        let file = client.stat(spelling, "").await.unwrap();
+        assert!(file.found && !file.is_error);
+        assert_eq!(file.content_id, before.content_id);
+        assert_eq!(file.gen, before.gen);
+        assert_eq!(file.zone_id, before.zone_id);
+    }
+    drop(client);
     assert_eq!(
         release_after_election(&mut rt, "original", "/tree/shelf", "release-original").await,
         1

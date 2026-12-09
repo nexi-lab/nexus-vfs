@@ -72,7 +72,7 @@ jobs:
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib kernel::mount::tests
       - name: Retired native mounts reject discovery from in-flight peer reads
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib core::vfs_router::drivers::retirement_tests
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib -- core::vfs_router::drivers::retirement_tests core::vfs_router::namespace::tests
       - name: Native observations across remount, disk loss and reopen
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test native_observation_publication
@@ -106,8 +106,9 @@ jobs:
       - name: Boot mount grants, physical routing and cold recovery
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: |
-          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --lib -- zone_runtime::tests::mount_recovery:: distributed_coordinator::tests::managed_unlink:: raft::state_machine::mount_parent:: preparing_one_parent_reader --test-threads=2
+          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --lib -- zone_runtime::tests::mount_recovery:: zone_meta_store::views:: distributed_coordinator::tests::managed_unlink:: raft::state_machine::mount_parent:: preparing_one_parent_reader --test-threads=2
           cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --test test_discover_zones -- --test-threads=2
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract offline_share_preserves_a_nested_target_across_restart_and_retry -- --exact
       - name: "File format admission with a running rc.21 voter or learner"
         if: runner.os == 'Linux'
         env:

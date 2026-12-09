@@ -299,10 +299,21 @@ mod tests {
         cold: BTreeSet<String>,
     ) -> Fixture {
         let projection = Arc::new(MountProjection::default());
+        let store = Arc::new(LocalMetaStore::in_memory().unwrap());
         let images: BTreeMap<_, _> = rows
             .into_iter()
             .map(|(zone, rows)| {
-                let image = Arc::new(MountDeclarations::new(projection.clone()));
+                let store = store.clone();
+                let image = Arc::new(MountDeclarations::for_store(
+                    projection.clone(),
+                    None,
+                    Box::new(move |_, _| {
+                        Ok(super::super::MountedStorage {
+                            metadata: store.clone(),
+                            publisher: None,
+                        })
+                    }),
+                ));
                 image.replace(rows);
                 (zone, image)
             })
@@ -314,7 +325,6 @@ mod tests {
         let opened = opens.clone();
         let revisions = projection.clone();
         let cold = parking_lot::Mutex::new(cold);
-        let store = Arc::new(LocalMetaStore::in_memory().unwrap());
         let ns = MountNamespace::new(
             projection,
             Box::new(move |zone, open| {
@@ -332,12 +342,6 @@ mod tests {
                     opened.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(ZoneImage::Ready(image.clone()))
-            }),
-            Box::new(move |_, _, _| {
-                Ok(super::super::MountedStorage {
-                    metadata: store.clone(),
-                    publisher: None,
-                })
             }),
         );
         let router = VFSRouter::new();

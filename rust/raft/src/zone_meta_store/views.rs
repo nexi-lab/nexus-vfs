@@ -1,51 +1,90 @@
 use super::{FullStateMachine, MetaStoreError, ZoneBinding, ZoneConsensus, ZoneMetaStore};
-use crate::raft::ZoneRaftRegistry;
 use lru::LruCache;
 use parking_lot::Mutex;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::runtime::Handle;
 
 type Views = LruCache<(String, String), Arc<super::files::ReplicatedFiles>>;
 
+/// One registry entry owns both the applied declarations and the alias views.
+/// A captured image can outlive retirement without keeping its Raft group open.
+pub(crate) struct ResidentMountDeclarations {
+    pub(crate) image: Arc<kernel::vfs_router::MountDeclarations>,
+    views: Arc<MountedViews>,
+}
+
+impl ResidentMountDeclarations {
+    pub(crate) fn new(
+        node: &ZoneConsensus<FullStateMachine>,
+        projection: &Arc<kernel::vfs_router::MountProjection>,
+        runtime: &Handle,
+    ) -> Self {
+        let views = Arc::new(MountedViews::new(node));
+        let selected = Arc::downgrade(&views);
+        let runtime = runtime.clone();
+        let image = kernel::vfs_router::MountDeclarations::for_store(
+            projection.clone(),
+            Some(node.coherence_id()),
+            Box::new(move |surface, subtree| {
+                let views = MountedViews::acquire(&selected)?;
+                Ok(views.storage(&runtime, surface, subtree))
+            }),
+        );
+        Self {
+            image: Arc::new(image),
+            views,
+        }
+    }
+
+    pub(crate) fn belongs_to(&self, node: &ZoneConsensus<FullStateMachine>) -> bool {
+        self.views.node.coherence_id() == node.coherence_id()
+    }
+}
+
+impl Drop for ResidentMountDeclarations {
+    fn drop(&mut self) {
+        self.image.retired();
+    }
+}
+
 pub(super) struct MountedViews {
     pub(super) node: Arc<ZoneConsensus<FullStateMachine>>,
-    views: Mutex<Views>,
+    views: OnceLock<Mutex<Views>>,
 }
 
 impl MountedViews {
+    pub(super) fn acquire(selected: &Weak<Self>) -> Result<Arc<Self>, MetaStoreError> {
+        selected.upgrade().ok_or_else(|| {
+            MetaStoreError::Unavailable("the mounted zone instance has retired".into())
+        })
+    }
+
     fn new(node: &ZoneConsensus<FullStateMachine>) -> Self {
         // Bound retained alias adapters independently of the number of mount declarations.
         Self {
             node: Arc::new(node.clone()),
-            views: Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap())),
+            views: OnceLock::new(),
         }
     }
-}
 
-pub(crate) fn resident_storage(
-    registry: &ZoneRaftRegistry,
-    runtime: &Handle,
-    zone: &str,
-    surface: &str,
-    subtree: &str,
-) -> Result<kernel::vfs_router::MountedStorage, MetaStoreError> {
-    let views = registry
-        .resident_resource(zone, MountedViews::new)
-        .ok_or_else(|| MetaStoreError::Unavailable(format!("zone {zone} is unavailable")))?;
-    let files = views.get(runtime, surface, subtree);
-    let metadata = files.0.clone();
-    let publisher = views
-        .node
-        .file_reader_prepared()
-        .then_some(files as Arc<dyn kernel::abc::object_store::FilePublisher>);
-    Ok(kernel::vfs_router::MountedStorage {
-        metadata,
-        publisher,
-    })
-}
-
-impl MountedViews {
+    fn storage(
+        self: &Arc<Self>,
+        runtime: &Handle,
+        surface: &str,
+        subtree: &str,
+    ) -> kernel::vfs_router::MountedStorage {
+        let files = self.get(runtime, surface, subtree);
+        let metadata = files.0.clone();
+        let publisher = self
+            .node
+            .file_reader_prepared()
+            .then_some(files as Arc<dyn kernel::abc::object_store::FilePublisher>);
+        kernel::vfs_router::MountedStorage {
+            metadata,
+            publisher,
+        }
+    }
     fn get(
         self: &Arc<Self>,
         runtime: &Handle,
@@ -53,7 +92,10 @@ impl MountedViews {
         subtree: &str,
     ) -> Arc<super::files::ReplicatedFiles> {
         let key = (surface.to_owned(), subtree.to_owned());
-        let mut views = self.views.lock();
+        let mut views = self
+            .views
+            .get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap())))
+            .lock();
         if let Some(view) = views.get(&key) {
             return view.clone();
         }
@@ -75,6 +117,7 @@ impl MountedViews {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raft::ZoneRaftRegistry;
     use kernel::meta_store::MetaStore;
     fn resident_view(
         registry: &ZoneRaftRegistry,
@@ -83,7 +126,12 @@ mod tests {
         surface: &str,
         subtree: &str,
     ) -> Result<Arc<dyn MetaStore>, MetaStoreError> {
-        resident_storage(registry, runtime, zone, surface, subtree).map(|s| s.metadata)
+        let resident = registry
+            .resident_resource(zone, |node| {
+                ResidentMountDeclarations::new(node, &Default::default(), runtime)
+            })
+            .ok_or_else(|| MetaStoreError::Unavailable(format!("zone {zone} is unavailable")))?;
+        Ok(resident.views.storage(runtime, surface, subtree).metadata)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
