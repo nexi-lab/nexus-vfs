@@ -92,9 +92,7 @@ pub enum Command {
         ttl_secs: u32,
         /// Information about the holder (e.g., "agent:xxx").
         holder_info: String,
-        /// Wall-clock timestamp captured at proposal time (Unix secs).
-        /// All replicas use this value instead of local clocks to ensure
-        /// deterministic state machine application.
+        /// Unix seconds at grant admission. Replicas replay this value verbatim.
         now_secs: u64,
     },
 
@@ -114,9 +112,7 @@ pub enum Command {
         lock_id: String,
         /// New TTL in seconds (from now).
         new_ttl_secs: u32,
-        /// Wall-clock timestamp captured at proposal time (Unix secs).
-        /// All replicas use this value instead of local clocks to ensure
-        /// deterministic state machine application (Issue #3029 / Bug 1).
+        /// Unix seconds at renewal admission. Replicas replay this value verbatim.
         now_secs: u64,
     },
 
