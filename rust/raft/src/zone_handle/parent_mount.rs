@@ -67,60 +67,6 @@ impl ZoneHandle {
         }
     }
 
-    /// Capture the original physical history and, for unmount, its path generation
-    /// at one applied read point. A new managed data zone already has a committed
-    /// identity even when it has never published a mount.
-    pub(crate) async fn select_mount_parent(
-        &self,
-        unmount_path: Option<&str>,
-    ) -> Result<(Id, Option<u64>)> {
-        let selected = self
-            .node
-            .confirmed_read(|sm| {
-                if let Some(parent) = sm.mount_parent_identity()? {
-                    if parent.zone != self.zone_id() {
-                        return Err(RaftError::InvalidState("wrong parent zone".into()));
-                    }
-                    let generation = unmount_path
-                        .map(|path| sm.mount_generation_at(parent.id, path))
-                        .transpose()?
-                        .flatten();
-                    return Ok(Some((parent.id, generation)));
-                }
-                if let Some(id) = sm.mount_reference_target()? {
-                    if let Some(path) = unmount_path {
-                        if let Some(bytes) = sm.get_metadata(path)? {
-                            let row = crate::zone_manager::decode_file_metadata(&bytes)
-                                .map_err(|e| RaftError::Storage(e.to_string()))?;
-                            if row.entry_type == crate::zone_manager::DT_MOUNT {
-                                return Err(RaftError::InvalidState(
-                                    "original mount has no enrolled generation".into(),
-                                ));
-                            }
-                        }
-                    }
-                    return Ok(Some((id, None)));
-                }
-                Ok(None)
-            })
-            .await?;
-        if let Some(selected) = selected {
-            return Ok(selected);
-        }
-        // A private root or older history can have neither physical identifier.
-        // Commit one before its journal can bind an operation to this history.
-        let parent = self.ensure_mount_parent().await?;
-        let generation = match unmount_path {
-            Some(path) => {
-                self.node
-                    .confirmed_read(|sm| sm.mount_generation_at(parent.id, path))
-                    .await?
-            }
-            None => None,
-        };
-        Ok((parent.id, generation))
-    }
-
     pub(crate) async fn qualify_mount_parent(
         &self,
         expected: Id,
@@ -182,13 +128,14 @@ impl ZoneHandle {
                 return Ok(Some(Status::TargetRefused(Decision::Closed)))
             }
             DeclaredSlot::Unenrolled(inventory) => {
-                let occupied = tokio::task::spawn_blocking(move || inventory.contains_mount())
-                    .await
-                    .map_err(|error| RaftError::Storage(error.to_string()))??;
-                if occupied {
-                    return Err(RaftError::InvalidState(
-                        "existing mounts require parent enrollment".into(),
-                    ));
+                let occupied =
+                    tokio::task::spawn_blocking(move || inventory.first_mount_path(None))
+                        .await
+                        .map_err(|error| RaftError::Storage(error.to_string()))??;
+                if let Some(path) = occupied {
+                    return Err(RaftError::InvalidState(format!(
+                        "existing mount {path} requires parent enrollment"
+                    )));
                 }
                 (self.ensure_mount_parent().await?.id, None)
             }

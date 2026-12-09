@@ -35,7 +35,9 @@ fn losing_each_target_reply_recovers_the_original_mount_and_release_after_restar
             let source = backend.zm.get_zone(PARENT).unwrap();
             let target = backend.zm.get_zone(TARGET).unwrap().consensus_node();
             let rt = source.runtime_handle();
-            let (parent, generation) = rt.block_on(source.select_mount_parent(Some(PATH))).unwrap();
+            let (parent, generation) = rt
+                .block_on(mounts::select_mount_parent(&source, Some(PATH)))
+                .unwrap();
             let intent = if granting {
                 assert!(generation.is_none());
                 let target = rt

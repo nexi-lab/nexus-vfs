@@ -110,3 +110,110 @@ fn runtime_mounts_share_grants_with_operator_release_across_restart() {
     );
     backend.zm.shutdown();
 }
+
+#[test]
+fn flat_parent_keeps_its_original_alias_and_operation_ids() {
+    check_original_alias(NewZone::Plain);
+}
+
+#[test]
+fn physical_parent_keeps_its_original_alias_and_operation_ids() {
+    check_original_alias(NewZone::MountTarget);
+}
+
+fn check_original_alias(layout: NewZone) {
+    const OLD: &str = "original-target";
+    const NEW: &str = "replacement-target";
+    let dir = tempfile::tempdir().unwrap();
+    let parent_zone = "parent-zone";
+    let open = || {
+        let (backend, _) = open_backend(dir.path());
+        for (zone, origin) in [
+            (parent_zone, layout),
+            (OLD, NewZone::Plain),
+            (NEW, NewZone::MountTarget),
+        ] {
+            let group = backend.zm.create_zone_with(zone, origin).unwrap();
+            assert!(group.wait_for_leader(Duration::from_secs(10)));
+        }
+        backend
+    };
+    let mount = ZoneMountRequest {
+        mutation: Some(ZoneMutationHeader {
+            operation_id: "new-alias".into(),
+            ..Default::default()
+        }),
+        parent_zone_id: parent_zone.into(),
+        mount_path: "/new".into(),
+        target_zone_id: NEW.into(),
+        ..Default::default()
+    };
+    let unmount = ZoneUnmountRequest {
+        mutation: Some(ZoneMutationHeader {
+            operation_id: "old-alias".into(),
+            ..Default::default()
+        }),
+        parent_zone_id: parent_zone.into(),
+        mount_path: "/original".into(),
+        ..Default::default()
+    };
+    let original = {
+        let backend = open();
+        backend
+            .zm
+            .mount_subtree(parent_zone, "/original", OLD, "/kept", true)
+            .unwrap();
+        let raw = backend
+            .zm
+            .get_zone(parent_zone)
+            .unwrap()
+            .get_metadata("/original")
+            .unwrap()
+            .unwrap();
+        backend.zm.shutdown();
+        raw
+    };
+    for _ in 0..2 {
+        let backend = open();
+        let parent = backend.zm.get_zone(parent_zone).unwrap();
+        let before = parent.last_log_index();
+        for (id, result) in [
+            ("new-alias", backend.zone_mount(&mount)),
+            ("old-alias", backend.zone_unmount(&unmount)),
+        ] {
+            let error = result.unwrap_err();
+            let record = backend.journal.lookup(id).unwrap();
+            assert!(
+                record.is_none(),
+                "{id} was claimed before enrollment: {record:?}"
+            );
+            assert!(
+                matches!(error, ZoneRuntimeError::RecoveryRequired(_)),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("/original"), "{error:?}");
+        }
+        assert_eq!(
+            parent.get_metadata("/original").unwrap(),
+            Some(original.clone())
+        );
+        assert!(parent.get_metadata("/new").unwrap().is_none());
+        assert_eq!(
+            backend.zm.get_links_count_linearizable(OLD).unwrap(),
+            Some(1)
+        );
+        assert_eq!(parent.last_log_index(), before);
+        backend.zm.shutdown();
+    }
+    let backend = open();
+    backend.zm.unmount(parent_zone, "/original").unwrap();
+    assert_eq!(
+        backend.zm.get_links_count_linearizable(OLD).unwrap(),
+        Some(0)
+    );
+    let receipt = backend.zone_mount(&mount).unwrap();
+    assert_eq!(receipt.outcome, "MOUNTED");
+    assert_eq!(receipt.mount.unwrap().i_links_count, 1);
+    assert!(backend.zone_mount(&mount).unwrap().replayed);
+    backend.zm.shutdown();
+}
