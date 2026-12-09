@@ -30,12 +30,23 @@ pub(super) fn overlaps_slot(
 pub(crate) struct MountInventory(ReadOnlyTable<&'static [u8], &'static [u8]>);
 
 impl MountInventory {
-    pub(crate) fn contains_mount(&self) -> Result<bool> {
-        contains_mount(&self.0)
+    pub(crate) fn first_mount_path(&self, selected: Option<&str>) -> Result<Option<String>> {
+        if let Some(path) = selected {
+            if let Some(value) = self.0.get(path.as_bytes()).map_err(failed)? {
+                let row =
+                    crate::zone_manager::decode_file_metadata(value.value()).map_err(failed)?;
+                if row.entry_type == crate::zone_manager::DT_MOUNT {
+                    return Ok(Some(path.to_string()));
+                }
+            }
+        }
+        Ok(first_mount(&self.0)?.map(|key| String::from_utf8_lossy(key.value()).into_owned()))
     }
 }
 
-fn contains_mount(rows: &impl ReadableTable<&'static [u8], &'static [u8]>) -> Result<bool> {
+fn first_mount<'a>(
+    rows: &'a impl ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<Option<redb::AccessGuard<'a, &'static [u8]>>> {
     for row in rows.range(&b"/"[..]..).map_err(failed)? {
         let (key, value) = row.map_err(failed)?;
         if !key.value().starts_with(b"/") {
@@ -45,10 +56,10 @@ fn contains_mount(rows: &impl ReadableTable<&'static [u8], &'static [u8]>) -> Re
             .ok()
             .is_some_and(|m| m.entry_type == crate::zone_manager::DT_MOUNT)
         {
-            return Ok(true);
+            return Ok(Some(key));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 impl Command {
@@ -133,10 +144,11 @@ impl FullStateMachine {
         let rows = txn
             .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
             .map_err(failed)?;
-        contains_mount(&rows)
+        let occupied = first_mount(&rows)?.is_some();
+        Ok(occupied)
     }
 
-    pub(super) fn mount_inventory(&self) -> Result<MountInventory> {
+    pub(crate) fn mount_inventory(&self) -> Result<MountInventory> {
         let txn = self.metadata.raw_db().begin_read().map_err(failed)?;
         let rows = txn
             .open_table(TableDefinition::new(self.metadata.name()))

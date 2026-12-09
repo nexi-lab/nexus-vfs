@@ -579,8 +579,11 @@ fn unenrolled_inventory_keeps_its_read_point_across_namespace_apply() {
         )
         .unwrap();
     assert!(matches!(result, CommandResult::Success));
-    assert!(!empty.contains_mount().unwrap());
-    assert!(observe(&sm).contains_mount().unwrap());
+    assert_eq!(empty.first_mount_path(None).unwrap(), None);
+    assert_eq!(
+        observe(&sm).first_mount_path(None).unwrap().as_deref(),
+        Some("/team")
+    );
 }
 
 #[test]
