@@ -40,7 +40,8 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             let policy = self.config.membership_policy;
             let readers = crate::raft::StorageReaders::for_member(
                 self.replica_control_reader_prepared,
-                self.member_reader_mask.load(std::sync::atomic::Ordering::Acquire),
+                self.member_reader_mask
+                    .load(std::sync::atomic::Ordering::Acquire),
             );
             let worker = tokio::task::spawn_blocking(move || {
                 log.apply_snapshot(&image)?;
@@ -53,7 +54,8 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     .map_err(|e| RaftError::Storage(format!("restore snapshot: {e}")))?;
                 Ok(Some(InstalledFormats {
                     replica_control: state.replica_control_activation()?.is_some(),
-                    required_member_readers: log.membership_reader_baseline()? | state.required_member_readers()?,
+                    required_member_readers: log.membership_reader_baseline()?
+                        | state.required_member_readers()?,
                     mount_target: state.mount_target_initialized()?,
                     files: state.file_format_enabled()?,
                 }))
@@ -79,7 +81,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         let formats = result.map_err(|e| RaftError::Storage(format!("snapshot worker: {e}")))??;
         if let Some(formats) = formats {
             self.replica_control_active = formats.replica_control;
-            self.required_member_readers.store(formats.required_member_readers, std::sync::atomic::Ordering::Release);
+            self.required_member_readers.store(
+                formats.required_member_readers,
+                std::sync::atomic::Ordering::Release,
+            );
             self.mount_target_active = formats.mount_target;
             self.file_format_active
                 .store(formats.files, std::sync::atomic::Ordering::Release);

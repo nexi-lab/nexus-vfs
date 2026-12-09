@@ -550,8 +550,7 @@ impl FullStateMachine {
             .get(&parent_key)
             .map(|v| bincode::deserialize::<super::mount_parent::Parent>(v))
             .transpose()?;
-        let domains =
-            ReaderDomains::decode(snapshot.control_state.get(&marker).copied())?;
+        let domains = ReaderDomains::decode(snapshot.control_state.get(&marker).copied())?;
         let current = self.control_state.get(&requirement_key())?;
         let selected = ReaderDomains::decode(current.as_deref())?.selected_members;
         if snapshot.last_applied >= self.last_applied_index()
