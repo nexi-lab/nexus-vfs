@@ -58,6 +58,33 @@ fn settle(sm: &mut FullStateMachine, operation: Target, decision: Decision) -> O
 }
 
 #[test]
+fn subtree_scan_rejects_an_invalid_key_only_under_the_requested_directory() {
+    let store = RedbStore::open_temporary().unwrap();
+    let sm = FullStateMachine::new(&store).unwrap();
+    sm.metadata.set(b"/docs", b"dir").unwrap();
+    sm.metadata.set(b"/docs/a", b"file").unwrap();
+    sm.metadata.set(b"/docs-archive/\xff", b"bad").unwrap();
+    let mut paths = Vec::new();
+    sm.namespace_view()
+        .unwrap()
+        .visit_subtree("/docs", |path, _| {
+            paths.push(path.to_owned());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(paths, ["/docs", "/docs/a"]);
+    sm.metadata.set(b"/docs/\xff", b"bad").unwrap();
+    let error = sm
+        .namespace_view()
+        .unwrap()
+        .visit_subtree("/docs", |_, _| Ok(()))
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("invalid metadata path under '/docs/'"));
+}
+
+#[test]
 fn reservations_recover_in_order_and_show_only_settled_grants() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("parent");

@@ -1,11 +1,13 @@
 //! Copy namespace entries and publish nested mounts in the destination zone.
 use super::*;
+use crate::raft::metadata_image::overlay_fields;
 use crate::raft::mount_parent::{NamespaceView, Selection, Status};
-use crate::transport::proto::nexus::core::FileMetadata;
-use prost::Message;
 
 struct CopiedMount {
-    row: FileMetadata,
+    path: String,
+    target: String,
+    subtree: String,
+    bytes: Vec<u8>,
     selection: Option<Selection>,
 }
 
@@ -13,15 +15,6 @@ struct SubtreeCopy {
     rows: Vec<(String, Vec<u8>)>,
     mounts: Vec<CopiedMount>,
     count: usize,
-}
-
-fn subtree_entries(view: &NamespaceView, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
-    let scan = if prefix.is_empty() { "/" } else { prefix };
-    Ok(view
-        .entries(scan)?
-        .into_iter()
-        .filter(|(key, _)| path_matches_prefix(key, prefix))
-        .collect())
 }
 
 impl SubtreeCopy {
@@ -38,38 +31,35 @@ impl SubtreeCopy {
             count: 0,
         };
         let mut root_written = false;
-        for (path, original) in subtree_entries(&source, prefix)? {
-            let mut row = match decode_file_metadata(&original) {
-                Ok(row) => row,
-                Err(error) => {
-                    tracing::warn!(%source_zone, %path, %error, "skipping undecodable subtree entry");
-                    continue;
-                }
-            };
+        source.visit_subtree(prefix, |path, original| {
+            let row = decode_file_metadata(original).map_err(|error| {
+                RaftError::Storage(format!(
+                    "decode source entry '{source_zone}:{path}': {error}"
+                ))
+            })?;
             let relative = &path[prefix.len()..];
-            row.path = if relative.is_empty() {
-                "/".into()
-            } else {
-                relative.into()
-            };
-            row.zone_id = dest_zone.into();
-            if row.path == "/" {
-                row.entry_type = DT_DIR;
-                root_written = true;
-            }
-            let bytes = row.encode_to_vec();
-            let needs_copy = dest.needs_copy(&row.path, &bytes)?;
-            if row.entry_type == DT_MOUNT {
+            let destination = if relative.is_empty() { "/" } else { relative };
+            let root = destination == "/";
+            root_written |= root;
+            let patch = encode_file_metadata(
+                destination,
+                if root { DT_DIR } else { DT_REG },
+                dest_zone,
+                "",
+            );
+            let bytes = overlay_fields(original, &patch)?;
+            let needs_copy = dest.needs_copy(destination, &bytes)?;
+            if !root && row.entry_type == DT_MOUNT {
                 if row.target_zone_id.is_empty() {
                     return Err(RaftError::InvalidState(format!(
                         "source mount '{source_zone}:{path}' has no target"
                     )));
                 }
-                let selection = source.mount_selection(source_zone, &path, &row.target_zone_id)?;
+                let selection = source.mount_selection(source_zone, path, &row.target_zone_id)?;
                 if let Some(selected) = &selection {
                     if original
                         != encode_mount_metadata(
-                            &path,
+                            path,
                             source_zone,
                             &selected.zone,
                             &selected.subtree,
@@ -78,12 +68,19 @@ impl SubtreeCopy {
                         return Err(RaftError::InvalidState(format!("source mount '{source_zone}:{path}' differs from its selected routing image")));
                     }
                 }
-                copy.mounts.push(CopiedMount { row, selection });
+                copy.mounts.push(CopiedMount {
+                    path: destination.into(),
+                    target: row.target_zone_id,
+                    subtree: row.target_subtree,
+                    bytes,
+                    selection,
+                });
             } else if needs_copy {
-                copy.rows.push((row.path, bytes));
+                copy.rows.push((destination.into(), bytes));
             }
             copy.count += 1;
-        }
+            Ok(())
+        })?;
         if !root_written {
             let bytes = encode_file_metadata("/", DT_DIR, dest_zone, "");
             if dest.needs_copy("/", &bytes)? {
@@ -103,7 +100,12 @@ impl ZoneManager {
             self.rt().handle(),
             source.with_state_machine(FullStateMachine::namespace_view),
         )?;
-        Ok(subtree_entries(&view, &prefix)?.len())
+        let mut count = 0;
+        view.visit_subtree(&prefix, |_, _| {
+            count += 1;
+            Ok(())
+        })?;
+        Ok(count)
     }
 
     fn share_zone(&self, zone: &str) -> Result<Arc<ZoneHandle>> {
@@ -146,8 +148,7 @@ impl ZoneManager {
     }
 
     fn copy_nested_mount(&self, dest: &ZoneHandle, mount: CopiedMount) -> Result<()> {
-        let CopiedMount { row, selection } = mount;
-        let target = self.share_zone(&row.target_zone_id)?;
+        let target = self.share_zone(&mount.target)?;
         let rt = self.rt().handle();
         if self.deleted_newer_than_disk(target.zone_id()) {
             return Err(RaftError::InvalidState(format!(
@@ -157,28 +158,28 @@ impl ZoneManager {
         }
         match bridge_block_on(
             rt,
-            dest.publish_copied_mount(&row.path, &target, selection.as_ref()),
+            dest.publish_copied_mount(&mount.path, &target, mount.selection.as_ref()),
         )? {
             Some(Status::Mounted) => Ok(()),
             Some(status) => Err(RaftError::InvalidState(format!(
                 "could not publish nested mount '{}': {status:?}",
-                row.path
+                mount.path
             ))),
             None => {
                 self.mount_flat_subtree(
                     dest,
                     &target,
-                    &row.path,
-                    &row.target_subtree,
-                    row.encode_to_vec(),
+                    &mount.path,
+                    &mount.subtree,
+                    mount.bytes.clone(),
                     true,
                 )?;
-                if plain_mount_entry(rt, &dest.consensus_node(), &row.path)?.as_ref() != Some(&row)
+                if plain_mount_image(rt, &dest.consensus_node(), &mount.path)? != Some(mount.bytes)
                 {
                     return Err(RaftError::InvalidState(format!(
                         "destination mount '{}:{}' changed during share",
                         dest.zone_id(),
-                        row.path
+                        mount.path
                     )));
                 }
                 Ok(())

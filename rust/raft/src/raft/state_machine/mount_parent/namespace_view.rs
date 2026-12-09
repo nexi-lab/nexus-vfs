@@ -21,8 +21,34 @@ impl FullStateMachine {
 }
 
 impl NamespaceView {
-    pub(crate) fn entries(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        FullStateMachine::list_metadata_in(&self.txn, TREE_METADATA, prefix)
+    /// Visit the root and its descendants at one applied index. An empty prefix
+    /// selects all absolute paths, including the zone root.
+    pub(crate) fn visit_subtree(
+        &self,
+        prefix: &str,
+        mut visit: impl FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if !prefix.is_empty() {
+            if let Some(root) = self.metadata.get(prefix.as_bytes()).map_err(failed)? {
+                visit(prefix, root.value())?;
+            }
+        }
+        let descendants = format!("{prefix}/");
+        for entry in self
+            .metadata
+            .range::<&[u8]>(descendants.as_bytes()..)
+            .map_err(failed)?
+        {
+            let (key, value) = entry.map_err(failed)?;
+            if !key.value().starts_with(descendants.as_bytes()) {
+                break;
+            }
+            let path = std::str::from_utf8(key.value()).map_err(|e| {
+                RaftError::Storage(format!("invalid metadata path under '{descendants}': {e}"))
+            })?;
+            visit(path, value.value())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn mount_selection(
@@ -44,7 +70,10 @@ impl NamespaceView {
         if current.value() == bytes {
             return Ok(false);
         }
-        if decode_file_metadata(current.value()).is_ok_and(|m| m.entry_type == DT_MOUNT) {
+        let existing = decode_file_metadata(current.value()).map_err(|error| {
+            RaftError::Storage(format!("decode destination entry '{path}': {error}"))
+        })?;
+        if existing.entry_type == DT_MOUNT {
             return Err(RaftError::InvalidState(format!(
                 "unmount the existing destination at '{path}' before replacing it"
             )));
