@@ -81,7 +81,7 @@ impl RaftStorage {
         if let Some(bytes) = storage.state.get(KEY_FIRST_INDEX)? {
             reader_format::LogBoundary::decode(Some(&bytes))?;
         } else {
-            storage.update_log_boundary(None, false)?;
+            storage.initialize_log_boundary()?;
         }
 
         Ok(storage)
