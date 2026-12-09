@@ -1,8 +1,8 @@
 //! A single applied image of namespace rows and their physical mount selections.
 use super::super::{mount_rows::failed, FullStateMachine, TREE_METADATA};
-use super::Selection;
+use super::MountWithdrawal;
 use crate::raft::{RaftError, Result};
-use crate::zone_manager::{decode_file_metadata, DT_MOUNT};
+use crate::zone_manager::{decode_file_metadata, encode_mount_metadata, DT_MOUNT};
 use redb::{ReadOnlyTable, ReadTransaction, ReadableDatabase, TableDefinition};
 
 pub(crate) struct NamespaceView {
@@ -13,14 +13,29 @@ pub(crate) struct NamespaceView {
 impl FullStateMachine {
     pub(crate) fn namespace_view(&self) -> Result<NamespaceView> {
         let txn = self.metadata.raw_db().begin_read().map_err(failed)?;
-        let metadata = txn
-            .open_table(TableDefinition::new(TREE_METADATA))
-            .map_err(failed)?;
-        Ok(NamespaceView { txn, metadata })
+        NamespaceView::open(txn)
     }
 }
 
 impl NamespaceView {
+    pub(super) fn open(txn: ReadTransaction) -> Result<Self> {
+        let metadata = txn
+            .open_table(TableDefinition::new(TREE_METADATA))
+            .map_err(failed)?;
+        Ok(Self { txn, metadata })
+    }
+
+    pub(super) fn transaction(&self) -> &ReadTransaction {
+        &self.txn
+    }
+
+    pub(super) fn applied_index(&self) -> Result<u64> {
+        let value = self
+            .metadata
+            .get(super::super::KEY_LAST_APPLIED)
+            .map_err(failed)?;
+        super::super::decode_last_applied(value.as_ref().map(|v| v.value()))
+    }
     /// Visit the root and its descendants at one applied index. An empty prefix
     /// selects all absolute paths, including the zone root.
     pub(crate) fn visit_subtree(
@@ -51,16 +66,27 @@ impl NamespaceView {
         Ok(())
     }
 
-    pub(crate) fn mount_selection(
+    pub(crate) fn published_slot(
         &self,
         zone: &str,
         path: &str,
         target: &str,
-    ) -> Result<Option<Selection>> {
-        Ok(
-            FullStateMachine::selected_mount_in(&self.txn, zone, path, Some(target))?
-                .map(|slot| slot.target),
-        )
+        image: &[u8],
+    ) -> Result<Option<MountWithdrawal>> {
+        if target.is_empty() {
+            return Err(RaftError::InvalidState(format!(
+                "mount '{zone}:{path}' has no target"
+            )));
+        }
+        let selected = FullStateMachine::selected_mount_in(&self.txn, zone, path, Some(target))?;
+        if let Some(slot) = &selected {
+            if image != encode_mount_metadata(path, zone, &slot.target.zone, &slot.target.subtree) {
+                return Err(RaftError::InvalidState(format!(
+                    "mount '{zone}:{path}' differs from its selected routing image"
+                )));
+            }
+        }
+        Ok(selected)
     }
 
     pub(crate) fn needs_copy(&self, path: &str, bytes: &[u8]) -> Result<bool> {

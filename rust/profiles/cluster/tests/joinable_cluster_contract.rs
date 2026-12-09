@@ -33,6 +33,42 @@ const MOUNT: &str = "/agents";
 const PUBLISHES_NOTHING: &str = "this node publishes NO federation zone";
 const PUBLISHES_SOMETHING: &str = "federation zone(s) — a joiner pointed here";
 
+fn stopped_mounts(data: &std::path::Path, env: &[(&str, &str)], zone: &str) -> serde_json::Value {
+    let files = [
+        data.join(zone).join("raft/raft.redb"),
+        data.join(zone).join("sm"),
+    ];
+    let before = files.each_ref().map(|file| std::fs::read(file).unwrap());
+    let args = [
+        "doctor",
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--zone",
+        zone,
+    ];
+    let (ok, out, err) = cli(env, &args);
+    assert!(ok, "{out} {err}");
+    let (ok, out, err) = cli(env, &[&args[..], &["--mounts"]].concat());
+    assert!(ok, "{out} {err}");
+    for (file, original) in files.iter().zip(before) {
+        assert!(
+            std::fs::read(file).unwrap() == original,
+            "doctor modified {}",
+            file.display()
+        );
+    }
+    let image: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(image["zone"], zone);
+    let applied = image["local_applied_index"].as_u64().unwrap();
+    let commit = image["local_commit_index"].as_u64().unwrap();
+    assert!(
+        applied > 0
+            && applied <= commit
+            && commit <= image["local_last_log_index"].as_u64().unwrap()
+    );
+    image
+}
+
 fn env<'a>(data: &'a str, id: &'a str, adv: &'a str) -> Vec<(&'a str, &'a str)> {
     vec![
         ("NEXUS_DATA_DIR", data),
@@ -336,11 +372,38 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
     )
     .await
     .unwrap();
+    let (ok, out, err) = cli(
+        &e,
+        &[
+            "doctor",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--zone",
+            "original",
+            "--mounts",
+        ],
+    );
+    assert!(
+        !ok && out.is_empty() && err.contains("inspect published mounts"),
+        "{out} {err}"
+    );
     drop(rt);
     drop(founder);
 
     let retained = tmp.path().join("stopped-books");
     std::fs::rename(data.join("books"), &retained).unwrap();
+    let image = stopped_mounts(&data, &e, "original");
+    let routes = image["published_mounts"].as_array().unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0]["path"], "/tree/shelf");
+    assert_eq!(routes[0]["target_zone"], "books");
+    assert!(routes[0]["grant"]["generation"].as_u64().unwrap() > 0);
+    assert!(uuid::Uuid::parse_str(routes[0]["grant"]["target_id"].as_str().unwrap()).is_ok());
+    assert!(uuid::Uuid::parse_str(image["parent_id"].as_str().unwrap()).is_ok());
+    assert_eq!(
+        stopped_mounts(&data, &e, "shared")["published_mounts"],
+        serde_json::json!([])
+    );
     let args = [
         "--bind-addr",
         &adv,
@@ -435,6 +498,14 @@ async fn upgrade_preserves_an_rc21_nested_mount_on_an_offline_parent() {
         ],
     );
     assert!(ok && out.contains("(1 entries copied)"), "{out} {err}");
+    let image = stopped_mounts(&data, &e, "historical");
+    let routes = image["published_mounts"].as_array().unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0]["path"], "/shelf");
+    assert_eq!(routes[0]["target_zone"], "books");
+    assert_eq!(routes[0]["target_subtree"], "/");
+    assert_eq!(routes[0]["metadata_blake3"].as_str().unwrap().len(), 64);
+    assert!(image["parent_id"].is_null() && routes[0]["grant"].is_null());
     let copy_history = [
         "--bind-addr",
         &adv,

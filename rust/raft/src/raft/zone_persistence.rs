@@ -51,13 +51,15 @@ pub struct DeletionRecord {
 pub(crate) enum ColdRead {
     Inspect,
     Recover,
+    /// A diagnostic may recover a private copy of an unclean database.
+    Audit,
 }
 
 impl ColdRead {
     pub(crate) fn read<T>(
         self,
         path: &Path,
-        inspect: impl FnOnce(&redb::ReadTransaction) -> super::Result<T>,
+        inspect: impl FnOnce(redb::ReadTransaction) -> super::Result<T>,
     ) -> super::Result<T> {
         use redb::{Database, DatabaseError, ReadOnlyDatabase, ReadableDatabase};
         let error = |err: DatabaseError| {
@@ -67,10 +69,30 @@ impl ColdRead {
             let txn = database
                 .begin_read()
                 .map_err(|err| super::RaftError::Storage(err.to_string()))?;
-            inspect(&txn)
+            inspect(txn)
         };
         match ReadOnlyDatabase::open(path) {
             Ok(db) => read(&db),
+            Err(DatabaseError::RepairAborted) if matches!(self, Self::Audit) => {
+                // Use the same shared file lock as redb. Keep it through the
+                // observation, including any reads of the companion zone file.
+                let source_error = |err: io::Error| {
+                    super::RaftError::Storage(format!("inspect {}: {err}", path.display()))
+                };
+                let mut source = std::fs::File::open(path).map_err(source_error)?;
+                source
+                    .try_lock_shared()
+                    .map_err(|err| source_error(err.into()))?;
+                let scratch = tempfile::tempdir().map_err(source_error)?;
+                let copy = scratch.path().join("copy.redb");
+                io::copy(
+                    &mut source,
+                    &mut std::fs::File::create(&copy).map_err(source_error)?,
+                )
+                .map_err(source_error)?;
+                let db = Database::open(copy).map_err(error)?;
+                read(&db)
+            }
             Err(DatabaseError::RepairAborted) if matches!(self, Self::Recover) => {
                 let db = Database::open(path).map_err(error)?;
                 read(&db)

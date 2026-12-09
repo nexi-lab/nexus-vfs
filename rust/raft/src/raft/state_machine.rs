@@ -1113,6 +1113,18 @@ fn decode_segment_record(bytes: &[u8]) -> Option<SegmentRecord> {
 const TREE_CONTROL_STATE: &str = "sm_control_state";
 const KEY_LAST_APPLIED: &[u8] = b"__last_applied__";
 
+fn decode_last_applied(bytes: Option<&[u8]>) -> Result<u64> {
+    bytes
+        .map(|value| {
+            value
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| super::RaftError::Storage("invalid last_applied".into()))
+        })
+        .transpose()
+        .map(|index| index.unwrap_or(0))
+}
+
 /// Composite storage key for [`TREE_CONTROL_STATE`]: ``namespace \0 key``.
 /// Namespaces (`contracts::CONTROL_NS_*`) and keys (hex hashes, `agent:<name>`,
 /// anchor hashes) are NUL-free ASCII, so the separator is unambiguous and a
@@ -1333,15 +1345,7 @@ impl FullStateMachine {
         let file_versions = store.tree(file_format::TABLE)?;
 
         // Load last_applied from metadata tree.
-        let last_applied = match metadata.get(KEY_LAST_APPLIED)? {
-            Some(bytes) => {
-                let arr: [u8; 8] = bytes
-                    .try_into()
-                    .map_err(|_| super::RaftError::Storage("invalid last_applied".into()))?;
-                u64::from_be_bytes(arr)
-            }
-            None => 0,
-        };
+        let last_applied = decode_last_applied(metadata.get(KEY_LAST_APPLIED)?.as_deref())?;
 
         Ok(Self {
             #[cfg(all(feature = "grpc", has_protos))]

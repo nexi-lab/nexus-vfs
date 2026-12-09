@@ -62,6 +62,39 @@ pub struct RaftStorage {
     state: RedbTree,
 }
 
+/// The local durable state and log bounds of a stopped Raft replica.
+#[cfg(all(feature = "grpc", has_protos))]
+pub struct StoppedRaftState {
+    pub state: RaftState,
+    pub first_index: u64,
+    pub last_index: u64,
+}
+
+fn decode_raft_state(hard: Option<&[u8]>, conf: Option<&[u8]>) -> Result<RaftState> {
+    fn decode<M: protobuf::Message + Default>(bytes: Option<&[u8]>) -> Result<M> {
+        bytes
+            .map(M::parse_from_bytes)
+            .transpose()
+            .map(|value| value.unwrap_or_default())
+            .map_err(|e| RaftError::Serialization(e.to_string()))
+    }
+    Ok(RaftState {
+        hard_state: decode(hard)?,
+        conf_state: decode(conf)?,
+    })
+}
+
+fn last_entry_index(first: u64, last_key: Option<&[u8]>) -> Result<u64> {
+    match last_key {
+        Some(key) => {
+            Ok(u64::from_be_bytes(key.try_into().map_err(|_| {
+                RaftError::Storage("invalid entry key".into())
+            })?))
+        }
+        None => Ok(first.saturating_sub(1)),
+    }
+}
+
 impl RaftStorage {
     /// Create a new Raft storage instance.
     ///
@@ -95,6 +128,37 @@ impl RaftStorage {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let store = RedbStore::open(path.as_ref().join(RAFT_DB_FILE))?;
         Self::new(store)
+    }
+
+    /// Read one durable image without initializing or repairing the source.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub fn inspect(path: &std::path::Path) -> Result<StoppedRaftState> {
+        super::zone_persistence::ColdRead::Audit.read(&path.join(RAFT_DB_FILE), |txn| {
+            let db_error = |err: redb::StorageError| RaftError::Storage(err.to_string());
+            let open = |name| {
+                txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(name))
+                    .map_err(|err| RaftError::Storage(err.to_string()))
+            };
+            let state = open(TREE_STATE)?;
+            let entries = open(TREE_ENTRIES)?;
+            let hard = state.get(KEY_HARD_STATE).map_err(db_error)?;
+            let conf = state.get(KEY_CONF_STATE).map_err(db_error)?;
+            let first = state.get(KEY_FIRST_INDEX).map_err(db_error)?;
+            let first_index =
+                reader_format::LogBoundary::decode(first.as_ref().map(|v| v.value()))?.index;
+            let last = entries.last().map_err(db_error)?;
+            Ok(StoppedRaftState {
+                state: decode_raft_state(
+                    hard.as_ref().map(|v| v.value()),
+                    conf.as_ref().map(|v| v.value()),
+                )?,
+                first_index,
+                last_index: last_entry_index(
+                    first_index,
+                    last.as_ref().map(|(key, _)| key.value()),
+                )?,
+            })
+        })
     }
 
     /// Inherent wrapper around `<Self as raft::Storage>::initial_state`
@@ -154,29 +218,9 @@ impl RaftStorage {
 
     /// Get the last index in the log.
     pub fn last_index_impl(&self) -> Result<u64> {
-        // Find the last entry by scanning in reverse
         let first = self.first_index_impl()?;
-
-        // Check if there are any entries
-        if self.entries.is_empty() {
-            return Ok(first.saturating_sub(1));
-        }
-
-        // Find last key
-        let last_key = self
-            .entries
-            .last()?
-            .map(|(k, _)| -> Result<u64> {
-                let arr: [u8; 8] = k
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| RaftError::Storage("invalid entry key".into()))?;
-                Ok(u64::from_be_bytes(arr))
-            })
-            .transpose()?
-            .unwrap_or(first.saturating_sub(1));
-
-        Ok(last_key)
+        let last = self.entries.last()?;
+        last_entry_index(first, last.as_ref().map(|(key, _)| key.as_slice()))
     }
 
     /// Replace the uncommitted suffix and append its new entries atomically.
@@ -527,22 +571,9 @@ mod reader_format;
 
 impl Storage for RaftStorage {
     fn initial_state(&self) -> raft::Result<RaftState> {
-        let hard_state = match self.state.get(KEY_HARD_STATE).map_err(to_raft_error)? {
-            Some(bytes) => protobuf::Message::parse_from_bytes(&bytes)
-                .map_err(|e| RaftCoreError::Store(RaftStorageError::Other(Box::new(e))))?,
-            None => HardState::default(),
-        };
-
-        let conf_state = match self.state.get(KEY_CONF_STATE).map_err(to_raft_error)? {
-            Some(bytes) => protobuf::Message::parse_from_bytes(&bytes)
-                .map_err(|e| RaftCoreError::Store(RaftStorageError::Other(Box::new(e))))?,
-            None => ConfState::default(),
-        };
-
-        Ok(RaftState {
-            hard_state,
-            conf_state,
-        })
+        let hard = self.state.get(KEY_HARD_STATE).map_err(to_raft_error)?;
+        let conf = self.state.get(KEY_CONF_STATE).map_err(to_raft_error)?;
+        decode_raft_state(hard.as_deref(), conf.as_deref()).map_err(to_raft_error)
     }
 
     fn entries(
