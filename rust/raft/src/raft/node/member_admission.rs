@@ -78,7 +78,10 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             |error| RaftError::Config(format!("prepare storage member {}: {error}", target.id));
         let mut client = context
             .client_pool
-            .get_node(&target)
+            .storage_recipient(
+                &target,
+                configuration.data_learner(&context.zone_id, member, Some(learner)),
+            )
             .await
             .map_err(remote_error)?;
         for reader in MemberReader::in_mask(configuration.member_readers) {
@@ -138,7 +141,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 .ok_or_else(|| {
                     RaftError::Config("required member readers changed before admission".into())
                 })?;
-            self.validate_storage_activation_view(view)?;
+            self.storage_activation_view()?.confirm(view)?;
         }
         Ok(submission.change)
     }
