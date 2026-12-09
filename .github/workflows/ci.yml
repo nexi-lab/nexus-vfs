@@ -53,6 +53,11 @@ jobs:
         run: 'cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata -- record_wakeup::'
       - name: "Database bootstrap: Owned WAL I/O and background retirement on the native filesystem"
         run: 'cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata -- record_wal::'
+      - name: Advisory lease recovery and learner replacement
+        if: runner.os != 'Linux'
+        run: |
+          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_revisioned_lease_recovery --test test_advisory_lease_reader
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test replace_prepared_learner
       - name: "Raft catch-up: resumable snapshots and bounded appends"
         if: runner.os != 'Linux'
         run: |
