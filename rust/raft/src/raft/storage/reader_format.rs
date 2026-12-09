@@ -176,20 +176,20 @@ impl RaftStorage {
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
-    pub(crate) fn cold_mount_reader_required(path: &std::path::Path) -> Result<bool> {
-        let db = redb::ReadOnlyDatabase::open(path.join(RAFT_DB_FILE))
-            .map_err(|error| RaftError::Storage(error.to_string()))?;
-        let txn = db
-            .begin_read()
-            .map_err(|error| RaftError::Storage(error.to_string()))?;
-        let table = txn
-            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(TREE_STATE))
-            .map_err(|error| RaftError::Storage(error.to_string()))?;
-        let value = table
-            .get(KEY_FIRST_INDEX)
-            .map_err(|error| RaftError::Storage(error.to_string()))?;
-        let boundary = LogBoundary::decode(value.as_ref().map(|row| row.value()))?;
-        Ok(MemberReader::MountReferences.included(boundary.requirements))
+    pub(crate) fn cold_mount_reader_required(
+        path: &std::path::Path,
+        access: crate::raft::zone_persistence::ColdRead,
+    ) -> Result<bool> {
+        access.read(&path.join(RAFT_DB_FILE), |txn| {
+            let table = txn
+                .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(TREE_STATE))
+                .map_err(|error| RaftError::Storage(error.to_string()))?;
+            let value = table
+                .get(KEY_FIRST_INDEX)
+                .map_err(|error| RaftError::Storage(error.to_string()))?;
+            let boundary = LogBoundary::decode(value.as_ref().map(|row| row.value()))?;
+            Ok(MemberReader::MountReferences.included(boundary.requirements))
+        })
     }
 
     pub(crate) fn membership_reader_baseline(&self) -> Result<u16> {
