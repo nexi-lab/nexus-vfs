@@ -275,3 +275,182 @@ async fn a_witness_only_resumes_root_from_its_own_disk() {
     resumed.stop().await;
     stop(manager).await;
 }
+
+/// A raw log row can precede commitment. Only a committed snapshot or suffix
+/// advances the index seen by a caller waiting on a witness, including at boot.
+#[tokio::test]
+async fn witness_publishes_the_installed_snapshot_cut_before_any_suffix() {
+    use nexus_raft::raft::{
+        Command, FullStateMachine, RaftConfig, RaftStorage, StateMachine, WitnessStateMachine,
+        ZoneConsensus,
+    };
+    use nexus_raft::storage::RedbStore;
+    use raft::eraftpb::{ConfState, Message, MessageType, Snapshot};
+
+    for include_body in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("sm");
+        let raft_path = directory.path().join("raft");
+        let cut = 8;
+        {
+            let store = RedbStore::open(&state_path).unwrap();
+            let mut state = WitnessStateMachine::new(&store).unwrap();
+            state.store_log_entry(99, b"raw entry").unwrap();
+            assert_eq!(state.last_applied_index(), 0);
+            let disk = RaftStorage::open(&raft_path).unwrap();
+            let (handle, mut driver) =
+                ZoneConsensus::new(RaftConfig::witness(2), disk, state, None).unwrap();
+            let mut snap = Snapshot::default();
+            if include_body {
+                let donor = RedbStore::open_temporary().unwrap();
+                let mut data = FullStateMachine::new(&donor).unwrap();
+                data.apply(cut, &Command::Noop).unwrap();
+                snap.data = data.snapshot().unwrap().into();
+            }
+            let meta = snap.mut_metadata();
+            meta.index = cut;
+            meta.term = 3;
+            meta.set_conf_state(ConfState {
+                voters: vec![1, 2],
+                ..Default::default()
+            });
+            let mut message = Message {
+                from: 1,
+                to: 2,
+                term: 3,
+                ..Default::default()
+            };
+            message.set_msg_type(MessageType::MsgSnapshot);
+            message.set_snapshot(snap);
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let (wait, ()) = tokio::join!(biased; handle.await_applied(cut, deadline), async {
+                handle.step(message).await.unwrap();
+                driver.process_messages();
+                assert_eq!(handle.applied_index(), 0);
+                driver.advance().await.unwrap();
+            });
+            assert_eq!(wait, Ok(()));
+            assert_eq!(handle.applied_index(), cut);
+            assert_eq!(handle.commit_index(), cut);
+        }
+        let store = RedbStore::open(&state_path).unwrap();
+        let state = WitnessStateMachine::new(&store).unwrap();
+        assert_eq!(
+            state.get_log_entry(99).as_deref(),
+            Some(b"raw entry".as_slice())
+        );
+        assert_eq!(state.last_applied_index(), 0);
+        let disk = RaftStorage::open(&raft_path).unwrap();
+        let (handle, mut driver) =
+            ZoneConsensus::new(RaftConfig::witness(2), disk, state, None).unwrap();
+        assert_eq!(handle.commit_index(), cut);
+        assert_eq!(handle.applied_index(), cut);
+        assert_eq!(
+            handle
+                .with_state_machine(|state| state.last_applied_index())
+                .await,
+            cut
+        );
+        let next = cut + 1;
+        let mut append = Message {
+            from: 1,
+            to: 2,
+            term: 3,
+            index: cut,
+            log_term: 3,
+            commit: cut,
+            ..Default::default()
+        };
+        append.set_msg_type(MessageType::MsgAppend);
+        append.mut_entries().push(raft::eraftpb::Entry {
+            index: next,
+            term: 3,
+            ..Default::default()
+        });
+        handle.step(append).await.unwrap();
+        driver.process_messages();
+        driver.advance().await.unwrap();
+        assert_eq!(handle.applied_index(), cut);
+        drop((driver, handle, store));
+
+        let disk = RaftStorage::open(&raft_path).unwrap();
+        assert_eq!(disk.last_index_impl().unwrap(), next);
+        let store = RedbStore::open(&state_path).unwrap();
+        let (handle, mut driver) = ZoneConsensus::new(
+            RaftConfig::witness(2),
+            disk,
+            WitnessStateMachine::new(&store).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(handle.applied_index(), cut);
+        let mut commit = Message {
+            from: 1,
+            to: 2,
+            term: 3,
+            commit: next,
+            ..Default::default()
+        };
+        commit.set_msg_type(MessageType::MsgHeartbeat);
+        handle.step(commit).await.unwrap();
+        driver.process_messages();
+        assert_eq!(handle.applied_index(), cut);
+        driver.advance().await.unwrap();
+        assert_eq!(handle.applied_index(), next);
+    }
+}
+
+#[tokio::test]
+async fn witness_checks_full_snapshot_index_before_live_step_and_recovery() {
+    use nexus_raft::raft::{
+        Command, FullStateMachine, RaftConfig, RaftError, RaftStorage, StateMachine,
+        WitnessStateMachine, WitnessStateMachineInMemory, ZoneConsensus,
+    };
+    use nexus_raft::storage::RedbStore;
+    use raft::eraftpb::{ConfState, Message, MessageType, Snapshot};
+
+    async fn check<S: StateMachine + 'static>(state: impl Fn() -> S, image: &Snapshot) {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = RaftStorage::open(dir.path().join("live")).unwrap();
+        let (node, _driver) =
+            ZoneConsensus::new(RaftConfig::witness(2), disk, state(), None).unwrap();
+        let mut message = Message {
+            from: 1,
+            to: 2,
+            term: 3,
+            ..Default::default()
+        };
+        message.set_msg_type(MessageType::MsgSnapshot);
+        message.set_snapshot(image.clone());
+        let live = node.step(message).await.err();
+
+        let disk = RaftStorage::open(dir.path().join("cold")).unwrap();
+        disk.apply_snapshot(image).unwrap();
+        let cold = ZoneConsensus::new(RaftConfig::witness(2), disk, state(), None).err();
+        assert!(
+            [&live, &cold].into_iter().all(|err| matches!(err,
+                Some(RaftError::InvalidState(reason)) if reason.contains("differs from Raft index"))),
+            "mismatched snapshot admitted: live={live:?}, cold={cold:?}"
+        );
+        assert_eq!(node.applied_index(), 0);
+    }
+
+    let store = RedbStore::open_temporary().unwrap();
+    let mut source = FullStateMachine::new(&store).unwrap();
+    source.apply(8, &Command::Noop).unwrap();
+    let mut image = Snapshot::default();
+    image.data = source.snapshot().unwrap().into();
+    image.mut_metadata().index = 9;
+    image.mut_metadata().term = 3;
+    image.mut_metadata().set_conf_state(ConfState {
+        voters: vec![1, 2],
+        ..Default::default()
+    });
+    check(WitnessStateMachineInMemory::new, &image).await;
+    check(
+        || WitnessStateMachine::new(&RedbStore::open_temporary().unwrap()).unwrap(),
+        &image,
+    )
+    .await;
+}
