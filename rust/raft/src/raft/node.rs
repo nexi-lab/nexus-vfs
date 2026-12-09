@@ -4478,3 +4478,7 @@ mod tests {
         assert_eq!(handle.leader_id(), Some(1));
     }
 }
+
+#[cfg(test)]
+#[path = "node/tests/lease_term_acceptance.rs"]
+mod lease_term_acceptance;
