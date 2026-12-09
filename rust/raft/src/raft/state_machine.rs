@@ -374,6 +374,22 @@ pub enum Command {
 }
 
 impl Command {
+    /// Advisory ownership can only be reported from an applied Raft decision.
+    #[cfg(feature = "consensus")]
+    pub(super) fn validate_ec_submission(&self) -> Result<()> {
+        if matches!(self, Command::FileVersion(_)) {
+            return Err(super::RaftError::UnsupportedOperation(
+                "file operations require strong submission",
+            ));
+        }
+        if self.is_lock_command() {
+            return Err(super::RaftError::UnsupportedOperation(
+                "advisory lock mutations require a committed Raft result",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn is_lock_command(&self) -> bool {
         matches!(
             self,
