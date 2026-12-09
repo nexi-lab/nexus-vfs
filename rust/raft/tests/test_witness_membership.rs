@@ -195,11 +195,33 @@ async fn two_data_nodes_and_a_witness_survive_each_single_loss_and_roll_back() {
     // Roll back one member at a time while both data nodes can acknowledge.
     running_witness.stop().await;
     for id in [witness.id, peer.id] {
-        let removed = call_remove_voter_rpc(&founder.endpoint(), ZONE, id, None, 5)
-            .await
-            .expect("call RemoveVoter");
-        assert!(removed.success, "RemoveVoter({id}): {:?}", removed.error);
+        eventually("the elected data node to acknowledge removal", || async {
+            let leader = if consensus(&founder_manager).is_leader() {
+                &founder
+            } else if consensus(&peer_manager).is_leader() {
+                &peer
+            } else {
+                return false;
+            };
+            let removed = call_remove_voter_rpc(&leader.endpoint(), ZONE, id, None, 5)
+                .await
+                .expect("call RemoveVoter");
+            if !removed.success {
+                assert_eq!(
+                    removed.error.as_deref(),
+                    Some("not leader"),
+                    "RemoveVoter({id})"
+                );
+            }
+            removed.success
+        })
+        .await;
+        eventually("the retained founder to apply removal", || async {
+            !consensus(&founder_manager).voters().contains(&id)
+        })
+        .await;
     }
+    await_leader(&founder_manager, founder.id).await;
     let joined = call_join_zone_rpc(
         &founder.endpoint(),
         ZONE,
