@@ -4,6 +4,8 @@
 //! their only discovery seed. They must recover the same membership, read the
 //! acknowledged entry and commit the next offset through the public VFS.
 //! The original receiver also renews its grant through both changes of term.
+//! Set NEXUS_E2E_BASELINE_CLUSTER_BINARY to a previous release to run the
+//! founder on that release, upgrade it, and roll it back on the same disk.
 
 mod common;
 
@@ -170,10 +172,11 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
     let zone_registered = format!("Zone '{ZONE}' registered");
 
     // ── 1. Boot founder, then two DiscoverZones joiners (each a VOTER). ──
-    let mut founder = Daemon::spawn(
-        &["--bind-addr", &fbind],
-        &founder_env(&fdata, &fid, &fadv, &mounts),
-    );
+    let baseline = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY")
+        .unwrap_or_else(|_| common::bin().to_owned());
+    let founder_args = ["--bind-addr", fbind.as_str()];
+    let founder_settings = founder_env(&fdata, &fid, &fadv, &mounts);
+    let mut founder = Daemon::spawn_binary(&baseline, &founder_args, &founder_settings);
     founder
         .wait_tcp(fport, BUDGET)
         .await
@@ -317,5 +320,27 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
         Some(&holder),
         "cold majority restores the same grant"
     );
-    assert!(j2c.unlock(&seat, &holder).await.unwrap());
+    // Both surviving voters stay up while the original founder catches up on
+    // each binary. Drive the original grant through the reopened mount.
+    for (binary, release_after_renewal) in [(common::bin(), false), (baseline.as_str(), true)] {
+        let mut founder = Daemon::spawn_binary(binary, &founder_args, &founder_settings);
+        founder
+            .wait_for_log("VFS data plane ready", BUDGET)
+            .await
+            .expect("reopened founder installs its shared mount");
+        assert_eq!(await_voting_majority(all, &all).await, membership);
+        let mut client = Vfs::dial_ready(fport, BUDGET).await;
+        let renew = client.try_lock(&seat, &holder, ttl_ms).await.unwrap();
+        assert_eq!(renew.as_ref(), Some(&holder), "reopened founder renews");
+        if release_after_renewal {
+            assert!(client.unlock(&seat, &holder).await.unwrap());
+        }
+    }
+    let replacement = j1c
+        .try_lock(&seat, "", ttl_ms)
+        .await
+        .unwrap()
+        .expect("released seat admits a new owner");
+    assert_ne!(replacement, holder);
+    assert!(j2c.unlock(&seat, &replacement).await.unwrap());
 }
