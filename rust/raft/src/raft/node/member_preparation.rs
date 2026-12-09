@@ -21,15 +21,32 @@ pub(super) enum MemberReader {
 }
 
 impl<S: StateMachine + 'static> ZoneConsensus<S> {
+    /// Confirm this leader and configuration before requesting a durable change
+    /// to another member's disk. A term or roster change across ReadIndex
+    /// invalidates the original observation.
+    pub(super) async fn confirmed_preparation_view(&self) -> super::Result<StorageActivationView> {
+        let before = self.storage_activation_view().await?;
+        tokio::time::timeout(super::REPLICA_READ_BUDGET, self.applied_read_barrier())
+            .await
+            .map_err(|_| {
+                RaftError::ProposalRejected(
+                    "quorum read timed out before reader preparation".into(),
+                )
+            })??;
+        let after = self.storage_activation_view().await?;
+        after.confirm(&before)?;
+        Ok(after)
+    }
+
     pub(super) async fn prepare_remote_readers(
         &self,
-        observed: &StorageActivationView,
         reader: MemberReader,
-    ) -> Result<(), ReplicaPreparationError> {
+    ) -> Result<StorageActivationView, ReplicaPreparationError> {
+        let observed = self.confirmed_preparation_view().await?;
         let mut members = observed.member_ids();
         members.retain(|id| *id != self.id());
         if members.is_empty() {
-            return Ok(());
+            return Ok(observed);
         }
         let context = self.forward_ctx.as_ref().ok_or_else(|| {
             RaftError::Config("member preparation requires the owning zone transport".into())
@@ -76,6 +93,6 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                     error: Box::new(error),
                 })?;
         }
-        Ok(())
+        Ok(observed)
     }
 }

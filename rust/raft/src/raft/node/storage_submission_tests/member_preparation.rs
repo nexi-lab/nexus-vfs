@@ -88,6 +88,22 @@ async fn missing_member_transport_refuses_before_any_local_preparation() {
 }
 
 #[tokio::test]
+async fn preparation_barrier_rejects_a_membership_change_even_if_the_roster_returns() {
+    let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
+    drive(&mut driver, handle.campaign()).await.unwrap();
+    let mut observation = Box::pin(handle.confirmed_preparation_view());
+    assert!(poll(&mut observation).is_pending());
+    driver.process_messages();
+    for change in [ConfChangeType::AddLearnerNode, ConfChangeType::RemoveNode] {
+        drive(&mut driver, handle.propose_conf_change(change, 2, vec![]))
+            .await
+            .unwrap();
+    }
+    let error = drive(&mut driver, observation).await.unwrap_err();
+    assert!(matches!(error, RaftError::Config(reason) if reason.contains("configuration changed")));
+}
+
+#[tokio::test]
 async fn completion_rechecks_epoch_and_original_incarnation_after_remote_awaits() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
     drive(&mut driver, handle.campaign()).await.unwrap();
