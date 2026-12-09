@@ -191,8 +191,8 @@ fn two_physical_aliases_keep_independent_grants_across_a_cold_reopen() {
             .runtime_handle()
             .block_on(handle.consensus_node().confirmed_read(|state| {
                 Ok((
-                    state.has_mount_grant(initial.0, first)?,
-                    state.has_mount_grant(initial.0, second)?,
+                    state.has_mount_grant(initial.0, first, None)?,
+                    state.has_mount_grant(initial.0, second, None)?,
                 ))
             }))
             .unwrap()
