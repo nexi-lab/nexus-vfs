@@ -9,6 +9,7 @@ const REPLICA_READER: StorageReaders = StorageReaders {
     mount_receipts: false,
     mount_declarations: false,
     mount_withdrawals: false,
+    private_mounts: false,
     parent_mounts: false,
 };
 
@@ -169,7 +170,7 @@ fn membership_selection_survives_snapshot_reopen_without_founding_a_target() {
         )
         .unwrap();
     let snapshot = state.snapshot().unwrap();
-    let selected = MemberReader::MountReferences as u8 | MemberReader::Files as u8;
+    let selected = MemberReader::MountReferences as u16 | MemberReader::Files as u16;
     assert_eq!(state.required_member_readers().unwrap(), selected);
     assert!(!state.mount_target_initialized().unwrap());
     assert!(!state.file_format_enabled().unwrap());

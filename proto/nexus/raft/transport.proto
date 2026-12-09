@@ -49,6 +49,8 @@ service ZoneTransportService {
   rpc ConfirmQueuedMount(QueuedMountTransfer) returns (QueuedMountConfirmation);
   // A target voter can apply only the work confirmed by the parent.
   rpc ApplyQueuedMount(QueuedMountTransfer) returns (QueuedMountConfirmation);
+  // A signed data learner requests only its own private root's grant or release.
+  rpc ApplyPrivateRootMount(QueuedMountTransfer) returns (QueuedMountConfirmation);
   // Only the owning parent leader reads the original operation from its control journal.
   rpc AdvanceJournaledMount(JournaledMountRequest) returns (QueuedMountConfirmation);
   // Drive a live kernel request at the elected parent. Its origin supplies the
@@ -326,6 +328,7 @@ enum StorageReader {
   STORAGE_READER_MOUNT_DECLARATIONS = 5;
   STORAGE_READER_MOUNT_WITHDRAWALS = 6;
   STORAGE_READER_FILE_BODIES_V7 = 7;
+  STORAGE_READER_PRIVATE_MOUNTS = 8;
 }
 // Identifies one committed parent queue head. Only a grant or release can be selected.
 message QueuedMountTransfer {

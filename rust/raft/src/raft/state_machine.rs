@@ -475,7 +475,7 @@ pub enum CommandResult {
 /// the content-addressable storage (CAS) backend (S3, GCS, local).
 pub trait StateMachine: Send + Sync {
     #[cfg(feature = "consensus")]
-    fn required_member_readers(&self) -> Result<u8> {
+    fn required_member_readers(&self) -> Result<u16> {
         Ok(0)
     }
 
@@ -2686,7 +2686,7 @@ impl FullStateMachine {
 
 impl StateMachine for FullStateMachine {
     #[cfg(feature = "consensus")]
-    fn required_member_readers(&self) -> Result<u8> {
+    fn required_member_readers(&self) -> Result<u16> {
         self.committed_membership_readers()
     }
 

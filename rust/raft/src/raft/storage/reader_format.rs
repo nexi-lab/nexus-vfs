@@ -4,25 +4,27 @@ use super::*;
 use crate::raft::MemberReader;
 
 const FILE_FORMAT: &[u8; 8] = b"NXRFMT07";
-pub(super) const REPLICA_CONTROL: u8 = 1;
-const FILE_BODIES: u8 = MemberReader::Files as u8;
-const MOUNT_REFERENCES: u8 = MemberReader::MountReferences as u8;
+pub(super) const REPLICA_CONTROL: u16 = 1;
+const FILE_BODIES: u16 = MemberReader::Files as u16;
+const MOUNT_REFERENCES: u16 = MemberReader::MountReferences as u16;
 const MOUNT_FORMAT: &[u8; 8] = b"NXRMNT01";
-const ALL_READERS: u8 = BOTH
+const LEGACY_READERS: u16 = BOTH
     | MOUNT_REFERENCES
-    | MemberReader::ParentMounts as u8
-    | MemberReader::MountReceipts as u8
-    | MemberReader::MountDeclarations as u8
-    | MemberReader::MountWithdrawals as u8;
-const BOTH: u8 = REPLICA_CONTROL | FILE_BODIES;
+    | MemberReader::ParentMounts as u16
+    | MemberReader::MountReceipts as u16
+    | MemberReader::MountDeclarations as u16
+    | MemberReader::MountWithdrawals as u16;
+const ALL_READERS: u16 = LEGACY_READERS | MemberReader::PrivateMounts as u16;
+const BOTH: u16 = REPLICA_CONTROL | FILE_BODIES;
 const MEMBER_FORMAT: &[u8; 8] = b"NXRMEM01";
+const WIDE_MEMBER_FORMAT: &[u8; 8] = b"NXRMEM02";
 const VERSIONED_INDEX: &[u8; 8] = b"NXRIDX01";
 
 #[derive(Clone, Copy)]
 pub(super) struct LogBoundary {
     pub(super) index: u64,
-    requirements: u8,
-    legacy_membership: Option<u8>,
+    requirements: u16,
+    legacy_membership: Option<u16>,
 }
 
 impl LogBoundary {
@@ -34,19 +36,40 @@ impl LogBoundary {
                 legacy_membership: None,
             });
         };
-        if bytes.len() == 18 && bytes.starts_with(MEMBER_FORMAT) {
-            let required = bytes[8];
-            let legacy = bytes[9];
-            if required & !ALL_READERS != 0
+        let member_format = if bytes.len() == 18 && bytes.starts_with(MEMBER_FORMAT) {
+            Some((
+                u16::from(bytes[8]),
+                u16::from(bytes[9]),
+                LEGACY_READERS,
+                &bytes[10..],
+            ))
+        } else if bytes.len() == 20 && bytes.starts_with(WIDE_MEMBER_FORMAT) {
+            let required = u16::from_be_bytes([bytes[8], bytes[9]]);
+            if required & !LEGACY_READERS == 0 {
+                return Err(RaftError::Storage(
+                    "invalid wide membership reader format".into(),
+                ));
+            }
+            Some((
+                required,
+                u16::from_be_bytes([bytes[10], bytes[11]]),
+                ALL_READERS,
+                &bytes[12..],
+            ))
+        } else {
+            None
+        };
+        if let Some((required, legacy, known, index)) = member_format {
+            if required & !known != 0
                 || required & !REPLICA_CONTROL == 0
-                || legacy & (REPLICA_CONTROL | !required) != 0
+                || legacy & (REPLICA_CONTROL | !required | !LEGACY_READERS) != 0
             {
                 return Err(RaftError::Storage(
                     "invalid Raft membership reader bits".into(),
                 ));
             }
             return Ok(Self {
-                index: u64::from_be_bytes(bytes[10..].try_into().expect("validated index width")),
+                index: u64::from_be_bytes(index.try_into().expect("validated index width")),
                 requirements: required,
                 legacy_membership: Some(legacy),
             });
@@ -54,13 +77,15 @@ impl LogBoundary {
         let (index, requirements) = match bytes.len() {
             8 => (bytes, 0),
             16 if bytes.starts_with(VERSIONED_INDEX) => (&bytes[8..], REPLICA_CONTROL),
-            17 if bytes.starts_with(FILE_FORMAT) && matches!(bytes[8], FILE_BODIES | BOTH) => {
-                (&bytes[9..], bytes[8])
+            17 if bytes.starts_with(FILE_FORMAT)
+                && matches!(u16::from(bytes[8]), FILE_BODIES | BOTH) =>
+            {
+                (&bytes[9..], u16::from(bytes[8]))
             }
             17 if bytes.starts_with(MOUNT_FORMAT)
-                && (MOUNT_REFERENCES..=ALL_READERS).contains(&bytes[8]) =>
+                && (MOUNT_REFERENCES..=LEGACY_READERS).contains(&u16::from(bytes[8])) =>
             {
-                (&bytes[9..], bytes[8])
+                (&bytes[9..], u16::from(bytes[8]))
             }
             _ => {
                 return Err(RaftError::Storage(
@@ -76,15 +101,21 @@ impl LogBoundary {
     }
 
     pub(super) fn with_reader(mut self, reader: MemberReader) -> Vec<u8> {
-        self.requirements |= reader as u8;
+        self.requirements |= reader as u16;
         self.encode()
     }
 
     fn encode(self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(18);
         if let Some(legacy) = self.legacy_membership {
-            bytes.extend_from_slice(MEMBER_FORMAT);
-            bytes.extend_from_slice(&[self.requirements, legacy]);
+            if self.requirements & !LEGACY_READERS != 0 {
+                bytes.extend_from_slice(WIDE_MEMBER_FORMAT);
+                bytes.extend_from_slice(&self.requirements.to_be_bytes());
+                bytes.extend_from_slice(&legacy.to_be_bytes());
+            } else {
+                bytes.extend_from_slice(MEMBER_FORMAT);
+                bytes.extend_from_slice(&[self.requirements as u8, legacy as u8]);
+            }
             bytes.extend_from_slice(&self.index.to_be_bytes());
             return bytes;
         }
@@ -93,11 +124,11 @@ impl LogBoundary {
             REPLICA_CONTROL => bytes.extend_from_slice(VERSIONED_INDEX),
             FILE_BODIES | BOTH => {
                 bytes.extend_from_slice(FILE_FORMAT);
-                bytes.push(self.requirements);
+                bytes.push(self.requirements as u8);
             }
-            MOUNT_REFERENCES..=ALL_READERS => {
+            MOUNT_REFERENCES..=LEGACY_READERS => {
                 bytes.extend_from_slice(MOUNT_FORMAT);
-                bytes.push(self.requirements);
+                bytes.push(self.requirements as u8);
             }
             _ => unreachable!("reader requirements validated on decode"),
         }
@@ -161,7 +192,7 @@ impl RaftStorage {
         Ok(MemberReader::MountReferences.included(boundary.requirements))
     }
 
-    pub(crate) fn membership_reader_baseline(&self) -> Result<u8> {
+    pub(crate) fn membership_reader_baseline(&self) -> Result<u16> {
         let boundary = LogBoundary::decode(self.state.get(KEY_FIRST_INDEX)?.as_deref())?;
         Ok(boundary
             .legacy_membership
@@ -173,27 +204,32 @@ impl RaftStorage {
         if boundary.legacy_membership.is_some() && reader.included(boundary.requirements) {
             return Ok(());
         }
-        self.write_boundary(None, reader as u8, true)
+        self.write_boundary(None, reader as u16, true)
     }
 
-    pub(crate) fn member_reader_mask(&self) -> Result<u8> {
+    pub(crate) fn member_reader_mask(&self) -> Result<u16> {
         let all = LogBoundary::decode(self.state.get(KEY_FIRST_INDEX)?.as_deref())?.requirements;
         Ok(all & (ALL_READERS & !REPLICA_CONTROL))
     }
 
     pub(crate) fn prepare_member_reader(&self, reader: MemberReader) -> Result<()> {
-        self.update_log_boundary(None, reader as u8)
+        if reader as u16 & !LEGACY_READERS != 0 {
+            return Err(RaftError::UnsupportedOperation(
+                "reader requires explicit group selection",
+            ));
+        }
+        self.update_log_boundary(None, reader as u16)
     }
 
     pub(super) fn set_first_index(&self, index: u64) -> Result<()> {
         self.update_log_boundary(Some(index), 0)
     }
 
-    pub(super) fn update_log_boundary(&self, index: Option<u64>, upgrade: u8) -> Result<()> {
+    pub(super) fn update_log_boundary(&self, index: Option<u64>, upgrade: u16) -> Result<()> {
         self.write_boundary(index, upgrade, false)
     }
 
-    fn write_boundary(&self, index: Option<u64>, upgrade: u8, local_only: bool) -> Result<()> {
+    fn write_boundary(&self, index: Option<u64>, upgrade: u16, local_only: bool) -> Result<()> {
         let txn = self
             .state
             .raw_db()

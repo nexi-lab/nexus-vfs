@@ -496,7 +496,7 @@ async fn managed_follower_installs_selected_readers_and_keeps_them_after_restart
     assert_eq!(local.applied_index(), index);
     assert_eq!(
         local.required_member_readers.load(Ordering::Acquire),
-        reader as u8
+        reader as u16
     );
     let config = local.config().clone();
     drop((local, follower));
@@ -507,7 +507,7 @@ async fn managed_follower_installs_selected_readers_and_keeps_them_after_restart
     assert_eq!(cold.applied_index(), index);
     assert_eq!(
         cold.required_member_readers.load(Ordering::Acquire),
-        reader as u8
+        reader as u16
     );
     assert!(!cold
         .state_machine

@@ -58,7 +58,7 @@ mod node_authority;
 pub use lib::transport_primitives::{
     current_local_node_certificate, local_node_identity, LocalNodeCertificate,
 };
-pub(crate) use node_authority::prepared_local_replication_id;
+pub(crate) use node_authority::{local_mount_replica, prepared_local_replication_id};
 
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) mod certgen;
@@ -831,6 +831,7 @@ pub mod proto {
                 MemberReader::MountReceipts => Self::MountReceipts,
                 MemberReader::MountDeclarations => Self::MountDeclarations,
                 MemberReader::MountWithdrawals => Self::MountWithdrawals,
+                MemberReader::PrivateMounts => Self::PrivateMounts,
             }
         }
     }

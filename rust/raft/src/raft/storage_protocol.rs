@@ -26,26 +26,28 @@ pub enum MemberReader {
     MountReceipts = 16,
     MountDeclarations = 32,
     MountWithdrawals = 64,
+    PrivateMounts = 256,
 }
 
 impl MemberReader {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Files,
         Self::MountReferences,
         Self::ParentMounts,
         Self::MountReceipts,
         Self::MountDeclarations,
         Self::MountWithdrawals,
+        Self::PrivateMounts,
     ];
 
-    pub(crate) fn in_mask(mask: u8) -> impl Iterator<Item = Self> {
+    pub(crate) fn in_mask(mask: u16) -> impl Iterator<Item = Self> {
         Self::ALL
             .into_iter()
             .filter(move |reader| reader.included(mask))
     }
 
-    pub(crate) fn included(self, mask: u8) -> bool {
-        mask & self as u8 != 0
+    pub(crate) fn included(self, mask: u16) -> bool {
+        mask & self as u16 != 0
     }
 }
 
