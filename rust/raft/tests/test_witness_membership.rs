@@ -344,6 +344,28 @@ async fn witness_publishes_the_installed_snapshot_cut_before_any_suffix() {
             };
             message.set_msg_type(MessageType::MsgSnapshot);
             message.set_snapshot(snap);
+            if include_body {
+                let mut other_cut = message.clone();
+                other_cut.mut_snapshot().mut_metadata().index = cut + 1;
+                let saved = RaftStorage::open(directory.path().join("mismatched")).unwrap();
+                saved.apply_snapshot(other_cut.get_snapshot()).unwrap();
+                let fresh = RedbStore::open_temporary().unwrap();
+                let reopened = ZoneConsensus::new(
+                    RaftConfig::witness(2),
+                    saved,
+                    WitnessStateMachine::new(&fresh).unwrap(),
+                    None,
+                );
+                let live_error = handle.step(other_cut).await.err();
+                let cold_error = reopened.err();
+                assert!(
+                    [&live_error, &cold_error].into_iter().all(|error| matches!(error,
+                        Some(nexus_raft::raft::RaftError::InvalidState(reason))
+                            if reason.contains("differs from Raft index"))),
+                    "mismatched application and Raft indices: live={live_error:?}, cold={cold_error:?}"
+                );
+                assert_eq!(handle.applied_index(), 0);
+            }
 
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
             let (wait, ()) = tokio::join!(biased; handle.await_applied(cut, deadline), async {
