@@ -377,7 +377,7 @@ impl MountNamespace {
             return Ok(None);
         };
         let target = if zone != parent.zone_id {
-            let ZoneImage::Ready(image) = (self.open_zone)(zone, true)? else {
+            let ZoneImage::Ready(image) = (self.open_zone)(zone, super::ZoneLookup::Open)? else {
                 return Err(MetaStoreError::Unavailable(format!(
                     "driver target {zone} is unavailable"
                 )));
@@ -404,7 +404,8 @@ impl MountNamespace {
         if store.coherence_key().is_none() {
             return Ok(None);
         }
-        let ZoneImage::Ready(image) = (self.open_zone)(&parent.zone_id, true)? else {
+        let ZoneImage::Ready(image) = (self.open_zone)(&parent.zone_id, super::ZoneLookup::Open)?
+        else {
             return Err(MetaStoreError::Unavailable(format!(
                 "driver parent {} is unavailable",
                 parent.zone_id

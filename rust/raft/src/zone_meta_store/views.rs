@@ -40,6 +40,48 @@ impl ResidentMountDeclarations {
     pub(crate) fn belongs_to(&self, node: &ZoneConsensus<FullStateMachine>) -> bool {
         self.views.node.coherence_id() == node.coherence_id()
     }
+
+    pub(crate) fn confirm_route(
+        &self,
+        parent: &Self,
+        source: &kernel::vfs_router::MountSource<'_>,
+        zone: &str,
+        runtime: &Handle,
+    ) -> Result<(), MetaStoreError> {
+        if !std::ptr::eq(source.image, parent.image.as_ref()) {
+            return Err(MetaStoreError::Unavailable(
+                "mount parent was replaced".into(),
+            ));
+        }
+        let confirmed = lib::rt::block_on_via(runtime, async {
+            let slot = parent
+                .views
+                .node
+                .confirmed_read(|sm| {
+                    sm.namespace_view()?
+                        .routed_slot(source.zone, source.path, zone, source.subtree)
+                })
+                .await?;
+            self.views
+                .node
+                .confirms_mount_source(source.zone, zone, slot.as_ref())
+                .await
+        })
+        .map_err(|error| match error {
+            super::RaftError::ReadBarrierTimeout => {
+                super::read_barrier_timeout("mount route read barrier timed out")
+            }
+            super::RaftError::Storage(_) => MetaStoreError::IOError(error.to_string()),
+            _ => super::metadata_error(&error, error.to_string(), MetaStoreError::Unavailable),
+        })?;
+        if !confirmed {
+            return Err(MetaStoreError::Unavailable(format!(
+                "target '{zone}' cannot confirm the published mount '{}:{}'",
+                source.zone, source.path
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for ResidentMountDeclarations {

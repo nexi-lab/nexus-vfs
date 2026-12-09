@@ -184,7 +184,7 @@ impl Images {
         if let Some(seen) = self.0.get(zone) {
             return Ok(seen.as_ref().map(|(image, _)| image.clone()));
         }
-        let image = match (ns.open_zone)(zone, true)? {
+        let image = match (ns.open_zone)(zone, super::ZoneLookup::Open)? {
             ZoneImage::Ready(image) => Some(image),
             ZoneImage::Unhosted => None,
             ZoneImage::Cold => return Err(unavailable(zone)),
@@ -200,7 +200,7 @@ impl Images {
 
     fn verify(&self, ns: &MountNamespace) -> Result<(), MetaStoreError> {
         for (zone, seen) in &self.0 {
-            match (seen, (ns.open_zone)(zone, false)?) {
+            match (seen, (ns.open_zone)(zone, super::ZoneLookup::Resident)?) {
                 (None, ZoneImage::Unhosted) => {}
                 (Some((image, generation)), ZoneImage::Ready(current))
                     if Arc::ptr_eq(image, &current) && image.generation() == *generation => {}
