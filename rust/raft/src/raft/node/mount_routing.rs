@@ -125,6 +125,36 @@ impl ZoneConsensus<FullStateMachine> {
         ))
     }
 
+    /// Check the source grant at one applied, quorum-confirmed point on the target.
+    pub(crate) async fn confirms_mount_source(
+        &self,
+        parent_zone: &str,
+        target_zone: &str,
+        selected: Option<&crate::raft::mount_parent::SelectedMount>,
+    ) -> Result<bool> {
+        let Some(slot) = selected else {
+            return self
+                .confirmed_read(|sm| Ok(sm.mount_reference_target()?.is_none()))
+                .await;
+        };
+        if slot.target.zone != target_zone {
+            return Ok(false);
+        }
+        let replica = self.private_mount_origin(parent_zone, target_zone)?;
+        self.confirmed_read(|sm| {
+            if sm.mount_target_for_declaration()? != Some((slot.target.target, true))
+                || !sm.has_mount_grant(slot.parent, slot.generation, replica)?
+            {
+                return Ok(false);
+            }
+            match slot.target.publication {
+                Some(expected) => Ok(sm.file_publication_lineage()? == Some(expected)),
+                None => Ok(true),
+            }
+        })
+        .await
+    }
+
     fn private_mount_origin(
         &self,
         parent_zone: &str,

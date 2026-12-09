@@ -59,8 +59,8 @@ fn runtime_mounts_share_grants_with_operator_release_across_restart() {
         zone.runtime_handle()
             .block_on(zone.consensus_node().confirmed_read(|sm| {
                 Ok((
-                    sm.has_mount_grant(parent, all)?,
-                    sm.has_mount_grant(parent, generation)?,
+                    sm.has_mount_grant(parent, all, None)?,
+                    sm.has_mount_grant(parent, generation, None)?,
                     crate::zone_manager::read_links_count(sm)?,
                 ))
             }))
