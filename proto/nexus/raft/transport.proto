@@ -45,6 +45,12 @@ service ZoneTransportService {
   rpc PrepareReplicaControlReaderV1(PrepareReplicaControlReaderRequest)
       returns (PrepareReplicaControlReaderResponse);
 
+  // Prepare this hosted member's disk to read revisioned advisory leases.
+  // The caller is the current zone leader authenticated on the Node channel.
+  // Success acknowledges only local durable preparation for the supplied term.
+  rpc PrepareAdvisoryLeaseReaderV1(PrepareAdvisoryLeaseReaderRequest)
+      returns (PrepareAdvisoryLeaseReaderResponse);
+
   // ReplicateEntries sends EC (eventually consistent) entries to a peer.
   // This is NOT Raft consensus — EC writes bypass Raft and use async replication.
   // Used by the background replication loop (Phase C) for peer data sync.
@@ -293,6 +299,12 @@ service ZoneApiService {
   // LOCAL control-zone replica (a read). Same node-cert gate.
   rpc ListForeignCas(ListForeignCasRequest) returns (ListForeignCasResponse);
 }
+
+message PrepareAdvisoryLeaseReaderRequest {
+  string zone_id = 1;
+  uint64 leader_term = 2;
+}
+message PrepareAdvisoryLeaseReaderResponse {}
 
 message PrepareReplicaControlReaderRequest {
   string zone_id = 1;

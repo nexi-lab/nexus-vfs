@@ -1,8 +1,9 @@
 //! Authenticated preparation of one owning leader's complete member set.
 
+use super::member_preparation::MemberReader;
 use super::{
-    channel_try_send_err, oneshot, RaftError, Result, StateMachine, StorageActivationView,
-    ZoneConsensus, ZoneConsensusDriver,
+    channel_try_send_err, oneshot, RaftError, ReplicaPreparationError, Result, StateMachine,
+    StorageActivationView, ZoneConsensus, ZoneConsensusDriver,
 };
 
 /// Every member in the original configuration acknowledged the required wire
@@ -15,19 +16,6 @@ use super::{
 #[derive(Debug)]
 pub struct PreparedReplicaControl {
     view: StorageActivationView,
-}
-
-/// Preserve the actual consensus or authenticated peer failure at preparation.
-#[derive(Debug, thiserror::Error)]
-pub enum ReplicaPreparationError {
-    #[error(transparent)]
-    Consensus(#[from] RaftError),
-    #[error("replica-control member {member} preparation: {error}")]
-    Member {
-        member: u64,
-        #[source]
-        error: Box<crate::transport::TransportError>,
-    },
 }
 
 impl PreparedReplicaControl {
@@ -48,48 +36,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         &self,
     ) -> std::result::Result<PreparedReplicaControl, ReplicaPreparationError> {
         let observed = self.storage_activation_view().await?;
-        let members = observed.member_ids();
-        let mut remote = Vec::new();
-        // Resolve the original set before making any preparation request. Peer
-        // routes may include stale or unconfigured nodes; they never define the
-        // member set or qualify a missing member by substitution.
-        for member in members {
-            if member == self.id() {
-                continue;
-            }
-            let context = self.forward_ctx.as_ref().ok_or_else(|| {
-                RaftError::Config("member preparation requires the owning zone transport".into())
-            })?;
-            let address = context
-                .peers
-                .read()
-                .map_err(|_| RaftError::Config("zone peer routes are unavailable".into()))?
-                .route(member)
-                .map(|route| crate::transport::NodeAddress::new(member, route.endpoint.clone()))
-                .ok_or_else(|| {
-                    RaftError::Config(format!("configured member {member} has no route"))
-                })?;
-            remote.push(address);
-        }
-        if let Some(context) = &self.forward_ctx {
-            for address in remote {
-                let mut client = context
-                    .client_pool
-                    .get_node(&address)
-                    .await
-                    .map_err(|error| ReplicaPreparationError::Member {
-                        member: address.id,
-                        error: Box::new(error),
-                    })?;
-                client
-                    .prepare_replica_control_transport(&context.zone_id)
-                    .await
-                    .map_err(|error| ReplicaPreparationError::Member {
-                        member: address.id,
-                        error: Box::new(error),
-                    })?;
-            }
-        }
+        self.prepare_remote_readers(&observed, MemberReader::ReplicaControl)
+            .await?;
         self.prepare_replica_control_reader().await?;
         let (tx, rx) = oneshot::channel();
         self.msg_tx

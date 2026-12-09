@@ -16,6 +16,7 @@ use nexus_raft::raft::message_bound::MAX_RAFT_MESSAGE_BYTES;
 use nexus_raft::transport::proto::nexus::raft::{
     zone_transport_service_client::ZoneTransportServiceClient,
     zone_transport_service_server::{ZoneTransportService, ZoneTransportServiceServer},
+    PrepareAdvisoryLeaseReaderRequest, PrepareAdvisoryLeaseReaderResponse,
     PrepareReplicaControlReaderRequest, PrepareReplicaControlReaderResponse,
     ReplicateEntriesRequest, ReplicateEntriesResponse, SnapshotChunkRequest, SnapshotChunkResponse,
     SnapshotEcStateRequest, SnapshotEcStateResponse, StepMessageRequest, StepMessageResponse,
@@ -178,6 +179,16 @@ impl ZoneTransportService for LossyLink {
         self.target
             .clone()
             .step_replica_control_v1(request.into_inner())
+            .await
+    }
+
+    async fn prepare_advisory_lease_reader_v1(
+        &self,
+        request: Request<PrepareAdvisoryLeaseReaderRequest>,
+    ) -> Result<Response<PrepareAdvisoryLeaseReaderResponse>, Status> {
+        self.target
+            .clone()
+            .prepare_advisory_lease_reader_v1(request.into_inner())
             .await
     }
 

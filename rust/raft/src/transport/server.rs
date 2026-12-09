@@ -21,7 +21,8 @@ use super::proto::nexus::raft::{
     ListKeysRequest, ListKeysResponse, ListMetadataResult, ListSessionMintersRequest,
     ListSessionMintersResponse, ListedKey, LockInfoResult, LockResult, MintAgentRequest,
     MintAgentResponse, MintKeyRequest, MintKeyResponse, MintSessionAgentRequest,
-    MintSessionAgentResponse, NodeInfo as ProtoNodeInfo, PrepareReplicaControlReaderRequest,
+    MintSessionAgentResponse, NodeInfo as ProtoNodeInfo, PrepareAdvisoryLeaseReaderRequest,
+    PrepareAdvisoryLeaseReaderResponse, PrepareReplicaControlReaderRequest,
     PrepareReplicaControlReaderResponse, ProposeRequest, ProposeResponse, QueryRequest,
     QueryResponse, RaftCommand, RaftQueryResponse, RaftResponse, ReadBlobRequest, ReadBlobResponse,
     ReadZoneBlobRequest, RegisterForeignCaRequest, RegisterForeignCaResponse, RemoveVoterRequest,
@@ -651,6 +652,19 @@ async fn prepare_replica_control_reader<S: crate::raft::StateMachine + Send + Sy
     }))
 }
 
+async fn prepare_advisory_lease_reader<S: crate::raft::StateMachine + 'static>(
+    node: ZoneConsensus<S>,
+    leader: u64,
+    term: u64,
+) -> std::result::Result<Response<PrepareAdvisoryLeaseReaderResponse>, Status> {
+    node.prepare_advisory_lease_reader(leader, term)
+        .await
+        .map_err(|error| {
+            Status::failed_precondition(format!("lease reader preparation failed: {error}"))
+        })?;
+    Ok(Response::new(PrepareAdvisoryLeaseReaderResponse {}))
+}
+
 /// Zone-routed implementation of the ZoneTransportService gRPC trait.
 ///
 /// All raft-rs message types (~15 types including votes, heartbeats, appends)
@@ -785,6 +799,17 @@ impl ZoneTransportServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for ZoneTransportServiceImpl {
+    async fn prepare_advisory_lease_reader_v1(
+        &self,
+        request: Request<PrepareAdvisoryLeaseReaderRequest>,
+    ) -> std::result::Result<Response<PrepareAdvisoryLeaseReaderResponse>, Status> {
+        let leader =
+            super::node_authority::require_authenticated_control_node(request.extensions())?;
+        let args = request.into_inner();
+        let node = get_zone_node(&self.registry, &args.zone_id)?;
+        prepare_advisory_lease_reader(node, leader, args.leader_term).await
+    }
+
     async fn prepare_replica_control_reader_v1(
         &self,
         request: Request<PrepareReplicaControlReaderRequest>,
@@ -3235,6 +3260,20 @@ impl WitnessServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for WitnessServiceImpl {
+    async fn prepare_advisory_lease_reader_v1(
+        &self,
+        request: Request<PrepareAdvisoryLeaseReaderRequest>,
+    ) -> std::result::Result<Response<PrepareAdvisoryLeaseReaderResponse>, Status> {
+        let leader =
+            super::node_authority::require_authenticated_control_node(request.extensions())?;
+        let args = request.into_inner();
+        let node = self
+            .registry
+            .get_node(&args.zone_id)
+            .ok_or_else(|| Status::not_found("zone is not hosted on this witness"))?;
+        prepare_advisory_lease_reader(node, leader, args.leader_term).await
+    }
+
     async fn prepare_replica_control_reader_v1(
         &self,
         request: Request<PrepareReplicaControlReaderRequest>,

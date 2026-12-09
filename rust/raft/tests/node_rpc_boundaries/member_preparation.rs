@@ -8,7 +8,7 @@ use nexus_raft::{
     transport::{NodeAddress, PeerMap, SharedPeerMap},
 };
 
-fn routes(id: u64, members: &[(u64, u64, &str)]) -> SharedPeerMap {
+pub(super) fn routes(id: u64, members: &[(u64, u64, &str)]) -> SharedPeerMap {
     let mut peers = PeerMap::new(id);
     for (member, address_id, address) in members {
         peers.observe(
@@ -19,7 +19,7 @@ fn routes(id: u64, members: &[(u64, u64, &str)]) -> SharedPeerMap {
     Arc::new(std::sync::RwLock::new(peers))
 }
 
-async fn leader(
+pub(super) async fn leader(
     first: &RunningNode,
     zone: &str,
     members: &[u64],

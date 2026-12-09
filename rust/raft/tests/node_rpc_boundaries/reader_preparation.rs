@@ -3,7 +3,10 @@ use super::*;
 use nexus_raft::{
     raft::RaftStorage,
     transport::{
-        proto::{GetClusterInfoRequest, PrepareReplicaControlReaderRequest},
+        proto::{
+            GetClusterInfoRequest, PrepareAdvisoryLeaseReaderRequest,
+            PrepareReplicaControlReaderRequest,
+        },
         ClientConfig, NodeAddress, RaftClientPool, TransportError,
     },
 };
@@ -119,12 +122,24 @@ async fn reader_preparation_refuses_agent_replica_and_plaintext_without_durable_
                 .await
                 .unwrap_err();
             assert_eq!(error.code(), tonic::Code::PermissionDenied);
+            let error = client
+                .prepare_advisory_lease_reader_v1(PrepareAdvisoryLeaseReaderRequest {
+                    zone_id: zone.into(),
+                    leader_term: 1,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::PermissionDenied);
         }
         assert!(server.registry.get_node("absent").is_none());
     }
     let directory = server.shutdown_preserving_storage().await;
     assert!(!reopened(directory.path())
         .replica_control_reader_required()
+        .unwrap());
+
+    assert!(!reopened(directory.path())
+        .advisory_lease_reader_required()
         .unwrap());
 
     let plain_directory = tempfile::tempdir().unwrap();
@@ -176,6 +191,14 @@ async fn reader_preparation_refuses_agent_replica_and_plaintext_without_durable_
     let error = raw
         .prepare_replica_control_reader_v1(PrepareReplicaControlReaderRequest {
             zone_id: "root".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    let error = raw
+        .prepare_advisory_lease_reader_v1(PrepareAdvisoryLeaseReaderRequest {
+            zone_id: "root".into(),
+            leader_term: 1,
         })
         .await
         .unwrap_err();
