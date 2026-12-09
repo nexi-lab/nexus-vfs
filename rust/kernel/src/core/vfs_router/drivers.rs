@@ -269,16 +269,7 @@ impl DriverSite {
         }
         let metadata = match binding.as_ref().and_then(|entry| entry.metastore.clone()) {
             Some(store) => store,
-            None => {
-                let store =
-                    (namespace.open_storage)(&self.zone, &self.surface, &self.key)?.metadata;
-                if self.image.store_identity.is_some()
-                    && store.coherence_key() != self.image.store_identity
-                {
-                    return Err(self.changed());
-                }
-                store
-            }
+            None => self.image.storage(&self.surface, &self.key)?.metadata,
         };
         Ok(RouteResult {
             observer: binding
@@ -450,11 +441,7 @@ mod tests {
             key: "/shelf".into(),
             surface: "/current/shelf".into(),
         };
-        let host = MountNamespace::new(
-            Default::default(),
-            Box::new(|_, _| unreachable!()),
-            Box::new(|_, _, _| unreachable!()),
-        );
+        let host = MountNamespace::new(Default::default(), Box::new(|_, _| unreachable!()));
         let attach = || {
             site.bind(&host, MountEntry::new(None)).unwrap();
             Arc::downgrade(image.drivers.bindings.lock()["/shelf"][0].local().unwrap())
@@ -479,11 +466,7 @@ mod tests {
     fn a_cross_zone_disk_retires_with_either_image_and_checks_the_exact_subtree() {
         let parent = Arc::new(MountDeclarations::default());
         let data = Arc::new(MountDeclarations::default());
-        let host = MountNamespace::new(
-            Default::default(),
-            Box::new(|_, _| unreachable!()),
-            Box::new(|_, _, _| unreachable!()),
-        );
+        let host = MountNamespace::new(Default::default(), Box::new(|_, _| unreachable!()));
         let at = |path: &str| DriverSite {
             image: parent.clone(),
             zone: "library".into(),
@@ -507,7 +490,7 @@ mod tests {
             |path, subtree| at(path).bind_at(&host, MountEntry::new(None), Some(&data), subtree);
         let captured = |key| {
             data.exports
-                .find(&host.host, key, None)
+                .find(&host.host, key)
                 .map(|disk| Arc::downgrade(&disk.entry))
         };
         assert!(bind("/shelf", "/changed").is_err());
@@ -542,13 +525,7 @@ mod tests {
             key: "/shelf".into(),
             surface: "/current/shelf".into(),
         };
-        let new_host = || {
-            MountNamespace::new(
-                Default::default(),
-                Box::new(|_, _| unreachable!()),
-                Box::new(|_, _, _| unreachable!()),
-            )
-        };
+        let new_host = || MountNamespace::new(Default::default(), Box::new(|_, _| unreachable!()));
         let first = new_host();
         let last = new_host();
         site.bind(&first, MountEntry::new(None)).unwrap();

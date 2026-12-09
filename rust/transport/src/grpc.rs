@@ -3878,7 +3878,6 @@ pub(crate) mod tests {
                     "directory authority offline".into(),
                 ))
             }),
-            Box::new(|_, _, _| unreachable!()),
         );
         assert!(kernel
             .vfs_router_arc()

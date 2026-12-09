@@ -89,18 +89,6 @@ enum Change {
 }
 
 fn peer_read_across_change(cross_zone: bool, change: Change) {
-    let parent = Arc::new(MountDeclarations::default());
-    let data = Arc::new(MountDeclarations::default());
-    let zone = if cross_zone { "library" } else { "root" };
-    let declaration = MountDecl::whole_zone(zone);
-    parent.replace(BTreeMap::from([(SURFACE.into(), declaration.clone())]));
-    data.replace(Default::default());
-    let site = DriverSite {
-        image: parent.clone(),
-        zone: zone.into(),
-        key: SURFACE.into(),
-        surface: SURFACE.into(),
-    };
     let disk_dir = tempfile::tempdir().unwrap();
     let ledger = disk_dir.path().join("ledger");
     let disk = Arc::new(Disk {
@@ -113,6 +101,33 @@ fn peer_read_across_change(cross_zone: bool, change: Change) {
     {
         let store = Arc::new(LocalMetaStore::open(&db).unwrap());
         let lookup_gate = Arc::new(Pause::default());
+        let image = || {
+            let store = store.clone();
+            let gate = lookup_gate.clone();
+            Arc::new(MountDeclarations::for_store(
+                Default::default(),
+                None,
+                Box::new(move |_, _| {
+                    gate.wait();
+                    Ok(MountedStorage {
+                        metadata: store.clone(),
+                        publisher: None,
+                    })
+                }),
+            ))
+        };
+        let parent = image();
+        let data = image();
+        let zone = if cross_zone { "library" } else { "root" };
+        let declaration = MountDecl::whole_zone(zone);
+        parent.replace(BTreeMap::from([(SURFACE.into(), declaration.clone())]));
+        data.replace(Default::default());
+        let site = DriverSite {
+            image: parent.clone(),
+            zone: zone.into(),
+            key: SURFACE.into(),
+            surface: SURFACE.into(),
+        };
         let ns = Arc::new(MountNamespace::new(
             Default::default(),
             Box::new({
@@ -124,17 +139,6 @@ fn peer_read_across_change(cross_zone: bool, change: Change) {
                     } else {
                         data.clone()
                     }))
-                }
-            }),
-            Box::new({
-                let store = store.clone();
-                let gate = lookup_gate.clone();
-                move |_, _, _| {
-                    gate.wait();
-                    Ok(MountedStorage {
-                        metadata: store.clone(),
-                        publisher: None,
-                    })
                 }
             }),
         ));
@@ -201,11 +205,7 @@ fn a_snapshot_with_an_identical_row_requires_a_new_driver_open() {
     let image = Arc::new(MountDeclarations::default());
     let rows = BTreeMap::from([(SURFACE.into(), MountDecl::whole_zone("root"))]);
     image.replace(rows.clone());
-    let host = MountNamespace::new(
-        Default::default(),
-        Box::new(|_, _| unreachable!()),
-        Box::new(|_, _, _| unreachable!()),
-    );
+    let host = MountNamespace::new(Default::default(), Box::new(|_, _| unreachable!()));
     let open = || {
         DriverRegistration::new(
             &host,

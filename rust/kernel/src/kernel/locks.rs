@@ -280,7 +280,6 @@ mod tests {
         let ns = MountNamespace::new(
             Arc::new(MountProjection::default()),
             Box::new(|_, _| Err(MetaStoreError::Unavailable("group is opening".into()))),
-            Box::new(|_, _, _| unreachable!()),
         );
         assert!(k.vfs_router.mount_namespace.set(Arc::new(ns)).is_ok());
         let path = "/library/book";

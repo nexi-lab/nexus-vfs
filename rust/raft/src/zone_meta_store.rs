@@ -75,7 +75,7 @@ use prost::Message;
 mod cache;
 mod native;
 mod views;
-pub(crate) use views::resident_storage;
+pub(crate) use views::ResidentMountDeclarations;
 mod conditional;
 pub(crate) mod files;
 mod protected;
@@ -388,11 +388,7 @@ impl ZoneMetaStore {
     fn node(&self) -> Result<Arc<ZoneConsensus<FullStateMachine>>, MetaStoreError> {
         match &self.binding {
             ZoneBinding::Ready(node) => Ok(node.clone()),
-            ZoneBinding::Resident(zone) => {
-                zone.upgrade().map(|z| z.node.clone()).ok_or_else(|| {
-                    MetaStoreError::Unavailable("the mounted zone instance has retired".into())
-                })
-            }
+            ZoneBinding::Resident(zone) => Ok(views::MountedViews::acquire(zone)?.node.clone()),
             ZoneBinding::Deferred {
                 registry,
                 zone_id,

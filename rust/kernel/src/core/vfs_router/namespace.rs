@@ -16,7 +16,7 @@ pub struct MountedStorage {
     pub publisher: Option<Arc<dyn crate::abc::object_store::FilePublisher>>,
 }
 
-type OpenStorage = dyn Fn(&str, &str, &str) -> Result<MountedStorage, MetaStoreError> + Send + Sync;
+type OpenStorage = dyn Fn(&str, &str) -> Result<MountedStorage, MetaStoreError> + Send + Sync;
 
 pub enum ZoneImage {
     Ready(Arc<MountDeclarations>),
@@ -26,36 +26,54 @@ pub enum ZoneImage {
 type OpenZone = dyn Fn(&str, bool) -> Result<ZoneImage, MetaStoreError> + Send + Sync;
 
 /// A projection of the applied mount rows of one live zone instance.
-#[derive(Default)]
 pub struct MountDeclarations {
     pub(super) rows: RwLock<Option<Declarations>>,
     pub(super) drivers: ZoneDrivers,
     pub(super) exports: super::exports::Exports,
     pub(super) store_identity: Option<usize>,
+    open_storage: Box<OpenStorage>,
     generation: AtomicU64,
     projection: Arc<super::MountProjection>,
 }
 
+impl Default for MountDeclarations {
+    fn default() -> Self {
+        Self::for_store(
+            Default::default(),
+            None,
+            Box::new(|_, _| {
+                Err(MetaStoreError::Unavailable(
+                    "mount storage is unavailable".into(),
+                ))
+            }),
+        )
+    }
+}
+
 impl MountDeclarations {
-    pub fn new(projection: Arc<super::MountProjection>) -> Self {
+    /// Bind the applied declarations and storage adapters to one resident store.
+    pub fn for_store(
+        projection: Arc<super::MountProjection>,
+        identity: Option<usize>,
+        open_storage: Box<OpenStorage>,
+    ) -> Self {
         Self {
+            projection,
+            store_identity: identity,
+            open_storage,
             rows: Default::default(),
             drivers: Default::default(),
             exports: Default::default(),
-            store_identity: None,
             generation: Default::default(),
-            projection,
-        }
-    }
-    pub fn for_store(projection: Arc<super::MountProjection>, identity: usize) -> Self {
-        Self {
-            store_identity: Some(identity),
-            ..Self::new(projection)
         }
     }
 
-    pub fn store_identity(&self) -> Option<usize> {
-        self.store_identity
+    pub(super) fn storage(
+        &self,
+        surface: &str,
+        subtree: &str,
+    ) -> Result<MountedStorage, MetaStoreError> {
+        (self.open_storage)(surface, subtree)
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -114,7 +132,6 @@ pub struct MountNamespace {
     pub(super) host: Arc<DriverHost>,
     pub(super) open_zone: Box<OpenZone>,
     pub(super) projection: Arc<super::MountProjection>,
-    pub(super) open_storage: Box<OpenStorage>,
 }
 
 pub(super) enum Resolution {
@@ -123,21 +140,17 @@ pub(super) enum Resolution {
     Federation {
         surface: String,
         target: MountDecl,
+        image: Arc<MountDeclarations>,
         export: Option<super::exports::MountedExport>,
     },
 }
 
 impl MountNamespace {
-    pub fn new(
-        projection: Arc<super::MountProjection>,
-        open_zone: Box<OpenZone>,
-        open_storage: Box<OpenStorage>,
-    ) -> Self {
+    pub fn new(projection: Arc<super::MountProjection>, open_zone: Box<OpenZone>) -> Self {
         Self {
             projection,
             host: Default::default(),
             open_zone,
-            open_storage,
         }
     }
 
@@ -155,12 +168,12 @@ impl MountNamespace {
         installing_zone: Option<&str>,
     ) -> Result<Option<Arc<dyn MetaStore>>, MetaStoreError> {
         let root = contracts::ROOT_ZONE_ID;
+        let ZoneImage::Ready(image) = (self.open_zone)(root, true)? else {
+            return Err(MetaStoreError::Unavailable(
+                "root mount declarations are unavailable".into(),
+            ));
+        };
         if !installing_zone.is_some_and(|zone| zone != root) {
-            let ZoneImage::Ready(image) = (self.open_zone)(root, true)? else {
-                return Err(MetaStoreError::Unavailable(
-                    "root mount declarations are unavailable".into(),
-                ));
-            };
             let guard = image.rows.read();
             let rows = guard.as_ref().ok_or_else(|| {
                 MetaStoreError::Unavailable("root mount declarations are unavailable".into())
@@ -169,7 +182,7 @@ impl MountNamespace {
                 return Ok(None);
             }
         }
-        Ok(Some((self.open_storage)(root, "/", "/")?.metadata))
+        Ok(Some(image.storage("/", "/")?.metadata))
     }
 
     pub(super) fn declares_mount(
@@ -240,11 +253,16 @@ impl MountNamespace {
                 }
                 let Some(component) = components.next() else {
                     return Ok(match selection {
-                        Some((surface, target)) => Resolution::Federation {
-                            surface,
-                            target,
-                            export: image.exports.find(&self.host, &key, image.store_identity),
-                        },
+                        Some((surface, target)) => {
+                            let export = image.exports.find(&self.host, &key);
+                            drop(guard);
+                            Resolution::Federation {
+                                surface,
+                                target,
+                                export,
+                                image,
+                            }
+                        }
                         None => Resolution::Local,
                     });
                 };
@@ -256,6 +274,67 @@ impl MountNamespace {
                 }
                 key.push_str(component);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta_store::LocalMetaStore;
+    use crate::vfs_router::VFSRouter;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn ordinary_routes_bind_storage_at_target_selection() {
+        let projection = Arc::default();
+        let root = Arc::new(MountDeclarations::default());
+        root.replace(BTreeMap::from([(
+            "/shelf".into(),
+            MountDecl::subtree_of("library", "/editions"),
+        )]));
+        let stores: [Arc<dyn MetaStore>; 2] = std::array::from_fn(|_| {
+            Arc::new(LocalMetaStore::in_memory().unwrap()) as Arc<dyn MetaStore>
+        });
+        let images = stores.each_ref().map(|store| {
+            let store = store.clone();
+            let image = Arc::new(MountDeclarations::for_store(
+                Arc::clone(&projection),
+                None,
+                Box::new(move |surface, subtree| {
+                    assert_eq!((surface, subtree), ("/shelf", "/editions"));
+                    Ok(MountedStorage {
+                        metadata: store.clone(),
+                        publisher: None,
+                    })
+                }),
+            ));
+            image.replace(BTreeMap::new());
+            image
+        });
+        let selections = Arc::new(AtomicUsize::new(0));
+        // Each lookup returns the current instance and makes the next one visible.
+        let selected = selections.clone();
+        let namespace = MountNamespace::new(
+            projection,
+            Box::new(move |zone, _| {
+                let image = match zone {
+                    contracts::ROOT_ZONE_ID => &root,
+                    "library" => &images[selected.fetch_add(1, Ordering::SeqCst).min(1)],
+                    _ => return Ok(ZoneImage::Unhosted),
+                };
+                Ok(ZoneImage::Ready(image.clone()))
+            }),
+        );
+        let router = VFSRouter::new();
+        assert!(router.mount_namespace.set(Arc::new(namespace)).is_ok());
+        for (index, expected) in stores.iter().enumerate() {
+            let route = router
+                .try_route("/shelf/title", contracts::ROOT_ZONE_ID)
+                .unwrap()
+                .unwrap();
+            assert!(Arc::ptr_eq(&route.metastore.unwrap(), expected));
+            assert_eq!(selections.load(Ordering::SeqCst), index + 1);
         }
     }
 }
