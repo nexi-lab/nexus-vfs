@@ -147,7 +147,7 @@ fn repeat_admission_after_election(history: Qualification) {
                     .await
                     .unwrap()
                     .unwrap()
-                    & nexus_raft::raft::MemberReader::MountReferences as u8,
+                    & nexus_raft::raft::MemberReader::MountReferences as u16,
                 0
             );
             drop((upgraded, current));
@@ -196,7 +196,7 @@ fn repeat_admission_after_election(history: Qualification) {
             .unwrap()
             .unwrap();
         assert_eq!(
-            required & nexus_raft::raft::MemberReader::MountReferences as u8 != 0,
+            required & nexus_raft::raft::MemberReader::MountReferences as u16 != 0,
             complete_preparation
         );
         assert!(!next_node
