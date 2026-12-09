@@ -309,6 +309,16 @@ The packaged-binary rehearsal creates a private zone, prepares its lease reader,
 python3 scripts/e2e/stopped_voter_recovery.py --daemon <candidate-binary> --previous-daemon <rc.21-binary>
 ```
 
+##### Rolling a voting member before lease format activation
+
+The mixed-version rehearsal enrolls three full voters with separate data directories and Node certificates. It stops one candidate so an rc.21 voter must participate in the majority that renews the original lease and commits a mailbox entry. It then upgrades that voter in place and checks the content, stream offset and original holder through its public VFS endpoint. Finally all three disks can acknowledge reader preparation. Group activation and joining a member to an activated zone require separate qualification.
+
+Use Python 3.9 or later and `grpcurl` on PATH. Each run creates its own temporary cluster.
+
+```sh
+python3 scripts/e2e/rolling_voter_lease.py --daemon <candidate-binary> --previous-daemon <rc.21-binary>
+```
+
 ##### Diagnosing a peer that cannot be reached
 
 Earned during a Win↔Mac bring-up, where the joining side spent a round trip on
