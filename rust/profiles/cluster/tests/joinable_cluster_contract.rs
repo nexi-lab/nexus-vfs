@@ -519,6 +519,95 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_reads_check_a_restored_parents_current_grant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let id = tmp.path().join("identity");
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let e = env(data.to_str().unwrap(), id.to_str().unwrap(), &addr);
+    let bind = ["--bind-addr", &addr];
+    let catalog = data.join("catalog");
+    let old = tmp.path().join("old-catalog");
+    let current = tmp.path().join("current-catalog");
+    let bytes = b"current edition";
+    {
+        let mut daemon = Daemon::spawn(&bind, &e);
+        daemon.wait_ready(BUDGET).await.unwrap();
+        let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+        for zone in ["books", "catalog"] {
+            after_election(async || rt.zone_create(zone, zone, "").await)
+                .await
+                .unwrap();
+        }
+        for (parent, path, target) in [
+            ("root", "/books", "books"),
+            ("root", "/catalog", "catalog"),
+            ("catalog", "/shelf", "books"),
+        ] {
+            after_election(async || {
+                rt.zone_mount(
+                    parent,
+                    path,
+                    target,
+                    &format!("publish-{parent}-{target}"),
+                    "",
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        }
+        let mut client = common::Vfs::dial_ready(port, BUDGET).await;
+        client
+            .write_file("/books/edition", bytes, "")
+            .await
+            .unwrap();
+    }
+    common::copy_stopped_data(&catalog, &old);
+    {
+        let mut daemon = Daemon::spawn(&bind, &e);
+        daemon.wait_ready(BUDGET).await.unwrap();
+        let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+        assert_eq!(
+            release_after_election(&mut rt, "catalog", "/shelf", "release").await,
+            1
+        );
+        after_election(async || {
+            rt.zone_mount("catalog", "/shelf", "books", "republish", "")
+                .await
+        })
+        .await
+        .unwrap();
+    }
+    std::fs::rename(&catalog, &current).unwrap();
+    std::fs::rename(&old, &catalog).unwrap();
+    {
+        let mut daemon = Daemon::spawn(&bind, &e);
+        daemon.wait_ready(BUDGET).await.unwrap();
+        let mut client = common::Vfs::dial_ready(port, BUDGET).await;
+        assert_eq!(client.read_file("/books/edition", "").await.unwrap(), bytes);
+        let probe = "/catalog/shelf/missing";
+        let status = client.stat(probe, "").await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+        let reason = "target 'books' cannot confirm the published mount 'catalog:/shelf'";
+        assert!(status.message().contains(reason), "{status}");
+        let error = client.read_file(probe, "").await.unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+    std::fs::rename(&catalog, &old).unwrap();
+    std::fs::rename(&current, &catalog).unwrap();
+    let mut daemon = Daemon::spawn(&bind, &e);
+    daemon.wait_ready(BUDGET).await.unwrap();
+    let mut client = common::Vfs::dial_ready(port, BUDGET).await;
+    let path = "/catalog/shelf/edition";
+    assert_eq!(client.read_file(path, "").await.unwrap(), bytes);
+    let file = client.stat(path, "").await.unwrap();
+    assert!(file.found && !file.is_error);
+    assert_eq!(file.zone_id, "books");
+}
+
 /// rc.21 could publish a flat alias while the target was offline. Removing
 /// the only counted reference leaves that uncounted alias on a separate disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

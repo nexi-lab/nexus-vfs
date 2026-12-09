@@ -60,7 +60,14 @@ impl Index {
             if !self.discovered.insert(owner.clone()) {
                 continue;
             }
-            let state = (namespace.open_zone)(&owner, open)?;
+            let state = (namespace.open_zone)(
+                &owner,
+                if open {
+                    super::ZoneLookup::Open
+                } else {
+                    super::ZoneLookup::Resident
+                },
+            )?;
             let guard = match &state {
                 ZoneImage::Unhosted => continue,
                 ZoneImage::Ready(image) => Some(image.rows.read()),
@@ -327,7 +334,8 @@ mod tests {
         let cold = parking_lot::Mutex::new(cold);
         let ns = MountNamespace::new(
             projection,
-            Box::new(move |zone, open| {
+            Box::new(move |zone, lookup| {
+                let open = !matches!(lookup, crate::vfs_router::ZoneLookup::Resident);
                 count.fetch_add(1, Ordering::Relaxed);
                 let Some(image) = local.get(zone) else {
                     return Ok(ZoneImage::Unhosted);

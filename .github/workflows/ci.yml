@@ -109,6 +109,7 @@ jobs:
           cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --lib -- zone_runtime::tests::mount_recovery:: zone_runtime::tests::share:: private_grants_and_receipts_follow_the_allocation_across_target_recovery zone_meta_store::views:: distributed_coordinator::tests::managed_unlink:: raft::state_machine::mount_parent:: preparing_one_parent_reader --test-threads=2
           cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --test test_discover_zones -- --test-threads=2
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract offline_share_preserves_a_nested_target_across_restart_and_retry -- --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract ordinary_reads_check_a_restored_parents_current_grant -- --exact
       - name: "File format admission with a running rc.21 voter or learner"
         if: runner.os == 'Linux'
         env:
