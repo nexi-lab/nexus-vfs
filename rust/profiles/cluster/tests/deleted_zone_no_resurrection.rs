@@ -15,12 +15,20 @@ const BUDGET: Duration = Duration::from_secs(180);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_replica_cannot_resurrect_a_deleted_zone() {
-    check_returning_learner(Founder::Boot).await;
+    check_returning_learner(Founder::Boot, common::bin()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_managed_replica_cannot_resurrect_a_retired_target() {
-    check_returning_learner(Founder::Operator).await;
+    check_returning_learner(Founder::Operator, common::bin()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires NEXUS_RECOVERY_PREVIOUS_BINARY pointing to a released cluster daemon"]
+async fn a_returning_learner_recovers_a_previously_published_flat_retirement() {
+    let previous =
+        std::env::var("NEXUS_RECOVERY_PREVIOUS_BINARY").expect("previous cluster binary");
+    check_returning_learner(Founder::Boot, &previous).await;
 }
 
 #[derive(Clone, Copy)]
@@ -29,7 +37,7 @@ enum Founder {
     Operator,
 }
 
-async fn check_returning_learner(founder_kind: Founder) {
+async fn check_returning_learner(founder_kind: Founder, publisher: &str) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let fdata = tmp.path().join("f-data").to_string_lossy().into_owned();
     let fid = tmp.path().join("f-id").to_string_lossy().into_owned();
@@ -77,7 +85,7 @@ async fn check_returning_learner(founder_kind: Founder) {
         ("NEXUS_CLUSTER_INIT_MOUNTS", mounts.as_str()),
         ("RUST_LOG", LOG_FILTER),
     ];
-    let mut founder = Daemon::spawn(&["--bind-addr", &fadv], &founder_env);
+    let mut founder = Daemon::spawn_binary(publisher, &["--bind-addr", &fadv], &founder_env);
     founder
         .wait_for_log("control zone up", BUDGET)
         .await
@@ -100,7 +108,7 @@ async fn check_returning_learner(founder_kind: Founder) {
         ("NEXUS_JOIN_TOKEN", token.as_str()),
         ("RUST_LOG", LOG_FILTER),
     ];
-    let mut joiner = Daemon::spawn(&["--bind-addr", &jadv], &joiner_env);
+    let mut joiner = Daemon::spawn_binary(publisher, &["--bind-addr", &jadv], &joiner_env);
     // The joiner must ALSO hold a control-zone learner replica BEFORE it
     // goes down — that local replica is how the deletion epoch reaches it
     // while it is offline (the data-plane fan-out it is about to miss).
