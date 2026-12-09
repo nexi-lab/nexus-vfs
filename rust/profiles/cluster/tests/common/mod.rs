@@ -514,7 +514,15 @@ fn mint_agent_cert_args(
 
 /// Run any offline subcommand; returns (success, stdout, stderr).
 pub fn cli(env: &[(&str, &str)], args: &[&str]) -> (bool, String, String) {
-    let mut cmd = Command::new(bin());
+    cli_with_binary(bin(), env, args)
+}
+
+pub fn cli_with_binary(
+    binary: &str,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> (bool, String, String) {
+    let mut cmd = Command::new(binary);
     cmd.args(args);
     for (k, v) in env {
         cmd.env(k, v);

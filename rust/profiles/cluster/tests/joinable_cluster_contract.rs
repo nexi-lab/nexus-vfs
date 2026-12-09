@@ -276,25 +276,35 @@ async fn share_against_a_running_daemon_explains_itself() {
     );
 }
 
-async fn release_after_election(
-    rt: &mut common::ZoneRuntime,
-    parent: &str,
-    path: &str,
-    operation: &str,
-) -> i64 {
+async fn after_election<T>(
+    mut request: impl AsyncFnMut() -> Result<T, tonic::Status>,
+) -> Result<T, tonic::Status> {
     let deadline = tokio::time::Instant::now() + BUDGET;
     loop {
-        match rt.zone_unmount(parent, path, operation, "").await {
-            Ok(receipt) => return receipt.mount.unwrap().i_links_count,
+        match request().await {
             Err(error)
                 if error.code() == tonic::Code::Unavailable
                     && tokio::time::Instant::now() < deadline =>
             {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            Err(error) => panic!("unmount {parent}:{path}: {error}"),
+            result => return result,
         }
     }
+}
+
+async fn release_after_election(
+    rt: &mut common::ZoneRuntime,
+    parent: &str,
+    path: &str,
+    operation: &str,
+) -> i64 {
+    after_election(async || rt.zone_unmount(parent, path, operation, "").await)
+        .await
+        .unwrap()
+        .mount
+        .unwrap()
+        .i_links_count
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -377,4 +387,96 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
             .outcome,
         "DEPROVISIONED"
     );
+}
+
+/// rc.21 could publish a flat alias while the target was offline. Removing
+/// the only counted reference leaves that uncounted alias on a separate disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires NEXUS_RECOVERY_PREVIOUS_BINARY pointing to the rc.21 cluster daemon"]
+async fn upgrade_preserves_an_rc21_nested_mount_on_an_offline_parent() {
+    let released = std::env::var("NEXUS_RECOVERY_PREVIOUS_BINARY").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let id = tmp.path().join("identity");
+    let port = free_port();
+    let adv = format!("127.0.0.1:{port}");
+    let e = env(data.to_str().unwrap(), id.to_str().unwrap(), &adv);
+    let bind = ["--bind-addr", &adv];
+    let mut founder = Daemon::spawn_binary(&released, &bind, &e);
+    founder.wait_ready(BUDGET).await.unwrap();
+    let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+    assert_eq!(
+        rt.zone_create("books", "create-books", "")
+            .await
+            .unwrap()
+            .outcome,
+        "CREATED"
+    );
+    let original = rt
+        .zone_mount("root", "/tree/shelf", "books", "mount-shelf", "")
+        .await
+        .unwrap();
+    assert_eq!(original.mount.unwrap().i_links_count, 1);
+    drop(rt);
+    drop(founder);
+
+    let books = tmp.path().join("stopped-books");
+    std::fs::rename(data.join("books"), &books).unwrap();
+    let (ok, out, err) = common::cli_with_binary(
+        &released,
+        &e,
+        &[
+            "--bind-addr",
+            &adv,
+            "share",
+            "/tree",
+            "--zone-id",
+            "historical",
+        ],
+    );
+    assert!(ok && out.contains("(1 entries copied)"), "{out} {err}");
+    let copy_history = [
+        "--bind-addr",
+        &adv,
+        "share",
+        "/",
+        "--parent-zone",
+        "historical",
+        "--zone-id",
+        "copy-history",
+    ];
+    let (ok, out, err) = cli(&e, &copy_history);
+    assert!(
+        !ok && err.contains("zone 'books' is not hosted here"),
+        "{out} {err}"
+    );
+    std::fs::rename(books, data.join("books")).unwrap();
+    let parent = tmp.path().join("offline-parent");
+    std::fs::rename(data.join("historical"), &parent).unwrap();
+
+    let mut founder = Daemon::spawn_binary(&released, &bind, &e);
+    founder.wait_ready(BUDGET).await.unwrap();
+    let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+    assert_eq!(
+        release_after_election(&mut rt, "root", "/tree/shelf", "release-original").await,
+        0
+    );
+    drop(rt);
+    drop(founder);
+
+    let mut founder = Daemon::spawn(&bind, &e);
+    founder.wait_ready(BUDGET).await.unwrap();
+    let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+    let error = after_election(async || {
+        rt.zone_deprovision("books", "retire-with-offline-parent", "")
+            .await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    drop(rt);
+    drop(founder);
+    std::fs::rename(parent, data.join("historical")).unwrap();
+    let (ok, out, err) = cli(&e, &copy_history);
+    assert!(ok && out.contains("(2 entries copied)"), "{out} {err}");
 }
