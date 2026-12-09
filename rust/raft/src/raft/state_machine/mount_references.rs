@@ -118,23 +118,24 @@ impl Operation {
 
 /// Inspect a stopped replica without starting a Raft group or creating a database.
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) fn cold_target(path: &std::path::Path) -> Result<Option<Id>> {
-    use redb::{ReadOnlyDatabase, ReadableDatabase};
-
-    let db = ReadOnlyDatabase::open(path).map_err(failed)?;
-    let txn = db.begin_read().map_err(failed)?;
-    let table = txn
-        .open_table(TableDefinition::<&[u8], &[u8]>::new(
-            super::TREE_CONTROL_STATE,
-        ))
-        .map_err(failed)?;
-    let row = table.get(key("lifecycle").as_slice()).map_err(failed)?;
-    row.map(|bytes| {
-        bincode::deserialize::<Lifecycle>(bytes.value())
-            .map(|life| life.target)
-            .map_err(failed)
+pub(crate) fn cold_target(
+    path: &std::path::Path,
+    access: crate::raft::zone_persistence::ColdRead,
+) -> Result<Option<Id>> {
+    access.read(path, |txn| {
+        let table = txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(
+                super::TREE_CONTROL_STATE,
+            ))
+            .map_err(failed)?;
+        let row = table.get(key("lifecycle").as_slice()).map_err(failed)?;
+        row.map(|bytes| {
+            bincode::deserialize::<Lifecycle>(bytes.value())
+                .map(|life| life.target)
+                .map_err(failed)
+        })
+        .transpose()
     })
-    .transpose()
 }
 
 impl FullStateMachine {

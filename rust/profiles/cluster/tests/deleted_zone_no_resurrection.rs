@@ -1,22 +1,6 @@
-//! Black-box E2E (acceptance 6, R12): a replica that MISSED a deprovision's
-//! peer fan-out (it was down when the zone was deleted) must not resurrect
-//! the deleted zone when it comes back.
-//!
-//! MUST run TLS-on: the deletion epoch lives in the CONTROL ZONE, which only
-//! boots under TLS (an auth-off node binds its control store to per-node
-//! `root`, so epochs never replicate — the property is untestable there).
-//!
-//!   1. TLS founder + joiner; joiner joins the victim zone explicitly over
-//!      RPC (holds a replica; nothing mounts the victim — a mounted zone
-//!      is (rightly) not deprovisionable).
-//!   2. Joiner goes DOWN.
-//!   3. Founder deprovisions the victim: epoch recorded (replicated to the
-//!      joiner's control-zone learner replica too — via the control plane,
-//!      not the missed data-plane fan-out), local teardown succeeds, the
-//!      missed fan-out only warns.
-//!   4. Joiner restarts: the boot resurrection check (deletion epoch >
-//!      the local dir's creation epoch) destroys the stale replica, and
-//!      the join of the deleted zone is refused. Status answers DELETED.
+//! A stopped learner recovers the control group's deletion and removes its
+//! original replica. The TLS founder uses either a boot-declared flat target
+//! or one founded through ZoneCreate. Neither target has a parent mount.
 
 mod common;
 
@@ -31,6 +15,21 @@ const BUDGET: Duration = Duration::from_secs(180);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_replica_cannot_resurrect_a_deleted_zone() {
+    check_returning_learner(Founder::Boot).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_managed_replica_cannot_resurrect_a_retired_target() {
+    check_returning_learner(Founder::Operator).await;
+}
+
+#[derive(Clone, Copy)]
+enum Founder {
+    Boot,
+    Operator,
+}
+
+async fn check_returning_learner(founder_kind: Founder) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let fdata = tmp.path().join("f-data").to_string_lossy().into_owned();
     let fid = tmp.path().join("f-id").to_string_lossy().into_owned();
@@ -64,7 +63,10 @@ async fn a_stale_replica_cannot_resurrect_a_deleted_zone() {
     // zone; the victim joins explicitly over RPC and nothing ever mounts
     // it.
     const DUMMY: &str = "discovery-dummy";
-    let init_zones = format!("{ZONE},{DUMMY}");
+    let init_zones = match founder_kind {
+        Founder::Boot => format!("{ZONE},{DUMMY}"),
+        Founder::Operator => DUMMY.to_owned(),
+    };
     let mounts = format!("/{DUMMY}={DUMMY}");
     let founder_env = vec![
         ("NEXUS_DATA_DIR", fdata.as_str()),
@@ -81,9 +83,9 @@ async fn a_stale_replica_cannot_resurrect_a_deleted_zone() {
         .await
         .expect("TLS founder founds the control zone (the epoch home)");
     founder
-        .wait_for_log(&format!("Zone '{ZONE}' registered"), BUDGET)
+        .wait_for_log(&format!("Zone '{DUMMY}' registered"), BUDGET)
         .await
-        .expect("founder founds the victim zone (static topology)");
+        .expect("founder serves the discovery mount");
     founder
         .wait_for_log("ZoneRuntimeService live", BUDGET)
         .await
@@ -124,6 +126,15 @@ async fn a_stale_replica_cannot_resurrect_a_deleted_zone() {
         std::fs::read(std::path::Path::new(&jdata).join("tls/node-key.pem")).expect("j node key"),
     );
 
+    let mut f_rt = ZoneRuntime::dial_tls(fport, &ca, &fcert, &fkey, BUDGET).await;
+    if let Founder::Operator = founder_kind {
+        let receipt = f_rt
+            .zone_create(ZONE, "op-create-victim", "")
+            .await
+            .unwrap();
+        assert_eq!(receipt.outcome, "CREATED");
+    }
+
     // The joiner joins the victim explicitly (no mount involved): a live
     // replica exists on the joiner.
     let mut j_rt = ZoneRuntime::dial_tls(jport, &ca, &jcert, &jkey, BUDGET).await;
@@ -133,7 +144,6 @@ async fn a_stale_replica_cannot_resurrect_a_deleted_zone() {
         .expect("joiner joins the victim zone over RPC");
     assert_eq!(joined.outcome, "JOINED");
 
-    let mut f_rt = ZoneRuntime::dial_tls(fport, &ca, &fcert, &fkey, BUDGET).await;
     let status = f_rt.zone_status(ZONE, "").await.expect("victim status");
     assert_eq!(status.presence, i32::from(Presence::Resident));
 
@@ -144,13 +154,9 @@ async fn a_stale_replica_cannot_resurrect_a_deleted_zone() {
         "the joiner must hold a real replica dir before going down"
     );
 
-    // ── The joiner goes DOWN (it will miss the fan-out) ──
     drop(j_rt);
     drop(joiner);
 
-    // ── Deprovision on the founder, while the joiner is down ──
-    // Nothing mounts the victim (i_links == 0), so the i_links guard
-    // passes and no dangling DT_MOUNT can be left behind.
     let receipt = f_rt
         .zone_deprovision(ZONE, "op-dep-victim-0001", "")
         .await
@@ -167,19 +173,19 @@ async fn a_stale_replica_cannot_resurrect_a_deleted_zone() {
         "the DELETED answer must carry the recorded epoch"
     );
 
-    // ── The joiner comes back ──
     let mut joiner2 = Daemon::spawn(&["--bind-addr", &jadv], &joiner_env);
     joiner2
-        .wait_for_log("predates a recorded deletion", BUDGET)
+        .wait_for_log("ZoneRuntimeService live", BUDGET)
         .await
-        .expect(
-            "the restarted joiner must DESTROY the stale replica (boot resurrection check), \
-             not re-index it",
-        );
-
-    // Its status answers DELETED — the epoch reached it through the
-    // control zone (the data-plane fan-out it missed was never needed).
+        .unwrap();
     let mut j_rt = ZoneRuntime::dial_tls(jport, &ca, &jcert, &jkey, BUDGET).await;
+    tokio::time::timeout(BUDGET, async {
+        while victim_dir.join("raft").exists() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the returning learner must remove its original replica disk");
     let j_status = j_rt.zone_status(ZONE, "").await.expect("joiner status");
     assert_eq!(
         j_status.presence,

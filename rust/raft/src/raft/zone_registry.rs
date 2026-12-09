@@ -16,6 +16,7 @@
 //!   └── ...
 //! ```
 
+use super::zone_persistence::ColdRead;
 use crate::raft::zone_persistence::DeletionRecord;
 use crate::raft::{
     FullStateMachine, RaftConfig, RaftStorage, ReplicationLog, ZoneConsensus, ZonePersistence,
@@ -480,13 +481,22 @@ impl ZoneRaftRegistry {
         zone: &str,
         decision: ReplicaDeletion,
     ) -> Result<bool, TransportError> {
+        self.inspect_deletion(zone, decision, ColdRead::Inspect)
+    }
+
+    fn inspect_deletion(
+        &self,
+        zone: &str,
+        decision: ReplicaDeletion,
+        access: ColdRead,
+    ) -> Result<bool, TransportError> {
         match decision {
             ReplicaDeletion::CreatedBefore(epoch) => {
                 if epoch <= ZonePersistence::read_creation_epoch(&self.base_path, zone).unwrap_or(0)
                 {
                     return Ok(false);
                 }
-                self.requires_mount_retirement(zone)
+                self.requires_mount_retirement(zone, access)
                     .map(|prepared| !prepared)
             }
             ReplicaDeletion::MountTarget(target) => {
@@ -495,7 +505,7 @@ impl ZoneRaftRegistry {
                 } else {
                     let group = ZonePersistence::open(&self.base_path, zone)
                         .map_err(|error| TransportError::Connection(error.to_string()))?;
-                    super::mount_references::cold_target(&group.sm_path())
+                    super::mount_references::cold_target(&group.sm_path(), access)
                 }
                 .map_err(|error| TransportError::Connection(error.to_string()))?;
                 local.map(|id| id == target).ok_or_else(|| {
@@ -507,18 +517,22 @@ impl ZoneRaftRegistry {
         }
     }
 
-    pub(crate) fn requires_mount_retirement(&self, zone: &str) -> Result<bool, TransportError> {
+    fn requires_mount_retirement(
+        &self,
+        zone: &str,
+        access: ColdRead,
+    ) -> Result<bool, TransportError> {
         if let Some(entry) = self.zones.get(zone) {
             return Ok(entry.node.mount_reference_reader_prepared());
         }
         let replica = ZonePersistence::open(&self.base_path, zone)
             .map_err(|error| TransportError::Connection(error.to_string()))?;
-        RaftStorage::cold_mount_reader_required(&replica.raft_path())
+        RaftStorage::cold_mount_reader_required(&replica.raft_path(), access)
             .map_err(|error| TransportError::Connection(error.to_string()))
     }
 
     pub(crate) fn check_legacy_global_removal(&self, zone: &str) -> Result<(), TransportError> {
-        if self.requires_mount_retirement(zone)? {
+        if self.requires_mount_retirement(zone, ColdRead::Inspect)? {
             return Err(TransportError::Connection(format!(
                 "zone '{zone}' requires a physical mount retirement decision"
             )));
@@ -543,9 +557,6 @@ impl ZoneRaftRegistry {
             let Some(decision) = self.replica_deletion(&zone) else {
                 continue;
             };
-            if matches!(self.deletion_matches(&zone, decision), Ok(false)) {
-                continue;
-            }
             if let Err(error) = bridge_block_on(
                 rt,
                 self.remove_zone_for(&zone, ReplicaRemoval::Published(decision)),
@@ -1385,7 +1396,7 @@ impl ZoneRaftRegistry {
             self.check_legacy_global_removal(zone_id)?;
         }
         if let ReplicaRemoval::Published(decision) = removal {
-            if !self.deletion_matches(zone_id, decision)? {
+            if !self.inspect_deletion(zone_id, decision, ColdRead::Recover)? {
                 return Ok(());
             }
             if !self.zones.contains_key(zone_id) {
