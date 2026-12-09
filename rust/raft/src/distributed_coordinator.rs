@@ -250,28 +250,38 @@ impl RaftDistributedCoordinator {
         let handle = self.runtime.get().expect("coordinator runtime").clone();
         let _ = kernel.vfs_router_arc().mount_namespace.get_or_init(|| {
             let projection = zm.mount_projection.clone();
-            Arc::new(kernel::vfs_router::MountNamespace::new(
+            Arc::new(kernel::vfs_router::MountNamespace::with_route_reader(
                 projection.clone(),
-                Box::new(move |zone, allow_open| {
-                    use kernel::vfs_router::ZoneImage;
-                    let lookup = || {
-                        zone_registry.resident_resource(zone, |node| {
+                move |previous, zone, request| {
+                    use kernel::vfs_router::{ZoneImage, ZoneLookup};
+                    let lookup = |name: &str| {
+                        zone_registry.resident_resource(name, |node| {
                             ResidentMountDeclarations::new(node, &projection, &handle)
                         })
                     };
-                    let mut rows = lookup();
-                    if rows.is_none() && allow_open {
+                    let mut rows = lookup(zone);
+                    if rows.is_none() && !matches!(request, ZoneLookup::Resident) {
                         zone_registry.try_get_node(zone).map_err(|e| {
                             kernel::abc::meta_store::MetaStoreError::Unavailable(e.to_string())
                         })?;
-                        rows = lookup();
+                        rows = lookup(zone);
                     }
                     Ok(match rows {
-                        Some(rows) => ZoneImage::Ready(rows.image.clone()),
+                        Some(rows) => {
+                            if let ZoneLookup::Through(source) = request {
+                                let parent = lookup(source.zone).ok_or_else(|| {
+                                    kernel::meta_store::MetaStoreError::Unavailable(
+                                        "mount parent has retired".into(),
+                                    )
+                                })?;
+                                rows.confirm_route(previous, &parent, &source, zone, &handle)?;
+                            }
+                            ZoneImage::Ready(rows.image.clone())
+                        }
                         None if zone_registry.hosts(zone) => ZoneImage::Cold,
                         None => ZoneImage::Unhosted,
                     })
-                }),
+                },
             ))
         });
 

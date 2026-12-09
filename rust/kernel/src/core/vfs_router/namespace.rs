@@ -23,7 +23,23 @@ pub enum ZoneImage {
     Cold,
     Unhosted,
 }
-type OpenZone = dyn Fn(&str, bool) -> Result<ZoneImage, MetaStoreError> + Send + Sync;
+/// The parent instance and row through which the target was selected.
+pub struct MountSource<'a> {
+    pub zone: &'a str,
+    pub image: &'a MountDeclarations,
+    pub path: &'a str,
+    pub subtree: &'a str,
+}
+/// The operations available to a namespace walker at this lookup.
+pub enum ZoneLookup<'a> {
+    Resident,
+    Open,
+    Through(MountSource<'a>),
+}
+
+type LookupResult = Result<ZoneImage, MetaStoreError>;
+type OpenZone = dyn Fn(&str, ZoneLookup<'_>) -> LookupResult + Send + Sync;
+type RouteReader = dyn FnMut(&str, ZoneLookup<'_>) -> LookupResult;
 
 /// A projection of the applied mount rows of one live zone instance.
 pub struct MountDeclarations {
@@ -131,6 +147,7 @@ impl MountDeclarations {
 pub struct MountNamespace {
     pub(super) host: Arc<DriverHost>,
     pub(super) open_zone: Box<OpenZone>,
+    begin_route: Box<dyn Fn() -> Box<RouteReader> + Send + Sync>,
     pub(super) projection: Arc<super::MountProjection>,
 }
 
@@ -147,10 +164,27 @@ pub(super) enum Resolution {
 
 impl MountNamespace {
     pub fn new(projection: Arc<super::MountProjection>, open_zone: Box<OpenZone>) -> Self {
+        Self::with_route_reader(projection, move |_: &mut (), name, lookup| {
+            open_zone(name, lookup)
+        })
+    }
+
+    /// Each path walk owns its reader until it returns. Individual lookups start fresh.
+    pub fn with_route_reader<S: Default + 'static>(
+        projection: Arc<super::MountProjection>,
+        read: impl Fn(&mut S, &str, ZoneLookup<'_>) -> LookupResult + Send + Sync + 'static,
+    ) -> Self {
+        let read = Arc::new(read);
+        let once = read.clone();
         Self {
             projection,
             host: Default::default(),
-            open_zone,
+            open_zone: Box::new(move |zone, lookup| once(&mut S::default(), zone, lookup)),
+            begin_route: Box::new(move || {
+                let read = read.clone();
+                let mut state = S::default();
+                Box::new(move |zone, lookup| read(&mut state, zone, lookup))
+            }),
         }
     }
 
@@ -168,7 +202,7 @@ impl MountNamespace {
         installing_zone: Option<&str>,
     ) -> Result<Option<Arc<dyn MetaStore>>, MetaStoreError> {
         let root = contracts::ROOT_ZONE_ID;
-        let ZoneImage::Ready(image) = (self.open_zone)(root, true)? else {
+        let ZoneImage::Ready(image) = (self.open_zone)(root, ZoneLookup::Open)? else {
             return Err(MetaStoreError::Unavailable(
                 "root mount declarations are unavailable".into(),
             ));
@@ -210,8 +244,15 @@ impl MountNamespace {
         let mut selection = None;
         let mut components = path.split('/').filter(|c| !c.is_empty());
         let mut redirects = BTreeSet::new();
+        let mut reader = None;
+        let first = if allow_open {
+            ZoneLookup::Open
+        } else {
+            ZoneLookup::Resident
+        };
+        let mut current = (self.open_zone)(&zone, first)?;
         loop {
-            let ZoneImage::Ready(image) = (self.open_zone)(&zone, allow_open)? else {
+            let ZoneImage::Ready(image) = current else {
                 return Err(MetaStoreError::Unavailable(format!(
                     "mount declarations for zone {zone} are unavailable"
                 )));
@@ -246,9 +287,23 @@ impl MountNamespace {
                             "mount declarations contain a subtree cycle".into(),
                         ));
                     }
+                    let target = target.clone();
+                    drop(guard);
+                    let source = MountSource {
+                        zone: &zone,
+                        image: &image,
+                        path: &key,
+                        subtree: &target.subtree,
+                    };
+                    current = if allow_open {
+                        let read = reader.get_or_insert_with(|| (self.begin_route)());
+                        read(&target.zone, ZoneLookup::Through(source))?
+                    } else {
+                        (self.open_zone)(&target.zone, ZoneLookup::Resident)?
+                    };
                     zone.clone_from(&target.zone);
                     key.clone_from(&target.subtree);
-                    selection = Some((surface.to_owned(), target.clone()));
+                    selection = Some((surface.to_owned(), target));
                     break;
                 }
                 let Some(component) = components.next() else {
@@ -328,13 +383,71 @@ mod tests {
         );
         let router = VFSRouter::new();
         assert!(router.mount_namespace.set(Arc::new(namespace)).is_ok());
-        for (index, expected) in stores.iter().enumerate() {
-            let route = router
-                .try_route("/shelf/title", contracts::ROOT_ZONE_ID)
-                .unwrap()
-                .unwrap();
+        for (index, (scope, expected)) in [contracts::ROOT_ZONE_ID, "library"]
+            .into_iter()
+            .zip(&stores)
+            .enumerate()
+        {
+            let route = router.try_route("/shelf/title", scope).unwrap().unwrap();
             assert!(Arc::ptr_eq(&route.metastore.unwrap(), expected));
             assert_eq!(selections.load(Ordering::SeqCst), index + 1);
         }
+    }
+
+    #[test]
+    fn a_nested_route_checks_each_parent_before_opening_its_child() {
+        let root = Arc::new(MountDeclarations::default());
+        let catalog = Arc::new(MountDeclarations::default());
+        root.replace(BTreeMap::from([(
+            "/public".into(),
+            MountDecl::subtree_of("catalog", "/volumes"),
+        )]));
+        catalog.replace(BTreeMap::from([(
+            "/volumes/shelf".into(),
+            MountDecl::whole_zone("library"),
+        )]));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let namespace = MountNamespace::with_route_reader(
+            Default::default(),
+            move |previous: &mut Option<&'static str>, zone, lookup| match (zone, lookup) {
+                ("root", ZoneLookup::Open) => Ok(ZoneImage::Ready(root.clone())),
+                ("catalog", ZoneLookup::Through(source)) => {
+                    assert!(previous.replace("catalog").is_none());
+                    assert!(std::ptr::eq(source.image, root.as_ref()));
+                    assert_eq!(
+                        (source.zone, source.path, source.subtree),
+                        ("root", "/public", "/volumes")
+                    );
+                    assert!(source.image.rows.try_write().is_some());
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Ok(ZoneImage::Ready(catalog.clone()))
+                }
+                ("library", ZoneLookup::Through(source)) => {
+                    assert_eq!(previous.take(), Some("catalog"));
+                    assert!(std::ptr::eq(source.image, catalog.as_ref()));
+                    assert_eq!(
+                        (source.zone, source.path, source.subtree),
+                        ("catalog", "/volumes/shelf", "/")
+                    );
+                    assert!(source.image.rows.try_write().is_some());
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Err(MetaStoreError::Unavailable("target is catching up".into()))
+                }
+                _ => panic!("unexpected lookup for {zone}"),
+            },
+        );
+        let router = VFSRouter::new();
+        assert!(router.mount_namespace.set(Arc::new(namespace)).is_ok());
+        router.add_mount("/private", "desktop", None, false);
+        assert!(router
+            .try_route("/private/title", "desktop")
+            .unwrap()
+            .is_some());
+        for scope in [contracts::ROOT_ZONE_ID, "library"] {
+            assert!(matches!(router.try_route("/public/shelf/title", scope),
+                Err(MetaStoreError::Unavailable(message)) if message == "target is catching up"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 }

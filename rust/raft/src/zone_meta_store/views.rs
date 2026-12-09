@@ -14,6 +14,11 @@ pub(crate) struct ResidentMountDeclarations {
     views: Arc<MountedViews>,
 }
 
+pub(crate) struct MountRouteRead {
+    image: Weak<kernel::vfs_router::MountDeclarations>,
+    view: crate::raft::mount_parent::NamespaceView,
+}
+
 impl ResidentMountDeclarations {
     pub(crate) fn new(
         node: &ZoneConsensus<FullStateMachine>,
@@ -39,6 +44,65 @@ impl ResidentMountDeclarations {
 
     pub(crate) fn belongs_to(&self, node: &ZoneConsensus<FullStateMachine>) -> bool {
         self.views.node.coherence_id() == node.coherence_id()
+    }
+
+    pub(crate) fn confirm_route(
+        &self,
+        previous: &mut Option<MountRouteRead>,
+        parent: &Self,
+        source: &kernel::vfs_router::MountSource<'_>,
+        zone: &str,
+        runtime: &Handle,
+    ) -> Result<(), MetaStoreError> {
+        if !std::ptr::eq(source.image, parent.image.as_ref()) {
+            return Err(MetaStoreError::Unavailable(
+                "mount parent was replaced".into(),
+            ));
+        }
+        let confirmed = lib::rt::block_on_via(runtime, async {
+            let select = |view: &crate::raft::mount_parent::NamespaceView| {
+                view.routed_slot(source.zone, source.path, zone, source.subtree)
+            };
+            let slot = match previous.take() {
+                Some(read) if std::ptr::eq(read.image.as_ptr(), source.image) => {
+                    select(&read.view)?
+                }
+                Some(_) => {
+                    return Err(super::RaftError::InvalidState(
+                        "mount parent was replaced".into(),
+                    ))
+                }
+                None => {
+                    parent
+                        .views
+                        .node
+                        .confirmed_read(|sm| select(&sm.namespace_view()?))
+                        .await?
+                }
+            };
+            self.views
+                .node
+                .read_mount_source(source.zone, zone, slot.as_ref(), |sm| sm.namespace_view())
+                .await
+        })
+        .map_err(|error| match error {
+            super::RaftError::ReadBarrierTimeout => {
+                super::read_barrier_timeout("mount route read barrier timed out")
+            }
+            super::RaftError::Storage(_) => MetaStoreError::IOError(error.to_string()),
+            _ => super::metadata_error(&error, error.to_string(), MetaStoreError::Unavailable),
+        })?;
+        let view = confirmed.ok_or_else(|| {
+            MetaStoreError::Unavailable(format!(
+                "target '{zone}' cannot confirm the published mount '{}:{}'",
+                source.zone, source.path
+            ))
+        })?;
+        *previous = Some(MountRouteRead {
+            image: Arc::downgrade(&self.image),
+            view,
+        });
+        Ok(())
     }
 }
 
