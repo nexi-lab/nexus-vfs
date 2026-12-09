@@ -405,6 +405,7 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
     client.write_file(path, bytes, "").await.unwrap();
     let before = client.stat(path, "").await.unwrap();
     assert!(before.found && !before.is_error && !before.content_id.is_empty());
+    assert_eq!(before.zone_id, "books");
     drop(client);
     let (ok, out, err) = cli(
         &e,
@@ -474,6 +475,12 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
     let backup = tmp.path().join("published-parent-backup");
     std::fs::rename(&published_parent, &backup).unwrap();
     common::copy_stopped_data(&backup, &published_parent);
+    let restored = stopped_mounts(&data, &e, "shared");
+    let [shelf] = restored["published_mounts"].as_array().unwrap().as_slice() else {
+        panic!("expected one restored mount, found {restored}");
+    };
+    assert_eq!(shelf["path"], "/shelf");
+    assert_eq!(shelf["grant"]["target_id"], routes[0]["grant"]["target_id"]);
 
     let mut founder = Daemon::spawn(&["--bind-addr", &adv], &e);
     founder.wait_ready(BUDGET).await.unwrap();
