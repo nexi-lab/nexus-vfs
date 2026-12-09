@@ -50,24 +50,9 @@ impl SubtreeCopy {
             let bytes = overlay_fields(original, &patch)?;
             let needs_copy = dest.needs_copy(destination, &bytes)?;
             if !root && row.entry_type == DT_MOUNT {
-                if row.target_zone_id.is_empty() {
-                    return Err(RaftError::InvalidState(format!(
-                        "source mount '{source_zone}:{path}' has no target"
-                    )));
-                }
-                let selection = source.mount_selection(source_zone, path, &row.target_zone_id)?;
-                if let Some(selected) = &selection {
-                    if original
-                        != encode_mount_metadata(
-                            path,
-                            source_zone,
-                            &selected.zone,
-                            &selected.subtree,
-                        )
-                    {
-                        return Err(RaftError::InvalidState(format!("source mount '{source_zone}:{path}' differs from its selected routing image")));
-                    }
-                }
+                let selection = source
+                    .published_slot(source_zone, path, &row.target_zone_id, original)?
+                    .map(|slot| slot.target);
                 copy.mounts.push(CopiedMount {
                     path: destination.into(),
                     target: row.target_zone_id,
