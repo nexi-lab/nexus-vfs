@@ -275,3 +275,106 @@ async fn share_against_a_running_daemon_explains_itself() {
         "a socket conflict is not storage-lock evidence: {err}"
     );
 }
+
+async fn release_after_election(
+    rt: &mut common::ZoneRuntime,
+    parent: &str,
+    path: &str,
+    operation: &str,
+) -> i64 {
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    loop {
+        match rt.zone_unmount(parent, path, operation, "").await {
+            Ok(receipt) => return receipt.mount.unwrap().i_links_count,
+            Err(error)
+                if error.code() == tonic::Code::Unavailable
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("unmount {parent}:{path}: {error}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let id = tmp.path().join("identity");
+    let port = free_port();
+    let adv = format!("127.0.0.1:{port}");
+    let e = env(data.to_str().unwrap(), id.to_str().unwrap(), &adv);
+    let mut founder = Daemon::spawn(&["--bind-addr", &adv], &e);
+    founder.wait_ready(BUDGET).await.unwrap();
+    let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+    for zone in ["original", "shared", "books"] {
+        assert_eq!(
+            rt.zone_create(zone, &format!("create-{zone}"), "")
+                .await
+                .unwrap()
+                .outcome,
+            "CREATED"
+        );
+    }
+    rt.zone_mount(
+        "original",
+        "/tree/shelf",
+        "books",
+        "mount-original-shelf",
+        "",
+    )
+    .await
+    .unwrap();
+    drop(rt);
+    drop(founder);
+
+    let retained = tmp.path().join("stopped-books");
+    std::fs::rename(data.join("books"), &retained).unwrap();
+    let args = [
+        "--bind-addr",
+        &adv,
+        "share",
+        "/tree",
+        "--parent-zone",
+        "original",
+        "--zone-id",
+        "shared",
+    ];
+    let (ok, out, err) = cli(&e, &args);
+    assert!(
+        !ok && err.contains("zone 'books' is not hosted here"),
+        "{out} {err}"
+    );
+    std::fs::rename(retained, data.join("books")).unwrap();
+    for _ in 0..2 {
+        let (ok, out, err) = cli(&e, &args);
+        assert!(ok, "{out} {err}");
+    }
+
+    let mut founder = Daemon::spawn(&["--bind-addr", &adv], &e);
+    founder.wait_ready(BUDGET).await.unwrap();
+    let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+    assert_eq!(
+        release_after_election(&mut rt, "original", "/tree/shelf", "release-original").await,
+        1
+    );
+    assert_eq!(
+        rt.zone_deprovision("books", "refuse-retirement", "")
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        release_after_election(&mut rt, "shared", "/shelf", "release-shared").await,
+        0
+    );
+    assert_eq!(
+        rt.zone_deprovision("books", "retire-after-release", "")
+            .await
+            .unwrap()
+            .outcome,
+        "DEPROVISIONED"
+    );
+}

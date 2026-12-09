@@ -27,6 +27,7 @@ use lib::transport_primitives::SharedTlsConfig;
 
 mod mount_release_worker;
 mod mount_withdrawal;
+mod share;
 mod static_mounts;
 
 /// Preserve storage admission failures across eager, lazy and join opens.
@@ -1971,13 +1972,33 @@ impl ZoneManager {
             ))),
             None => {}
         }
+        self.mount_flat_subtree(
+            &parent,
+            &target,
+            mount_path,
+            target_subtree,
+            encode_mount_metadata(mount_path, parent_zone_id, target_zone_id, target_subtree),
+            increment_links,
+        )
+    }
+
+    fn mount_flat_subtree(
+        &self,
+        parent: &ZoneHandle,
+        target: &ZoneHandle,
+        mount_path: &str,
+        target_subtree: &str,
+        mount_bytes: Vec<u8>,
+        increment_links: bool,
+    ) -> Result<()> {
+        let handle = self.rt().handle().clone();
         let parent_node = parent.consensus_node();
         let target_node = target.consensus_node();
         let existing = plain_mount_entry(&handle, &parent_node, mount_path)?;
 
         if let Some(ref meta) = existing {
             if meta.entry_type == DT_MOUNT {
-                if meta.target_zone_id == target_zone_id {
+                if meta.target_zone_id == target.zone_id() {
                     // The subtree is part of a mount's identity (a whole-zone
                     // mount and a subtree mount of the same zone are
                     // DIFFERENT mounts — write_mount_entry compares both on
@@ -1994,30 +2015,33 @@ impl ZoneManager {
                     return Err(RaftError::InvalidState(format!(
                         "Mount point '{}' already mounts a different subtree of zone '{}' \
                          ('{}' != '{}'); unmount first",
-                        mount_path, target_zone_id, meta.target_subtree, target_subtree
+                        mount_path,
+                        target.zone_id(),
+                        meta.target_subtree,
+                        target_subtree
                     )));
                 }
                 return Err(RaftError::InvalidState(format!(
                     "Mount point '{}' is already a DT_MOUNT in zone '{}'. Unmount first.",
-                    mount_path, parent_zone_id
+                    mount_path,
+                    parent.zone_id()
                 )));
             }
             if meta.entry_type != DT_DIR {
                 return Err(RaftError::InvalidState(format!(
                     "Mount point '{}' is not a directory (type={}) in zone '{}'. \
                      Mount points must be directories.",
-                    mount_path, meta.entry_type, parent_zone_id
+                    mount_path,
+                    meta.entry_type,
+                    parent.zone_id()
                 )));
             }
         } else {
             // Auto-create DT_DIR (mkdir -p semantics).
-            let dir_bytes = encode_file_metadata(mount_path, DT_DIR, parent_zone_id, "");
+            let dir_bytes = encode_file_metadata(mount_path, DT_DIR, parent.zone_id(), "");
             propose_set_metadata(&handle, &parent_node, mount_path, dir_bytes)?;
         }
 
-        // Replace DT_DIR with DT_MOUNT (shadows original contents).
-        let mount_bytes =
-            encode_mount_metadata(mount_path, parent_zone_id, target_zone_id, target_subtree);
         propose_set_metadata(&handle, &parent_node, mount_path, mount_bytes)?;
 
         if increment_links {
@@ -2077,178 +2101,6 @@ impl ZoneManager {
         }
 
         Ok(target_zone_id_opt)
-    }
-
-    /// Every metadata row under `normalized_prefix` in `parent_zone_id`.
-    ///
-    /// The ONE scan behind both "what would a share copy" and "how many are there".
-    /// Sharing what a separate count promised requires the prefix rule to be the same
-    /// rule — two spellings of [`path_matches_prefix`] would let a pre-flight check
-    /// green-light a share that copies something else.
-    ///
-    /// A local, leader-free read: sequential consistency on the parent zone, no
-    /// propose, so a caller may ask before the target zone exists.
-    fn subtree_entries(
-        &self,
-        parent_zone_id: &str,
-        normalized_prefix: &str,
-    ) -> Result<Vec<(String, Vec<u8>)>> {
-        let parent_node = self.try_get_node(parent_zone_id)?.ok_or_else(|| {
-            RaftError::InvalidState(format!("Parent zone '{parent_zone_id}' not found"))
-        })?;
-        let scan_prefix = if normalized_prefix.is_empty() {
-            "/".to_string()
-        } else {
-            normalized_prefix.to_string()
-        };
-        let handle = self.rt().handle().clone();
-        let entries = bridge_block_on(
-            &handle,
-            parent_node
-                .with_state_machine(move |sm: &FullStateMachine| sm.list_metadata(&scan_prefix)),
-        )
-        .map_err(|e| RaftError::Raft(format!("list_metadata: {e}")))?;
-        Ok(entries
-            .into_iter()
-            .filter(|(path, _)| path_matches_prefix(path, normalized_prefix))
-            .collect())
-    }
-
-    /// How many metadata entries live under `prefix` in `parent_zone_id`.
-    ///
-    /// Exposed so a caller can decide whether a share is worth doing BEFORE the
-    /// target zone exists: creating the zone first makes "it copied nothing" a
-    /// discovery you make too late, with an orphan raft group already mounted behind
-    /// a path that was never there.
-    ///
-    /// Zero means "nothing there", and deliberately does not distinguish an empty
-    /// directory from a missing one: the state machine holds metadata rows, not
-    /// directory objects, so at this layer those are the same observation. A caller
-    /// that cares treats zero as a question for the operator.
-    ///
-    /// # Errors
-    ///
-    /// When `prefix` is unusable, `parent_zone_id` is not a zone this node hosts, or
-    /// the state-machine read fails.
-    pub fn subtree_entry_count(&self, parent_zone_id: &str, prefix: &str) -> Result<usize> {
-        let normalized_prefix = normalize_subtree_prefix(prefix)?;
-        Ok(self
-            .subtree_entries(parent_zone_id, &normalized_prefix)?
-            .len())
-    }
-
-    /// Copy every FileMetadata entry under `prefix` in `parent_zone_id`
-    /// into `new_zone_id` with path rebased; bump `i_links_count` on
-    /// every locally-hosted nested DT_MOUNT target. Returns count.
-    pub fn share_subtree_core(
-        &self,
-        parent_zone_id: &str,
-        prefix: &str,
-        new_zone_id: &str,
-    ) -> Result<usize> {
-        let new_node = self.try_get_node(new_zone_id)?.ok_or_else(|| {
-            RaftError::InvalidState(format!(
-                "Target zone '{}' not found (was create_zone called?)",
-                new_zone_id
-            ))
-        })?;
-
-        // share_subtree_core writes (`propose_set_metadata`) target
-        // ``new_node``, which is leader-required.  ``parent_node`` is
-        // only read via ``with_state_machine`` (sequential-consistency
-        // local read — no leader needed).  Offline callers (e.g.
-        // ``nexusd-cluster share``) hit this immediately after
-        // ``create_zone``: the new 1-voter raft tick driver has not
-        // yet run its election cycle, so the first propose lands
-        // before ``cached_role`` is set to ``LEADER`` and fails with
-        // ``NotLeader { leader_hint: Some(self_id) }``.  Wait once,
-        // here, so every caller (offline CLI, online RPC, future
-        // binding) is safe by construction — single SSOT for this
-        // precondition rather than per-caller defensive waits.
-        //
-        // 10 s covers ~60 election windows; a 1-voter zone that has
-        // not elected itself within that timeframe means the raft
-        // tick driver did not start, which is a fatal bug worth
-        // failing loud about.
-        if !new_node.wait_for_leader(std::time::Duration::from_secs(10)) {
-            return Err(RaftError::Raft(format!(
-                "share_subtree_core: new zone '{}' did not elect self as leader \
-                 within 10s (leader hint: {:?}); raft tick driver may not be running",
-                new_zone_id,
-                new_node.leader_id(),
-            )));
-        }
-
-        let normalized_prefix = normalize_subtree_prefix(prefix)?;
-        let entries = self.subtree_entries(parent_zone_id, &normalized_prefix)?;
-
-        let handle = self.rt().handle().clone();
-
-        let mut copied: usize = 0;
-        let mut nested_mount_targets: Vec<String> = Vec::new();
-        let mut root_written = false;
-
-        for (path, value) in entries {
-            let proto = match decode_file_metadata(&value) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(
-                        zone = %parent_zone_id,
-                        path = %path,
-                        error = %e,
-                        "share_subtree: skipping entry with undecodable FileMetadata",
-                    );
-                    continue;
-                }
-            };
-
-            let (rebased_path, rebased_entry_type) = if path == normalized_prefix {
-                root_written = true;
-                ("/".to_string(), DT_DIR)
-            } else {
-                let mut relative = path[normalized_prefix.len()..].to_string();
-                if !relative.starts_with('/') {
-                    relative.insert(0, '/');
-                }
-                if proto.entry_type == DT_MOUNT && !proto.target_zone_id.is_empty() {
-                    nested_mount_targets.push(proto.target_zone_id.clone());
-                }
-                (relative, proto.entry_type)
-            };
-
-            // Clone every existing field (content_id / size / mime_type / timestamps /
-            // permissions) so readers on the new zone can find the CAS blob
-            // and serve reads. Only `path`, `zone_id`, and `entry_type` are
-            // overridden for the rebased copy. The previous call went through
-            // `encode_file_metadata` which took a six-arg subset and dropped
-            // every other field — the shared file showed up in sys_stat but
-            // had `content_id=None`, so `try_remote_fetch` couldn't look up the
-            // CAS hash and cross-node reads failed with "File not found".
-            use crate::transport::proto::nexus::core::FileMetadata as ProtoFileMetadata;
-            use prost::Message;
-            let rebased_proto = ProtoFileMetadata {
-                path: rebased_path.clone(),
-                zone_id: new_zone_id.to_string(),
-                entry_type: rebased_entry_type,
-                ..proto
-            };
-            let rebased_bytes = rebased_proto.encode_to_vec();
-            propose_set_metadata(&handle, &new_node, &rebased_path, rebased_bytes)?;
-            copied += 1;
-        }
-
-        if !root_written {
-            let root_bytes = encode_file_metadata("/", DT_DIR, new_zone_id, "");
-            propose_set_metadata(&handle, &new_node, "/", root_bytes)?;
-        }
-
-        for target_id in &nested_mount_targets {
-            if let Some(target_node) = self.try_get_node(target_id)? {
-                propose_adjust_counter(&handle, &target_node, I_LINKS_COUNT_KEY, 1)?;
-            }
-        }
-
-        Ok(copied)
     }
 
     // ── Shared-zone registry (peer discovery) ────────────────────────

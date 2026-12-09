@@ -118,14 +118,53 @@ impl ZoneHandle {
             subtree: subtree.into(),
             publication: None,
         };
+        self.declare_mount(path, target, &selection, target_open)
+            .await
+            .map(Some)
+    }
+
+    /// Retain the physical target and file publication named by the source grant.
+    pub(crate) async fn publish_copied_mount(
+        &self,
+        path: &str,
+        target: &ZoneHandle,
+        selected: Option<&Selection>,
+    ) -> Result<Option<Status>> {
+        let current = target
+            .node
+            .confirmed_read(FullStateMachine::mount_target_for_declaration)
+            .await?;
+        match (selected, current) {
+            (Some(selection), Some((id, open)))
+                if selection.target == id && selection.zone == target.zone_id() =>
+            {
+                self.declare_mount(path, target, selection, open)
+                    .await
+                    .map(Some)
+            }
+            (None, None) => Ok(None),
+            _ => Err(RaftError::InvalidState(format!(
+                "cannot confirm the original target of mount '{}:{path}'",
+                self.zone_id()
+            ))),
+        }
+    }
+
+    async fn declare_mount(
+        &self,
+        path: &str,
+        target: &ZoneHandle,
+        selection: &Selection,
+        target_open: bool,
+    ) -> Result<Status> {
         let observe = || {
             self.node
-                .confirmed_read(|sm| sm.declared_slot(self.zone_id(), path, &selection))
+                .confirmed_read(|sm| sm.declared_slot(self.zone_id(), path, selection))
         };
         let (parent, slot) = match observe().await? {
             DeclaredSlot::Owned(parent, slot) => (parent, slot),
             DeclaredSlot::Unenrolled(_) if !target_open => {
-                return Ok(Some(Status::TargetRefused(Decision::Closed)))
+                return Ok(Status::TargetRefused(Decision::Closed))
             }
             DeclaredSlot::Unenrolled(inventory) => {
                 let occupied =
@@ -142,7 +181,7 @@ impl ZoneHandle {
         };
         let status = match slot {
             Some(status) => status,
-            None if !target_open => return Ok(Some(Status::TargetRefused(Decision::Closed))),
+            None if !target_open => return Ok(Status::TargetRefused(Decision::Closed)),
             None => {
                 if !self
                     .node
@@ -154,7 +193,7 @@ impl ZoneHandle {
                         .commit_parent_mount(Operation::EnableDeclarations { parent })
                         .await?;
                     if activation.status != Status::Founded {
-                        return Ok(Some(activation.status));
+                        return Ok(activation.status);
                     }
                 }
                 self.node
@@ -168,13 +207,13 @@ impl ZoneHandle {
             }
         };
         if status != Status::Pending {
-            return Ok(Some(status));
+            return Ok(status);
         }
         self.settle_next_mount(selection.target, target).await?;
-        Ok(Some(match observe().await? {
+        Ok(match observe().await? {
             DeclaredSlot::Owned(id, status) if id == parent => status.unwrap_or(Status::Missing),
             _ => Status::WrongParent,
-        }))
+        })
     }
 
     pub async fn accept_parent_mount(
