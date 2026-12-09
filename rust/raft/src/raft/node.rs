@@ -374,6 +374,11 @@ pub enum RaftMsg {
         proposal_id: u64,
         tx: oneshot::Sender<Result<CommandResult>>,
     },
+    /// The driver supplies the decision time for a lease grant or renewal.
+    ProposeAdvisory {
+        command: Command,
+        tx: oneshot::Sender<Result<CommandResult>>,
+    },
     /// Submit through a native storage authority; the actor checks its domain.
     ProposeStorage {
         submission: StorageSubmission,
@@ -1364,15 +1369,21 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             });
         }
 
-        let data = bincode::serialize(command)?;
         let (tx, rx) = oneshot::channel();
-
-        self.msg_tx
-            .try_send(RaftMsg::Propose {
-                data,
+        let message = if command.is_lock_command() {
+            RaftMsg::ProposeAdvisory {
+                command: command.clone(),
+                tx,
+            }
+        } else {
+            RaftMsg::Propose {
+                data: bincode::serialize(command)?,
                 proposal_id: 0, // driver assigns real ID
                 tx,
-            })
+            }
+        };
+        self.msg_tx
+            .try_send(message)
             .map_err(channel_try_send_err)?;
 
         Ok(rx)
@@ -2293,17 +2304,20 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 let _ = tx.send(self.step_message(msg, protocol));
             }
             RaftMsg::Propose { data, tx, .. } => self.propose_data(data, tx),
+            RaftMsg::ProposeAdvisory { mut command, tx } => {
+                if let Command::AcquireLock { now_secs, .. }
+                | Command::ExtendLock { now_secs, .. } = &mut command
+                {
+                    *now_secs = super::state_machine::FullStateMachine::now();
+                }
+                self.propose_command(&command, tx);
+            }
             RaftMsg::ProposeStorage { submission, tx } => {
                 if let Err(error) = self.validate_storage_submission(&submission) {
                     let _ = tx.send(Err(RaftError::ProposalRejected(error.to_string())));
                     return;
                 }
-                match bincode::serialize(&submission.command) {
-                    Ok(data) => self.propose_data(data, tx),
-                    Err(error) => {
-                        let _ = tx.send(Err(RaftError::ProposalRejected(error.to_string())));
-                    }
-                }
+                self.propose_command(&submission.command, tx);
             }
             RaftMsg::StorageActivationView { tx } => {
                 let _ = tx.send(self.storage_activation_view());
@@ -2393,6 +2407,15 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             self.leader_contact.touch();
         }
         Ok(())
+    }
+
+    fn propose_command(&mut self, command: &Command, tx: oneshot::Sender<Result<CommandResult>>) {
+        match bincode::serialize(command) {
+            Ok(data) => self.propose_data(data, tx),
+            Err(error) => {
+                let _ = tx.send(Err(RaftError::ProposalRejected(error.to_string())));
+            }
+        }
     }
 
     fn propose_data(&mut self, data: Vec<u8>, tx: oneshot::Sender<Result<CommandResult>>) {
