@@ -30,6 +30,15 @@ pub enum ReplicaPreparationError {
     },
 }
 
+impl ReplicaPreparationError {
+    pub(super) fn before_storage_submission(self) -> RaftError {
+        match self {
+            Self::Consensus(error) => error.before_storage_submission(),
+            Self::Member { .. } => RaftError::ProposalRejected(self.to_string()),
+        }
+    }
+}
+
 enum ReaderPreparation {
     ReplicaControl,
     FullMember(crate::raft::MemberReader),
@@ -81,13 +90,18 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     pub async fn prepare_mount_reference_members(
         &self,
     ) -> std::result::Result<Vec<u64>, ReplicaPreparationError> {
+        self.select_member_reader(crate::raft::MemberReader::MountReferences)
+            .await
+    }
+
+    pub(super) async fn select_member_reader(
+        &self,
+        reader: crate::raft::MemberReader,
+    ) -> std::result::Result<Vec<u64>, ReplicaPreparationError> {
         let observed = self
-            .prepare_reader_members(ReaderPreparation::FullMember(
-                crate::raft::MemberReader::MountReferences,
-            ))
+            .prepare_reader_members(ReaderPreparation::FullMember(reader))
             .await?;
         let ids = observed.member_ids();
-        let reader = crate::raft::MemberReader::MountReferences;
         if reader.included(self.state_machine.read().await.required_member_readers()?) {
             self.storage_activation_view().await?.confirm(&observed)?;
             return Ok(ids);
@@ -114,10 +128,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     ) -> Result<StorageActivationView> {
         self.prepare_reader_members(ReaderPreparation::FullMember(reader))
             .await
-            .map_err(|error| match error {
-                ReplicaPreparationError::Consensus(error) => error.before_storage_submission(),
-                member => RaftError::ProposalRejected(member.to_string()),
-            })
+            .map_err(ReplicaPreparationError::before_storage_submission)
     }
 
     pub async fn enable_file_format(&self) -> Result<super::CommandResult> {

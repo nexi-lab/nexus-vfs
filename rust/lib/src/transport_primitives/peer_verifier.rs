@@ -22,12 +22,13 @@ pub(super) struct PeerVerifier {
 pub(super) enum ExpectedPeer {
     Replication(NonZeroU64),
     Node(NonZeroU64),
+    Owner(NonZeroU64),
 }
 
 impl ExpectedPeer {
     fn id(self) -> NonZeroU64 {
         match self {
-            Self::Replication(id) | Self::Node(id) => id,
+            Self::Replication(id) | Self::Node(id) | Self::Owner(id) => id,
         }
     }
 }
@@ -68,6 +69,9 @@ impl PeerVerifier {
                     super::user_runtime_name_from_x509(&leaf)?
                         .ok_or("replica requires owner runtime server capability")?,
                 )
+            }
+            None if matches!(self.expected, ExpectedPeer::Owner(_)) => {
+                return Err("server certificate must name an owner replica".into())
             }
             None => (
                 super::node_identity_from_x509(&leaf)?.1,

@@ -157,6 +157,96 @@ fn close() -> Operation {
     }
 }
 
+#[cfg(all(feature = "grpc", has_protos))]
+#[test]
+fn private_grants_and_receipts_follow_the_allocation_across_target_recovery() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("target");
+    let store = RedbStore::open(&path).unwrap();
+    let mut state = FullStateMachine::new(&store).unwrap();
+    assert_eq!(
+        apply(&mut state, Operation::Found { target: TARGET }),
+        Decision::Accepted
+    );
+    let private = |id, sequence, effect| {
+        let Operation::Transfer { target, change } = transfer(PARENT, sequence, effect) else {
+            unreachable!()
+        };
+        Operation::PrivateTransfer {
+            target,
+            change,
+            replica: std::num::NonZeroU64::new(id).unwrap(),
+        }
+    };
+    let alice = private(32, 1, GRANT);
+    let bob = private(33, 1, GRANT);
+    let cluster = transfer(PARENT, 1, GRANT);
+    let before = state.last_applied_index();
+    let txn = store.raw().begin_write().unwrap();
+    assert!(state.apply_mount_reference(&txn, &alice).is_err());
+    txn.abort().unwrap();
+    assert_eq!(state.last_applied_index(), before);
+    state
+        .apply(
+            before + 1,
+            &Command::RequireMemberReader(crate::raft::MemberReader::PrivateMounts),
+        )
+        .unwrap();
+    for operation in [alice, bob, cluster] {
+        assert!(state.retained_mount_receipt(operation).unwrap().is_none());
+        assert_eq!(apply(&mut state, operation), Decision::Accepted);
+    }
+    let released = private(32, 2, Effect::Release);
+    assert_eq!(apply(&mut state, released), Decision::Accepted);
+    let original = state.snapshot().unwrap();
+    drop(state);
+    drop(store);
+    let reopened = RedbStore::open(path).unwrap();
+    let mut live = FullStateMachine::new(&reopened).unwrap();
+    let clean = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&clean).unwrap();
+    let mut readers = crate::raft::StorageReaders {
+        mount_references: true,
+        ..Default::default()
+    };
+    assert!(restored
+        .restore_snapshot_for_reader(&original, MembershipPolicy::Managed, readers)
+        .is_err());
+    readers.private_mounts = true;
+    restored
+        .restore_snapshot_for_reader(&original, MembershipPolicy::Managed, readers)
+        .unwrap();
+    for target in [&mut live, &mut restored] {
+        assert_eq!(
+            target.mount_reference_view().unwrap().link_count().unwrap(),
+            2
+        );
+        assert!(target.retained_mount_receipt(alice).unwrap().is_none());
+        for operation in [bob, cluster, released] {
+            assert_eq!(
+                target.retained_mount_receipt(operation).unwrap(),
+                Some(Receipt {
+                    operation,
+                    decision: Decision::Accepted
+                })
+            );
+        }
+        // Replaying the original release after its reply was lost leaves the other grants live.
+        assert_eq!(apply(target, released), Decision::Accepted);
+        assert_eq!(apply(target, close()), Decision::InUse);
+        assert_eq!(
+            apply(target, transfer(PARENT, 2, Effect::Release)),
+            Decision::Accepted
+        );
+        assert_eq!(apply(target, close()), Decision::InUse);
+        assert_eq!(
+            apply(target, private(33, 2, Effect::Release)),
+            Decision::Accepted
+        );
+        assert_eq!(apply(target, close()), Decision::Accepted);
+    }
+}
+
 #[test]
 fn indexed_grants_survive_reopen_and_snapshot_transfer() {
     use Decision::*;

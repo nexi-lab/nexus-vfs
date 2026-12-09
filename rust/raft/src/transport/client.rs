@@ -168,6 +168,7 @@ struct CachedClient {
 enum PeerRole {
     Replication,
     StorageLearner,
+    Owner,
     Node,
 }
 
@@ -223,6 +224,10 @@ impl RaftClientPool {
     /// of the cache key and of every TLS handshake on the retained channel.
     pub async fn get_node(&self, addr: &NodeAddress) -> Result<RaftClient> {
         self.get_for_role(addr, PeerRole::Node).await
+    }
+
+    pub(crate) async fn get_owner(&self, addr: &NodeAddress) -> Result<RaftClient> {
+        self.get_for_role(addr, PeerRole::Owner).await
     }
 
     /// An exact mTLS recipient for a local disk preparation. A data learner
@@ -427,6 +432,10 @@ impl RaftClient {
                 lib::transport_primitives::create_peer_channel(endpoint, &channel_config, expected)
                     .await?
             }
+            Some((expected, PeerRole::Owner)) => {
+                lib::transport_primitives::create_owner_channel(endpoint, &channel_config, expected)
+                    .await?
+            }
             Some((expected, PeerRole::Node)) => {
                 lib::transport_primitives::create_node_channel(endpoint, &channel_config, expected)
                     .await?
@@ -512,8 +521,14 @@ impl RaftClient {
         &mut self,
         work: super::proto::QueuedMountTransfer,
     ) -> Result<bool> {
+        if !self.is_node_channel() && !matches!(self.authenticated_peer, Some((_, PeerRole::Owner)))
+        {
+            return Err(TransportError::Connection(
+                "mount confirmation requires the exact originating peer".into(),
+            ));
+        }
         Ok(self
-            .mount_channel()?
+            .inner_mut()?
             .confirm_queued_mount(work)
             .await?
             .into_inner()
@@ -527,6 +542,18 @@ impl RaftClient {
         Ok(self
             .mount_channel()?
             .apply_queued_mount(work)
+            .await?
+            .into_inner()
+            .confirmed)
+    }
+
+    pub(crate) async fn apply_private_root_mount(
+        &mut self,
+        work: super::proto::QueuedMountTransfer,
+    ) -> Result<bool> {
+        Ok(self
+            .mount_channel()?
+            .apply_private_root_mount(work)
             .await?
             .into_inner()
             .confirmed)

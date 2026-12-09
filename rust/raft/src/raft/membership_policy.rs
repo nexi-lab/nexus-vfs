@@ -29,6 +29,7 @@ pub struct StorageReaders {
     pub mount_receipts: bool,
     pub mount_declarations: bool,
     pub mount_withdrawals: bool,
+    pub private_mounts: bool,
 }
 
 impl StorageReaders {
@@ -41,11 +42,12 @@ impl StorageReaders {
             MemberReader::MountReceipts => self.mount_receipts,
             MemberReader::MountDeclarations => self.mount_declarations,
             MemberReader::MountWithdrawals => self.mount_withdrawals,
+            MemberReader::PrivateMounts => self.private_mounts,
         }
     }
 
     #[cfg(feature = "consensus")]
-    pub(crate) fn for_member(replica_control: bool, mask: u8) -> Self {
+    pub(crate) fn for_member(replica_control: bool, mask: u16) -> Self {
         Self {
             replica_control,
             files: super::MemberReader::Files.included(mask),
@@ -54,6 +56,7 @@ impl StorageReaders {
             mount_receipts: super::MemberReader::MountReceipts.included(mask),
             mount_declarations: super::MemberReader::MountDeclarations.included(mask),
             mount_withdrawals: super::MemberReader::MountWithdrawals.included(mask),
+            private_mounts: super::MemberReader::PrivateMounts.included(mask),
         }
     }
 }
@@ -106,6 +109,16 @@ impl MembershipPolicy {
                         "file log requires prepared managed storage".into(),
                     ))
                 };
+            }
+            if let Command::MountReference(super::mount_references::Operation::PrivateTransfer {
+                ..
+            }) = &command
+            {
+                if self != Self::Managed || !readers.private_mounts || !readers.mount_references {
+                    return Err(RaftError::Config(
+                        "private mounts require prepared target storage".into(),
+                    ));
+                }
             }
             if protocol == Some(super::storage_protocol::StorageProtocol::MountReferences)
                 && self == Self::Managed
@@ -163,7 +176,8 @@ impl MembershipPolicy {
                 "parent mount reader requires a full managed namespace member".into(),
             ));
         }
-        if super::MemberReader::MountReferences.included(prepared)
+        if (super::MemberReader::MountReferences.included(prepared)
+            || super::MemberReader::PrivateMounts.included(prepared))
             && (config.is_witness || self != Self::Managed)
         {
             return Err(RaftError::Config(

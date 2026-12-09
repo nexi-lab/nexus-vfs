@@ -12,6 +12,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// Founding a managed target qualifies all its members. After founding, the
     /// existing voters decide grants and retirement with the ordinary Raft quorum.
     pub async fn commit_mount_reference(&self, operation: Operation) -> Result<Receipt> {
+        if matches!(operation, Operation::PrivateTransfer { .. }) {
+            return Err(RaftError::UnsupportedOperation(
+                "private transfer requires confirmation from its owner",
+            ));
+        }
         let configuration = if self.config.membership_policy == MembershipPolicy::Managed
             && matches!(operation, Operation::Found { .. })
             && !self.state_machine.read().await.mount_target_initialized()?
@@ -26,15 +31,25 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         self.submit_mount_reference(operation, configuration).await
     }
 
+    pub(crate) async fn qualify_private_mounts(&self) -> Result<()> {
+        self.config.membership_policy.require_managed()?;
+        if !MemberReader::PrivateMounts
+            .included(self.state_machine.read().await.required_member_readers()?)
+        {
+            self.select_member_reader(MemberReader::PrivateMounts)
+                .await
+                .map_err(super::ReplicaPreparationError::before_storage_submission)?;
+        }
+        Ok(())
+    }
+
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn commit_confirmed_transfer(
         &self,
-        target: [u8; 16],
-        change: crate::raft::mount_references::Change,
+        transfer: Operation,
         view: super::StorageActivationView,
     ) -> Result<Receipt> {
-        self.submit_mount_reference(Operation::Transfer { target, change }, Some(view))
-            .await
+        self.submit_mount_reference(transfer, Some(view)).await
     }
 
     async fn submit_mount_reference(
