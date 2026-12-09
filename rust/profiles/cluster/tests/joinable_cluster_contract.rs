@@ -20,6 +20,8 @@
 //! status, and what is on disk afterwards.
 
 mod common;
+#[path = "joinable_cluster_contract/route_timing.rs"]
+mod route_timing;
 
 use std::time::Duration;
 
@@ -606,6 +608,20 @@ async fn ordinary_reads_check_a_restored_parents_current_grant() {
     let file = client.stat(path, "").await.unwrap();
     assert!(file.found && !file.is_error);
     assert_eq!(file.zone_id, "books");
+
+    let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+    assert_eq!(
+        release_after_election(&mut rt, "catalog", "/shelf", "change-shelf").await,
+        1
+    );
+    rt.zone_mount("catalog", "/shelf", "books", "publish-again", "")
+        .await
+        .unwrap();
+    let renewed = client.stat(path, "").await.unwrap();
+    assert!(renewed.found && !renewed.is_error);
+    assert_eq!(renewed.zone_id, "books");
+    assert_eq!(renewed.content_id, file.content_id);
+    assert_eq!(client.read_file(path, "").await.unwrap(), bytes);
 }
 
 /// rc.21 could publish a flat alias while the target was offline. Removing

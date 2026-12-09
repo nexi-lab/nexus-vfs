@@ -250,9 +250,9 @@ impl RaftDistributedCoordinator {
         let handle = self.runtime.get().expect("coordinator runtime").clone();
         let _ = kernel.vfs_router_arc().mount_namespace.get_or_init(|| {
             let projection = zm.mount_projection.clone();
-            Arc::new(kernel::vfs_router::MountNamespace::new(
+            Arc::new(kernel::vfs_router::MountNamespace::with_route_reader(
                 projection.clone(),
-                Box::new(move |zone, request| {
+                move |previous, zone, request| {
                     use kernel::vfs_router::{ZoneImage, ZoneLookup};
                     let lookup = |name: &str| {
                         zone_registry.resident_resource(name, |node| {
@@ -274,14 +274,14 @@ impl RaftDistributedCoordinator {
                                         "mount parent has retired".into(),
                                     )
                                 })?;
-                                rows.confirm_route(&parent, &source, zone, &handle)?;
+                                rows.confirm_route(previous, &parent, &source, zone, &handle)?;
                             }
                             ZoneImage::Ready(rows.image.clone())
                         }
                         None if zone_registry.hosts(zone) => ZoneImage::Cold,
                         None => ZoneImage::Unhosted,
                     })
-                }),
+                },
             ))
         });
 
