@@ -137,3 +137,79 @@ async fn completion_rechecks_epoch_and_original_incarnation_after_remote_awaits(
         .unwrap();
     assert_eq!(fresh.member_ids(), vec![1]);
 }
+
+#[tokio::test]
+async fn a_changed_configuration_or_driver_cannot_finish_advisory_preparation() {
+    let (node_a, mut driver, _dir) = node(MembershipPolicy::Managed);
+    drive(&mut driver, node_a.campaign()).await.unwrap();
+    let original = drive(&mut driver, node_a.storage_activation_view())
+        .await
+        .unwrap();
+    for change in [ConfChangeType::AddLearnerNode, ConfChangeType::RemoveNode] {
+        drive(&mut driver, node_a.propose_conf_change(change, 2, vec![]))
+            .await
+            .unwrap();
+    }
+    assert!(driver
+        .complete_lease_reader_preparation(original.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("configuration changed"));
+    let (node_b, mut other, _other_dir) = node(MembershipPolicy::Managed);
+    drive(&mut other, node_b.campaign()).await.unwrap();
+    assert!(other
+        .complete_lease_reader_preparation(original)
+        .unwrap_err()
+        .to_string()
+        .contains("different driver incarnation"));
+    for member in [&other, &driver] {
+        assert!(!member
+            .raw_node
+            .store()
+            .advisory_lease_reader_required()
+            .unwrap());
+    }
+    let last = node_a.last_index();
+    let receipt = drive(&mut driver, node_a.prepare_advisory_lease_members())
+        .await
+        .unwrap();
+    assert_eq!(receipt.member_ids(), vec![1]);
+    assert_eq!(node_a.last_index(), last);
+    assert!(driver
+        .raw_node
+        .store()
+        .advisory_lease_reader_required()
+        .unwrap());
+}
+
+#[tokio::test]
+async fn advisory_preparation_waits_for_the_first_applied_entry_of_a_new_term() {
+    let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
+    let mut campaign = Box::pin(handle.campaign());
+    assert!(poll(&mut campaign).is_pending());
+    driver.process_messages();
+    campaign.await.unwrap();
+    let term = handle.term();
+    assert!(handle.is_leader());
+    assert!(driver
+        .prepare_advisory_lease_reader(handle.id(), term)
+        .unwrap_err()
+        .to_string()
+        .contains("applied commit"));
+    assert!(!driver
+        .raw_node
+        .store()
+        .advisory_lease_reader_required()
+        .unwrap());
+    while driver.has_ready() {
+        driver.advance().await.unwrap();
+    }
+    driver
+        .prepare_advisory_lease_reader(handle.id(), term)
+        .unwrap();
+    assert!(driver
+        .raw_node
+        .store()
+        .advisory_lease_reader_required()
+        .unwrap());
+}

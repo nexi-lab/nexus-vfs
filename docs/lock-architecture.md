@@ -119,7 +119,15 @@ The active format on existing shared mounts uses the timestamps in committed
 commands. A prepared fixed-local replica can reopen a versioned snapshot whose
 grants also carry their last applied revision and promised duration. In that
 format a projected wall-clock expiry alone cannot free a revisioned holder.
-Managed groups require membership and transport admission before activation.
+The leader can prepare the readers of a managed group while the group continues
+to use its existing lock format. It contacts every configured member, including
+learners and witnesses, using that member's authenticated Node channel. Each
+member checks the sender against its locally recognized leader and applied term
+before recording the disk requirement. A retry can reuse a prepared disk.
+Completion checks the original term and membership again on the same driver.
+An older member or a change in membership requires a fresh attempt. Live
+replication of the revisioned format and admission of future members still need
+their own qualification before activation.
 
 ### 3.3 Kernel Ownership Model
 

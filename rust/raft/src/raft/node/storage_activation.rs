@@ -15,7 +15,7 @@ use std::sync::Arc;
 pub struct StorageActivationView {
     incarnation: Arc<()>,
     epoch: u64,
-    term: u64,
+    pub(super) term: u64,
     configuration: ConfState,
 }
 

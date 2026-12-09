@@ -86,7 +86,7 @@ pub use node::{
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use node::{MemberRegistration, MembershipSnapshot};
 #[cfg(all(feature = "grpc", has_protos))]
-pub use node::{PreparedReplicaControl, ReplicaPreparationError};
+pub use node::{PreparedAdvisoryLeaseReaders, PreparedReplicaControl, ReplicaPreparationError};
 #[cfg(feature = "consensus")]
 pub(crate) use proposal::PROPOSAL_TIMEOUT_SECS;
 #[cfg(feature = "consensus")]

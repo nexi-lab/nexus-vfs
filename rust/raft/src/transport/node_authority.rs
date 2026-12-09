@@ -69,9 +69,9 @@ pub(super) fn current_replica_id(extensions: &http::Extensions) -> Result<Option
 /// listener. Numeric replica identity alone carries no control authority.
 pub(super) fn require_authenticated_control_node(
     extensions: &http::Extensions,
-) -> Result<(), Status> {
+) -> Result<u64, Status> {
     match authenticated_peer(extensions)? {
-        Some(AuthenticatedPeer::Node(_)) => Ok(()),
+        Some(AuthenticatedPeer::Node(id)) => Ok(id),
         _ => Err(Status::permission_denied(
             "storage reader preparation requires a cluster Node mTLS connection",
         )),

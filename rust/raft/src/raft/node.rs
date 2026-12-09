@@ -93,9 +93,17 @@ pub use replication::{
 mod storage_activation;
 pub use storage_activation::{RaftMessageProtocol, StorageActivationView, StorageSubmission};
 #[cfg(all(feature = "grpc", has_protos))]
+mod lease_preparation;
+#[cfg(all(feature = "grpc", has_protos))]
+mod member_preparation;
+#[cfg(all(feature = "grpc", has_protos))]
+pub use member_preparation::ReplicaPreparationError;
+#[cfg(all(feature = "grpc", has_protos))]
 mod replica_preparation;
 #[cfg(all(feature = "grpc", has_protos))]
-pub use replica_preparation::{PreparedReplicaControl, ReplicaPreparationError};
+pub use lease_preparation::PreparedAdvisoryLeaseReaders;
+#[cfg(all(feature = "grpc", has_protos))]
+pub use replica_preparation::PreparedReplicaControl;
 #[cfg(all(test, feature = "grpc", has_protos))]
 mod storage_submission_tests;
 
@@ -400,6 +408,18 @@ pub enum RaftMsg {
         prepared: PreparedReplicaControl,
         operation_id: String,
         tx: oneshot::Sender<Result<CommandResult>>,
+    },
+    /// The authenticated leader asks this member to prepare its own disk.
+    #[cfg(all(feature = "grpc", has_protos))]
+    PrepareAdvisoryLeaseReader {
+        leader: u64,
+        term: u64,
+        tx: oneshot::Sender<Result<()>>,
+    },
+    #[cfg(all(feature = "grpc", has_protos))]
+    CompleteLeaseReaderPreparation {
+        observed: StorageActivationView,
+        tx: oneshot::Sender<Result<PreparedAdvisoryLeaseReaders>>,
     },
     /// Durably prepare this driver's local reader before member qualification.
     PrepareReplicaControlReader { tx: oneshot::Sender<Result<()>> },
@@ -2317,6 +2337,14 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 tx,
             } => {
                 self.submit_replica_activation(prepared, operation_id, tx);
+            }
+            #[cfg(all(feature = "grpc", has_protos))]
+            RaftMsg::PrepareAdvisoryLeaseReader { leader, term, tx } => {
+                let _ = tx.send(self.prepare_advisory_lease_reader(leader, term));
+            }
+            #[cfg(all(feature = "grpc", has_protos))]
+            RaftMsg::CompleteLeaseReaderPreparation { observed, tx } => {
+                let _ = tx.send(self.complete_lease_reader_preparation(observed));
             }
             RaftMsg::PrepareReplicaControlReader { tx } => {
                 let _ = tx.send(self.prepare_replica_control_reader());
