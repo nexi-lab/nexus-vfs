@@ -1,7 +1,9 @@
 //! Bind a namespace to its zone and drive the next change against its selected target.
 use super::ZoneHandle;
 use crate::raft::{
-    mount_parent::{DeclaredSlot, Id, Intent, Operation, Outcome, Parent, Selection, Status},
+    mount_parent::{
+        DeclaredSlot, Id, Intent, Operation, Outcome, Parent, SelectedMount, Selection, Status,
+    },
     mount_references::{Decision, Operation as Transfer, Receipt},
     FullStateMachine, RaftError, Result, StorageActivationView,
 };
@@ -128,26 +130,25 @@ impl ZoneHandle {
         &self,
         path: &str,
         target: &ZoneHandle,
-        selected: Option<&Selection>,
+        source_zone: &str,
+        selected: Option<&SelectedMount>,
     ) -> Result<Option<Status>> {
-        let current = target
+        if !target
             .node
-            .confirmed_read(FullStateMachine::mount_target_for_declaration)
-            .await?;
-        match (selected, current) {
-            (Some(selection), Some((id, open)))
-                if selection.target == id && selection.zone == target.zone_id() =>
-            {
-                self.declare_mount(path, target, selection, open)
-                    .await
-                    .map(Some)
-            }
-            (None, None) => Ok(None),
-            _ => Err(RaftError::InvalidState(format!(
+            .confirms_mount_source(source_zone, target.zone_id(), selected)
+            .await?
+        {
+            return Err(RaftError::InvalidState(format!(
                 "cannot confirm the original target of mount '{}:{path}'",
                 self.zone_id()
-            ))),
+            )));
         }
+        let Some(slot) = selected else {
+            return Ok(None);
+        };
+        self.declare_mount(path, target, &slot.target, true)
+            .await
+            .map(Some)
     }
 
     async fn declare_mount(
