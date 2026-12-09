@@ -756,11 +756,22 @@ impl StateMachine for WitnessStateMachineInMemory {
         policy: super::MembershipPolicy,
         replica_reader: bool,
     ) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let snapshot = Snapshot::decode(data, false)?;
-        storage_admission::validate_snapshot_reader(&snapshot, policy, replica_reader)
+        storage_admission::validate_witness_image(data, policy, replica_reader, None)
+    }
+
+    #[cfg(feature = "consensus")]
+    fn validate_raft_snapshot(
+        &self,
+        image: &raft::eraftpb::Snapshot,
+        policy: super::MembershipPolicy,
+        replica_reader: bool,
+    ) -> Result<()> {
+        storage_admission::validate_witness_image(
+            &image.data,
+            policy,
+            replica_reader,
+            Some(image.get_metadata().index),
+        )
     }
 
     fn apply(&mut self, index: u64, _command: &Command) -> Result<CommandResult> {
@@ -866,11 +877,22 @@ impl StateMachine for WitnessStateMachine {
         policy: super::MembershipPolicy,
         replica_reader: bool,
     ) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let snapshot = Snapshot::decode(data, false)?;
-        storage_admission::validate_snapshot_reader(&snapshot, policy, replica_reader)
+        storage_admission::validate_witness_image(data, policy, replica_reader, None)
+    }
+
+    #[cfg(feature = "consensus")]
+    fn validate_raft_snapshot(
+        &self,
+        image: &raft::eraftpb::Snapshot,
+        policy: super::MembershipPolicy,
+        replica_reader: bool,
+    ) -> Result<()> {
+        storage_admission::validate_witness_image(
+            &image.data,
+            policy,
+            replica_reader,
+            Some(image.get_metadata().index),
+        )
     }
 
     fn apply(&mut self, index: u64, _command: &Command) -> Result<CommandResult> {
@@ -3082,12 +3104,7 @@ impl FullStateMachine {
             )));
         }
         let snapshot = self.decode_advisory_image(&image.data, readers.advisory_leases)?;
-        if snapshot.last_applied != index {
-            return Err(super::RaftError::InvalidState(format!(
-                "snapshot application index {} differs from Raft index {index}",
-                snapshot.last_applied
-            )));
-        }
+        snapshot.validate_raft_cut(index)?;
         self.validate_owned_snapshot_reader(&snapshot, policy, readers.replica_control)?;
         Ok(snapshot)
     }

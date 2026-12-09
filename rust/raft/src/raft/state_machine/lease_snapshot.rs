@@ -8,6 +8,16 @@ const VERSIONED: [u8; 8] = u64::MAX.to_le_bytes();
 const LEASE_IMAGE: &[u8; 8] = b"NXLEASE1";
 
 impl<A> Snapshot<A> {
+    pub(super) fn validate_raft_cut(&self, index: u64) -> Result<()> {
+        if self.last_applied != index {
+            return Err(RaftError::InvalidState(format!(
+                "snapshot application index {} differs from Raft index {index}",
+                self.last_applied
+            )));
+        }
+        Ok(())
+    }
+
     fn map_advisory<B>(self, f: impl FnOnce(A) -> B) -> Snapshot<B> {
         Snapshot {
             metadata: self.metadata,

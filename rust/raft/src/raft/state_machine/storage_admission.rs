@@ -217,6 +217,24 @@ fn snapshot_activation<A>(
     )
 }
 
+/// Witnesses can install a metadata-only Raft snapshot. When the sender includes
+/// a full application image, that image belongs to the same committed position.
+pub(super) fn validate_witness_image(
+    data: &[u8],
+    policy: MembershipPolicy,
+    replica_reader: bool,
+    raft_cut: Option<u64>,
+) -> Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let snapshot = Snapshot::decode(data, false)?;
+    if let Some(index) = raft_cut {
+        snapshot.validate_raft_cut(index)?;
+    }
+    validate_snapshot_reader(&snapshot, policy, replica_reader)
+}
+
 /// Full replicas and witnesses validate the same incoming reader requirements.
 pub(super) fn validate_snapshot_reader<A>(
     snapshot: &Snapshot<A>,
