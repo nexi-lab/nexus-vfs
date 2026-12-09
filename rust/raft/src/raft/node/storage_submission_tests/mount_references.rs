@@ -301,3 +301,60 @@ async fn managed_mount_target_snapshot_needs_its_own_reader_and_restores_its_gra
         assert_eq!(receipt.decision, Decision::InUse);
     }
 }
+
+#[cfg(all(feature = "grpc", has_protos))]
+#[tokio::test]
+async fn preparing_one_parent_reader_cannot_append_a_declaration_before_activation() {
+    use super::member_preparation::drive;
+    use crate::raft::mount_parent::{Operation as ParentOp, Parent, Selection, Status};
+    let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
+    drive(&mut driver, handle.campaign()).await.unwrap();
+    let parent = [1; 16];
+    drive(
+        &mut driver,
+        handle.commit_parent_mount(ParentOp::Found(Parent {
+            id: parent,
+            zone: "root".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    drive(
+        &mut driver,
+        handle.prepare_member_reader(MemberReader::MountDeclarations),
+    )
+    .await
+    .unwrap();
+    let operation = ParentOp::Declare {
+        parent,
+        path: "/team".into(),
+        selection: Selection {
+            target: [2; 16],
+            zone: "team".into(),
+            subtree: "/".into(),
+            publication: None,
+        },
+    };
+    let last = handle.last_index();
+    let error = drive(&mut driver, handle.commit_parent_mount(operation.clone()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, RaftError::ProposalRejected(ref message) if message.contains("has not been activated")),
+        "{error}"
+    );
+    assert_eq!(handle.last_index(), last);
+    drive(
+        &mut driver,
+        handle.commit_parent_mount(ParentOp::EnableDeclarations { parent }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        drive(&mut driver, handle.commit_parent_mount(operation))
+            .await
+            .unwrap()
+            .status,
+        Status::Pending
+    );
+}

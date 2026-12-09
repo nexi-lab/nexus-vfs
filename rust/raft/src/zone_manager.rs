@@ -25,6 +25,8 @@ use lib::rt::block_on_via as bridge_block_on;
 use lib::rt::OwnedRuntime;
 use lib::transport_primitives::SharedTlsConfig;
 
+mod static_mounts;
+
 /// Preserve storage admission failures across eager, lazy and join opens.
 fn zone_open_error(
     error: crate::transport::TransportError,
@@ -1426,29 +1428,10 @@ impl ZoneManager {
         self.pending_mounts.lock().clone()
     }
 
-    /// Drive Day-1 topology toward convergence. Idempotent and
-    /// crash-safe — every node calls this on a health-check tick;
-    /// each writes only the zones for which it can reach the leader.
-    /// Mirrors Python `ZoneManager._apply_topology` (the trickiest
-    /// piece of the federation orchestrator).
-    ///
-    /// Steps:
-    ///   1. Create the root "/" entry in `root_zone_id` if missing
-    ///      (needs root-zone leader).
-    ///   2. Walk pending mounts in path-depth order (parents first).
-    ///      For each:
-    ///        * Resolve the actual parent zone via longest-prefix
-    ///          match against already-applied mounts (nested mount
-    ///          handling: e.g. `/corp/eng` is owned by `corp`, not
-    ///          root).
-    ///        * Step 1 — DT_MOUNT write: write DT_DIR + DT_MOUNT in
-    ///          the parent zone. Skipped if a DT_MOUNT to the same
-    ///          target is already present (idempotency).
-    ///        * Step 2 — link bump: bump the target zone's
-    ///          `i_links_count` to reflect every pending mount
-    ///          referencing it.
-    ///   3. Per-mount errors leave that mount in `pending_mounts` for
-    ///      the next call. Only `Ok(true)` indicates full convergence.
+    /// Resolve boot declarations in parent-first order. An enrolled target grants
+    /// a reference to the physical parent generation before the path is published.
+    /// An unqualified parent and target use their existing directory and link count.
+    /// A deferred declaration and its descendants stay pending for the next tick.
     pub fn apply_topology(&self, root_zone_id: &str) -> Result<bool> {
         // Root "/" entry must exist before any mount path resolution.
         if !self.ensure_root_entry(root_zone_id)? {
@@ -1472,78 +1455,27 @@ impl ZoneManager {
             *expected.entry(decl.zone.clone()).or_insert(0) += 1;
         }
 
-        // `active` maps an applied mount path to the ZONE it mounts, which is
-        // what longest-prefix parent resolution needs; `remaining` keeps the
-        // whole declaration, because a retry must re-apply the same subtree.
-        let mut active: BTreeMap<String, String> = BTreeMap::new();
         let mut remaining: BTreeMap<String, MountDecl> = BTreeMap::new();
 
         for (global_path, decl) in &sorted {
             let target_zone = decl.zone.as_str();
-            // Resolve the parent zone via longest-prefix match against
-            // already-applied mounts. Falls back to root.
-            let mut parent_zone = root_zone_id.to_string();
-            let mut local_path = global_path.clone();
-            for (mp, mz) in active.iter().rev() {
-                if global_path.len() > mp.len()
-                    && global_path.starts_with(mp.as_str())
-                    && global_path.as_bytes()[mp.len()] == b'/'
-                {
-                    parent_zone = mz.clone();
-                    local_path = global_path[mp.len()..].to_string();
-                    break;
+            if static_mounts::ancestors(global_path)
+                .any(|ancestor| remaining.contains_key(ancestor))
+            {
+                remaining.insert(global_path.clone(), decl.clone());
+                continue;
+            }
+
+            let want = expected[target_zone];
+            match self.apply_static_mount(root_zone_id, global_path, decl, want) {
+                Ok(true) => {}
+                result => {
+                    if let Err(error) = result {
+                        tracing::debug!(path = %global_path, target = %target_zone, %error, "static mount deferred");
+                    }
+                    remaining.insert(global_path.clone(), decl.clone());
                 }
             }
-
-            // Step 1: DT_MOUNT in parent zone, carrying the DECLARED subtree.
-            // This is what keeps several mounts of one zone from aliasing.
-            if let Err(err) =
-                self.write_mount_entry(&parent_zone, &local_path, target_zone, &decl.subtree)
-            {
-                tracing::debug!(
-                    "DT_MOUNT write deferred for {} (parent={} target={} subtree={}): {}",
-                    global_path,
-                    parent_zone,
-                    target_zone,
-                    decl.subtree,
-                    err
-                );
-                remaining.insert(global_path.clone(), decl.clone());
-                // Still treat as active so deeper mounts route correctly
-                // once the DT_MOUNT write lands on a later tick.
-                active.insert(global_path.clone(), target_zone.to_string());
-                continue;
-            }
-
-            // Step 2: the subtree this mount exposes must exist as a directory
-            // inside the target zone, or `readdir` of a mount with nothing
-            // under it yet answers "not found" instead of "empty" — which
-            // would make `agent_list` on a fresh cluster an error. The zone's
-            // own `/` gets this from `ensure_root_entry`; before subtrees a
-            // mount's listing landed there, so the guarantee held by accident.
-            if decl.subtree != contracts::VFS_ROOT
-                && !self.ensure_dir_entry(target_zone, &decl.subtree)?
-            {
-                remaining.insert(global_path.clone(), decl.clone());
-                active.insert(global_path.clone(), target_zone.to_string());
-                continue;
-            }
-
-            // Step 3: ensure target zone's i_links_count >= expected.
-            let want = expected.get(target_zone).copied().unwrap_or(0);
-            if let Err(err) = self.ensure_links_count(target_zone, want) {
-                tracing::debug!(
-                    "link-count bump deferred for {} (target={}): {}",
-                    global_path,
-                    target_zone,
-                    err
-                );
-                remaining.insert(global_path.clone(), decl.clone());
-                active.insert(global_path.clone(), target_zone.to_string());
-                continue;
-            }
-
-            active.insert(global_path.clone(), target_zone.to_string());
         }
 
         let total = sorted.len();
@@ -1571,7 +1503,7 @@ impl ZoneManager {
     /// `Ok(false)` if this node is not the leader yet (caller should
     /// retry on the next tick); `Ok(true)` once present.
     fn ensure_root_entry(&self, root_zone_id: &str) -> Result<bool> {
-        self.ensure_dir_entry(root_zone_id, "/")
+        self.ensure_dir_entry(root_zone_id, contracts::VFS_ROOT)
     }
 
     /// Ensure a DT_DIR exists at `key` in `zone_id`.
@@ -1596,13 +1528,34 @@ impl ZoneManager {
         };
         let handle = self.rt().handle().clone();
 
-        let existing = bridge_block_on(
+        let (existing, parent) = bridge_block_on(
             &handle,
-            node.with_state_machine(|sm: &FullStateMachine| sm.get_metadata(key)),
-        )
-        .map_err(|e| RaftError::Raft(format!("get metadata {key}: {}", e)))?;
+            node.with_state_machine(|sm| -> Result<_> {
+                let row = sm.get_metadata(key)?;
+                let owner = if key == contracts::VFS_ROOT && row.is_none() {
+                    sm.mount_parent_identity()?
+                } else {
+                    None
+                };
+                Ok((row, owner))
+            }),
+        )?;
         if existing.is_some() {
             return Ok(true);
+        }
+        if let Some(parent) = parent {
+            use crate::raft::mount_parent::{Operation, Status};
+            let result = bridge_block_on(
+                &handle,
+                node.commit_parent_mount(Operation::EnableDeclarations { parent: parent.id }),
+            );
+            return match result {
+                Ok(outcome) => Ok(outcome.status == Status::Founded),
+                Err(error) => {
+                    tracing::debug!(zone = %zone_id, %error, "boot namespace root deferred");
+                    Ok(false)
+                }
+            };
         }
 
         // Try to write — propose forwards to leader if we're a follower
@@ -1638,7 +1591,14 @@ impl ZoneManager {
 
         let existing = bridge_block_on(
             &handle,
-            parent_node.with_state_machine(|sm: &FullStateMachine| sm.get_metadata(local_path)),
+            parent_node.confirmed_read(|sm| {
+                if sm.mount_parent_identity()?.is_some() {
+                    return Err(RaftError::InvalidState(
+                        "qualified parent requires an enrolled mount target".into(),
+                    ));
+                }
+                sm.get_metadata(local_path)
+            }),
         )
         .map_err(|e| RaftError::Raft(format!("get_metadata: {}", e)))?
         .map(|bytes| decode_file_metadata(&bytes))

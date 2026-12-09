@@ -486,3 +486,99 @@ fn public_receipts_follow_the_original_generation_across_release_and_snapshot() 
         Some(next)
     );
 }
+
+#[test]
+fn declarations_require_a_reader_floor_and_reuse_the_reserved_generation() {
+    use crate::raft::{MembershipPolicy, StorageReaders};
+    let store = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&store).unwrap();
+    apply(&mut sm, Operation::Found(owner()));
+    let before = sm.snapshot().unwrap();
+    let Intent::Mount { path, selection } = mount("/team") else {
+        unreachable!()
+    };
+    let op = Operation::Declare {
+        parent: P,
+        path: path.clone(),
+        selection: selection.clone(),
+    };
+    assert_eq!(apply(&mut sm, op.clone()).status, Status::Invalid);
+    assert_eq!(
+        apply(&mut sm, Operation::EnableDeclarations { parent: P }).status,
+        Status::Founded
+    );
+    let first = apply(&mut sm, op.clone());
+    assert_eq!(first.status, Status::Pending);
+    let pending = sm.pending_mount_transfer(T, "library").unwrap().unwrap();
+    assert_eq!(apply(&mut sm, op.clone()).generation, first.generation);
+    assert_eq!(
+        sm.declared_mount_status(P, &path, &selection).unwrap(),
+        Some(Status::Pending)
+    );
+    assert_eq!(sm.get_metadata(&path).unwrap(), None);
+    let image = sm.snapshot().unwrap();
+    let old = StorageReaders {
+        parent_mounts: true,
+        mount_receipts: true,
+        ..Default::default()
+    };
+    let new = StorageReaders {
+        mount_declarations: true,
+        ..old
+    };
+    assert!(sm
+        .validate_snapshot_reader(&image, MembershipPolicy::Managed, old)
+        .is_err());
+    sm.validate_snapshot_reader(&image, MembershipPolicy::Managed, new)
+        .unwrap();
+    let mut missing = crate::raft::state_machine::Snapshot::decode(&before).unwrap();
+    missing.last_applied = sm.last_applied_index() + 1;
+    assert!(sm
+        .validate_snapshot_reader(&missing.encode().unwrap(), MembershipPolicy::Managed, new)
+        .is_err());
+    let disk = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&disk).unwrap();
+    sm.restore_snapshot(&image).unwrap();
+    assert_eq!(
+        sm.pending_mount_transfer(T, "library").unwrap(),
+        Some(pending)
+    );
+    assert_eq!(
+        settle(&mut sm, pending, Decision::Accepted).status,
+        Status::Mounted
+    );
+    assert_eq!(apply(&mut sm, op).generation, first.generation);
+    assert_eq!(
+        sm.declared_mount_status(P, &path, &selection).unwrap(),
+        Some(Status::Mounted)
+    );
+    assert_eq!(sm.pending_mount_transfer(T, "library").unwrap(), None);
+}
+
+#[test]
+fn unenrolled_inventory_keeps_its_read_point_across_namespace_apply() {
+    let store = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&store).unwrap();
+    let select = || match mount("/team") {
+        Intent::Mount { selection, .. } => selection,
+        _ => unreachable!(),
+    };
+    let observe =
+        |sm: &FullStateMachine| match sm.declared_slot("root", "/alias", &select()).unwrap() {
+            DeclaredSlot::Unenrolled(inventory) => inventory,
+            DeclaredSlot::Owned(..) => panic!("unexpected parent owner"),
+        };
+    let empty = observe(&sm);
+    let result = sm
+        .apply(
+            1,
+            &Command::SetMetadata {
+                key: "/team".into(),
+                value: crate::zone_manager::encode_mount_metadata("/team", "root", "team", "/"),
+            },
+        )
+        .unwrap();
+    assert!(matches!(result, CommandResult::Success));
+    assert!(!empty.contains_mount().unwrap());
+    assert!(observe(&sm).contains_mount().unwrap());
+}

@@ -61,20 +61,75 @@ pub enum Operation {
         receipt: Receipt,
         links: i64,
     },
+    EnableDeclarations {
+        parent: Id,
+    },
+    Declare {
+        parent: Id,
+        path: String,
+        selection: Selection,
+    },
 }
 
+#[cfg(feature = "consensus")]
 impl Operation {
-    pub(crate) fn requires_receipt_reader(&self) -> bool {
+    pub(crate) fn reader(&self) -> crate::raft::MemberReader {
+        use crate::raft::MemberReader;
+        match self {
+            Self::EnableDeclarations { .. } | Self::Declare { .. } => {
+                MemberReader::MountDeclarations
+            }
+            Self::EnableReceipts { .. }
+            | Self::SettleObserved { .. }
+            | Self::Accept {
+                intent: Intent::UnmountAt { .. },
+                ..
+            } => MemberReader::MountReceipts,
+            Self::Found(_) | Self::Accept { .. } | Self::Settle(_) => MemberReader::ParentMounts,
+        }
+    }
+
+    pub(crate) fn activates_reader(&self) -> bool {
         matches!(
             self,
-            Self::EnableReceipts { .. }
-                | Self::SettleObserved { .. }
-                | Self::Accept {
-                    intent: Intent::UnmountAt { .. },
-                    ..
-                }
+            Self::Found(_) | Self::EnableReceipts { .. } | Self::EnableDeclarations { .. }
         )
     }
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) enum DeclaredSlot {
+    Owned(Id, Option<Status>),
+    Unenrolled(guard::MountInventory),
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+impl super::FullStateMachine {
+    pub(crate) fn declared_slot(
+        &self,
+        zone: &str,
+        path: &str,
+        selection: &Selection,
+    ) -> crate::raft::Result<DeclaredSlot> {
+        let Some(owner) = self.mount_parent_identity()? else {
+            return Ok(DeclaredSlot::Unenrolled(self.mount_inventory()?));
+        };
+        if owner.zone != zone {
+            return Err(crate::raft::RaftError::InvalidState(
+                "wrong parent zone".into(),
+            ));
+        }
+        Ok(DeclaredSlot::Owned(
+            owner.id,
+            self.declared_mount_status(owner.id, path, selection)?,
+        ))
+    }
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+pub(super) struct ReaderFeatures {
+    pub receipts: bool,
+    pub declarations: bool,
 }
 
 #[cfg(all(feature = "grpc", has_protos))]

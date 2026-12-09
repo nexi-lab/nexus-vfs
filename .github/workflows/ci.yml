@@ -103,6 +103,11 @@ jobs:
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade --
           parent_mount::parent_mount_survives_target_quorum_loss_and_publishes_the_original_grant_after_reopen
           mount_publication:: --test-threads=1
+      - name: Boot mount grants, physical routing and cold recovery
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
+        run: |
+          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --lib -- zone_runtime::tests::mount_recovery:: raft::state_machine::mount_parent:: preparing_one_parent_reader --test-threads=2
+          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --test test_discover_zones -- --test-threads=2
       - name: "File format admission with a running rc.21 voter or learner"
         if: runner.os == 'Linux'
         env:
