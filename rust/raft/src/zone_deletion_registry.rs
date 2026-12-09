@@ -11,35 +11,11 @@
 //! `ZoneRaftRegistry` consults without depending on the control store's
 //! implementation (high cohesion: the registry knows epochs, not stores).
 //!
-//! Epoch semantics: wall-clock-based and monotone per zone under the
-//! single-writer conditions deprovision actually runs under —
-//! `mark_deleted` takes `max(previous + 1, now_ms)`. Preconditions worth
-//! stating plainly:
-//!
-//! * The read-judge-write is NOT a cross-node CAS: two concurrent
-//!   `mark_deleted` calls for one zone (different nodes, different
-//!   operation ids) can interleave such that the later-applied write
-//!   carries the SMALLER epoch under clock skew — the value can regress.
-//!   Deprovision is an admin-rate operation and the journal already
-//!   dedups per `operation_id`, so the exposure is accepted rather than
-//!   paying for a state-machine-side epoch command.
-//! * Both sides of the comparison are wall-clocks read on DIFFERENT
-//!   nodes: the deletion epoch on the initiating node, the replica's
-//!   `.creation-epoch` where it was created. A replica whose clock runs
-//!   ahead of the initiator by more than the zone's created→deprovisioned
-//!   interval satisfies `creation_epoch >= deletion_epoch` forever, and
-//!   the resurrection check never fires for it — fail-open, the same
-//!   degradation direction as a store-unreachable `None`. Operations
-//!   premise: node clocks stay synchronized to well under a zone's
-//!   minimum lifetime.
-//!
-//! Deliberately NOT provided: any
-//! restore/un-delete method — R12 has no recovery requirement. The escape
-//! hatch (`NEXUS_FORCE_DELETED_ZONE_RECREATE`, set by `nexusd-cluster
-//! --force`) covers recovery WITHOUT one: the guard that re-founds the zone
-//! also bumps the local `.creation-epoch`, so the fresh epoch outranks the
-//! recorded deletion epoch and normal boots resume the zone — the epoch
-//! ordering IS the recovery semantics, no un-delete API needed.
+//! Current decisions carry the committed target incarnation and retirement
+//! operation. Older records identify a replica by its local creation epoch.
+//! Their comparison depends on synchronized host clocks. The epoch is selected
+//! from the previous quorum read and the current clock, so concurrent writers
+//! cannot use it as a globally ordered sequence.
 
 use contracts::CONTROL_NS_ZONE_REGISTRY;
 
@@ -108,22 +84,12 @@ impl ZoneDeletionRegistry {
         }
     }
 
-    /// Record (or re-record) `zone_id` as deleted, returning the new
-    /// epoch. Idempotent in effect — repeated calls keep bumping the
-    /// epoch, which is harmless (any epoch > a stale replica's creation
-    /// epoch suppresses it). Monotone under the single-writer conditions
-    /// of the module doc. The previous epoch comes from a quorum read.
-    /// Concurrent publishers can still race before the upsert.
-    pub fn mark_deleted(&self, zone_id: &str) -> Result<u64, String> {
-        self.publish_deletion(zone_id, None, None)
-            .map(|info| info.deletion_epoch)
-    }
-
-    pub(crate) fn publish_deletion(
+    /// Publish the accepted retirement for this exact target and operation.
+    pub(crate) fn publish_retirement(
         &self,
         zone_id: &str,
-        operation_id: Option<&str>,
-        mount_retirement: Option<MountRetirement>,
+        operation_id: &str,
+        retirement: MountRetirement,
     ) -> Result<DeletedZoneInfo, String> {
         let previous = self
             .committed_record(zone_id)?
@@ -134,14 +100,14 @@ impl ZoneDeletionRegistry {
             deletion_epoch: epoch,
             deleted_at_ms: now,
             initiated_by_node: self.node_id,
-            operation_id: operation_id.map(str::to_owned),
-            mount_retirement,
+            operation_id: Some(operation_id.to_owned()),
+            mount_retirement: Some(retirement),
         };
         let bytes =
             serde_json::to_vec(&record).map_err(|e| format!("deletion record encode: {e}"))?;
         self.store
             .put(&Self::key(zone_id), &bytes)
-            .map_err(|e| format!("mark_deleted({zone_id}): {e}"))?;
+            .map_err(|e| format!("publish retirement of {zone_id}: {e}"))?;
         Ok(record.info())
     }
 
