@@ -3,6 +3,7 @@
 //! stop and restart with their original identities and the offline founder as
 //! their only discovery seed. They must recover the same membership, read the
 //! acknowledged entry and commit the next offset through the public VFS.
+//! The original receiver also renews its grant through both changes of term.
 
 mod common;
 
@@ -252,10 +253,24 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
     await_replicated(&mut j1c, &mailbox, "", BUDGET).await;
     await_replicated(&mut j2c, &mailbox, "", BUDGET).await;
 
+    let seat = format!("{MOUNT}/probe-ai/receiver.lock");
+    let ttl_ms = 600_000;
+    let holder = fc
+        .try_lock(&seat, "", ttl_ms)
+        .await
+        .expect("acquire receiver seat")
+        .expect("unoccupied seat");
+
     // ── 3. KILL the founder (the initial leader). 2 of 3 voters remain. ──
     drop(founder);
 
     assert_eq!(await_voting_majority(all, &pair).await, membership);
+    let renewal = j1c.try_lock(&seat, &holder, ttl_ms).await.unwrap();
+    assert_eq!(
+        renewal.as_ref(),
+        Some(&holder),
+        "survivors renew the original grant"
+    );
     let envelope = br#"{"from":"probe-ai","to":"probe-ai","body":"post-founder-loss"}"#;
     j1c.create_stream(&mailbox, "")
         .await
@@ -296,4 +311,11 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
     let next = b"after cold restart";
     assert_eq!(j2c.stream_write(&mailbox, next, "").await.unwrap(), 1);
     await_entry(&mut j1c, &mailbox, 1, next).await;
+    let renewal = j2c.try_lock(&seat, &holder, ttl_ms).await.unwrap();
+    assert_eq!(
+        renewal.as_ref(),
+        Some(&holder),
+        "cold majority restores the same grant"
+    );
+    assert!(j2c.unlock(&seat, &holder).await.unwrap());
 }
