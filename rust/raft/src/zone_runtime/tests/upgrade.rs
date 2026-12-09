@@ -212,16 +212,12 @@ fn recovering_a_pending_unmount_preserves_a_reused_path() {
         ..Default::default()
     };
     let directory = tempfile::TempDir::new().unwrap();
-    let open = |target: &str| {
+    {
         let (backend, _) = open_backend(directory.path());
-        for id in [contracts::CONTROL_ZONE_ID, parent_id, target] {
+        for id in [parent_id, "original"] {
             let zone = backend.zm.create_zone(id).unwrap();
             assert!(zone.wait_for_leader(Duration::from_secs(10)));
         }
-        backend
-    };
-    {
-        let backend = open("original");
         // Materialize the on-disk interval after each namespace effect and
         // before its executor records a terminal receipt.
         let record_pending = |id: &str, kind: &str, zone: &str, hash: u64| {
@@ -254,11 +250,20 @@ fn recovering_a_pending_unmount_preserves_a_reused_path() {
         backend.zm.shutdown();
     }
 
-    let backend = open("replacement");
+    let (backend, _) = open_backend(directory.path());
+    let parent = backend.zm.get_zone(parent_id).unwrap();
+    assert!(parent.wait_for_leader(Duration::from_secs(10)));
+    let created = backend
+        .zone_create(&ZoneCreateRequest {
+            mutation: header("create-replacement"),
+            zone_id: "replacement".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(created.outcome, OUTCOME_CREATED);
     backend
         .zone_mount(&mount("mount-replacement", "replacement"))
         .unwrap();
-    let parent = backend.zm.get_zone(parent_id).unwrap();
     let before = parent.get_metadata(path).unwrap().unwrap();
     assert_eq!(
         crate::zone_manager::decode_file_metadata(&before)
