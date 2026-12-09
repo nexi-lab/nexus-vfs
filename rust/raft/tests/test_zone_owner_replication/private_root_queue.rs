@@ -137,6 +137,35 @@ async fn restored_private_roots_keep_separate_grants_after_owner_renewal() {
     }
     assert_eq!(links(), original_links + 2);
     let (manager, root, client, endpoint) = owners.remove(0);
+    let release = Intent::Unmount {
+        path: "/shared".into(),
+    };
+    assert_eq!(
+        root.accept_parent_mount(parent.id, "release-alice".into(), release.clone())
+            .await
+            .unwrap()
+            .status,
+        Status::Pending
+    );
+    let old_leaf = manager.node_tls().unwrap().unwrap();
+    let mut voter_client =
+        ZoneTransportServiceClient::new(signed_channel(&address, voter, &old_leaf).await);
+    // The target commits the release. The parent stops before consuming its reply.
+    let release_work = QueuedMountTransfer {
+        sequence: 2,
+        effect: Some(queued_mount_transfer::Effect::Release(true)),
+        ..work
+    };
+    assert!(
+        voter_client
+            .apply_private_root_mount(release_work)
+            .await
+            .unwrap()
+            .into_inner()
+            .confirmed
+    );
+    assert_eq!(links(), original_links + 1);
+    drop(voter_client);
     drop(client);
     drop(root);
     tokio::task::spawn_blocking(move || manager.shutdown())
@@ -181,22 +210,11 @@ async fn restored_private_roots_keep_separate_grants_after_owner_renewal() {
     .await
     .unwrap();
     assert_eq!(root.ensure_mount_parent().await.unwrap(), parent);
-    assert!(root
-        .settle_next_mount(target, &local)
-        .await
-        .unwrap()
-        .is_none());
     assert_eq!(
-        root.accept_parent_mount(
-            parent.id,
-            "release-alice".into(),
-            Intent::Unmount {
-                path: "/shared".into()
-            }
-        )
-        .await
-        .unwrap()
-        .status,
+        root.accept_parent_mount(parent.id, "release-alice".into(), release)
+            .await
+            .unwrap()
+            .status,
         Status::Pending
     );
     assert_eq!(
