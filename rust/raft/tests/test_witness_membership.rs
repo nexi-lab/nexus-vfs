@@ -439,8 +439,10 @@ async fn witness_checks_full_snapshot_index_before_live_step_and_recovery() {
     let store = RedbStore::open_temporary().unwrap();
     let mut source = FullStateMachine::new(&store).unwrap();
     source.apply(8, &Command::Noop).unwrap();
-    let mut image = Snapshot::default();
-    image.data = source.snapshot().unwrap().into();
+    let mut image = Snapshot {
+        data: source.snapshot().unwrap().into(),
+        ..Default::default()
+    };
     image.mut_metadata().index = 9;
     image.mut_metadata().term = 3;
     image.mut_metadata().set_conf_state(ConfState {
