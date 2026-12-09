@@ -138,6 +138,13 @@ A clock behind it can accept that holder later. Consumers must handle the
 renewal result even when their own elapsed time is below the requested TTL.
 [Cross-host renewal measurements](https://github.com/nexi-lab/nexus-vfs/issues/729#issuecomment-7543264903).
 
+During a rolling upgrade, the serving leader determines how forwarded leases
+are timed. A leader on v0.8.29-rc.21 uses the originating node's timestamp.
+When that clock trails the leader by more than the TTL, a renewal can succeed
+and a different holder can immediately acquire the same exclusive seat. Upgrade
+the voting nodes before relying on leader-timed renewals from learners. Check
+that a contender is refused after renewal and can acquire after release.
+
 This is advisory exclusion, not a fenced write transaction. A successful renew
 followed by a separate write does not stop a paused old holder from writing after
 lease takeover. Consumers that persist cursors need an atomic conditional commit
