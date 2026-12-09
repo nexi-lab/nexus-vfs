@@ -1,7 +1,7 @@
 //! Withdraw the original physical generation through its elected parent.
 use super::ZoneHandle;
 use crate::raft::{
-    mount_parent::{Id, MountWithdrawal, Operation, Outcome, Status},
+    mount_parent::{Id, Operation, Outcome, SelectedMount, Status},
     FullStateMachine, RaftError, Result, StorageActivationView, ZoneConsensus, ZoneRaftRegistry,
 };
 use crate::transport::proto::{MountWithdrawalCall, MountWithdrawalSelection};
@@ -52,7 +52,7 @@ impl ZoneHandle {
         registry: &ZoneRaftRegistry,
         leader: u64,
         path: &str,
-        selected: &MountWithdrawal,
+        selected: &SelectedMount,
     ) -> Result<()> {
         let calls = WithdrawalCalls::for_parent(registry, self.zone_id(), &self.node)?;
         let call = ActiveCall {
@@ -103,7 +103,7 @@ impl ZoneHandle {
         &self,
         registry: &Arc<ZoneRaftRegistry>,
         path: &str,
-        selected: &MountWithdrawal,
+        selected: &SelectedMount,
         authority: Option<&StorageActivationView>,
         origin: Option<u64>,
     ) -> Result<()> {
