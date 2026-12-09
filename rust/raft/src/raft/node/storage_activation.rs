@@ -18,6 +18,7 @@ pub struct StorageActivationView {
     term: u64,
     configuration: ConfState,
     pub(super) member_readers: u8,
+    protocol: RaftMessageProtocol,
 }
 
 impl StorageActivationView {
@@ -42,8 +43,12 @@ impl StorageActivationView {
         Ok(())
     }
 
-    #[cfg(all(feature = "grpc", has_protos))]
     pub(super) fn confirm(&self, observed: &Self) -> Result<()> {
+        if self.protocol != observed.protocol {
+            return Err(RaftError::Config(
+                "member transport changed during reader preparation".into(),
+            ));
+        }
         observed.confirm_incarnation(&self.incarnation)?;
         self.confirm_configuration(observed)
     }
@@ -59,6 +64,14 @@ impl StorageActivationView {
             ));
         }
         Ok(())
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn data_learner(&self, zone: &str, id: u64, join_as_learner: Option<bool>) -> bool {
+        self.protocol == RaftMessageProtocol::Legacy
+            && !self.configuration.voters.contains(&id)
+            && join_as_learner.unwrap_or_else(|| self.configuration.learners.contains(&id))
+            && contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, zone).is_ok()
     }
 
     /// Include every configured member, including learners and witnesses.
@@ -218,6 +231,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         })?;
         Ok(StorageActivationView {
             incarnation: Arc::clone(&self.incarnation),
+            protocol: self.raft_message_protocol(),
             member_readers: self
                 .required_member_readers
                 .load(std::sync::atomic::Ordering::Acquire),
@@ -248,7 +262,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             ));
         }
         if let Some(observed) = &submission.configuration {
-            self.validate_storage_activation_view(observed)?;
+            self.storage_activation_view()?.confirm(observed)?;
         }
         if let Command::RequireMemberReader(reader) = submission.command {
             if self.config.membership_policy == MembershipPolicy::Managed

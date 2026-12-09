@@ -5,6 +5,9 @@ use lib::transport_primitives::{create_peer_channel, ClientConfig, SharedTlsConf
 use nexus_raft::transport::proto::JoinZoneRequest;
 use nexus_raft::transport::{generate_node_cert, generate_user_replica_cert, generate_zone_ca};
 
+#[path = "selected_store.rs"]
+mod selected_store;
+
 fn start(
     id: u64,
     path: &std::path::Path,
@@ -38,7 +41,15 @@ async fn api(
     expected_peer: u64,
     identity: &TlsConfig,
 ) -> ZoneApiServiceClient<tonic::transport::Channel> {
-    let channel = create_peer_channel(
+    ZoneApiServiceClient::new(signed_channel(address, expected_peer, identity).await)
+}
+
+async fn signed_channel(
+    address: &str,
+    expected_peer: u64,
+    identity: &TlsConfig,
+) -> tonic::transport::Channel {
+    create_peer_channel(
         &format!("https://{address}"),
         &ClientConfig {
             tls: Some(identity.clone()),
@@ -49,8 +60,7 @@ async fn api(
         expected_peer.try_into().unwrap(),
     )
     .await
-    .unwrap();
-    ZoneApiServiceClient::new(channel)
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -131,17 +141,28 @@ async fn check_owner_replica_mount(managed_founder: bool) {
     // Verify the controller reaches the intended replica before requesting membership.
     drop(api(&target_address, 32, &controller_identity).await);
     let mut controller = api(&source_address, source_id, &controller_identity).await;
+    let admission_request = JoinZoneRequest {
+        zone_id: AGENT_ZONE.into(),
+        node_id: 32,
+        node_address: target_address.clone(),
+        as_learner: true,
+    };
     let admission = controller
-        .join_zone(JoinZoneRequest {
-            zone_id: AGENT_ZONE.into(),
-            node_id: 32,
-            node_address: target_address.clone(),
-            as_learner: true,
-        })
+        .join_zone(admission_request.clone())
         .await
         .unwrap()
         .into_inner();
-    assert!(admission.success, "member admission returned {admission:?}");
+    if managed_founder {
+        assert!(!admission.success, "the owner has not selected this zone");
+        assert!(!target.hosts_zone(AGENT_ZONE));
+        assert!(!source
+            .get_zone(AGENT_ZONE)
+            .unwrap()
+            .consensus_node()
+            .is_replication_member(32));
+    } else {
+        assert!(admission.success, "member admission returned {admission:?}");
+    }
     let backend = Arc::new(ZoneRuntimeBackend::for_local_root(Arc::clone(&target)).unwrap());
     let header = |id: &str| {
         Some(ZoneMutationHeader {
@@ -157,10 +178,26 @@ async fn check_owner_replica_mount(managed_founder: bool) {
     };
     let worker = Arc::clone(&backend);
     let original_join = join.clone();
-    let joined = tokio::task::spawn_blocking(move || worker.zone_join(&original_join))
+    let local_join = tokio::task::spawn_blocking(move || worker.zone_join(&original_join));
+    if managed_founder {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !target.hosts_zone(AGENT_ZONE) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
         .await
-        .unwrap()
-        .unwrap();
+        .expect("the owner stages its selected data zone");
+        let admission = controller
+            .join_zone(admission_request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            admission.success,
+            "selected learner admission returned {admission:?}"
+        );
+    }
+    let joined = local_join.await.unwrap().unwrap();
     assert_eq!(joined.outcome, "JOINED");
     assert!(target.hosts_zone(AGENT_ZONE));
     assert!(!target.hosts_zone(OTHER_ZONE));

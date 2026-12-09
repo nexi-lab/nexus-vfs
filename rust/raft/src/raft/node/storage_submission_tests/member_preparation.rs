@@ -366,6 +366,37 @@ async fn mount_reader_admission_rechecks_the_floor_before_adding_a_learner() {
 }
 
 #[tokio::test]
+async fn learner_reader_evidence_expires_when_the_transport_changes() {
+    let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
+    drive(&mut driver, handle.campaign()).await.unwrap();
+    let reader = MemberReader::MountReferences;
+    drive(&mut driver, handle.prepare_mount_reference_members())
+        .await
+        .unwrap();
+    let original = driver.storage_activation_view().unwrap();
+    assert!(original.data_learner("team", 2, Some(true)));
+    assert!(!original.data_learner("team", 2, None));
+    assert!(!original.data_learner("team", 2, Some(false)));
+    assert!(!original.data_learner("team", 1, Some(true)));
+    for reserved in contracts::RESERVED_ZONE_IDS {
+        assert!(!original.data_learner(reserved, 2, Some(true)));
+    }
+    let selection = StorageSubmission {
+        command: Command::RequireMemberReader(reader),
+        protocol: StorageProtocol::MemberReaders,
+        configuration: Some(original.clone()),
+    };
+    driver.validate_storage_submission(&selection).unwrap();
+    let last = driver.raw_node.raft.raft_log.last_index();
+    driver.prepare_replica_control_reader().unwrap();
+    let current = driver.storage_activation_view().unwrap();
+    assert!(!current.data_learner("team", 2, Some(true)));
+    assert!(current.confirm_rejoin(&original, 1, false).is_err());
+    assert!(driver.validate_storage_submission(&selection).is_err());
+    assert_eq!(driver.raw_node.raft.raft_log.last_index(), last);
+}
+
+#[tokio::test]
 async fn pending_reader_selection_blocks_membership_until_the_decision_is_applied() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
     drive(&mut driver, handle.campaign()).await.unwrap();

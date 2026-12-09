@@ -170,9 +170,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         }
         if let Some(context) = &self.forward_ctx {
             for address in remote {
+                let data_learner = matches!(reader, ReaderPreparation::FullMember(_))
+                    && observed.data_learner(&context.zone_id, address.id, None);
                 let mut client = context
                     .client_pool
-                    .get_node(&address)
+                    .storage_recipient(&address, data_learner)
                     .await
                     .map_err(|error| ReplicaPreparationError::Member {
                         member: address.id,
