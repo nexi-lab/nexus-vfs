@@ -117,7 +117,7 @@ impl Operation {
 }
 
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) struct MountWithdrawal {
+pub(crate) struct SelectedMount {
     pub parent: Id,
     pub generation: u64,
     pub target: Selection,

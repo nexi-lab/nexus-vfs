@@ -1,14 +1,14 @@
 //! Copy namespace entries and publish nested mounts in the destination zone.
 use super::*;
 use crate::raft::metadata_image::overlay_fields;
-use crate::raft::mount_parent::{NamespaceView, Selection, Status};
+use crate::raft::mount_parent::{NamespaceView, SelectedMount, Status};
 
 struct CopiedMount {
     path: String,
     target: String,
     subtree: String,
     bytes: Vec<u8>,
-    selection: Option<Selection>,
+    selection: Option<SelectedMount>,
 }
 
 struct SubtreeCopy {
@@ -50,24 +50,8 @@ impl SubtreeCopy {
             let bytes = overlay_fields(original, &patch)?;
             let needs_copy = dest.needs_copy(destination, &bytes)?;
             if !root && row.entry_type == DT_MOUNT {
-                if row.target_zone_id.is_empty() {
-                    return Err(RaftError::InvalidState(format!(
-                        "source mount '{source_zone}:{path}' has no target"
-                    )));
-                }
-                let selection = source.mount_selection(source_zone, path, &row.target_zone_id)?;
-                if let Some(selected) = &selection {
-                    if original
-                        != encode_mount_metadata(
-                            path,
-                            source_zone,
-                            &selected.zone,
-                            &selected.subtree,
-                        )
-                    {
-                        return Err(RaftError::InvalidState(format!("source mount '{source_zone}:{path}' differs from its selected routing image")));
-                    }
-                }
+                let selection =
+                    source.published_slot(source_zone, path, &row.target_zone_id, original)?;
                 copy.mounts.push(CopiedMount {
                     path: destination.into(),
                     target: row.target_zone_id,
@@ -142,12 +126,17 @@ impl ZoneManager {
             propose_set_metadata(rt, &node, &path, bytes)?;
         }
         for mount in copy.mounts {
-            self.copy_nested_mount(&dest, mount)?;
+            self.copy_nested_mount(parent_zone_id, &dest, mount)?;
         }
         Ok(copy.count)
     }
 
-    fn copy_nested_mount(&self, dest: &ZoneHandle, mount: CopiedMount) -> Result<()> {
+    fn copy_nested_mount(
+        &self,
+        source_zone: &str,
+        dest: &ZoneHandle,
+        mount: CopiedMount,
+    ) -> Result<()> {
         let target = self.share_zone(&mount.target)?;
         let rt = self.rt().handle();
         if self.deleted_newer_than_disk(target.zone_id()) {
@@ -158,7 +147,7 @@ impl ZoneManager {
         }
         match bridge_block_on(
             rt,
-            dest.publish_copied_mount(&mount.path, &target, mount.selection.as_ref()),
+            dest.publish_copied_mount(&mount.path, &target, source_zone, mount.selection.as_ref()),
         )? {
             Some(Status::Mounted) => Ok(()),
             Some(status) => Err(RaftError::InvalidState(format!(

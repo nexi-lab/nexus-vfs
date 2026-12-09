@@ -202,7 +202,7 @@ impl FullStateMachine {
         zone: &str,
         path: &str,
         expected_target: Option<&str>,
-    ) -> Result<Option<MountWithdrawal>> {
+    ) -> Result<Option<SelectedMount>> {
         let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
         Self::selected_mount_in(&txn, zone, path, expected_target)
     }
@@ -212,7 +212,7 @@ impl FullStateMachine {
         zone: &str,
         path: &str,
         expected_target: Option<&str>,
-    ) -> Result<Option<MountWithdrawal>> {
+    ) -> Result<Option<SelectedMount>> {
         let rows = txn
             .open_table(TableDefinition::new(super::super::TREE_CONTROL_STATE))
             .map_err(failed)?;
@@ -233,7 +233,7 @@ impl FullStateMachine {
         {
             return Err(changed());
         }
-        Ok(Some(MountWithdrawal {
+        Ok(Some(SelectedMount {
             parent: owner.id,
             generation: id,
             target: fact.selection,

@@ -3,6 +3,77 @@ use crate::zone_manager::decode_file_metadata;
 use kernel::kernel::vfs_proto::ZoneMutationHeader;
 
 #[test]
+fn copying_a_selected_mount_rechecks_its_generation_after_remount() {
+    use crate::raft::NewZone;
+    let home = tempfile::tempdir().unwrap();
+    let (backend, _) = open_backend(home.path());
+    let manager = &backend.zm;
+    let source = manager.create_zone_with("catalog", NewZone::Plain).unwrap();
+    let target = manager
+        .create_zone_with("books", NewZone::MountTarget)
+        .unwrap();
+    let destination = manager.create_zone_with("copy", NewZone::Plain).unwrap();
+    for zone in [&source, &target, &destination] {
+        assert!(zone.wait_for_leader(Duration::from_secs(10)));
+    }
+    let rt = target.runtime_handle();
+    let selected = || {
+        rt.block_on(
+            source
+                .consensus_node()
+                .confirmed_read(|sm| sm.select_withdrawal("catalog", "/shelf", Some("books"))),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let check = |slot| {
+        rt.block_on(
+            target
+                .consensus_node()
+                .confirms_mount_source("catalog", "books", Some(slot)),
+        )
+        .unwrap()
+    };
+    let mount = |path| {
+        manager
+            .mount_subtree("catalog", path, "books", "/", true)
+            .unwrap()
+    };
+    mount("/shelf");
+    let first = selected();
+    mount("/archive");
+    assert!(check(&first));
+    manager.unmount("catalog", "/shelf").unwrap();
+    mount("/shelf");
+    let current = selected();
+    assert_eq!(first.target, current.target);
+    assert_eq!(first.parent, current.parent);
+    assert_ne!(first.generation, current.generation);
+    let publish = |slot| {
+        rt.block_on(destination.publish_copied_mount("/shelf", &target, "catalog", Some(slot)))
+    };
+    assert!(matches!(
+        publish(&first),
+        Err(crate::raft::RaftError::InvalidState(_))
+    ));
+    assert!(destination.get_metadata("/shelf").unwrap().is_none());
+    assert_eq!(
+        manager.get_links_count_linearizable("books").unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        publish(&current).unwrap(),
+        Some(crate::raft::mount_parent::Status::Mounted)
+    );
+    assert_eq!(
+        manager.get_links_count_linearizable("books").unwrap(),
+        Some(3)
+    );
+    drop((source, target, destination));
+    manager.shutdown();
+}
+
+#[test]
 fn sharing_a_subtree_requires_a_reference_for_each_nested_mount() {
     use crate::raft::NewZone;
     let home = tempfile::tempdir().unwrap();
