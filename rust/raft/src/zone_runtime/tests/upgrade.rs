@@ -321,6 +321,21 @@ fn recovering_a_pending_unmount_preserves_a_reused_path() {
     backend.zm.shutdown();
 }
 
+fn install_old_deletion(backend: &ZoneRuntimeBackend, zone: &str, record: serde_json::Value) {
+    let control = backend.zm.get_zone(contracts::CONTROL_ZONE_ID).unwrap();
+    let store = crate::control_state_store::ControlStateStore::new(
+        control.consensus_node(),
+        control.runtime_handle(),
+        contracts::CONTROL_NS_ZONE_REGISTRY,
+    );
+    store
+        .put(
+            &format!("deleted/{zone}"),
+            &serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+}
+
 #[test]
 fn deletion_recovery_uses_the_published_decision_across_cold_reopen() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -365,10 +380,18 @@ fn deletion_recovery_uses_the_published_decision_across_cold_reopen() {
                 },
             );
         }
+        install_old_deletion(
+            &backend,
+            zone,
+            serde_json::json!({
+                "deletion_epoch": 3, "deleted_at_ms": 3, "initiated_by_node": 1, "operation_id": operation
+            }),
+        );
         let decision = backend
             .deletion_authority()
             .unwrap()
-            .publish_deletion(zone, Some(operation), None)
+            .deletion_info_checked(zone)
+            .unwrap()
             .unwrap();
         let receipt = deprovision_receipt(operation, zone, &decision);
         backend.zm.shutdown();
@@ -437,8 +460,14 @@ fn deletion_recovery_uses_the_published_decision_across_cold_reopen() {
     // An existing untagged epoch still protects this name, but cannot prove
     // which operation committed. The completed original receipt survives it.
     let registry = backend.deletion_authority().unwrap();
-    let legacy = registry.mark_deleted(zone).unwrap();
-    assert_eq!(registry.deletion_epoch_checked(zone).unwrap(), Some(legacy));
+    install_old_deletion(
+        &backend,
+        zone,
+        serde_json::json!({
+            "deletion_epoch": 4, "deleted_at_ms": 4, "initiated_by_node": 1
+        }),
+    );
+    assert_eq!(registry.deletion_epoch_checked(zone).unwrap(), Some(4));
     assert!(registry
         .deletion_for_operation(zone, operation, None)
         .unwrap()
