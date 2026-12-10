@@ -5,6 +5,9 @@ use lib::transport_primitives::{create_peer_channel, ClientConfig, SharedTlsConf
 use nexus_raft::transport::proto::JoinZoneRequest;
 use nexus_raft::transport::{generate_node_cert, generate_user_replica_cert, generate_zone_ca};
 
+#[path = "private_root_queue.rs"]
+mod private_root_queue;
+
 #[path = "selected_store.rs"]
 mod selected_store;
 

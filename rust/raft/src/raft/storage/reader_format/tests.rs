@@ -135,12 +135,12 @@ fn unknown_reader_format_cannot_be_reopened_or_replaced_by_snapshot() {
     let index = 1u64.to_be_bytes();
     for unknown in [
         [b"NXRIDX02".as_slice(), &index].concat(),
-        [b"NXRFMT01".as_slice(), &[FILE_BODIES], &index].concat(),
-        [b"NXRFMT02".as_slice(), &[FILE_BODIES], &index].concat(),
-        [b"NXRFMT03".as_slice(), &[FILE_BODIES], &index].concat(),
-        [b"NXRFMT04".as_slice(), &[FILE_BODIES], &index].concat(),
-        [b"NXRFMT05".as_slice(), &[FILE_BODIES], &index].concat(),
-        [b"NXRFMT06".as_slice(), &[FILE_BODIES], &index].concat(),
+        [b"NXRFMT01".as_slice(), &[FILE_BODIES as u8], &index].concat(),
+        [b"NXRFMT02".as_slice(), &[FILE_BODIES as u8], &index].concat(),
+        [b"NXRFMT03".as_slice(), &[FILE_BODIES as u8], &index].concat(),
+        [b"NXRFMT04".as_slice(), &[FILE_BODIES as u8], &index].concat(),
+        [b"NXRFMT05".as_slice(), &[FILE_BODIES as u8], &index].concat(),
+        [b"NXRFMT06".as_slice(), &[FILE_BODIES as u8], &index].concat(),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let storage = RaftStorage::open(directory.path()).unwrap();
@@ -267,7 +267,7 @@ fn observing_a_v1_mount_store_preserves_its_encoding_until_explicit_preparation(
     let storage = RaftStorage::open(dir.path()).unwrap();
     let reader = MemberReader::MountReferences;
     assert!(storage.mount_reference_reader_required().unwrap());
-    assert_eq!(storage.membership_reader_baseline().unwrap(), reader as u8);
+    assert_eq!(storage.membership_reader_baseline().unwrap(), reader as u16);
     assert_eq!(
         storage.state.get(KEY_FIRST_INDEX).unwrap().unwrap(),
         previous
@@ -276,7 +276,7 @@ fn observing_a_v1_mount_store_preserves_its_encoding_until_explicit_preparation(
     storage.prepare_local_reader(reader).unwrap();
     drop(storage);
     let storage = RaftStorage::open(dir.path()).unwrap();
-    assert_eq!(storage.membership_reader_baseline().unwrap(), reader as u8);
+    assert_eq!(storage.membership_reader_baseline().unwrap(), reader as u16);
     assert_eq!(
         storage.state.get(KEY_FIRST_INDEX).unwrap().unwrap(),
         [b"NXRMEM01\x04\x04".as_slice(), &index].concat()
@@ -293,7 +293,7 @@ fn local_reader_preparation_preserves_prior_membership_floors_through_compaction
         .unwrap();
     assert_eq!(
         storage.membership_reader_baseline().unwrap(),
-        MemberReader::Files as u8
+        MemberReader::Files as u16
     );
     storage
         .prepare_local_reader(MemberReader::MountReferences)
@@ -308,12 +308,43 @@ fn local_reader_preparation_preserves_prior_membership_floors_through_compaction
     assert_eq!(reopened.first_index_impl().unwrap(), 5);
     assert_eq!(
         reopened.membership_reader_baseline().unwrap(),
-        MemberReader::Files as u8
+        MemberReader::Files as u16
     );
     assert!(reopened.mount_reference_reader_required().unwrap());
     reopened.prepare_mount_reference_reader().unwrap();
     assert_eq!(
         reopened.membership_reader_baseline().unwrap(),
-        MemberReader::Files as u8 | MemberReader::MountReferences as u8
+        MemberReader::Files as u16 | MemberReader::MountReferences as u16
     );
+}
+
+#[test]
+fn private_mount_reader_keeps_the_previous_membership_floor_and_index_across_reopen() {
+    let home = tempfile::tempdir().unwrap();
+    let expected = MemberReader::MountReferences as u16;
+    let disk = RaftStorage::open(home.path()).unwrap();
+    disk.prepare_member_reader(MemberReader::MountReferences)
+        .unwrap();
+    disk.prepare_local_reader(MemberReader::PrivateMounts)
+        .unwrap();
+    let bytes = disk.state.get(KEY_FIRST_INDEX).unwrap().unwrap();
+    assert_eq!(&bytes[..8], WIDE_MEMBER_FORMAT);
+    assert_eq!(disk.membership_reader_baseline().unwrap(), expected);
+    assert!(disk
+        .prepare_member_reader(MemberReader::PrivateMounts)
+        .is_err());
+    assert_eq!(disk.state.get(KEY_FIRST_INDEX).unwrap().unwrap(), bytes);
+    let mut invalid = bytes;
+    invalid[8] |= 0x80;
+    assert!(LogBoundary::decode(Some(&invalid)).is_err());
+    let unknown_old = [MEMBER_FORMAT.as_slice(), &[0x80, 0], &1u64.to_be_bytes()].concat();
+    assert!(LogBoundary::decode(Some(&unknown_old)).is_err());
+    drop(disk);
+    let disk = RaftStorage::open(home.path()).unwrap();
+    assert_eq!(disk.membership_reader_baseline().unwrap(), expected);
+    assert_eq!(
+        disk.member_reader_mask().unwrap(),
+        expected | MemberReader::PrivateMounts as u16
+    );
+    assert_eq!(disk.first_index_impl().unwrap(), 1);
 }

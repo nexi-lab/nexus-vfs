@@ -46,7 +46,7 @@
 //! `"not leader but has new msg after advance"` panic under concurrent load.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -492,8 +492,8 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     state_machine: Arc<RwLock<S>>,
     /// Node configuration.
     config: RaftConfig,
-    member_reader_mask: Arc<AtomicU8>,
-    required_member_readers: Arc<AtomicU8>,
+    member_reader_mask: Arc<AtomicU16>,
+    required_member_readers: Arc<AtomicU16>,
     file_format_active: Arc<AtomicBool>,
     /// Cached leader ID, updated by driver after each advance().  SSOT
     /// for [`Self::is_leader`] — `is_leader() = leader_id() == Some(self.id)`.
@@ -657,8 +657,8 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     membership_epoch: Option<u64>,
     /// Derived from the mandatory Raft reader floor; updated after its commit.
     replica_control_reader_prepared: bool,
-    member_reader_mask: Arc<AtomicU8>,
-    required_member_readers: Arc<AtomicU8>,
+    member_reader_mask: Arc<AtomicU16>,
+    required_member_readers: Arc<AtomicU16>,
     file_format_active: Arc<AtomicBool>,
     /// Derived from committed state at boot, apply and snapshot installation.
     replica_control_active: bool,
@@ -871,10 +871,10 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         // Bounded channel with backpressure
         let (msg_tx, msg_rx) = mpsc::channel(DRIVER_CHANNEL_CAPACITY);
 
-        let required_member_readers = Arc::new(AtomicU8::new(
+        let required_member_readers = Arc::new(AtomicU16::new(
             raw_node.store().membership_reader_baseline()? | group_readers,
         ));
-        let member_reader_mask = Arc::new(AtomicU8::new(raw_node.store().member_reader_mask()?));
+        let member_reader_mask = Arc::new(AtomicU16::new(raw_node.store().member_reader_mask()?));
         let handle = ZoneConsensus {
             member_reader_mask: member_reader_mask.clone(),
             required_member_readers: required_member_readers.clone(),

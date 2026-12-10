@@ -6,6 +6,10 @@ use crate::transport::{proto::QueuedMountTransfer, RaftClient};
 
 impl ZoneConsensus<FullStateMachine> {
     pub(crate) async fn mount_peer(&self, peer: u64) -> Result<RaftClient> {
+        self.mount_origin(peer, false).await
+    }
+
+    pub(crate) async fn mount_origin(&self, peer: u64, private_root: bool) -> Result<RaftClient> {
         let ctx = self
             .forward_ctx
             .as_ref()
@@ -16,10 +20,12 @@ impl ZoneConsensus<FullStateMachine> {
             .map_err(|_| RaftError::InvalidState("zone routes unavailable".into()))?
             .member_address(peer)
             .ok_or_else(|| RaftError::Transport(format!("zone member {peer} has no route")))?;
-        ctx.client_pool
-            .get_node(&address)
-            .await
-            .map_err(|error| RaftError::Transport(error.to_string()))
+        let client = if private_root {
+            ctx.client_pool.get_owner(&address).await
+        } else {
+            ctx.client_pool.get_node(&address).await
+        };
+        client.map_err(|error| RaftError::Transport(error.to_string()))
     }
 
     pub(crate) async fn resolve_public_mount(
@@ -49,18 +55,38 @@ impl ZoneConsensus<FullStateMachine> {
                 "mount queue requires a transfer".into(),
             ));
         };
-        let dispatch = match self.commit_mount_reference(operation).await {
-            Ok(receipt) if !report_count => return Ok((receipt, None)),
-            Ok(receipt) => Ok(Some(receipt)),
-            Err(error @ RaftError::NotLeader { .. }) => {
-                let Some(leader) = self.leader_id().filter(|id| *id != self.id()) else {
-                    return Err(error);
-                };
-                let work =
-                    QueuedMountTransfer::from_change(parent_zone, target_zone, target, change);
-                self.dispatch_queued_mount(leader, work).await.map(|_| None)
+        let replica = self.private_mount_origin(parent_zone, target_zone)?;
+        let target_operation = match replica {
+            Some(replica) => Operation::PrivateTransfer {
+                replica,
+                target,
+                change,
+            },
+            None => operation,
+        };
+        // A signed owner is a data learner. Only its target voter may certify a
+        // private transfer, even if an unrelated cluster receipt is visible here.
+        let local = if replica.is_none() {
+            match self.commit_mount_reference(operation).await {
+                Ok(receipt) if !report_count => return Ok((receipt, None)),
+                Ok(receipt) => Some(receipt),
+                Err(RaftError::NotLeader { .. }) => None,
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
+        } else {
+            None
+        };
+        let dispatch = if let Some(receipt) = local {
+            Ok(Some(receipt))
+        } else {
+            let leader = self
+                .leader_id()
+                .filter(|id| *id != self.id())
+                .ok_or(RaftError::NotLeader { leader_hint: None })?;
+            let work = QueuedMountTransfer::from_change(parent_zone, target_zone, target, change);
+            self.dispatch_queued_mount(leader, work, replica.is_some())
+                .await
+                .map(|_| None)
         };
 
         // The target can have committed even when its reply did not arrive.
@@ -68,12 +94,12 @@ impl ZoneConsensus<FullStateMachine> {
             let view = self
                 .confirmed_read(FullStateMachine::mount_reference_view)
                 .await?;
-            tokio::task::spawn_blocking(move || view.receipt_with_links(operation))
+            tokio::task::spawn_blocking(move || view.receipt_with_links(target_operation))
                 .await
                 .map_err(|e| RaftError::ProposalOutcomeUnknown(e.to_string()))??
                 .map(|(receipt, count)| (receipt, Some(count)))
         } else {
-            self.read_mount_reference_receipt(operation)
+            self.read_mount_reference_receipt(target_operation)
                 .await?
                 .map(|r| (r, None))
         };
@@ -90,7 +116,43 @@ impl ZoneConsensus<FullStateMachine> {
                 ));
             }
         }
-        Ok((receipt, count))
+        Ok((
+            Receipt {
+                operation,
+                decision: receipt.decision,
+            },
+            count,
+        ))
+    }
+
+    fn private_mount_origin(
+        &self,
+        parent_zone: &str,
+        target_zone: &str,
+    ) -> Result<Option<std::num::NonZeroU64>> {
+        if parent_zone != contracts::ROOT_ZONE_ID
+            || contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, target_zone)
+                .is_err()
+        {
+            return Ok(None);
+        }
+        let Some(ctx) = &self.forward_ctx else {
+            return Ok(None);
+        };
+        let installed = ctx.client_pool.config().tls.snapshot();
+        let Some(tls) = installed
+            .config()
+            .map_err(|e| RaftError::Transport(e.into()))?
+        else {
+            return Ok(None);
+        };
+        let owner = crate::transport::local_mount_replica(tls).map_err(RaftError::Config)?;
+        if owner.is_some_and(|id| id.get() != self.id()) {
+            return Err(RaftError::Config(
+                "mount origin disagrees with local replica".into(),
+            ));
+        }
+        Ok(owner)
     }
 
     pub(crate) async fn resolve_mount_on_peer(
@@ -154,16 +216,22 @@ impl ZoneConsensus<FullStateMachine> {
         })?
     }
 
-    async fn dispatch_queued_mount(&self, leader: u64, work: QueuedMountTransfer) -> Result<()> {
+    async fn dispatch_queued_mount(
+        &self,
+        leader: u64,
+        work: QueuedMountTransfer,
+        private_root: bool,
+    ) -> Result<()> {
         tokio::time::timeout(
             std::time::Duration::from_secs(crate::raft::PROPOSAL_TIMEOUT_SECS),
             async {
-                let confirmed = self
-                    .mount_peer(leader)
-                    .await?
-                    .apply_queued_mount(work)
-                    .await
-                    .map_err(|e| RaftError::Transport(e.to_string()))?;
+                let mut voter = self.mount_peer(leader).await?;
+                let confirmed = if private_root {
+                    voter.apply_private_root_mount(work).await
+                } else {
+                    voter.apply_queued_mount(work).await
+                }
+                .map_err(|e| RaftError::Transport(e.to_string()))?;
                 if !confirmed {
                     return Err(RaftError::ProposalOutcomeUnknown(
                         "original parent queue head has changed".into(),

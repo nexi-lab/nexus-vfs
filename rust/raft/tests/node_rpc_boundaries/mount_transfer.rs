@@ -70,6 +70,14 @@ async fn mount_transfer_checks_transport_role_membership_and_committed_parent_wo
         );
         assert_eq!(
             client
+                .apply_private_root_mount(work.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
                 .apply_queued_mount(work.clone())
                 .await
                 .unwrap_err()
@@ -97,6 +105,14 @@ async fn mount_transfer_checks_transport_role_membership_and_committed_parent_wo
     let voter = reader_preparation::node_tls(&ca, &key, 7);
     let mut client =
         ZoneTransportServiceClient::new(connect(address, &ca, voter.cert_pem, voter.key_pem).await);
+    assert_eq!(
+        client
+            .apply_private_root_mount(work.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
     assert_eq!(
         client
             .get_mount_withdrawal(withdrawal)

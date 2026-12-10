@@ -777,6 +777,13 @@ impl wire::zone_transport_service_server::ZoneTransportService for Forgetful {
         Err(tonic::Status::unimplemented("snapshot test service"))
     }
 
+    async fn apply_private_root_mount(
+        &self,
+        _request: tonic::Request<wire::QueuedMountTransfer>,
+    ) -> std::result::Result<tonic::Response<wire::QueuedMountConfirmation>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
     async fn snapshot_chunk(
         &self,
         request: tonic::Request<SnapshotChunkRequest>,

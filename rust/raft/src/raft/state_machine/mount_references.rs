@@ -28,9 +28,22 @@ pub struct Change {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {
-    Found { target: Id },
-    Transfer { target: Id, change: Change },
-    Retire { target: Id, operation: Id },
+    Found {
+        target: Id,
+    },
+    Transfer {
+        target: Id,
+        change: Change,
+    },
+    Retire {
+        target: Id,
+        operation: Id,
+    },
+    PrivateTransfer {
+        replica: std::num::NonZeroU64,
+        target: Id,
+        change: Change,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,15 +82,38 @@ fn key(name: &str) -> Vec<u8> {
     control_key(NAMESPACE, name)
 }
 
-fn grant_key(parent: Id, generation: u64) -> Vec<u8> {
-    key(&format!(
-        "grant/{}/{generation:016x}",
-        Uuid::from_bytes(parent).simple()
-    ))
+struct Origin {
+    parent: Id,
+    replica: Option<std::num::NonZeroU64>,
 }
 
-fn cursor_key(parent: Id) -> Vec<u8> {
-    key(&format!("cursor/{}", Uuid::from_bytes(parent).simple()))
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(replica) = self.replica {
+            write!(f, "replica/{replica:016x}/")?;
+        }
+        write!(f, "{}", Uuid::from_bytes(self.parent).simple())
+    }
+}
+
+impl Origin {
+    fn grant_key(&self, generation: u64) -> Vec<u8> {
+        key(&format!("grant/{self}/{generation:016x}"))
+    }
+
+    fn cursor_key(&self) -> Vec<u8> {
+        key(&format!("cursor/{self}"))
+    }
+}
+
+impl Operation {
+    fn origin(&self, parent: Id) -> Origin {
+        let replica = match self {
+            Self::PrivateTransfer { replica, .. } => Some(*replica),
+            _ => None,
+        };
+        Origin { parent, replica }
+    }
 }
 
 /// Inspect a stopped replica without starting a Raft group or creating a database.
@@ -106,7 +142,13 @@ impl FullStateMachine {
     pub(crate) fn has_mount_grant(&self, parent: Id, generation: u64) -> Result<bool> {
         Ok(self
             .control_state
-            .get(&grant_key(parent, generation))?
+            .get(
+                &Origin {
+                    parent,
+                    replica: None,
+                }
+                .grant_key(generation),
+            )?
             .is_some())
     }
 
@@ -152,8 +194,12 @@ impl FullStateMachine {
                 target,
                 operation: id,
             } if target == life.target && life.closed_by == Some(id) => Decision::Accepted,
-            Operation::Transfer { target, change } if target == life.target => {
-                let cursor: Option<Cursor> = read(rows, &cursor_key(change.parent))?;
+            Operation::Transfer { target, change }
+            | Operation::PrivateTransfer { target, change, .. }
+                if target == life.target =>
+            {
+                let cursor: Option<Cursor> =
+                    read(rows, &operation.origin(change.parent).cursor_key())?;
                 let Some(cursor) = cursor.filter(|cursor| cursor.change == change) else {
                     return Ok(None);
                 };
@@ -215,6 +261,13 @@ impl FullStateMachine {
     ) -> Result<CommandResult> {
         let def = TableDefinition::new(self.control_state.name());
         let mut rows = txn.open_table(def).map_err(failed)?;
+        if matches!(op, Operation::PrivateTransfer { .. })
+            && !Self::member_reader_selected_in(&rows, crate::raft::MemberReader::PrivateMounts)?
+        {
+            return Err(failed(
+                "private mount transfer has no committed reader selection",
+            ));
+        }
         let life_key = key("lifecycle");
         let life: Option<Lifecycle> = read(&rows, &life_key)?;
         let decision = match (life, op) {
@@ -236,6 +289,7 @@ impl FullStateMachine {
                 Some(life),
                 Operation::Found { target }
                 | Operation::Transfer { target, .. }
+                | Operation::PrivateTransfer { target, .. }
                 | Operation::Retire { target, .. },
             ) if life.target != *target => Decision::WrongTarget,
             (Some(_), Operation::Found { .. }) => Decision::Accepted,
@@ -273,8 +327,11 @@ impl FullStateMachine {
                     }
                 }
             }
-            (Some(life), Operation::Transfer { change, .. }) => {
-                self.apply_mount_transfer(txn, &mut rows, &life, *change)?
+            (
+                Some(life),
+                Operation::Transfer { change, .. } | Operation::PrivateTransfer { change, .. },
+            ) => {
+                self.apply_mount_transfer(txn, &mut rows, &life, op.origin(change.parent), *change)?
             }
         };
         Ok(CommandResult::Value(bincode::serialize(&Receipt {
@@ -288,9 +345,10 @@ impl FullStateMachine {
         txn: &WriteTransaction,
         rows: &mut Rows<'_>,
         life: &Lifecycle,
+        origin: Origin,
         change: Change,
     ) -> Result<Decision> {
-        let cursor_key = cursor_key(change.parent);
+        let cursor_key = origin.cursor_key();
         let previous: Option<Cursor> = read(rows, &cursor_key)?;
         if let Some(last) = &previous {
             if last.change.sequence == change.sequence {
@@ -308,7 +366,7 @@ impl FullStateMachine {
         if last.checked_add(1) != Some(change.sequence) {
             return Ok(Decision::SequenceGap);
         }
-        let grant = grant_key(change.parent, change.generation);
+        let grant = origin.grant_key(change.generation);
         let decision = match change.effect {
             Effect::Grant { .. } if life.closed_by.is_some() => Decision::Closed,
             Effect::Grant {

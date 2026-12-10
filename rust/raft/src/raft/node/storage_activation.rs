@@ -17,7 +17,7 @@ pub struct StorageActivationView {
     epoch: u64,
     term: u64,
     configuration: ConfState,
-    pub(super) member_readers: u8,
+    pub(super) member_readers: u16,
     protocol: RaftMessageProtocol,
 }
 
@@ -67,7 +67,7 @@ impl StorageActivationView {
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
-    pub(super) fn data_learner(&self, zone: &str, id: u64, join_as_learner: Option<bool>) -> bool {
+    pub(crate) fn data_learner(&self, zone: &str, id: u64, join_as_learner: Option<bool>) -> bool {
         self.protocol == RaftMessageProtocol::Legacy
             && !self.configuration.voters.contains(&id)
             && join_as_learner.unwrap_or_else(|| self.configuration.learners.contains(&id))
@@ -149,10 +149,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         } else if !reader.included(self.raw_node.store().membership_reader_baseline()?) {
             self.raw_node.store().prepare_member_reader(reader)?;
             self.required_member_readers
-                .fetch_or(reader as u8, Ordering::Release);
+                .fetch_or(reader as u16, Ordering::Release);
         }
         self.member_reader_mask
-            .fetch_or(reader as u8, Ordering::Release);
+            .fetch_or(reader as u16, Ordering::Release);
         Ok(())
     }
 
@@ -171,6 +171,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             || MemberReader::MountReceipts.included(readers)
             || MemberReader::MountDeclarations.included(readers)
             || MemberReader::MountWithdrawals.included(readers)
+            || MemberReader::PrivateMounts.included(readers)
     }
 
     /// The outbound dialect follows the original durable reader floor.
@@ -328,6 +329,23 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 ));
             }
             return Ok(());
+        }
+        if matches!(
+            submission.command,
+            Command::MountReference(
+                crate::raft::mount_references::Operation::PrivateTransfer { .. }
+            )
+        ) {
+            self.config.membership_policy.require_managed()?;
+            let sm = self
+                .state_machine
+                .try_read()
+                .map_err(|_| RaftError::ProposalRejected("target is applying a change".into()))?;
+            if !MemberReader::PrivateMounts.included(sm.required_member_readers()?) {
+                return Err(RaftError::UnsupportedOperation(
+                    "private mount reader has not been selected",
+                ));
+            }
         }
         if self.config.membership_policy == MembershipPolicy::Managed
             && submission.protocol == StorageProtocol::MountReferences

@@ -64,6 +64,20 @@ pub fn create_node_channel<'a>(
     ))
 }
 
+/// Connect to the signed replica that owns the selected private root.
+#[inline(never)]
+pub fn create_owner_channel<'a>(
+    endpoint: &'a str,
+    config: &'a ClientConfig,
+    expected: std::num::NonZeroU64,
+) -> ConnectFuture<'a> {
+    Box::pin(connect_channel(
+        endpoint,
+        config,
+        Some(ExpectedPeer::Owner(expected)),
+    ))
+}
+
 #[allow(clippy::result_large_err)]
 async fn connect_channel(
     endpoint: &str,

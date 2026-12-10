@@ -655,13 +655,17 @@ async fn prepare_replica_control_reader<S: crate::raft::StateMachine + Send + Sy
 
 fn requested_storage_reader(
     requested: i32,
-    include_files: bool,
+    local_only: bool,
 ) -> std::result::Result<crate::raft::MemberReader, Status> {
     use super::proto::StorageReader;
     crate::raft::MemberReader::ALL
         .into_iter()
         .find(|&reader| {
-            (include_files || reader != crate::raft::MemberReader::Files)
+            (local_only
+                || !matches!(
+                    reader,
+                    crate::raft::MemberReader::Files | crate::raft::MemberReader::PrivateMounts
+                ))
                 && StorageReader::from(reader) as i32 == requested
         })
         .ok_or_else(|| Status::invalid_argument("unknown storage reader"))
@@ -923,7 +927,25 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
     ) -> std::result::Result<Response<super::proto::QueuedMountConfirmation>, Status> {
         let peer = super::node_authority::control_node_id(request.extensions())?;
         let confirmed =
-            mount_transfer::apply_queued_mount(&self.registry, peer, request.into_inner()).await?;
+            mount_transfer::apply_queued_mount(&self.registry, peer, None, request.into_inner())
+                .await?;
+        Ok(Response::new(super::proto::QueuedMountConfirmation {
+            confirmed,
+        }))
+    }
+
+    async fn apply_private_root_mount(
+        &self,
+        request: Request<super::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<super::proto::QueuedMountConfirmation>, Status> {
+        let (_, extensions, work) = request.into_parts();
+        let peer = super::node_authority::current_replica_id(&extensions)?.ok_or_else(|| {
+            Status::permission_denied("private root transfer requires a signed owner")
+        })?;
+        super::node_authority::authorize_data_zone(&extensions, &self.registry, &work.target_zone)?;
+        let confirmed =
+            mount_transfer::apply_queued_mount(&self.registry, peer, Some(&extensions), work)
+                .await?;
         Ok(Response::new(super::proto::QueuedMountConfirmation {
             confirmed,
         }))
@@ -3515,6 +3537,18 @@ impl ZoneTransportService for WitnessServiceImpl {
         request: Request<super::proto::QueuedMountTransfer>,
     ) -> std::result::Result<Response<super::proto::QueuedMountConfirmation>, Status> {
         super::node_authority::require_authenticated_control_node(request.extensions())?;
+        Err(Status::failed_precondition(
+            "mount transfers require a full member",
+        ))
+    }
+
+    async fn apply_private_root_mount(
+        &self,
+        request: Request<super::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<super::proto::QueuedMountConfirmation>, Status> {
+        super::node_authority::current_replica_id(request.extensions())?.ok_or_else(|| {
+            Status::permission_denied("private root transfer requires a signed owner")
+        })?;
         Err(Status::failed_precondition(
             "mount transfers require a full member",
         ))

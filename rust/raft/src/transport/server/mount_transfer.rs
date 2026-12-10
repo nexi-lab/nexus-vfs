@@ -139,6 +139,7 @@ pub(super) async fn parent_queue_matches(
 pub(super) async fn apply_queued_mount(
     registry: &ZoneRaftRegistry,
     peer: u64,
+    private_caller: Option<&tonic::Extensions>,
     work: QueuedMountTransfer,
 ) -> Result<bool, Status> {
     let (target, change) = work.transfer()?;
@@ -149,8 +150,19 @@ pub(super) async fn apply_queued_mount(
             "requester is not a current target member",
         ));
     }
+    if private_caller.is_some()
+        && (work.parent_zone != contracts::ROOT_ZONE_ID
+            || !view.data_learner(&work.target_zone, peer, None))
+    {
+        return Err(Status::permission_denied(
+            "private mount requires the admitted data learner and its root",
+        ));
+    }
     require_target(&group, target).await?;
-    let mut origin = group.mount_peer(peer).await.map_err(unavailable)?;
+    let mut origin = group
+        .mount_origin(peer, private_caller.is_some())
+        .await
+        .map_err(unavailable)?;
     if !origin
         .confirm_queued_mount(work)
         .await
@@ -160,8 +172,25 @@ pub(super) async fn apply_queued_mount(
     }
     // The driver's admission checks this exact configuration and leadership term
     // again after the peer call, in the same dispatch that enqueues the transfer.
+    let transfer = match private_caller {
+        Some(extensions) => {
+            group.qualify_private_mounts().await.map_err(unavailable)?;
+            let current = super::super::node_authority::current_replica_id(extensions)?;
+            let replica = std::num::NonZeroU64::new(peer)
+                .filter(|id| Some(id.get()) == current)
+                .ok_or_else(|| {
+                    Status::permission_denied("private mount owner is no longer current")
+                })?;
+            Operation::PrivateTransfer {
+                replica,
+                target,
+                change,
+            }
+        }
+        None => Operation::Transfer { target, change },
+    };
     group
-        .commit_confirmed_transfer(target, change, view)
+        .commit_confirmed_transfer(transfer, view)
         .await
         .map_err(unavailable)?;
     Ok(true)

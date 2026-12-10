@@ -22,6 +22,7 @@ pub(super) enum StorageFormat {
 
 // Mount-reference decoding and the protected-record dialect are independent.
 const MEMBER_READERS: &[u8] = b"member-readers-v1\0";
+const MEMBER_READERS_WIDE: &[u8] = b"member-readers-v2\0";
 const MOUNT_READER: &[u8] = b"mount-references-v1\0";
 
 const WITHDRAWAL_READER: &[u8] = b"mount-withdrawals-v1\0";
@@ -31,7 +32,7 @@ const PARENT_READER: &[u8] = b"mount-parent-v1\0";
 
 #[derive(Default)]
 struct ReaderDomains<'a> {
-    selected_members: u8,
+    selected_members: u16,
     withdrawals: bool,
     declarations: bool,
     reported: bool,
@@ -45,20 +46,32 @@ impl<'a> ReaderDomains<'a> {
         let Some(bytes) = bytes else {
             return Ok(Self::default());
         };
-        let (selected_members, bytes) = match bytes.strip_prefix(MEMBER_READERS) {
-            Some(tagged) => {
+        let (selected_members, bytes) =
+            if let Some(tagged) = bytes.strip_prefix(MEMBER_READERS_WIDE) {
+                let (mask, rest) = tagged
+                    .split_first_chunk::<2>()
+                    .ok_or_else(|| storage_error("missing membership reader selection"))?;
+                let value = u16::from_be_bytes(*mask);
+                if value <= u8::MAX as u16 {
+                    return Err(storage_error("invalid wide membership reader selection"));
+                }
+                (value, rest)
+            } else if let Some(tagged) = bytes.strip_prefix(MEMBER_READERS) {
                 let (&mask, rest) = tagged
                     .split_first()
                     .ok_or_else(|| storage_error("missing membership reader selection"))?;
-                let known = crate::raft::MemberReader::in_mask(mask)
-                    .fold(0, |bits, reader| bits | reader as u8);
-                if mask == 0 || known != mask {
-                    return Err(storage_error("unknown membership reader selection"));
+                if mask == 0 {
+                    return Err(storage_error("empty membership reader selection"));
                 }
-                (mask, rest)
-            }
-            None => (0, bytes),
-        };
+                (u16::from(mask), rest)
+            } else {
+                (0, bytes)
+            };
+        let known = crate::raft::MemberReader::in_mask(selected_members)
+            .fold(0, |bits, reader| bits | reader as u16);
+        if selected_members != known {
+            return Err(storage_error("unknown membership reader selection"));
+        }
         let withdrawals = bytes.strip_prefix(WITHDRAWAL_READER);
         let bytes = withdrawals.unwrap_or(bytes);
         let declarations = bytes.strip_prefix(DECLARATION_READER);
@@ -89,8 +102,13 @@ impl<'a> ReaderDomains<'a> {
     fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         if self.selected_members != 0 {
-            bytes.extend_from_slice(MEMBER_READERS);
-            bytes.push(self.selected_members);
+            if let Ok(mask) = u8::try_from(self.selected_members) {
+                bytes.extend_from_slice(MEMBER_READERS);
+                bytes.push(mask);
+            } else {
+                bytes.extend_from_slice(MEMBER_READERS_WIDE);
+                bytes.extend_from_slice(&self.selected_members.to_be_bytes());
+            }
         }
         if self.withdrawals {
             bytes.extend_from_slice(WITHDRAWAL_READER);
@@ -240,9 +258,21 @@ fn validate_owned_namespaces(
     replica_active: bool,
     mount_active: bool,
     parent_active: bool,
-    selected_members: u8,
+    selected_members: u16,
     mut contains: impl FnMut(&[u8], Option<&[u8]>) -> Result<bool>,
 ) -> Result<()> {
+    if mount_active && !crate::raft::MemberReader::PrivateMounts.included(selected_members) {
+        for prefix in ["grant/replica/", "cursor/replica/"] {
+            if contains(
+                &control_key(super::mount_references::NAMESPACE, prefix),
+                None,
+            )? {
+                return Err(RaftError::Config(
+                    "private mount rows require selected target readers".into(),
+                ));
+            }
+        }
+    }
     if policy == MembershipPolicy::FixedLocal {
         return Ok(());
     }
@@ -305,7 +335,7 @@ impl FullStateMachine {
     ) -> Result<super::CommandResult> {
         self.update_reader_domains(txn, |domains| {
             let changed = !reader.included(domains.selected_members);
-            domains.selected_members |= reader as u8;
+            domains.selected_members |= reader as u16;
             changed
         })?;
         Ok(super::CommandResult::Success)
@@ -335,13 +365,24 @@ impl FullStateMachine {
         self.require_namespace_reader(txn, |d| &mut d.declarations)
     }
 
+    pub(super) fn member_reader_selected_in(
+        rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+        reader: crate::raft::MemberReader,
+    ) -> Result<bool> {
+        let marker = rows
+            .get(requirement_key().as_slice())
+            .map_err(storage_error)?;
+        let domains = ReaderDomains::decode(marker.as_ref().map(|v| v.value()))?;
+        Ok(reader.included(domains.selected_members))
+    }
+
     pub(super) fn has_selected_member_readers(&self) -> Result<bool> {
         let marker = self.control_state.get(&requirement_key())?;
         Ok(ReaderDomains::decode(marker.as_deref())?.selected_members != 0)
     }
 
     #[cfg(feature = "consensus")]
-    pub(super) fn committed_membership_readers(&self) -> Result<u8> {
+    pub(super) fn committed_membership_readers(&self) -> Result<u16> {
         use crate::raft::MemberReader;
         let marker = self.control_state.get(&requirement_key())?;
         let domains = ReaderDomains::decode(marker.as_deref())?;
@@ -355,7 +396,7 @@ impl FullStateMachine {
             (domains.withdrawals, MemberReader::MountWithdrawals),
         ] {
             if active {
-                required |= reader as u8;
+                required |= reader as u16;
             }
         }
         Ok(required)

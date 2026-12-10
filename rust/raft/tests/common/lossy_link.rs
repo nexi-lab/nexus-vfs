@@ -229,6 +229,17 @@ impl ZoneTransportService for LossyLink {
             .await
     }
 
+    async fn apply_private_root_mount(
+        &self,
+        request: Request<nexus_raft::transport::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<nexus_raft::transport::proto::QueuedMountConfirmation>, Status>
+    {
+        self.target
+            .clone()
+            .apply_private_root_mount(request.into_inner())
+            .await
+    }
+
     async fn step_message(
         &self,
         request: Request<StepMessageRequest>,

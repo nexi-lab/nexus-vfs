@@ -32,7 +32,8 @@ mod tofu;
 
 pub use agent_credential::{AgentCredential, LoadedCredential, CREDENTIAL_MANIFEST};
 pub use channel::{
-    create_channel, create_node_channel, create_peer_channel, ensure_crypto_provider,
+    create_channel, create_node_channel, create_owner_channel, create_peer_channel,
+    ensure_crypto_provider,
 };
 pub use config::{ClientConfig, TlsConfig};
 pub use credential_channel::CredentialChannel;
