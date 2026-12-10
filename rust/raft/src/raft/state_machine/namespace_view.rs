@@ -1,7 +1,7 @@
 //! A single applied image of namespace rows and their physical mount selections.
-use super::{mount_parent::SelectedMount, FullStateMachine, TREE_METADATA};
+use super::{FullStateMachine, TREE_METADATA};
 use crate::raft::{RaftError, Result};
-use crate::zone_manager::{decode_file_metadata, encode_mount_metadata, DT_MOUNT};
+use crate::zone_manager::{decode_file_metadata, DT_MOUNT};
 use redb::{ReadOnlyTable, ReadTransaction, ReadableDatabase, TableDefinition};
 
 fn failed(error: impl std::fmt::Display) -> RaftError {
@@ -64,29 +64,6 @@ impl NamespaceView {
             visit(path, value.value())?;
         }
         Ok(())
-    }
-
-    pub(crate) fn published_slot(
-        &self,
-        zone: &str,
-        path: &str,
-        target: &str,
-        image: &[u8],
-    ) -> Result<Option<SelectedMount>> {
-        if target.is_empty() {
-            return Err(RaftError::InvalidState(format!(
-                "mount '{zone}:{path}' has no target"
-            )));
-        }
-        let selected = FullStateMachine::selected_mount_in(&self.txn, zone, path, Some(target))?;
-        if let Some(slot) = &selected {
-            if image != encode_mount_metadata(path, zone, &slot.target.zone, &slot.target.subtree) {
-                return Err(RaftError::InvalidState(format!(
-                    "mount '{zone}:{path}' differs from its selected routing image"
-                )));
-            }
-        }
-        Ok(selected)
     }
 
     pub(crate) fn needs_copy(&self, path: &str, bytes: &[u8]) -> Result<bool> {
