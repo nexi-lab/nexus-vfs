@@ -2,6 +2,8 @@
 mod common;
 #[path = "init_file_zone/multiple.rs"]
 mod multiple;
+#[path = "init_file_zone/native.rs"]
+mod native;
 #[path = "init_file_zone/publication.rs"]
 mod publication;
 
