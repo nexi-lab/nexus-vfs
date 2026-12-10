@@ -5,6 +5,8 @@
 //! NEXUS_LOCK_TEST_LEARNER_BINARY to the cluster executable for that role.
 //! Cargo's current binary supplies each unspecified role.
 mod common;
+#[path = "../../../raft/tests/common/throttled_link.rs"]
+mod throttled_link;
 
 use std::time::Duration;
 
@@ -28,6 +30,16 @@ struct SharedPair {
 }
 
 async fn shared_pair(fp: u16, advertised_founder: &str) -> SharedPair {
+    let jp = free_port();
+    shared_pair_at(fp, advertised_founder, jp, &format!("127.0.0.1:{jp}")).await
+}
+
+async fn shared_pair_at(
+    fp: u16,
+    advertised_founder: &str,
+    jp: u16,
+    advertised_learner: &str,
+) -> SharedPair {
     let temp = tempfile::tempdir().unwrap();
     let fdata = temp
         .path()
@@ -45,7 +57,6 @@ async fn shared_pair(fp: u16, advertised_founder: &str) -> SharedPair {
         .to_string_lossy()
         .into_owned();
     let jid = temp.path().join("joiner-id").to_string_lossy().into_owned();
-    let jp = free_port();
     let faddr = format!("127.0.0.1:{fp}");
     let jaddr = format!("127.0.0.1:{jp}");
     let fenv = [
@@ -60,7 +71,8 @@ async fn shared_pair(fp: u16, advertised_founder: &str) -> SharedPair {
     let jenv = [
         ("NEXUS_DATA_DIR", jdata.as_str()),
         ("NEXUS_IDENTITY_DIR", jid.as_str()),
-        ("NEXUS_ADVERTISE_ADDR", jaddr.as_str()),
+        ("NEXUS_BIND_ADDR", jaddr.as_str()),
+        ("NEXUS_ADVERTISE_ADDR", advertised_learner),
         ("NEXUS_PEERS", advertised_founder),
         ("NEXUS_NO_TLS", "true"),
         ("RUST_LOG", LOG_FILTER),
@@ -297,21 +309,89 @@ async fn an_unanswered_mailbox_append_remains_unknown_and_is_not_replayed() {
     assert_eq!(learner.stream_write(path, later, "").await.unwrap(), 2);
     wait_for_replication(pair.founder_port, pair.learner_port).await;
     for reader in [leader, learner] {
-        for (offset, expected) in [b"ready".as_slice(), original, later]
-            .into_iter()
-            .enumerate()
-        {
-            let read = reader
-                .stream_read_at(path, offset as u64, "")
-                .await
-                .unwrap();
-            assert!(!read.is_error, "{}", read.error_payload);
-            assert_eq!(read.data, expected);
-            assert_eq!(read.next_offset, offset as u64 + 1);
-        }
-        let end = reader.stream_read_at(path, 3, "").await.unwrap();
-        assert!(!end.is_error, "{}", end.error_payload);
-        assert!(end.eof && end.data.is_empty());
+        assert_transcript(reader, path, &[b"ready", original, later]).await;
     }
     router.abort();
+}
+
+async fn assert_transcript(reader: &mut Vfs, path: &str, frames: &[&[u8]]) {
+    for (offset, expected) in frames.iter().copied().enumerate() {
+        let read = reader
+            .stream_read_at(path, offset as u64, "")
+            .await
+            .unwrap();
+        assert!(!read.is_error, "{}", read.error_payload);
+        assert_eq!(read.data, expected);
+        assert_eq!(read.next_offset, offset as u64 + 1);
+    }
+    let end = reader
+        .stream_read_at(path, frames.len() as u64, "")
+        .await
+        .unwrap();
+    assert!(!end.is_error, "{}", end.error_payload);
+    assert!(end.eof && end.data.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_original_learner_can_append_after_a_two_way_partition() {
+    let founder_port = free_port();
+    let learner_port = free_port();
+    let to_voter =
+        throttled_link::ThrottledLink::start(&format!("127.0.0.1:{founder_port}"), 0).await;
+    let to_learner =
+        throttled_link::ThrottledLink::start(&format!("127.0.0.1:{learner_port}"), 0).await;
+    let mut pair = shared_pair_at(
+        founder_port,
+        &to_voter.address().to_string(),
+        learner_port,
+        &to_learner.address().to_string(),
+    )
+    .await;
+    let (voter, learner) = (&mut pair.founder, &mut pair.learner);
+    let path = "/conversations/transcript";
+    learner.create_stream(path, "").await.unwrap();
+    assert_eq!(learner.stream_write(path, b"before", "").await.unwrap(), 0);
+    wait_for_replication(founder_port, learner_port).await;
+    assert!(to_voter.connections() > 0 && to_learner.connections() > 0);
+
+    to_voter.set_down(true);
+    to_learner.set_down(true);
+    assert_eq!(voter.stream_write(path, b"partition", "").await.unwrap(), 1);
+    let lost = tokio::time::timeout(
+        BUDGET,
+        learner.try_lock("/agents/partition/receiver", "", 60_000),
+    )
+    .await
+    .expect("the isolated learner must return an outcome");
+    assert!(lost.is_err(), "isolated learner lock: {lost:?}");
+    let mut authority = ZoneRuntime::dial_ready(founder_port, BUDGET).await;
+    let mut replica = ZoneRuntime::dial_ready(learner_port, BUDGET).await;
+    let committed = authority
+        .zone_status("sharedzone", "")
+        .await
+        .unwrap()
+        .cluster
+        .unwrap()
+        .commit_index;
+    let applied = replica
+        .zone_status("sharedzone", "")
+        .await
+        .unwrap()
+        .cluster
+        .unwrap()
+        .applied_index;
+    assert!(
+        applied < committed,
+        "learner applied {applied}, voter committed {committed}"
+    );
+
+    to_voter.set_down(false);
+    to_learner.set_down(false);
+    wait_for_replication(founder_port, learner_port).await;
+    // The first fresh append uses the same learner process and client as before the partition.
+    assert_eq!(learner.stream_write(path, b"after", "").await.unwrap(), 2);
+    wait_for_replication(founder_port, learner_port).await;
+    for endpoint in [voter, learner] {
+        assert_transcript(endpoint, path, &[b"before", b"partition", b"after"]).await;
+    }
 }
