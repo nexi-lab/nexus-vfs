@@ -1312,14 +1312,17 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     where
         F: FnOnce(&S) -> R,
     {
+        self.applied_read_barrier().await?;
+        let sm = self.state_machine.read().await;
+        Ok(f(&*sm))
+    }
+
+    async fn applied_read_barrier(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx
             .try_send(RaftMsg::ReadIndex { tx })
             .map_err(channel_try_send_err)?;
-        // Driver resolves the oneshot as soon as the read is safe.
-        rx.await.map_err(|_| RaftError::ChannelClosed)??;
-        let sm = self.state_machine.read().await;
-        Ok(f(&*sm))
+        rx.await.map_err(|_| RaftError::ChannelClosed)?
     }
 
     /// The leader's commit index, confirmed through ReadIndex — the first
