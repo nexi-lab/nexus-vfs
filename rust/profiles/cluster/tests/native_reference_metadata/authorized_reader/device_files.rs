@@ -41,6 +41,14 @@ fn code(row: &BatchReadItemResponse) -> i64 {
         .unwrap()
 }
 
+pub(crate) async fn assert_device_bytes(client: &mut Vfs, id: u64, path: &str, expected: &[u8]) {
+    let rows = from_device(client, id, vec![item(path, 0, None)])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(bytes(&rows[0]), expected);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires two enrolled members and a signed native connector"]
 async fn reads_select_a_device_through_either_agent_endpoint() {
@@ -58,10 +66,7 @@ async fn reads_select_a_device_through_either_agent_endpoint() {
     for disk in &mut disks {
         wait_for_report(&mut disk.client).await;
         for (id, expected) in ids.into_iter().zip(contents) {
-            let whole = from_device(&mut disk.client, id, vec![item(REPORT, 0, None)])
-                .await
-                .unwrap();
-            assert_eq!(bytes(&whole[0]), expected);
+            assert_device_bytes(&mut disk.client, id, REPORT, expected).await;
             let rows = from_device(
                 &mut disk.client,
                 id,

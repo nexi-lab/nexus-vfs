@@ -118,7 +118,7 @@ const REPORT: &str = "/agents/files/report";
 mod shared_file_stat;
 
 #[path = "authorized_reader/device_files.rs"]
-mod device_files;
+pub(super) mod device_files;
 
 #[path = "authorized_reader/selected_file.rs"]
 mod selected_file;
@@ -329,7 +329,7 @@ pub(super) async fn enroll_reader_with_bundle(
     )
 }
 
-async fn wait_for_reader_grants(client: &mut Vfs, paths: &[&str]) {
+pub(super) async fn wait_for_reader_grants(client: &mut Vfs, paths: &[&str]) {
     let until = Instant::now() + BUDGET;
     for path in paths {
         loop {
@@ -613,7 +613,7 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
     }
 }
 
-fn assert_name_conflict(payload: &[u8]) {
+pub(super) fn assert_name_conflict(payload: &[u8]) {
     let error: serde_json::Value = serde_json::from_slice(payload).unwrap();
     assert_eq!(error["code"], contracts::RpcErrorCode::Conflict as i32);
 }
