@@ -107,7 +107,7 @@ pub(super) struct EnrolledDisk {
     daemon: Daemon,
     pub(super) host: DiskHost,
     pub(super) client: Vfs,
-    member: NonZeroU64,
+    pub(super) member: NonZeroU64,
     agent_der: Vec<u8>,
 }
 
@@ -116,6 +116,9 @@ const REPORT: &str = "/agents/files/report";
 
 #[path = "authorized_reader/shared_file_stat.rs"]
 mod shared_file_stat;
+
+#[path = "authorized_reader/device_files.rs"]
+pub(super) mod device_files;
 
 #[path = "authorized_reader/selected_file.rs"]
 mod selected_file;
@@ -192,9 +195,11 @@ impl DiskHost {
     }
 
     pub(super) fn reader_credential(&self) -> lib::transport_primitives::LoadedCredential {
-        self.with_identity(|env| {
-            common::agent_credential(&common::mint_agent_cert(env, "native-reader"))
-        })
+        common::agent_credential(&self.reader_bundle())
+    }
+
+    fn reader_bundle(&self) -> std::path::PathBuf {
+        self.with_identity(|env| common::mint_agent_cert(env, "native-reader"))
     }
 
     pub(super) async fn grant_reader(&self, http: &str, grants: &[&str]) {
@@ -253,6 +258,13 @@ pub(super) async fn assert_read_denied(client: &mut Vfs, path: &str) {
 
 /// Both endpoints authenticate the same agent. Grants are applied through the founder.
 pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [EnrolledDisk; 2] {
+    enroll_reader_with_bundle(qualify_sources, grants).await.0
+}
+
+pub(super) async fn enroll_reader_with_bundle(
+    qualify_sources: bool,
+    grants: &[&str],
+) -> ([EnrolledDisk; 2], std::path::PathBuf) {
     let first = DiskHost::new();
     let second = DiskHost::new();
     let http = format!("127.0.0.1:{}", common::free_port());
@@ -260,7 +272,8 @@ pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [En
     let peer = second
         .join_founder(&first.address().to_string(), &token, qualify_sources)
         .await;
-    let grant = first.reader_credential();
+    let bundle = first.reader_bundle();
+    let grant = common::agent_credential(&bundle);
     let [left_id, right_id] = [&first, &second].map(|host| {
         let cert = std::fs::read(host.root.path().join("data/tls/node.pem")).unwrap();
         NonZeroU64::new(local_node_identity(&cert, &grant.ca_pem).unwrap().node_id).unwrap()
@@ -291,22 +304,57 @@ pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [En
         assert_read_denied(client, REPORT).await;
     }
     first.grant_reader(&http, grants).await;
-    [
-        EnrolledDisk {
-            daemon: origin,
-            host: first,
-            client: a,
-            member: left_id,
-            agent_der: agent_der.clone(),
-        },
-        EnrolledDisk {
-            daemon: peer,
-            host: second,
-            client: b,
-            member: right_id,
-            agent_der,
-        },
-    ]
+    tokio::join!(
+        wait_for_reader_grants(&mut a, grants),
+        wait_for_reader_grants(&mut b, grants)
+    );
+    (
+        [
+            EnrolledDisk {
+                daemon: origin,
+                host: first,
+                client: a,
+                member: left_id,
+                agent_der: agent_der.clone(),
+            },
+            EnrolledDisk {
+                daemon: peer,
+                host: second,
+                client: b,
+                member: right_id,
+                agent_der,
+            },
+        ],
+        bundle,
+    )
+}
+
+pub(super) async fn wait_for_reader_grants(client: &mut Vfs, paths: &[&str]) {
+    let until = Instant::now() + BUDGET;
+    for path in paths {
+        loop {
+            let stat = client.stat(path, "").await.unwrap();
+            if !stat.is_error {
+                break;
+            }
+            let error: serde_json::Value = serde_json::from_slice(&stat.error_payload).unwrap();
+            let code = error["code"].as_i64().unwrap();
+            if code == contracts::RpcErrorCode::Conflict as i64 {
+                // Two fixture disks may already export a file under this granted path.
+                break;
+            }
+            assert_eq!(
+                code,
+                contracts::RpcErrorCode::PermissionError as i64,
+                "{path}: {error}"
+            );
+            assert!(
+                Instant::now() < until,
+                "reader grant did not reach this endpoint for {path}: {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 pub(super) fn verify_registrations(
@@ -565,12 +613,12 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
     }
 }
 
-fn assert_name_conflict(payload: &[u8]) {
+pub(super) fn assert_name_conflict(payload: &[u8]) {
     let error: serde_json::Value = serde_json::from_slice(payload).unwrap();
     assert_eq!(error["code"], contracts::RpcErrorCode::Conflict as i32);
 }
 
-async fn wait_for_report(client: &mut Vfs) {
+pub(super) async fn wait_for_report(client: &mut Vfs) {
     let until = Instant::now() + BUDGET;
     loop {
         let listing = client.readdir_names(DIRECTORY, "").await;

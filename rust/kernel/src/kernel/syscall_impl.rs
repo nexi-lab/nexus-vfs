@@ -204,14 +204,22 @@ fn slice_read_result(
 mod shared_read;
 pub use shared_read::PreparedRead;
 
-type SelectNative<'a, T> = &'a dyn Fn(&str, String, crate::abc::meta_store::NativeReadSources) -> T;
+type SelectNative<'a, T> =
+    &'a dyn Fn(&str, String, crate::abc::meta_store::NativeReadSources) -> Result<T, KernelError>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReadMode {
+    Single,
+    Batch,
+    Device(std::num::NonZeroU64),
+}
 
 #[derive(Clone, Copy)]
 struct ReadCursor {
     hops: u8,
     timeout_ms: u64,
     range: contracts::FileRange,
-    batch: bool,
+    mode: ReadMode,
 }
 
 impl ReadCursor {
@@ -221,6 +229,12 @@ impl ReadCursor {
         })?;
         Ok(Self { hops, ..self })
     }
+}
+
+fn device_path_error(path: &str) -> KernelError {
+    KernelError::InvalidPath(format!(
+        "{path} does not resolve to a registered native file"
+    ))
 }
 
 fn finish_read_range(
@@ -251,7 +265,7 @@ impl Kernel {
             let req = &reqs[0];
             return vec![self.read_one(&req.path, ctx, req.timeout_ms, req.range())];
         }
-        self.sys_read_batch_impl(reqs, ctx, None)
+        self.sys_read_batch_impl(reqs, ctx, None, ReadMode::Batch)
     }
 
     pub(super) fn read_one(
@@ -268,7 +282,7 @@ impl Kernel {
                 hops: 1,
                 timeout_ms,
                 range,
-                batch: false,
+                mode: ReadMode::Single,
             },
             None,
         )
@@ -293,7 +307,7 @@ impl Kernel {
                     offset,
                     length: None,
                 },
-                batch: false,
+                mode: ReadMode::Single,
             },
             None,
         )
@@ -372,7 +386,7 @@ impl Kernel {
                 hops: 1,
                 timeout_ms: 5000,
                 range: contracts::FileRange::WHOLE,
-                batch: true,
+                mode: ReadMode::Batch,
             },
             mount,
             None,
@@ -452,7 +466,7 @@ impl Kernel {
                             Permission::Read,
                             ctx,
                         )?;
-                        return Ok(select(path, route.zone_id.clone(), sources));
+                        return select(path, route.zone_id.clone(), sources);
                     }
                     SharedStatLookup::Namespace(StatLookup::Entry(row)) => entry = Some(*row),
                     SharedStatLookup::Namespace(StatLookup::Directory) => {
@@ -472,7 +486,10 @@ impl Kernel {
         {
             return self.read_path(target, ctx, cursor.follow(path)?, native);
         }
-        if cursor.batch
+        if matches!(cursor.mode, ReadMode::Device(_)) {
+            return Err(device_path_error(path));
+        }
+        if cursor.mode == ReadMode::Batch
             && entry
                 .as_ref()
                 .is_some_and(|row| matches!(row.entry_type, DT_PIPE | DT_STREAM))
@@ -3474,6 +3491,7 @@ impl Kernel {
         reqs: &[crate::kernel::ReadRequest],
         ctx: &OperationContext,
         native: Option<SelectNative<'_, T>>,
+        mode: ReadMode,
     ) -> Vec<Result<T, KernelError>> {
         let n = reqs.len();
         let mut results: Vec<Option<Result<T, KernelError>>> = (0..n).map(|_| None).collect();
@@ -3531,6 +3549,14 @@ impl Kernel {
                     continue;
                 }
             };
+            if matches!(mode, ReadMode::Device(_))
+                && entry
+                    .as_ref()
+                    .is_some_and(|row| row.entry_type != crate::meta_store::DT_LINK)
+            {
+                results[i] = Some(Err(device_path_error(&req.path)));
+                continue;
+            }
             if entry
                 .as_ref()
                 .is_some_and(|m| matches!(m.entry_type, DT_PIPE | DT_STREAM))
@@ -3562,7 +3588,22 @@ impl Kernel {
         }
 
         if let Some(select) = native {
-            self.prepare_registered_batch_misses(reqs, ctx, &mut resolved, &mut results, select);
+            self.prepare_registered_batch_misses(
+                reqs,
+                ctx,
+                &mut resolved,
+                &mut results,
+                select,
+                mode,
+            );
+        }
+
+        if matches!(mode, ReadMode::Device(_)) {
+            return results
+                .into_iter()
+                .zip(reqs)
+                .map(|(item, req)| item.unwrap_or_else(|| Err(device_path_error(&req.path))))
+                .collect();
         }
 
         // Aggregate-bytes cap from kernel config.
