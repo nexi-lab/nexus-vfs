@@ -1,7 +1,7 @@
 //! Physical attachments owned by the applied mount declaration and its local host.
 use super::{
     canonicalize_mount_path, zone_relative_path, BackendRole, MountDeclarations, MountEntry,
-    MountNamespace, RouteResult, VFSRouter, ZoneImage,
+    MountNamespace, MountedStorage, RouteResult, VFSRouter, ZoneImage,
 };
 use crate::meta_store::MetaStoreError;
 use contracts::mount::MountDecl;
@@ -267,16 +267,19 @@ impl DriverSite {
                 }
             }
         }
-        let metadata = match binding.as_ref().and_then(|entry| entry.metastore.clone()) {
-            Some(store) => store,
-            None => self.image.storage(&self.surface, &self.key)?.metadata,
+        let storage = match binding.as_ref().and_then(|entry| entry.metastore.clone()) {
+            Some(metadata) => MountedStorage {
+                metadata,
+                publisher: None,
+            },
+            None => self.image.storage(&self.surface, &self.key)?,
         };
         Ok(RouteResult {
             observer: binding
                 .as_ref()
                 .map(|entry| entry.observer.clone())
                 .unwrap_or_default(),
-            file_publication: None,
+            file_publication: storage.publisher,
             driver_zone_path: Some(format!(
                 "/{}",
                 zone_relative_path(path, &self.surface, Some(&self.key))
@@ -287,7 +290,7 @@ impl DriverSite {
             zone_id: self.zone.clone(),
             is_external: binding.as_ref().is_some_and(|entry| entry.is_external),
             is_cas: binding.as_ref().is_some_and(|entry| entry.is_cas),
-            metastore: Some(metadata),
+            metastore: Some(storage.metadata),
             backend: binding.as_ref().and_then(|entry| entry.backend.clone()),
             target_zone_id: binding.is_none().then(|| self.zone.clone()),
         })
