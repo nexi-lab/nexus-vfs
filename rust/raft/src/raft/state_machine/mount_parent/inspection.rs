@@ -39,8 +39,8 @@ fn id(bytes: [u8; 16]) -> String {
     Uuid::from_bytes(bytes).to_string()
 }
 
-/// Observe this replica's applied namespace. The local commit and last log
-/// indices describe its own log and can lag another replica.
+/// Observe the namespace at this replica's durable commit. Another replica
+/// can have a later commit.
 pub fn inspect_published_mounts(replica: &ZonePersistence) -> Result<PublishedMounts> {
     let zone = replica
         .zone_path()
@@ -58,6 +58,12 @@ pub fn inspect_published_mounts(replica: &ZonePersistence) -> Result<PublishedMo
             return Err(RaftError::Storage(format!(
                 "inconsistent indices for '{zone}': applied {applied}, commit {commit}, last log {}",
                 disk.last_index
+            )));
+        }
+        if applied < commit {
+            return Err(RaftError::InvalidState(format!(
+                "'{zone}' has committed entries awaiting application (applied {applied}, local commit {commit}). \
+                 Recover this replica through normal startup and retry the inspection after shutdown"
             )));
         }
         let rows = view
@@ -118,22 +124,27 @@ mod tests {
     use raft::eraftpb::{Entry, HardState};
 
     #[test]
-    fn inventory_exposes_local_lag_and_refuses_bad_indices_and_rows() {
+    fn inventory_uses_the_local_commit_and_refuses_bad_indices_and_rows() {
         let home = tempfile::tempdir().unwrap();
         let mut group = ZonePersistence::create(home.path(), "parent").unwrap();
         group.commit();
         let log = RaftStorage::open(group.raft_path()).unwrap();
-        let entries: Vec<_> = (1..=3)
+        let pending = Command::SetMetadata {
+            key: "/pending".into(),
+            value: crate::zone_manager::encode_mount_metadata("/pending", "parent", "other", "/"),
+        };
+        let mut entries: Vec<_> = (1..=3)
             .map(|index| Entry {
                 index,
                 term: 1,
                 ..Default::default()
             })
             .collect();
+        entries[2].data = Command::frame_log_data(3, &bincode::serialize(&pending).unwrap()).into();
         log.append(&entries).unwrap();
         log.set_hard_state(&HardState {
             term: 1,
-            commit: 2,
+            commit: 1,
             ..Default::default()
         })
         .unwrap();
@@ -163,13 +174,26 @@ mod tests {
                 observed.local_commit_index,
                 observed.local_last_log_index
             ),
-            (1, 2, 3)
+            (1, 1, 3)
         );
         assert_eq!(observed.published_mounts.len(), 1);
         assert_eq!(observed.published_mounts[0].target_subtree, "/editions");
         assert_eq!(
             observed.published_mounts[0].metadata_blake3,
             blake3::hash(&image).to_hex().as_str()
+        );
+        let log = RaftStorage::open(group.raft_path()).unwrap();
+        log.set_hard_state(&HardState {
+            term: 1,
+            commit: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        drop(log);
+        let err = inspect_published_mounts(&group).err().unwrap();
+        assert!(
+            err.to_string().contains("applied 1, local commit 2"),
+            "{err}"
         );
         apply(2, "/broken", vec![0xff]);
         let err = inspect_published_mounts(&group).err().unwrap();
