@@ -1,5 +1,5 @@
 use super::*;
-use kernel::kernel::vfs_proto::{BatchReadItemResponse, ReadFromDeviceRequest};
+use kernel::kernel::vfs_proto::{BatchReadItemResponse, ReadFromDeviceRequest, SetattrRequest};
 
 fn item(path: &str, offset: u64, length: Option<u64>) -> BatchReadItemRequest {
     BatchReadItemRequest {
@@ -47,7 +47,8 @@ async fn reads_select_a_device_through_either_agent_endpoint() {
     const ALIAS: &str = "/shared/agents/files/report";
     const PRIVATE: &str = "/agents/files/private";
     const AUTHORED: &str = "/agents/files/authored";
-    let mut disks = enroll_reader(true, &[DIRECTORY, REPORT, ALIAS, AUTHORED]).await;
+    const PIPE: &str = "/agents/files/queue";
+    let mut disks = enroll_reader(true, &[DIRECTORY, REPORT, ALIAS, AUTHORED, PIPE]).await;
     let ids = disks.each_ref().map(|d| d.member.get());
     let contents = [b"red".as_slice(), b"blue"];
     for (disk, data) in disks.iter().zip(contents) {
@@ -145,17 +146,42 @@ async fn reads_select_a_device_through_either_agent_endpoint() {
         .await
         .unwrap();
     writer.write_file(AUTHORED, b"authored", "").await.unwrap();
+    let created = writer
+        .rpc()
+        .setattr(SetattrRequest {
+            path: PIPE.into(),
+            entry_type: i32::from(kernel::meta_store::DT_PIPE),
+            capacity: 65_536,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!created.is_error, "{created:?}");
+    writer.write_file(PIPE, b"queued", "").await.unwrap();
     std::fs::write(disks[1].host.disk.join("authored"), b"shadow").unwrap();
     for disk in &mut disks {
         let rows = from_device(
             &mut disk.client,
             ids[1],
-            vec![item(AUTHORED, 0, None), item(AUTHORED, 0, Some(0))],
+            vec![
+                item(AUTHORED, 0, None),
+                item(AUTHORED, 0, Some(0)),
+                item(PIPE, 0, None),
+            ],
         )
         .await
         .unwrap();
         for row in rows {
             assert_eq!(code(&row), contracts::RpcErrorCode::InvalidPath as i64);
         }
+        let point = from_device(&mut disk.client, ids[1], vec![item(PIPE, 0, None)])
+            .await
+            .unwrap();
+        assert_eq!(code(&point[0]), contracts::RpcErrorCode::InvalidPath as i64);
     }
+    assert_eq!(
+        disks[0].client.read_file(PIPE, "").await.unwrap(),
+        b"queued"
+    );
 }
