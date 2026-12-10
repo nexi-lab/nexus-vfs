@@ -95,7 +95,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if !self.is_leader() || self.config.is_witness {
             return Err(RaftError::NotLeader { leader_hint: None });
         }
-        if self.raw_node.raft.pending_conf_index > self.raw_node.raft.raft_log.applied {
+        if self.raw_node.raft.has_pending_conf() {
             return Err(RaftError::Config(
                 "storage activation waits for the pending configuration".into(),
             ));
