@@ -25,10 +25,10 @@ use super::{
 };
 
 fn read_metadata(
-    route: &crate::vfs_router::RouteResult,
+    store: Option<&dyn crate::meta_store::MetaStore>,
     path: &str,
 ) -> Result<Option<FileMetadata>, KernelError> {
-    let Some(store) = route.metastore.as_ref() else {
+    let Some(store) = store else {
         return Ok(None);
     };
     store
@@ -401,7 +401,7 @@ impl Kernel {
         // `ZoneMetaStore.cache`), so this is the same hot-path cost as
         // the legacy `dcache.get_entry` lookup — relocated inside
         // `MetaStore::get` instead of a kernel-global side cache.
-        let entry: FileMetadata = match read_metadata(route, path)? {
+        let entry: FileMetadata = match read_metadata(route.metastore.as_deref(), path)? {
             Some(meta) => meta,
             None => {
                 // A CAS file's content address comes from its metadata. The
@@ -418,33 +418,13 @@ impl Kernel {
                         .map(|b| b.read_content(&route.backend_path, ctx)),
                 )? {
                     let size = data.len() as u64;
-                    // Lazy metadata materialization — single duality gate
-                    // inside the helper.  For a local-user ctx
-                    // (`propagates_cross_node = false`) this is a near-
-                    // zero-cost early return.  For a peer-served ctx (set
-                    // at the BlobFetcher entry) this proposes metadata
-                    // so the next cross-node read takes the fast
-                    // `try_remote_fetch` path with `last_writer_address`
-                    // pointing here.
-                    // Stamp `content_id = Some(backend_path)` so subsequent
-                    // metastore-hit reads (writer's own read, or peer-served
-                    // `try_remote_fetch` reads that route to this node)
-                    // successfully round-trip through `backend.read_content`
-                    // instead of dead-ending in the `content_id_opt.is_none()`
-                    // → try_remote_fetch → self → FileNotFound loop.  This is
-                    // the same content_id semantics `sys_read`'s
-                    // metastore-miss branch already uses at line ~231
-                    // (`b.read_content(&route.backend_path, ctx)`); stamping
-                    // it into metastore makes the warm path (metastore hit →
-                    // backend read via content_id) SSOT-symmetric with the
-                    // cold path (metastore miss → backend read via
-                    // backend_path).
+                    // Publish the object that served this read to subsequent readers.
                     if ctx.propagates_cross_node() {
                         Self::with_captured_metastore_route(route, |store| {
-                            self.observe_backend_content_in_store(
+                            self.observe_backend_content(
                                 path,
                                 size,
-                                Some(route.backend_path.clone()),
+                                route.backend_path.clone(),
                                 &route.zone_id,
                                 ctx,
                                 store,
@@ -557,10 +537,16 @@ impl Kernel {
             }
         }
 
-        // FDT fast path: pread from pre-opened fd (PAS backends).
-        // Skips VFS lock + backend I/O entirely (same as DT_PIPE pattern).
+        // A metadata-only discovery has no locally addressable object.
+        let content_id_opt = entry.content_id.as_deref().filter(|id| !id.is_empty());
+        // The same virtual path can select a different disk after a mount change.
         if entry.entry_type == DT_REG {
-            if let Some(data) = self.fdt.pread(path) {
+            if let Some(data) = self.fdt.pread(path, || {
+                route
+                    .backend
+                    .as_ref()?
+                    .resolve_physical_path(content_id_opt?)
+            }) {
                 return Ok(SysReadResult {
                     data: Some(data),
                     post_hook_needed: self.read_hook_count.load(Ordering::Relaxed) > 0,
@@ -571,22 +557,6 @@ impl Kernel {
                 });
             }
         }
-
-        // Content identifier: CAS backends use content_id (hash).
-        // Path-addressed backends derive their physical path from `path
-        // - mount_prefix` inside the backend itself; the kernel always
-        // passes the content_id.
-        //
-        // Lazy-observe (#46) entries materialised by a peer's
-        // `BlobFetcher::read` carry an empty content_id by design —
-        // metadata records that some node served bytes for `path` once,
-        // not where those bytes live in any local backend.  Skipping the
-        // local-backend probe in that case is correct: the local backend
-        // necessarily has nothing addressable under "" anyway.
-        // On a local miss, `try_remote_fetch` sends the owning zone's backing
-        // path to last_writer_address. The peer resolves its content identifier
-        // from that zone's own metadata.
-        let content_id_opt = entry.content_id.as_deref().filter(|s| !s.is_empty());
 
         // 4. VFS lock (blocking acquire — wrapper releases GIL before calling this)
         let lock_handle =
@@ -852,11 +822,8 @@ impl Kernel {
         //    entries normally only land in dcache via the IPC registry
         //    setattr path) but is harmless on the rare cross-call cold
         //    path.
-        let entry = self
-            .with_metastore_route(&route, |store| store.get(path))
-            .transpose()
-            .map_err(|error| KernelError::from_metastore(&error, error.to_string()))?
-            .flatten();
+        let route = self.capture_metastore_route(route);
+        let entry = read_metadata(route.metastore.as_deref(), path)?;
 
         // 3a. DT_LINK transparent follow
         // (KERNEL-ARCHITECTURE.html "DT_LINK — Path-Internal Symlink").
@@ -1049,13 +1016,6 @@ impl Kernel {
         result
     }
 
-    fn commit_old_metadata(&self, input: &WriteCommitInput<'_>) -> Option<FileMetadata> {
-        {
-            self.with_metastore_route(input.route, |ms| ms.get(input.path).ok().flatten())
-                .flatten()
-        }
-    }
-
     pub(super) fn replacement_file_metadata(
         &self,
         path: &str,
@@ -1167,6 +1127,7 @@ impl Kernel {
         //    content_id is ignored, but for offset>0 we need the OLD
         //    content hash so CASEngine::write_partial can splice against
         //    it. Look up old entry (dcache → metastore fallback).
+        let store = input.route.metastore.as_deref();
         let effective_content_id = if input.offset == 0 {
             input.route.backend_path.clone()
         } else {
@@ -1174,7 +1135,7 @@ impl Kernel {
             // PathLocalBackend ignores content_id when offset>0 (uses the
             // on-disk file instead), so this value is only consulted by
             // CasLocalBackend.
-            let old_entry = self.commit_old_metadata(&input);
+            let old_entry = read_metadata(store, input.path)?;
             match old_entry {
                 Some(e) => e.content_id.unwrap_or_default(),
                 None => {
@@ -1219,13 +1180,15 @@ impl Kernel {
         };
         let write_result = match resolved_backend {
             Some(backend) => {
+                let store =
+                    store.ok_or_else(|| KernelError::IOError("no metastore wired".into()))?;
                 match backend.write_content(
                     input.content,
                     &effective_content_id,
                     input.ctx,
                     input.offset,
                 ) {
-                    Ok(wr) => Some(wr),
+                    Ok(wr) => Some((store, wr)),
                     Err(storage_err) => {
                         // Storage/backend-level failure (connector wrapper raised a
                         // BackendError, disk full, permission denied, etc.). Surface
@@ -1245,23 +1208,13 @@ impl Kernel {
 
         // 6. After write -> build metadata + metastore.put + dcache update
         let result = match write_result {
-            Some(wr) => {
-                // FDT: register pre-opened fd for PAS backends (fast-path reads).
-                if let Some(phys) = input
-                    .route
-                    .backend
-                    .as_ref()
-                    .and_then(|b| b.resolve_physical_path(&wr.content_id))
-                {
-                    let _ = self.fdt.register(input.path, &phys);
-                }
-
+            Some((store, wr)) => {
                 // Snapshot old state for OBSERVE event payload + Python
                 // post-hook dispatch (is_new, old_content_id, old_size, etc.).
                 // DCache → metastore fallback ensures accuracy even on cold
                 // dcache (matches the authority that Python metadata.get()
                 // had before this crossing elimination).
-                let old_entry = self.commit_old_metadata(&input);
+                let old_entry = read_metadata(Some(store), input.path)?;
                 let meta = self.replacement_file_metadata(
                     input.path,
                     &input.route.zone_id,
@@ -1272,19 +1225,20 @@ impl Kernel {
                 // Atomic commit — metastore (raft) write. Hot path: bypass
                 // the routing wrapper and dispatch through the trait via
                 // route.metastore (already resolved above).
-                let put_res = self
-                    .with_metastore_route(input.route, |ms| ms.put(input.path, meta))
-                    .ok_or_else(|| KernelError::IOError("no metastore wired".into()))
-                    .and_then(|r| {
-                        r.map_err(|e| {
-                            KernelError::from_metastore(
-                                &e,
-                                format!("metastore_put({}): {e}", input.path),
-                            )
-                        })
-                    });
-                put_res?;
+                store.put(input.path, meta).map_err(|error| {
+                    KernelError::from_metastore(
+                        &error,
+                        format!("metastore_put({}): {error}", input.path),
+                    )
+                })?;
 
+                if let Some(physical_path) = result
+                    .content_id
+                    .as_deref()
+                    .and_then(|id| input.route.backend.as_ref()?.resolve_physical_path(id))
+                {
+                    let _ = self.fdt.register(input.path, &physical_path);
+                }
                 self.notify_file_write(input.path, input.ctx, &result);
                 Ok(result)
             }
@@ -1397,6 +1351,9 @@ impl Kernel {
         ctx: &OperationContext,
         recursive: bool,
     ) -> Result<SysUnlinkResult, KernelError> {
+        use crate::abc::meta_store::StatLookup;
+        use crate::abc::object_store::StorageError;
+
         let miss = |et: u8| {
             Ok(SysUnlinkResult {
                 hit: false,
@@ -1427,7 +1384,7 @@ impl Kernel {
 
         // 2. Route (check write access)
         let route = match self.vfs_router.route(path, &ctx.zone_id) {
-            Some(r) => r,
+            Some(r) => self.capture_metastore_route(r),
             None => return miss(0),
         };
 
@@ -1459,11 +1416,20 @@ impl Kernel {
                 owner_id: None,
             }
         } else {
-            // 3. Get metadata via the routed metastore (per-mount first,
-            //    global fallback — internal cache fast path).
-            let meta: Option<FileMetadata> = self
-                .with_metastore_route(&route, |ms| ms.get(path).ok().flatten())
-                .flatten();
+            // A local miss can precede application of the authority's file row.
+            let store = route.metastore.as_deref();
+            let meta = match (store, read_metadata(store, path)?) {
+                (Some(store), None) => match super::stat::resolve_miss(store, path)? {
+                    StatLookup::Entry(entry) => Some(*entry),
+                    StatLookup::Directory => Some(FileMetadata {
+                        path: path.to_string(),
+                        entry_type: DT_DIR,
+                        ..Default::default()
+                    }),
+                    StatLookup::Missing => None,
+                },
+                (_, entry) => entry,
+            };
 
             match meta {
                 Some(e) => e,
@@ -1536,7 +1502,21 @@ impl Kernel {
                         // `rmdir` is the tool: it tolerates a missing row, and it is
                         // where the non-empty refusal lives, so `recursive` keeps meaning
                         // what it means everywhere else.
-                        if matches!(backend.stat(&route.backend_path), Ok(s) if s.is_dir) {
+                        let is_dir = match backend.stat(&route.backend_path) {
+                            Ok(stat) => stat.is_dir,
+                            Err(StorageError::NotFound(_) | StorageError::NotSupported(_)) => false,
+                            Err(StorageError::IOError(error))
+                                if error.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                false
+                            }
+                            Err(error) => {
+                                return Err(KernelError::BackendError(format!(
+                                    "stat before unlink({path}): {error:?}"
+                                )))
+                            }
+                        };
+                        if is_dir {
                             let removed = self.rmdir(path, ctx, recursive)?;
                             return Ok(SysUnlinkResult {
                                 hit: removed.hit,
@@ -1561,22 +1541,13 @@ impl Kernel {
                                     size: 0,
                                 });
                             }
-                            Err(crate::abc::object_store::StorageError::NotFound(_)) => {
-                                // backend agrees the file isn't there
-                                // — genuine miss, fall through.
-                            }
-                            Err(crate::abc::object_store::StorageError::NotSupported(_)) => {
-                                // backend doesn't support delete_file
-                                // (CAS / remote / api connectors) —
-                                // legacy miss behaviour.
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    path = %path,
-                                    error = ?e,
-                                    "sys_unlink: backend.delete_file failed on metastore-miss \
-                                     fall-through; surfacing as miss",
-                                );
+                            Err(StorageError::NotFound(_) | StorageError::NotSupported(_)) => {}
+                            Err(StorageError::IOError(error))
+                                if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                return Err(KernelError::BackendError(format!(
+                                    "unlink({path}): {error:?}"
+                                )))
                             }
                         }
                     }
@@ -1704,7 +1675,9 @@ impl Kernel {
             self.lock_manager
                 .blocking_acquire(path, LockMode::Write, self.vfs_lock_timeout_ms());
         if lock_handle == 0 {
-            return miss(entry.entry_type);
+            return Err(KernelError::WouldBlock(format!(
+                "timed out acquiring write lock for {path}"
+            )));
         }
 
         // 6. Atomic metastore delete + dcache evict (metadata-first ordering).
@@ -1714,17 +1687,20 @@ impl Kernel {
         // from a failed backend delete are collected by a background GC sweep.
         // The inverse ordering (backend-first) risks deleting bytes while leaving
         // live metadata if the metastore call fails — unrecoverable data loss.
-        let del_res = self
-            .with_metastore_route(&route, |ms| ms.delete(path))
+        let del_res = Self::with_captured_metastore_route(&route, |ms| ms.delete(path))
             .ok_or_else(|| KernelError::IOError("no metastore wired".into()))
             .and_then(|r| {
                 r.map_err(|e| {
                     KernelError::from_metastore(&e, format!("metastore_delete({path}): {e}"))
                 })
             });
-        if let Err(e) = del_res {
-            self.lock_manager.do_release(lock_handle);
-            return Err(e);
+        match del_res {
+            Ok(true) => {}
+            other => {
+                self.lock_manager.do_release(lock_handle);
+                other?;
+                return miss(entry.entry_type);
+            }
         }
 
         // 7. Backend delete (PAS only, best-effort after metastore commit).
@@ -3025,9 +3001,9 @@ impl Kernel {
             }
         }
 
-        // Links need the single-path recursion: it gates both spellings and
-        // commits metadata at the target. The batch fast path writes directly
-        // to its pre-routed backend and cannot preserve that contract.
+        // A partial write needs the current content ID under the file's write
+        // lock. Process the batch in order so a later patch sees an earlier
+        // item's committed version. Links also require ordinary path resolution.
         let paths: Vec<_> = reqs.iter().map(|req| req.path.clone()).collect();
         let stats = self.try_stat_batch(&paths, &ctx.zone_id);
         let requires_individual_write = match &stats {
@@ -3036,10 +3012,11 @@ impl Kernel {
                     .flatten()
                     .any(|entry| entry.entry_type == crate::meta_store::DT_LINK)
                     || reqs.iter().any(|req| {
-                        !matches!(
-                            self.directory_link_target(&req.path, &ctx.zone_id),
-                            Ok(None)
-                        )
+                        req.offset != 0
+                            || !matches!(
+                                self.directory_link_target(&req.path, &ctx.zone_id),
+                                Ok(None)
+                            )
                     })
             }
             Err(_) => true,
@@ -3076,6 +3053,7 @@ impl Kernel {
         }
 
         // 2. Route all paths (single lock acquisition on mount table via read lock)
+        let global_store = self.metastore.read().clone();
         let mut routes = Vec::with_capacity(n);
         for req in reqs {
             let route = self.vfs_router.route(&req.path, &ctx.zone_id);
@@ -3131,6 +3109,11 @@ impl Kernel {
             // semantics: a failure only taints that item's result, not the
             // whole batch.
             let effective_content = replacements[i].as_deref().unwrap_or(&req.content);
+            let store = route.metastore.as_deref().or(global_store.as_deref());
+            if route.backend.is_some() && store.is_none() {
+                results.push(Err(KernelError::IOError("no metastore wired".into())));
+                continue;
+            }
             let write_result = match route
                 .backend
                 .as_ref()
@@ -3148,9 +3131,13 @@ impl Kernel {
 
             match write_result {
                 Some(wr) => {
-                    let batch_old_entry: Option<FileMetadata> = self
-                        .with_metastore_route(route, |ms| ms.get(&req.path).ok().flatten())
-                        .flatten();
+                    let batch_old_entry = match read_metadata(store, &req.path) {
+                        Ok(entry) => entry,
+                        Err(error) => {
+                            results.push(Err(error));
+                            continue;
+                        }
+                    };
                     let old_version = batch_old_entry.as_ref().map(|e| e.version).unwrap_or(0);
                     let old_gen = batch_old_entry.as_ref().map(|e| e.gen).unwrap_or(0);
                     let new_version = old_version + 1;
@@ -3196,13 +3183,10 @@ impl Kernel {
             let mut global_idx: Vec<usize> = Vec::new();
             for (idx, route, meta) in batch_meta {
                 let path = &reqs[idx].path;
-                if route.metastore.is_some() {
-                    let put_res = self
-                        .with_metastore_route(route, |ms| ms.put(path, meta))
-                        .ok_or_else(|| KernelError::IOError("no metastore wired".into()))
-                        .and_then(|r| {
-                            r.map_err(|e| KernelError::from_metastore(&e, format!("{e:?}")))
-                        });
+                if let Some(store) = route.metastore.as_deref() {
+                    let put_res = store
+                        .put(path, meta)
+                        .map_err(|e| KernelError::from_metastore(&e, e.to_string()));
                     if let Err(error) = put_res {
                         results[idx] = Err(error);
                     }
@@ -3212,9 +3196,7 @@ impl Kernel {
                 }
             }
             if !global_items.is_empty() {
-                let put_result = self
-                    .metastore
-                    .read()
+                let put_result = global_store
                     .as_ref()
                     .ok_or_else(|| KernelError::IOError("no metastore wired".into()))
                     .and_then(|ms| {
@@ -3315,7 +3297,7 @@ impl Kernel {
                 results[i] = Some(Err(error));
                 continue;
             }
-            let entry = match read_metadata(&route, &req.path) {
+            let entry = match read_metadata(route.metastore.as_deref(), &req.path) {
                 Ok(entry) => entry,
                 Err(error) => {
                     results[i] = Some(Err(error));
@@ -3493,8 +3475,10 @@ impl Kernel {
                                     local.push((i, clone_read_result(&shared, req, None)));
                                     continue;
                                 }
-                                let fresh_meta = match read_metadata(consumer_route, &reqs[i].path)
-                                {
+                                let fresh_meta = match read_metadata(
+                                    consumer_route.metastore.as_deref(),
+                                    &reqs[i].path,
+                                ) {
                                     Ok(entry) => entry,
                                     Err(error) => {
                                         local.push((i, Err(error)));

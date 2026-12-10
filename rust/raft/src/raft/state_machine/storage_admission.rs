@@ -2,7 +2,7 @@
 
 use super::{
     conditional_metadata::{self, storage_error},
-    control_key, FullStateMachine, Result, Snapshot, OWNED_CONTROL_NAMESPACES,
+    control_key, FullStateMachine, Result, SnapshotView, OWNED_CONTROL_NAMESPACES,
 };
 use crate::raft::{MembershipPolicy, RaftError};
 use redb::ReadableTable;
@@ -177,7 +177,7 @@ impl FullStateMachine {
 
     pub(super) fn validate_owned_snapshot_policy(
         &self,
-        snapshot: &Snapshot,
+        snapshot: &SnapshotView<'_>,
         policy: MembershipPolicy,
     ) -> Result<()> {
         self.validate_owned_snapshot_reader(snapshot, policy, false)
@@ -185,7 +185,7 @@ impl FullStateMachine {
 
     pub(super) fn validate_owned_snapshot_reader(
         &self,
-        snapshot: &Snapshot,
+        snapshot: &SnapshotView<'_>,
         policy: MembershipPolicy,
         replica_reader: bool,
     ) -> Result<()> {
@@ -202,29 +202,44 @@ impl FullStateMachine {
     }
 }
 
-fn snapshot_activation(snapshot: &Snapshot) -> Result<Option<super::ReplicaControlActivation>> {
+fn snapshot_activation(
+    snapshot: &SnapshotView<'_>,
+) -> Result<Option<super::ReplicaControlActivation>> {
     let key = String::from_utf8(requirement_key()).map_err(storage_error)?;
     let activation_key =
         String::from_utf8(super::replica_activation::activation_key()).map_err(storage_error)?;
     super::replica_activation::decode_activation(
-        snapshot.control_state.get(&key).map(Vec::as_slice),
-        snapshot
-            .control_state
-            .get(&activation_key)
-            .map(Vec::as_slice),
+        snapshot.control_state.get(&key).copied(),
+        snapshot.control_state.get(&activation_key).copied(),
     )
+}
+
+pub(super) fn validate_witness_image(
+    data: &[u8],
+    policy: MembershipPolicy,
+    replica_reader: bool,
+    raft_index: Option<u64>,
+) -> Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let snapshot: SnapshotView<'_> = bincode::deserialize(data)?;
+    if let Some(index) = raft_index {
+        snapshot.validate_raft_cut(index)?;
+    }
+    validate_snapshot_reader(&snapshot, policy, replica_reader)
 }
 
 /// Full replicas and witnesses validate the same incoming reader requirements.
 pub(super) fn validate_snapshot_reader(
-    snapshot: &Snapshot,
+    snapshot: &SnapshotView<'_>,
     policy: MembershipPolicy,
     replica_reader: bool,
 ) -> Result<()> {
     let active = snapshot_activation(snapshot)?.is_some();
     let key = String::from_utf8(requirement_key()).map_err(storage_error)?;
     validate_requirement(
-        snapshot.control_state.get(&key).map(Vec::as_slice),
+        snapshot.control_state.get(&key).copied(),
         policy,
         replica_reader,
     )?;

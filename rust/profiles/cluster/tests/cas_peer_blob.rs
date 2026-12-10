@@ -54,7 +54,7 @@ async fn peer_blob_preserves_manifest_identity_and_logical_path_contents() {
         .transport()
         .read_blob(&hash)
         .unwrap();
-    let lookup = kernel.content_id_lookup_fn(contracts::ROOT_ZONE_ID);
+    let lookup = |path: &str| kernel.lookup_content_id(path, contracts::ROOT_ZONE_ID);
     assert_eq!(lookup("/published"), Some(hash.clone()));
     assert_eq!(lookup(&hash), None);
 
@@ -72,11 +72,7 @@ async fn peer_blob_preserves_manifest_identity_and_logical_path_contents() {
         None,
     )
     .unwrap();
-    *manager.blob_fetcher_slot().write() = Some(Arc::new(KernelBlobFetcher::new(
-        kernel.clone(),
-        kernel.vfs_router_arc(),
-        lookup.clone(),
-    )));
+    *manager.blob_fetcher_slot().write() = Some(Arc::new(KernelBlobFetcher::new(kernel.clone())));
     let until = Instant::now() + Duration::from_secs(10);
     let mut client = loop {
         match ZoneApiServiceClient::connect(format!("http://{address}")).await {

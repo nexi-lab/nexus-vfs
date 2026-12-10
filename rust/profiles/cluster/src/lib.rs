@@ -38,6 +38,7 @@ pub use authorization::CurrentResourceGrants;
 #[cfg(feature = "experimental-managed-agent-csr")]
 mod csr_cli;
 mod doctor;
+mod enrollment_handoff;
 mod federation_mounts;
 #[cfg(feature = "experimental-managed-agent-csr")]
 mod managed_csr;
@@ -878,8 +879,8 @@ enum Cmd {
         /// looking for zones (presence of `<zone>/raft/raft.redb`).
         #[arg(long)]
         data_dir: PathBuf,
-        /// Restrict the audit to a single zone id — defaults to all
-        /// zones found on disk.
+        /// Inspect this zone. A live audit queries its current status directly.
+        /// Omitting the selector audits the zones discovered in the data directory.
         #[arg(long)]
         zone: Option<String>,
         /// Audit the running daemon's replication (peer progress, replica
@@ -934,32 +935,13 @@ enum Cmd {
         peer_addr: String,
         /// Zone id to join on the remote side.
         remote_zone_id: String,
-        /// Local path to mount the remote zone at.
+        /// Local mount point for the whole remote zone.
         local_path: String,
         /// Parent zone for the mount entry; defaults to root.
         #[arg(long, default_value = "root")]
         parent_zone: String,
-        /// Membership role on the shared zone — ``voter`` (default,
-        /// symmetric-peer pattern: joiner counts toward quorum, equal
-        /// write authority as the founder) or ``learner``
-        /// (owner-pattern: joiner gets full replication but doesn't
-        /// affect the owner's ability to commit; wipe-rejoin-safe).
-        ///
-        /// ``voter`` is the default because the canonical federation
-        /// workflows we ship for (cc-tasks-share Mac↔Win, corp-zone
-        /// partition smoke) are symmetric — both sides write and need
-        /// to keep writing during partition.  It also aligns the CLI
-        /// with the wire-level protocol default: `JoinZoneRequest`'s
-        /// `bool as_learner` field defaults to `false` (voter) under
-        /// proto3, so operators driving JoinZone via grpcurl already
-        /// got voter by omission.
-        ///
-        /// ``learner`` is the right pick for owner-pattern workloads
-        /// (single owner, dispensable followers): the guarantees from
-        /// nexus-vfs PR #57 mean losing or replacing a learner has
-        /// zero impact on the owner's ability to commit, so SSD swap
-        /// / OS reinstall / device migration cannot strand the zone
-        /// in `not leader` deadlock.  Pass `--as learner` to opt in.
+        /// Voting role in the remote zone. Authorized writes through either role
+        /// can reach the leader. Committing a Raft write requires a voting majority.
         // Field name is `as_role` because `as` is a Rust keyword.
         // `long = "as"` overrides clap's default snake-to-kebab
         // derivation (which would give `--as-role`) so the
@@ -1080,6 +1062,8 @@ enum Cmd {
     /// fingerprint, records its hash where `--accept-enrollments` reads it, and
     /// prints the token to stdout. k3s/kubeadm model.
     EnrollToken {},
+    /// Approve one historical Agent enrollment for a certified destination Node.
+    EndorseEnrollmentHandoff(enrollment_handoff::issuer::Approval),
     /// PRE-provision this node's mTLS cert from a founder using a join token.
     ///
     /// Usually unnecessary: passing `--token` (+ `--peers`) to the daemon
@@ -1110,14 +1094,11 @@ enum Cmd {
 }
 
 /// Membership role a new node takes when joining an existing zone.
-///
-/// See the doc comment on ``Cmd::Join::as_role`` for the operator
-/// decision matrix.
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum JoinRole {
-    /// Joiner does not count toward quorum.  Wipe-rejoin-safe.
+    /// Replicate the zone without casting a vote.
     Learner,
-    /// Joiner counts toward quorum.  Symmetric peer authority.
+    /// Participate in elections and count toward the commit quorum.
     Voter,
 }
 
@@ -1429,6 +1410,9 @@ where
                     target,
                 }) => run_remove_voter(&peer_addr, &zone_id, target).await,
                 Some(Cmd::EnrollToken {}) => run_enroll_token(&args.common),
+                Some(Cmd::EndorseEnrollmentHandoff(approval)) => {
+                    approval.run(&args.common.data_dir, std::io::stdin().lock())
+                }
                 Some(Cmd::RenewCertificate {}) => run_renew_certificate(&args.common).await,
                 Some(Cmd::Enroll { peer_addr, token }) => {
                     // `join_cluster_and_provision_tls` spins its own runtime and
@@ -3030,7 +3014,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                         self_address.clone(),
                         common.data_dir.clone(),
                         peers.clone(),
-                        &[],
+                        &Default::default(),
                     )
                     .await?;
                     if n > 0 || peers.is_empty() || tokio::time::Instant::now() >= deadline {
@@ -3132,13 +3116,27 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                     .map_err(|e| anyhow::anyhow!("resume re-assert founder topology: {}", e))?;
             }
 
+            // Publications repair paths for existing memberships. A peer publishing
+            // another zone does not select this node as a new member on restart.
+            // Old stores can predate saved intents; their hosted catalog still counts.
+            let mut resumed_roles: std::collections::BTreeMap<_, _> = zm
+                .registry()
+                .list_zones()
+                .into_iter()
+                .map(|zone| (zone, nexus_raft::identity::IdentityZoneRole::Learner))
+                .collect();
+            for intent in &identity_zones {
+                resumed_roles.insert(intent.zone_id.clone(), intent.as_role);
+            }
+            resumed_roles.remove(contracts::ROOT_ZONE_ID);
+            resumed_roles.remove(contracts::CONTROL_ZONE_ID);
             let reconciled = reconcile_federation_from_peers(
                 zm.clone(),
                 node_id,
                 self_address.clone(),
                 common.data_dir.clone(),
                 resume_peers,
-                &identity_zones,
+                &resumed_roles,
             )
             .await?;
             tracing::info!(
@@ -3226,16 +3224,19 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         let is_founder = common.data_dir.join("tls").join("ca-key.pem").exists();
         let zm_cz = zm.clone();
         let self_addr_cz = self_address.clone();
-        let peers_cz = cli_peer_addrs.clone();
         let control_zone = contracts::CONTROL_ZONE_ID.to_string();
         tokio::task::spawn_blocking(move || {
-            let peers: &[NodeAddress] = if is_founder { &[] } else { &peers_cz };
+            let peers = if is_founder {
+                Vec::new()
+            } else {
+                zm_cz.seed_peers()
+            };
             nexus_raft::distributed_coordinator::bootstrap_or_join_zone(
                 zm_cz.as_ref(),
                 &control_zone,
                 node_id,
                 &self_addr_cz,
-                peers,
+                &peers,
                 /* bootstrap_new */ is_founder,
                 /* max_attempts  */
                 (!is_founder).then_some(nexus_raft::distributed_coordinator::BOUNDED_JOIN_ATTEMPTS),
@@ -4254,6 +4255,13 @@ const JOINER_DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// evidence about reachability rather than about size.
 const PARENT_ZONE_ELECTION_BUDGET: Duration = Duration::from_secs(30);
 
+type FederationMounts = std::collections::BTreeMap<String, nexus_raft::zone_manager::MountDecl>;
+
+enum JoinMounts {
+    Resolved(FederationMounts),
+    FromPeers,
+}
+
 /// Re-derive this joiner's federation topology from its peers and (re)wire it,
 /// idempotently.  Returns the number of zones reconciled (0 when no peer
 /// reported any topology — e.g. all peers unreachable at boot, or `peers`
@@ -4282,13 +4290,9 @@ async fn reconcile_federation_from_peers(
     self_address: String,
     data_dir: PathBuf,
     peers: Vec<NodeAddress>,
-    intent: &[nexus_raft::identity::IdentityZone],
+    roles: &std::collections::BTreeMap<String, nexus_raft::identity::IdentityZoneRole>,
 ) -> Result<usize> {
-    let selected: Vec<_> = intent
-        .iter()
-        .filter(|zone| zone.zone_id != contracts::ROOT_ZONE_ID)
-        .map(|zone| zone.zone_id.clone())
-        .collect();
+    let selected: Vec<_> = roles.keys().cloned().collect();
     let scope = (!selected.is_empty()).then_some(selected.as_slice());
     let Some(publication) = federation_mounts::discover(&zm, &peers, scope).await? else {
         return Ok(0);
@@ -4297,29 +4301,27 @@ async fn reconcile_federation_from_peers(
     if discovered_zone_order.is_empty() {
         return Ok(0);
     }
-    let discovered_intent;
-    let intent = if scope.is_none() {
+    let saved_roles;
+    let roles = if roles.is_empty() {
         let dir = zm
             .registry()
             .identity_dir()
             .context("missing boot identity directory")?;
-        discovered_intent =
+        let identity =
             nexus_raft::identity::remember_discovered_zones(&dir, &discovered_zone_order)
                 .map_err(anyhow::Error::msg)?;
-        &discovered_intent.zones[..]
+        saved_roles = identity
+            .zones
+            .into_iter()
+            .map(|z| (z.zone_id, z.as_role))
+            .collect();
+        &saved_roles
     } else {
-        intent
+        roles
     };
     let learners = discovered_zone_order
         .iter()
-        .map(|id| {
-            intent
-                .iter()
-                .find(|zone| zone.zone_id == *id)
-                .expect("every selected zone has a durable role")
-                .as_role
-                == nexus_raft::identity::IdentityZoneRole::Learner
-        })
+        .map(|id| roles[id] == nexus_raft::identity::IdentityZoneRole::Learner)
         .collect();
     let reconciled = discovered_zone_order.len();
     join_zones_for_boot(
@@ -4330,16 +4332,11 @@ async fn reconcile_federation_from_peers(
         contracts::ROOT_ZONE_ID.to_string(),
         data_dir,
         discovered_zone_order,
-        JoinMounts::Declared(publication.mounts),
+        JoinMounts::Resolved(publication.mounts),
         learners,
     )
     .await?;
     Ok(reconciled)
-}
-
-enum JoinMounts {
-    Declared(std::collections::BTreeMap<String, nexus_raft::zone_manager::MountDecl>),
-    FromPeers,
 }
 
 /// Boot-time joiner primitive shared by the offline `join` sidecar
@@ -4452,7 +4449,7 @@ async fn join_zones_for_boot(
     }
 
     let mounts = match mounts {
-        JoinMounts::Declared(mounts) => mounts,
+        JoinMounts::Resolved(mounts) => mounts,
         JoinMounts::FromPeers => {
             federation_mounts::discover(&zm, &peers, Some(&zone_ids))
                 .await?
@@ -4553,30 +4550,6 @@ async fn run_join(
     // confirms the change + the snapshot has installed authoritative
     // ConfState locally.
     //
-    // ``as_learner`` is now operator-configurable via ``--as
-    // learner|voter`` (default ``learner``):
-    //
-    //   * **learner** — owner-pattern subtree-mount flow.  The creator
-    //     of the shared zone (`share`) is the authoritative voter;
-    //     joiners enter as Learners so they receive full replication
-    //     but never participate in quorum.  Wipe-rejoin-safe — losing
-    //     or replacing a learner has zero impact on the owner's
-    //     ability to commit, so SSD swap / OS reinstall / device
-    //     migration cannot strand the zone in `not leader` deadlock
-    //     (this was the failure that motivated PR #57's Learner
-    //     default).  Default because the owner-pattern is the broader
-    //     use case.
-    //
-    //   * **voter** — symmetric-peer pattern (cc-tasks-share-style,
-    //     Mac↔Win mutually sharing CC task dirs).  Joiner counts
-    //     toward quorum.  Per-write EC routing on sys_setattr means
-    //     a voter joiner can still write metadata locally when the
-    //     founder is offline (Ec WAL + local apply, async replicate);
-    //     only SC writes (locks, CAS) require quorum.  The
-    //     wipe-rejoin risk re-emerges if a voter goes through
-    //     SSD swap without first transferring its voter slot away —
-    //     operator-aware tradeoff.
-    //
     // ``BOUNDED_JOIN_ATTEMPTS`` (≈ 30 s) bounds the operator command —
     // long enough to absorb a leader election round on the remote, short
     // enough that a stuck command terminates with a clear error rather
@@ -4614,7 +4587,7 @@ async fn run_join(
         parent_zone.to_string(),
         common.data_dir.clone(),
         vec![remote_zone_id.to_string()],
-        JoinMounts::Declared(mounts),
+        JoinMounts::Resolved(mounts),
         vec![as_learner],
     )
     .await?;
@@ -6346,6 +6319,14 @@ async fn mint_agent_via_founder(
         }
     })
     .await?;
+    nexus_raft::transport::AgentCredential::verify_issued_material(
+        subject_id,
+        &tls.ca_pem,
+        &result.ca_pem,
+        &result.agent_cert_pem,
+        &result.agent_key_pem,
+    )
+    .map_err(CaHolderError::Refused)?;
     let out_dir = write_agent_bundle(
         &common.data_dir,
         subject_id,
@@ -8262,12 +8243,6 @@ mod tests {
             other => panic!("expected Join, got {other:?}"),
         }
 
-        // Default (no --as flag) is Voter — symmetric peer is the
-        // canonical workload (Mac↔Win cc-tasks-share, corp-zone
-        // partition) and aligns the CLI default with the wire-level
-        // protocol default (`JoinZoneRequest.as_learner` defaults to
-        // `false` under proto3).  Operators wanting owner-pattern
-        // semantics opt in with `--as learner`.
         let parsed_default = Args::try_parse_from([
             "nexusd-cluster",
             "join",

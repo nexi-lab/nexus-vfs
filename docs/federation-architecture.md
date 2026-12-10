@@ -101,9 +101,9 @@ Per-call routing — same zone exposes both surfaces, the call site picks via th
 
 #### EC kernel-hot-path activation (deferred)
 
-nexi-lab/nexus-vfs PR #61 attempted to route `ZoneMetaStore::put` / `delete` through `propose_ec_local` so the cc-tasks-share Mac↔Win symmetric peer workflow could write metadata without quorum (Mac as a Learner blocks on `NotLeader` under SC).  The activation exposed correctness / liveness issues in `transport_loop.rs::replicate_ec_entries` that only surface in a 1-voter + 1-learner topology: after a larger founder-side write attempt, subsequent founder→learner sys_setattr writes stop reaching the learner's local state machine within typical wait-budgets — per-peer exponential backoff accumulates without recovery.
+nexi-lab/nexus-vfs PR #61 attempted to route `ZoneMetaStore::put` / `delete` through `propose_ec_local` so the cc-tasks-share Mac↔Win symmetric peer workflow could write metadata without quorum.  The activation exposed correctness / liveness issues in `transport_loop.rs::replicate_ec_entries` that only surface in a 1-voter + 1-learner topology: after a larger founder-side write attempt, subsequent founder→learner sys_setattr writes stop reaching the learner's local state machine within typical wait-budgets — per-peer exponential backoff accumulates without recovery.
 
-Until the EC drain is hardened (separate substrate work), the kernel hot path stays on SC.  Operators reach the cc-tasks-share-style symmetric peer pattern via `nexusd-cluster join --as voter` so both peers can propose SC writes (PR #62 finalised the `--as` CLI surface).
+The kernel write path uses Raft consensus. Both learners and voting followers can forward authorized writes to the leader. The leader needs a voting majority to commit.
 
 ---
 
@@ -144,12 +144,12 @@ Security (GDPR data sovereignty), space (millions of users), latency (cross-cont
 nexus mount /my-project bob:/my-project
 ```
 
-Creates a **new independent zone**.  Permissions (read-only vs read-write) live in ReBAC, not Raft roles — so membership role is an availability tradeoff, not an authorization tradeoff:
+Creates a **new independent zone**. VFS permissions govern access. Raft membership determines which nodes elect the leader and count toward the commit quorum.
 
-| Role | Quorum impact | Wipe-rejoin | When to pick |
-|------|---------------|-------------|--------------|
-| **Voter** | Counts toward quorum | Hard — re-introducing a wiped voter with stale ConfState risks `not leader` deadlock until manual recovery | Symmetric peer workflows (cc-tasks-share: Mac↔Win mutually sharing CC task dirs).  Each side has equal SC-write authority.  EC-routed sys_setattr (the kernel hot path; see §4.1) means a voter can still write metadata locally when peers are offline. |
-| **Learner** (default) | Zero quorum impact | Safe — losing or replacing a learner leaves the owner-side commit ability untouched | Owner-pattern share-with-readers (one authoritative writer publishes a subtree, many machines mirror).  SSD swap / OS reinstall / device migration is operator-trivial. |
+| Role in an explicit `nexusd-cluster join` | Availability |
+| --- | --- |
+| Voter (CLI default) | Two voters require both online for a commit. Three voters can continue after one loss while the remaining two can communicate. |
+| Learner | Receives replicated state and can forward authorized writes. Disconnecting or replacing a learner leaves the voting quorum unchanged. |
 
 | Aspect | Behavior |
 |--------|----------|
@@ -160,7 +160,9 @@ Creates a **new independent zone**.  Permissions (read-only vs read-write) live 
 
 **Why not redirect + cache?** Redirect = gRPC every read (~200ms). Client cache = re-inventing weaker Raft. Raft already solves consistent multi-party views.
 
-**Sharer side**: `nexusd-cluster share <path> --zone-id <id> [--mount-at <local-path>]` creates the new zone's raft group as the single founding voter + copies the subtree's metadata in; with `--mount-at` it also writes the DT_MOUNT entry under the parent zone in the same operation. A zone is *discoverable* only once a path is mounted at it: `DiscoverZones` answers from the root zone's DT_MOUNT entries, so a zone that exists but is unmounted publishes nothing, and a founder's own root zone is never discoverable. `share` is offline — it opens the data dir directly, so the daemon must be stopped; a running founder declares the same topology at boot instead (`--cluster-init <zone> --cluster-init-mount <path>=<zone>`). Either way each node states what it publishes once its data plane is ready, which is the log line to read when a joiner reports `discovered=0`. **Joiner side**: `nexusd-cluster join <peer> <zone> <local-path> [--as voter|learner]` subscribes to the zone's raft replica set + writes the same DT_MOUNT entry; `--as voter` is the default (symmetric-peer pattern, what the cc-tasks-share and corp-zone partition workflows we ship for need), `--as learner` is the owner-pattern opt-in. The mount entry lives in the parent zone's raft state, so every member converges to the same mount table without separate coordination — symmetric semantics either side. Decision logic: contributes new metadata + wants symmetric write authority (default) → join `--as voter`; only consumes (or contributes but wants owner-pattern wipe-rejoin safety) → join `--as learner`.
+**Sharer side**: `nexusd-cluster share <path> --zone-id <id> [--mount-at <local-path>]` creates the new zone's raft group as the single founding voter + copies the subtree's metadata in; with `--mount-at` it also writes the DT_MOUNT entry under the parent zone in the same operation. A zone is *discoverable* only once a path is mounted at it: `DiscoverZones` answers from the root zone's DT_MOUNT entries, so a zone that exists but is unmounted publishes nothing, and a founder's own root zone is never discoverable. `share` is offline — it opens the data dir directly, so the daemon must be stopped; a running founder declares the same topology at boot instead (`--cluster-init <zone> --cluster-init-mount <path>=<zone>`). Either way each node states what it publishes once its data plane is ready, which is the log line to read when a joiner reports `discovered=0`.
+
+**Joiner side.** `nexusd-cluster join <peer> <zone> <local-path> [--as voter|learner]` requests membership in that zone and mounts the whole zone at the requested path in the joiner’s parent zone. Keep this path distinct from published subtree mounts. Supply the intended role explicitly in deployment configuration.
 
 ### 6.3 Peer Discovery: No Custom DNS
 
@@ -275,10 +277,7 @@ Coverage today (S3 Phase A + B + C-lite + D + F + G):
   * **`remove-voter` (Phase C-lite) does not rescue this case either** — RemoveNode(B_old) is also a ConfChange requiring the same broken quorum.  The tool is useful for pruning dead voters when quorum IS intact (e.g., healthy 3-voter cluster where one dies → RemoveNode commits via A + C without B's ack).
   * **Operator escape hatch for a wedged 2-voter cluster is external state surgery** — restore from backup, or delete the failed node's data on the surviving side and re-form as SOLO founder (loses uncommitted state but recovers the cluster).
 - **Ghost cleanup on healthy 3+-voter clusters** — `nexusd-cluster remove-voter <peer> <zone> --target <old_id>` prunes a genuinely-dead voter when quorum is intact.  Straight `RemoveNode` ConfChange through raft-rs's public API; no protocol surgery.
-- **Operator guidance for symmetric-peer topologies (cc-tasks-share Mac↔Win)** — pure 2-voter is wipe-fragile as documented above.  Prefer:
-  1. **1-voter + N learners**: single writer (voter) side, learners read via Phase D auto-discovery + local metastore replicas.  Learner wipe-rejoin auto-heals.  Trade-off: only the voter side can propose writes.
-  2. **3-voter with witness**: add the standalone witness binary as a third voter.  Any single voter can wipe + rejoin without wedging quorum.  See `nexus:dockerfiles/docker-compose.federation-runbook.yml` for the witness topology.
-  3. **Wait for Phase C proper** (below) — the three-part protocol is designed exactly for 2-voter symmetric-write safety.
+- For bidirectional clients, choose the voting quorum by the failures the deployment must survive (see §6.2). With one voter and several learners, every authorized client can submit a write while the voter is reachable. With three independent voters, a connected majority can commit after one voter goes offline.
 
 ##### S3 Phase C — Same-id wipe recovery (deferred design)
 
@@ -344,6 +343,8 @@ safety argument is that it only rides the encrypted overlay.
 ##### Witness
 
 The standalone witness binary derives `node_id = hostname_to_node_id(hostname)` (SHA-256 of hostname).  Witnesses live at well-known addresses, so binding identity to hostname is sufficient for them.  A witness never founds a zone: it joins each boot zone (root and `NEXUS_FEDERATION_ZONES`) on its own through JoinZone against `NEXUS_PEERS`, resumes a zone it holds on disk from its stored ConfState, and opens any other zone when a member's message reaches it.
+
+A witness reports the highest committed index it has applied. Installing a snapshot advances that position even when no later entry arrives. A full application image must describe the same index as its Raft snapshot envelope. A witness can also install its native empty-body snapshot. After restart it recovers the installed position and applies the committed suffix. Newer entries already on disk remain pending until Raft commits them.
 
 #### 6.3.2 Federation Control-Plane API Surface
 
@@ -508,9 +509,13 @@ whichever content_id its backends understand. That indirection names strictly
 more than the writer's own address could, and it keeps a backend-internal
 identifier from crossing a node boundary.
 
-**The A2A mailbox plane is EC, not SC.** Mailbox writes select
-`Consistency::Ec` (local-apply + async replicate + LWW) rather than raft
-consensus, so cross-machine mailbox traffic does not pay WAN consensus latency.
+**Zone-backed A2A mailboxes.** The mounted metadata store proposes directory
+updates and WAL stream appends through Raft. A mailbox append needs a
+committing majority. Callers of the Rust zone API can explicitly select
+`Consistency::Ec` for ordinary metadata sets and deletes. Those calls
+acknowledge a local write and replicate it asynchronously.
+[Mounted metadata and streams](../rust/raft/src/zone_meta_store.rs) ·
+[Rust zone API](../rust/raft/src/zone_handle.rs).
 
 #### CAS Semantics in Federation
 

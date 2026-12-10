@@ -154,10 +154,16 @@ tracing-appender = "0.2"
 gethostname = "1.1"
 lib = { workspace = true, features = ["transport"] }
 pem = "3"
+ring = "0.17"
+hex = "0.4"
+tempfile = "3"
 sha2 = { version = "0.11", optional = true }
 x509-parser = "0.18"
 
 [dev-dependencies]
+# Decode consensus messages in the snapshot-redelivery test link.
+protobuf = "2.28"
+raft-proto = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
 rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
 # Backdated revocation lists for the confined runtime's freshness tests.
 time = "0.3"
@@ -177,7 +183,5 @@ nexus-search-common = { path = "../../search-common" }
 ed25519-dalek = "2"
 base64 = "0.22"
 axum = "0.8"
-# wire_durable_metastore tests open real redb files in a temp data dir.
-tempfile = "3"
 [lints]
 workspace = true

@@ -20,6 +20,33 @@ pub struct StorageActivationView {
 }
 
 impl StorageActivationView {
+    fn confirm_incarnation(&self, incarnation: &Arc<()>) -> Result<()> {
+        if !Arc::ptr_eq(&self.incarnation, incarnation) {
+            return Err(RaftError::Config(
+                "storage activation belongs to a different driver incarnation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn confirm_configuration(&self, observed: &Self) -> Result<()> {
+        if self.term != observed.term
+            || self.epoch != observed.epoch
+            || self.configuration != observed.configuration
+        {
+            return Err(RaftError::Config(
+                "storage activation configuration changed during qualification".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn confirm(&self, observed: &Self) -> Result<()> {
+        observed.confirm_incarnation(&self.incarnation)?;
+        self.confirm_configuration(observed)
+    }
+
     /// Include every configured member, including learners and witnesses.
     pub fn member_ids(&self) -> Vec<u64> {
         let mut ids = self.configuration.voters.clone();
@@ -95,7 +122,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if !self.is_leader() || self.config.is_witness {
             return Err(RaftError::NotLeader { leader_hint: None });
         }
-        if self.raw_node.raft.pending_conf_index > self.raw_node.raft.raft_log.applied {
+        if self.raw_node.raft.has_pending_conf() {
             return Err(RaftError::Config(
                 "storage activation waits for the pending configuration".into(),
             ));
@@ -124,21 +151,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         &self,
         observed: &StorageActivationView,
     ) -> Result<()> {
-        if !Arc::ptr_eq(&self.incarnation, &observed.incarnation) {
-            return Err(RaftError::Config(
-                "storage activation belongs to a different driver incarnation".into(),
-            ));
-        }
-        let current = self.storage_activation_view()?;
-        if current.term != observed.term
-            || current.epoch != observed.epoch
-            || current.configuration != observed.configuration
-        {
-            return Err(RaftError::Config(
-                "storage activation configuration changed during qualification".into(),
-            ));
-        }
-        Ok(())
+        observed.confirm_incarnation(&self.incarnation)?;
+        self.storage_activation_view()?
+            .confirm_configuration(observed)
     }
 
     pub(super) fn validate_storage_submission(&self, submission: &StorageSubmission) -> Result<()> {

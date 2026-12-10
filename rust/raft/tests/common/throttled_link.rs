@@ -20,13 +20,19 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 /// The link, as seen by the test that owns it.
 pub struct ThrottledLink {
     address: SocketAddr,
     shared: Arc<Shared>,
     accept: tokio::task::JoinHandle<()>,
+}
+
+struct Pause {
+    after_bytes: u64,
+    reached: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
 }
 
 struct Shared {
@@ -50,6 +56,31 @@ impl ThrottledLink {
     /// Listen on a loopback port and forward to `target` (`host:port`) at
     /// `bytes_per_sec` toward it (zero: unlimited).
     pub async fn start(target: &str, bytes_per_sec: u64) -> Self {
+        Self::listen(target, bytes_per_sec, None).await
+    }
+
+    /// Stop the first upstream connection after it has forwarded a prefix.
+    /// Other connections use the same byte clock while the first is held.
+    pub async fn hold_first(
+        target: &str,
+        bytes_per_sec: u64,
+        after_bytes: u64,
+    ) -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, held) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        let pause = Pause {
+            after_bytes,
+            reached,
+            release,
+        };
+        (
+            Self::listen(target, bytes_per_sec, Some(pause)).await,
+            held,
+            resume,
+        )
+    }
+
+    async fn listen(target: &str, bytes_per_sec: u64, mut pause: Option<Pause>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind link");
         let address = listener.local_addr().expect("link address");
         let shared = Arc::new(Shared {
@@ -69,7 +100,7 @@ impl ThrottledLink {
                         continue;
                     }
                     shared.connections.fetch_add(1, Ordering::SeqCst);
-                    tokio::spawn(forward(inbound, Arc::clone(&shared)));
+                    tokio::spawn(forward(inbound, Arc::clone(&shared), pause.take()));
                 }
             }
         });
@@ -126,7 +157,7 @@ impl Drop for ThrottledLink {
     }
 }
 
-async fn forward(inbound: TcpStream, shared: Arc<Shared>) {
+async fn forward(inbound: TcpStream, shared: Arc<Shared>, mut pause: Option<Pause>) {
     let Ok(outbound) = TcpStream::connect(&shared.target).await else {
         return;
     };
@@ -138,6 +169,7 @@ async fn forward(inbound: TcpStream, shared: Arc<Shared>) {
     let toward = async {
         // Small reads keep the pacing smooth at low rates.
         let mut buffer = [0u8; 2048];
+        let mut forwarded = 0;
         loop {
             let read = match from_dialer.read(&mut buffer).await {
                 Ok(0) | Err(_) => return,
@@ -167,6 +199,14 @@ async fn forward(inbound: TcpStream, shared: Arc<Shared>) {
             shared
                 .toward_target
                 .fetch_add(read as u64, Ordering::SeqCst);
+            if let Some(gate) = &pause {
+                forwarded += read as u64;
+                if forwarded >= gate.after_bytes {
+                    let gate = pause.take().unwrap();
+                    let _ = gate.reached.send(());
+                    let _ = gate.release.await;
+                }
+            }
         }
     };
     let back = async {

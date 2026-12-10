@@ -9,6 +9,63 @@ use super::{Kernel, OperationContext, StreamAddress};
 const UNAVAILABLE: &str = "zone content is unavailable";
 
 impl Kernel {
+    /// Resolve a global peer request against one local mount. A metadata
+    /// failure is returned to the peer before trying another content source.
+    pub fn read_local_path_content(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(route) = self.vfs_router.route(path, contracts::ROOT_ZONE_ID) else {
+            return Ok(None);
+        };
+        let route = self.capture_metastore_route(route);
+        self.check_unscoped_content_io(path, &route)
+            .map_err(|error| error.to_string())?;
+        let store = route.metastore.as_deref();
+        let row = store
+            .map(|store| store.get(path))
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .flatten();
+
+        let (read, object) = if let Some(backend) = route.backend.as_ref() {
+            let object = match row
+                .as_ref()
+                .and_then(|row| row.content_id.as_deref())
+                .filter(|id| !id.is_empty())
+            {
+                Some(id) => id,
+                None if route.is_cas => return Ok(None),
+                None => &route.backend_path,
+            };
+            (backend.read_content(object, ctx), object)
+        } else if route.target_zone_id.is_some() {
+            let Some(cache) = self.federation_cache_arc() else {
+                return Ok(None);
+            };
+            (cache.read_content(path, ctx), path)
+        } else {
+            return Ok(None);
+        };
+        let Ok(bytes) = read else {
+            return Ok(None);
+        };
+        if row.is_none() && ctx.propagates_cross_node() {
+            if let Some(store) = store {
+                self.observe_backend_content(
+                    path,
+                    bytes.len() as u64,
+                    object.to_owned(),
+                    &route.zone_id,
+                    ctx,
+                    store,
+                );
+            }
+        }
+        Ok(Some(bytes))
+    }
+
     /// Serve one zone's logical file or indexed cold segment from a captured
     /// metadata/backend pair. This never fans out, follows a link, contacts a
     /// peer, or discovers an object by a cluster-wide hash. Transport admission
@@ -98,10 +155,10 @@ impl Kernel {
             if segment.is_none() && metadata.is_none() {
                 let mut observed = ctx;
                 observed.propagates_cross_node = true;
-                self.observe_backend_content_in_store(
+                self.observe_backend_content(
                     &visible,
                     bytes.len() as u64,
-                    Some(object),
+                    object,
                     zone,
                     &observed,
                     store.as_ref(),

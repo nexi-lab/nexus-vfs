@@ -69,12 +69,12 @@ async fn founder_resume_founds_its_declared_topology_then_replicates() {
     //       on disk WITHOUT `sharedzone` ever being founded. Then kill it. ──
     {
         let mut f0 = Daemon::spawn(&["--bind-addr", &fbind], &base_env(&fdata, &fid, &fadv));
-        f0.wait_tcp(fport, BUDGET)
+        f0.wait_ready(BUDGET).await.expect("root is ready");
+        let mut client = Vfs::dial_ready(fport, BUDGET).await;
+        client
+            .write_file("/boot-one", b"persisted root", "")
             .await
-            .expect("rootless founder serves (boot 1)");
-        // Root is founded before the gRPC server starts, so serving ⇒ root is
-        // committed; a short beat covers redb fsync before the kill.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+            .expect("root entry committed before stopping the founder");
     } // drop → SIGKILL: `root` persisted, `sharedzone` never existed.
 
     // ── 2. Re-boot the SAME founder WITH its declared topology. `root` on disk
@@ -134,5 +134,49 @@ async fn founder_resume_founds_its_declared_topology_then_replicates() {
         got, payload,
         "joiner must read the founder's /agents bytes back — proves the \
          Resume-founded `sharedzone` is mounted at /agents and replicates"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_required_store_open_error_reaches_startup_and_the_same_store_can_resume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut env = base_env(data.to_str().unwrap(), identity.to_str().unwrap(), &addr);
+    env.extend([
+        ("NEXUS_CLUSTER_INIT", ZONE),
+        ("NEXUS_CLUSTER_INIT_MOUNTS", "/agents=sharedzone"),
+    ]);
+    let args = ["--bind-addr", addr.as_str()];
+    {
+        let mut daemon = Daemon::spawn(&args, &env);
+        daemon.wait_ready(BUDGET).await.unwrap();
+        let mut client = Vfs::dial_ready(port, BUDGET).await;
+        client
+            .write_file("/agents/value", b"retained", "")
+            .await
+            .unwrap();
+    }
+    {
+        let _owner = nexus_raft::raft::RaftStorage::open(data.join(ZONE).join("raft")).unwrap();
+        let mut daemon = Daemon::spawn(&args, &env);
+        let logs = daemon
+            .wait_exit(BUDGET)
+            .await
+            .expect("a required store could not open");
+        assert!(
+            logs.contains(ZONE) && logs.contains("already open"),
+            "{logs}"
+        );
+        assert!(!logs.contains("serving client requests"), "{logs}");
+    }
+    let mut resumed = Daemon::spawn(&args, &env);
+    resumed.wait_ready(BUDGET).await.unwrap();
+    let mut client = Vfs::dial_ready(port, BUDGET).await;
+    assert_eq!(
+        client.read_file("/agents/value", "").await.unwrap(),
+        b"retained"
     );
 }

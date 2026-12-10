@@ -6,12 +6,16 @@ mod common;
 mod enrollment;
 #[path = "node_rpc_boundaries/listener_start.rs"]
 mod listener_start;
+#[path = "node_rpc_boundaries/lock_occupancy.rs"]
+mod lock_occupancy;
 #[path = "node_rpc_boundaries/member_preparation.rs"]
 mod member_preparation;
 #[path = "node_rpc_boundaries/reader_capability.rs"]
 mod reader_capability;
 #[path = "node_rpc_boundaries/reader_preparation.rs"]
 mod reader_preparation;
+#[path = "node_rpc_boundaries/registered_agents.rs"]
+mod registered_agents;
 #[path = "node_rpc_boundaries/replica_join.rs"]
 mod replica_join;
 #[path = "node_rpc_boundaries/replica_transport.rs"]
@@ -20,6 +24,8 @@ mod replica_transport;
 mod revocation;
 #[path = "node_rpc_boundaries/storage_transport.rs"]
 mod storage_transport;
+#[path = "common/throttled_link.rs"]
+mod throttled_link;
 
 use lib::transport_primitives::{FederatedClientCertVerifier, ForeignCaAnchor};
 use nexus_raft::transport::proto::{

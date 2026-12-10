@@ -47,6 +47,23 @@ pub(crate) const DT_MOUNT: i32 = 2;
 /// Raft counter key for a zone's POSIX i_links_count.
 pub(crate) const I_LINKS_COUNT_KEY: &str = "__i_links_count__";
 
+fn read_links_count(state: &FullStateMachine) -> Result<i64> {
+    let Some(bytes) = state.get_metadata(I_LINKS_COUNT_KEY)? else {
+        return Ok(0);
+    };
+    let value: [u8; 8] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| RaftError::Storage(format!("invalid i_links_count length {}", bytes.len())))?;
+    let count = i64::from_be_bytes(value);
+    if count < 0 {
+        return Err(RaftError::Storage(format!(
+            "negative i_links_count {count}"
+        )));
+    }
+    Ok(count)
+}
+
 /// Encode a minimal `FileMetadata` proto for federation mount writes.
 pub(crate) fn encode_file_metadata(
     path: &str,
@@ -1087,9 +1104,6 @@ impl ZoneManager {
     /// Idempotent: subsequent calls for an existing zone skip the raft
     /// ConfState bootstrap and return the cached node.
     pub fn get_or_create_zone(&self, zone_id: &str) -> Result<Arc<ZoneHandle>> {
-        if let Some(h) = self.get_zone(zone_id) {
-            return Ok(h);
-        }
         self.create_zone(zone_id)
     }
 
@@ -1219,7 +1233,7 @@ impl ZoneManager {
     /// Create a new zone (raft group) on this node, founded with this node
     /// as its sole voter. Idempotent — an existing zone returns its handle.
     pub fn create_zone(&self, zone_id: &str) -> Result<Arc<ZoneHandle>> {
-        if let Some(existing) = self.get_zone(zone_id) {
+        if let Some(existing) = self.try_get_zone(zone_id)? {
             return Ok(existing);
         }
         let node = self
@@ -1274,6 +1288,21 @@ impl ZoneManager {
         self.registry
             .get_node(zone_id)
             .map(|node| ZoneHandle::new(node, self.rt().handle().clone(), zone_id.to_string()))
+    }
+
+    pub(crate) fn try_get_node(
+        &self,
+        zone_id: &str,
+    ) -> Result<Option<ZoneConsensus<FullStateMachine>>> {
+        self.registry
+            .try_get_node(zone_id)
+            .map_err(|e| zone_open_error(e, format_args!("open zone '{zone_id}'")))
+    }
+
+    pub(crate) fn try_get_zone(&self, zone_id: &str) -> Result<Option<Arc<ZoneHandle>>> {
+        Ok(self
+            .try_get_node(zone_id)?
+            .map(|node| ZoneHandle::new(node, self.rt().handle().clone(), zone_id.to_string())))
     }
 
     /// Static Day-1 cluster formation: idempotently create raft groups
@@ -1333,8 +1362,7 @@ impl ZoneManager {
             }
             self.create_zone(zone_id)?;
         }
-        let mut pending = self.pending_mounts.lock();
-        pending.clear();
+        let mut pending = BTreeMap::new();
         for (path, decl) in mounts {
             if deprovisioned.contains(&decl.zone) {
                 tracing::warn!(
@@ -1365,6 +1393,17 @@ impl ZoneManager {
             }
             pending.insert(path.clone(), decl.clone());
         }
+        // These targets must open for topology to converge. Check each selected
+        // local store before publishing the new pending set. Unreferenced
+        // hosted zones stay cold.
+        for zone_id in pending
+            .values()
+            .map(|decl| &decl.zone)
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            self.try_get_node(zone_id)?;
+        }
+        *self.pending_mounts.lock() = pending;
         Ok(())
     }
 
@@ -1389,9 +1428,8 @@ impl ZoneManager {
     ///          match against already-applied mounts (nested mount
     ///          handling: e.g. `/corp/eng` is owned by `corp`, not
     ///          root).
-    ///        * Step 1 — DT_MOUNT write: write DT_DIR + DT_MOUNT in
-    ///          the parent zone. Skipped if a DT_MOUNT to the same
-    ///          target is already present (idempotency).
+    ///        * Publish the DT_MOUNT image directly in the parent zone
+    ///          when the target zone or subtree differs from the current row.
     ///        * Step 2 — link bump: bump the target zone's
     ///          `i_links_count` to reflect every pending mount
     ///          referencing it.
@@ -1539,7 +1577,7 @@ impl ZoneManager {
     /// Returns `Ok(false)` when this node cannot reach the leader yet; the
     /// topology tick retries.
     fn ensure_dir_entry(&self, zone_id: &str, key: &str) -> Result<bool> {
-        let Some(node) = self.registry.get_node(zone_id) else {
+        let Some(node) = self.try_get_node(zone_id)? else {
             return Ok(false);
         };
         let handle = self.rt().handle().clone();
@@ -1568,10 +1606,8 @@ impl ZoneManager {
         }
     }
 
-    /// Write a DT_MOUNT entry at `local_path` in `parent_zone`. No-op
-    /// if a DT_MOUNT to the same `target_zone` is already present.
-    /// Also auto-creates a DT_DIR placeholder if `local_path` is
-    /// missing (mkdir -p semantics, matches `mount()` behavior).
+    /// Publish the declared target and subtree at `local_path` in `parent_zone`.
+    /// An identical declaration already satisfies the topology.
     fn write_mount_entry(
         &self,
         parent_zone: &str,
@@ -1579,7 +1615,7 @@ impl ZoneManager {
         target_zone: &str,
         target_subtree: &str,
     ) -> Result<()> {
-        let parent_node = self.registry.get_node(parent_zone).ok_or_else(|| {
+        let parent_node = self.try_get_node(parent_zone)?.ok_or_else(|| {
             RaftError::InvalidState(format!("Parent zone '{}' not found", parent_zone))
         })?;
         let handle = self.rt().handle().clone();
@@ -1604,9 +1640,6 @@ impl ZoneManager {
             {
                 return Ok(());
             }
-        } else {
-            let dir_bytes = encode_file_metadata(local_path, DT_DIR, parent_zone, "");
-            propose_set_metadata(&handle, &parent_node, local_path, dir_bytes)?;
         }
 
         let mount_bytes =
@@ -1618,26 +1651,13 @@ impl ZoneManager {
     /// Idempotent: re-reads the counter after each propose so repeated
     /// calls converge without overshooting.
     fn ensure_links_count(&self, target_zone: &str, expected: i64) -> Result<()> {
-        let target_node = self.registry.get_node(target_zone).ok_or_else(|| {
+        let target_node = self.try_get_node(target_zone)?.ok_or_else(|| {
             RaftError::InvalidState(format!("Target zone '{}' not found", target_zone))
         })?;
         let handle = self.rt().handle().clone();
-        let key = I_LINKS_COUNT_KEY.to_string();
-
         loop {
-            let bytes = bridge_block_on(&handle, {
-                let key = key.clone();
-                let node = target_node.clone();
-                async move {
-                    node.with_state_machine(|sm: &FullStateMachine| sm.get_metadata(&key))
-                        .await
-                }
-            })
-            .map_err(|e| RaftError::Raft(format!("get_metadata: {}", e)))?;
-            let current = bytes
-                .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
-                .map(i64::from_be_bytes)
-                .unwrap_or(0);
+            let current =
+                bridge_block_on(&handle, target_node.with_state_machine(read_links_count))?;
             if current >= expected {
                 return Ok(());
             }
@@ -1653,19 +1673,14 @@ impl ZoneManager {
     /// Returns `0` for zones that have never been mounted (key absent).
     /// Returns `Ok(None)` if the zone itself is not registered locally.
     pub fn get_links_count(&self, zone_id: &str) -> Result<Option<i64>> {
-        let Some(node) = self.registry.get_node(zone_id) else {
+        let Some(node) = self.try_get_node(zone_id)? else {
             return Ok(None);
         };
-        let key = I_LINKS_COUNT_KEY.to_string();
-        let bytes = bridge_block_on(self.rt().handle(), async move {
-            node.with_state_machine(|sm: &FullStateMachine| sm.get_metadata(&key))
-                .await
-        })?;
-        let count = bytes
-            .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
-            .map(i64::from_be_bytes)
-            .unwrap_or(0);
-        Ok(Some(count))
+        bridge_block_on(
+            self.rt().handle(),
+            node.with_state_machine(read_links_count),
+        )
+        .map(Some)
     }
 
     /// Linearizable twin of [`Self::get_links_count`]: the ReadIndex barrier
@@ -1675,19 +1690,10 @@ impl ZoneManager {
     /// decision made on it cannot miss an already-committed mount. One leader heartbeat round-trip, no log
     /// write — the same primitive `ControlStateStore::read_barrier` uses.
     pub fn get_links_count_linearizable(&self, zone_id: &str) -> Result<Option<i64>> {
-        let Some(node) = self.registry.get_node(zone_id) else {
+        let Some(node) = self.try_get_node(zone_id)? else {
             return Ok(None);
         };
-        let key = I_LINKS_COUNT_KEY.to_string();
-        let bytes = bridge_block_on(self.rt().handle(), async move {
-            node.read_linearizable(|sm: &FullStateMachine| sm.get_metadata(&key))
-                .await?
-        })?;
-        let count = bytes
-            .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
-            .map(i64::from_be_bytes)
-            .unwrap_or(0);
-        Ok(Some(count))
+        bridge_block_on(self.rt().handle(), node.read_linearizable(read_links_count))?.map(Some)
     }
 
     /// Remove a zone — shut down transport loop, delete on-disk dir.
@@ -1869,25 +1875,22 @@ impl ZoneManager {
     /// Iterates the live registry; used by federation join / nested
     /// mount resolution where a root-only lookup would miss.
     pub fn lookup_path(&self, path: &str) -> Result<Option<(String, Vec<u8>)>> {
-        let registry = self.registry.clone();
-        let path = path.to_string();
-        bridge_block_on(self.rt().handle(), async move {
-            for zone_id in registry.list_zones() {
-                let Some(node) = registry.get_node(&zone_id) else {
-                    continue;
-                };
-                let found = node
-                    .with_state_machine(|sm: &FullStateMachine| sm.get_metadata(&path))
-                    .await;
-                match found {
-                    Ok(Some(bytes)) => return Ok(Some((zone_id, bytes))),
+        bridge_block_on(self.rt().handle(), async {
+            let mut open_error = None;
+            for zone_id in self.registry.list_zones() {
+                let node = match self.try_get_node(&zone_id) {
+                    Ok(Some(node)) => node,
                     Ok(None) => continue,
-                    Err(e) => {
-                        return Err(e);
+                    Err(error) => {
+                        open_error.get_or_insert(error);
+                        continue;
                     }
+                };
+                if let Some(bytes) = node.with_state_machine(|sm| sm.get_metadata(path)).await? {
+                    return Ok(Some((zone_id, bytes)));
                 }
             }
-            Ok(None)
+            open_error.map_or(Ok(None), Err)
         })
     }
 
@@ -1895,9 +1898,8 @@ impl ZoneManager {
     ///
     /// Writes a DT_MOUNT FileMetadata entry at `mount_path` in the
     /// parent zone's raft-replicated metastore, then bumps the target
-    /// zone's `__i_links_count__`. Auto-creates a DT_DIR at
-    /// `mount_path` if absent. Idempotent when already DT_MOUNT to the
-    /// same target.
+    /// zone's `__i_links_count__` when requested. A missing path is
+    /// created as a mount. An identical mount is idempotent.
     pub fn mount(
         &self,
         parent_zone_id: &str,
@@ -1930,10 +1932,10 @@ impl ZoneManager {
         target_subtree: &str,
         increment_links: bool,
     ) -> Result<()> {
-        let parent_node = self.registry.get_node(parent_zone_id).ok_or_else(|| {
+        let parent_node = self.try_get_node(parent_zone_id)?.ok_or_else(|| {
             RaftError::InvalidState(format!("Parent zone '{}' not found", parent_zone_id))
         })?;
-        let target_node = self.registry.get_node(target_zone_id).ok_or_else(|| {
+        let target_node = self.try_get_node(target_zone_id)?.ok_or_else(|| {
             RaftError::InvalidState(format!("Target zone '{}' not found", target_zone_id))
         })?;
         // R12: a deprovisioned target must not gain a mount. A RESIDENT
@@ -1995,13 +1997,8 @@ impl ZoneManager {
                     mount_path, meta.entry_type, parent_zone_id
                 )));
             }
-        } else {
-            // Auto-create DT_DIR (mkdir -p semantics).
-            let dir_bytes = encode_file_metadata(mount_path, DT_DIR, parent_zone_id, "");
-            propose_set_metadata(&handle, &parent_node, mount_path, dir_bytes)?;
         }
 
-        // Replace DT_DIR with DT_MOUNT (shadows original contents).
         let mount_bytes =
             encode_mount_metadata(mount_path, parent_zone_id, target_zone_id, target_subtree);
         propose_set_metadata(&handle, &parent_node, mount_path, mount_bytes)?;
@@ -2016,11 +2013,10 @@ impl ZoneManager {
     /// Remove a mount point, restoring DT_DIR. Returns the former
     /// target zone id so the caller can decrement remote links.
     pub fn unmount(&self, parent_zone_id: &str, mount_path: &str) -> Result<Option<String>> {
-        let parent_node = self.registry.get_node(parent_zone_id).ok_or_else(|| {
+        let parent_node = self.try_get_node(parent_zone_id)?.ok_or_else(|| {
             RaftError::InvalidState(format!("Parent zone '{}' not found", parent_zone_id))
         })?;
         let handle = self.rt().handle().clone();
-        let registry = self.registry.clone();
 
         let existing = bridge_block_on(
             &handle,
@@ -2047,15 +2043,17 @@ impl ZoneManager {
             Some(existing.target_zone_id.clone())
         };
 
+        let target_node = match target_zone_id_opt.as_deref() {
+            Some(target) => self.try_get_node(target)?,
+            None => None,
+        };
+
         // Restore DT_DIR at the mount point.
         let dir_bytes = encode_file_metadata(mount_path, DT_DIR, parent_zone_id, "");
         propose_set_metadata(&handle, &parent_node, mount_path, dir_bytes)?;
 
-        if let Some(ref target_id) = target_zone_id_opt {
-            if let Some(target_node) = registry.get_node(target_id) {
-                propose_adjust_counter(&handle, &target_node, I_LINKS_COUNT_KEY, -1)?;
-            }
-            // Target not locally hosted → remote leader's job.
+        if let Some(target_node) = target_node {
+            propose_adjust_counter(&handle, &target_node, I_LINKS_COUNT_KEY, -1)?;
         }
 
         Ok(target_zone_id_opt)
@@ -2075,7 +2073,7 @@ impl ZoneManager {
         parent_zone_id: &str,
         normalized_prefix: &str,
     ) -> Result<Vec<(String, Vec<u8>)>> {
-        let parent_node = self.registry.get_node(parent_zone_id).ok_or_else(|| {
+        let parent_node = self.try_get_node(parent_zone_id)?.ok_or_else(|| {
             RaftError::InvalidState(format!("Parent zone '{parent_zone_id}' not found"))
         })?;
         let scan_prefix = if normalized_prefix.is_empty() {
@@ -2128,7 +2126,7 @@ impl ZoneManager {
         prefix: &str,
         new_zone_id: &str,
     ) -> Result<usize> {
-        let new_node = self.registry.get_node(new_zone_id).ok_or_else(|| {
+        let new_node = self.try_get_node(new_zone_id)?.ok_or_else(|| {
             RaftError::InvalidState(format!(
                 "Target zone '{}' not found (was create_zone called?)",
                 new_zone_id
@@ -2165,7 +2163,6 @@ impl ZoneManager {
         let entries = self.subtree_entries(parent_zone_id, &normalized_prefix)?;
 
         let handle = self.rt().handle().clone();
-        let registry = self.registry.clone();
 
         let mut copied: usize = 0;
         let mut nested_mount_targets: Vec<String> = Vec::new();
@@ -2226,7 +2223,7 @@ impl ZoneManager {
         }
 
         for target_id in &nested_mount_targets {
-            if let Some(target_node) = registry.get_node(target_id) {
+            if let Some(target_node) = self.try_get_node(target_id)? {
                 propose_adjust_counter(&handle, &target_node, I_LINKS_COUNT_KEY, 1)?;
             }
         }
@@ -2736,6 +2733,51 @@ mod tests {
         )
         .expect("ZoneManager");
         (zm, dir)
+    }
+
+    #[test]
+    fn new_mounts_publish_only_the_mount_image_in_the_parent() {
+        let (manager, _directory) = make_zm(1);
+        let root = contracts::ROOT_ZONE_ID;
+        let parent = manager.create_zone(root).unwrap();
+        let target = manager.create_zone("books").unwrap();
+        for zone in [&parent, &target] {
+            assert!(zone.wait_for_leader(std::time::Duration::from_secs(5)));
+        }
+        let (send, applied) = std::sync::mpsc::channel();
+        let _subscription = parent
+            .consensus_node()
+            .subscribe_apply_observer(move |entry| {
+                if let Command::SetMetadata { key, value } = entry.command {
+                    if matches!(key.as_str(), "/declared" | "/requested") {
+                        let image = decode_file_metadata(value).unwrap();
+                        send.send((key.clone(), image.entry_type)).unwrap();
+                    }
+                }
+            })
+            .unwrap();
+
+        let declared = BTreeMap::from([("/declared".into(), MountDecl::whole_zone("books"))]);
+        manager
+            .bootstrap_static(&["books".into()], &declared)
+            .unwrap();
+        assert!(manager.apply_topology(root).unwrap());
+        manager.mount(root, "/requested", "books", true).unwrap();
+        manager.mount(root, "/requested", "books", true).unwrap();
+        assert_eq!(manager.get_links_count("books").unwrap(), Some(2));
+        assert_eq!(
+            manager.unmount(root, "/requested").unwrap().as_deref(),
+            Some("books")
+        );
+        let images: Vec<_> = applied.try_iter().collect();
+        assert_eq!(
+            images,
+            [
+                ("/declared".into(), DT_MOUNT),
+                ("/requested".into(), DT_MOUNT),
+                ("/requested".into(), DT_DIR),
+            ]
+        );
     }
 
     #[test]

@@ -12,7 +12,9 @@ use tempfile::TempDir;
 pub(super) type Driver = ZoneConsensusDriver<FullStateMachine>;
 
 pub(super) fn poll<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
-    Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
+    // A manual observation should report the channel's state even after
+    // other actors have spent this task's cooperative polling budget.
+    Pin::new(&mut tokio::task::unconstrained(future)).poll(&mut Context::from_waker(Waker::noop()))
 }
 
 pub(super) fn node(id: u64, voters: &[u64]) -> (ZoneConsensus<FullStateMachine>, Driver, TempDir) {
@@ -51,7 +53,8 @@ pub(super) fn campaign(handle: &ZoneConsensus<FullStateMachine>, driver: &mut Dr
     let mut request = Box::pin(handle.campaign());
     assert!(poll(&mut request).is_pending());
     driver.process_messages();
-    assert!(matches!(poll(&mut request), Poll::Ready(Ok(()))));
+    let outcome = poll(&mut request);
+    assert!(matches!(outcome, Poll::Ready(Ok(()))), "{outcome:?}");
 }
 
 pub(super) struct Cluster {
@@ -62,13 +65,17 @@ pub(super) struct Cluster {
 
 impl Cluster {
     pub(super) fn new() -> Self {
+        Self::with_voters(&[1, 2, 3])
+    }
+
+    pub(super) fn with_voters(voters: &[u64]) -> Self {
         let mut cluster = Self {
             handles: Vec::new(),
             drivers: Vec::new(),
             _dirs: Vec::new(),
         };
         for id in 1..=3 {
-            let (handle, driver, dir) = node(id, &[1, 2, 3]);
+            let (handle, driver, dir) = node(id, voters);
             cluster.handles.push(handle);
             cluster.drivers.push(driver);
             cluster._dirs.push(dir);

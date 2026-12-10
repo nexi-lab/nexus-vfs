@@ -18,8 +18,7 @@
 
 use crate::raft::zone_persistence::DeletionRecord;
 use crate::raft::{
-    FullStateMachine, RaftConfig, RaftStorage, ReplicationLog, StateMachine, ZoneConsensus,
-    ZonePersistence,
+    FullStateMachine, RaftConfig, RaftStorage, ReplicationLog, ZoneConsensus, ZonePersistence,
 };
 use crate::transport::{
     NodeAddress, SharedPeerMap, TlsConfig, TransportError, ZoneTasks, ZonesStopped,
@@ -887,18 +886,8 @@ impl ZoneRaftRegistry {
         Ok(count)
     }
 
-    /// Internal: open sled, create ZoneConsensus + driver, spawn transport loop, register zone.
-    ///
-    /// Sync — every operation here is sync-callable: redb open, raft
-    /// storage open, `FullStateMachine::new`, optional snapshot
-    /// rehydration, `ZoneConsensus::new` (no I/O), and
-    /// `runtime_handle.spawn` (submits the future without requiring
-    /// the calling thread to be a runtime worker). Leader election is
-    /// driven by raft-rs's tick loop inside the spawned transport
-    /// task — no external `campaign()` call is needed; raft-rs
-    /// converges on its own (single voter self-elects on the first
-    /// election timeout, multi-voter runs the standard randomized
-    /// MsgVote dance).
+    /// Open both stores, recover the committed state and publish the zone.
+    /// The spawned transport loop drives elections and subsequent replication.
     #[allow(clippy::result_large_err)]
     fn setup_zone(
         &self,
@@ -1048,36 +1037,9 @@ impl ZoneRaftRegistry {
         let raft_storage = RaftStorage::open(persistence.raft_path()).map_err(|e| {
             TransportError::Connection(format!("Failed to open raft storage: {}", e))
         })?;
-        let mut state_machine = FullStateMachine::new(&store).map_err(|e| {
+        let state_machine = FullStateMachine::new(&store).map_err(|e| {
             TransportError::Connection(format!("Failed to create state machine: {}", e))
         })?;
-        // Admission precedes rehydration, which writes the restored image back
-        // to disk. A rejected mode change must preserve the existing store.
-        let replica_reader = raft_storage
-            .replica_control_reader_required()
-            .map_err(|e| TransportError::Connection(format!("Reader admission: {e}")))?;
-        state_machine
-            .validate_storage_reader(config.membership_policy, replica_reader)
-            .map_err(|e| TransportError::Connection(format!("Storage admission: {e}")))?;
-
-        // raft-rs replays the retained log on startup. The application owns
-        // restoration of the snapshot that precedes those entries.
-        if let Some(snapshot) = raft_storage
-            .recovery_snapshot()
-            .map_err(|e| TransportError::Connection(format!("Stored snapshot admission: {e}")))?
-        {
-            state_machine
-                .restore_stored_snapshot(&snapshot, config.membership_policy, replica_reader)
-                .map_err(|e| {
-                    TransportError::Connection(format!("Stored snapshot admission: {e}"))
-                })?;
-            tracing::info!(
-                zone = %zone_id,
-                snapshot_index = snapshot.get_metadata().index,
-                "Restored state machine from stored snapshot",
-            );
-        }
-
         // Create EC replication log (non-witness nodes only)
         let replication_log = if !config.is_witness {
             let log = ReplicationLog::new(&store, config.id).map_err(|e| {
@@ -1188,25 +1150,25 @@ impl ZoneRaftRegistry {
         Ok(handle)
     }
 
-    /// The ZoneConsensus handle for a zone this node hosts, materializing it
-    /// first if this is its first access since boot.
-    ///
-    /// This is the ONE place a zone id becomes a runtime, which is what lets
-    /// every caller — the VFS data path, the raft server's `step_message`
-    /// dispatch, federation bookkeeping — stay written as "do I host this
-    /// zone?" without any of them knowing about residency. `None` still means
-    /// exactly what it always meant: not this node's zone.
-    ///
-    /// Hot path unchanged: a resident zone is one `DashMap` hit. The slow path
-    /// runs once per zone per process and does the same synchronous open the
-    /// old boot loop did (two redb opens and a few fsyncs, single-digit ms on
-    /// an SSD), so a caller on an async worker blocks for that first touch.
+    /// Best-effort lookup for observations that can omit an unavailable runtime.
     pub fn get_node(&self, zone_id: &str) -> Option<ZoneConsensus<FullStateMachine>> {
+        self.try_get_node(zone_id).ok().flatten()
+    }
+
+    /// Resolve a local zone. A failed storage open must reach callers that
+    /// decide whether to admit a request, found a zone or join a Raft group.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn try_get_node(
+        &self,
+        zone_id: &str,
+    ) -> Result<Option<ZoneConsensus<FullStateMachine>>, TransportError> {
         if self.closed.load(Ordering::Acquire) {
-            return None;
+            return Err(TransportError::Connection(
+                "zone registry is shut down".into(),
+            ));
         }
         if let Some(entry) = self.zones.get(zone_id) {
-            return Some(entry.node.clone());
+            return Ok(Some(entry.node.clone()));
         }
         self.materialize(zone_id)
     }
@@ -1249,9 +1211,13 @@ impl ZoneRaftRegistry {
     }
 
     /// Slow path of [`Self::get_node`]: open a hosted-but-not-resident zone.
-    fn materialize(&self, zone_id: &str) -> Option<ZoneConsensus<FullStateMachine>> {
+    #[allow(clippy::result_large_err)]
+    fn materialize(
+        &self,
+        zone_id: &str,
+    ) -> Result<Option<ZoneConsensus<FullStateMachine>>, TransportError> {
         if !self.hosted.contains(zone_id) {
-            return None;
+            return Ok(None);
         }
         // R12 runtime guard: a catalogued dir whose recorded deletion
         // outranks its creation epoch must NEVER come alive on first access
@@ -1263,38 +1229,29 @@ impl ZoneRaftRegistry {
                 "refusing to materialize a deprovisioned zone (deletion epoch outranks \
                  this replica's creation epoch); the sweep will destroy the stale dir",
             );
-            return None;
+            return Ok(None);
         }
         let runtime = {
             let guard = self.materialization.read().unwrap();
-            let m = guard.as_ref()?;
+            let Some(m) = guard.as_ref() else {
+                return Ok(None);
+            };
             if !m.policy.may_materialize(zone_id) {
                 tracing::debug!(
                     zone = %zone_id,
                     "zone is hosted but this process may not materialize it (load policy)",
                 );
-                return None;
+                return Ok(None);
             }
             m.runtime.clone()
         };
-        match self.open_persisted_zone(zone_id, &runtime) {
-            Ok(node) => {
-                tracing::info!(zone = %zone_id, "Zone materialized on first access");
-                Some(node)
-            }
-            Err(e) => {
-                // Loud: a hosted zone that cannot be opened is a broken data
-                // dir, and the caller can only report it as absent. Boot used
-                // to fail hard on this; keep it visible now that it surfaces
-                // at first touch instead.
-                tracing::error!(
-                    zone = %zone_id,
-                    error = %e,
-                    "Failed to materialize a hosted zone — it will read as absent",
-                );
-                None
-            }
-        }
+        let node = self
+            .open_persisted_zone(zone_id, &runtime)
+            .inspect_err(|error| {
+                tracing::error!(zone = %zone_id, %error, "Cannot open hosted Raft zone");
+            })?;
+        tracing::info!(zone = %zone_id, "Zone materialized on first access");
+        Ok(Some(node))
     }
 
     /// Get the base path for zone storage directories.

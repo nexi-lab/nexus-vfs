@@ -48,6 +48,7 @@ jobs:
                                       # managed-agent cleanup candidate. See rust/profiles/README.md.
           - os: macos-15
             artifact_name: nexusd-cluster-macos-arm64
+            package_dir: nexusd-cluster-macos-aarch64
             package: nexus-cluster
             features: ''
             bin: nexusd-cluster
@@ -129,7 +130,7 @@ jobs:
         run: python3 scripts/e2e/cluster_binary_enrollment.py prepare --output "$RUNNER_TEMP/release-enrollment"
 
       - name: Build release binary
-        run: python scripts/ci/build_release_with_map.py --package ${{ matrix.package }} --bin ${{ matrix.bin }} --artifact ${{ matrix.artifact_name }} --output "${{ runner.temp }}/cluster-link-maps" ${{ matrix.features && format('--features {0}', matrix.features) || '' }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+        run: python scripts/ci/build_cluster_release.py --package ${{ matrix.package }} --bin ${{ matrix.bin }} --map "${{ runner.temp }}/cluster-link-maps/${{ matrix.artifact_name }}.map" ${{ matrix.features && format('--features {0}', matrix.features) || '' }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
       - name: Qualify the optimized binary before publication
         if: matrix.artifact_name == 'nexusd-cluster-linux-x86_64'
@@ -144,7 +145,7 @@ jobs:
           if-no-files-found: error
 
       - name: Build the separate operator client
-        run: python scripts/ci/build_release_with_map.py --package nexus-cluster --bin nexus-agent-enroll --artifact ${{ matrix.operator_artifact_name }} --output "${{ runner.temp }}/cluster-link-maps" --features operator-agent-enrollment ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+        run: python scripts/ci/build_cluster_release.py --package nexus-cluster --bin nexus-agent-enroll --map "${{ runner.temp }}/cluster-link-maps/${{ matrix.operator_artifact_name }}.map" --features operator-agent-enrollment ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
       - name: Check daemon and operator client sizes
         shell: bash
@@ -201,6 +202,13 @@ jobs:
         shell: bash
         run: python scripts/e2e/operator_agent_enrollment.py --daemon target/release/${{ matrix.binary }} --operator target/release/${{ matrix.operator_binary }} --output "$RUNNER_TEMP/operator-enrollment"
 
+      - name: Qualify issuer and desktop under separate Windows accounts
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        env:
+          NEXUS_QUALIFICATION_RUNNER: ${{ runner.environment }}
+        run: ./scripts/e2e/windows_enrollment_accounts.ps1 -Daemon target/release/${{ matrix.binary }} -Operator target/release/${{ matrix.operator_binary }}
+
       - name: Retain Windows operator journey evidence
         if: always() && runner.os == 'Windows'
         uses: actions/upload-artifact@v4
@@ -225,6 +233,21 @@ jobs:
         env:
           NEXUS_LOCAL_MOUNT_BINARY: ${{ github.workspace }}/target/release/${{ matrix.binary }}
         run: node --test test/local-mount.test.mjs
+
+      - name: Package and verify the cluster release
+        id: package
+        uses: ./.github/actions/package-cluster
+        with:
+          binary-dir: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
+          package-dir: ${{ matrix.package_dir || matrix.artifact_name }}
+
+      - name: Upload the verified release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}-archive
+          path: ${{ steps.package.outputs.archive }}
+          if-no-files-found: error
+          retention-days: ${{ inputs.upload_retention_days }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

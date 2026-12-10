@@ -304,11 +304,11 @@ pub fn plan_boot_action(cfg: &BootConfig) -> BootAction {
     }
 
     // Row 7: identity remembers zones, but nothing to rejoin them through.
-    // Root belongs to this node even after a data-dir loss.
+    // System zones have their own boot paths, including after data-directory loss.
     let named: Vec<_> = cfg
         .identity_zones
         .iter()
-        .filter(|z| z.zone_id != contracts::ROOT_ZONE_ID)
+        .filter(|z| !contracts::RESERVED_ZONE_IDS.contains(&z.zone_id.as_str()))
         .collect();
     let identity_has_zones = !named.is_empty();
     if identity_has_zones && !identity_has_peers && !cli_has_peers {
@@ -350,8 +350,8 @@ pub fn plan_boot_action(cfg: &BootConfig) -> BootAction {
             peers: cfg.cli_peer_addrs.clone(),
             zones: zones_from_identity,
             as_learner_per_zone,
-            // Joiners recover peer exports separately from zone membership.
-            // Explicit mount declarations select the founder path above.
+            // The local root holds federation mounts. A rejoining daemon
+            // discovers its zones' published paths and subtrees from peers.
             mounts: cfg.federation_mounts.clone(),
         };
     }
@@ -687,9 +687,12 @@ mod tests {
 
     // ── Phase B: identity.zones seeds the joiner path ────────────────
     #[test]
-    fn local_root_has_no_remote_membership_to_recover() {
+    fn system_zones_have_no_data_membership_to_recover() {
         let mut cfg = BootConfig {
-            identity_zones: vec![identity_zone(contracts::ROOT_ZONE_ID)],
+            identity_zones: contracts::RESERVED_ZONE_IDS
+                .iter()
+                .map(|id| identity_zone(id))
+                .collect(),
             ..cfg_with(vec![], vec![], vec![], BTreeMap::new())
         };
         assert_eq!(
@@ -740,7 +743,7 @@ mod tests {
                 );
                 assert!(
                     mounts.is_empty(),
-                    "DT_MOUNT entries replay via raft state, not boot dispatch"
+                    "a joiner discovers published mounts from its peers"
                 );
             }
             other => panic!("expected JoinFederationZones, got {other:?}"),
