@@ -2028,6 +2028,25 @@ pub(crate) fn assert_snapshots_equal(left: &[u8], right: &[u8]) {
     assert_eq!(left.last_applied, right.last_applied);
 }
 
+fn snapshot_rows(tree: &RedbTree, excluded_key: Option<&[u8]>) -> Result<HashMap<String, Vec<u8>>> {
+    let mut rows = HashMap::new();
+    for row in tree.iter() {
+        let (key, value) = row?;
+        if Some(key.as_slice()) == excluded_key {
+            continue;
+        }
+        let key = String::from_utf8(key).map_err(|error| {
+            super::RaftError::Storage(format!(
+                "invalid snapshot key in {}: {}",
+                tree.name(),
+                error.utf8_error()
+            ))
+        })?;
+        rows.insert(key, value);
+    }
+    Ok(rows)
+}
+
 impl FullStateMachine {
     /// Shared command dispatch — the actual redb operations.
     ///
@@ -3144,44 +3163,10 @@ impl StateMachine for FullStateMachine {
     }
 
     fn snapshot(&self) -> Result<Vec<u8>> {
-        let mut metadata = HashMap::new();
-        for item in self.metadata.iter() {
-            let (key, value) = item?;
-            // The snapshot header carries the applied index. Every other row belongs to the image.
-            if key == KEY_LAST_APPLIED {
-                continue;
-            }
-            let path = String::from_utf8(key).map_err(|err| {
-                super::RaftError::Storage(format!(
-                    "invalid metadata key in {TREE_METADATA}: {}",
-                    err.utf8_error()
-                ))
-            })?;
-            metadata.insert(path, value);
-        }
-
-        // R19.1b': serialize stream_entries as its own map. Keys are
-        // opaque so no ``__``-prefix filtering here; consumers rely on
-        // the dedicated tree to keep them separate from file metadata.
-        let mut stream_entries = HashMap::new();
-        for item in self.stream_entries.iter() {
-            let (key, value) = item?;
-            if let Ok(k) = String::from_utf8(key) {
-                stream_entries.insert(k, value);
-            }
-        }
-
-        // Cluster-control records — same rationale as stream_entries: a
-        // dedicated map so they travel in the snapshot without ever
-        // touching the file-metadata map. Keys are the composite
-        // ``namespace\0key`` verbatim.
-        let mut control_state = HashMap::new();
-        for item in self.control_state.iter() {
-            let (key, value) = item?;
-            if let Ok(k) = String::from_utf8(key) {
-                control_state.insert(k, value);
-            }
-        }
+        // The snapshot carries the applied index separately from the committed metadata.
+        let metadata = snapshot_rows(&self.metadata, Some(KEY_LAST_APPLIED))?;
+        let stream_entries = snapshot_rows(&self.stream_entries, None)?;
+        let control_state = snapshot_rows(&self.control_state, None)?;
 
         // Snapshot the advisory map under its own mutex. One clone of
         // the BTreeMap is cheap (shallow tree copy) and lets us drop
