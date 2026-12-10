@@ -13,14 +13,29 @@ pub(crate) struct NamespaceView {
 impl FullStateMachine {
     pub(crate) fn namespace_view(&self) -> Result<NamespaceView> {
         let txn = self.metadata.raw_db().begin_read().map_err(failed)?;
-        let metadata = txn
-            .open_table(TableDefinition::new(TREE_METADATA))
-            .map_err(failed)?;
-        Ok(NamespaceView { txn, metadata })
+        NamespaceView::open(txn)
     }
 }
 
 impl NamespaceView {
+    pub(super) fn open(txn: ReadTransaction) -> Result<Self> {
+        let metadata = txn
+            .open_table(TableDefinition::new(TREE_METADATA))
+            .map_err(failed)?;
+        Ok(Self { txn, metadata })
+    }
+
+    pub(super) fn transaction(&self) -> &ReadTransaction {
+        &self.txn
+    }
+
+    pub(super) fn applied_index(&self) -> Result<u64> {
+        let value = self
+            .metadata
+            .get(super::super::KEY_LAST_APPLIED)
+            .map_err(failed)?;
+        super::super::decode_last_applied(value.as_ref().map(|v| v.value()))
+    }
     /// Visit the root and its descendants at one applied index. An empty prefix
     /// selects all absolute paths, including the zone root.
     pub(crate) fn visit_subtree(

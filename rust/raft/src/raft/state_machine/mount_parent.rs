@@ -3,6 +3,11 @@ use super::mount_references::{Decision, Receipt};
 use serde::{Deserialize, Serialize};
 
 #[cfg(all(feature = "grpc", has_protos))]
+mod inspection;
+#[cfg(all(feature = "grpc", has_protos))]
+pub use inspection::{inspect_published_mounts, PublishedMounts};
+
+#[cfg(all(feature = "grpc", has_protos))]
 mod namespace_view;
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use namespace_view::NamespaceView;

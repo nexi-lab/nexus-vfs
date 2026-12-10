@@ -795,6 +795,10 @@ enum Cmd {
         /// lag) instead of the stopped daemon's on-disk state.
         #[arg(long)]
         live: bool,
+        /// Print the mounts at the local Raft commit of one stopped parent zone
+        /// as JSON. Pending committed entries require recovery first.
+        #[arg(long, requires = "zone", conflicts_with = "live")]
+        mounts: bool,
         /// With `--live`: how long a peer may hold Snapshot/Probe, or an
         /// index stand still behind the commit index, before it alarms.
         #[arg(long, default_value_t = nexus_raft::raft::REPLICATION_STALL.as_secs(), requires = "live")]
@@ -1324,12 +1328,18 @@ where
                 Some(Cmd::Auth { action }) => run_auth(args.common, action).await,
                 Some(Cmd::ForeignCa { action }) => run_foreign_ca(args.common, action).await,
                 Some(Cmd::Doctor {
+                    zone: Some(zone),
+                    mounts: true,
+                    ..
+                }) => doctor::published_mounts(args.common.inspection_root()?, &zone),
+                Some(Cmd::Doctor {
                     zone, live: false, ..
                 }) => doctor::run(args.common.inspection_root()?, zone.as_deref()),
                 Some(Cmd::Doctor {
                     zone,
                     live: true,
                     stall_secs,
+                    ..
                 }) => {
                     let data_dir = args.common.inspection_root()?;
                     let host = nexus_raft::node_storage::host_directory(data_dir)?;

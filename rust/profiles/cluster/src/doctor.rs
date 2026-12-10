@@ -303,6 +303,21 @@ fn discover_zones(data_dir: &Path, zone_filter: Option<&str>) -> Result<Vec<(Str
     Ok(zones)
 }
 
+pub(super) fn published_mounts(data_dir: &Path, zone: &str) -> Result<()> {
+    anyhow::ensure!(
+        !discover_zones(data_dir, Some(zone))?.is_empty(),
+        "no zone '{zone}' found under {}",
+        data_dir.display()
+    );
+    let replica = nexus_raft::raft::ZonePersistence::open(data_dir, zone)?;
+    let image = nexus_raft::raft::mount_parent::inspect_published_mounts(&replica)
+        .with_context(|| format!("inspect published mounts for '{zone}'"))?;
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, &image)?;
+    writeln!(out)?;
+    Ok(())
+}
+
 /// Audit each zone's persisted Raft state; returns the number alarmed.
 fn audit_zones(
     data_dir: &Path,
@@ -329,29 +344,24 @@ fn audit_zones(
 
     let mut alarmed = 0usize;
     for (zone_id, raft_dir) in zones {
-        let storage = match RaftStorage::open(&raft_dir) {
+        let disk = match RaftStorage::inspect(&raft_dir) {
             Ok(s) => s,
             Err(e) => {
                 println!("## zone '{zone_id}'");
-                println!("  ALARM  STORAGE_LOCKED: could not open raft storage at {} — is the daemon still running?  {e}", raft_dir.display());
+                match e {
+                    nexus_raft::raft::RaftError::DataDirLocked(_) => {
+                        println!("  ALARM  STORAGE_LOCKED: {e}");
+                    }
+                    _ => println!("  ALARM  STORAGE_UNREADABLE: {e}"),
+                }
                 println!();
                 alarmed += 1;
                 continue;
             }
         };
-        // RaftStorage exposes the storage state via inherent _impl
-        // methods (the raft-rs `Storage` trait methods all delegate
-        // to these); using them directly keeps the trait out of
-        // scope here.
-        let state = storage
-            .initial_state_impl()
-            .map_err(|e| anyhow::anyhow!("zone '{zone_id}': initial_state: {e:?}"))?;
-        let last_log_index = storage
-            .last_index_impl()
-            .map_err(|e| anyhow::anyhow!("zone '{zone_id}': last_index: {e:?}"))?;
-        let first_log_index = storage
-            .first_index_impl()
-            .map_err(|e| anyhow::anyhow!("zone '{zone_id}': first_index: {e:?}"))?;
+        let state = disk.state;
+        let last_log_index = disk.last_index;
+        let first_log_index = disk.first_index;
 
         println!("## zone '{zone_id}'");
         println!(

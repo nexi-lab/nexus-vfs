@@ -33,6 +33,39 @@ const MOUNT: &str = "/agents";
 const PUBLISHES_NOTHING: &str = "this node publishes NO federation zone";
 const PUBLISHES_SOMETHING: &str = "federation zone(s) — a joiner pointed here";
 
+fn stopped_mounts(data: &std::path::Path, env: &[(&str, &str)], zone: &str) -> serde_json::Value {
+    let files = [
+        data.join(zone).join("raft/raft.redb"),
+        data.join(zone).join("sm"),
+    ];
+    let before = files.each_ref().map(|file| std::fs::read(file).unwrap());
+    let args = [
+        "doctor",
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--zone",
+        zone,
+    ];
+    let (ok, out, err) = cli(env, &args);
+    assert!(ok, "{out} {err}");
+    let (ok, out, err) = cli(env, &[&args[..], &["--mounts"]].concat());
+    assert!(ok, "{out} {err}");
+    for (file, original) in files.iter().zip(before) {
+        assert!(
+            std::fs::read(file).unwrap() == original,
+            "doctor modified {}",
+            file.display()
+        );
+    }
+    let image: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(image["zone"], zone);
+    let applied = image["local_applied_index"].as_u64().unwrap();
+    let commit = image["local_commit_index"].as_u64().unwrap();
+    assert_eq!(applied, commit);
+    assert!(commit > 0 && commit <= image["local_last_log_index"].as_u64().unwrap());
+    image
+}
+
 fn env<'a>(data: &'a str, id: &'a str, adv: &'a str) -> Vec<(&'a str, &'a str)> {
     vec![
         ("NEXUS_DATA_DIR", data),
@@ -42,6 +75,28 @@ fn env<'a>(data: &'a str, id: &'a str, adv: &'a str) -> Vec<(&'a str, &'a str)> 
         ("NEXUS_INSECURE_NO_AUTH", "true"),
         ("RUST_LOG", LOG_FILTER),
     ]
+}
+
+#[test]
+fn doctor_identifies_an_unreadable_log_and_preserves_the_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log_dir = tmp.path().join("parent/raft");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log = log_dir.join("raft.redb");
+    let bytes = b"invalid database header";
+    std::fs::write(&log, bytes).unwrap();
+    let (ok, out, err) = cli(
+        &[],
+        &[
+            "doctor",
+            "--data-dir",
+            tmp.path().to_str().unwrap(),
+            "--zone",
+            "parent",
+        ],
+    );
+    assert!(!ok && out.contains("STORAGE_UNREADABLE"), "{out} {err}");
+    assert_eq!(std::fs::read(log).unwrap(), bytes);
 }
 
 /// A plain daemon — no `--cluster-init*` — must say it publishes nothing.
@@ -308,6 +363,108 @@ async fn release_after_election(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_mount_inventory_requires_the_committed_parent_namespace() {
+    use nexus_raft::transport::proto::{
+        zone_api_service_client::ZoneApiServiceClient, GetClusterInfoRequest,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let env = env(data.to_str().unwrap(), identity.to_str().unwrap(), &addr);
+    let args = ["--bind-addr", &addr];
+    let sm = data.join("parent/sm");
+    let log = data.join("parent/raft/raft.redb");
+    let earlier = tmp.path().join("earlier-sm");
+
+    let mut daemon = Daemon::spawn(&args, &env);
+    daemon.wait_ready(BUDGET).await.unwrap();
+    let mut client = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+    for zone in ["parent", "books"] {
+        client
+            .zone_create(zone, &format!("create-{zone}"), "")
+            .await
+            .unwrap();
+    }
+    after_election(async || {
+        client
+            .zone_mount("parent", "/old", "books", "old", "")
+            .await
+    })
+    .await
+    .unwrap();
+    drop(client);
+    drop(daemon);
+    std::fs::copy(&sm, &earlier).unwrap();
+
+    let mut daemon = Daemon::spawn(&args, &env);
+    daemon.wait_ready(BUDGET).await.unwrap();
+    let mut client = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+    after_election(async || {
+        client
+            .zone_mount("parent", "/new", "books", "new", "")
+            .await
+    })
+    .await
+    .unwrap();
+    release_after_election(&mut client, "parent", "/old", "remove-old").await;
+    drop(client);
+    drop(daemon);
+    let current = stopped_mounts(&data, &env, "parent");
+    let expected = &current["published_mounts"];
+    assert_eq!(expected.as_array().unwrap().len(), 1);
+    assert_eq!(expected[0]["path"], "/new");
+
+    // A crash can leave the commit durable before the corresponding apply.
+    // Use two real cuts of the same history and retain the later log.
+    std::fs::copy(&earlier, &sm).unwrap();
+    let files = [&sm, &log];
+    let before = files.map(|file| std::fs::read(file).unwrap());
+    let (ok, out, err) = cli(
+        &env,
+        &[
+            "doctor",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--zone",
+            "parent",
+            "--mounts",
+        ],
+    );
+    assert!(
+        !ok && out.is_empty() && err.contains("committed entries awaiting application"),
+        "{out} {err}"
+    );
+    for (file, original) in files.into_iter().zip(before) {
+        assert!(
+            std::fs::read(file).unwrap() == original,
+            "inspection changed {}",
+            file.display()
+        );
+    }
+
+    let mut daemon = Daemon::spawn(&args, &env);
+    daemon.wait_ready(BUDGET).await.unwrap();
+    // Access the on-demand parent without proposing a namespace mutation.
+    let mut client = ZoneApiServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    client
+        .get_cluster_info(GetClusterInfoRequest {
+            zone_id: "parent".into(),
+        })
+        .await
+        .unwrap();
+    drop(client);
+    drop(daemon);
+    assert_eq!(
+        stopped_mounts(&data, &env, "parent")["published_mounts"],
+        *expected
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
@@ -336,11 +493,49 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
     )
     .await
     .unwrap();
+    let (ok, out, err) = cli(
+        &e,
+        &[
+            "doctor",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--zone",
+            "original",
+        ],
+    );
+    assert!(!ok && out.contains("STORAGE_LOCKED"), "{out} {err}");
+    let (ok, out, err) = cli(
+        &e,
+        &[
+            "doctor",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--zone",
+            "original",
+            "--mounts",
+        ],
+    );
+    assert!(
+        !ok && out.is_empty() && err.contains("inspect published mounts"),
+        "{out} {err}"
+    );
     drop(rt);
     drop(founder);
 
     let retained = tmp.path().join("stopped-books");
     std::fs::rename(data.join("books"), &retained).unwrap();
+    let image = stopped_mounts(&data, &e, "original");
+    let routes = image["published_mounts"].as_array().unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0]["path"], "/tree/shelf");
+    assert_eq!(routes[0]["target_zone"], "books");
+    assert!(routes[0]["grant"]["generation"].as_u64().unwrap() > 0);
+    assert!(uuid::Uuid::parse_str(routes[0]["grant"]["target_id"].as_str().unwrap()).is_ok());
+    assert!(uuid::Uuid::parse_str(image["parent_id"].as_str().unwrap()).is_ok());
+    assert_eq!(
+        stopped_mounts(&data, &e, "shared")["published_mounts"],
+        serde_json::json!([])
+    );
     let args = [
         "--bind-addr",
         &adv,
@@ -435,6 +630,14 @@ async fn upgrade_preserves_an_rc21_nested_mount_on_an_offline_parent() {
         ],
     );
     assert!(ok && out.contains("(1 entries copied)"), "{out} {err}");
+    let image = stopped_mounts(&data, &e, "historical");
+    let routes = image["published_mounts"].as_array().unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0]["path"], "/shelf");
+    assert_eq!(routes[0]["target_zone"], "books");
+    assert_eq!(routes[0]["target_subtree"], "/");
+    assert_eq!(routes[0]["metadata_blake3"].as_str().unwrap().len(), 64);
+    assert!(image["parent_id"].is_null() && routes[0]["grant"].is_null());
     let copy_history = [
         "--bind-addr",
         &adv,
