@@ -130,7 +130,7 @@ jobs:
         run: python3 scripts/e2e/cluster_binary_enrollment.py prepare --output "$RUNNER_TEMP/release-enrollment"
 
       - name: Build release binary
-        run: python scripts/ci/build_release_with_map.py --package ${{ matrix.package }} --bin ${{ matrix.bin }} --artifact ${{ matrix.artifact_name }} --output "${{ runner.temp }}/cluster-link-maps" ${{ matrix.features && format('--features {0}', matrix.features) || '' }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+        run: python scripts/ci/build_cluster_release.py --package ${{ matrix.package }} --bin ${{ matrix.bin }} --map "${{ runner.temp }}/cluster-link-maps/${{ matrix.artifact_name }}.map" ${{ matrix.features && format('--features {0}', matrix.features) || '' }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
       - name: Qualify the optimized binary before publication
         if: matrix.artifact_name == 'nexusd-cluster-linux-x86_64'
@@ -145,7 +145,7 @@ jobs:
           if-no-files-found: error
 
       - name: Build the separate operator client
-        run: python scripts/ci/build_release_with_map.py --package nexus-cluster --bin nexus-agent-enroll --artifact ${{ matrix.operator_artifact_name }} --output "${{ runner.temp }}/cluster-link-maps" --features operator-agent-enrollment ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+        run: python scripts/ci/build_cluster_release.py --package nexus-cluster --bin nexus-agent-enroll --map "${{ runner.temp }}/cluster-link-maps/${{ matrix.operator_artifact_name }}.map" --features operator-agent-enrollment ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
       - name: Check daemon and operator client sizes
         shell: bash
