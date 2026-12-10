@@ -1,6 +1,10 @@
 //! Real mTLS control-plane refusal, not an Agent/VFS mock. All CA keys and
 //! consensus data are isolated; no fleet endpoint or model is used.
 #![cfg(all(feature = "grpc", has_protos))]
+#[path = "node_rpc_boundaries/advisory_reader_recovery.rs"]
+mod advisory_reader_recovery;
+#[path = "node_rpc_boundaries/advisory_readers.rs"]
+mod advisory_readers;
 mod common;
 #[path = "node_rpc_boundaries/enrollment.rs"]
 mod enrollment;

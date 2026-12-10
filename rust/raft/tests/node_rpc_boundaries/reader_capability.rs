@@ -120,6 +120,13 @@ async fn empty_durable_reader_reply_cannot_qualify_transport_on_the_same_node_ch
     for attempt in 1..=2 {
         let mut client = clients.get_node(&peer).await.unwrap();
         client.prepare_replica_control_reader("root").await.unwrap();
+        let absent = client
+            .prepare_advisory_lease_reader("root", 1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(absent, TransportError::Status(ref status) if status.code() == tonic::Code::Unimplemented)
+        );
         let error = client
             .prepare_replica_control_transport("root")
             .await

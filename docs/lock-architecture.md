@@ -8,7 +8,7 @@
 
 | What | Where | Latency | Scope |
 |------|-------|---------|-------|
-| **LockManager** (I/O + advisory) | `rust/kernel/src/lock_manager.rs` | ~200ns (I/O) / ~5μs (advisory local) / ~5-10ms (advisory Raft) | I/O: local condvar. Advisory: local or Raft-distributed |
+| **LockManager** (I/O + advisory) | `rust/kernel/src/core/lock/mod.rs` | ~200ns (I/O) / ~5μs (advisory local) / ~5-10ms (advisory Raft) | I/O: local condvar. Advisory: local or Raft-distributed |
 | **VFSSemaphore** | `rust/kernel/src/semaphore.rs` | ~200ns Rust | Local, holder-tracked counting semaphore |
 | ~12 `asyncio.Semaphore` | scattered | — | Ad-hoc concurrency bounding |
 
@@ -26,7 +26,7 @@
 
 ### 2.1 LockManager — I/O serialization
 
-`rust/kernel/src/lock_manager.rs`. Pure Rust, condvar-based. ~200ns.
+`rust/kernel/src/core/lock/mod.rs`. Pure Rust, condvar-based. ~200ns.
 Wired into every mutating syscall via `Kernel::sys_write`/`sys_read`:
 
 ```
@@ -99,7 +99,7 @@ using a node-local table. Bare embedded kernels retain their local backend.
 ┌──────────────────────────────────────┬──────────────────────────────────────┐
 │  I/O Lock (Rust LockManager)         │  Advisory Lock (Rust LockManager)    │
 ├──────────────────────────────────────┼──────────────────────────────────────┤
-│  Condvar-based per-path RW lock      │  VFSSemaphore / Raft — redb storage  │
+│  Condvar-based per-path RW lock      │  Backend-owned holder table          │
 │  ~200ns, sync                        │  ~5μs standalone / ~ms Raft          │
 │  Process-scoped (crash → released)   │  TTL-based (expire → released)       │
 │  Kernel-internal (sys_read/write)    │  User/service-facing (coordination)  │
@@ -110,14 +110,33 @@ using a node-local table. Bare embedded kernels retain their local backend.
 **Fingerprint**: Advisory locks require `ttl > 0` (mandatory, prevents orphans).
 I/O locks have no TTL (kernel manages lifecycle in try/finally).
 
-**Restart behavior**: Advisory locks survive in redb. Dead holders stop renewing →
-TTL expires → auto-released. No orphans.
+A standalone process starts with an empty local holder table. A full Raft replica
+restores its holder table from its snapshot and replays committed lock entries
+after that index. A later durable metadata index may cover those same entries.
+Mount readers keep the same read-only view when a snapshot replaces the table.
+
+The active format on existing shared mounts uses the timestamps in committed
+commands. A prepared fixed-local replica can reopen a versioned snapshot whose
+grants also carry their last applied revision and promised duration. In that
+format a projected wall-clock expiry alone cannot free a revisioned holder.
+The leader can prepare the readers of a managed group while the group continues
+to use its existing lock format. Before contacting any member, the leader
+obtains an applied Raft ReadIndex and rechecks the original term and member
+configuration. It then contacts every configured member, including
+learners and witnesses, using that member's authenticated Node channel. Each
+member checks the sender against its locally recognized leader and applied term
+before recording the disk requirement. If quorum disappears after confirmation,
+some disks can have completed preparation. A retry can reuse those disks.
+Completion checks the original term and membership again on the same driver.
+An older member or a change in membership requires a fresh attempt. Live
+replication of the revisioned format and admission of future members still need
+their own qualification before activation.
 
 ### 3.3 Kernel Ownership Model
 
 ```
 // Rust Kernel::new() creates LockManager (kernel owns)
-lock_manager: Arc<LockManager>,  // local VFSSemaphore by default
+lock_manager: Arc<LockManager>,  // LocalLocks for the embedded kernel
 
 // Federation: advisory syscall routes path → (zone, subtree key).
 // DistributedCoordinator::locks_for_zone(zone) → that zone's Locks backend.
@@ -148,9 +167,9 @@ Exposed via kernel syscalls:
 
 | Profile | Metastore | LockManager mode |
 |---------|-----------|-----------------|
-| minimal / embedded | redb | local (VFSSemaphore) |
-| lite / full | redb | local (VFSSemaphore) |
-| cloud / federation | redb + Raft | distributed (auto-upgrade at mount) |
+| minimal / embedded | redb | local holder table |
+| lite / full | redb | local holder table |
+| cloud / federation | redb + Raft | zone backend selected by mount |
 | remote | RemoteMetastore | None (server-side) |
 
 ---
@@ -159,8 +178,8 @@ Exposed via kernel syscalls:
 
 | Primitive | Location | Latency | Visibility | TTL | Scope |
 |-----------|----------|---------|------------|-----|-------|
-| LockManager (I/O) | `rust/kernel/src/lock_manager.rs` | ~200ns | Kernel-internal | No | Local (condvar) |
-| LockManager (advisory) | `rust/kernel/src/lock_manager.rs` | ~5μs / ~5-10ms | User-facing (sys_lock) | Yes | Local or Raft-distributed |
+| LockManager (I/O) | `rust/kernel/src/core/lock/mod.rs` | ~200ns | Kernel-internal | No | Local (condvar) |
+| LockManager (advisory) | `rust/kernel/src/core/lock/mod.rs` | ~5μs / ~5-10ms | User-facing (sys_lock) | Yes | Local or Raft-distributed |
 | VFSSemaphore | `rust/kernel/src/semaphore.rs` | ~200ns | Kernel-authored stdlib | Yes | Local |
 
 ---
@@ -171,12 +190,9 @@ Exposed via kernel syscalls:
 advisory lock (user-facing, TTL-based) are fundamentally different.
 Like Linux `i_rwsem` vs `flock(2)`.
 
-**D2: Advisory locks are metadata** — stored in redb `sm_locks` table (separate from
-FileMetadata), queryable, Raft-replicated in federation. Like HDFS leases in NameNode.
+**D2. Advisory lock state** lives in the owning backend's holder table. A replicated zone rebuilds its table from its Raft snapshot and committed log suffix.
 
-**D3: Kernel-owned, not service-owned** — Rust `Kernel::new()` constructs `LockManager`.
-Federation auto-upgrades via `upgrade_to_distributed()` at DLC mount time when
-Raft handle is provided — no Python factory wiring needed.
+**D3. Mount routing** selects the zone and subtree for advisory operations. The distributed coordinator supplies that zone’s lock backend. The local backend serves node-private paths.
 Exposed via kernel syscalls: `sys_lock`/`sys_unlock` (Tier 1), `lock_acquire`/`lock()`/`locked()` (Tier 2).
 Lock info via `sys_stat(include_lock=True)`, lock listing via `sys_readdir("/__sys__/locks/")`.
 
@@ -211,8 +227,8 @@ L1 (VFS I/O)  →  L2 (Advisory/Raft)  →  L3 (asyncio)  →  L4 (threading)
 
 | Layer | Lock | Location | Typical Latency |
 |-------|------|----------|-----------------|
-| L1 | VFS I/O locks | `rust/kernel/src/lock_manager.rs` | ~200ns (Rust condvar) |
-| L2 | Advisory/Raft locks | `rust/kernel/src/lock_manager.rs` | ~5μs (local) / ~5-10ms (Raft) |
+| L1 | VFS I/O locks | `rust/kernel/src/core/lock/mod.rs` | ~200ns (Rust condvar) |
+| L2 | Advisory/Raft locks | `rust/kernel/src/core/lock/mod.rs` | ~5μs (local) / ~5-10ms (Raft) |
 | L3 | asyncio primitives | pipes, streams, asyncio.Semaphore | ~1μs |
 | L4 | threading locks | `file_watcher.py` `_waiters_lock`, `semaphore.py` `_mu` | ~1μs |
 
@@ -251,6 +267,6 @@ DFUSE found that normal I/O acquires `inode lock → lease lock`, but lease
 revocations acquire `lease lock → inode lock`. Nexus equivalent:
 `inode lock` ≈ VFSLockManager (L1), `lease lock` ≈ RaftLockManager (L2).
 
-**References:** `rust/kernel/src/lock_manager.rs`, `rust/kernel/src/kernel.rs` (write path lock scope),
+**References:** `rust/kernel/src/core/lock/mod.rs`, `rust/kernel/src/kernel.rs` (write path lock scope),
 `rust/kernel/src/dispatch.rs` (observer dispatch), `lib/lock_order.py` (assertions),
 DFUSE paper: https://arxiv.org/abs/2503.18191

@@ -11,7 +11,7 @@ use super::proto::nexus::raft::{
     DiscoverZonesRequest, EcReplicationEntry, ExtendLock, GetClusterInfoRequest, GetCrlRequest,
     GetLockInfo, GetMetadata, JoinClusterRequest, JoinZoneRequest, ListForeignCasRequest,
     ListKeysRequest, ListMetadata, ListSessionMintersRequest, MintAgentRequest, MintKeyRequest,
-    MintSessionAgentRequest, PrepareReplicaControlReaderRequest,
+    MintSessionAgentRequest, PrepareAdvisoryLeaseReaderRequest, PrepareReplicaControlReaderRequest,
     PrepareReplicaControlReaderResponse, ProposeRequest, PutMetadata, QueryRequest, RaftCommand,
     RaftQuery, RegisterForeignCaRequest, ReleaseLock, RemoveVoterRequest,
     RenewLocalNodeCertificateRequest, RenewNodeCertificateRequest, RenewSessionAgentRequest,
@@ -461,22 +461,41 @@ impl RaftClient {
         Ok(())
     }
 
-    async fn prepare_reader(
-        &mut self,
-        zone_id: &str,
-    ) -> Result<PrepareReplicaControlReaderResponse> {
+    fn reader_preparation_client(&mut self) -> Result<&mut ZoneTransportServiceClient<Channel>> {
         if !self.is_node_channel {
             return Err(TransportError::Connection(
                 "storage reader preparation requires an exact cluster Node channel".into(),
             ));
         }
+        self.inner_mut()
+    }
+
+    async fn prepare_reader(
+        &mut self,
+        zone_id: &str,
+    ) -> Result<PrepareReplicaControlReaderResponse> {
         Ok(self
-            .inner_mut()?
+            .reader_preparation_client()?
             .prepare_replica_control_reader_v1(PrepareReplicaControlReaderRequest {
                 zone_id: zone_id.to_owned(),
             })
             .await?
             .into_inner())
+    }
+
+    /// The v1 method acknowledges the destination's lease reader floor for this zone.
+    pub async fn prepare_advisory_lease_reader(
+        &mut self,
+        zone_id: &str,
+        leader_term: u64,
+    ) -> Result<()> {
+        self.reader_preparation_client()?
+            .prepare_advisory_lease_reader_v1(PrepareAdvisoryLeaseReaderRequest {
+                zone_id: zone_id.to_owned(),
+                leader_term,
+            })
+            .await?;
+        Ok(())
     }
 
     /// Send a raw raft-rs message to this node.

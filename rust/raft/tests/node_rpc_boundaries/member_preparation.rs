@@ -8,7 +8,7 @@ use nexus_raft::{
     transport::{NodeAddress, PeerMap, SharedPeerMap},
 };
 
-fn routes(id: u64, members: &[(u64, u64, &str)]) -> SharedPeerMap {
+pub(super) fn routes(id: u64, members: &[(u64, u64, &str)]) -> SharedPeerMap {
     let mut peers = PeerMap::new(id);
     for (member, address_id, address) in members {
         peers.observe(
@@ -19,7 +19,7 @@ fn routes(id: u64, members: &[(u64, u64, &str)]) -> SharedPeerMap {
     Arc::new(std::sync::RwLock::new(peers))
 }
 
-async fn leader(
+pub(super) async fn leader(
     first: &RunningNode,
     zone: &str,
     members: &[u64],
@@ -99,6 +99,67 @@ async fn no_activation(node: &ZoneConsensus<FullStateMachine>) {
         .with_state_machine(|state| state.replica_control_activation().unwrap())
         .await
         .is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_voting_majority_preserves_both_readers_on_the_reachable_learner() {
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let first = RunningNode::start(1, node_tls(&ca, &key, 1)).await;
+    let learner = RunningNode::start(2, node_tls(&ca, &key, 2)).await;
+    let voter = RunningNode::start(3, node_tls(&ca, &key, 3)).await;
+    let zone = "preparation-quorum";
+    let runtime = tokio::runtime::Handle::current();
+    let replica = learner.registry.join_zone(zone, false, &runtime).unwrap();
+    let other = voter.registry.join_zone(zone, false, &runtime).unwrap();
+    let mut node = leader(&first, zone, &[2, 3]).await;
+    for (id, address) in [(2, &learner.address), (3, &voter.address)] {
+        assert!(first.registry.learn_peer_address(zone, id, address));
+    }
+    node.set_forward_ctx(
+        pool(node_tls(&ca, &key, 1)),
+        routes(1, &[(2, 2, &learner.address), (3, 3, &voter.address)]),
+        zone.into(),
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let members = node.membership().await.unwrap();
+            if members.is_caught_up_learner(2) && members.is_caught_up_learner(3) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both learners caught up before promoting the second voter");
+    node.propose_conf_change(raft::eraftpb::ConfChangeType::AddNode, 3, Vec::new())
+        .await
+        .unwrap();
+    assert!(node.membership().await.unwrap().is_voter(3));
+    tokio::time::timeout(Duration::from_secs(5), node.read_linearizable(|_| ()))
+        .await
+        .expect("the two voters confirmed a read before shutdown")
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    replica
+        .await_applied(node.applied_index(), deadline)
+        .await
+        .unwrap();
+    drop(other);
+    voter.stop().await;
+    let (control, leases) = tokio::join!(
+        node.prepare_replica_control_members(),
+        node.prepare_advisory_lease_members(),
+    );
+    assert!(control.is_err());
+    assert!(leases.is_err());
+    no_activation(&replica).await;
+    drop((node, replica));
+    let directory = learner.stop().await;
+    first.stop().await;
+    let storage =
+        nexus_raft::raft::RaftStorage::open(directory.path().join(zone).join("raft")).unwrap();
+    assert!(!storage.replica_control_reader_required().unwrap());
+    assert!(!storage.advisory_lease_reader_required().unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

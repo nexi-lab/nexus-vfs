@@ -294,6 +294,31 @@ Together these three restore commit-log linearity across the wipe boundary witho
 
 Cross-refs (raft-rs 0.7 source at `~/.cargo/registry/src/index.crates.io-*/raft-0.7.0/src/`): `commit_to` invariant at `raft_log.rs:286`; leader-side heartbeat commit computation at `raft.rs:868`; `ProgressTracker::apply_conf` drop+insert at `tracker.rs:370` and `Progress::new` matched-zero init at `tracker/progress.rs:60-72`.
 
+##### Restoring the last stopped copy of a sole voter
+
+This procedure covers a zone with one full voter and no other members. The copy must include the final acknowledged writes. Any later commits on the old owner fall outside that recovery point.
+
+1. Record the zone membership and Node ID. Stop the owner and prevent its supervisor from restarting it. Keep it stopped while copying and after transferring ownership.
+2. Copy the complete data and identity directories, the configured root filesystem and any separately managed content backends at the same recovery point. Preserve their access controls. The data directory includes Node certificates, Raft state and the disk's reader requirements. Keep the backup offline and restore a separate working copy.
+3. Use a binary that supports the stored format. Run `nexusd-cluster doctor --data-dir <restored-data> --zone <zone>` against the stopped working copy. Start the daemon with its restored storage, identity, mounts and normal serving address. Existing membership resumes without a bootstrap command.
+4. Wait for the zone to elect its voter. Confirm the original Node ID and roster. Use an existing client credential to read a known file and check its content ID. While a test lease is still valid, verify that a competing acquire is refused and its original holder can renew and release it.
+
+The packaged-binary rehearsal creates a private zone, prepares its lease reader, and checks the restored file, original receiver and an older reader's refusal. It requires Python 3.9 or later and `grpcurl` on PATH. Run it from a source checkout.
+
+```sh
+python3 scripts/e2e/stopped_voter_recovery.py --daemon <candidate-binary> --previous-daemon <rc.21-binary>
+```
+
+##### Rolling a voting member before lease format activation
+
+The mixed-version rehearsal enrolls three full voters with separate data directories and Node certificates. It stops one candidate so an rc.21 voter must participate in the majority that renews the original lease and commits a mailbox entry. It then upgrades that voter in place and checks the content, stream offset and original holder through its public VFS endpoint. Finally all three disks can acknowledge reader preparation. Group activation and joining a member to an activated zone require separate qualification.
+
+Use Python 3.9 or later and `grpcurl` on PATH. Each run creates its own temporary cluster.
+
+```sh
+python3 scripts/e2e/rolling_voter_lease.py --daemon <candidate-binary> --previous-daemon <rc.21-binary>
+```
+
 ##### Diagnosing a peer that cannot be reached
 
 Earned during a Win↔Mac bring-up, where the joining side spent a round trip on

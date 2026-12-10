@@ -21,8 +21,12 @@ pub use contracts::lock_state::{HolderInfo, LockAcquireResult, LockEntry, LockIn
 
 use super::Result;
 
+mod advisory;
 mod conditional_metadata;
 mod crl_control;
+mod lease_snapshot;
+use advisory::ZoneLockState;
+pub use advisory::ZoneLockView;
 mod metadata_rename;
 mod node_identity;
 mod protected_metadata;
@@ -492,9 +496,9 @@ pub trait StateMachine: Send + Sync {
         &mut self,
         image: &raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::SnapshotReaders,
     ) -> Result<HashMap<u64, Vec<u8>>> {
-        self.validate_raft_snapshot(image, policy, replica_reader)?;
+        self.validate_raft_snapshot(image, policy, readers.replica_control)?;
         if self.last_applied_index() < image.get_metadata().index {
             self.restore_snapshot(&image.data)?;
         }
@@ -616,17 +620,10 @@ pub trait StateMachine: Send + Sync {
     /// Used to determine which log entries need to be applied after restart.
     fn last_applied_index(&self) -> u64;
 
-    /// Return a shared atomic counter reflecting ``last_applied_index``.
-    ///
-    /// Implementors that need to expose applied progress to sync readers
-    /// outside the state-machine's async RwLock return an ``Arc`` clone
-    /// of the atomic they own internally. Default is ``None`` — callers
-    /// that need the signal must then fall back to ``last_applied_index``
-    /// under the async lock.
-    ///
-    /// Only ``FullStateMachine`` implements this; witness / in-memory
-    /// test state machines return ``None`` because nothing outside
-    /// raft reads their applied progress.
+    /// Optionally publish the applied index directly to synchronous readers.
+    /// Return the same atomic that advances after successful state changes.
+    /// With the default, the driver samples `last_applied_index` under the
+    /// state-machine lock after each completed batch and snapshot install.
     fn last_applied_shared(&self) -> Option<Arc<AtomicU64>> {
         None
     }
@@ -651,24 +648,8 @@ pub trait StateMachine: Send + Sync {
         None
     }
 
-    /// Optional advisory-lock state handle.
-    ///
-    /// Returns a clone of the same ``Arc<Mutex<LockState>>`` the apply
-    /// path mutates. ``ZoneConsensus::new`` captures this handle BEFORE
-    /// wrapping the state machine in the async RwLock so sync callers
-    /// (notably ``DistributedLocks::new`` invoked from inside the
-    /// mount-apply callback that fires on a tokio worker thread) can
-    /// obtain the SSOT advisory Arc without ``RwLock::blocking_read`` —
-    /// which panics from inside a tokio runtime.
-    ///
-    /// The Arc identity is stable for the life of the state machine:
-    /// snapshot restore mutates the inner ``LockState`` under the same
-    /// parking_lot mutex (see ``FullStateMachine::restore_snapshot``).
-    ///
-    /// Only [`FullStateMachine`] returns ``Some``; witness / test
-    /// state machines return ``None`` because they don't carry advisory
-    /// locks.
-    fn advisory_handle(&self) -> Option<Arc<Mutex<LockState>>> {
+    /// A mount can retain this read view across committed grants and snapshot installs.
+    fn advisory_handle(&self) -> Option<ZoneLockView> {
         None
     }
 }
@@ -775,11 +756,22 @@ impl StateMachine for WitnessStateMachineInMemory {
         policy: super::MembershipPolicy,
         replica_reader: bool,
     ) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let snapshot: Snapshot = bincode::deserialize(data)?;
-        storage_admission::validate_snapshot_reader(&snapshot, policy, replica_reader)
+        storage_admission::validate_witness_image(data, policy, replica_reader, None)
+    }
+
+    #[cfg(feature = "consensus")]
+    fn validate_raft_snapshot(
+        &self,
+        image: &raft::eraftpb::Snapshot,
+        policy: super::MembershipPolicy,
+        replica_reader: bool,
+    ) -> Result<()> {
+        storage_admission::validate_witness_image(
+            &image.data,
+            policy,
+            replica_reader,
+            Some(image.get_metadata().index),
+        )
     }
 
     fn apply(&mut self, index: u64, _command: &Command) -> Result<CommandResult> {
@@ -810,7 +802,8 @@ const KEY_WITNESS_LAST_INDEX: &[u8] = b"__witness_last_index__";
 /// This is used for production witness nodes.
 pub struct WitnessStateMachine {
     log_tree: RedbTree,
-    last_index: u64,
+    last_stored_index: u64,
+    last_applied: u64,
 }
 
 impl WitnessStateMachine {
@@ -848,7 +841,8 @@ impl WitnessStateMachine {
 
         Ok(Self {
             log_tree,
-            last_index,
+            last_stored_index: last_index,
+            last_applied: 0,
         })
     }
 
@@ -860,11 +854,11 @@ impl WitnessStateMachine {
         let key = format!("log:{:020}", index);
         self.log_tree.set(key.as_bytes(), data)?;
 
-        if index > self.last_index {
-            self.last_index = index;
+        if index > self.last_stored_index {
             // Always write big-endian (consistent with rest of codebase)
             self.log_tree
                 .set(KEY_WITNESS_LAST_INDEX, &index.to_be_bytes())?;
+            self.last_stored_index = index;
         }
         Ok(())
     }
@@ -883,16 +877,27 @@ impl StateMachine for WitnessStateMachine {
         policy: super::MembershipPolicy,
         replica_reader: bool,
     ) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let snapshot: Snapshot = bincode::deserialize(data)?;
-        storage_admission::validate_snapshot_reader(&snapshot, policy, replica_reader)
+        storage_admission::validate_witness_image(data, policy, replica_reader, None)
+    }
+
+    #[cfg(feature = "consensus")]
+    fn validate_raft_snapshot(
+        &self,
+        image: &raft::eraftpb::Snapshot,
+        policy: super::MembershipPolicy,
+        replica_reader: bool,
+    ) -> Result<()> {
+        storage_admission::validate_witness_image(
+            &image.data,
+            policy,
+            replica_reader,
+            Some(image.get_metadata().index),
+        )
     }
 
     fn apply(&mut self, index: u64, _command: &Command) -> Result<CommandResult> {
         // Witness nodes don't apply commands - they just track the index
-        self.last_index = index;
+        self.last_applied = index;
         Ok(CommandResult::Success)
     }
 
@@ -907,7 +912,7 @@ impl StateMachine for WitnessStateMachine {
     }
 
     fn last_applied_index(&self) -> u64 {
-        self.last_index
+        self.last_applied
     }
 }
 
@@ -1047,16 +1052,6 @@ fn control_key(namespace: &str, key: &str) -> Vec<u8> {
     k
 }
 
-// R14: Advisory locks no longer have a redb tree. The BTreeMap in
-// `Arc<Mutex<LockState>>` is the single source of truth; persistence
-// happens via raft snapshots. This preserves raft's "apply = atomic
-// commit point" contract — reads and writes observe the same state
-// under the same mutex, and there is no two-phase window between a
-// BTreeMap mirror and a redb row where a crash could leave them
-// divergent. On startup the BTreeMap is rebuilt from a snapshot
-// (`restore_snapshot`) plus log replay; see `FullStateMachine::apply`
-// for the replay semantics.
-
 // ---------------------------------------------------------------------------
 // LWW (Last Writer Wins) helpers for EC conflict resolution
 // ---------------------------------------------------------------------------
@@ -1105,7 +1100,7 @@ fn decode_modified_at_unix(bytes: &[u8]) -> u64 {
 /// Full state machine for STRONG_HA zones.
 ///
 /// Metadata lives in redb for durability; advisory locks live in an
-/// in-memory `Arc<Mutex<LockState>>` BTreeMap that is the single source
+/// in-memory `Arc<Mutex<ZoneLockState>>` BTreeMap that is the single source
 /// of truth shared with the kernel's `LockManager`. This matches the
 /// raft invariant that apply is an atomic commit point — readers and
 /// writers both hit the same mutex, so there is no divergence window.
@@ -1120,7 +1115,7 @@ fn decode_modified_at_unix(bytes: &[u8]) -> u64 {
 ///     └── ...
 ///
 /// in-memory
-/// └── advisory: Arc<Mutex<LockState>> # Advisory locks (BTreeMap)
+/// └── advisory: Arc<Mutex<ZoneLockState>> # Advisory locks (BTreeMap)
 /// ```
 ///
 /// Advisory-lock persistence happens through raft snapshots: `snapshot`
@@ -1150,7 +1145,7 @@ pub struct FullStateMachine {
     /// ``namespace\0key``.
     control_state: RedbTree,
     /// Advisory lock SSOT — shared with the kernel's `LockManager`.
-    advisory: Arc<Mutex<LockState>>,
+    advisory: Arc<Mutex<ZoneLockState>>,
     /// Last applied metadata/Noop log index (persisted to redb).
     ///
     /// Gates metadata-command idempotency during log replay —
@@ -1238,21 +1233,9 @@ impl MountDecl {
 }
 
 impl FullStateMachine {
-    /// Create a new full state machine with its own advisory-lock Arc.
-    ///
-    /// Callers that need to share the advisory map with a kernel
-    /// `LockManager` should use [`FullStateMachine::with_advisory`]
-    /// and pre-build the Arc there.
+    /// Create a state machine with an empty zone-local advisory table.
     pub fn new(store: &RedbStore) -> Result<Self> {
-        Self::with_advisory(store, Arc::new(Mutex::new(LockState::new())))
-    }
-
-    /// Create a new full state machine that shares its advisory map
-    /// with the provided `Arc<Mutex<LockState>>`. Used by the kernel's
-    /// `LockManager::upgrade_to_distributed` path so local holders
-    /// survive the upgrade and every reader on the node sees the same
-    /// state.
-    pub fn with_advisory(store: &RedbStore, advisory: Arc<Mutex<LockState>>) -> Result<Self> {
+        let advisory = Arc::new(Mutex::new(ZoneLockState::default()));
         let metadata = store.tree(TREE_METADATA)?;
         let stream_entries = store.tree(TREE_STREAM_ENTRIES)?;
         let control_state = store.tree(TREE_CONTROL_STATE)?;
@@ -1291,13 +1274,6 @@ impl FullStateMachine {
     /// SSOT; this is how the value is surfaced, not a shadow.
     pub fn last_applied_shared_arc(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.last_applied)
-    }
-
-    /// Clone the shared advisory-lock handle. Used by the kernel's
-    /// `LockManager::upgrade_to_distributed` to adopt the state
-    /// machine's `Arc<Mutex<LockState>>` after the zone is set up.
-    pub fn advisory_state(&self) -> Arc<Mutex<LockState>> {
-        self.advisory.clone()
     }
 
     /// Get current Unix timestamp. Public so proposal sites can capture
@@ -1629,12 +1605,12 @@ impl FullStateMachine {
         path: &str,
         lock_id: &str,
         max_holders: u32,
-        ttl_secs: u32,
+        lease: contracts::lock_state::AppliedLease,
         holder_info: &str,
         now: u64,
     ) -> Result<CommandResult> {
         let mut guard = self.advisory.lock();
-        let result = guard.apply_acquire(path, lock_id, max_holders, ttl_secs, holder_info, now);
+        let result = guard.acquire_at(path, lock_id, max_holders, holder_info, now, lease);
         Ok(CommandResult::LockResult(result))
     }
 
@@ -1665,11 +1641,11 @@ impl FullStateMachine {
         &self,
         path: &str,
         lock_id: &str,
-        new_ttl_secs: u32,
+        lease: contracts::lock_state::AppliedLease,
         now: u64,
     ) -> Result<CommandResult> {
         let mut guard = self.advisory.lock();
-        if guard.apply_extend(path, lock_id, new_ttl_secs, now) {
+        if guard.extend_at(path, lock_id, now, lease) {
             Ok(CommandResult::Success)
         } else if guard.get_lock(path).is_none() {
             Ok(CommandResult::Error("Lock not found".to_string()))
@@ -1975,7 +1951,7 @@ impl FullStateMachine {
 /// snapshots produced before R19.1b' (no stream table) still restore —
 /// absent entries become an empty map on the target replica.
 #[derive(Debug, Serialize, Deserialize)]
-struct Snapshot {
+struct Snapshot<A = LockState> {
     /// All metadata entries.
     metadata: HashMap<String, Vec<u8>>,
     /// All stream entries (R19.1b').
@@ -1987,7 +1963,7 @@ struct Snapshot {
     #[serde(default)]
     control_state: HashMap<String, Vec<u8>>,
     /// Advisory lock SSOT at snapshot time (clone of the BTreeMap).
-    advisory: LockState,
+    advisory: A,
     /// Last applied index.
     last_applied: u64,
 }
@@ -2020,29 +1996,9 @@ impl FullStateMachine {
                 expected_version,
             } => self.apply_cas_set_metadata(key, value, *expected_version),
             Command::DeleteMetadata { key } => self.apply_delete_metadata(key),
-            Command::AcquireLock {
-                path,
-                lock_id,
-                max_holders,
-                ttl_secs,
-                holder_info,
-                now_secs,
-            } => self.apply_acquire_lock(
-                path,
-                lock_id,
-                *max_holders,
-                *ttl_secs,
-                holder_info,
-                *now_secs,
-            ),
-            Command::ReleaseLock { path, lock_id } => self.apply_release_lock(path, lock_id),
-            Command::ForceReleaseLock { path } => self.apply_force_release_lock(path),
-            Command::ExtendLock {
-                path,
-                lock_id,
-                new_ttl_secs,
-                now_secs,
-            } => self.apply_extend_lock(path, lock_id, *new_ttl_secs, *now_secs),
+            Command::AcquireLock { .. } | Command::ReleaseLock { .. } |
+            Command::ForceReleaseLock { .. } | Command::ExtendLock { .. } =>
+                Err(super::RaftError::InvalidState("advisory mutations require a committed log index".into())),
             Command::AdjustCounter { key, delta } => self.apply_adjust_counter(key, *delta),
             Command::AppendStreamEntry { .. } => Err(super::RaftError::InvalidState(
                 "AppendStreamEntry must apply via execute_metadata_in_txn (the offset is \
@@ -2626,6 +2582,11 @@ impl StateMachine for FullStateMachine {
         policy: super::MembershipPolicy,
         replica_reader: bool,
     ) -> Result<()> {
+        if matches!(*self.advisory.lock(), ZoneLockState::Revisioned(_)) {
+            return Err(super::RaftError::InvalidState(
+                "revisioned advisory state must reopen from its admitted Raft image".into(),
+            ));
+        }
         self.validate_owned_storage_reader(policy, replica_reader)
     }
 
@@ -2635,7 +2596,7 @@ impl StateMachine for FullStateMachine {
         policy: super::MembershipPolicy,
         replica_reader: bool,
     ) -> Result<()> {
-        let snapshot: Snapshot = bincode::deserialize(data)?;
+        let snapshot = Snapshot::decode(data, false)?;
         self.validate_owned_snapshot_reader(&snapshot, policy, replica_reader)
     }
 
@@ -2646,7 +2607,14 @@ impl StateMachine for FullStateMachine {
         policy: super::MembershipPolicy,
         replica_reader: bool,
     ) -> Result<()> {
-        self.admit_raft_snapshot(image, policy, replica_reader)?;
+        self.admit_raft_snapshot(
+            image,
+            policy,
+            super::SnapshotReaders {
+                replica_control: replica_reader,
+                ..Default::default()
+            },
+        )?;
         Ok(())
     }
 
@@ -2655,9 +2623,9 @@ impl StateMachine for FullStateMachine {
         &mut self,
         image: &raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::SnapshotReaders,
     ) -> Result<HashMap<u64, Vec<u8>>> {
-        let snapshot = self.admit_raft_snapshot(image, policy, replica_reader)?;
+        let snapshot = self.admit_raft_snapshot(image, policy, readers)?;
         let records = snapshot
             .control_state
             .iter()
@@ -2727,7 +2695,7 @@ impl StateMachine for FullStateMachine {
         data: &[u8],
         policy: super::MembershipPolicy,
     ) -> Result<()> {
-        let snapshot: Snapshot = bincode::deserialize(data)?;
+        let snapshot = Snapshot::decode(data, false)?;
         self.validate_owned_snapshot_policy(&snapshot, policy)
     }
 
@@ -2896,6 +2864,18 @@ impl StateMachine for FullStateMachine {
         // still uses the guard, but the advisory side needs every
         // committed entry replayed.
         if command.is_lock_command() {
+            let lease = |duration_secs| {
+                std::num::NonZeroU64::new(index)
+                    .map(|revision| contracts::lock_state::AppliedLease {
+                        revision,
+                        duration_secs,
+                    })
+                    .ok_or_else(|| {
+                        super::RaftError::InvalidState(
+                            "a committed advisory grant requires a positive log index".into(),
+                        )
+                    })
+            };
             let result = match command {
                 Command::AcquireLock {
                     path,
@@ -2908,7 +2888,7 @@ impl StateMachine for FullStateMachine {
                     path,
                     lock_id,
                     *max_holders,
-                    *ttl_secs,
+                    lease(*ttl_secs)?,
                     holder_info,
                     *now_secs,
                 )?,
@@ -2919,7 +2899,7 @@ impl StateMachine for FullStateMachine {
                     lock_id,
                     new_ttl_secs,
                     now_secs,
-                } => self.apply_extend_lock(path, lock_id, *new_ttl_secs, *now_secs)?,
+                } => self.apply_extend_lock(path, lock_id, lease(*new_ttl_secs)?, *now_secs)?,
                 _ => unreachable!("is_lock_command filtered non-lock variants"),
             };
             // Track high-water mark in memory for monitoring; we don't
@@ -3064,9 +3044,7 @@ impl StateMachine for FullStateMachine {
             }
         }
 
-        // Snapshot the advisory map under its own mutex. One clone of
-        // the BTreeMap is cheap (shallow tree copy) and lets us drop
-        // the mutex before bincoding.
+        // Copy the table at this applied cut, then encode outside the holder mutex.
         let advisory = self.advisory.lock().clone();
 
         let snapshot = Snapshot {
@@ -3077,11 +3055,12 @@ impl StateMachine for FullStateMachine {
             last_applied: self.last_applied.load(Ordering::Relaxed),
         };
 
-        Ok(bincode::serialize(&snapshot)?)
+        snapshot.encode()
     }
 
     fn restore_snapshot(&mut self, data: &[u8]) -> Result<()> {
-        let snapshot: Snapshot = bincode::deserialize(data)?;
+        let active = matches!(*self.advisory.lock(), ZoneLockState::Revisioned(_));
+        let snapshot = self.decode_advisory_image(data, active)?;
 
         // Check the reader format and original activation before replacing any
         // durable state. The owning driver also checks its membership policy.
@@ -3105,8 +3084,8 @@ impl StateMachine for FullStateMachine {
         Some(Arc::clone(&self.apply_observers))
     }
 
-    fn advisory_handle(&self) -> Option<Arc<Mutex<LockState>>> {
-        Some(Arc::clone(&self.advisory))
+    fn advisory_handle(&self) -> Option<ZoneLockView> {
+        Some(ZoneLockView(Arc::clone(&self.advisory)))
     }
 }
 
@@ -3116,22 +3095,17 @@ impl FullStateMachine {
         &self,
         image: &raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
-    ) -> Result<Snapshot> {
+        readers: super::SnapshotReaders,
+    ) -> Result<Snapshot<ZoneLockState>> {
         let index = image.get_metadata().index;
         if index == 0 || image.data.is_empty() {
             return Err(super::RaftError::InvalidState(format!(
                 "missing full-member snapshot image or index (index {index})"
             )));
         }
-        let snapshot: Snapshot = bincode::deserialize(&image.data)?;
-        if snapshot.last_applied != index {
-            return Err(super::RaftError::InvalidState(format!(
-                "snapshot application index {} differs from Raft index {index}",
-                snapshot.last_applied
-            )));
-        }
-        self.validate_owned_snapshot_reader(&snapshot, policy, replica_reader)?;
+        let snapshot = self.decode_advisory_image(&image.data, readers.advisory_leases)?;
+        snapshot.validate_raft_cut(index)?;
+        self.validate_owned_snapshot_reader(&snapshot, policy, readers.replica_control)?;
         Ok(snapshot)
     }
 
@@ -3149,7 +3123,7 @@ impl FullStateMachine {
             });
     }
 
-    fn replace_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
+    fn replace_snapshot(&mut self, snapshot: Snapshot<ZoneLockState>) -> Result<()> {
         // Atomic restore for metadata: clear + repopulate in a single
         // redb transaction. Advisory locks are in-memory only — they
         // are replaced under their own mutex after the redb commit.
@@ -4701,7 +4675,7 @@ mod tests {
         assert_eq!(sm3.last_applied_index(), 2);
 
         // Advisory locks are in-memory only after R14 — reopening
-        // constructs a fresh empty `Arc<Mutex<LockState>>`. Rebuilding
+        // constructs a fresh empty `Arc<Mutex<ZoneLockState>>`. Rebuilding
         // the BTreeMap is the job of the raft replay + snapshot restore
         // path on startup, not this plain `new(&store)` constructor.
         assert!(sm3.get_lock("/persisted").unwrap().is_none());
@@ -4724,7 +4698,7 @@ mod tests {
     fn r14_apply_is_visible_through_shared_arc() {
         let store = RedbStore::open_temporary().unwrap();
         let mut sm = FullStateMachine::new(&store).unwrap();
-        let shared = sm.advisory_state();
+        let shared = sm.advisory_handle().unwrap();
 
         sm.apply(
             1,
@@ -4741,34 +4715,9 @@ mod tests {
 
         // The external Arc sees the committed state immediately — no
         // ReadIndex, no redb round-trip.
-        let guard = shared.lock();
-        let entry = guard.get_lock("/r14/a").expect("lock should exist");
+        let entry = shared.get_lock("/r14/a").expect("lock should exist");
         assert_eq!(entry.holders.len(), 1);
         assert_eq!(entry.holders[0].lock_id, "h1");
-    }
-
-    /// Pre-populating the advisory Arc **before** constructing the
-    /// state machine must survive: the state machine's apply path
-    /// operates on that same Arc (no copy / replace on construction).
-    /// This models the kernel's upgrade path where LockManager hands
-    /// its Arc into FullStateMachine::with_advisory.
-    #[test]
-    fn r14_with_advisory_preserves_preexisting_holders() {
-        use std::sync::Arc;
-
-        let store = RedbStore::open_temporary().unwrap();
-        let advisory = Arc::new(Mutex::new(LockState::new()));
-
-        // Simulate local-mode kernel holders that existed pre-upgrade.
-        {
-            let mut guard = advisory.lock();
-            guard.apply_acquire("/r14/pre", "local-h1", 1, 60, "agent", 1000);
-        }
-
-        let sm = FullStateMachine::with_advisory(&store, advisory.clone()).unwrap();
-
-        // The state machine sees the pre-existing holder via shared Arc.
-        assert!(sm.get_lock("/r14/pre").unwrap().is_some());
     }
 
     /// Snapshot serialization of the advisory BTreeMap is lossless —
@@ -4854,7 +4803,7 @@ mod tests {
         let sm = Arc::new(std::sync::Mutex::new(
             FullStateMachine::new(&store).unwrap(),
         ));
-        let shared = sm.lock().unwrap().advisory_state();
+        let shared = sm.lock().unwrap().advisory_handle().unwrap();
 
         let next_idx = Arc::new(AtomicU64::new(1));
         let writer_count = 32;
@@ -4890,11 +4839,10 @@ mod tests {
             let shared = shared.clone();
             handles.push(std::thread::spawn(move || {
                 for _ in 0..100 {
-                    let guard = shared.lock();
                     // Invariant: for every entry with holders,
                     // `max_holders` is non-zero (seeded atomically
                     // with the first push).
-                    for entry in guard.locks.values() {
+                    for entry in shared.list_locks("", usize::MAX) {
                         if !entry.holders.is_empty() {
                             assert!(
                                 entry.max_holders > 0,
@@ -4910,8 +4858,11 @@ mod tests {
             h.join().unwrap();
         }
 
-        let guard = shared.lock();
-        let total_holders: usize = guard.locks.values().map(|e| e.holders.len()).sum();
+        let total_holders: usize = shared
+            .list_locks("", usize::MAX)
+            .iter()
+            .map(|e| e.holders.len())
+            .sum();
         assert!(total_holders > 0);
         assert!(total_holders <= writer_count as usize);
     }

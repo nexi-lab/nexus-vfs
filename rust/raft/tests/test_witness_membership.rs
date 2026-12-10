@@ -195,11 +195,33 @@ async fn two_data_nodes_and_a_witness_survive_each_single_loss_and_roll_back() {
     // Roll back one member at a time while both data nodes can acknowledge.
     running_witness.stop().await;
     for id in [witness.id, peer.id] {
-        let removed = call_remove_voter_rpc(&founder.endpoint(), ZONE, id, None, 5)
-            .await
-            .expect("call RemoveVoter");
-        assert!(removed.success, "RemoveVoter({id}): {:?}", removed.error);
+        eventually("the elected data node to acknowledge removal", || async {
+            let leader = if consensus(&founder_manager).is_leader() {
+                &founder
+            } else if consensus(&peer_manager).is_leader() {
+                &peer
+            } else {
+                return false;
+            };
+            let removed = call_remove_voter_rpc(&leader.endpoint(), ZONE, id, None, 5)
+                .await
+                .expect("call RemoveVoter");
+            if !removed.success {
+                assert_eq!(
+                    removed.error.as_deref(),
+                    Some("not leader"),
+                    "RemoveVoter({id})"
+                );
+            }
+            removed.success
+        })
+        .await;
+        eventually("the retained founder to apply removal", || async {
+            !consensus(&founder_manager).voters().contains(&id)
+        })
+        .await;
     }
+    await_leader(&founder_manager, founder.id).await;
     let joined = call_join_zone_rpc(
         &founder.endpoint(),
         ZONE,
@@ -274,4 +296,105 @@ async fn a_witness_only_resumes_root_from_its_own_disk() {
 
     resumed.stop().await;
     stop(manager).await;
+}
+
+/// A raw log row can precede commitment. Only a committed snapshot or suffix
+/// advances the index seen by a caller waiting on a witness, including at boot.
+#[tokio::test]
+async fn witness_publishes_the_installed_snapshot_cut_before_any_suffix() {
+    use nexus_raft::raft::{
+        Command, FullStateMachine, RaftConfig, RaftStorage, StateMachine, WitnessStateMachine,
+        ZoneConsensus,
+    };
+    use nexus_raft::storage::RedbStore;
+    use raft::eraftpb::{ConfState, Message, MessageType, Snapshot};
+
+    for include_body in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("sm");
+        let raft_path = directory.path().join("raft");
+        let cut = 8;
+        {
+            let store = RedbStore::open(&state_path).unwrap();
+            let mut state = WitnessStateMachine::new(&store).unwrap();
+            state.store_log_entry(99, b"raw entry").unwrap();
+            assert_eq!(state.last_applied_index(), 0);
+            let disk = RaftStorage::open(&raft_path).unwrap();
+            let (handle, mut driver) =
+                ZoneConsensus::new(RaftConfig::witness(2), disk, state, None).unwrap();
+            let mut snap = Snapshot::default();
+            if include_body {
+                let donor = RedbStore::open_temporary().unwrap();
+                let mut data = FullStateMachine::new(&donor).unwrap();
+                data.apply(cut, &Command::Noop).unwrap();
+                snap.data = data.snapshot().unwrap().into();
+            }
+            let meta = snap.mut_metadata();
+            meta.index = cut;
+            meta.term = 3;
+            meta.set_conf_state(ConfState {
+                voters: vec![1, 2],
+                ..Default::default()
+            });
+            let mut message = Message {
+                from: 1,
+                to: 2,
+                term: 3,
+                ..Default::default()
+            };
+            message.set_msg_type(MessageType::MsgSnapshot);
+            message.set_snapshot(snap);
+            if include_body {
+                let mut other_cut = message.clone();
+                other_cut.mut_snapshot().mut_metadata().index = cut + 1;
+                let saved = RaftStorage::open(directory.path().join("mismatched")).unwrap();
+                saved.apply_snapshot(other_cut.get_snapshot()).unwrap();
+                let fresh = RedbStore::open_temporary().unwrap();
+                let reopened = ZoneConsensus::new(
+                    RaftConfig::witness(2),
+                    saved,
+                    WitnessStateMachine::new(&fresh).unwrap(),
+                    None,
+                );
+                let live_error = handle.step(other_cut).await.err();
+                let cold_error = reopened.err();
+                assert!(
+                    [&live_error, &cold_error].into_iter().all(|error| matches!(error,
+                        Some(nexus_raft::raft::RaftError::InvalidState(reason))
+                            if reason.contains("differs from Raft index"))),
+                    "mismatched application and Raft indices: live={live_error:?}, cold={cold_error:?}"
+                );
+                assert_eq!(handle.applied_index(), 0);
+            }
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let (wait, ()) = tokio::join!(biased; handle.await_applied(cut, deadline), async {
+                handle.step(message).await.unwrap();
+                driver.process_messages();
+                assert_eq!(handle.applied_index(), 0);
+                driver.advance().await.unwrap();
+            });
+            assert_eq!(wait, Ok(()));
+            assert_eq!(handle.applied_index(), cut);
+            assert_eq!(handle.commit_index(), cut);
+        }
+        let store = RedbStore::open(&state_path).unwrap();
+        let state = WitnessStateMachine::new(&store).unwrap();
+        assert_eq!(
+            state.get_log_entry(99).as_deref(),
+            Some(b"raw entry".as_slice())
+        );
+        assert_eq!(state.last_applied_index(), 0);
+        let disk = RaftStorage::open(&raft_path).unwrap();
+        let (handle, _driver) =
+            ZoneConsensus::new(RaftConfig::witness(2), disk, state, None).unwrap();
+        assert_eq!(handle.commit_index(), cut);
+        assert_eq!(handle.applied_index(), cut);
+        assert_eq!(
+            handle
+                .with_state_machine(|state| state.last_applied_index())
+                .await,
+            cut
+        );
+    }
 }

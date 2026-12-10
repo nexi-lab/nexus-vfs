@@ -1,41 +1,19 @@
-//! Distributed advisory-lock backend.
-//!
-//! Implements the ``contracts::Locks`` trait on top of a
-//! ``ZoneConsensus<FullStateMachine>``. Write operations propose a
-//! ``Command::{Acquire,Release,Force,Extend}Lock`` through raft; the
-//! apply path mutates the shared ``Arc<Mutex<LockState>>`` on every
-//! peer. Reads hit that same shared map directly (no round-trip) —
-//! same post-R14 consistency model as the previous in-kernel
-//! implementation.
-//!
-//! The kernel resolves a zone via its mount table and requests this backend
-//! through `DistributedCoordinator::locks_for_zone`. Each zone's committed
-//! state remains separate; local or other-zone holders are never copied in.
+//! A mount proposes mutations to its owning Raft zone and reads that replica’s
+//! applied holder table through a stable view.
 
-use std::sync::Arc;
+use contracts::lock_state::{LockInfo, Locks};
 
-use parking_lot::Mutex;
-
-use contracts::lock_state::{LockInfo, LockState, Locks};
-
+use crate::raft::ZoneLockView;
 use crate::raft::{Command, CommandResult, FullStateMachine, ZoneConsensus};
 
 fn now_secs() -> u64 {
     FullStateMachine::now()
 }
 
-/// Distributed ``Locks`` backend — raft-replicated advisory locks.
-///
-/// Wraps a ``ZoneConsensus<FullStateMachine>`` + its tokio runtime +
-/// the state machine's shared advisory ``Arc<Mutex<LockState>>``.
-///
-/// ``shared_state`` is the same Arc the state machine's apply path
-/// mutates — owning a handle here lets ``get_lock`` / ``list_locks``
-/// read without a raft round-trip.
 pub struct DistributedLocks {
     node: ZoneConsensus<FullStateMachine>,
     runtime: tokio::runtime::Handle,
-    shared_state: Arc<Mutex<LockState>>,
+    view: ZoneLockView,
 }
 
 impl DistributedLocks {
@@ -45,11 +23,11 @@ impl DistributedLocks {
         // This accessor clones the apply-owned handle cached by ZoneConsensus;
         // it neither reenters the runtime nor waits on the state machine.
         // Snapshot restore replaces the contents under this same shared Arc.
-        let shared_state: Arc<Mutex<LockState>> = node.advisory_state_blocking();
+        let view = node.advisory_view();
         Self {
             node,
             runtime,
-            shared_state,
+            view,
         }
     }
 }
@@ -126,18 +104,10 @@ impl Locks for DistributedLocks {
     }
 
     fn get_lock(&self, path: &str) -> Option<LockInfo> {
-        // Reads share semantics with ``LocalLocks`` post-fix: no
-        // read-side GC. ``apply_*`` paths prune expired holders on
-        // every write, so unmutated rows that survive are by
-        // definition cold and never block live decisions.
-        self.shared_state.lock().get_lock(path)
+        self.view.get_lock(path)
     }
 
     fn list_locks(&self, prefix: &str, limit: usize) -> Vec<LockInfo> {
-        self.shared_state.lock().list_locks(prefix, limit)
-    }
-
-    fn shared_state_arc(&self) -> Arc<Mutex<LockState>> {
-        self.shared_state.clone()
+        self.view.list_locks(prefix, limit)
     }
 }

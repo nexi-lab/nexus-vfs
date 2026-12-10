@@ -71,10 +71,10 @@ pub use state_machine::MountDecl;
 pub use state_machine::{
     AppliedEntry, ApplyObserver, Command, CommandResult, FullStateMachine, GuardedRecordMutation,
     HolderInfo, LockAcquireResult, LockEntry, LockInfo, LockState, ReplicaControlActivation,
-    StateMachine, WitnessStateMachine, WitnessStateMachineInMemory,
+    StateMachine, WitnessStateMachine, WitnessStateMachineInMemory, ZoneLockView,
 };
 
-pub use membership_policy::MembershipPolicy;
+pub use membership_policy::{MembershipPolicy, SnapshotReaders};
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use node::REPLICA_READ_BUDGET;
 #[cfg(feature = "consensus")]
@@ -86,7 +86,7 @@ pub use node::{
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use node::{MemberRegistration, MembershipSnapshot};
 #[cfg(all(feature = "grpc", has_protos))]
-pub use node::{PreparedReplicaControl, ReplicaPreparationError};
+pub use node::{PreparedAdvisoryLeaseReaders, PreparedReplicaControl, ReplicaPreparationError};
 #[cfg(feature = "consensus")]
 pub(crate) use proposal::PROPOSAL_TIMEOUT_SECS;
 #[cfg(feature = "consensus")]

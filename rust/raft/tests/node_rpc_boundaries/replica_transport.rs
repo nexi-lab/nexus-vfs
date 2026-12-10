@@ -184,7 +184,21 @@ pub(super) struct RunningNode {
 
 impl RunningNode {
     pub(super) async fn start(id: u64, tls: TlsConfig) -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        Self::open(
+            id,
+            tls,
+            tempfile::tempdir().unwrap(),
+            common::node_bind_addr(),
+        )
+        .await
+    }
+
+    pub(super) async fn open(
+        id: u64,
+        tls: TlsConfig,
+        directory: tempfile::TempDir,
+        address: String,
+    ) -> Self {
         let registry = Arc::new(ZoneRaftRegistry::with_tls(
             directory.path().to_path_buf(),
             id,
@@ -196,7 +210,6 @@ impl RunningNode {
             .campaign()
             .await
             .unwrap();
-        let address = common::node_bind_addr();
         registry.set_self_address(address.clone());
         let server = RaftGrpcServer::new(
             registry.clone(),
