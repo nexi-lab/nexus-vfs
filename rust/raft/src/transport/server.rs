@@ -1757,6 +1757,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
             .registry
             .published_federation_mounts()
             .await
+            .map_err(|_| Status::unavailable("federation mount inventory is unavailable"))?
             .into_iter()
             .map(|(path, decl)| FederationZoneInfo {
                 zone_id: decl.zone,
