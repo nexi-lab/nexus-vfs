@@ -100,8 +100,13 @@ impl LogBoundary {
         })
     }
 
-    pub(super) fn with_reader(mut self, reader: MemberReader) -> Vec<u8> {
-        self.requirements |= reader as u16;
+    pub(super) fn with_readers(
+        mut self,
+        readers: impl IntoIterator<Item = MemberReader>,
+    ) -> Vec<u8> {
+        for reader in readers {
+            self.requirements |= reader as u16;
+        }
         self.encode()
     }
 
