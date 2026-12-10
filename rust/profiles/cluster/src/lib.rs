@@ -4227,11 +4227,14 @@ async fn run_share(
 /// is watching. Read through the accessor the RPC answers from
 /// ([`nexus_raft::raft::ZoneRaftRegistry::published_federation_mounts`]), so the log and
 /// the wire cannot disagree.
-///
-/// Empty is normal for a single-node daemon, so both branches are INFO — this reports a
-/// state, it does not complain about a configuration nobody asked to change.
 async fn report_published_federation_zones(zm: &Arc<ZoneManager>) {
-    let published = zm.registry().published_federation_mounts().await;
+    let published = match zm.registry().published_federation_mounts().await {
+        Ok(mounts) => mounts,
+        Err(error) => {
+            tracing::warn!(%error, "Could not read the local federation mount inventory");
+            return;
+        }
+    };
     if published.is_empty() {
         tracing::info!(
             "this node publishes NO federation zone — a peer's DiscoverZones gets an \
