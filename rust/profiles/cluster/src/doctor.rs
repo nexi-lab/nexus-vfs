@@ -1,6 +1,9 @@
 //! `nexusd-cluster doctor`: a read-only health audit of a stopped daemon's
 //! data directory, aligned by construction with the checks daemon boot runs.
 
+mod file_origins;
+pub(super) use file_origins::file_origins;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 

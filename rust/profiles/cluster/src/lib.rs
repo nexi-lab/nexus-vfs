@@ -799,6 +799,11 @@ enum Cmd {
         /// as JSON. Pending committed entries require recovery first.
         #[arg(long, requires = "zone", conflicts_with = "live")]
         mounts: bool,
+        /// Inspect a stopped node or backup for legacy regular files in different
+        /// zones with the same external content reference. The JSON identifies
+        /// candidates for recovery from original backends or independent copies.
+        #[arg(long, conflicts_with_all = ["live", "zone", "mounts"])]
+        file_origins: bool,
         /// With `--live`: how long a peer may hold Snapshot/Probe, or an
         /// index stand still behind the commit index, before it alarms.
         #[arg(long, default_value_t = nexus_raft::raft::REPLICATION_STALL.as_secs(), requires = "live")]
@@ -1327,6 +1332,9 @@ where
                 }
                 Some(Cmd::Auth { action }) => run_auth(args.common, action).await,
                 Some(Cmd::ForeignCa { action }) => run_foreign_ca(args.common, action).await,
+                Some(Cmd::Doctor {
+                    file_origins: true, ..
+                }) => doctor::file_origins(args.common.inspection_root()?),
                 Some(Cmd::Doctor {
                     zone: Some(zone),
                     mounts: true,
