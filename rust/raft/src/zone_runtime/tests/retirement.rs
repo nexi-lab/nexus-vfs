@@ -1,6 +1,11 @@
 use super::*;
+use crate::raft::{FullStateMachine, RaftStorage, StateMachine, ZonePersistence};
+use crate::storage::RedbStore;
 use crate::zone_manager::{decode_file_metadata, MountDecl, DT_MOUNT};
 use kernel::kernel::vfs_proto::ZoneMutationHeader;
+
+#[path = "../../../tests/common/zone_snapshot.rs"]
+mod zone_snapshot;
 
 #[test]
 fn an_offline_parent_keeps_its_original_mount_when_the_flat_target_reports_zero() {
@@ -98,8 +103,8 @@ fn check_retirement_with_an_offline_parent(boot_first: bool) {
         zone_id: "files".into(),
         ..Default::default()
     };
-    for _ in 0..2 {
-        let (backend, journal) = open_backend(home.path());
+    let verify_refusal = |path: &std::path::Path| {
+        let (backend, journal) = open_backend(path);
         assert!(!backend.zm.hosts_zone("parent"));
         let target = backend.zm.get_zone("files").unwrap();
         assert!(target.wait_for_leader(Duration::from_secs(10)));
@@ -134,7 +139,15 @@ fn check_retirement_with_an_offline_parent(boot_first: bool) {
         );
         drop(target);
         backend.zm.shutdown();
+    };
+    verify_refusal(home.path());
+    let restored = tempfile::tempdir().unwrap();
+    for zone in [contracts::CONTROL_ZONE_ID, "files"] {
+        let snapshot = zone_snapshot::zone_image(home.path(), zone, true);
+        zone_snapshot::install_zone_image(restored.path(), zone, &snapshot);
     }
+    verify_refusal(restored.path());
+    verify_refusal(restored.path());
     std::fs::rename(&retained, &parent_disk).unwrap();
     let (backend, _) = open_backend(home.path());
     let parent = backend.zm.get_zone("parent").unwrap();
