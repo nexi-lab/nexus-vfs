@@ -2677,6 +2677,7 @@ fn install_mount_apply_cb_impl(
                 else {
                     return;
                 };
+                let decl = decl.into_target();
                 if let Err(e) = wire_mount_core(
                     &vfs_router,
                     &lock_manager,

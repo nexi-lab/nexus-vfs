@@ -82,7 +82,7 @@ impl NamespaceView {
         let current = super::super::mount_projection::decode(bytes.value())
             .map_err(failed)?
             .ok_or_else(changed)?;
-        if current.zone != target || current.subtree != subtree {
+        if current.zone != target || current.subtree() != subtree {
             return Err(changed());
         }
         self.published_slot(zone, path, target, bytes.value())

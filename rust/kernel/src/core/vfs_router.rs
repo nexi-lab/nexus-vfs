@@ -24,7 +24,8 @@ mod scopes;
 use crate::core::metadata_sync::MountObserver;
 pub use crate::core::metadata_sync::MountObserverRef;
 pub use namespace::{
-    MountDeclarations, MountNamespace, MountSource, MountedStorage, ZoneImage, ZoneLookup,
+    AppliedMount, MountDeclarations, MountNamespace, MountSource, MountedStorage, ZoneImage,
+    ZoneLookup,
 };
 pub use projection::MountProjection;
 pub(crate) use scopes::MountScan;

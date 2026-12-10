@@ -1,15 +1,16 @@
-use super::{Command, CommandResult, FullStateMachine, GuardedRecordMutation, MountDecl, Snapshot};
+use super::{Command, CommandResult, FullStateMachine, GuardedRecordMutation, Snapshot};
 use crate::raft::Result;
 use crate::transport::proto::nexus::core::FileMetadata;
+use kernel::vfs_router::AppliedMount;
 use prost::Message;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(crate) enum MountUpdate<'a> {
-    Image(BTreeMap<String, MountDecl>),
+    Image(BTreeMap<String, AppliedMount>),
     Row {
         path: &'a str,
-        target: Option<MountDecl>,
+        target: Option<AppliedMount>,
     },
 }
 
@@ -19,12 +20,14 @@ pub(super) fn is_declaration(row: &FileMetadata) -> bool {
     row.entry_type == i32::from(kernel::meta_store::DT_MOUNT) && !row.target_zone_id.is_empty()
 }
 
-pub(super) fn decode(value: &[u8]) -> std::result::Result<Option<MountDecl>, prost::DecodeError> {
+pub(super) fn decode(
+    value: &[u8],
+) -> std::result::Result<Option<AppliedMount>, prost::DecodeError> {
     let row = FileMetadata::decode(value)?;
-    Ok(is_declaration(&row).then(|| MountDecl {
-        zone: row.target_zone_id,
-        subtree: crate::zone_meta_store::subtree_or_whole_zone(&row.target_subtree),
-    }))
+    Ok(
+        is_declaration(&row)
+            .then(|| AppliedMount::from_row(row.target_zone_id, row.target_subtree)),
+    )
 }
 
 /// The path and bytes actually written by a successful metadata mutation.
@@ -97,7 +100,7 @@ impl FullStateMachine {
         Ok(())
     }
 
-    pub(super) fn mount_declarations(&self) -> Result<BTreeMap<String, MountDecl>> {
+    pub(super) fn mount_declarations(&self) -> Result<BTreeMap<String, AppliedMount>> {
         let mut found = BTreeMap::new();
         self.metadata.for_each_prefix(b"/", |key, value| {
             if let (Ok(key), Ok(Some(decl))) = (std::str::from_utf8(key), decode(value)) {
@@ -108,7 +111,7 @@ impl FullStateMachine {
         Ok(found)
     }
 
-    pub(super) fn snapshot_mounts(snapshot: &Snapshot) -> BTreeMap<String, MountDecl> {
+    pub(super) fn snapshot_mounts(snapshot: &Snapshot) -> BTreeMap<String, AppliedMount> {
         snapshot
             .metadata
             .iter()
