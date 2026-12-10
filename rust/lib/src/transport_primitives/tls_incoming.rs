@@ -1,5 +1,6 @@
 //! Listener and handshake ownership for a TLS connection stream.
 
+use std::borrow::Borrow;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ type Connection = io::Result<TlsStream<TcpStream>>;
 
 /// The consumer owns the listening socket and every unfinished handshake.
 pub(super) fn incoming<I: Send + 'static>(
-    listener: TcpListener,
+    listener: impl Borrow<TcpListener> + Unpin,
     config: impl Fn() -> Option<(Arc<ServerConfig>, I)> + Send + 'static,
     is_current: impl Fn(&I) -> bool + Send + Sync + 'static,
 ) -> impl Stream<Item = Connection> {
@@ -28,14 +29,14 @@ pub(super) fn incoming<I: Send + 'static>(
     }
 }
 
-struct Incoming<I> {
-    listener: TcpListener,
+struct Incoming<I, L> {
+    listener: L,
     config: Box<dyn Fn() -> Option<(Arc<ServerConfig>, I)> + Send>,
     is_current: Arc<dyn Fn(&I) -> bool + Send + Sync>,
     handshakes: JoinSet<Connection>,
 }
 
-impl<I: Send + 'static> Stream for Incoming<I> {
+impl<I: Send + 'static, L: Borrow<TcpListener> + Unpin> Stream for Incoming<I, L> {
     type Item = Connection;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -51,7 +52,7 @@ impl<I: Send + 'static> Stream for Incoming<I> {
             if this.handshakes.len() >= ACCEPT_BUFFER {
                 return Poll::Pending;
             }
-            let tcp = match this.listener.poll_accept(cx) {
+            let tcp = match this.listener.borrow().poll_accept(cx) {
                 Poll::Ready(Ok((stream, _))) => stream,
                 Poll::Ready(Err(error)) => return Poll::Ready(Some(Err(error))),
                 Poll::Pending => return Poll::Pending,
