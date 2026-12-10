@@ -242,6 +242,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         })
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(super) fn validate_storage_activation_view(
         &self,
         observed: &StorageActivationView,
