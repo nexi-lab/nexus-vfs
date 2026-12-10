@@ -14,6 +14,14 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Verify Windows runtime dependencies
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        BINARY_DIR: ${{ inputs.binary-dir }}
+        PACKAGE_ACTION: ${{ github.action_path }}
+      run: '& (Join-Path $env:PACKAGE_ACTION "windows-imports.ps1") -BinaryDir $env:BINARY_DIR'
+
     - name: Stage release payload
       id: stage
       shell: bash
