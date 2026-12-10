@@ -61,11 +61,8 @@ fn stopped_mounts(data: &std::path::Path, env: &[(&str, &str)], zone: &str) -> s
     assert_eq!(image["zone"], zone);
     let applied = image["local_applied_index"].as_u64().unwrap();
     let commit = image["local_commit_index"].as_u64().unwrap();
-    assert!(
-        applied > 0
-            && applied <= commit
-            && commit <= image["local_last_log_index"].as_u64().unwrap()
-    );
+    assert_eq!(applied, commit);
+    assert!(commit > 0 && commit <= image["local_last_log_index"].as_u64().unwrap());
     image
 }
 
@@ -363,6 +360,108 @@ async fn release_after_election(
         .mount
         .unwrap()
         .i_links_count
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_mount_inventory_requires_the_committed_parent_namespace() {
+    use nexus_raft::transport::proto::{
+        zone_api_service_client::ZoneApiServiceClient, GetClusterInfoRequest,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let env = env(data.to_str().unwrap(), identity.to_str().unwrap(), &addr);
+    let args = ["--bind-addr", &addr];
+    let sm = data.join("parent/sm");
+    let log = data.join("parent/raft/raft.redb");
+    let earlier = tmp.path().join("earlier-sm");
+
+    let mut daemon = Daemon::spawn(&args, &env);
+    daemon.wait_ready(BUDGET).await.unwrap();
+    let mut client = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+    for zone in ["parent", "books"] {
+        client
+            .zone_create(zone, &format!("create-{zone}"), "")
+            .await
+            .unwrap();
+    }
+    after_election(async || {
+        client
+            .zone_mount("parent", "/old", "books", "old", "")
+            .await
+    })
+    .await
+    .unwrap();
+    drop(client);
+    drop(daemon);
+    std::fs::copy(&sm, &earlier).unwrap();
+
+    let mut daemon = Daemon::spawn(&args, &env);
+    daemon.wait_ready(BUDGET).await.unwrap();
+    let mut client = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+    after_election(async || {
+        client
+            .zone_mount("parent", "/new", "books", "new", "")
+            .await
+    })
+    .await
+    .unwrap();
+    release_after_election(&mut client, "parent", "/old", "remove-old").await;
+    drop(client);
+    drop(daemon);
+    let current = stopped_mounts(&data, &env, "parent");
+    let expected = &current["published_mounts"];
+    assert_eq!(expected.as_array().unwrap().len(), 1);
+    assert_eq!(expected[0]["path"], "/new");
+
+    // A crash can leave the commit durable before the corresponding apply.
+    // Use two real cuts of the same history and retain the later log.
+    std::fs::copy(&earlier, &sm).unwrap();
+    let files = [&sm, &log];
+    let before = files.map(|file| std::fs::read(file).unwrap());
+    let (ok, out, err) = cli(
+        &env,
+        &[
+            "doctor",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--zone",
+            "parent",
+            "--mounts",
+        ],
+    );
+    assert!(
+        !ok && out.is_empty() && err.contains("committed entries awaiting application"),
+        "{out} {err}"
+    );
+    for (file, original) in files.into_iter().zip(before) {
+        assert!(
+            std::fs::read(file).unwrap() == original,
+            "inspection changed {}",
+            file.display()
+        );
+    }
+
+    let mut daemon = Daemon::spawn(&args, &env);
+    daemon.wait_ready(BUDGET).await.unwrap();
+    // Access the on-demand parent without proposing a namespace mutation.
+    let mut client = ZoneApiServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    client
+        .get_cluster_info(GetClusterInfoRequest {
+            zone_id: "parent".into(),
+        })
+        .await
+        .unwrap();
+    drop(client);
+    drop(daemon);
+    assert_eq!(
+        stopped_mounts(&data, &env, "parent")["published_mounts"],
+        *expected
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
