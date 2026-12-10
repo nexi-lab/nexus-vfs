@@ -795,8 +795,8 @@ enum Cmd {
         /// lag) instead of the stopped daemon's on-disk state.
         #[arg(long)]
         live: bool,
-        /// Print the published mounts and local Raft indices of one stopped
-        /// parent zone as JSON.
+        /// Print the mounts at the local Raft commit of one stopped parent zone
+        /// as JSON. Pending committed entries require recovery first.
         #[arg(long, requires = "zone", conflicts_with = "live")]
         mounts: bool,
         /// Print the regular-file records and local Raft position of a stopped zone as JSON.
