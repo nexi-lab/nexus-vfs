@@ -1,5 +1,6 @@
 //! Authenticated directory observations from one selected filesystem installation.
 use super::*;
+use std::collections::btree_map::Entry;
 
 impl Kernel {
     /// Serve one captured local level. Collected entries also include visible VFS metadata.
@@ -124,13 +125,14 @@ impl Kernel {
                     Err(KernelError::PermissionDenied(_)) => continue,
                     result => result?,
                 }
-                if merged
-                    .insert(child, kind)
-                    .is_some_and(|previous| previous != kind)
-                {
-                    return Err(KernelError::WouldBlock(
-                        "native directory sources disagree on entry type".into(),
-                    ));
+                match merged.entry(child) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(kind);
+                    }
+                    Entry::Occupied(entry) if *entry.get() != kind => {
+                        return Err(KernelError::AmbiguousPath(entry.key().clone()));
+                    }
+                    Entry::Occupied(_) => {}
                 }
             }
         }

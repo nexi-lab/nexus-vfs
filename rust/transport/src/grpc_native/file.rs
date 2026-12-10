@@ -88,9 +88,7 @@ impl VfsServiceImpl {
         };
         if let Some((second, _)) = found.next() {
             if !(first.is_directory && second.is_directory && found.all(|(s, _)| s.is_directory)) {
-                return Err(KernelError::InvalidPath(format!(
-                    "multiple native entries at {path}"
-                )));
+                return Err(KernelError::AmbiguousPath(path.to_owned()));
             }
             return Ok(ObservedFile {
                 stat: stat_response(Some(

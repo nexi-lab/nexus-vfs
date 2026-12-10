@@ -19,18 +19,88 @@ async fn selected_client(
         .map(Vfs::from_channel)
 }
 
-/// Supply each endpoint explicitly. The same agent and grants must work on the
-/// selected member even when another member exports a namesake at the same path.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a Nexus checkout or a built local connector"]
-async fn one_authorized_reader_can_select_between_live_native_sources() {
-    check_authorized_reader(false).await;
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an enrolled peer and a signed native connector"]
 async fn two_enrolled_members_register_their_disks_and_preserve_the_agent_grants() {
-    check_authorized_reader(true).await;
+    let mut disks = enroll_reader(true, &[DIRECTORY, REPORT]).await;
+    for (disk, bytes) in disks.iter().zip([b"red".as_slice(), b"blue"]) {
+        std::fs::write(disk.host.disk.join("report"), bytes).unwrap();
+    }
+    for disk in &mut disks {
+        wait_for_report(&mut disk.client).await;
+        let stat = disk.client.stat(REPORT, "").await.unwrap();
+        assert!(stat.is_error && !stat.found);
+        let read = disk
+            .client
+            .rpc()
+            .read(ReadRequest {
+                path: REPORT.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(read.is_error && read.content.is_empty());
+        let batch = disk
+            .client
+            .rpc()
+            .batch_read(BatchReadRequest {
+                items: vec![BatchReadItemRequest {
+                    path: REPORT.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let [item] = &batch.results[..] else {
+            panic!("missing batch read result")
+        };
+        assert!(item.is_error && item.content.is_empty());
+        for payload in [
+            &stat.error_payload,
+            &read.error_payload,
+            &item.error_payload,
+        ] {
+            assert_name_conflict(payload);
+        }
+        let status = disk
+            .client
+            .rpc()
+            .batch_stat(BatchStatRequest {
+                paths: vec![REPORT.into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    }
+    let parked = disks[0].host.root.path().join("detached");
+    std::fs::rename(&disks[0].host.disk, &parked).unwrap();
+    for disk in &mut disks {
+        let status = disk
+            .client
+            .rpc()
+            .batch_stat(BatchStatRequest {
+                paths: vec![REPORT.into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+    }
+    std::fs::rename(parked, &disks[0].host.disk).unwrap();
+    for disk in &mut disks {
+        let stat = disk.client.stat(REPORT, "").await.unwrap();
+        assert!(stat.is_error && !stat.found);
+        assert_name_conflict(&stat.error_payload);
+    }
+    std::fs::remove_file(disks[0].host.disk.join("report")).unwrap();
+    for disk in &mut disks {
+        assert_eq!(disk.client.read_file(REPORT, "").await.unwrap(), b"blue");
+    }
+    verify_registrations(disks);
 }
 
 pub(super) struct EnrolledDisk {
@@ -469,6 +539,7 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
             conflict.is_error && conflict.entries.is_empty(),
             "conflicting kinds: {conflict:?}"
         );
+        assert_name_conflict(&conflict.error_payload);
     }
     std::fs::remove_dir(disks[1].host.disk.join("type-conflict")).unwrap();
     for disk in &mut disks {
@@ -494,39 +565,46 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
     }
 }
 
-async fn check_authorized_reader(qualify_sources: bool) {
+fn assert_name_conflict(payload: &[u8]) {
+    let error: serde_json::Value = serde_json::from_slice(payload).unwrap();
+    assert_eq!(error["code"], contracts::RpcErrorCode::Conflict as i32);
+}
+
+async fn wait_for_report(client: &mut Vfs) {
+    let until = Instant::now() + BUDGET;
+    loop {
+        let listing = client.readdir_names(DIRECTORY, "").await;
+        if listing
+            .as_ref()
+            .is_ok_and(|names| names.iter().any(|name| name == REPORT))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < until,
+            "granted native directory: {listing:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Supply each endpoint explicitly. The same agent and grants must work on the
+/// selected member even when another member exports a namesake at the same path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a Nexus checkout or a built local connector"]
+async fn one_authorized_reader_can_select_between_live_native_sources() {
     let dir = DIRECTORY;
     let path = REPORT;
-    let [mut origin, mut peer] = enroll_reader(qualify_sources, &[dir, path]).await;
+    let [mut origin, mut peer] = enroll_reader(false, &[dir, path]).await;
     let (first, a) = (&origin.host, &mut origin.client);
     let (second, b) = (&peer.host, &mut peer.client);
     for (left, right) in [(b"red".as_slice(), b"sky".as_slice()), (b"sea", b"sun")] {
         std::fs::write(first.disk.join("report"), left).unwrap();
         std::fs::write(second.disk.join("report"), right).unwrap();
-        for (port, client, expected) in [(first.port, &mut *a, left), (second.port, &mut *b, right)]
-        {
-            // Grants and mount declarations can arrive after the mTLS handshake.
-            let until = Instant::now() + BUDGET;
-            loop {
-                let listing = client.readdir_names(dir, "").await;
-                if listing
-                    .as_ref()
-                    .is_ok_and(|names| names.iter().any(|name| name == path))
-                {
-                    break;
-                }
-                assert!(
-                    Instant::now() < until,
-                    "granted native directory at {port}: {listing:?}"
-                );
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            if !qualify_sources {
-                let reply = list(client, dir, Some("")).await;
-                assert!(
-                    reply.is_error && reply.native_directory.is_none() && reply.entries.is_empty()
-                );
-            }
+        for (client, expected) in [(&mut *a, left), (&mut *b, right)] {
+            wait_for_report(client).await;
+            let reply = list(client, dir, Some("")).await;
+            assert!(reply.is_error && reply.native_directory.is_none() && reply.entries.is_empty());
             let stat = client.stat(path, "").await.unwrap();
             assert!(stat.found && !stat.is_error);
             assert_eq!(stat.size, expected.len() as i64);
@@ -600,7 +678,4 @@ async fn check_authorized_reader(qualify_sources: bool) {
         !deleted.is_error && !deleted.found,
         "a reachable source can confirm deletion"
     );
-    if qualify_sources {
-        verify_registrations([origin, peer]);
-    }
 }

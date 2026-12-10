@@ -2046,6 +2046,7 @@ pub(crate) fn stat_status(error: KernelError) -> Status {
         KernelError::WouldBlock(msg) => Status::unavailable(msg),
         KernelError::PermissionDenied(msg) => Status::permission_denied(msg),
         KernelError::InvalidPath(msg) => Status::invalid_argument(msg),
+        error @ KernelError::AmbiguousPath(_) => Status::failed_precondition(error.to_string()),
         other => Status::internal(other.to_string()),
     }
 }
@@ -2057,6 +2058,7 @@ fn kernel_err_code(err: &KernelError) -> RpcErrorCode {
         KernelError::FileNotFound(_) => RpcErrorCode::FileNotFound,
         KernelError::PermissionDenied(_) => RpcErrorCode::PermissionError,
         KernelError::InvalidPath(_) => RpcErrorCode::InvalidPath,
+        KernelError::AmbiguousPath(_) => RpcErrorCode::Conflict,
         // A backend's own refusal wording is the only signal available for
         // whether a storage failure was really an authorization one.
         KernelError::BackendError(m) => {

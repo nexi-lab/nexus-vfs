@@ -136,6 +136,7 @@ pub enum KernelError {
     InvalidPath(String),
     FileNotFound(String),
     FileExists(String),
+    AmbiguousPath(String),
     IOError(String),
     TrieError(String),
     // IPC error variants
@@ -219,6 +220,7 @@ impl std::fmt::Display for KernelError {
             Self::InvalidPath(m) => write!(f, "invalid path: {m}"),
             Self::FileNotFound(p) => write!(f, "file not found: {p}"),
             Self::FileExists(p) => write!(f, "file exists: {p}"),
+            Self::AmbiguousPath(p) => write!(f, "multiple sources claim {p}"),
             Self::IOError(m) => write!(f, "{m}"),
             Self::TrieError(m) => write!(f, "path trie error: {m}"),
             Self::PipeFull(m) => write!(f, "pipe full: {m}"),
