@@ -256,9 +256,106 @@ impl kernel::meta_store::MetaStore for DelayedMetadata {
             message: "write committed at the authority".into(),
         }))
     }
-    fn delete(&self, _: &str) -> Result<bool, kernel::meta_store::MetaStoreError> {
-        unreachable!()
+    fn delete(&self, path: &str) -> Result<bool, kernel::meta_store::MetaStoreError> {
+        assert_eq!(path, "/shared/cold");
+        Ok(false)
     }
+}
+
+#[tokio::test]
+async fn unlink_requires_a_confirmed_namespace_outcome_before_removing_native_bytes() {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+    use kernel::kernel::vfs_proto::DeleteRequest;
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["blocked", "unobserved", "cold", "lead"] {
+        std::fs::write(dir.path().join(name), name).unwrap();
+    }
+    let store = Arc::new(DelayedMetadata::default());
+    let kernel = Arc::new(kernel::kernel::Kernel::new());
+    let ctx = OperationContext::new("owner", "root", true, None, true);
+    kernel
+        .mount(
+            "/shared",
+            MountOptions::new(&ctx, "path_local")
+                .with_backend(Arc::new(PathLocalBackend::new(dir.path(), false).unwrap()))
+                .with_metastore(store.clone()),
+        )
+        .unwrap();
+    kernel.set_vfs_lock_timeout(0);
+    let locks = kernel.lock_manager_arc();
+    let (mut client, stop, server) = serve(VfsServiceImpl::for_test(kernel)).await;
+    let request = |name: &str| DeleteRequest {
+        path: format!("/shared/{name}"),
+        ..Default::default()
+    };
+
+    let blocked = client
+        .delete(request("blocked"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        std::fs::read(dir.path().join("blocked")).ok().as_deref(),
+        Some(b"blocked".as_slice())
+    );
+    assert!(blocked.is_error);
+    let err: serde_json::Value = serde_json::from_slice(&blocked.error_payload).unwrap();
+    assert_eq!(err["data"]["reason"], "ReplicaBehind");
+    assert_eq!(store.barriers.load(Ordering::SeqCst), 0);
+
+    let unconfirmed = client
+        .delete(request("unobserved"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(unconfirmed.is_error);
+    assert_eq!(
+        std::fs::read(dir.path().join("unobserved")).unwrap(),
+        b"unobserved"
+    );
+    assert_eq!(store.barriers.load(Ordering::SeqCst), 1);
+    store.ready.store(true, Ordering::SeqCst);
+
+    let held = locks.blocking_acquire("/shared/lead", kernel::lock_manager::LockMode::Write, 0);
+    assert_ne!(held, 0);
+    let busy = client.delete(request("lead")).await.unwrap().into_inner();
+    locks.do_release(held);
+    assert!(busy.is_error);
+    assert_eq!(std::fs::read(dir.path().join("lead")).unwrap(), b"lead");
+
+    #[cfg(unix)]
+    {
+        let invalid = client
+            .delete(request("unobserved/child"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(invalid.is_error);
+        assert!(dir.path().join("unobserved").is_file());
+    }
+
+    let raced = client.delete(request("cold")).await.unwrap().into_inner();
+    assert!(!raced.is_error);
+    assert_eq!(raced.success, Some(false));
+    assert_eq!(std::fs::read(dir.path().join("cold")).unwrap(), b"cold");
+    let removed = client
+        .delete(request("unobserved"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!removed.is_error && removed.success == Some(true));
+    assert!(!dir.path().join("unobserved").exists());
+    let absent = client
+        .delete(request("unobserved"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!absent.is_error && absent.success == Some(false));
+    stop.send(()).unwrap();
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -353,6 +450,72 @@ async fn file_reads_preserve_the_metadata_refusal_with_local_bytes_present() {
     assert_eq!(rows[1].content, b"native");
     assert!(!rows[2].is_error);
     assert_eq!(rows[2].content, b"native");
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn file_writes_over_tcp_return_the_refused_revision_lookup() {
+    use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+    use kernel::kernel::vfs_proto::{BatchWriteItemRequest, BatchWriteRequest, WriteRequest};
+    use serde_json::{json, Value};
+    use std::sync::atomic::Ordering;
+
+    let kernel = Arc::new(kernel_with_mem_backend());
+    let backend = kernel
+        .vfs_router_arc()
+        .route("/", "root")
+        .unwrap()
+        .backend
+        .unwrap();
+    let ctx = OperationContext::new("setup", "root", true, None, true);
+    let store = Arc::new(DelayedMetadata::default());
+    kernel
+        .mount(
+            "/shared",
+            MountOptions::new(&ctx, "memory")
+                .with_backend(backend)
+                .with_metastore(store.clone()),
+        )
+        .unwrap();
+    let mut service = VfsServiceImpl::for_test(kernel);
+    service.auth = Arc::new(AgentAuth);
+    let (mut client, stop, server) = serve(service).await;
+    let path = "/shared/consumer";
+    let single = client
+        .write(WriteRequest {
+            path: path.into(),
+            content: b"new".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(single.is_error && single.size == 0);
+    store.shared_consumer_reads.store(0, Ordering::Relaxed);
+    let batch = client
+        .batch_write(BatchWriteRequest {
+            items: [path, "/sibling"]
+                .map(|p| BatchWriteItemRequest {
+                    path: p.into(),
+                    content: b"new".to_vec(),
+                })
+                .to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(batch.results.len(), 2);
+    assert!(batch.results[0].is_error && batch.results[0].size == 0);
+    assert!(!batch.results[1].is_error && batch.results[1].size == 3);
+    for payload in [&single.error_payload, &batch.results[0].error_payload] {
+        let error: Value = serde_json::from_slice(payload).unwrap();
+        assert_eq!(
+            error["data"],
+            json!({"reason":"ReplicaBehind","required_index":u64::MAX.to_string(),"applied_index":"9"})
+        );
+    }
     stop.send(()).unwrap();
     server.await.unwrap();
 }

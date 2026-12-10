@@ -1,73 +1,111 @@
-//! Black-box E2E: a THREE-voter federation survives losing its founder — the
-//! surviving majority (2 of 3) auto-elects a new raft leader and writes
-//! continue. This pins the property the `Resume` peerless-gate relies on ("a
-//! founder can go offline while its voter joiners keep the zone alive"):
-//! `a2a_wakeup` step 9 proves the CONTRARY 2-voter case (kill 1 of 2 → no
-//! majority → wal write fails loud), and this proves the ≥3-voter recovery that
-//! the gate assumes when it defers to `reconcile_federation_from_peers` rather
-//! than re-founding SOLO.
-//!
-//! Topology: a static FOUNDER owns `sharedzone` mounted at `/agents`; two
-//! JOINERS declare the voting role and discover the shared mount at boot. After all
-//! three replicate a health byte and a mailbox inode, the founder (the initial
-//! leader) is KILLED. With 2 of 3 voters left there is still a majority, so a
-//! surviving voter's wal-stream write must SUCCEED — proving a new leader was
-//! elected among the survivors — and the other survivor reads the bytes back.
-//! Nothing is stubbed: real raft election, real wal DT_STREAM replication.
+//! Three voters share a mounted mailbox. After the founder stops, the two
+//! remaining voters elect a leader and append one entry. Both survivors then
+//! stop and restart with their original identities and the offline founder as
+//! their only discovery seed. They must recover the same membership, read the
+//! acknowledged entry and commit the next offset through the public VFS.
+//! The original receiver also renews its grant through both changes of term.
+//! Set NEXUS_E2E_BASELINE_CLUSTER_BINARY to a previous release to run the
+//! founder on that release, upgrade it, and roll it back on the same disk.
 
 mod common;
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use common::{await_replicated, free_port, Daemon, Vfs, LOG_FILTER};
-use nexus_raft::transport::{ClientConfig, RaftApiClient};
+use nexus_raft::transport::{ClientConfig, ClusterInfoResult, RaftApiClient};
 
 const ZONE: &str = "sharedzone";
 const MOUNT: &str = "/agents";
 const BUDGET: Duration = Duration::from_secs(90);
 
-async fn await_three_voters(addresses: [&str; 3]) {
-    let expected: BTreeSet<_> = addresses
+fn voters(info: &ClusterInfoResult) -> Option<BTreeMap<String, u64>> {
+    let config = info.config.as_ref()?;
+    if config.voters.len() != 3 || !config.learners.is_empty() || !config.witnesses.is_empty() {
+        return None;
+    }
+    Some(
+        config
+            .voters
+            .iter()
+            .map(|v| (v.address.clone(), v.id))
+            .collect(),
+    )
+}
+
+fn agreed_membership(
+    views: &[(String, ClusterInfoResult)],
+    expected: &BTreeSet<String>,
+) -> Option<BTreeMap<String, u64>> {
+    let (_, leader) = views
         .iter()
-        .map(|addr| format!("http://{addr}"))
-        .collect();
-    assert_eq!(expected.len(), 3, "three independent daemon endpoints");
+        .find(|(_, i)| i.is_leader && i.leader_id == i.node_id && i.node_id != 0)?;
+    let membership = voters(leader)?;
+    let agrees = membership.keys().eq(expected.iter())
+        && views.iter().all(|(address, info)| {
+            info.term == leader.term
+                && info.leader_id == leader.node_id
+                && membership.get(address) == Some(&info.node_id)
+                && voters(info).as_ref() == Some(&membership)
+        });
+    agrees.then_some(membership)
+}
+
+async fn await_voting_majority(all: [&str; 3], online: &[&str]) -> BTreeMap<String, u64> {
+    let expected: BTreeSet<_> = all.iter().map(|addr| format!("http://{addr}")).collect();
+    assert_eq!(expected.len(), 3);
     let deadline = tokio::time::Instant::now() + BUDGET;
     let mut clients = Vec::new();
-    for endpoint in &expected {
+    for addr in online {
+        let endpoint = format!("http://{addr}");
         let client = tokio::time::timeout_at(
             deadline,
-            RaftApiClient::connect(endpoint, ClientConfig::default()),
+            RaftApiClient::connect(&endpoint, ClientConfig::default()),
         )
         .await
         .expect("membership connection within budget")
         .expect("connect to running daemon");
-        clients.push(client.with_zone_id(ZONE.into()));
+        clients.push((endpoint, client.with_zone_id(ZONE.into())));
     }
     loop {
-        let mut observations = Vec::new();
-        for client in &mut clients {
-            observations.push(tokio::time::timeout_at(deadline, client.get_cluster_info()).await);
+        let mut views = Vec::new();
+        for (address, client) in &mut clients {
+            if let Ok(Ok(info)) = tokio::time::timeout_at(deadline, client.get_cluster_info()).await
+            {
+                views.push((address.clone(), info));
+            }
         }
-        if observations.iter().all(|result| {
-            let Ok(Ok(info)) = result else { return false };
-            info.leader_id != 0
-                && info.config.as_ref().is_some_and(|config| {
-                    config.voters.len() == 3
-                        && config.learners.is_empty()
-                        && config
-                            .voters
-                            .iter()
-                            .map(|node| node.address.clone())
-                            .collect::<BTreeSet<_>>()
-                            == expected
-                })
-        }) {
+        if views.len() == online.len() {
+            if let Some(membership) = agreed_membership(&views, &expected) {
+                return membership;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "online voters must agree on the election and membership: {views:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn await_entry(client: &mut Vfs, mailbox: &str, offset: u64, data: &[u8]) {
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    loop {
+        let read = client
+            .stream_read_at(mailbox, offset, "")
+            .await
+            .expect("stream read RPC");
+        assert!(!read.is_error, "{}", read.error_payload);
+        if !read.data.is_empty() {
+            assert_eq!(read.data, data);
+            assert_eq!(read.next_offset, offset + 1);
             return;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "all three daemons must report the same three voters before founder loss: {observations:?}"
+            "mailbox offset {offset} never became visible"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -134,10 +172,11 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
     let zone_registered = format!("Zone '{ZONE}' registered");
 
     // ── 1. Boot founder, then two DiscoverZones joiners (each a VOTER). ──
-    let mut founder = Daemon::spawn(
-        &["--bind-addr", &fbind],
-        &founder_env(&fdata, &fid, &fadv, &mounts),
-    );
+    let baseline = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY")
+        .unwrap_or_else(|_| common::bin().to_owned());
+    let founder_args = ["--bind-addr", fbind.as_str()];
+    let founder_settings = founder_env(&fdata, &fid, &fadv, &mounts);
+    let mut founder = Daemon::spawn_binary(&baseline, &founder_args, &founder_settings);
     founder
         .wait_tcp(fport, BUDGET)
         .await
@@ -189,7 +228,9 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
 
     // Observe applied membership on every daemon. A promotion can commit even
     // when its requesting RPC ends before it emits its success log.
-    await_three_voters([&fadv, &j1adv, &j2adv]).await;
+    let all = [fadv.as_str(), j1adv.as_str(), j2adv.as_str()];
+    let pair = [j1adv.as_str(), j2adv.as_str()];
+    let membership = await_voting_majority(all, &all).await;
 
     // ── 2. Health + plant a mailbox while all three are up (founder leads). ─
     let mut fc = Vfs::dial_ready(fport, BUDGET).await;
@@ -218,59 +259,112 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
     await_replicated(&mut j1c, &mailbox, "", BUDGET).await;
     await_replicated(&mut j2c, &mailbox, "", BUDGET).await;
 
+    let seat = format!("{MOUNT}/probe-ai/receiver.lock");
+    let ttl_ms = 600_000;
+    let holder = fc
+        .try_lock(&seat, "", ttl_ms)
+        .await
+        .expect("acquire receiver seat")
+        .expect("unoccupied seat");
+
     // ── 3. KILL the founder (the initial leader). 2 of 3 voters remain. ──
     drop(founder);
 
-    // ── 4. A surviving voter's wal write MUST eventually commit: 2 of 3 voters
-    //       is a majority, so the survivors elect a new leader. Poll rather than
-    //       sleep a fixed interval so the assertion tests RECOVERY, not election
-    //       latency, and stays robust under CI load. (Contrast a2a_wakeup step 9:
-    //       2 voters, kill 1 → no majority → this same write fails forever.) A
-    //       failed attempt does not append, so the first success lands at 0. ──
+    assert_eq!(await_voting_majority(all, &pair).await, membership);
+    let renewal = j1c.try_lock(&seat, &holder, ttl_ms).await.unwrap();
+    assert_eq!(
+        renewal.as_ref(),
+        Some(&holder),
+        "survivors renew the original grant"
+    );
     let envelope = br#"{"from":"probe-ai","to":"probe-ai","body":"post-founder-loss"}"#;
-    let deadline = std::time::Instant::now() + BUDGET;
-    let off = loop {
-        // Re-open on each attempt: materializing the local wal backend can
-        // itself need the (newly elected) leader, so it belongs in the retry.
-        let _ = j1c.create_stream(&mailbox, "").await;
-        match j1c.stream_write(&mailbox, envelope, "").await {
-            Ok(off) => break off,
-            Err(e) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "after the founder (leader) died, a surviving voter's wal write never \
-                     committed within budget — the 2 remaining voters (a majority of 3) \
-                     should have elected a new leader. last error: {e}"
-                );
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-        }
-    };
-    assert_eq!(off, 0, "first entry on the mailbox lands at offset 0");
-
-    // ── 5. The OTHER survivor reads the post-loss bytes back — replication
-    //       continues under the newly elected leader. The stream ENTRY (unlike
-    //       the inode, awaited at step 2) replicates asynchronously after the
-    //       raft commit, so poll until it lands rather than racing the apply. ──
+    j1c.create_stream(&mailbox, "")
+        .await
+        .expect("reopen mailbox on the surviving writer");
+    assert_eq!(j1c.stream_write(&mailbox, envelope, "").await.unwrap(), 0);
     j2c.create_stream(&mailbox, "")
         .await
-        .expect("other survivor re-opens mailbox");
-    let deadline = std::time::Instant::now() + BUDGET;
-    let got = loop {
-        let g = String::from_utf8_lossy(
-            &j2c.stream_collect_all(&mailbox, "")
-                .await
-                .expect("other survivor reads mailbox"),
-        )
-        .into_owned();
-        if g.contains("post-founder-loss") || std::time::Instant::now() >= deadline {
-            break g;
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    };
-    assert!(
-        got.contains("post-founder-loss"),
-        "the second survivor must replicate the post-founder-loss write under the new \
-         leader; got {got:?}"
+        .expect("reopen mailbox on the surviving reader");
+    await_entry(&mut j2c, &mailbox, 0, envelope).await;
+
+    // Restart the entire surviving majority from its original directories.
+    // The founder and its bootstrap address stay offline throughout recovery.
+    drop((j1c, j2c, j1, j2));
+    let mut j1 = Daemon::spawn(
+        &["--bind-addr", &j1bind],
+        &joiner_env(&j1data, &j1id, &j1adv, &peers),
     );
+    let mut j2 = Daemon::spawn(
+        &["--bind-addr", &j2bind],
+        &joiner_env(&j2data, &j2id, &j2adv, &peers),
+    );
+    j1.wait_tcp(j1port, BUDGET)
+        .await
+        .expect("restarted voter 1 serves");
+    j2.wait_tcp(j2port, BUDGET)
+        .await
+        .expect("restarted voter 2 serves");
+    assert_eq!(await_voting_majority(all, &pair).await, membership);
+    let mut j1c = Vfs::dial_ready(j1port, BUDGET).await;
+    let mut j2c = Vfs::dial_ready(j2port, BUDGET).await;
+    for reader in [&mut j1c, &mut j2c] {
+        reader
+            .create_stream(&mailbox, "")
+            .await
+            .expect("reopen original mailbox after cold restart");
+        await_entry(reader, &mailbox, 0, envelope).await;
+    }
+    let next = b"after cold restart";
+    assert_eq!(j2c.stream_write(&mailbox, next, "").await.unwrap(), 1);
+    await_entry(&mut j1c, &mailbox, 1, next).await;
+    let renewal = j2c.try_lock(&seat, &holder, ttl_ms).await.unwrap();
+    assert_eq!(
+        renewal.as_ref(),
+        Some(&holder),
+        "cold majority restores the same grant"
+    );
+    // Both surviving voters stay up while the original founder catches up on
+    // each binary. Drive the original grant through the reopened mount.
+    let mut confirmed = vec![envelope.as_slice(), next.as_slice()];
+    for (binary, message, release_after_renewal) in [
+        (common::bin(), b"after founder upgrade".as_slice(), false),
+        (
+            baseline.as_str(),
+            b"after founder rollback".as_slice(),
+            true,
+        ),
+    ] {
+        let mut founder = Daemon::spawn_binary(binary, &founder_args, &founder_settings);
+        founder
+            .wait_for_log("VFS data plane ready", BUDGET)
+            .await
+            .expect("reopened founder installs its shared mount");
+        assert_eq!(await_voting_majority(all, &all).await, membership);
+        let mut client = Vfs::dial_ready(fport, BUDGET).await;
+        let renew = client.try_lock(&seat, &holder, ttl_ms).await.unwrap();
+        assert_eq!(renew.as_ref(), Some(&holder), "reopened founder renews");
+        for (offset, body) in confirmed.iter().enumerate() {
+            await_entry(&mut client, &mailbox, offset as u64, body).await;
+        }
+        let offset = confirmed.len() as u64;
+        assert_eq!(
+            client.stream_write(&mailbox, message, "").await.unwrap(),
+            offset
+        );
+        for peer in [&mut j1c, &mut j2c] {
+            await_entry(peer, &mailbox, offset, message).await;
+        }
+        confirmed.push(message);
+        if release_after_renewal {
+            assert!(client.unlock(&seat, &holder).await.unwrap());
+        }
+    }
+    assert_eq!(await_voting_majority(all, &pair).await, membership);
+    let replacement = j1c
+        .try_lock(&seat, "", ttl_ms)
+        .await
+        .unwrap()
+        .expect("released seat admits a new owner");
+    assert_ne!(replacement, holder);
+    assert!(j2c.unlock(&seat, &replacement).await.unwrap());
 }

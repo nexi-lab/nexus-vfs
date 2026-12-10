@@ -234,7 +234,7 @@ fn route(endpoint: String) -> Route {
 }
 
 /// Wait for the one report a transfer owes.
-async fn outcome(transfers: &mut SnapshotTransfers) -> SendReport {
+pub(in crate::transport) async fn outcome(transfers: &mut SnapshotTransfers) -> SendReport {
     let deadline = Instant::now() + BUDGET;
     loop {
         if let Some(report) = transfers.next_outcome() {
@@ -434,20 +434,22 @@ async fn production_pacing_resumes_at_eight_kib_per_second() {
             messages.remove(RECEIVER).await;
             cut = true;
         }
-        let reply = async {
+        let replies = async {
             let mut client = messages.get(&route.peer).await.unwrap();
-            client
-                .step_message(
-                    heartbeat().write_to_bytes().unwrap(),
-                    ZONE.to_owned(),
-                    String::new(),
-                )
-                .await
+            for message in [heartbeat(), append()] {
+                client
+                    .step_message(
+                        message.write_to_bytes().unwrap(),
+                        ZONE.to_owned(),
+                        String::new(),
+                    )
+                    .await
+                    .expect("control request answered");
+            }
         };
-        tokio::time::timeout(Duration::from_secs(3), reply)
+        tokio::time::timeout(Duration::from_secs(3), replies)
             .await
-            .expect("a heartbeat does not wait behind an eight-second slice")
-            .expect("heartbeat answered");
+            .expect("heartbeat and append answered during an eight-second slice");
         answered += 1;
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
@@ -457,7 +459,10 @@ async fn production_pacing_resumes_at_eight_kib_per_second() {
         report.outcome
     );
     assert!(cut, "the connection was cut during the transfer");
-    assert!(answered >= 20, "heartbeats answered throughout: {answered}");
+    assert!(
+        answered >= 20,
+        "heartbeat/append pairs answered throughout: {answered}"
+    );
     assert!(
         link.bytes_toward_target() < total + 2 * CALL_PAYLOAD_BYTES as u64,
         "resuming costs at most one slice plus protocol traffic, not half the snapshot"
@@ -485,71 +490,100 @@ async fn production_pacing_resumes_at_eight_kib_per_second() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn heartbeats_and_appends_are_answered_while_a_snapshot_is_in_flight() {
     let receiver = Receiver::start().await;
-    // Half a second of link per slice: long enough to tell a message that
-    // waited behind one from a message that did not.
-    let rate = SLOW / 2;
-    let link = ThrottledLink::start(&receiver.bind.to_string(), rate).await;
     let snapshot = ZoneSnapshot::of(16, 16 * 1024);
-    let route = route(link.endpoint());
-    let messages = RaftClientPool::with_config(client_config(Default::default()));
-    let whole_transfer = Duration::from_secs_f64(snapshot.data.len() as f64 / rate as f64);
-    let one_slice = Duration::from_secs_f64(SCALED.chunk_bytes as f64 / rate as f64);
-    let mut transfers = SnapshotTransfers::new(SCALED);
-    transfers.start(route.clone(), snapshot.message());
-    eventually("the transfer is under way", || async {
-        link.bytes_toward_target() > 4 * SCALED.chunk_bytes as u64
-    })
+    let (link, held, resume) = ThrottledLink::hold_first(
+        &receiver.bind.to_string(),
+        SLOW / 2,
+        2 * SCALED.chunk_bytes as u64,
+    )
     .await;
-
-    let mut answered = Vec::new();
-    let report = loop {
-        if let Some(report) = transfers.next_outcome() {
-            break report;
-        }
-        for message in [heartbeat(), append()] {
-            let sent = Instant::now();
-            let mut client = messages.get(&route.peer).await.unwrap();
-            client
-                .step_message(
-                    message.write_to_bytes().unwrap(),
-                    ZONE.to_owned(),
-                    String::new(),
-                )
-                .await
-                .expect("answered during the transfer");
-            answered.push(sent.elapsed());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert!(
-        matches!(report.outcome, Some(Ok(()))),
-        "delivered: {:?}",
-        report.outcome
-    );
-    assert_eq!(
-        link.connections(),
-        2,
-        "the transfer and the messages each have their connection"
-    );
-    assert!(
-        answered.len() >= 10,
-        "only {} messages were answered during a {whole_transfer:?} transfer",
-        answered.len()
-    );
-    // A message behind the whole snapshot would wait for all of it; one
-    // sharing the transfer's stream would wait half a slice on average.
-    answered.sort_unstable();
-    let (median, slowest) = (answered[answered.len() / 2], answered[answered.len() - 1]);
-    assert!(
-        median < one_slice / 4,
-        "messages typically waited {median:?} beside slices taking {one_slice:?}"
-    );
-    assert!(
-        slowest < whole_transfer / 4,
-        "a message waited {slowest:?} of a {whole_transfer:?} transfer"
-    );
+    let peer = NodeAddress::new(RECEIVER, link.endpoint());
+    super::super::transport_loop::tests::send_controls_while_snapshot_is_held(
+        ZONE,
+        peer,
+        snapshot.message(),
+        [heartbeat(), append()],
+        held,
+        resume,
+    )
+    .await;
+    assert_eq!(link.connections(), 2);
     receiver.installed(&snapshot).await;
     receiver.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_disk_writer_cannot_hold_the_admission_reply_on_the_runtime() {
+    use crate::raft::{MembershipPolicy, RaftConfig, RaftStorage};
+    use std::future::Future;
+    use std::sync::mpsc;
+    use std::task::{Context, Waker};
+
+    for hold_raft_store in [true, false] {
+        let log = RedbStore::open_temporary().unwrap();
+        let application = RedbStore::open_temporary().unwrap();
+        let config = RaftConfig {
+            id: RECEIVER,
+            membership_policy: MembershipPolicy::Managed,
+            skip_bootstrap: true,
+            ..Default::default()
+        };
+        let (node, mut driver) = ZoneConsensus::new(
+            config,
+            RaftStorage::new(log.clone()).unwrap(),
+            FullStateMachine::new(&application).unwrap(),
+            None,
+        )
+        .unwrap();
+        let image = ZoneSnapshot::of(3, 64);
+        let mut admission =
+            Box::pin(node.step_transport(image.message(), RaftMessageProtocol::Legacy));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(admission.as_mut().poll(&mut context).is_pending());
+        driver.process_messages();
+
+        let db = if hold_raft_store { log } else { application };
+        let (locked, acquired) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let txn = db.raw().begin_write().unwrap();
+            locked.send(()).unwrap();
+            let replied = released.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(txn);
+            replied
+        });
+        acquired.recv().unwrap();
+        let mut ready = Box::pin(driver.advance());
+        // Poll on the same single-thread runtime that must deliver the RPC reply.
+        // The outside writer's timeout bounds the failing implementation.
+        let install = ready.as_mut().poll(&mut context);
+        assert!(install.is_pending());
+        drop(ready);
+        assert!(driver.has_ready());
+        let mut campaign = Box::pin(node.campaign());
+        assert!(campaign.as_mut().poll(&mut context).is_pending());
+        driver.process_messages();
+        driver.report_unreachable(SENDER);
+        assert!(campaign.as_mut().poll(&mut context).is_pending());
+        admission.await.expect("Raft admitted the snapshot");
+        assert!(node.applied_index() < image.index);
+        let _ = release.send(());
+        assert!(
+            writer.join().unwrap(),
+            "the reply waited for the blocked disk"
+        );
+        let messages = driver.advance().await.unwrap();
+        driver.process_messages();
+        assert!(campaign.as_mut().poll(&mut context).is_ready());
+        assert!(messages.iter().any(|message| message.get_msg_type()
+            == MessageType::MsgAppendResponse
+            && message.index == image.index));
+        assert_eq!(node.applied_index(), image.index);
+        assert!(
+            node.with_state_machine(|sm| sm.get_metadata(&image.last_key).unwrap().is_some())
+                .await
+        );
+    }
 }
 
 /// A snapshot larger than the largest gRPC message any endpoint accepts

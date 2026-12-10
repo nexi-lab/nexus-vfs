@@ -7,6 +7,7 @@
 //! Usage (a bare `<port>` means loopback; `<host:port>` reaches another node, which
 //! is how a replication check reads the same path from both ends with one credential):
 //!   mailbox_cli <host:port|port> <sk-token> readdir   <path>
+//!   mailbox_cli <host:port> <credential-dir> node-id
 //!   mailbox_cli <port> <sk-token> stat      <path>
 //!   mailbox_cli <port> <sk-token> read      <path>
 //!   mailbox_cli <port> <sk-token> mkstream  <path>            # DT_STREAM (wal,memory)
@@ -42,9 +43,10 @@
 //! (to verify the server); the agent leaf may be signed by a different (foreign) CA.
 
 use kernel::kernel::vfs_proto::{
-    nexus_vfs_service_client::NexusVfsServiceClient, CallRequest, IpcPathRequest, MkdirRequest,
-    ReadRequest, ReaddirRequest, SetattrRequest, StatRequest, StreamReadAtRequest,
-    StreamWriteRequest, WriteRequest,
+    nexus_vfs_service_client::NexusVfsServiceClient,
+    zone_runtime_service_client::ZoneRuntimeServiceClient, CallRequest,
+    GetRuntimeCapabilitiesRequest, IpcPathRequest, MkdirRequest, ReadRequest, ReaddirRequest,
+    SetattrRequest, StatRequest, StreamReadAtRequest, StreamWriteRequest, WriteRequest,
 };
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
@@ -62,10 +64,10 @@ fn main() {
 
 async fn run() -> Result<(), String> {
     let a: Vec<String> = std::env::args().collect();
-    if a.len() < 5 {
-        return Err("usage: mailbox_cli <host:port|port> <token> <op> <path> [message]".into());
+    if a.len() < 4 || (a.len() == 4 && a[3] != "node-id") {
+        return Err("usage: mailbox_cli <host:port|port> <token> <op> [path] [message]".into());
     }
-    let (target, cred, op, path) = (&a[1], &a[2], &a[3], &a[4]);
+    let (target, cred, op) = (&a[1], &a[2], &a[3]);
 
     // A bare port keeps meaning loopback; `host:port` reaches ANOTHER node.
     //
@@ -90,6 +92,9 @@ async fn run() -> Result<(), String> {
     //    own to keep in step with the mint. The agent signs each send and verifies
     //    each collect with its cert.
     let cert_mode = !cred.starts_with("sk-");
+    if op == "node-id" && (!cert_mode || a.len() != 4) {
+        return Err("usage: mailbox_cli <host:port> <credential-dir> node-id".into());
+    }
     let (mut c, auth, agent) = if cert_mode {
         let loaded = lib::transport_primitives::AgentCredential::load(std::path::Path::new(cred))?;
         let (name, cert, key, ca) = (loaded.agent, loaded.cert_pem, loaded.key_pem, loaded.ca_pem);
@@ -105,6 +110,18 @@ async fn run() -> Result<(), String> {
             .await
             .map_err(|e| format!("mTLS dial {authority}: {e}"))?;
         // The cert authenticates; no token.
+        if op == "node-id" {
+            let response = ZoneRuntimeServiceClient::new(channel)
+                .get_runtime_capabilities(GetRuntimeCapabilitiesRequest::default())
+                .await
+                .map_err(|e| format!("GetRuntimeCapabilities: {e}"))?
+                .into_inner();
+            if !response.data_plane_ready {
+                return Err("node data plane is not ready".into());
+            }
+            println!("{}", response.node_id);
+            return Ok(());
+        }
         (
             NexusVfsServiceClient::new(channel),
             String::new(),
@@ -117,6 +134,7 @@ async fn run() -> Result<(), String> {
         (c, cred.clone(), None)
     };
 
+    let path = a.get(4).ok_or("this operation requires a path")?;
     match op.as_str() {
         "readdir" => {
             let r = c

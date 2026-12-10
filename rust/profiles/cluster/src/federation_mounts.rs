@@ -41,7 +41,7 @@ pub(super) async fn discover(
                 super::HOW_TO_PUBLISH_A_ZONE);
         }
         for entry in entries {
-            if entry.zone_id == contracts::ROOT_ZONE_ID
+            if contracts::RESERVED_ZONE_IDS.contains(&entry.zone_id.as_str())
                 || selected
                     .as_ref()
                     .is_some_and(|zones| !zones.contains(&entry.zone_id))

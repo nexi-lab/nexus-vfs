@@ -9,7 +9,7 @@
 //! Uses read-only descriptors and `libc::pread` — no shared seek state.
 //! Each `FileHandle` owns its `RawFd` and closes it on Drop.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // ── Non-Unix stub ─────────────────────────────────────────────────────
 // FDT uses libc::pread on Unix. On Windows the descriptor cache is disabled.
@@ -25,7 +25,11 @@ impl FileDescriptorTable {
     pub(crate) fn register(&self, _vfs_path: &str, _physical_path: &Path) -> bool {
         false
     }
-    pub(crate) fn pread(&self, _vfs_path: &str) -> Option<Vec<u8>> {
+    pub(crate) fn pread(
+        &self,
+        _vfs_path: &str,
+        _resolve: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<Vec<u8>> {
         None
     }
     pub(crate) fn remove(&self, _vfs_path: &str) {}
@@ -48,7 +52,6 @@ use std::sync::Arc;
 /// Owns a raw file descriptor; closes on drop.
 struct FileHandle {
     fd: RawFd,
-    physical_path: std::path::PathBuf,
     device: u64,
     inode: u64,
 }
@@ -68,7 +71,6 @@ impl FileHandle {
         let metadata = file.metadata().ok()?;
         Some(Self {
             fd: file.into_raw_fd(),
-            physical_path: path.to_path_buf(),
             device: metadata.dev(),
             inode: metadata.ino(),
         })
@@ -79,11 +81,11 @@ impl FileHandle {
         unsafe { libc::pread(self.fd, buf.as_mut_ptr().cast(), buf.len(), offset) }
     }
 
-    /// Only reuse a descriptor while its physical path still names that inode.
-    fn current_size(&self) -> Option<u64> {
+    /// Only reuse a descriptor while the selected path names its inode.
+    fn current_size(&self, selected: &Path) -> Option<u64> {
         use std::os::unix::fs::MetadataExt;
 
-        let metadata = std::fs::metadata(&self.physical_path).ok()?;
+        let metadata = std::fs::metadata(selected).ok()?;
         (metadata.dev() == self.device && metadata.ino() == self.inode).then_some(metadata.len())
     }
 }
@@ -134,10 +136,14 @@ impl FileDescriptorTable {
         }
     }
 
-    /// Read the entire file content via the pre-opened fd. Returns `None` on miss.
-    pub(crate) fn pread(&self, vfs_path: &str) -> Option<Vec<u8>> {
+    /// Resolve the current backend path on a cache hit and read its matching descriptor.
+    pub(crate) fn pread(
+        &self,
+        vfs_path: &str,
+        resolve: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<Vec<u8>> {
         let handle = Arc::clone(self.fds.get(vfs_path)?.value());
-        let Some(size) = handle.current_size() else {
+        let Some(size) = resolve().and_then(|path| handle.current_size(&path)) else {
             // The backend must resolve a replacement under its own policy.
             // Do not evict a newer registration installed during this read.
             self.fds
@@ -169,7 +175,7 @@ impl FileDescriptorTable {
             .retain(|path, _| path != vfs_path && !path.starts_with(&prefix));
     }
 
-    /// Re-key an fd; reads still validate its original physical path.
+    /// Re-key a descriptor. Reads validate the inode at the destination.
     pub(crate) fn rename(&self, old_path: &str, new_path: &str) {
         if let Some((_, handle)) = self.fds.remove(old_path) {
             self.fds.insert(new_path.to_string(), handle);
@@ -202,17 +208,25 @@ mod tests {
         std::fs::write(&file_path, b"hello world").unwrap();
 
         let fdt = FileDescriptorTable::new();
-        assert!(fdt.pread("/test/hello.txt").is_none());
+        assert!(fdt
+            .pread("/test/hello.txt", || Some(file_path.clone()))
+            .is_none());
 
         assert!(fdt.register("/test/hello.txt", &file_path));
-        let data = fdt.pread("/test/hello.txt").unwrap();
+        let data = fdt
+            .pread("/test/hello.txt", || Some(file_path.clone()))
+            .unwrap();
         assert_eq!(data, b"hello world");
     }
 
     #[test]
     fn miss_returns_none() {
         let fdt = FileDescriptorTable::new();
-        assert!(fdt.pread("/nonexistent").is_none());
+        assert!(fdt
+            .pread("/nonexistent", || panic!(
+                "cache miss resolved a physical path"
+            ))
+            .is_none());
     }
 
     #[test]
@@ -223,10 +237,10 @@ mod tests {
 
         let fdt = FileDescriptorTable::new();
         fdt.register("/rm", &file_path);
-        assert!(fdt.pread("/rm").is_some());
+        assert!(fdt.pread("/rm", || Some(file_path.clone())).is_some());
 
         fdt.remove("/rm");
-        assert!(fdt.pread("/rm").is_none());
+        assert!(fdt.pread("/rm", || Some(file_path.clone())).is_none());
     }
 
     #[test]
@@ -239,8 +253,11 @@ mod tests {
         fdt.register("/old", &file_path);
 
         fdt.rename("/old", "/new");
-        assert!(fdt.pread("/old").is_none());
-        assert_eq!(fdt.pread("/new").unwrap(), b"content");
+        assert!(fdt.pread("/old", || Some(file_path.clone())).is_none());
+        assert_eq!(
+            fdt.pread("/new", || Some(file_path.clone())).unwrap(),
+            b"content"
+        );
     }
 
     #[test]
@@ -259,8 +276,14 @@ mod tests {
             removed.upgrade().is_none(),
             "the descriptor owner must be dropped"
         );
-        assert!(fdt.pread("/skills/a/run.sh").is_none());
-        assert_eq!(fdt.pread("/skills/ab/keep.sh").unwrap(), b"asset");
+        assert!(fdt
+            .pread("/skills/a/run.sh", || Some(file.clone()))
+            .is_none());
+        assert_eq!(
+            fdt.pread("/skills/ab/keep.sh", || Some(file.clone()))
+                .unwrap(),
+            b"asset"
+        );
     }
 
     #[test]
@@ -276,8 +299,8 @@ mod tests {
         fdt.register("/b", &f2);
 
         fdt.close_all();
-        assert!(fdt.pread("/a").is_none());
-        assert!(fdt.pread("/b").is_none());
+        assert!(fdt.pread("/a", || Some(f1.clone())).is_none());
+        assert!(fdt.pread("/b", || Some(f2.clone())).is_none());
     }
 
     #[test]
@@ -288,7 +311,10 @@ mod tests {
 
         let fdt = FileDescriptorTable::new();
         fdt.register("/mut", &file_path);
-        assert_eq!(fdt.pread("/mut").unwrap(), b"v1");
+        assert_eq!(
+            fdt.pread("/mut", || Some(file_path.clone())).unwrap(),
+            b"v1"
+        );
 
         // External write (simulates a subsequent sys_write that wrote new content)
         let mut f = std::fs::OpenOptions::new()
@@ -301,7 +327,7 @@ mod tests {
         drop(f);
 
         // pread reflects the new content (fd stays valid after external truncate+write)
-        let data = fdt.pread("/mut").unwrap();
+        let data = fdt.pread("/mut", || Some(file_path.clone())).unwrap();
         assert_eq!(data, b"v2-longer");
     }
 
@@ -314,14 +340,20 @@ mod tests {
 
         let fdt = FileDescriptorTable::new();
         assert!(fdt.register("/document.txt", &file));
-        assert_eq!(fdt.pread("/document.txt").unwrap(), b"old contents");
+        assert_eq!(
+            fdt.pread("/document.txt", || Some(file.clone())).unwrap(),
+            b"old contents"
+        );
         std::fs::write(&replacement, b"new").unwrap();
         std::fs::rename(&replacement, &file).unwrap();
 
-        assert!(fdt.pread("/document.txt").is_none());
+        assert!(fdt.pread("/document.txt", || Some(file.clone())).is_none());
         assert!(fdt.fds.is_empty());
         assert!(fdt.register("/document.txt", &file));
-        assert_eq!(fdt.pread("/document.txt").unwrap(), b"new");
+        assert_eq!(
+            fdt.pread("/document.txt", || Some(file.clone())).unwrap(),
+            b"new"
+        );
     }
 
     #[test]
@@ -333,7 +365,7 @@ mod tests {
         assert!(fdt.register("/deleted.txt", &file));
 
         std::fs::remove_file(&file).unwrap();
-        assert!(fdt.pread("/deleted.txt").is_none());
+        assert!(fdt.pread("/deleted.txt", || Some(file.clone())).is_none());
         assert!(fdt.fds.is_empty());
     }
 

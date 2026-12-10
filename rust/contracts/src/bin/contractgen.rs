@@ -21,7 +21,15 @@ fn run() -> Result<(), String> {
         args => return Err(format!("usage: contractgen [--check], got {args:?}")),
     };
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = match env::var_os("CARGO_MANIFEST_DIR") {
+        Some(path) => PathBuf::from(path),
+        None => env::current_dir()
+            .map_err(|error| format!("cannot resolve working directory: {error}"))?
+            .ancestors()
+            .map(|dir| dir.join("rust/contracts"))
+            .find(|dir| dir.join("Cargo.toml").is_file())
+            .ok_or_else(|| "run contractgen from a Nexus VFS checkout".to_string())?,
+    };
     let repository = manifest_dir
         .parent()
         .and_then(Path::parent)

@@ -55,10 +55,10 @@ macro_rules! bounded {
 }
 
 mod node_authority;
-pub(crate) use node_authority::prepared_local_replication_id;
-pub use node_authority::{
+pub use lib::transport_primitives::{
     current_local_node_certificate, local_node_identity, LocalNodeCertificate,
 };
+pub(crate) use node_authority::prepared_local_replication_id;
 
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) mod certgen;
@@ -136,80 +136,10 @@ pub use server::{
 #[cfg(all(feature = "grpc", has_protos))]
 pub use transport_loop::TransportLoop;
 
-/// Forward a Raft proposal to a leader node via gRPC Propose RPC.
-///
-/// Used by `ZoneConsensus::propose()` when the local node is a follower.
-/// Serializes the command with bincode and sends as `raw_command` bytes
-/// in `ProposeRequest` — avoids double serialization (bincode→proto→bincode).
-///
-/// `cached_client` holds ONE client per leader endpoint, shared by every
-/// concurrent forward: a tonic channel multiplexes calls and reconnects on
-/// its own. Only a broken channel (`Unavailable`) is dropped; an answer the
-/// leader refused, or a call that ran out of time, leaves it in place.
-///
-/// What a failure says about the proposal follows from where it happened. A
-/// failed dial is [`RaftError::NotSubmitted`]: the dial sends no request. Any
-/// failure of the call itself is [`RaftError::Transport`], an unknown outcome.
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) async fn forward_propose(
-    client_pool: &RaftClientPool,
-    leader_addr: &NodeAddress,
-    command: &crate::raft::Command,
-    zone_id: &str,
-    deadline: tokio::time::Instant,
-    cached_client: &tokio::sync::Mutex<Option<(String, RaftApiClient)>>,
-) -> crate::raft::Result<crate::raft::proposal::Committed> {
-    use crate::raft::RaftError;
-
-    let request = propose_request(command, zone_id, true, deadline)?;
-    let mut api_client = {
-        let mut cached = cached_client.lock().await;
-        match cached.as_ref() {
-            Some((endpoint, client))
-                if *endpoint == leader_addr.endpoint
-                    && client.uses_current_credentials(client_pool.config()) =>
-            {
-                client.clone()
-            }
-            // Dialed under the lock: overlapping forwards share the one dial.
-            _ => {
-                *cached = None;
-                let client =
-                    connect_api_client(client_pool.config(), &leader_addr.endpoint).await?;
-                *cached = Some((leader_addr.endpoint.clone(), client.clone()));
-                client
-            }
-        }
-    };
-    match api_client
-        .inner_mut()
-        .map_err(|e| RaftError::NotSubmitted {
-            endpoint: leader_addr.endpoint.clone(),
-            reason: e.to_string(),
-        })?
-        .propose(request)
-        .await
-    {
-        Ok(response) => decode_propose_response(response.into_inner()),
-        Err(status) => {
-            // `Unavailable` here is not proof that nothing was sent. The channel
-            // reconnects on its own, and the same code reports a reconnect that
-            // failed before this request was written and a connection that broke
-            // (an HTTP/2 keep-alive timeout, a reset) after it was. Only the
-            // explicit dial above can prove the leader received nothing.
-            if status.code() == tonic::Code::Unavailable {
-                let mut cached = cached_client.lock().await;
-                if cached
-                    .as_ref()
-                    .is_some_and(|(endpoint, _)| *endpoint == leader_addr.endpoint)
-                {
-                    *cached = None;
-                }
-            }
-            Err(RaftError::Transport(status.to_string()))
-        }
-    }
-}
+mod proposal_client;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use proposal_client::{forward_propose, ForwardClient};
 
 /// Submit `command` to the node at `endpoint` as an original request
 /// (`forwarded=false`): that node admits it as coming from this node and may
@@ -366,14 +296,15 @@ fn proto_result_to_command_result(
     let Some(resp) = result else {
         return CommandResult::Success;
     };
-    if !resp.success {
-        return CommandResult::Error(
+    match resp.result {
+        Some(ProtoVariant::CasVersion(current_version)) => CommandResult::CasResult {
+            success: resp.success,
+            current_version,
+        },
+        _ if !resp.success => CommandResult::Error(
             resp.error
                 .unwrap_or_else(|| "raft command refused".to_string()),
-        );
-    }
-
-    match resp.result {
+        ),
         Some(ProtoVariant::LockResult(lr)) => {
             let holders = if lr.acquired {
                 vec![HolderInfo {

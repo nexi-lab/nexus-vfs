@@ -409,9 +409,21 @@ fn subtree_rename_preserves_raw_fields_and_updates_every_cached_view() {
             .as_deref(),
         Some("previous-target")
     );
+    let child_view = runtime.store("/leaf", "/records/source/child");
+    assert_eq!(
+        child_view
+            .get("/leaf/")
+            .unwrap()
+            .unwrap()
+            .content_id
+            .as_deref(),
+        Some("child-content")
+    );
     store
         .rename_path("/left/source", "/left/target", false)
         .unwrap();
+    assert!(child_view.get("/leaf/").unwrap().is_none());
+    drop(child_view);
     assert!(alias.get("/right/source").unwrap().is_none());
     assert!(alias.get("/right/source/child").unwrap().is_none());
     assert_eq!(

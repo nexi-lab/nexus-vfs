@@ -5,7 +5,7 @@
 //! sparingly — the bar is "used by two or more crates/tiers".
 
 /// JSON RPC error code for a file that the serving authority confirmed absent.
-pub const RPC_FILE_NOT_FOUND: i32 = -32007;
+pub const RPC_FILE_NOT_FOUND: i32 = crate::RpcErrorCode::FileNotFound as i32;
 
 /// Canonical root zone identifier.
 ///
@@ -91,6 +91,8 @@ pub const USER_RUNTIME_MAX_VALIDITY_SECS: u64 = 300;
 /// `boot-sync`          — per-node boot catch-up markers (`profiles/cluster` boot).
 /// `member-address`     — zone member id → dial address (`raft::raft::member_address`).
 pub const CONTROL_NS_AUTH: &str = "auth";
+/// Key prefix for a permanent certificate agent name in the auth namespace.
+pub const REGISTERED_AGENT_KEY_PREFIX: &str = "agent:";
 /// See [`CONTROL_NS_AUTH`].
 pub const CONTROL_NS_FOREIGN_CA: &str = "foreign-ca";
 /// Immutable collaboration-space bindings and irreversible revocations.

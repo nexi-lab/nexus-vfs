@@ -383,7 +383,7 @@ pub fn reloadable_tls_incoming(
 }
 
 fn tls_incoming(
-    listener: TcpListener,
+    listener: impl std::borrow::Borrow<TcpListener> + Unpin,
     config: impl Fn() -> Option<Arc<ServerConfig>> + Send + 'static,
 ) -> impl Stream<Item = io::Result<TlsStream<TcpStream>>> {
     super::tls_incoming::incoming(
@@ -605,16 +605,6 @@ mod tests {
         }
     }
 
-    fn rebind_listener(address: std::net::SocketAddr) -> io::Result<TcpListener> {
-        let socket = tokio::net::TcpSocket::new_v4()?;
-        // Match TcpListener::bind's Unix reuse policy without an await that
-        // could schedule a detached accept loop before the assertion.
-        #[cfg(unix)]
-        socket.set_reuseaddr(true)?;
-        socket.bind(address)?;
-        socket.listen(1024)
-    }
-
     #[test]
     fn dropping_an_unpolled_tls_stream_releases_its_listener_immediately() {
         tokio::runtime::Builder::new_current_thread()
@@ -622,12 +612,18 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let address = listener.local_addr().unwrap();
+                let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+                let socket = Arc::downgrade(&listener);
                 let incoming = tls_incoming(listener, || None);
+                assert!(
+                    socket.upgrade().is_some(),
+                    "the stream must own the listener"
+                );
                 drop(incoming);
-                let _replacement = rebind_listener(address)
-                    .expect("dropping the stream must synchronously release its listening socket");
+                assert!(
+                    socket.upgrade().is_none(),
+                    "the stream retained its listener"
+                );
             });
     }
 
@@ -648,7 +644,8 @@ mod tests {
                 let verifier = FederatedClientCertVerifier::new(&node.ca_pem).unwrap();
                 let config =
                     Arc::new(server_config(verifier, &node.cert_pem, &node.key_pem).unwrap());
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+                let socket = Arc::downgrade(&listener);
                 let address = listener.local_addr().unwrap();
                 let accepted = Arc::new(AtomicUsize::new(0));
                 let observed = Arc::clone(&accepted);
@@ -671,8 +668,10 @@ mod tests {
                 .await
                 .expect("the actual TCP connection reaches TLS admission");
                 drop(incoming);
-                let _replacement = rebind_listener(address)
-                    .expect("a pending handshake cannot retain the listening socket");
+                assert!(
+                    socket.upgrade().is_none(),
+                    "a pending handshake retained the listener"
+                );
                 let mut byte = [0];
                 let result = tokio::time::timeout(Duration::from_secs(5), peer.read(&mut byte))
                     .await

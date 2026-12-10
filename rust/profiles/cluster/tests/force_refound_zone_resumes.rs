@@ -29,6 +29,19 @@ const BUDGET: Duration = Duration::from_secs(240);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn force_refound_survives_subsequent_normal_boots() {
+    verify_recovery(common::bin(), common::bin()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires NEXUS_RECOVERY_PREVIOUS_BINARY pointing to a released cluster daemon"]
+async fn retirement_receipts_survive_upgrade_and_rollback() {
+    let previous =
+        std::env::var("NEXUS_RECOVERY_PREVIOUS_BINARY").expect("previous cluster binary");
+    verify_recovery(&previous, common::bin()).await;
+    verify_recovery(common::bin(), &previous).await;
+}
+
+async fn verify_recovery(publisher: &str, reader: &str) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let fdata = tmp.path().join("f-data").to_string_lossy().into_owned();
     let fid = tmp.path().join("f-id").to_string_lossy().into_owned();
@@ -52,7 +65,7 @@ async fn force_refound_survives_subsequent_normal_boots() {
     ];
 
     // ── 1. Found, then deprovision ──────────────────────────────────
-    let mut founder = Daemon::spawn(&["--bind-addr", &fadv], &founder_env);
+    let mut founder = Daemon::spawn_binary(publisher, &["--bind-addr", &fadv], &founder_env);
     founder
         .wait_for_log("ZoneRuntimeService live", BUDGET)
         .await
@@ -81,6 +94,28 @@ async fn force_refound_survives_subsequent_normal_boots() {
             .zone_unmount("root", prefix, &format!("op-force-unmount-{i:04}"), "")
             .await;
     }
+    rt.zone_mount(
+        "root",
+        "/retirement-check",
+        ZONE,
+        "op-retirement-check-mount",
+        "",
+    )
+    .await
+    .expect("publish a reference");
+    let held = rt
+        .zone_deprovision(ZONE, "op-retirement-while-mounted", "")
+        .await
+        .expect_err("a live grant protects its target");
+    assert_eq!(held.code(), tonic::Code::FailedPrecondition);
+    rt.zone_unmount(
+        "root",
+        "/retirement-check",
+        "op-retirement-check-unmount",
+        "",
+    )
+    .await
+    .expect("release the final reference");
     let receipt = rt
         .zone_deprovision(ZONE, "op-force-dep-0001", "")
         .await
@@ -88,11 +123,20 @@ async fn force_refound_survives_subsequent_normal_boots() {
     assert_eq!(receipt.outcome, "DEPROVISIONED");
     let status = rt.zone_status(ZONE, "").await.expect("status");
     assert_eq!(status.presence, i32::from(Presence::Deleted));
+    rt.zone_mount(
+        "root",
+        "/after-retirement",
+        ZONE,
+        "op-mount-after-retirement",
+        "",
+    )
+    .await
+    .expect_err("a retired zone cannot admit a fresh mount");
     drop(rt);
     drop(founder);
 
     // ── 2. --force boot re-founds it ────────────────────────────────
-    let mut forced = Daemon::spawn(&["--bind-addr", &fadv, "--force"], &founder_env);
+    let mut forced = Daemon::spawn_binary(reader, &["--bind-addr", &fadv, "--force"], &founder_env);
     forced
         .wait_for_log(
             "--force: re-founding registry-deleted zones is ENABLED",
@@ -112,11 +156,23 @@ async fn force_refound_survives_subsequent_normal_boots() {
         .await
         .expect("data plane open");
     let mut rt2 = ZoneRuntime::dial_tls(fport, &ca, &cert, &key, BUDGET).await;
-    let mounted = rt2
-        .zone_mount("root", &format!("/{ZONE}"), ZONE, "op-force-mount-0002", "")
-        .await
-        .expect("mount the re-found zone");
-    assert_eq!(mounted.outcome, "MOUNTED");
+    let mut historical = ZoneRuntime::dial_tls(fport, &ca, &cert, &key, BUDGET).await;
+    let mount_path = format!("/{ZONE}");
+    let (mounted, retired) = tokio::join!(
+        rt2.zone_mount("root", &mount_path, ZONE, "op-force-mount-0002", ""),
+        historical.zone_deprovision(ZONE, "op-force-dep-0001", ""),
+    );
+    assert_eq!(
+        mounted.expect("mount the re-founded zone").outcome,
+        "MOUNTED"
+    );
+    let mut expected = receipt;
+    expected.replayed = true;
+    assert_eq!(
+        retired.expect("the old decision is still available"),
+        expected
+    );
+    drop(historical);
     let mut vfs = Vfs::connect_mtls(fport, &ca, &cert, &key, BUDGET).await;
     vfs.write_file(&format!("/{ZONE}/force-proof.txt"), b"re-found", "")
         .await
@@ -138,7 +194,7 @@ async fn force_refound_survives_subsequent_normal_boots() {
     // The re-found dir is already hosted, so the normal boot produces no
     // "registered" log for it (hosted zones skip the bootstrap loop and
     // materialize on first access) — the RESUME proof is the data path.
-    let mut normal = Daemon::spawn(&["--bind-addr", &fadv], &founder_env);
+    let mut normal = Daemon::spawn_binary(reader, &["--bind-addr", &fadv], &founder_env);
     normal
         .wait_for_log("VFS data plane ready", BUDGET)
         .await
@@ -159,6 +215,12 @@ async fn force_refound_survives_subsequent_normal_boots() {
         .wait_for_log("VFS data plane ready", BUDGET)
         .await
         .expect("normal boot opens the data plane");
+    let mut resumed = ZoneRuntime::dial_tls(fport, &ca, &cert, &key, BUDGET).await;
+    let replay = resumed
+        .zone_deprovision(ZONE, "op-force-dep-0001", "")
+        .await
+        .expect("the original retirement has a historical receipt");
+    assert_eq!(replay, expected);
     let mut vfs2 = Vfs::connect_mtls(fport, &ca, &cert, &key, BUDGET).await;
     let back = vfs2
         .read_file(&format!("/{ZONE}/force-proof.txt"), "")

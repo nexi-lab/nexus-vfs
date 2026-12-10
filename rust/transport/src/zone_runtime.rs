@@ -327,7 +327,9 @@ fn status_from(e: ZoneRuntimeError) -> Status {
     match e {
         ZoneRuntimeError::PermissionDenied(m) => Status::permission_denied(m),
         ZoneRuntimeError::Invalid(m) => Status::invalid_argument(m),
-        ZoneRuntimeError::Conflict(m) => Status::failed_precondition(m),
+        ZoneRuntimeError::Conflict(m) => precondition(m, "refused"),
+        ZoneRuntimeError::InFlight(m) => precondition(m, "in-flight"),
+        ZoneRuntimeError::RecoveryRequired(m) => precondition(m, "recovery-required"),
         ZoneRuntimeError::NotFound(m) => Status::not_found(m),
         ZoneRuntimeError::Unavailable(m) => Status::unavailable(m),
         ZoneRuntimeError::Internal(m) => {
@@ -338,6 +340,15 @@ fn status_from(e: ZoneRuntimeError) -> Status {
             Status::internal("internal error")
         }
     }
+}
+
+fn precondition(message: String, disposition: &'static str) -> Status {
+    let mut status = Status::failed_precondition(message);
+    status.metadata_mut().insert(
+        "nexus-zone-precondition",
+        tonic::metadata::MetadataValue::from_static(disposition),
+    );
+    status
 }
 
 #[tonic::async_trait]

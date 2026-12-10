@@ -26,6 +26,7 @@ use tokio::sync::oneshot;
 use tonic::{transport::Server, Request, Response, Status};
 
 use crate::TlsConfig;
+pub use contracts::RpcErrorCode;
 use kernel::hal::object_store_provider::{get_provider, ObjectStoreProviderArgs};
 use kernel::kernel::convenience::KernelConvenience;
 use kernel::kernel::syscall::KernelSyscall;
@@ -1928,9 +1929,9 @@ pub(crate) fn stat_status(error: KernelError) -> Status {
         KernelError::MetadataVisibility(error) => {
             let mut status = Status::unavailable(error.message);
             status.metadata_mut().insert_bin(
-                "nexus-visibility-bin",
+                contracts::metadata_visibility::GRPC_TRAILER,
                 tonic::metadata::MetadataValue::from_bytes(
-                    visibility_data(error.reason).to_string().as_bytes(),
+                    error.reason.wire_data().to_string().as_bytes(),
                 ),
             );
             status
@@ -1940,30 +1941,6 @@ pub(crate) fn stat_status(error: KernelError) -> Status {
         KernelError::InvalidPath(msg) => Status::invalid_argument(msg),
         other => Status::internal(other.to_string()),
     }
-}
-
-/// Wire error codes returned in typed VFS RPC error payloads.
-#[derive(Copy, Clone)]
-pub enum RpcErrorCode {
-    InvalidPath = -32004,
-    PermissionError = -32003,
-    AccessDenied = -32018,
-    FileNotFound = contracts::constants::RPC_FILE_NOT_FOUND as isize,
-    ValidationError = -32005,
-    Conflict = -32006,
-    /// Stream read below the retention floor (Kafka OffsetOutOfRange): the
-    /// requested offset was trimmed. Distinct from `InternalError` so a reader
-    /// can catch it and reset to the stream's `earliest_offset`.
-    OffsetOutOfRange = -32019,
-    /// A replicated write was sent and no answer came back: it may have
-    /// committed. A client that must not duplicate it reads the state back
-    /// instead of retrying.
-    OutcomeUnknown = -32020,
-    /// A replicated append was refused: nothing was appended, so a retry is
-    /// safe. Distinct from `OutcomeUnknown` so a client can tell the two apart
-    /// without parsing the message.
-    NotCommitted = -32021,
-    InternalError = -32603,
 }
 
 /// The wire code for a kernel error. The text always comes from the error's
@@ -1993,27 +1970,9 @@ fn kernel_err_code(err: &KernelError) -> RpcErrorCode {
     }
 }
 
-fn visibility_data(reason: kernel::meta_store::MetadataVisibility) -> serde_json::Value {
-    use kernel::meta_store::MetadataVisibility;
-    use serde_json::json;
-    match reason {
-        MetadataVisibility::ReplicaBehind { required, applied } => json!({
-            "reason": "ReplicaBehind", "required_index": required.to_string(), "applied_index": applied.to_string(),
-        }),
-        MetadataVisibility::CommittedNotVisible { committed, applied } => {
-            let mut data =
-                json!({"reason":"CommittedNotVisible", "applied_index":applied.to_string()});
-            if let Some(index) = committed {
-                data["committed_index"] = json!(index.to_string());
-            }
-            data
-        }
-    }
-}
-
 fn encode_kernel_error(error: &KernelError) -> Vec<u8> {
     let data = match error {
-        KernelError::MetadataVisibility(detail) => Some(visibility_data(detail.reason)),
+        KernelError::MetadataVisibility(detail) => Some(detail.reason.wire_data()),
         _ => None,
     };
     rpc_error_payload(kernel_err_code(error), &error.to_string(), data)
