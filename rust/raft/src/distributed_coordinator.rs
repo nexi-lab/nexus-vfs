@@ -2593,9 +2593,9 @@ fn install_mount_apply_cb_impl(
         tracing::warn!(parent_zone_id = %parent_zone_id, "install_mount_apply_cb: no observer slot (witness?)");
         return;
     }
-    let vfs_router = Arc::clone(vfs_router);
+    let vfs_router = Arc::downgrade(vfs_router);
     let lock_manager = Arc::clone(lock_manager);
-    let registry = Arc::clone(registry);
+    let registry = Arc::downgrade(registry);
     let runtime = runtime.clone();
     let cross_zone_mounts = Arc::clone(cross_zone_mounts);
     let parent_zone_owned = parent_zone_id.to_string();
@@ -2615,6 +2615,9 @@ fn install_mount_apply_cb_impl(
         let Some(event) =
             FullStateMachine::mount_apply_event_from(entry.command, entry.removed_mount_key)
         else {
+            return;
+        };
+        let (Some(vfs_router), Some(registry)) = (vfs_router.upgrade(), registry.upgrade()) else {
             return;
         };
         match event {
