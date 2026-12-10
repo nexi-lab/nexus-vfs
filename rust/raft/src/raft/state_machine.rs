@@ -28,6 +28,8 @@ mod file_namespace_guard;
 #[cfg(all(feature = "grpc", has_protos))]
 pub mod file_versions;
 #[cfg(all(feature = "grpc", has_protos))]
+pub(super) mod inspection;
+#[cfg(all(feature = "grpc", has_protos))]
 pub(crate) mod metadata_image;
 mod metadata_rename;
 #[cfg(feature = "grpc")]
@@ -37,6 +39,8 @@ pub(crate) use mount_projection::MountUpdate;
 pub mod mount_parent;
 pub mod mount_references;
 mod mount_rows;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) mod namespace_view;
 mod node_identity;
 mod protected_metadata;
 mod record_guard;

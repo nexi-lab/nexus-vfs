@@ -1,9 +1,12 @@
 //! A single applied image of namespace rows and their physical mount selections.
-use super::super::{mount_rows::failed, FullStateMachine, TREE_METADATA};
-use super::SelectedMount;
+use super::{mount_parent::SelectedMount, FullStateMachine, TREE_METADATA};
 use crate::raft::{RaftError, Result};
 use crate::zone_manager::{decode_file_metadata, encode_mount_metadata, DT_MOUNT};
 use redb::{ReadOnlyTable, ReadTransaction, ReadableDatabase, TableDefinition};
+
+fn failed(error: impl std::fmt::Display) -> RaftError {
+    RaftError::Storage(format!("read namespace: {error}"))
+}
 
 pub(crate) struct NamespaceView {
     txn: ReadTransaction,
@@ -30,11 +33,8 @@ impl NamespaceView {
     }
 
     pub(super) fn applied_index(&self) -> Result<u64> {
-        let value = self
-            .metadata
-            .get(super::super::KEY_LAST_APPLIED)
-            .map_err(failed)?;
-        super::super::decode_last_applied(value.as_ref().map(|v| v.value()))
+        let value = self.metadata.get(super::KEY_LAST_APPLIED).map_err(failed)?;
+        super::decode_last_applied(value.as_ref().map(|v| v.value()))
     }
     /// Visit the root and its descendants at one applied index. An empty prefix
     /// selects all absolute paths, including the zone root.

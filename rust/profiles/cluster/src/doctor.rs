@@ -303,18 +303,42 @@ fn discover_zones(data_dir: &Path, zone_filter: Option<&str>) -> Result<Vec<(Str
     Ok(zones)
 }
 
-pub(super) fn published_mounts(data_dir: &Path, zone: &str) -> Result<()> {
+fn stopped_replica(data_dir: &Path, zone: &str) -> Result<nexus_raft::raft::ZonePersistence> {
     anyhow::ensure!(
         !discover_zones(data_dir, Some(zone))?.is_empty(),
         "no zone '{zone}' found under {}",
         data_dir.display()
     );
-    let replica = nexus_raft::raft::ZonePersistence::open(data_dir, zone)?;
+    Ok(nexus_raft::raft::ZonePersistence::open(data_dir, zone)?)
+}
+
+pub(super) fn published_mounts(data_dir: &Path, zone: &str) -> Result<()> {
+    let replica = stopped_replica(data_dir, zone)?;
     let image = nexus_raft::raft::mount_parent::inspect_published_mounts(&replica)
         .with_context(|| format!("inspect published mounts for '{zone}'"))?;
     let mut out = std::io::stdout().lock();
     serde_json::to_writer(&mut out, &image)?;
     writeln!(out)?;
+    Ok(())
+}
+
+pub(super) fn file_records(data_dir: &Path, zone: &str) -> Result<()> {
+    let replica = stopped_replica(data_dir, zone)?;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut started = false;
+    let source = nexus_raft::raft::visit_file_records(&replica, |row| {
+        out.write_all(if started { b"," } else { br#"{"files":["# })?;
+        started = true;
+        serde_json::to_writer(&mut out, &row)?;
+        Ok(())
+    })?;
+    if !started {
+        out.write_all(br#"{"files":["#)?;
+    }
+    out.write_all(br#"],"source":"#)?;
+    serde_json::to_writer(&mut out, &source)?;
+    out.write_all(b"}\n")?;
+    out.flush()?;
     Ok(())
 }
 

@@ -1,5 +1,7 @@
 //! Operator admission and concurrent installation into an unused data directory.
 mod common;
+#[path = "init_file_zone/inventory.rs"]
+mod inventory;
 #[path = "init_file_zone/publication.rs"]
 mod publication;
 
@@ -82,6 +84,19 @@ fn serve_mount(root: &Path, data: &Path, zone: &str, address: &str) -> common::D
     common::Daemon::from_child(child)
 }
 
+fn file_records(root: &Path, data: &Path, zone: &str) -> serde_json::Value {
+    let sources = operator(root, data)
+        .args(["doctor", "--zone", zone, "--file-records"])
+        .output()
+        .unwrap();
+    assert!(
+        sources.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sources.stderr)
+    );
+    serde_json::from_slice(&sources.stdout).unwrap()
+}
+
 async fn serve_fresh_zone(zone: &str) {
     const BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
     const FILE: &str = "/shared/report";
@@ -130,6 +145,13 @@ async fn serve_fresh_zone(zone: &str) {
         String::from_utf8_lossy(&doctor.stdout),
         String::from_utf8_lossy(&doctor.stderr)
     );
+    let records = file_records(root.path(), &data, zone);
+    let receipt: serde_json::Value = serde_json::from_slice(&init.stdout).unwrap();
+    assert_eq!(records["source"]["publication"], receipt["publication"]);
+    let file = &records["files"][0];
+    assert_eq!(file["path"], "/report");
+    assert_eq!(file["content_id"], before.content_id);
+    assert_eq!(file["gen"], before.gen);
     let inventory = std::str::from_utf8(&doctor.stdout).unwrap();
     assert!(
         inventory.contains(&format!("## zone '{zone}'")),

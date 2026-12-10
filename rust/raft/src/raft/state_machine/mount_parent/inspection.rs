@@ -1,20 +1,16 @@
 //! Published routes observed on one stopped parent replica.
-use super::{identity_key, NamespaceView, Parent};
-use crate::raft::state_machine::{mount_rows, storage_admission, TREE_CONTROL_STATE};
-use crate::raft::zone_persistence::ColdRead;
-use crate::raft::{RaftError, RaftStorage, Result, ZonePersistence};
-use crate::transport::proto::nexus::core::DirEntryType;
-use crate::zone_manager::{decode_file_metadata, DT_MOUNT};
+use super::{identity_key, Parent};
+use crate::raft::state_machine::{inspection, mount_rows};
+use crate::raft::{RaftError, Result, ZonePersistence};
+use crate::zone_manager::DT_MOUNT;
 use serde::Serialize;
 use uuid::Uuid;
 
 #[derive(Serialize)]
 pub struct PublishedMounts {
-    zone: String,
+    #[serde(flatten)]
+    position: inspection::Position,
     parent_id: Option<String>,
-    local_applied_index: u64,
-    local_commit_index: u64,
-    local_last_log_index: u64,
     published_mounts: Vec<PublishedMount>,
 }
 
@@ -42,43 +38,16 @@ fn id(bytes: [u8; 16]) -> String {
 /// Observe this replica's applied namespace. The local commit and last log
 /// indices describe its own log and can lag another replica.
 pub fn inspect_published_mounts(replica: &ZonePersistence) -> Result<PublishedMounts> {
-    let zone = replica
-        .zone_path()
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| RaftError::Storage("invalid parent zone directory name".into()))?;
-    ColdRead::Audit.read(&replica.sm_path(), |txn| {
-        // Holding the state-machine file lock across the log read pins the
-        // namespace throughout inspection of both files.
-        let disk = RaftStorage::inspect(&replica.raft_path())?;
-        let view = NamespaceView::open(txn)?;
-        let applied = view.applied_index()?;
-        let commit = disk.state.hard_state.commit;
-        if applied > commit || commit > disk.last_index {
-            return Err(RaftError::Storage(format!(
-                "inconsistent indices for '{zone}': applied {applied}, commit {commit}, last log {}",
-                disk.last_index
-            )));
-        }
-        let rows = view
-            .transaction()
-            .open_table(redb::TableDefinition::new(TREE_CONTROL_STATE))
-            .map_err(mount_rows::failed)?;
-        let marker = rows.get(storage_admission::requirement_key().as_slice()).map_err(mount_rows::failed)?;
-        storage_admission::StorageFormat::decode(marker.as_ref().map(|row| row.value()))?;
-        let parent: Option<Parent> = mount_rows::read(&rows, &identity_key())?;
+    inspection::with_namespace(replica, |position, view, rows| {
+        let zone = position.zone.as_str();
+        let parent: Option<Parent> = mount_rows::read(rows, &identity_key())?;
         if parent.as_ref().is_some_and(|p| p.zone != zone) {
             return Err(RaftError::Storage(format!(
                 "stored parent identity differs from '{zone}'"
             )));
         }
         let mut mounts = Vec::new();
-        view.visit_subtree("", |path, bytes| {
-            let row = decode_file_metadata(bytes)
-                .map_err(|e| RaftError::Storage(format!("decode '{zone}:{path}': {e}")))?;
-            DirEntryType::try_from(row.entry_type).map_err(|_| RaftError::Storage(format!(
-                "unknown entry type {} at '{zone}:{path}'", row.entry_type
-            )))?;
+        inspection::visit_entries(zone, view, |path, bytes, row| {
             if row.entry_type != DT_MOUNT {
                 return Ok(());
             }
@@ -100,11 +69,8 @@ pub fn inspect_published_mounts(replica: &ZonePersistence) -> Result<PublishedMo
             Ok(())
         })?;
         Ok(PublishedMounts {
-            zone: zone.into(),
-            parent_id: parent.map(|p| id(p.id)),
-            local_applied_index: applied,
-            local_commit_index: commit,
-            local_last_log_index: disk.last_index,
+            position,
+            parent_id: parent.map(|parent| id(parent.id)),
             published_mounts: mounts,
         })
     })
@@ -113,6 +79,7 @@ pub fn inspect_published_mounts(replica: &ZonePersistence) -> Result<PublishedMo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raft::RaftStorage;
     use crate::raft::{Command, CommandResult, FullStateMachine, StateMachine};
     use crate::storage::RedbStore;
     use raft::eraftpb::{Entry, HardState};
@@ -159,9 +126,9 @@ mod tests {
         let observed = inspect_published_mounts(&group).unwrap();
         assert_eq!(
             (
-                observed.local_applied_index,
-                observed.local_commit_index,
-                observed.local_last_log_index
+                observed.position.local_applied_index,
+                observed.position.local_commit_index,
+                observed.position.local_last_log_index
             ),
             (1, 2, 3)
         );

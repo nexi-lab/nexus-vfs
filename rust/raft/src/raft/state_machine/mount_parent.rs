@@ -7,11 +7,6 @@ mod inspection;
 #[cfg(all(feature = "grpc", has_protos))]
 pub use inspection::{inspect_published_mounts, PublishedMounts};
 
-#[cfg(all(feature = "grpc", has_protos))]
-mod namespace_view;
-#[cfg(all(feature = "grpc", has_protos))]
-pub(crate) use namespace_view::NamespaceView;
-
 pub(super) const NAMESPACE: &str = "zone-mount-parent-v1";
 pub type Id = [u8; 16];
 

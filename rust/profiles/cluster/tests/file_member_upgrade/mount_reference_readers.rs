@@ -1,22 +1,6 @@
 //! The same configured learner and Node certificate return from both sides of an upgrade.
 use super::*;
 use nexus_raft::{raft::ReplicaPreparationError, transport::call_join_zone_rpc};
-use std::path::Path;
-
-pub(super) fn copy_stopped_data(from: &Path, to: &Path) {
-    std::fs::create_dir(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        let kind = entry.file_type().unwrap();
-        if kind.is_dir() {
-            copy_stopped_data(&entry.path(), &target);
-        } else {
-            assert!(kind.is_file());
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
 
 #[test]
 #[ignore = "requires the previous release executable in NEXUS_FILE_PRIOR_BINARY"]
@@ -67,7 +51,7 @@ fn mount_reference_reader_rechecks_a_returning_learner_on_its_original_network_i
         await_local_marker(&mut learner, "offline-write").await;
         drop(learner);
         drop(resumed);
-        copy_stopped_data(&rolling.data, &old_disk);
+        common::copy_stopped_data(&rolling.data, &old_disk);
 
         let current = rolling.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
         let mut learner = client(&learner_url, &config).await;

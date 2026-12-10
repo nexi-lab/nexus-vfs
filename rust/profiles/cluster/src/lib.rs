@@ -799,6 +799,9 @@ enum Cmd {
         /// parent zone as JSON.
         #[arg(long, requires = "zone", conflicts_with = "live")]
         mounts: bool,
+        /// Print the regular-file records and local Raft position of a stopped zone as JSON.
+        #[arg(long, requires = "zone", conflicts_with_all = ["live", "mounts"])]
+        file_records: bool,
         /// With `--live`: how long a peer may hold Snapshot/Probe, or an
         /// index stand still behind the commit index, before it alarms.
         #[arg(long, default_value_t = nexus_raft::raft::REPLICATION_STALL.as_secs(), requires = "live")]
@@ -1332,6 +1335,11 @@ where
                     mounts: true,
                     ..
                 }) => doctor::published_mounts(args.common.inspection_root()?, &zone),
+                Some(Cmd::Doctor {
+                    zone: Some(zone),
+                    file_records: true,
+                    ..
+                }) => doctor::file_records(args.common.inspection_root()?, &zone),
                 Some(Cmd::Doctor {
                     zone, live: false, ..
                 }) => doctor::run(args.common.inspection_root()?, zone.as_deref()),
