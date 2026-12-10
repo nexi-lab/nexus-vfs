@@ -56,6 +56,12 @@ async fn repeated_joins_require_a_current_membership_receipt() {
     let voter = Node::new();
     let learner = Node::new();
     let leader = found(&founder, vec![]).await;
+    wait_for_records(
+        &leader,
+        &[(founder.id, &founder.bind)],
+        "the founder to register its own address",
+    )
+    .await;
     let second = voter.start(vec![founder.bind.clone()]).await;
     let observer = learner.start(vec![founder.bind.clone()]).await;
     join_as_learner(&second, &voter, &founder, &voter.bind).await;
