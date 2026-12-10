@@ -31,7 +31,7 @@ async fn independent_file_zones_and_aliases_survive_a_restart() {
             home,
             &data,
             "alpha,beta",
-            "/first=alpha,/alias=alpha,/second=beta",
+            "/first=alpha,/second=beta",
             address,
         )
     };
@@ -43,6 +43,22 @@ async fn independent_file_zones_and_aliases_survive_a_restart() {
     let agent = mint_reader(home, &data);
     let mut daemon = serve(&address);
     daemon.wait_ready(BUDGET).await.unwrap();
+    let tls = nexus_raft::node_storage::host_directory(&data)
+        .unwrap()
+        .join("tls");
+    let mut runtime = common::ZoneRuntime::dial_tls(
+        port,
+        &std::fs::read(tls.join("ca.pem")).unwrap(),
+        &std::fs::read(tls.join("node.pem")).unwrap(),
+        &std::fs::read(tls.join("node-key.pem")).unwrap(),
+        BUDGET,
+    )
+    .await;
+    let alias = runtime
+        .zone_mount("root", "/alias", "alpha", "publish-test-alias", "")
+        .await
+        .unwrap();
+    assert_eq!(alias.mount.unwrap().i_links_count, 2);
     let mut client = common::Vfs::connect_as_agent(port, &agent, BUDGET).await;
     client
         .write_file("/first/probe", b"first", "")
@@ -64,7 +80,7 @@ async fn independent_file_zones_and_aliases_survive_a_restart() {
         client.read_file("/second/probe", "").await.unwrap(),
         b"second"
     );
-    drop((client, daemon));
+    drop((client, runtime, daemon));
 
     let port = common::free_port_pair();
     let address = format!("127.0.0.1:{port}");
