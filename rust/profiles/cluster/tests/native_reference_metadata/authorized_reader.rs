@@ -304,6 +304,10 @@ pub(super) async fn enroll_reader_with_bundle(
         assert_read_denied(client, REPORT).await;
     }
     first.grant_reader(&http, grants).await;
+    tokio::join!(
+        wait_for_reader_grants(&mut a, grants),
+        wait_for_reader_grants(&mut b, grants)
+    );
     (
         [
             EnrolledDisk {
@@ -323,6 +327,34 @@ pub(super) async fn enroll_reader_with_bundle(
         ],
         bundle,
     )
+}
+
+async fn wait_for_reader_grants(client: &mut Vfs, paths: &[&str]) {
+    let until = Instant::now() + BUDGET;
+    for path in paths {
+        loop {
+            let stat = client.stat(path, "").await.unwrap();
+            if !stat.is_error {
+                break;
+            }
+            let error: serde_json::Value = serde_json::from_slice(&stat.error_payload).unwrap();
+            let code = error["code"].as_i64().unwrap();
+            if code == contracts::RpcErrorCode::Conflict as i64 {
+                // Two fixture disks may already export a file under this granted path.
+                break;
+            }
+            assert_eq!(
+                code,
+                contracts::RpcErrorCode::PermissionError as i64,
+                "{path}: {error}"
+            );
+            assert!(
+                Instant::now() < until,
+                "reader grant did not reach this endpoint for {path}: {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 pub(super) fn verify_registrations(
