@@ -3549,6 +3549,14 @@ impl Kernel {
                     continue;
                 }
             };
+            if matches!(mode, ReadMode::Device(_))
+                && entry
+                    .as_ref()
+                    .is_some_and(|row| row.entry_type != crate::meta_store::DT_LINK)
+            {
+                results[i] = Some(Err(device_path_error(&req.path)));
+                continue;
+            }
             if entry
                 .as_ref()
                 .is_some_and(|m| matches!(m.entry_type, DT_PIPE | DT_STREAM))
@@ -3560,7 +3568,7 @@ impl Kernel {
                 continue;
             }
             // An empty range still needs a successful lookup and access checks.
-            if !matches!(mode, ReadMode::Device(_)) && req.len == Some(0) {
+            if req.len == Some(0) {
                 if let Some(m) = entry.as_ref() {
                     if m.entry_type != crate::meta_store::DT_LINK {
                         results[i] = Some(Ok(SysReadResult {

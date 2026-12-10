@@ -188,6 +188,10 @@ mod remote_directory;
 mod authorized_reader;
 
 #[cfg(feature = "http-api")]
+#[path = "native_reference_metadata/device_client.rs"]
+mod device_client;
+
+#[cfg(feature = "http-api")]
 #[path = "native_reference_metadata/range_timing.rs"]
 mod range_timing;
 

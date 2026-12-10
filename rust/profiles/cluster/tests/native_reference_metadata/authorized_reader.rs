@@ -107,7 +107,7 @@ pub(super) struct EnrolledDisk {
     daemon: Daemon,
     pub(super) host: DiskHost,
     pub(super) client: Vfs,
-    member: NonZeroU64,
+    pub(super) member: NonZeroU64,
     agent_der: Vec<u8>,
 }
 
@@ -195,9 +195,11 @@ impl DiskHost {
     }
 
     pub(super) fn reader_credential(&self) -> lib::transport_primitives::LoadedCredential {
-        self.with_identity(|env| {
-            common::agent_credential(&common::mint_agent_cert(env, "native-reader"))
-        })
+        common::agent_credential(&self.reader_bundle())
+    }
+
+    fn reader_bundle(&self) -> std::path::PathBuf {
+        self.with_identity(|env| common::mint_agent_cert(env, "native-reader"))
     }
 
     pub(super) async fn grant_reader(&self, http: &str, grants: &[&str]) {
@@ -256,6 +258,13 @@ pub(super) async fn assert_read_denied(client: &mut Vfs, path: &str) {
 
 /// Both endpoints authenticate the same agent. Grants are applied through the founder.
 pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [EnrolledDisk; 2] {
+    enroll_reader_with_bundle(qualify_sources, grants).await.0
+}
+
+pub(super) async fn enroll_reader_with_bundle(
+    qualify_sources: bool,
+    grants: &[&str],
+) -> ([EnrolledDisk; 2], std::path::PathBuf) {
     let first = DiskHost::new();
     let second = DiskHost::new();
     let http = format!("127.0.0.1:{}", common::free_port());
@@ -263,7 +272,8 @@ pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [En
     let peer = second
         .join_founder(&first.address().to_string(), &token, qualify_sources)
         .await;
-    let grant = first.reader_credential();
+    let bundle = first.reader_bundle();
+    let grant = common::agent_credential(&bundle);
     let [left_id, right_id] = [&first, &second].map(|host| {
         let cert = std::fs::read(host.root.path().join("data/tls/node.pem")).unwrap();
         NonZeroU64::new(local_node_identity(&cert, &grant.ca_pem).unwrap().node_id).unwrap()
@@ -294,22 +304,25 @@ pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [En
         assert_read_denied(client, REPORT).await;
     }
     first.grant_reader(&http, grants).await;
-    [
-        EnrolledDisk {
-            daemon: origin,
-            host: first,
-            client: a,
-            member: left_id,
-            agent_der: agent_der.clone(),
-        },
-        EnrolledDisk {
-            daemon: peer,
-            host: second,
-            client: b,
-            member: right_id,
-            agent_der,
-        },
-    ]
+    (
+        [
+            EnrolledDisk {
+                daemon: origin,
+                host: first,
+                client: a,
+                member: left_id,
+                agent_der: agent_der.clone(),
+            },
+            EnrolledDisk {
+                daemon: peer,
+                host: second,
+                client: b,
+                member: right_id,
+                agent_der,
+            },
+        ],
+        bundle,
+    )
 }
 
 pub(super) fn verify_registrations(
@@ -573,7 +586,7 @@ fn assert_name_conflict(payload: &[u8]) {
     assert_eq!(error["code"], contracts::RpcErrorCode::Conflict as i32);
 }
 
-async fn wait_for_report(client: &mut Vfs) {
+pub(super) async fn wait_for_report(client: &mut Vfs) {
     let until = Instant::now() + BUDGET;
     loop {
         let listing = client.readdir_names(DIRECTORY, "").await;
