@@ -1986,6 +1986,43 @@ impl FullStateMachine {
         self.list_control_state(contracts::CONTROL_NS_AUTH)
     }
 
+    /// Pin the permanent name index. Iteration copies names only, outside Raft apply.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn registered_agent_names(
+        &self,
+    ) -> Result<impl Iterator<Item = Result<String>> + Send + 'static> {
+        let prefix = control_key(
+            contracts::CONTROL_NS_AUTH,
+            contracts::constants::REGISTERED_AGENT_KEY_PREFIX,
+        );
+        let entries = self.control_state.prefix_snapshot(&prefix)?;
+        let start = prefix.len();
+        Ok(entries.into_iter().flatten().map(move |entry| {
+            let (key, _) = entry.map_err(crate::storage::StorageError::from)?;
+            let name = std::str::from_utf8(&key.value()[start..]).map_err(|_| {
+                super::RaftError::Storage("invalid UTF-8 in registered agent name".into())
+            })?;
+            if name.is_empty() {
+                return Err(super::RaftError::Storage(
+                    "empty registered agent name".into(),
+                ));
+            }
+            Ok(name.to_owned())
+        }))
+    }
+
+    /// Sample all requested keys with one clock reading while holding the advisory map.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn lock_occupancy(&self, keys: &[String]) -> (u64, Vec<u32>) {
+        let state = self.advisory.lock();
+        let now = Self::now();
+        let counts = keys
+            .iter()
+            .map(|key| state.unexpired_holders(key, now))
+            .collect();
+        (now, counts)
+    }
+
     /// Get lock info by path (reads the shared advisory map).
     pub fn get_lock(&self, path: &str) -> Result<Option<LockInfo>> {
         Ok(self.advisory.lock().get_lock(path))
