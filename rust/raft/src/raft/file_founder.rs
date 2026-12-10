@@ -84,26 +84,61 @@ pub fn prepare_empty_node(destination: &Path, mount: Option<&Path>) -> Result<u6
     FreshNode::prepare(destination, mount)?.install()
 }
 
-/// Create and confirm a single-voter file publication before installing its new node.
-pub async fn prepare_file_founder(
+/// Install a fresh node only after every named group has confirmed its own file publication.
+pub async fn prepare_file_zones<'a>(
     destination: &Path,
-    zone: &str,
+    zones: &[&'a str],
     mount: Option<&Path>,
-) -> Result<(u64, uuid::Uuid)> {
-    contracts::validate_zone_id(zone).map_err(|e| RaftError::Config(e.to_string()))?;
+) -> Result<(u64, Vec<(&'a str, uuid::Uuid)>)> {
+    if zones.is_empty() {
+        return Err(RaftError::Config(
+            "at least one file zone is required".into(),
+        ));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for zone in zones {
+        contracts::validate_zone_id(zone).map_err(|e| RaftError::Config(e.to_string()))?;
+        if !names.insert(zone) {
+            return Err(RaftError::Config(format!("duplicate file zone '{zone}'")));
+        }
+    }
+
     let node = FreshNode::prepare(destination, mount)?;
     let root = node.data.as_path();
-    let node_id = node.id;
-    // The private registry has no listener, peer seeds, published aliases or native drivers.
-    let registry = ZoneRaftRegistry::new(root.to_path_buf(), node_id);
-    let member = registry
-        .create_zone_with(
-            zone,
-            &tokio::runtime::Handle::current(),
-            NewZone::MountTarget,
-        )
-        .map_err(|e| RaftError::Storage(e.to_string()))?;
-    let result = async {
+    // This registry owns only the unpublished staging directory.
+    let registry = ZoneRaftRegistry::new(root.to_path_buf(), node.id);
+    let result = confirm_publications(&registry, zones).await;
+    registry.shutdown().released().await;
+    drop(registry);
+    let publications = result?;
+    #[cfg(unix)]
+    for zone in zones {
+        let disk = super::ZonePersistence::open(root, zone)
+            .map_err(|e| RaftError::Storage(e.to_string()))?;
+        lib::file_durability::sync_directory_ancestors(&disk.raft_path(), Some(root))
+            .map_err(|e| RaftError::Storage(e.to_string()))?;
+    }
+    Ok((node.install()?, publications))
+}
+
+async fn confirm_publications<'a>(
+    registry: &ZoneRaftRegistry,
+    zones: &[&'a str],
+) -> Result<Vec<(&'a str, uuid::Uuid)>> {
+    // Start all the private groups before waiting for their elections.
+    let mut members = Vec::with_capacity(zones.len());
+    for &zone in zones {
+        let member = registry
+            .create_zone_with(
+                zone,
+                &tokio::runtime::Handle::current(),
+                NewZone::MountTarget,
+            )
+            .map_err(|e| RaftError::Storage(e.to_string()))?;
+        members.push((zone, member));
+    }
+    let mut publications = Vec::with_capacity(members.len());
+    for (zone, member) in members {
         let electing = member.clone();
         let elected =
             tokio::task::spawn_blocking(move || electing.wait_for_leader(Duration::from_secs(30)))
@@ -115,27 +150,26 @@ pub async fn prepare_file_founder(
         require_success(member.enable_file_format().await?)?;
         let select = Operation::activate_publication(ImportManifest::default().digest());
         require_success(member.propose(Command::FileVersion(select)).await?)?;
-        member
+        let lineage = member
             .read_linearizable(FullStateMachine::file_publication_lineage)
             .await??
             .map(uuid::Uuid::from_bytes)
             .ok_or_else(|| {
-                RaftError::InvalidState("founder has no selected file publication".into())
-            })
+                RaftError::InvalidState(format!("zone '{zone}' has no selected file publication"))
+            })?;
+        publications.push((zone, lineage));
     }
-    .await;
-    drop(member);
-    registry.shutdown().released().await;
-    drop(registry);
-    let lineage = result?;
-    #[cfg(unix)]
-    {
-        let disk = super::ZonePersistence::open(root, zone)
-            .map_err(|e| RaftError::Storage(e.to_string()))?;
-        lib::file_durability::sync_directory_ancestors(&disk.raft_path(), Some(root))
-            .map_err(|e| RaftError::Storage(e.to_string()))?;
-    }
-    Ok((node.install()?, lineage))
+    Ok(publications)
+}
+
+/// Install a single-zone founder and return its publication.
+pub async fn prepare_file_founder(
+    destination: &Path,
+    zone: &str,
+    mount: Option<&Path>,
+) -> Result<(u64, uuid::Uuid)> {
+    let (node, publications) = prepare_file_zones(destination, &[zone], mount).await?;
+    Ok((node, publications[0].1))
 }
 
 fn require_success(result: CommandResult) -> Result<()> {
