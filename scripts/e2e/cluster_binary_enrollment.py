@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 
@@ -47,6 +48,21 @@ def prepare(root, output):
     (output / "prepared.json").write_text(json.dumps(prepared, indent=2), encoding="utf-8")
 
 
+def verify_enrollment_tests(stdout):
+    required = {
+        "a_certless_node_auto_enrolls_at_boot_then_federates_over_mtls",
+        "a_pre_enrolled_node_keeps_its_identity_across_federation_and_restart",
+        "an_explicit_learner_keeps_its_role_after_restart",
+    }
+    passed = set(re.findall(r"^test (.+) \.\.\. ok$", stdout, re.MULTILINE))
+    missing = required - passed
+    if missing:
+        raise ValueError(f"Missing successful enrollment journeys: {', '.join(sorted(missing))}")
+    if not re.search(r"^test result: ok\. [1-9]\d* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+                     stdout, re.MULTILINE):
+        raise ValueError("Expected a complete enrollment suite with every test passing")
+
+
 def run(root, output, binary):
     prepared = json.loads((output / "prepared.json").read_text(encoding="utf-8"))
     assert binary.resolve(strict=True) == Path(prepared["expectedBinary"]).resolve(strict=True)
@@ -74,7 +90,7 @@ def run(root, output, binary):
         assert proof["binaryAfterSha256"] == proof["binarySha256"]
         assert proof["fixtureAfterSha256"] == proof["fixtureSha256"]
         result.check_returncode()
-        assert "6 passed; 0 failed; 0 ignored;" in (output / "tests.stdout.log").read_text(encoding="utf-8")
+        verify_enrollment_tests((output / "tests.stdout.log").read_text(encoding="utf-8"))
         proof["success"] = True
     finally:
         (output / "receipt.json").write_text(json.dumps(proof, indent=2), encoding="utf-8")
