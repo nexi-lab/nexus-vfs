@@ -2,7 +2,7 @@ use super::{CommonArgs, Result};
 use anyhow::Context;
 use std::io::Write;
 
-pub(super) async fn initialize(common: &CommonArgs, zone: &str) -> Result<()> {
+pub(super) async fn initialize(common: &CommonArgs, zones: &[String]) -> Result<()> {
     let home = common
         .node_home
         .as_deref()
@@ -17,28 +17,36 @@ pub(super) async fn initialize(common: &CommonArgs, zone: &str) -> Result<()> {
         "initializing a new founder requires an identity without existing membership or join configuration"
     );
     anyhow::ensure!(
-        common.cluster_init.is_empty() && common.cluster_init_mount.is_empty()
-            && common.cluster_init_subtree.is_empty() && common.mount_drivers.is_empty() && !common.force,
-        "init-file-zone creates one new data zone; specify serving topology when starting the daemon"
+        common.cluster_init.is_empty()
+            && common.cluster_init_mount.is_empty()
+            && common.cluster_init_subtree.is_empty()
+            && common.mount_drivers.is_empty()
+            && !common.force,
+        "specify serving topology when starting the daemon after init-file-zone"
     );
     if common.root_path.is_some() {
         common.refuse_root_fs_inside_zone_storage()?;
     }
-    let (node_id, publication) =
-        nexus_raft::raft::prepare_file_founder(home, zone, common.root_path.as_deref()).await?;
-    writeln!(
-        std::io::stdout().lock(),
-        "{}",
-        serde_json::json!({
-            "zone": zone, "node_id": node_id.to_string(), "publication": publication.to_string()
-        })
-    )
-    .with_context(|| {
-        format!(
-            "installed zone '{zone}' at {} (node {node_id}, publication {publication}), but could not write its receipt",
-            home.display()
+    let zones: Vec<_> = zones.iter().map(String::as_str).collect();
+    let (node_id, publications) =
+        nexus_raft::raft::prepare_file_zones(home, &zones, common.root_path.as_deref()).await?;
+    let mut output = std::io::stdout().lock();
+    for (zone, publication) in publications {
+        writeln!(
+            output,
+            "{}",
+            serde_json::json!({
+                "zone": zone, "node_id": node_id.to_string(), "publication": publication.to_string()
+            })
         )
-    })
+        .with_context(|| {
+            format!(
+                "installed zone '{zone}' at {} (node {node_id}, publication {publication}), but could not write its receipt",
+                home.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 pub(super) async fn read_publication(
