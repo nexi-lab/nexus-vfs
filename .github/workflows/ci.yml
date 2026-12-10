@@ -155,6 +155,7 @@ jobs:
           git -C "$NEXUS_TEST_NEXUS_SOURCE" fetch --depth=1 https://github.com/nexi-lab/nexus.git "$NEXUS_CONNECTOR_REV"
           git -C "$NEXUS_TEST_NEXUS_SOURCE" checkout --quiet --detach FETCH_HEAD
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone native::a_native_subtree_retains_its_disk_beneath_an_independent_file_volume -- --ignored --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss regular_files::mixed_volume::a_late_disk_exporter_can_leave_and_rejoin_the_shared_directory -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata an_unreachable_native_disk_refuses_file_and_directory_lookups -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::a_remote_directory_requires_a_response_from_its_filesystem -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::a_configured_disk_has_a_committed_installation_before_and_after_restart -- --ignored --exact

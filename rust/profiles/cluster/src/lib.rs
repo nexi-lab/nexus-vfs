@@ -681,12 +681,15 @@ enum ForeignCaCmd {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
-    /// Initialize a new founder data directory with zones that replicate regular-file bodies.
+    /// Initialize the file volumes of a new founder.
     /// The directory must be absent. A receipt for each zone is printed after installation.
     InitFileZone {
-        /// Data zones to install on this founder.
-        #[arg(value_name = "ZONE", required = true, num_args = 1..)]
+        /// Zones whose regular-file bodies are replicated through Raft.
+        #[arg(value_name = "ZONE", required_unless_present = "native", num_args = 1..)]
         zones: Vec<String>,
+        /// Prepare a zone for native disks exported by its members. Repeat for each zone.
+        #[arg(long, value_name = "ZONE")]
+        native: Vec<String>,
     },
     /// Read the running data zone's quorum-confirmed file publication using this Node's credentials.
     FilePublication {
@@ -1270,8 +1273,8 @@ where
         .block_on(async move {
             match args.cmd {
                 None => run_daemon(args.common, build_decls).await,
-                Some(Cmd::InitFileZone { zones }) => {
-                    file_zone::initialize(&args.common, &zones).await
+                Some(Cmd::InitFileZone { zones, native }) => {
+                    file_zone::initialize(&args.common, &zones, &native).await
                 }
                 Some(Cmd::FilePublication { zone, expect }) => {
                     file_zone::read_publication(&args.common, &zone, expect).await
