@@ -364,6 +364,9 @@ async fn release_after_election(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopped_mount_inventory_requires_the_committed_parent_namespace() {
+    use nexus_raft::transport::proto::{
+        zone_api_service_client::ZoneApiServiceClient, GetClusterInfoRequest,
+    };
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
     let identity = tmp.path().join("identity");
@@ -443,15 +446,16 @@ async fn stopped_mount_inventory_requires_the_committed_parent_namespace() {
 
     let mut daemon = Daemon::spawn(&args, &env);
     daemon.wait_ready(BUDGET).await.unwrap();
-    let mut client = common::ZoneRuntime::dial_ready(port, BUDGET).await;
-    // A new operation for the same selection forces the recovered parent to serve it.
-    after_election(async || {
-        client
-            .zone_mount("parent", "/new", "books", "check-new", "")
-            .await
-    })
-    .await
-    .unwrap();
+    // Access the on-demand parent without proposing a namespace mutation.
+    let mut client = ZoneApiServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    client
+        .get_cluster_info(GetClusterInfoRequest {
+            zone_id: "parent".into(),
+        })
+        .await
+        .unwrap();
     drop(client);
     drop(daemon);
     assert_eq!(
