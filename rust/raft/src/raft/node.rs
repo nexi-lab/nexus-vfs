@@ -1546,6 +1546,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     ///
     /// Latency: ~5-10μs (serialize + channel send).
     pub async fn propose_ec(&self, command: Command) -> Result<()> {
+        command.validate_ec_submission()?;
         let _rx = self.submit_to_channel(&command)?; // drop receiver
         Ok(())
     }
@@ -1792,6 +1793,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     ///
     /// Latency: ~5-50μs (redb write, no network).
     pub async fn propose_ec_local(&self, command: Command) -> Result<u64> {
+        command.validate_ec_submission()?;
         // Reject BEFORE appending to the EC WAL. A successful-looking local
         // no-op would otherwise be returned as a replicated write token.
         if self
