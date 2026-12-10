@@ -100,6 +100,29 @@ async fn a_zone_backed_by_each_nodes_root_reads_from_the_last_writer() {
     assert!(!response.results[0].is_error);
     assert_eq!(response.results[0].content, body[1..4]);
     assert_eq!(std::fs::read(copy).unwrap(), namesake);
+    drop((writer, reader, rpc, peer, founder));
+    let data = state.path().join("founder/data");
+    let (ok, out, err) = common::cli(
+        &[],
+        &[
+            "doctor",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--zone",
+            "library",
+            "--file-records",
+        ],
+    );
+    assert!(ok, "{err}");
+    let image: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(image["source"]["physical_target"].is_null());
+    assert!(image["source"]["publication"].is_null());
+    let records = image["files"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["content_id"], row.content_id);
+    assert_eq!(records[0]["gen"], row.gen);
+    assert_eq!(records[0]["version"], row.version);
+    assert_eq!(records[0]["last_writer_address"], row.last_writer_address);
 }
 
 #[cfg(feature = "driver-cas-local")]
