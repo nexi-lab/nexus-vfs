@@ -90,11 +90,15 @@ async fn restart_does_not_open_every_persisted_zone_yet_serves_all_of_them() {
 
     // ── 2. Restart. Boot must not open the zones it does not need. ─────────
     let restart_started = Instant::now();
-    let mut d = Daemon::spawn(&args, &env);
-    d.wait_tcp(port, BUDGET).await.expect("daemon serves again");
+    let mut d = Daemon::spawn(&["--bind-addr", &bind], &env);
+    d.wait_ready(BUDGET).await.expect("daemon serves again");
     let restart_took = restart_started.elapsed();
 
     let registered_at_boot = d.drain().matches("' registered").count();
+    assert!(
+        !d.log_contains(&format!("Zone '{PROBE_ZONE}' registered")),
+        "the probe zone must still be cold when the data plane becomes ready"
+    );
     assert!(
         registered_at_boot <= 3,
         "restart opened {registered_at_boot} zones — boot must open only what it \
@@ -132,7 +136,7 @@ async fn restart_does_not_open_every_persisted_zone_yet_serves_all_of_them() {
         b"still writable",
     );
 
-    // The count above was a snapshot taken the moment the port opened; a sweep
+    // The count above was a snapshot taken when the data plane became ready; a sweep
     // that ran a beat later would have slipped past it. Re-count after the
     // traffic, with a settle, so the assertion is about the steady state:
     // resident zones are the ones someone actually asked for.
