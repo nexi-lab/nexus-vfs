@@ -356,6 +356,7 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
             assert!(client.unlock(&seat, &holder).await.unwrap());
         }
     }
+    assert_eq!(await_voting_majority(all, &pair).await, membership);
     let replacement = j1c
         .try_lock(&seat, "", ttl_ms)
         .await
