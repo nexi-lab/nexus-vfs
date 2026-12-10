@@ -2070,6 +2070,28 @@ type SnapshotView<'a> = Snapshot<&'a [u8]>;
 
 struct SnapshotValue(Vec<u8>);
 
+fn snapshot_rows(
+    tree: &RedbTree,
+    excluded_key: Option<&[u8]>,
+) -> Result<HashMap<String, SnapshotValue>> {
+    let mut rows = HashMap::new();
+    for row in tree.iter() {
+        let (key, value) = row?;
+        if Some(key.as_slice()) == excluded_key {
+            continue;
+        }
+        let key = String::from_utf8(key).map_err(|error| {
+            super::RaftError::Storage(format!(
+                "invalid snapshot key in {}: {}",
+                tree.name(),
+                error.utf8_error()
+            ))
+        })?;
+        rows.insert(key, SnapshotValue(value));
+    }
+    Ok(rows)
+}
+
 impl Serialize for SnapshotValue {
     fn serialize<S: serde::Serializer>(
         &self,
@@ -3117,44 +3139,10 @@ impl StateMachine for FullStateMachine {
     }
 
     fn snapshot(&self) -> Result<Vec<u8>> {
-        let mut metadata = HashMap::new();
-        for item in self.metadata.iter() {
-            let (key, value) = item?;
-            // The snapshot header carries the applied index. Every other row belongs to the image.
-            if key == KEY_LAST_APPLIED {
-                continue;
-            }
-            let path = String::from_utf8(key).map_err(|err| {
-                super::RaftError::Storage(format!(
-                    "invalid metadata key in {TREE_METADATA}: {}",
-                    err.utf8_error()
-                ))
-            })?;
-            metadata.insert(path, SnapshotValue(value));
-        }
-
-        // R19.1b': serialize stream_entries as its own map. Keys are
-        // opaque so no ``__``-prefix filtering here; consumers rely on
-        // the dedicated tree to keep them separate from file metadata.
-        let mut stream_entries = HashMap::new();
-        for item in self.stream_entries.iter() {
-            let (key, value) = item?;
-            if let Ok(k) = String::from_utf8(key) {
-                stream_entries.insert(k, SnapshotValue(value));
-            }
-        }
-
-        // Cluster-control records — same rationale as stream_entries: a
-        // dedicated map so they travel in the snapshot without ever
-        // touching the file-metadata map. Keys are the composite
-        // ``namespace\0key`` verbatim.
-        let mut control_state = HashMap::new();
-        for item in self.control_state.iter() {
-            let (key, value) = item?;
-            if let Ok(k) = String::from_utf8(key) {
-                control_state.insert(k, SnapshotValue(value));
-            }
-        }
+        // The snapshot carries the applied index separately from the committed metadata.
+        let metadata = snapshot_rows(&self.metadata, Some(KEY_LAST_APPLIED))?;
+        let stream_entries = snapshot_rows(&self.stream_entries, None)?;
+        let control_state = snapshot_rows(&self.control_state, None)?;
 
         // Snapshot the advisory map under its own mutex. One clone of
         // the BTreeMap is cheap (shallow tree copy) and lets us drop
@@ -4142,14 +4130,19 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_refuses_an_unrepresentable_metadata_key() {
+    fn snapshot_refuses_an_unrepresentable_row_in_each_string_keyed_table() {
         let store = RedbStore::open_temporary().unwrap();
         let source = FullStateMachine::new(&store).unwrap();
-        source.metadata.set(&[0xff], b"stored value").unwrap();
-        assert!(matches!(
-            source.snapshot(),
-            Err(super::super::RaftError::Storage(_))
-        ));
+        for table in [
+            &source.metadata,
+            &source.stream_entries,
+            &source.control_state,
+        ] {
+            table.set(&[0xff], b"stored value").unwrap();
+            let image = source.snapshot();
+            assert!(matches!(image, Err(super::super::RaftError::Storage(_))));
+            assert!(table.delete(&[0xff]).unwrap().is_some());
+        }
     }
 
     #[test]
