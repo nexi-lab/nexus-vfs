@@ -25,17 +25,6 @@ use lib::rt::block_on_via as bridge_block_on;
 use lib::rt::OwnedRuntime;
 use lib::transport_primitives::SharedTlsConfig;
 
-/// Preserve storage admission failures across eager, lazy and join opens.
-fn zone_open_error(
-    error: crate::transport::TransportError,
-    context: impl std::fmt::Display,
-) -> RaftError {
-    match error {
-        crate::transport::TransportError::DataDirLocked(path) => RaftError::DataDirLocked(path),
-        other => RaftError::Raft(format!("{context}: {other}")),
-    }
-}
-
 // ── Federation mount helpers ─────────────────────────────────────────
 
 /// DirEntryType codes — must match proto/nexus/core/metadata.proto and
@@ -618,7 +607,7 @@ impl PreparedZoneManager {
         registry
             .materialize_now(&eager, runtime.handle())
             .map_err(|e| {
-                zone_open_error(e, format!("Failed to open zones {eager:?} on startup"))
+                RaftError::zone_open(e, format!("Failed to open zones {eager:?} on startup"))
             })?;
 
         let blob_fetcher_slot = crate::blob_fetcher::new_blob_fetcher_slot();
@@ -1239,7 +1228,7 @@ impl ZoneManager {
         let node = self
             .registry
             .create_zone(zone_id, self.rt().handle())
-            .map_err(|e| zone_open_error(e, "Failed to create zone"))?;
+            .map_err(|e| RaftError::zone_open(e, "Failed to create zone"))?;
 
         Ok(ZoneHandle::new(
             node,
@@ -1274,7 +1263,7 @@ impl ZoneManager {
         let node = self
             .registry
             .join_zone(zone_id, learner, self.rt().handle())
-            .map_err(|e| zone_open_error(e, "Failed to join zone"))?;
+            .map_err(|e| RaftError::zone_open(e, "Failed to join zone"))?;
 
         Ok(ZoneHandle::new(
             node,
@@ -1296,7 +1285,7 @@ impl ZoneManager {
     ) -> Result<Option<ZoneConsensus<FullStateMachine>>> {
         self.registry
             .try_get_node(zone_id)
-            .map_err(|e| zone_open_error(e, format_args!("open zone '{zone_id}'")))
+            .map_err(|e| RaftError::zone_open(e, format_args!("open zone '{zone_id}'")))
     }
 
     pub(crate) fn try_get_zone(&self, zone_id: &str) -> Result<Option<Arc<ZoneHandle>>> {
