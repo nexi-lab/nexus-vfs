@@ -116,7 +116,12 @@ fn check_retirement_with_an_offline_parent(boot_first: bool) {
             ),
             "{outcome:?}"
         );
-        assert!(journal.lookup("retire-files").unwrap().is_none());
+        let record = journal.lookup("retire-files").unwrap();
+        let expected_status = boot_first.then_some(crate::zone_op_journal::STATUS_REJECTED);
+        assert_eq!(
+            record.as_ref().map(|row| row.status.as_str()),
+            expected_status
+        );
         assert!(backend
             .deletion_authority()
             .unwrap()
