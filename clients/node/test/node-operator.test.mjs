@@ -29,6 +29,19 @@ async function serve(t, handlers, service = 'nexus.raft.ZoneApiService') {
   return `127.0.0.1:${port}`
 }
 
+test('zone mount discovery preserves the published path and target subtree', async t => {
+  const seed = await serve(t, { DiscoverZones(_call, done) { done(null, { zones: [
+    { zone_id: 'shared', mount_path: '/agents', target_subtree: '/home/agents' },
+    { zone_id: 'another', mount_path: '/nested' }
+  ] }) } })
+  const client = new NexusNodeOperatorClient(seed, tls('minter'))
+  t.after(() => client.close())
+  assert.deepEqual(await client.listZoneMounts(), [
+    { zone: 'shared', mountPath: '/agents', targetSubtree: '/home/agents' },
+    { zone: 'another', mountPath: '/nested', targetSubtree: '/' }
+  ])
+})
+
 test('registration read preserves an old server error and a confirmed empty snapshot', async t => {
   const absentMethod = await serve(t, {})
   const old = new NexusNodeOperatorClient(absentMethod, tls('minter'))
@@ -40,6 +53,58 @@ test('registration read preserves an old server error and a confirmed empty snap
   const client = new NexusNodeOperatorClient(current, tls('minter'))
   t.after(() => client.close())
   assert.deepEqual(await client.listRegisteredAgents(), [])
+})
+
+test('observe-locks follows the authenticated leader once and preserves request order', async t => {
+  const requests = []
+  const expectedKeys = ['/a', '/missing', '/a']
+  const leader = await serve(t, { Query(call, done) {
+    requests.push(call.request)
+    done(null, { success: true, result: { success: true,
+      lock_occupancy_result: { observed_at_unix_secs: '12345', unexpired_holders: [1, 0, 1] } } })
+  } })
+  const seed = await serve(t, { Query(call, done) {
+    requests.push(call.request)
+    done(null, { success: false, leader_address: 'http://' + leader })
+  } })
+  const directory = mkdtempSync(join(tmpdir(), 'occupancy-operator-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const config = join(directory, 'operator.json')
+  for (const [file, data] of Object.entries(tls('minter'))) writeFileSync(join(directory, file), data)
+  writeFileSync(config, JSON.stringify({ endpoint: seed, tls: Object.fromEntries(
+    ['ca', 'cert', 'key'].map(key => [key, join(directory, key)])) }), { mode: 0o600 })
+  const cli = fileURLToPath(new URL('../bin/nexus-node-operator.mjs', import.meta.url))
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, 'observe-locks', config, 'shared', ...expectedKeys])
+  assert.deepEqual(JSON.parse(stdout), { endpoint: leader, zone: 'shared', observedAtUnixSecs: 12345,
+    locks: [{ key: '/a', unexpiredHolders: 1 }, { key: '/missing', unexpiredHolders: 0 }, { key: '/a', unexpiredHolders: 1 }] })
+  assert.equal(requests.length, 2)
+  for (const req of requests) {
+    assert.equal(req.zone_id, 'shared')
+    assert.equal(req.read_from_leader, true)
+    assert.deepEqual(req.query.get_lock_occupancy.lock_ids, expectedKeys)
+  }
+})
+
+test('a legacy query, a short observation and a repeated leader redirect leave occupancy unknown', async t => {
+  for (const response of [
+    { success: false, error: 'Unknown query type' },
+    { success: true, result: { success: true, lock_info_result: { current_holders: 1 } } },
+    { success: true, result: { success: true, lock_occupancy_result: { observed_at_unix_secs: '7', unexpired_holders: [] } } },
+  ]) {
+    const endpoint = await serve(t, { Query(_call, done) { done(null, response) } })
+    const client = new NexusNodeOperatorClient(endpoint, tls('minter'))
+    t.after(() => client.close())
+    await assert.rejects(client.observeLockOccupancy('shared', ['/a']), /Unknown query|incomplete/)
+  }
+  let calls = 0
+  const changing = await serve(t, { Query(_call, done) {
+    calls++
+    done(null, { success: false, leader_address: changing })
+  } })
+  const client = new NexusNodeOperatorClient(changing, tls('minter'))
+  t.after(() => client.close())
+  await assert.rejects(client.observeLockOccupancy('shared', ['/a']), /leader/)
+  assert.equal(calls, 2)
 })
 
 test('the operator CLI preserves runtime observations when another registry cannot answer', async t => {
