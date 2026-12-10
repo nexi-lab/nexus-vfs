@@ -5,6 +5,9 @@ use lib::transport_primitives::{create_peer_channel, ClientConfig, SharedTlsConf
 use nexus_raft::transport::proto::JoinZoneRequest;
 use nexus_raft::transport::{generate_node_cert, generate_user_replica_cert, generate_zone_ca};
 
+#[path = "selected_store.rs"]
+mod selected_store;
+
 fn start(
     id: u64,
     path: &std::path::Path,
@@ -35,9 +38,18 @@ fn start_with_peers(
 
 async fn api(
     address: &str,
+    expected_peer: u64,
     identity: &TlsConfig,
 ) -> ZoneApiServiceClient<tonic::transport::Channel> {
-    let channel = create_peer_channel(
+    ZoneApiServiceClient::new(signed_channel(address, expected_peer, identity).await)
+}
+
+async fn signed_channel(
+    address: &str,
+    expected_peer: u64,
+    identity: &TlsConfig,
+) -> tonic::transport::Channel {
+    create_peer_channel(
         &format!("https://{address}"),
         &ClientConfig {
             tls: Some(identity.clone()),
@@ -45,15 +57,23 @@ async fn api(
             request_timeout: Duration::from_secs(5),
             ..Default::default()
         },
-        31.try_into().unwrap(),
+        expected_peer.try_into().unwrap(),
     )
     .await
-    .unwrap();
-    ZoneApiServiceClient::new(channel)
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_runtime_joins_mounts_and_removes_only_its_admitted_replica() {
+    check_owner_replica_mount(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_runtime_mounts_a_fresh_managed_target_through_its_admitted_replica() {
+    check_owner_replica_mount(true).await;
+}
+
+async fn check_owner_replica_mount(managed_founder: bool) {
     use kernel::kernel::vfs_proto::{
         GetZoneOperationRequest, ZoneJoinRequest as RuntimeJoin, ZoneMountRequest,
         ZoneMutationHeader, ZoneRemoveReplicaRequest, ZoneUnmountRequest,
@@ -61,11 +81,19 @@ async fn local_runtime_joins_mounts_and_removes_only_its_admitted_replica() {
     use nexus_raft::zone_runtime::ZoneRuntimeBackend;
 
     let source_dir = tempfile::tempdir().unwrap();
+    let (source_path, source_id) = if managed_founder {
+        let path = source_dir.path().join("founder");
+        let id = nexus_raft::raft::prepare_empty_node(&path, None).unwrap();
+        (path, id)
+    } else {
+        (source_dir.path().to_owned(), 31)
+    };
     let target_dir = tempfile::tempdir().unwrap();
     let source_address = common::node_bind_addr();
     let target_address = common::node_bind_addr();
     let (ca, ca_key) = generate_zone_ca("root").unwrap();
-    let (cert_pem, key_pem) = generate_node_cert(31, "root", &ca, &ca_key, &[], None).unwrap();
+    let (cert_pem, key_pem) =
+        generate_node_cert(source_id, "root", &ca, &ca_key, &[], None).unwrap();
     let controller_identity = TlsConfig {
         ca_pem: ca.clone(),
         cert_pem,
@@ -78,37 +106,63 @@ async fn local_runtime_joins_mounts_and_removes_only_its_admitted_replica() {
         cert_pem,
         key_pem,
     };
-    let source = start(31, source_dir.path(), &source_address, &controller_identity).unwrap();
+    let source = start(
+        source_id,
+        &source_path,
+        &source_address,
+        &controller_identity,
+    )
+    .unwrap();
     let target = start_with_peers(
         32,
         target_dir.path(),
         &target_address,
         &target_identity,
-        vec![format!("31@{source_address}")],
+        vec![format!("{source_id}@{source_address}")],
     )
     .unwrap();
     for zone in [contracts::ROOT_ZONE_ID, AGENT_ZONE, OTHER_ZONE] {
-        found(&source, zone).await;
+        if !managed_founder {
+            found(&source, zone).await;
+            continue;
+        }
+        let manager = Arc::clone(&source);
+        let handle = tokio::task::spawn_blocking(move || manager.found_federation_zone(zone))
+            .await
+            .unwrap()
+            .unwrap();
+        ready(handle.consensus_node()).await;
     }
     found(&target, contracts::ROOT_ZONE_ID).await;
     seed_selected_zone(&source, &source_address).await;
     let original_links = source.get_links_count(AGENT_ZONE).unwrap().unwrap();
     assert_eq!(original_links, 2);
     let original_root = target.cluster_status(contracts::ROOT_ZONE_ID).node_id;
-    let mut controller = api(&source_address, &controller_identity).await;
-    assert!(
-        controller
-            .join_zone(JoinZoneRequest {
-                zone_id: AGENT_ZONE.into(),
-                node_id: 32,
-                node_address: target_address.clone(),
-                as_learner: true,
-            })
-            .await
+    // Verify the controller reaches the intended replica before requesting membership.
+    drop(api(&target_address, 32, &controller_identity).await);
+    let mut controller = api(&source_address, source_id, &controller_identity).await;
+    let admission_request = JoinZoneRequest {
+        zone_id: AGENT_ZONE.into(),
+        node_id: 32,
+        node_address: target_address.clone(),
+        as_learner: true,
+    };
+    let admission = controller
+        .join_zone(admission_request.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    if managed_founder {
+        assert!(!admission.success, "the owner has not selected this zone");
+        assert!(!target.hosts_zone(AGENT_ZONE));
+        assert!(!source
+            .get_zone(AGENT_ZONE)
             .unwrap()
-            .into_inner()
-            .success
-    );
+            .consensus_node()
+            .is_replication_member(32));
+    } else {
+        assert!(admission.success, "member admission returned {admission:?}");
+    }
     let backend = Arc::new(ZoneRuntimeBackend::for_local_root(Arc::clone(&target)).unwrap());
     let header = |id: &str| {
         Some(ZoneMutationHeader {
@@ -124,10 +178,26 @@ async fn local_runtime_joins_mounts_and_removes_only_its_admitted_replica() {
     };
     let worker = Arc::clone(&backend);
     let original_join = join.clone();
-    let joined = tokio::task::spawn_blocking(move || worker.zone_join(&original_join))
+    let local_join = tokio::task::spawn_blocking(move || worker.zone_join(&original_join));
+    if managed_founder {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !target.hosts_zone(AGENT_ZONE) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
         .await
-        .unwrap()
-        .unwrap();
+        .expect("the owner stages its selected data zone");
+        let admission = controller
+            .join_zone(admission_request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            admission.success,
+            "selected learner admission returned {admission:?}"
+        );
+    }
+    let joined = local_join.await.unwrap().unwrap();
     assert_eq!(joined.outcome, "JOINED");
     assert!(target.hosts_zone(AGENT_ZONE));
     assert!(!target.hosts_zone(OTHER_ZONE));
@@ -292,8 +362,8 @@ async fn admitted_replica_recovers_only_its_zone_with_local_root_and_wal_intact(
         node_address: target_address.clone(),
         as_learner: true,
     };
-    let mut replica_api = api(&source_address, &target_identity).await;
-    let mut outsider_api = api(&source_address, &outsider_identity).await;
+    let mut replica_api = api(&source_address, 31, &target_identity).await;
+    let mut outsider_api = api(&source_address, 31, &outsider_identity).await;
     assert_eq!(
         replica_api
             .join_zone(request.clone())
@@ -302,7 +372,7 @@ async fn admitted_replica_recovers_only_its_zone_with_local_root_and_wal_intact(
             .code(),
         tonic::Code::PermissionDenied
     );
-    let mut controller = api(&source_address, &control_identity).await;
+    let mut controller = api(&source_address, 31, &control_identity).await;
     assert!(
         controller
             .join_zone(request.clone())

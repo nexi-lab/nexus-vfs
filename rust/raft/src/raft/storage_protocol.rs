@@ -13,12 +13,12 @@ pub(crate) enum StorageProtocol {
     Files,
     MountReferences,
     ParentMounts,
+    MemberReaders,
 }
 
 /// Reader floors that must be prepared on every full member joining a managed group.
 /// The discriminants are bits in the durable log-boundary record.
-#[cfg(feature = "consensus")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MemberReader {
     Files = 2,
     MountReferences = 4,
@@ -28,9 +28,7 @@ pub enum MemberReader {
     MountWithdrawals = 64,
 }
 
-#[cfg(feature = "consensus")]
 impl MemberReader {
-    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) const ALL: [Self; 6] = [
         Self::Files,
         Self::MountReferences,
@@ -40,7 +38,6 @@ impl MemberReader {
         Self::MountWithdrawals,
     ];
 
-    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn in_mask(mask: u8) -> impl Iterator<Item = Self> {
         Self::ALL
             .into_iter()
@@ -53,6 +50,17 @@ impl MemberReader {
 }
 
 impl Command {
+    #[cfg(feature = "consensus")]
+    pub(crate) fn selects_member_reader(&self) -> bool {
+        match self {
+            Self::RequireMemberReader(_)
+            | Self::EnableFileFormat
+            | Self::MountReference(super::mount_references::Operation::Found { .. }) => true,
+            Self::ParentMount(op) => op.activates_reader(),
+            _ => false,
+        }
+    }
+
     #[cfg(feature = "consensus")]
     pub(crate) fn requires_activation_qualification(&self) -> bool {
         matches!(self, Self::ActivateReplicaControl { .. })
@@ -71,6 +79,7 @@ impl Command {
             | Self::ReserveNodeIdentity(_)
             | Self::ApplyReplicaIssuance(_)
             | Self::ActivateReplicaControl { .. } => Some(StorageProtocol::ReplicaControl),
+            Self::RequireMemberReader(_) => Some(StorageProtocol::MemberReaders),
             Self::ParentMount(_) => Some(StorageProtocol::ParentMounts),
             Self::MountReference(_) => Some(StorageProtocol::MountReferences),
             Self::ApplyCrlControl(_) => Some(StorageProtocol::SignedCrl),

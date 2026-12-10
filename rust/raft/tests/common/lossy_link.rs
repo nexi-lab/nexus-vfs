@@ -256,6 +256,16 @@ impl ZoneTransportService for LossyLink {
             .await
     }
 
+    async fn prepare_local_storage_reader(
+        &self,
+        request: Request<PrepareStorageReaderRequest>,
+    ) -> Result<Response<PrepareStorageReaderResponse>, Status> {
+        self.target
+            .clone()
+            .prepare_local_storage_reader(request.into_inner())
+            .await
+    }
+
     async fn prepare_storage_reader(
         &self,
         request: Request<PrepareStorageReaderRequest>,

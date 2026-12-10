@@ -75,9 +75,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         Ok(rx.await.map_err(|_| RaftError::ChannelClosed)??)
     }
 
-    /// Prepare the durable reader floor of all configured target members.
-    /// The returned IDs identify the configuration rechecked by the leader.
-    /// Publishing any new format also requires revalidation at proposal admission.
+    /// Prepare every configured target member, then commit the group's reader
+    /// requirement. A repeat checks the current disks and returns the member IDs.
+    /// Target founding has its own Raft operation.
     pub async fn prepare_mount_reference_members(
         &self,
     ) -> std::result::Result<Vec<u64>, ReplicaPreparationError> {
@@ -86,8 +86,26 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 crate::raft::MemberReader::MountReferences,
             ))
             .await?;
-        self.storage_activation_view().await?.confirm(&observed)?;
-        Ok(observed.member_ids())
+        let ids = observed.member_ids();
+        let reader = crate::raft::MemberReader::MountReferences;
+        if reader.included(self.state_machine.read().await.required_member_readers()?) {
+            self.storage_activation_view().await?.confirm(&observed)?;
+            return Ok(ids);
+        }
+        let selected = self
+            .enqueue_storage(super::StorageSubmission {
+                command: super::Command::RequireMemberReader(reader),
+                protocol: super::StorageProtocol::MemberReaders,
+                configuration: Some(observed),
+            })
+            .await?;
+        if !matches!(selected, super::CommandResult::Success) {
+            return Err(RaftError::ProposalOutcomeUnknown(
+                "unexpected membership selection receipt".into(),
+            )
+            .into());
+        }
+        Ok(ids)
     }
 
     pub(super) async fn prepare_full_member_readers(
@@ -152,9 +170,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         }
         if let Some(context) = &self.forward_ctx {
             for address in remote {
+                let data_learner = matches!(reader, ReaderPreparation::FullMember(_))
+                    && observed.data_learner(&context.zone_id, address.id, None);
                 let mut client = context
                     .client_pool
-                    .get_node(&address)
+                    .storage_recipient(&address, data_learner)
                     .await
                     .map_err(|error| ReplicaPreparationError::Member {
                         member: address.id,
@@ -167,7 +187,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                             .await
                     }
                     ReaderPreparation::FullMember(domain) => {
-                        client.prepare_member_reader(&context.zone_id, domain).await
+                        client
+                            .prepare_local_reader_for(&context.zone_id, domain, None)
+                            .await
                     }
                 }
                 .map_err(|error| ReplicaPreparationError::Member {
@@ -178,7 +200,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         }
         match reader {
             ReaderPreparation::ReplicaControl => self.prepare_replica_control_reader().await?,
-            ReaderPreparation::FullMember(domain) => self.prepare_member_reader(domain).await?,
+            ReaderPreparation::FullMember(domain) => {
+                self.prepare_reader_store(domain, true).await?
+            }
         }
         Ok(observed)
     }

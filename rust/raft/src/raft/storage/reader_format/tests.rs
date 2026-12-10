@@ -254,3 +254,66 @@ fn mount_reader_floor_survives_compaction_snapshot_and_reopen_in_every_combinati
         }
     }
 }
+
+#[test]
+fn observing_a_v1_mount_store_preserves_its_encoding_until_explicit_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = 1u64.to_be_bytes();
+    let previous = [b"NXRMNT01\x04".as_slice(), &index].concat();
+    let storage = RaftStorage::open(dir.path()).unwrap();
+    storage.state.set(KEY_FIRST_INDEX, &previous).unwrap();
+    drop(storage);
+
+    let storage = RaftStorage::open(dir.path()).unwrap();
+    let reader = MemberReader::MountReferences;
+    assert!(storage.mount_reference_reader_required().unwrap());
+    assert_eq!(storage.membership_reader_baseline().unwrap(), reader as u8);
+    assert_eq!(
+        storage.state.get(KEY_FIRST_INDEX).unwrap().unwrap(),
+        previous
+    );
+
+    storage.prepare_local_reader(reader).unwrap();
+    drop(storage);
+    let storage = RaftStorage::open(dir.path()).unwrap();
+    assert_eq!(storage.membership_reader_baseline().unwrap(), reader as u8);
+    assert_eq!(
+        storage.state.get(KEY_FIRST_INDEX).unwrap().unwrap(),
+        [b"NXRMEM01\x04\x04".as_slice(), &index].concat()
+    );
+}
+
+#[test]
+fn local_reader_preparation_preserves_prior_membership_floors_through_compaction_and_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = RaftStorage::open(directory.path()).unwrap();
+    storage.prepare_file_reader().unwrap();
+    storage
+        .prepare_local_reader(MemberReader::MountReferences)
+        .unwrap();
+    assert_eq!(
+        storage.membership_reader_baseline().unwrap(),
+        MemberReader::Files as u8
+    );
+    storage
+        .prepare_local_reader(MemberReader::MountReferences)
+        .unwrap();
+    storage.append(&entries(1, 5)).unwrap();
+    storage.store_snapshot(&snapshot(2)).unwrap();
+    storage.compact(3).unwrap();
+    assert_eq!(storage.first_index_impl().unwrap(), 3);
+    storage.apply_snapshot(&snapshot(4)).unwrap();
+    drop(storage);
+    let reopened = RaftStorage::open(directory.path()).unwrap();
+    assert_eq!(reopened.first_index_impl().unwrap(), 5);
+    assert_eq!(
+        reopened.membership_reader_baseline().unwrap(),
+        MemberReader::Files as u8
+    );
+    assert!(reopened.mount_reference_reader_required().unwrap());
+    reopened.prepare_mount_reference_reader().unwrap();
+    assert_eq!(
+        reopened.membership_reader_baseline().unwrap(),
+        MemberReader::Files as u8 | MemberReader::MountReferences as u8
+    );
+}

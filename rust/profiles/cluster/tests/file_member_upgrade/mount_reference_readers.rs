@@ -3,7 +3,7 @@ use super::*;
 use nexus_raft::{raft::ReplicaPreparationError, transport::call_join_zone_rpc};
 use std::path::Path;
 
-fn copy_stopped_data(from: &Path, to: &Path) {
+pub(super) fn copy_stopped_data(from: &Path, to: &Path) {
     std::fs::create_dir(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();

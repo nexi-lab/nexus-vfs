@@ -369,6 +369,8 @@ pub enum Command {
     EnableFileFormat,
     MountReference(mount_references::Operation),
     ParentMount(Box<mount_parent::Operation>),
+    /// Commit the minimum reader a member must offer for zone admission.
+    RequireMemberReader(super::MemberReader),
 }
 
 impl Command {
@@ -472,6 +474,11 @@ pub enum CommandResult {
 /// File content is NOT stored in the state machine - it remains in
 /// the content-addressable storage (CAS) backend (S3, GCS, local).
 pub trait StateMachine: Send + Sync {
+    #[cfg(feature = "consensus")]
+    fn required_member_readers(&self) -> Result<u8> {
+        Ok(0)
+    }
+
     #[cfg(feature = "consensus")]
     fn parent_reader_active(&self, _reader: super::MemberReader) -> Result<bool> {
         Ok(false)
@@ -603,6 +610,17 @@ pub trait StateMachine: Send + Sync {
     /// Called when a node receives a snapshot from the leader (typically
     /// when the node is far behind or just joined the cluster).
     fn restore_snapshot(&mut self, data: &[u8]) -> Result<()>;
+
+    /// Install a snapshot using the membership policy and readers of the receiving store.
+    fn restore_snapshot_for_reader(
+        &mut self,
+        data: &[u8],
+        policy: super::MembershipPolicy,
+        readers: super::StorageReaders,
+    ) -> Result<()> {
+        self.validate_snapshot_reader(data, policy, readers)?;
+        self.restore_snapshot(data)
+    }
 
     /// Apply the state-machine effect of a committed membership entry at
     /// `index`: the member-address `commands` derived from its ConfChange,
@@ -2021,7 +2039,7 @@ impl FullStateMachine {
     fn execute(&self, command: &Command) -> Result<CommandResult> {
         match command {
             Command::ParentMount(_) => Err(super::RaftError::InvalidState("parent mounts require consensus".into())),
-            Command::MountReference(_) => Err(super::RaftError::InvalidState("mount references require consensus".into())),
+            Command::RequireMemberReader(_) | Command::MountReference(_) => Err(super::RaftError::InvalidState("member and mount formats require consensus".into())),
             Command::FileVersion(_) | Command::EnableFileFormat => Err(super::RaftError::InvalidState("file publication requires consensus".into())),
             Command::SetMetadata { key, value } => self.apply_set_metadata(key, value),
             Command::CasSetMetadata {
@@ -2181,6 +2199,7 @@ impl FullStateMachine {
             Command::ParentMount(_) => Err(super::RaftError::UnsupportedOperation(
                 "parent mount codec unavailable",
             )),
+            Command::RequireMemberReader(reader) => self.require_membership_reader(txn, *reader),
             Command::MountReference(operation) => self.apply_mount_reference(txn, operation),
             #[cfg(all(feature = "grpc", has_protos))]
             Command::EnableFileFormat => self.enable_file_format(txn),
@@ -2666,6 +2685,11 @@ impl FullStateMachine {
 }
 
 impl StateMachine for FullStateMachine {
+    #[cfg(feature = "consensus")]
+    fn required_member_readers(&self) -> Result<u8> {
+        self.committed_membership_readers()
+    }
+
     #[cfg(feature = "consensus")]
     fn parent_reader_active(&self, reader: super::MemberReader) -> Result<bool> {
         self.committed_parent_reader(reader)
@@ -3175,14 +3199,24 @@ impl StateMachine for FullStateMachine {
     }
 
     fn restore_snapshot(&mut self, data: &[u8]) -> Result<()> {
-        let snapshot = Snapshot::decode(data)?;
+        self.restore_snapshot_for_reader(
+            data,
+            super::MembershipPolicy::FixedLocal,
+            Default::default(),
+        )
+    }
 
-        // Check the reader format and original activation before replacing any
-        // durable state. The owning driver also checks its membership policy.
-        self.validate_owned_snapshot_policy(&snapshot, super::MembershipPolicy::FixedLocal)?;
-        if self.restoring_older_mount_history(snapshot.last_applied)? {
+    fn restore_snapshot_for_reader(
+        &mut self,
+        data: &[u8],
+        policy: super::MembershipPolicy,
+        readers: super::StorageReaders,
+    ) -> Result<()> {
+        let snapshot = Snapshot::decode(data)?;
+        self.validate_owned_snapshot_reader(&snapshot, policy, readers)?;
+        if self.snapshot_predates_protected_history(snapshot.last_applied)? {
             return Err(super::RaftError::InvalidState(
-                "snapshot predates committed mount references".into(),
+                "snapshot predates committed mount or membership history".into(),
             ));
         }
 

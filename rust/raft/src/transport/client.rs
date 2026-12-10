@@ -167,6 +167,7 @@ struct CachedClient {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PeerRole {
     Replication,
+    StorageLearner,
     Node,
 }
 
@@ -224,6 +225,21 @@ impl RaftClientPool {
         self.get_for_role(addr, PeerRole::Node).await
     }
 
+    /// An exact mTLS recipient for a local disk preparation. A data learner
+    /// may present its signed replication identity. Node control keeps its own channel.
+    pub(crate) async fn storage_recipient(
+        &self,
+        address: &NodeAddress,
+        data_learner: bool,
+    ) -> Result<RaftClient> {
+        let role = if data_learner {
+            PeerRole::StorageLearner
+        } else {
+            PeerRole::Node
+        };
+        self.get_for_role(address, role).await
+    }
+
     async fn get_for_role(&self, addr: &NodeAddress, role: PeerRole) -> Result<RaftClient> {
         let key = (addr.id, role);
         // Reuse a still-fresh cached client. Otherwise record whether we are
@@ -256,7 +272,7 @@ impl RaftClientPool {
         }
 
         // Create new client (may replace a stale one).
-        let expected = if tls_snapshot.uses_tls() || role == PeerRole::Node {
+        let expected = if tls_snapshot.uses_tls() || role != PeerRole::Replication {
             Some((
                 std::num::NonZeroU64::new(addr.id).ok_or_else(|| {
                     TransportError::Connection(
@@ -350,7 +366,7 @@ pub struct RaftClient {
     config: ClientConfig,
     tls_snapshot: TlsSnapshot,
     inner: ZoneTransportServiceClient<Channel>,
-    is_node_channel: bool,
+    authenticated_peer: Option<(std::num::NonZeroU64, PeerRole)>,
 }
 
 fn require_current_credentials(config: &ClientConfig, snapshot: &TlsSnapshot) -> Result<()> {
@@ -407,7 +423,7 @@ impl RaftClient {
             .cloned();
         let channel_config = channel_config(&config, tls);
         let channel = match expected {
-            Some((expected, PeerRole::Replication)) => {
+            Some((expected, PeerRole::Replication | PeerRole::StorageLearner)) => {
                 lib::transport_primitives::create_peer_channel(endpoint, &channel_config, expected)
                     .await?
             }
@@ -429,12 +445,16 @@ impl RaftClient {
             config,
             tls_snapshot,
             inner,
-            is_node_channel: matches!(expected, Some((_, PeerRole::Node))),
+            authenticated_peer: expected,
         })
     }
 
+    fn is_node_channel(&self) -> bool {
+        matches!(self.authenticated_peer, Some((_, PeerRole::Node)))
+    }
+
     fn mount_channel(&mut self) -> Result<&mut ZoneTransportServiceClient<Channel>> {
-        if !self.is_node_channel {
+        if !self.is_node_channel() {
             return Err(TransportError::Connection(
                 "mount transfer requires an exact cluster Node channel".into(),
             ));
@@ -530,13 +550,50 @@ impl RaftClient {
         self.prepare_reader_for(zone_id, reader, None).await
     }
 
+    pub(crate) async fn prepare_local_reader_for(
+        &mut self,
+        zone_id: &str,
+        reader: crate::raft::MemberReader,
+        joining: Option<super::proto::JoiningStorageMember>,
+    ) -> Result<()> {
+        let selected_learner = self.authenticated_peer.is_some_and(|(id, role)| {
+            role == PeerRole::StorageLearner
+                && contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, zone_id)
+                    .is_ok()
+                && joining
+                    .as_ref()
+                    .is_none_or(|j| j.learner && j.member_id == id.get())
+        });
+        if !self.is_node_channel() && !selected_learner {
+            return Err(TransportError::Connection(
+                "local reader preparation requires an authenticated storage recipient".into(),
+            ));
+        }
+        let requested = super::proto::StorageReader::from(reader) as i32;
+        let reply = self
+            .inner_mut()?
+            .prepare_local_storage_reader(super::proto::PrepareStorageReaderRequest {
+                zone_id: zone_id.to_owned(),
+                reader: requested,
+                joining,
+            })
+            .await?
+            .into_inner();
+        if reply.prepared != requested {
+            return Err(TransportError::Rpc(format!(
+                "peer did not acknowledge the requested {reader:?} reader"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn prepare_reader_for(
         &mut self,
         zone_id: &str,
         reader: crate::raft::MemberReader,
         joining: Option<super::proto::JoiningStorageMember>,
     ) -> Result<()> {
-        if !self.is_node_channel {
+        if !self.is_node_channel() {
             return Err(TransportError::Connection(
                 "reader preparation requires an exact cluster Node channel".into(),
             ));
@@ -605,7 +662,7 @@ impl RaftClient {
         &mut self,
         zone_id: &str,
     ) -> Result<PrepareReplicaControlReaderResponse> {
-        if !self.is_node_channel {
+        if !self.is_node_channel() {
             return Err(TransportError::Connection(
                 "storage reader preparation requires an exact cluster Node channel".into(),
             ));
@@ -671,7 +728,7 @@ impl RaftClient {
         zone_id: String,
         sender_address: String,
     ) -> Result<()> {
-        if !self.is_node_channel {
+        if !self.is_node_channel() {
             return Err(TransportError::Connection(
                 "replica-control transport requires an exact cluster Node channel".into(),
             ));
@@ -692,7 +749,7 @@ impl RaftClient {
     /// replica-control boundary uses the exact Node channel, as
     /// [`Self::step_replica_control_v1`] does.
     pub async fn snapshot_chunk(&mut self, request: SnapshotChunkRequest) -> Result<u64> {
-        if request.boundary == StepBoundary::ReplicaControlV1 as i32 && !self.is_node_channel {
+        if request.boundary == StepBoundary::ReplicaControlV1 as i32 && !self.is_node_channel() {
             return Err(TransportError::Connection(
                 "replica-control transport requires an exact cluster Node channel".into(),
             ));
@@ -2223,7 +2280,7 @@ mod tests {
             tls_snapshot: config.tls.snapshot(),
             config,
             inner: bounded!(ZoneTransportServiceClient::new(channel)),
-            is_node_channel: false,
+            authenticated_peer: None,
         }
     }
 }

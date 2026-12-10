@@ -18,6 +18,7 @@ pub struct StorageActivationView {
     term: u64,
     configuration: ConfState,
     pub(super) member_readers: u8,
+    protocol: RaftMessageProtocol,
 }
 
 impl StorageActivationView {
@@ -42,8 +43,12 @@ impl StorageActivationView {
         Ok(())
     }
 
-    #[cfg(all(feature = "grpc", has_protos))]
     pub(super) fn confirm(&self, observed: &Self) -> Result<()> {
+        if self.protocol != observed.protocol {
+            return Err(RaftError::Config(
+                "member transport changed during reader preparation".into(),
+            ));
+        }
         observed.confirm_incarnation(&self.incarnation)?;
         self.confirm_configuration(observed)
     }
@@ -59,6 +64,14 @@ impl StorageActivationView {
             ));
         }
         Ok(())
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn data_learner(&self, zone: &str, id: u64, join_as_learner: Option<bool>) -> bool {
+        self.protocol == RaftMessageProtocol::Legacy
+            && !self.configuration.voters.contains(&id)
+            && join_as_learner.unwrap_or_else(|| self.configuration.learners.contains(&id))
+            && contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, zone).is_ok()
     }
 
     /// Include every configured member, including learners and witnesses.
@@ -102,7 +115,11 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         Ok(())
     }
 
-    pub(super) fn prepare_member_reader(&mut self, reader: MemberReader) -> Result<()> {
+    pub(super) fn prepare_reader_store(
+        &mut self,
+        reader: MemberReader,
+        local_only: bool,
+    ) -> Result<()> {
         self.config.membership_policy.require_managed()?;
         if matches!(
             reader,
@@ -127,11 +144,15 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if self.failed {
             return Err(RaftError::InvalidState("Raft driver has failed".into()));
         }
-        if !reader.included(self.member_reader_mask.load(Ordering::Acquire)) {
+        if local_only {
+            self.raw_node.store().prepare_local_reader(reader)?;
+        } else if !reader.included(self.raw_node.store().membership_reader_baseline()?) {
             self.raw_node.store().prepare_member_reader(reader)?;
-            self.member_reader_mask
+            self.required_member_readers
                 .fetch_or(reader as u8, Ordering::Release);
         }
+        self.member_reader_mask
+            .fetch_or(reader as u8, Ordering::Release);
         Ok(())
     }
 
@@ -191,6 +212,11 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 "storage activation waits for the pending configuration".into(),
             ));
         }
+        if self.reader_selection_pending() {
+            return Err(RaftError::ProposalRejected(
+                "storage qualification waits for the pending reader selection".into(),
+            ));
+        }
         let configuration = self.raw_node.raft.prs().conf().to_conf_state();
         if !configuration.voters_outgoing.is_empty()
             || !configuration.learners_next.is_empty()
@@ -205,8 +231,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         })?;
         Ok(StorageActivationView {
             incarnation: Arc::clone(&self.incarnation),
+            protocol: self.raft_message_protocol(),
             member_readers: self
-                .member_reader_mask
+                .required_member_readers
                 .load(std::sync::atomic::Ordering::Acquire),
             epoch,
             term: self.raw_node.raft.term,
@@ -214,6 +241,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         })
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(super) fn validate_storage_activation_view(
         &self,
         observed: &StorageActivationView,
@@ -235,7 +263,18 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             ));
         }
         if let Some(observed) = &submission.configuration {
-            self.validate_storage_activation_view(observed)?;
+            self.storage_activation_view()?.confirm(observed)?;
+        }
+        if let Command::RequireMemberReader(reader) = submission.command {
+            if self.config.membership_policy == MembershipPolicy::Managed
+                && submission.configuration.is_some()
+                && reader.included(self.member_reader_mask.load(Ordering::Acquire))
+            {
+                return Ok(());
+            }
+            return Err(RaftError::UnsupportedOperation(
+                "member format selection requires a qualified configuration",
+            ));
         }
         if submission.protocol == StorageProtocol::Files {
             return if matches!(submission.command, Command::EnableFileFormat)

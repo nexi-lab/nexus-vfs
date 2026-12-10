@@ -1,12 +1,70 @@
 //! Resolve a public operation ID to the physical namespace that owns its outcome.
 use super::*;
-use crate::raft::mount_parent::{Intent, RecordedMount, Selection, Status};
+use crate::raft::mount_parent::{Id, Intent, RecordedMount, Selection, Status};
 use crate::zone_op_journal::{ClaimBinding, NamespaceMount};
 use crate::ZoneHandle;
 use lib::rt::block_on_via;
 
 fn unavailable(error: impl std::fmt::Display) -> ZoneRuntimeError {
     ZoneRuntimeError::Unavailable(error.to_string())
+}
+
+/// Capture the original namespace and slot at one quorum-confirmed read point.
+pub(super) async fn select_mount_parent(
+    source: &ZoneHandle,
+    unmount_path: Option<&str>,
+) -> Result<(Id, Option<u64>), ZoneRuntimeError> {
+    use std::ops::ControlFlow;
+    let node = source.consensus_node();
+    let observation = node
+        .confirmed_read(|sm| {
+            if let Some(parent) = sm.mount_parent_identity()? {
+                if parent.zone != source.zone_id() {
+                    return Err(RaftError::InvalidState("wrong parent zone".into()));
+                }
+                let generation = unmount_path
+                    .map(|path| sm.mount_generation_at(parent.id, path))
+                    .transpose()?
+                    .flatten();
+                return Ok(ControlFlow::Break((parent.id, generation)));
+            }
+            Ok(ControlFlow::Continue((
+                sm.mount_reference_target()?,
+                sm.mount_inventory()?,
+            )))
+        })
+        .await
+        .map_err(unavailable)?;
+    let (physical, inventory) = match observation {
+        ControlFlow::Break(selected) => return Ok(selected),
+        ControlFlow::Continue(unowned) => unowned,
+    };
+    // Scan a stable read view outside the apply lock. Found checks the live
+    // namespace again in its own transaction if another publisher races this read.
+    let selected = unmount_path.map(str::to_owned);
+    let existing =
+        tokio::task::spawn_blocking(move || inventory.first_mount_path(selected.as_deref()))
+            .await
+            .map_err(unavailable)?
+            .map_err(unavailable)?;
+    if let Some(path) = existing {
+        return Err(ZoneRuntimeError::RecoveryRequired(format!(
+            "zone '{}' requires enrollment of existing mount '{path}'",
+            source.zone_id()
+        )));
+    }
+    if let Some(id) = physical {
+        return Ok((id, None));
+    }
+    let parent = source.ensure_mount_parent().await.map_err(unavailable)?;
+    let generation = match unmount_path {
+        Some(path) => node
+            .confirmed_read(|sm| sm.mount_generation_at(parent.id, path))
+            .await
+            .map_err(unavailable)?,
+        None => None,
+    };
+    Ok((parent.id, generation))
 }
 
 impl ZoneRuntimeBackend {
@@ -67,9 +125,8 @@ impl ZoneRuntimeBackend {
         let source = self.mount_group(zone)?;
         let (parent, generation) = block_on_via(
             &rt,
-            source.select_mount_parent(target.is_none().then_some(path)),
-        )
-        .map_err(unavailable)?;
+            select_mount_parent(&source, target.is_none().then_some(path)),
+        )?;
         let intent = if let Some(selection) = selection {
             Intent::Mount {
                 path: path.into(),

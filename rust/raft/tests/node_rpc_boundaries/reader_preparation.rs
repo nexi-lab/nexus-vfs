@@ -425,6 +425,22 @@ async fn cluster_info_observes_the_requested_store_across_restart_and_replacemen
         .create_zone("other", &tokio::runtime::Handle::current())
         .unwrap();
     let mut control = ZoneTransportServiceClient::new(dial().await);
+    // An in-flight request can still carry the reserved wire value after an upgrade.
+    let reserved = PrepareStorageReaderRequest {
+        zone_id: "other".into(),
+        reader: 1,
+        joining: None,
+    };
+    let old = control
+        .prepare_storage_reader(reserved.clone())
+        .await
+        .unwrap_err();
+    let local = control
+        .prepare_local_storage_reader(reserved)
+        .await
+        .unwrap_err();
+    assert_eq!(old.code(), tonic::Code::InvalidArgument);
+    assert_eq!(local.code(), tonic::Code::InvalidArgument);
     let required = vec![
         StorageReader::ManagedMountTargetV1 as i32,
         StorageReader::MountReceipts as i32,
@@ -464,6 +480,9 @@ async fn cluster_info_observes_the_requested_store_across_restart_and_replacemen
     assert_eq!(observe(&mut info, "root").await.unwrap(), (7, vec![]));
     drop(info);
     replacement.shutdown().await;
+    let other = RaftStorage::open(original.path().join("other/raft")).unwrap();
+    assert_eq!(other.initial_state_impl().unwrap().conf_state.voters, [7]);
+    assert!(!other.mount_reference_reader_required().unwrap());
     assert!(reopened(original.path())
         .mount_reference_reader_required()
         .unwrap());
