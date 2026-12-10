@@ -1,6 +1,6 @@
 {
   "name": "@nexus-ai-fs/vfs-client",
-  "version": "0.8.13",
+  "version": "0.8.15",
   "description": "Official Node client for the Nexus VFS gRPC service, generated from this repository's proto",
   "license": "MIT",
   "publishConfig": {
@@ -13,7 +13,9 @@
   },
   "type": "module",
   "main": "./dist/index.js",
-  "bin": { "nexus-node-operator": "./bin/nexus-node-operator.mjs" },
+  "bin": {
+    "nexus-node-operator": "./bin/nexus-node-operator.mjs"
+  },
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
@@ -40,7 +42,7 @@
     "lint": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test \"test/*.test.mjs\"",
     "test:live": "npm run build && node --test test/live.test.mjs",
-    "test:zone-api-live": "npm run build && node --test test/zone-api-live.test.mjs test/runtime-bundle-live.test.mjs"
+    "test:zone-api-live": "npm run build && node --test test/zone-api-live.test.mjs test/runtime-bundle-live.test.mjs test/runtime-presence-live.test.mjs"
   },
   "dependencies": {
     "@grpc/grpc-js": "^1.14.5",

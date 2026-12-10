@@ -87,6 +87,30 @@ test(
     })
     t.after(() => agent.close())
 
+    await t.test('a genuine empty lock observation includes the leader clock and each requested key', async () => {
+      const operator = new NexusNodeOperatorClient(endpoint, {
+        ca: join(tlsDir, 'ca.pem'), cert: join(tlsDir, 'node.pem'), key: join(tlsDir, 'node-key.pem'),
+      })
+      try {
+        const keys = ['/unused/' + AGENT, '/another/' + AGENT]
+        const observation = await operator.observeLockOccupancy('__control__', keys)
+        assert.ok(observation.observedAtUnixSecs > 0)
+        assert.deepEqual(observation.locks, keys.map(key => ({ key, unexpiredHolders: 0 })))
+      } finally { operator.close() }
+    })
+
+    await t.test('the Node observes the permanent name after a real issuance', async () => {
+      const operator = new NexusNodeOperatorClient(endpoint, {
+        ca: join(tlsDir, 'ca.pem'), cert: join(tlsDir, 'node.pem'), key: join(tlsDir, 'node-key.pem'),
+      })
+      try {
+        const names = await operator.listRegisteredAgents()
+        assert.ok(names.includes(AGENT))
+      } finally {
+        operator.close()
+      }
+    })
+
     await t.test('replica reads reach the native control store only with current Node authority', async replica => {
       const operator = new NexusNodeOperatorClient(endpoint, {
         ca: readFileSync(join(tlsDir, 'ca.pem')),

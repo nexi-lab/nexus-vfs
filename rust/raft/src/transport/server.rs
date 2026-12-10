@@ -18,10 +18,11 @@ use super::proto::nexus::raft::{
     ForeignCaEntry, GetClusterInfoRequest, GetClusterInfoResponse, GetCrlRequest, GetCrlResponse,
     GetMetadataResult, GetSearchCapabilitiesRequest, JoinClusterRequest, JoinClusterResponse,
     JoinZoneRequest, JoinZoneResponse, ListForeignCasRequest, ListForeignCasResponse,
-    ListKeysRequest, ListKeysResponse, ListMetadataResult, ListSessionMintersRequest,
-    ListSessionMintersResponse, ListedKey, LockInfoResult, LockResult, MintAgentRequest,
-    MintAgentResponse, MintKeyRequest, MintKeyResponse, MintSessionAgentRequest,
-    MintSessionAgentResponse, NodeInfo as ProtoNodeInfo, PrepareReplicaControlReaderRequest,
+    ListKeysRequest, ListKeysResponse, ListMetadataResult, ListRegisteredAgentsRequest,
+    ListRegisteredAgentsResponse, ListSessionMintersRequest, ListSessionMintersResponse, ListedKey,
+    LockInfoResult, LockOccupancyResult, LockResult, MintAgentRequest, MintAgentResponse,
+    MintKeyRequest, MintKeyResponse, MintSessionAgentRequest, MintSessionAgentResponse,
+    NodeInfo as ProtoNodeInfo, PrepareReplicaControlReaderRequest,
     PrepareReplicaControlReaderResponse, ProposeRequest, ProposeResponse, QueryRequest,
     QueryResponse, RaftCommand, RaftQueryResponse, RaftResponse, ReadBlobRequest, ReadBlobResponse,
     ReadZoneBlobRequest, RegisterForeignCaRequest, RegisterForeignCaResponse, RemoveVoterRequest,
@@ -1337,6 +1338,27 @@ impl ZoneApiService for ZoneApiServiceImpl {
             &self.registry,
             &request.get_ref().zone_id,
         )?;
+        let submitted = request.get_ref();
+        let occupancy = if let Some(ProtoQueryVariant::GetLockOccupancy(batch)) =
+            submitted.query.as_ref().and_then(|q| q.query.as_ref())
+        {
+            super::node_authority::require_authenticated_control_node(request.extensions())?;
+            if !submitted.read_from_leader {
+                return Err(Status::invalid_argument(
+                    "lock occupancy requires a leader read",
+                ));
+            }
+            if !(1..=256).contains(&batch.lock_ids.len())
+                || batch.lock_ids.iter().any(String::is_empty)
+            {
+                return Err(Status::invalid_argument(
+                    "supply 1 through 256 nonempty lock keys",
+                ));
+            }
+            true
+        } else {
+            false
+        };
         let req = request.into_inner();
         let node = get_zone_node(&self.registry, &req.zone_id)?;
 
@@ -1346,6 +1368,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
             req.read_from_leader
         );
 
+        let occupancy_term = occupancy.then(|| node.term());
         if req.read_from_leader && !node.is_leader() {
             let peers = self.registry.get_peers(&req.zone_id).unwrap_or_default();
             let leader_addr = node
@@ -1429,6 +1452,19 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     result: None,
                 },
             },
+            Some(ProtoQueryVariant::GetLockOccupancy(batch)) => {
+                let (observed_at_unix_secs, unexpired_holders) = sm.lock_occupancy(&batch.lock_ids);
+                RaftQueryResponse {
+                    success: true,
+                    error: None,
+                    result: Some(ProtoQueryResultVariant::LockOccupancyResult(
+                        LockOccupancyResult {
+                            observed_at_unix_secs,
+                            unexpired_holders,
+                        },
+                    )),
+                }
+            }
             Some(ProtoQueryVariant::GetLockInfo(gli)) => match sm.get_lock(&gli.lock_id) {
                 Ok(Some(lock_info)) => {
                     let first_holder = lock_info.holders.first();
@@ -1481,6 +1517,12 @@ impl ZoneApiService for ZoneApiServiceImpl {
         } else {
             node.with_state_machine(evaluate).await
         };
+
+        if occupancy_term.is_some_and(|term| !node.is_leader() || node.term() != term) {
+            return Err(Status::unavailable(
+                "leadership changed during the lock observation",
+            ));
+        }
 
         let error = query_result.error.clone();
         Ok(Response::new(QueryResponse {
@@ -2382,6 +2424,40 @@ impl ZoneApiService for ZoneApiServiceImpl {
             })),
             Err(e) => Ok(err_resp(e)),
         }
+    }
+
+    async fn list_registered_agents(
+        &self,
+        request: Request<ListRegisteredAgentsRequest>,
+    ) -> std::result::Result<Response<ListRegisteredAgentsResponse>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        let node = get_zone_node(&self.registry, contracts::CONTROL_ZONE_ID)?;
+        let names = tokio::time::timeout(
+            crate::raft::REPLICA_READ_BUDGET,
+            node.read_linearizable(|sm| sm.registered_agent_names()),
+        )
+        .await
+        .map_err(|_| Status::unavailable("agent registration read barrier timed out"))?
+        .map_err(|error| Status::unavailable(error.to_string()))?
+        .map_err(|error| Status::internal(error.to_string()))?;
+        let reply = tokio::task::spawn_blocking(move || {
+            let mut agent_names = Vec::new();
+            let mut bytes = 0;
+            for name in names {
+                let name = name.map_err(|error| Status::internal(error.to_string()))?;
+                bytes += 1 + prost::length_delimiter_len(name.len()) + name.len();
+                if bytes > contracts::MAX_GRPC_MESSAGE_BYTES {
+                    return Err(Status::resource_exhausted(
+                        "registered agent list exceeds the response limit",
+                    ));
+                }
+                agent_names.push(name);
+            }
+            Ok(ListRegisteredAgentsResponse { agent_names })
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))??;
+        Ok(Response::new(reply))
     }
 
     async fn list_keys(
