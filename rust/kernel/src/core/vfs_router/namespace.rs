@@ -96,6 +96,11 @@ impl MountDeclarations {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Whether a complete applied image has been published for this store.
+    pub fn has_image(&self) -> bool {
+        self.rows.read().is_some()
+    }
+
     fn changed(&self) {
         self.generation.fetch_add(1, Ordering::Release);
         self.projection.invalidate();
