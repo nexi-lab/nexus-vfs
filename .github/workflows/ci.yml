@@ -125,6 +125,7 @@ jobs:
           export NEXUS_REPLICA_FORMAT_FIXTURES="$prior/fixtures"
           cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib raft::node::storage_submission_tests::mount_references::mount_reference_fixtures_for_previous_reader -- --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone a_released_daemon_refuses_a_managed_launch_before_touching_disk -- --ignored --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone origins::reports_ambiguous_external_files_from_a_released_daemon -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- \
             --ignored --test-threads=1
       - name: "Secret file permissions: cargo test -p lib --features transport transport_primitives::secret_file --lib"

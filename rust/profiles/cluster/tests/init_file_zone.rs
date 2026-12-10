@@ -1,5 +1,7 @@
 //! Operator admission and concurrent installation into an unused data directory.
 mod common;
+#[path = "init_file_zone/origins.rs"]
+mod origins;
 #[path = "init_file_zone/publication.rs"]
 mod publication;
 
@@ -15,6 +17,12 @@ fn operator(root: &Path, data: &Path) -> Command {
 }
 
 fn managed_command(binary: &Path, root: &Path, data: &Path) -> Command {
+    let mut cmd = isolated_command(binary, root);
+    cmd.arg("--node-home").arg(data);
+    cmd
+}
+
+fn isolated_command(binary: &Path, root: &Path) -> Command {
     let mut cmd = Command::new(binary);
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("NEXUS_") {
@@ -25,8 +33,6 @@ fn managed_command(binary: &Path, root: &Path, data: &Path) -> Command {
         .env("HOME", root)
         .env("USERPROFILE", root)
         .env("XDG_DATA_HOME", root.join("xdg"))
-        .arg("--node-home")
-        .arg(data)
         .arg("--identity-dir")
         .arg(root.join("identity"))
         .stdout(Stdio::piped())
@@ -41,7 +47,11 @@ fn initialize(root: &Path, data: &Path) -> Command {
 }
 
 fn mint_reader(root: &Path, data: &Path) -> lib::transport_primitives::LoadedCredential {
-    let minted = operator(root, data)
+    mint_agent(operator(root, data))
+}
+
+fn mint_agent(mut command: Command) -> lib::transport_primitives::LoadedCredential {
+    let minted = command
         .args([
             "auth",
             "mint",
@@ -136,6 +146,24 @@ async fn serve_fresh_zone(zone: &str) {
         "{inventory}"
     );
     assert!(inventory.contains("node_id     = "), "{inventory}");
+    let origins = operator(root.path(), &data)
+        .args(["doctor", "--file-origins"])
+        .output()
+        .unwrap();
+    assert!(
+        origins.status.success(),
+        "{}",
+        String::from_utf8_lossy(&origins.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&origins.stdout).unwrap();
+    let replica = report["replicas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|replica| replica["zone"] == zone)
+        .unwrap();
+    assert!(uuid::Uuid::parse_str(replica["file_publication"].as_str().unwrap()).is_ok());
+    assert_eq!(replica["external_file_heads"], 0);
 }
 
 #[tokio::test]

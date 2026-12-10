@@ -28,6 +28,8 @@ mod file_namespace_guard;
 #[cfg(all(feature = "grpc", has_protos))]
 pub mod file_versions;
 #[cfg(all(feature = "grpc", has_protos))]
+pub(super) mod inspection;
+#[cfg(all(feature = "grpc", has_protos))]
 pub(crate) mod metadata_image;
 mod metadata_rename;
 #[cfg(feature = "grpc")]
