@@ -681,11 +681,12 @@ enum ForeignCaCmd {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
-    /// Initialize a new founder data directory with one zone that replicates regular-file bodies.
-    /// The data directory must be absent. Start the daemon with this directory and declare its mount.
+    /// Initialize a new founder data directory with zones that replicate regular-file bodies.
+    /// The directory must be absent. A receipt for each zone is printed after installation.
     InitFileZone {
-        /// Name of the new data zone.
-        zone: String,
+        /// Data zones to install on this founder.
+        #[arg(value_name = "ZONE", required = true, num_args = 1..)]
+        zones: Vec<String>,
     },
     /// Read the running data zone's quorum-confirmed file publication using this Node's credentials.
     FilePublication {
@@ -1269,8 +1270,8 @@ where
         .block_on(async move {
             match args.cmd {
                 None => run_daemon(args.common, build_decls).await,
-                Some(Cmd::InitFileZone { zone }) => {
-                    file_zone::initialize(&args.common, &zone).await
+                Some(Cmd::InitFileZone { zones }) => {
+                    file_zone::initialize(&args.common, &zones).await
                 }
                 Some(Cmd::FilePublication { zone, expect }) => {
                     file_zone::read_publication(&args.common, &zone, expect).await
