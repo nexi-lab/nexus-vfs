@@ -4090,6 +4090,46 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_preserves_hidden_metadata_and_the_counter_replay_boundary() {
+        let source_store = RedbStore::open_temporary().unwrap();
+        let mut source = FullStateMachine::new(&source_store).unwrap();
+        let key = "__i_links_count__";
+        let increment = Command::AdjustCounter {
+            key: key.into(),
+            delta: 1,
+        };
+        source.apply(1, &increment).unwrap();
+        assert!(source.list_metadata("").unwrap().is_empty());
+
+        let image = source.snapshot().unwrap();
+        let target_store = RedbStore::open_temporary().unwrap();
+        let mut target = FullStateMachine::new(&target_store).unwrap();
+        target.restore_snapshot(&image).unwrap();
+        assert_eq!(
+            target.get_metadata(key).unwrap(),
+            Some(1_i64.to_be_bytes().to_vec())
+        );
+        target.apply(1, &increment).unwrap();
+        target.apply(2, &increment).unwrap();
+        assert_eq!(
+            target.get_metadata(key).unwrap(),
+            Some(2_i64.to_be_bytes().to_vec())
+        );
+        assert!(target.list_metadata("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn snapshot_refuses_an_unrepresentable_metadata_key() {
+        let store = RedbStore::open_temporary().unwrap();
+        let source = FullStateMachine::new(&store).unwrap();
+        source.metadata.set(&[0xff], b"stored value").unwrap();
+        assert!(matches!(
+            source.snapshot(),
+            Err(super::super::RaftError::Storage(_))
+        ));
+    }
+
+    #[test]
     fn test_full_state_machine_snapshot_restore() {
         let store = RedbStore::open_temporary().unwrap();
         let mut sm = FullStateMachine::new(&store).unwrap();
