@@ -1187,25 +1187,21 @@ impl ZoneRaftRegistry {
     /// Founding one (`--cluster-init <zone>`) without mounting it
     /// (`--cluster-init-mount <path>=<zone>`) publishes nothing.
     ///
-    /// Empty is a legitimate steady state — a single-node daemon has nothing to
-    /// federate — so this is never an error here, only a fact a caller may report.
+    /// A node serving no root publishes an empty list. Opening or reading a
+    /// served root can fail, in which case its published mounts are unknown.
     pub async fn published_federation_mounts(
         &self,
     ) -> super::Result<Vec<(String, crate::raft::state_machine::MountDecl)>> {
-        let Some(root) = self.get_node(contracts::ROOT_ZONE_ID) else {
-            if self.closed.load(Ordering::Acquire) || self.hosted.contains(contracts::ROOT_ZONE_ID)
-            {
-                return Err(super::RaftError::InvalidState(
-                    "cannot open local root for federation discovery".into(),
-                ));
-            }
+        let Some(root) = self
+            .try_get_node(contracts::ROOT_ZONE_ID)
+            .map_err(|error| super::RaftError::zone_open(error, "open federation root"))?
+        else {
             return Ok(Vec::new());
         };
         let mut mounts = root
             .with_state_machine(|sm: &FullStateMachine| sm.iter_dt_mount_entries())
             .await?;
-        // By path, which is the order a joiner needs: a parent mount has to be
-        // applied before anything nested under it.
+        // A joiner applies each parent mount before its descendants.
         mounts.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(mounts)
     }
