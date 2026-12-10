@@ -96,12 +96,12 @@ impl Member {
     }
 
     pub async fn start(&self, binary: &str, zone: &str, budget: Duration) -> Daemon {
-        self.boot(binary, ("NEXUS_CLUSTER_INIT", zone), budget)
+        self.boot(binary, &[], &[("NEXUS_CLUSTER_INIT", zone)], budget)
             .await
     }
 
     pub async fn discover(&self, binary: &str, founder: &Self, budget: Duration) -> Daemon {
-        self.boot(binary, ("NEXUS_PEERS", &founder.address), budget)
+        self.boot(binary, &[], &[("NEXUS_PEERS", &founder.address)], budget)
             .await
     }
 
@@ -124,28 +124,33 @@ impl Member {
         crate::common::Vfs::connect_as_agent(addr.port(), agent, budget).await
     }
 
-    async fn boot(&self, binary: &str, topology: (&str, &str), budget: Duration) -> Daemon {
+    pub async fn boot(
+        &self,
+        binary: &str,
+        options: &[&str],
+        config: &[(&str, &str)],
+        budget: Duration,
+    ) -> Daemon {
         let host = nexus_raft::node_storage::host_directory(&self.data).unwrap();
         let flag = if host == self.data {
             "--data-dir"
         } else {
             "--node-home"
         };
-        let mut daemon = Daemon::spawn_binary(
-            binary,
-            &[
-                flag,
-                self.data.to_str().unwrap(),
-                "--bind-addr",
-                &self.address,
-            ],
-            &[
-                ("NEXUS_IDENTITY_DIR", self.identity.to_str().unwrap()),
-                ("NEXUS_ADVERTISE_ADDR", &self.address),
-                topology,
-                ("RUST_LOG", LOG_FILTER),
-            ],
-        );
+        let mut args = vec![
+            flag,
+            self.data.to_str().unwrap(),
+            "--bind-addr",
+            &self.address,
+        ];
+        args.extend_from_slice(options);
+        let mut env = vec![
+            ("NEXUS_IDENTITY_DIR", self.identity.to_str().unwrap()),
+            ("NEXUS_ADVERTISE_ADDR", &self.address),
+            ("RUST_LOG", LOG_FILTER),
+        ];
+        env.extend_from_slice(config);
+        let mut daemon = Daemon::spawn_binary(binary, &args, &env);
         daemon
             .wait_for_log("VFS data plane ready", budget)
             .await

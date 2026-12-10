@@ -2,7 +2,11 @@ use super::{CommonArgs, Result};
 use anyhow::Context;
 use std::io::Write;
 
-pub(super) async fn initialize(common: &CommonArgs, zones: &[String]) -> Result<()> {
+pub(super) async fn initialize(
+    common: &CommonArgs,
+    zones: &[String],
+    native: &[String],
+) -> Result<()> {
     let home = common
         .node_home
         .as_deref()
@@ -28,23 +32,23 @@ pub(super) async fn initialize(common: &CommonArgs, zones: &[String]) -> Result<
         common.refuse_root_fs_inside_zone_storage()?;
     }
     let zones: Vec<_> = zones.iter().map(String::as_str).collect();
-    let (node_id, publications) =
-        nexus_raft::raft::prepare_file_zones(home, &zones, common.root_path.as_deref()).await?;
+    let native: Vec<_> = native.iter().map(String::as_str).collect();
+    let (node_id, receipts) =
+        nexus_raft::raft::prepare_file_volumes(home, &zones, &native, common.root_path.as_deref())
+            .await?;
     let mut output = std::io::stdout().lock();
-    for (zone, publication) in publications {
-        writeln!(
-            output,
-            "{}",
-            serde_json::json!({
-                "zone": zone, "node_id": node_id.to_string(), "publication": publication.to_string()
-            })
-        )
-        .with_context(|| {
-            format!(
-                "installed zone '{zone}' at {} (node {node_id}, publication {publication}), but could not write its receipt",
-                home.display()
-            )
-        })?;
+    let publications = receipts
+        .publications
+        .into_iter()
+        .map(|(zone, id)| (zone, "publication", id));
+    let targets = receipts
+        .native_targets
+        .into_iter()
+        .map(|(zone, id)| (zone, "native_target", id));
+    for (zone, kind, id) in publications.chain(targets) {
+        writeln!(output, "{}", serde_json::json!({
+            "zone": zone, "node_id": node_id.to_string(), (kind): id.to_string()
+        })).with_context(|| format!("installed zone '{zone}' at {} (node {node_id}, {kind} {id}), but could not write its receipt", home.display()))?;
     }
     Ok(())
 }
