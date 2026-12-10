@@ -128,14 +128,15 @@ pub(crate) fn cold_target(
                 super::TREE_CONTROL_STATE,
             ))
             .map_err(failed)?;
-        let row = table.get(key("lifecycle").as_slice()).map_err(failed)?;
-        row.map(|bytes| {
-            bincode::deserialize::<Lifecycle>(bytes.value())
-                .map(|life| life.target)
-                .map_err(failed)
-        })
-        .transpose()
+        target_in(&table)
     })
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+pub(super) fn target_in(
+    table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<Option<Id>> {
+    Ok(read::<Lifecycle>(table, &key("lifecycle"))?.map(|life| life.target))
 }
 
 impl FullStateMachine {

@@ -1,7 +1,8 @@
 //! Byte ownership on ordinary zone mounts and content-addressed stores.
 mod common;
 
-use std::time::Duration;
+use kernel::kernel::vfs_proto::StatResponse;
+use std::{path::Path, time::Duration};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_zone_backed_by_each_nodes_root_reads_from_the_last_writer() {
@@ -100,6 +101,79 @@ async fn a_zone_backed_by_each_nodes_root_reads_from_the_last_writer() {
     assert!(!response.results[0].is_error);
     assert_eq!(response.results[0].content, body[1..4]);
     assert_eq!(std::fs::read(copy).unwrap(), namesake);
+    drop((writer, reader, rpc, peer, founder));
+    assert_flat_inventory(&state.path().join("founder/data"), &row);
+}
+
+fn assert_flat_inventory(data: &Path, row: &StatResponse) {
+    let (ok, out, err) = common::cli(
+        &[],
+        &[
+            "doctor",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--zone",
+            "library",
+            "--file-records",
+        ],
+    );
+    assert!(ok, "{err}");
+    let image: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(image["source"]["physical_target"].is_null());
+    assert!(image["source"]["publication"].is_null());
+    let records = image["files"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["path"], "/ledger");
+    assert_eq!(records[0]["size"], row.size);
+    assert_eq!(records[0]["content_id"], row.content_id);
+    assert_eq!(records[0]["gen"], row.gen);
+    assert_eq!(records[0]["version"], row.version);
+    assert_eq!(records[0]["last_writer_address"], row.last_writer_address);
+}
+
+#[tokio::test]
+#[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
+async fn a_stopped_flat_zone_from_the_previous_release_reports_its_original_file_head() {
+    let binary = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let identity = root.path().join("identity");
+    let disk = root.path().join("files");
+    let port = common::free_port_pair();
+    let address = format!("127.0.0.1:{port}");
+    let budget = Duration::from_secs(60);
+    let mut daemon = common::Daemon::spawn_binary(
+        &binary,
+        &[
+            "--bind-addr",
+            &address,
+            "--root-path",
+            disk.to_str().unwrap(),
+            "--cluster-init",
+            "library",
+            "--cluster-init-mount",
+            "/shared=library",
+        ],
+        &[
+            ("NEXUS_DATA_DIR", data.to_str().unwrap()),
+            ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
+            ("NEXUS_ADVERTISE_ADDR", &address),
+            ("NEXUS_NO_TLS", "true"),
+            ("NEXUS_INSECURE_NO_AUTH", "true"),
+            ("RUST_LOG", common::LOG_FILTER),
+        ],
+    );
+    daemon.wait_ready(budget).await.unwrap();
+    let mut client = common::Vfs::dial_ready(port, budget).await;
+    client
+        .write_file("/shared/ledger", b"archived edition", "")
+        .await
+        .unwrap();
+    let head = client.stat("/shared/ledger", "").await.unwrap();
+    assert!(head.found && !head.is_error);
+    assert_eq!(head.zone_id, "library");
+    drop((client, daemon));
+    assert_flat_inventory(&data, &head);
 }
 
 #[cfg(feature = "driver-cas-local")]

@@ -79,13 +79,13 @@ pub(crate) use state_machine::file_versions;
 #[cfg(all(feature = "file-publication-test-support", has_protos))]
 #[doc(hidden)]
 pub mod file_publication_trials;
-#[cfg(all(feature = "grpc", has_protos))]
-pub(crate) use state_machine::metadata_image;
 #[cfg(feature = "grpc")]
 pub use state_machine::MountApplyEvent;
 pub use state_machine::MountDecl;
 #[cfg(feature = "grpc")]
 pub(crate) use state_machine::MountUpdate;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use state_machine::{metadata_image, namespace_view::NamespaceView};
 pub use state_machine::{
     AppliedEntry, ApplyObserver, Command, CommandResult, FullStateMachine, GuardedRecordMutation,
     HolderInfo, LockAcquireResult, LockEntry, LockInfo, LockState, ReplicaControlActivation,
@@ -107,6 +107,8 @@ pub(crate) use node::{MemberRegistration, MembershipSnapshot};
 pub use node::{PreparedReplicaControl, ReplicaPreparationError};
 #[cfg(feature = "consensus")]
 pub(crate) use proposal::PROPOSAL_TIMEOUT_SECS;
+#[cfg(all(feature = "grpc", has_protos))]
+pub use state_machine::inspection::{visit_file_records, FileRecord, FileRecordSource};
 pub use state_machine::{mount_parent, mount_references};
 #[cfg(feature = "consensus")]
 pub use storage::RaftStorage;

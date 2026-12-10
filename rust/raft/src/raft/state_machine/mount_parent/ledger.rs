@@ -750,6 +750,39 @@ impl FullStateMachine {
     }
 }
 
+impl super::super::namespace_view::NamespaceView {
+    pub(crate) fn published_slot(
+        &self,
+        zone: &str,
+        path: &str,
+        target: &str,
+        image: &[u8],
+    ) -> Result<Option<SelectedMount>> {
+        if target.is_empty() {
+            return Err(crate::raft::RaftError::InvalidState(format!(
+                "mount '{zone}:{path}' has no target"
+            )));
+        }
+        let selected =
+            FullStateMachine::selected_mount_in(self.transaction(), zone, path, Some(target))?;
+        if let Some(slot) = &selected {
+            if image
+                != crate::zone_manager::encode_mount_metadata(
+                    path,
+                    zone,
+                    &slot.target.zone,
+                    &slot.target.subtree,
+                )
+            {
+                return Err(crate::raft::RaftError::InvalidState(format!(
+                    "mount '{zone}:{path}' differs from its selected routing image"
+                )));
+            }
+        }
+        Ok(selected)
+    }
+}
+
 fn valid_zone(zone: &str) -> bool {
     contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone).is_ok()
 }

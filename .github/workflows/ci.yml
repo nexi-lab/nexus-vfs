@@ -124,6 +124,7 @@ jobs:
           export NEXUS_FILE_PRIOR_BINARY="$prior/nexusd-cluster-linux-x86_64/nexusd-cluster"
           export NEXUS_REPLICA_FORMAT_FIXTURES="$prior/fixtures"
           cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib raft::node::storage_submission_tests::mount_references::mount_reference_fixtures_for_previous_reader -- --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin a_stopped_flat_zone_from_the_previous_release_reports_its_original_file_head -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone a_released_daemon_refuses_a_managed_launch_before_touching_disk -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- \
             --ignored --test-threads=1

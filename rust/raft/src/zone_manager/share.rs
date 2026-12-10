@@ -1,7 +1,8 @@
 //! Copy namespace entries and publish nested mounts in the destination zone.
 use super::*;
 use crate::raft::metadata_image::overlay_fields;
-use crate::raft::mount_parent::{NamespaceView, SelectedMount, Status};
+use crate::raft::mount_parent::{SelectedMount, Status};
+use crate::raft::NamespaceView;
 
 struct CopiedMount {
     path: String,
