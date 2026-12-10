@@ -44,6 +44,7 @@ use kernel::kernel::Kernel;
 
 use crate::prelude::{FullStateMachine, ZoneConsensus};
 use crate::transport::NodeAddress;
+use crate::zone_meta_store::ResidentMountDeclarations;
 use crate::zone_meta_store::ZoneMetaStore;
 use crate::{ZoneHandle, ZoneManager};
 
@@ -245,9 +246,8 @@ impl RaftDistributedCoordinator {
         // `last_writer_address`, the origin pointer that powers
         // `Kernel::try_remote_fetch` on peers.
         kernel.set_self_address(self_address);
-        let registry = zm.registry();
+        let zone_registry = zm.registry();
         let handle = self.runtime.get().expect("coordinator runtime").clone();
-        let zone_registry = registry.clone();
         let _ = kernel.vfs_router_arc().mount_namespace.get_or_init(|| {
             let projection = zm.mount_projection.clone();
             Arc::new(kernel::vfs_router::MountNamespace::new(
@@ -256,7 +256,7 @@ impl RaftDistributedCoordinator {
                     use kernel::vfs_router::ZoneImage;
                     let lookup = || {
                         zone_registry.resident_resource(zone, |node| {
-                            ResidentMountDeclarations::new(node, &projection)
+                            ResidentMountDeclarations::new(node, &projection, &handle)
                         })
                     };
                     let mut rows = lookup();
@@ -271,11 +271,6 @@ impl RaftDistributedCoordinator {
                         None if zone_registry.hosts(zone) => ZoneImage::Cold,
                         None => ZoneImage::Unhosted,
                     })
-                }),
-                Box::new(move |zone, surface, subtree| {
-                    crate::zone_meta_store::resident_storage(
-                        &registry, &handle, zone, surface, subtree,
-                    )
                 }),
             ))
         });
@@ -2613,31 +2608,6 @@ fn unwire_mount_core(
     }
 }
 
-/// Shared by the routers attached to the same live registry entry.
-struct ResidentMountDeclarations {
-    image: Arc<kernel::vfs_router::MountDeclarations>,
-}
-
-impl ResidentMountDeclarations {
-    fn new(
-        node: &ZoneConsensus<FullStateMachine>,
-        projection: &Arc<kernel::vfs_router::MountProjection>,
-    ) -> Self {
-        Self {
-            image: Arc::new(kernel::vfs_router::MountDeclarations::for_store(
-                projection.clone(),
-                node.coherence_id(),
-            )),
-        }
-    }
-}
-
-impl Drop for ResidentMountDeclarations {
-    fn drop(&mut self) {
-        self.image.retired();
-    }
-}
-
 /// Install the apply-side DT_MOUNT callback on `consensus` so every
 /// raft-replicated DT_MOUNT commit drives `wire_mount_core` /
 /// `unwire_mount_core` — the mechanism that keeps cross-zone routing
@@ -2663,11 +2633,11 @@ fn install_mount_apply_cb_impl(
 
     use crate::raft::MountUpdate;
     let Some(resident) = registry.resident_resource(parent_zone_id, |node| {
-        ResidentMountDeclarations::new(node, projection)
+        ResidentMountDeclarations::new(node, projection, &install_runtime)
     }) else {
         return;
     };
-    if resident.image.store_identity() != Some(consensus.coherence_id()) {
+    if !resident.belongs_to(consensus) {
         return;
     }
     let declarations = Arc::downgrade(&resident);
@@ -2825,7 +2795,7 @@ mod tests {
         let runtime = tokio::runtime::Handle::current();
         let projection = Arc::default();
         let create = |node: &ZoneConsensus<FullStateMachine>| {
-            ResidentMountDeclarations::new(node, &projection)
+            ResidentMountDeclarations::new(node, &projection, &runtime)
         };
         let name = "editions";
         registry.create_zone(name, &runtime).unwrap();

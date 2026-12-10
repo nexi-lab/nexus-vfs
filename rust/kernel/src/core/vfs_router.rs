@@ -1014,8 +1014,9 @@ impl VFSRouter {
                 Ok(namespace::Resolution::Federation {
                     surface,
                     target,
+                    image,
                     export: Some(disk),
-                }) if target.zone == zone_id => disk.route(ns, &surface, target).map(Some),
+                }) if target.zone == zone_id => disk.route(&image, &surface, target).map(Some),
                 _ => Ok(local),
             };
         }
@@ -1025,6 +1026,7 @@ impl VFSRouter {
             namespace::Resolution::Federation {
                 surface,
                 target,
+                image,
                 export,
             } => {
                 let local = self.route_matching(path, zone_id, true);
@@ -1036,9 +1038,9 @@ impl VFSRouter {
                     return Ok(local);
                 }
                 if let Some(disk) = export {
-                    return disk.route(ns, &surface, target).map(Some);
+                    return disk.route(&image, &surface, target).map(Some);
                 }
-                let storage = (ns.open_storage)(&target.zone, &surface, &target.subtree)?;
+                let storage = image.storage(&surface, &target.subtree)?;
                 let backend_path = zone_relative_path(path, &surface, Some(&target.subtree));
                 let backend = self
                     .get("/", contracts::ROOT_ZONE_ID)

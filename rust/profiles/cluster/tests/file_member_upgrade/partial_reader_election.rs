@@ -121,7 +121,7 @@ fn repeat_admission_after_election(history: Qualification) {
         let old = if complete_preparation {
             drop(old);
             let original = directory.path().join("original-learner");
-            super::mount_reference_readers::copy_stopped_data(&previous_member.data, &original);
+            common::copy_stopped_data(&previous_member.data, &original);
             let upgraded = previous_member
                 .start(common::bin(), BOOT_ZONE, TIMEOUT)
                 .await;

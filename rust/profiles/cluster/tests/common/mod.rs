@@ -53,6 +53,22 @@ mod ports;
 #[allow(unused_imports)] // Each integration test uses a different subset of the harness.
 pub use ports::{free_port, free_port_pair};
 
+/// Copy a stopped test node or zone volume to a new directory.
+pub fn copy_stopped_data(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            copy_stopped_data(&entry.path(), &target);
+        } else {
+            assert!(kind.is_file());
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
 /// A spawned `nexusd-cluster`, killed on drop. Reader threads capture
 /// stdout+stderr into a shared buffer, so `drain()` can read a refusal's prose
 /// and `wait_for_log()` can gate on a readiness line — the only RELIABLE
