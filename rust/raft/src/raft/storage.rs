@@ -711,6 +711,7 @@ mod tests {
         (storage, dir)
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
     #[test]
     fn only_a_fresh_founder_can_stage_a_mount_identity_before_election() {
         use crate::raft::{mount_references::Operation, Command};
@@ -724,10 +725,17 @@ mod tests {
         let state = store.initial_state().unwrap();
         assert_eq!(state.hard_state.commit, 1);
         assert_eq!(state.conf_state.voters, vec![41]);
-        assert_eq!(store.last_index().unwrap(), 2);
+        assert_eq!(store.last_index().unwrap(), 3);
+        assert!(store.file_reader_required().unwrap());
         assert!(store.mount_reference_reader_required().unwrap());
         let entry = store.get_entry(2).unwrap().unwrap();
         assert_eq!((entry.term, entry.index), (1, 2));
+        assert!(matches!(
+            Command::from_log_data(&entry.data).unwrap().1,
+            Command::EnableFileFormat
+        ));
+        let entry = store.get_entry(3).unwrap().unwrap();
+        assert_eq!((entry.term, entry.index), (1, 3));
         assert!(matches!(Command::from_log_data(&entry.data).unwrap().1,
             Command::MountReference(Operation::Found { target }) if target == original));
 
@@ -736,6 +744,23 @@ mod tests {
         legacy.bootstrap_empty_store(41, Some(original)).unwrap();
         assert_eq!(legacy.last_index().unwrap(), 1);
         assert!(!legacy.mount_reference_reader_required().unwrap());
+        assert!(!legacy.file_reader_required().unwrap());
+    }
+
+    #[cfg(not(all(feature = "grpc", has_protos)))]
+    #[test]
+    fn founder_without_the_file_codec_leaves_the_store_empty() {
+        let (store, _directory) = create_test_storage();
+        assert!(matches!(
+            store.bootstrap_empty_store(41, Some([13; 16])),
+            Err(RaftError::Config(_))
+        ));
+        assert_eq!(store.last_index().unwrap(), 0);
+        assert_eq!(store.initial_state().unwrap().hard_state.commit, 0);
+        store.bootstrap_empty_store(41, None).unwrap();
+        store.bootstrap_empty_store(41, Some([13; 16])).unwrap();
+        assert_eq!(store.last_index().unwrap(), 1);
+        assert!(!store.file_reader_required().unwrap());
     }
 
     #[test]
