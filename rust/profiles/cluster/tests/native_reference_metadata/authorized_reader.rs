@@ -117,6 +117,9 @@ const REPORT: &str = "/agents/files/report";
 #[path = "authorized_reader/shared_file_stat.rs"]
 mod shared_file_stat;
 
+#[path = "authorized_reader/device_files.rs"]
+mod device_files;
+
 #[path = "authorized_reader/selected_file.rs"]
 mod selected_file;
 

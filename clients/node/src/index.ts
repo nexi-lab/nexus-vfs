@@ -132,6 +132,7 @@ export interface NexusVfsClientOptions {
 interface UnaryClient {
   Call: GrpcMethod<CallRequest, CallResponse>
   Read: GrpcMethod<ReadRequest, ReadResponse>
+  ReadFromDevice: GrpcMethod<DeviceReadRequest, { results: ReadResponse[] }>
   Write: GrpcMethod<WriteRequest, WriteResponse>
   ReadVersioned: GrpcMethod<ReadRequest, ReadVersionedResponse>
   WriteIfVersion: GrpcMethod<WriteIfVersionRequest, WriteIfVersionResponse>
@@ -175,6 +176,17 @@ interface ReadResponse {
   content: Buffer
   is_error: boolean
   error_payload: Buffer
+}
+export interface NexusDeviceFile {
+  path: string
+  /** Unsigned decimal byte offsets and lengths preserve the entire wire range. */
+  offset?: string
+  length?: string
+}
+interface DeviceReadRequest {
+  device_id: string
+  auth_token: string
+  items: NexusDeviceFile[]
 }
 interface WriteRequest {
   path: string
@@ -456,17 +468,20 @@ function parseJson(bytes?: Buffer): unknown {
   try { return JSON.parse(bytes.toString('utf8')) } catch { return undefined }
 }
 
+function isUint64(n: unknown): n is string {
+  return typeof n === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(n)
+    && (n.length < 20 || n <= '18446744073709551615')
+}
+
 function visibilityFrom(value: unknown): MetadataVisibility | undefined {
   if (!value || typeof value !== 'object') return undefined
   const { reason, applied_index, required_index, committed_index } = value as Record<string, unknown>
-  const isIndex = (n: unknown): n is string => typeof n === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(n)
-    && (n.length < 20 || n <= '18446744073709551615')
   if (reason === 'ReadBarrierTimeout') return { reason }
-  if (!isIndex(applied_index)) return undefined
-  if (reason === 'ReplicaBehind' && isIndex(required_index)) return { reason, required_index, applied_index }
+  if (!isUint64(applied_index)) return undefined
+  if (reason === 'ReplicaBehind' && isUint64(required_index)) return { reason, required_index, applied_index }
   if (reason === 'CommittedNotVisible') {
     if (committed_index === undefined) return { reason, applied_index }
-    if (isIndex(committed_index)) return { reason, committed_index, applied_index }
+    if (isUint64(committed_index)) return { reason, committed_index, applied_index }
   }
   return undefined
 }
@@ -605,7 +620,7 @@ function toGrpcTarget(endpoint: string): string {
 }
 
 /** An in-band VFS error: the RPC succeeded, the operation did not. */
-function vfsError(payload: Buffer | undefined, operation: string): Error {
+function vfsError(payload: Buffer | undefined, operation: string): NexusVfsError {
   const detail = payload?.length ? payload.toString('utf8') : `gRPC ${operation} failed`
   const envelope = parseJson(payload)
   const visibility = envelope && typeof envelope === 'object' && 'data' in envelope
@@ -699,6 +714,29 @@ export class NexusVfsClient {
     })
     if (response.is_error) throw vfsError(response.error_payload, 'read')
     return response.content
+  }
+
+  /** Read the file exported by one registered data-zone member. */
+  async readFromDevice(path: string, deviceId: string, authToken: string): Promise<Buffer> {
+    const [result] = await this.batchReadFromDevice([{ path }], deviceId, authToken)
+    if (result instanceof NexusVfsError) throw result
+    return result!
+  }
+
+  /** Return one buffer or file error per input, in order. RPC errors reject the call. */
+  async batchReadFromDevice(items: readonly NexusDeviceFile[], deviceId: string, authToken: string): Promise<(Buffer | NexusVfsError)[]> {
+    if (!isUint64(deviceId) || deviceId === '0') throw new RangeError('deviceId must be a nonzero uint64 decimal string')
+    const files = items.map(({ path, offset, length }) => {
+      if ((offset !== undefined && !isUint64(offset)) || (length !== undefined && !isUint64(length))) {
+        throw new RangeError('offset and length must be uint64 decimal strings')
+      }
+      return { path, offset, length }
+    })
+    const request = { device_id: deviceId, auth_token: authToken, items: files }
+    const response = await this.unary<DeviceReadRequest, { results: ReadResponse[] }>('ReadFromDevice', 'read from device', request)
+    const rows = response.results ?? []
+    if (rows.length !== request.items.length) throw new Error('read from device returned an incomplete positional response')
+    return rows.map(row => row.is_error ? vfsError(row.error_payload, 'read from device') : row.content)
   }
 
   /** Select one complete immutable file image and its associated opaque version. */

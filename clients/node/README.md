@@ -97,6 +97,8 @@ per-request auth token, so every method takes one.
 | `call(method, payload, authToken)` | Generic dispatch with a JSON payload; returns the JSON response. |
 | `callBinary(method, payload, authToken)` | Generic dispatch with raw bytes, for protobuf plugin methods (`password-vault.*`). |
 | `read(path, authToken)` | Read a VFS path; returns raw bytes. |
+| `readFromDevice(path, deviceId, authToken)` | Read a native file from the registered Node identified by its decimal member ID. Either endpoint can serve the request. |
+| `batchReadFromDevice(items, deviceId, authToken)` | Read ordered `{path, offset?, length?}` ranges from one device. Offsets and lengths use unsigned decimal strings. Each result is a Buffer or a NexusVfsError. |
 | `write(path, content, authToken)` | Write raw bytes to a VFS path. |
 | `readVersioned(path, authToken)` | Read a coherent content/version snapshot, or `null` for an absent file. |
 | `writeIfVersion(path, content, expectedVersion, authToken)` | Replace complete contents against an opaque token; `null` requires absence. Returns committed version or conflict. |

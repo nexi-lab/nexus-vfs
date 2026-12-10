@@ -125,3 +125,50 @@ test('metadata visibility survives both VFS error channels with lossless indices
     }
   } finally { await close() }
 })
+
+test('device reads preserve the member ID, byte ranges and each file outcome', async () => {
+  const id = '18446744073709551615'
+  const calls = []
+  const { client, close } = await fixture({
+    readFromDevice(call, reply) {
+      calls.push(call.request)
+      const results = call.request.items.flatMap(item => {
+        if (item.path === '/incomplete') return []
+        if (item.path === '/private') return [{ is_error: true, error_payload: Buffer.from('access denied') }]
+        return [{ content: Buffer.from('selected') }]
+      })
+      reply(null, { results })
+    },
+  })
+  try {
+    assert.deepEqual(await client.readFromDevice('/report', id, 'grant'), Buffer.from('selected'))
+    const items = [{ path: '/private' }, { path: '/report', offset: id, length: '0' }]
+    const [denied, data] = await client.batchReadFromDevice(items, id, 'grant')
+    assert.ok(denied instanceof NexusVfsError)
+    assert.deepEqual(data, Buffer.from('selected'))
+    assert.equal(calls[1].device_id.toString(), id)
+    assert.equal(calls[1].auth_token, 'grant')
+    assert.equal(calls[1].items[1].offset.toString(), id)
+    assert.equal(calls[1].items[1].length.toString(), '0')
+    assert.equal(calls[1].items[0]._length, undefined)
+    await assert.rejects(client.readFromDevice('/private', id, 'grant'), /access denied/)
+    await assert.rejects(client.readFromDevice('/incomplete', id, 'grant'), /incomplete positional/)
+    for (const invalid of ['0', '01', '18446744073709551616', -1]) {
+      await assert.rejects(client.readFromDevice('/report', invalid, 'grant'), RangeError)
+    }
+    await assert.rejects(client.batchReadFromDevice([{ path: '/report', length: '-1' }], id, 'grant'), RangeError)
+    assert.equal(calls.length, 4)
+  } finally { await close() }
+})
+
+test('an older endpoint cannot silently substitute an ordinary read for a device read', async () => {
+  let ordinary = 0
+  const { client, close } = await fixture({ read(_call, reply) {
+    ordinary++
+    reply(null, { content: Buffer.from('other device') })
+  } })
+  try {
+    await assert.rejects(client.readFromDevice('/report', '7', ''), e => e.code === grpc.status.UNIMPLEMENTED)
+    assert.equal(ordinary, 0)
+  } finally { await close() }
+})

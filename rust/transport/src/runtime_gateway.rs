@@ -174,6 +174,7 @@ gateway_methods! {
     stream_collect_all: IpcPathRequest => StreamCollectAllResponse,
     ping: PingRequest => PingResponse,
     batch_read: BatchReadRequest => BatchReadResponse,
+    read_from_device: ReadFromDeviceRequest => BatchReadResponse,
     batch_stat: BatchStatRequest => BatchStatResponse,
     batch_write: BatchWriteRequest => BatchWriteResponse,
     call: CallRequest => CallResponse,
