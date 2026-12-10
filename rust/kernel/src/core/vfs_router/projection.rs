@@ -83,7 +83,7 @@ impl Index {
                 continue;
             };
             for (mount, target) in rows {
-                if target.zone == owner {
+                if target.is_driver_in(&owner) {
                     continue;
                 }
                 self.parents
@@ -92,7 +92,7 @@ impl Index {
                     .push(Parent {
                         owner: owner.clone(),
                         mount: mount.clone(),
-                        subtree: target.subtree.clone(),
+                        subtree: target.subtree().to_owned(),
                     });
                 pending.push((target.zone.clone(), false));
                 added = true;
@@ -290,7 +290,7 @@ mod tests {
     use super::*;
     use crate::core::meta_store::LocalMetaStore;
     use crate::core::vfs_router::MountDeclarations;
-    use contracts::mount::MountDecl;
+    use crate::vfs_router::AppliedMount;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
@@ -302,7 +302,7 @@ mod tests {
     }
 
     fn fixture(
-        rows: BTreeMap<String, BTreeMap<String, MountDecl>>,
+        rows: BTreeMap<String, BTreeMap<String, AppliedMount>>,
         cold: BTreeSet<String>,
     ) -> Fixture {
         let projection = Arc::new(MountProjection::default());
@@ -362,8 +362,8 @@ mod tests {
         }
     }
 
-    fn mount(zone: &str, subtree: &str) -> MountDecl {
-        MountDecl::subtree_of(zone, subtree)
+    fn mount(zone: &str, subtree: &str) -> AppliedMount {
+        AppliedMount::from_row(zone.into(), subtree.into())
     }
 
     #[test]
@@ -494,7 +494,7 @@ mod tests {
                 (
                     "library".into(),
                     BTreeMap::from([
-                        ("/books/disk".into(), mount("library", "/")),
+                        ("/books/disk".into(), mount("library", "")),
                         ("/books/disk/hidden".into(), mount("former", "/")),
                         ("/books/remote".into(), mount("elsewhere", "/")),
                         ("/bookshelf".into(), mount("unrelated", "/")),

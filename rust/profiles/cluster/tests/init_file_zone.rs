@@ -1,4 +1,6 @@
 //! Operator admission and concurrent installation into an unused data directory.
+#[path = "init_file_zone/alias.rs"]
+mod alias;
 mod common;
 #[path = "init_file_zone/publication.rs"]
 mod publication;

@@ -125,7 +125,10 @@ struct Children {
 }
 
 impl Children {
-    fn next(&mut self, prefix: &str) -> Result<Option<(String, MountDecl)>, MetaStoreError> {
+    fn next(
+        &mut self,
+        prefix: &str,
+    ) -> Result<Option<(String, super::AppliedMount)>, MetaStoreError> {
         let guard = self.image.rows.read();
         let rows = guard
             .as_ref()
@@ -238,7 +241,8 @@ impl MountNamespace {
                 Step::Children(mut children) => {
                     match children.next(prefix) {
                         Ok(Some((path, child))) => {
-                            let driver = child.zone == children.target.zone;
+                            let driver = child.is_driver_in(&children.target.zone);
+                            let child = child.into_target();
                             pending.push(Step::Children(children));
                             if driver {
                                 let action = visit(Some(&child.zone), &path, Some(&child));

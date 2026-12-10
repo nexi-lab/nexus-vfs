@@ -8,7 +8,41 @@ use std::sync::{
     Arc,
 };
 
-type Declarations = BTreeMap<String, MountDecl>;
+/// Target fields from an applied DT_MOUNT row. A driver installed in its owning
+/// zone has no declared subtree. A published redirect can explicitly target "/".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppliedMount {
+    pub zone: String,
+    subtree: Option<String>,
+}
+
+impl AppliedMount {
+    pub fn from_row(zone: String, subtree: String) -> Self {
+        Self {
+            zone,
+            subtree: (!subtree.is_empty()).then_some(subtree),
+        }
+    }
+
+    pub fn subtree(&self) -> &str {
+        self.subtree.as_deref().unwrap_or(contracts::VFS_ROOT)
+    }
+
+    pub fn into_target(self) -> MountDecl {
+        MountDecl {
+            zone: self.zone,
+            subtree: self
+                .subtree
+                .unwrap_or_else(|| contracts::VFS_ROOT.to_owned()),
+        }
+    }
+
+    pub(super) fn is_driver_in(&self, owner: &str) -> bool {
+        self.zone == owner && self.subtree.is_none()
+    }
+}
+
+type Declarations = BTreeMap<String, AppliedMount>;
 pub(super) type MountRows<'a> = parking_lot::RwLockReadGuard<'a, Option<Declarations>>;
 /// The metadata and optional file publisher bound to the same mounted zone view.
 pub struct MountedStorage {
@@ -126,7 +160,7 @@ impl MountDeclarations {
     }
 
     /// Returns whether this committed row changed the mount set.
-    pub fn update(&self, path: &str, target: Option<&MountDecl>) -> bool {
+    pub fn update(&self, path: &str, target: Option<&AppliedMount>) -> bool {
         if self.rows.read().as_ref().and_then(|rows| rows.get(path)) == target {
             return false;
         }
@@ -271,7 +305,7 @@ impl MountNamespace {
             loop {
                 if let Some(target) = rows.get(&key) {
                     let surface = if visible.is_empty() { "/" } else { &visible };
-                    let lookup_zone = if target.zone == zone {
+                    let lookup_zone = if target.is_driver_in(&zone) {
                         &zone
                     } else {
                         contracts::ROOT_ZONE_ID
@@ -279,7 +313,7 @@ impl MountNamespace {
                     if found(surface, lookup_zone) {
                         return Ok(Resolution::Local);
                     }
-                    if target.zone == zone {
+                    if target.is_driver_in(&zone) {
                         return Ok(Resolution::Driver(DriverSite {
                             zone,
                             key,
@@ -292,7 +326,7 @@ impl MountNamespace {
                             "mount declarations contain a subtree cycle".into(),
                         ));
                     }
-                    let target = target.clone();
+                    let target = target.clone().into_target();
                     drop(guard);
                     let source = MountSource {
                         zone: &zone,
@@ -351,7 +385,7 @@ mod tests {
         let root = Arc::new(MountDeclarations::default());
         root.replace(BTreeMap::from([(
             "/shelf".into(),
-            MountDecl::subtree_of("library", "/editions"),
+            AppliedMount::from_row("library".into(), "/editions".into()),
         )]));
         let stores: [Arc<dyn MetaStore>; 2] = std::array::from_fn(|_| {
             Arc::new(LocalMetaStore::in_memory().unwrap()) as Arc<dyn MetaStore>
@@ -405,11 +439,11 @@ mod tests {
         let catalog = Arc::new(MountDeclarations::default());
         root.replace(BTreeMap::from([(
             "/public".into(),
-            MountDecl::subtree_of("catalog", "/volumes"),
+            AppliedMount::from_row("catalog".into(), "/volumes".into()),
         )]));
         catalog.replace(BTreeMap::from([(
             "/volumes/shelf".into(),
-            MountDecl::whole_zone("library"),
+            AppliedMount::from_row("library".into(), String::new()),
         )]));
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();

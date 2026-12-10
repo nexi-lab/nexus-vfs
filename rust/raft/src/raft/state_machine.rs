@@ -1791,7 +1791,11 @@ impl FullStateMachine {
     /// or have an empty target_zone_id.
     #[cfg(feature = "grpc")]
     pub fn iter_dt_mount_entries(&self) -> Result<Vec<(String, MountDecl)>> {
-        Ok(self.mount_declarations()?.into_iter().collect())
+        Ok(self
+            .mount_declarations()?
+            .into_iter()
+            .map(|(path, row)| (path, row.into_target()))
+            .collect())
     }
 
     /// Get a stream entry by key (R19.1b').
@@ -3505,7 +3509,7 @@ mod tests {
             MountUpdate::Image(rows) => declarations.replace(rows),
             MountUpdate::Row { path, target } if declarations.update(path, target.as_ref()) => {
                 let key = path.to_owned();
-                let event = match target {
+                let event = match target.map(|row| row.into_target()) {
                     Some(decl) => MountApplyEvent::Set {
                         key,
                         target_zone_id: decl.zone,
