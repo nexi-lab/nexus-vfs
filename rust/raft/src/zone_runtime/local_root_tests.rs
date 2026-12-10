@@ -162,15 +162,13 @@ fn local_executor_retains_aged_pending_across_backend_instances() {
         Some(original.as_slice())
     );
     drop(executing);
-    // The same request now reaches the real store and records its definitive
-    // missing-mount refusal, proving execution can resume after release.
     assert!(matches!(
         second.zone_unmount(&request),
-        Err(ZoneRuntimeError::Conflict(_))
+        Err(ZoneRuntimeError::RecoveryRequired(_))
     ));
     assert_eq!(
-        second.journal.get(operation).unwrap().unwrap().status,
-        crate::zone_op_journal::STATUS_REJECTED
+        storage.get(operation).unwrap().as_deref(),
+        Some(original.as_slice())
     );
     manager.shutdown();
 }

@@ -17,9 +17,10 @@
 //!   immediate retry replays its record instead of executing.
 //! * A PENDING record whose `updated_at_ms` is older than the takeover
 //!   grace (see the zone runtime, which owns the constant) may be TAKEN
-//!   OVER by a retryer with the same request hash — the crash-orphan
-//!   recovery path. The taker re-stamps `updated_at_ms` (`refresh`) so
-//!   ITS execution window is grace-protected too.
+//!   OVER by a retryer with the same request hash when its execution can
+//!   be repeated. A published deletion decision can complete its original
+//!   receipt. Unbound namespace and replica removals require reconciliation.
+//!   A membership executor re-stamps the pending record on takeover.
 //! * Two writers can therefore overlap only in the crash-recovery corner
 //!   (the original executor alive but stuck past the grace). The
 //!   transition's read-judge-write re-reads before its unconditional
@@ -41,8 +42,8 @@ use crate::control_state_store::ControlStateStore;
 use crate::raft::{FullStateMachine, ZoneConsensus};
 
 /// Record status — a one-way walk. `PENDING` means the executor is
-/// mid-flight OR died mid-flight (the caller retries with a new
-/// `operation_id`, or keeps polling `GetZoneOperation`).
+/// mid-flight or stopped before recording its outcome. Callers can query
+/// the original ID with `GetZoneOperation`.
 pub(crate) const STATUS_PENDING: &str = "PENDING";
 pub(crate) const STATUS_COMPLETED: &str = "COMPLETED";
 pub(crate) const STATUS_REJECTED: &str = "REJECTED";
