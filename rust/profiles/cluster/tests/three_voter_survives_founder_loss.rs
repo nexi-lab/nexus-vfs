@@ -322,7 +322,15 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
     );
     // Both surviving voters stay up while the original founder catches up on
     // each binary. Drive the original grant through the reopened mount.
-    for (binary, release_after_renewal) in [(common::bin(), false), (baseline.as_str(), true)] {
+    let mut confirmed = vec![envelope.as_slice(), next.as_slice()];
+    for (binary, message, release_after_renewal) in [
+        (common::bin(), b"after founder upgrade".as_slice(), false),
+        (
+            baseline.as_str(),
+            b"after founder rollback".as_slice(),
+            true,
+        ),
+    ] {
         let mut founder = Daemon::spawn_binary(binary, &founder_args, &founder_settings);
         founder
             .wait_for_log("VFS data plane ready", BUDGET)
@@ -332,6 +340,18 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
         let mut client = Vfs::dial_ready(fport, BUDGET).await;
         let renew = client.try_lock(&seat, &holder, ttl_ms).await.unwrap();
         assert_eq!(renew.as_ref(), Some(&holder), "reopened founder renews");
+        for (offset, body) in confirmed.iter().enumerate() {
+            await_entry(&mut client, &mailbox, offset as u64, body).await;
+        }
+        let offset = confirmed.len() as u64;
+        assert_eq!(
+            client.stream_write(&mailbox, message, "").await.unwrap(),
+            offset
+        );
+        for peer in [&mut j1c, &mut j2c] {
+            await_entry(peer, &mailbox, offset, message).await;
+        }
+        confirmed.push(message);
         if release_after_renewal {
             assert!(client.unlock(&seat, &holder).await.unwrap());
         }

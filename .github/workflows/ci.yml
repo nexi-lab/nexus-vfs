@@ -49,6 +49,19 @@ jobs:
       - name: Recover membership without the gRPC transport
         if: runner.os == 'Linux'
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --no-default-features --features consensus --test test_membership_recovery
+      - name: Reopen a mounted mailbox across founder upgrade and rollback
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prior="$RUNNER_TEMP/mailbox-prior"
+          mkdir -p "$prior"
+          archive=nexusd-cluster-linux-x86_64.tar.gz
+          gh release download v0.8.29-rc.21 --repo nexi-lab/nexus-vfs --pattern "$archive" --dir "$prior"
+          (cd "$prior" && echo "8add28ad5bafdb27eaf928222c2aa8772e04cf46670f1d85e2499cf117df5d40  $archive" | sha256sum --check --strict)
+          tar -xzf "$prior/$archive" -C "$prior"
+          export NEXUS_E2E_BASELINE_CLUSTER_BINARY="$prior/nexusd-cluster-linux-x86_64/nexusd-cluster"
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss three_voter_zone_survives_founder_loss_via_new_leader -- --exact
       - name: Forwarded lease timing and exclusive ownership
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_forwarded_lease_time
       - name: "Database bootstrap: Committed record notifications on the native filesystem"
