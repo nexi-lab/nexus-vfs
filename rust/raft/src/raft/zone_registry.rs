@@ -16,6 +16,7 @@
 //!   └── ...
 //! ```
 
+use super::zone_persistence::ColdRead;
 use crate::raft::zone_persistence::DeletionRecord;
 use crate::raft::{
     FullStateMachine, RaftConfig, RaftStorage, ReplicationLog, ZoneConsensus, ZonePersistence,
@@ -52,6 +53,7 @@ fn now_ms() -> u64 {
 enum ZoneOp {
     Creating,
     Removing,
+    Retiring([u8; 16]),
 }
 
 pub(crate) enum ReplicaRemoval {
@@ -475,10 +477,47 @@ impl ZoneRaftRegistry {
             .replica_deletion(zone)
     }
 
-    pub(crate) fn deletion_matches(
+    /// Report an exact published retirement while its local replica is being removed.
+    pub(crate) fn reports_retirement(
+        &self,
+        zone: &str,
+        target: [u8; 16],
+    ) -> Result<bool, TransportError> {
+        if !self.hosts(zone) {
+            return Ok(true);
+        }
+        match self.deletion_matches(zone, ReplicaDeletion::MountTarget(target)) {
+            Err(error) => {
+                // The removal owner may have closed the database or unlinked the
+                // directory since the catalog lookup. Its match remains valid
+                // until the catalog entry is gone and the owner releases the zone.
+                let retiring = self
+                    .creating
+                    .get(zone)
+                    .is_some_and(|op| *op == ZoneOp::Retiring(target));
+                if retiring || !self.hosts(zone) {
+                    Ok(true)
+                } else {
+                    Err(error)
+                }
+            }
+            result => result,
+        }
+    }
+
+    fn deletion_matches(
         &self,
         zone: &str,
         decision: ReplicaDeletion,
+    ) -> Result<bool, TransportError> {
+        self.inspect_deletion(zone, decision, ColdRead::Inspect)
+    }
+
+    fn inspect_deletion(
+        &self,
+        zone: &str,
+        decision: ReplicaDeletion,
+        access: ColdRead,
     ) -> Result<bool, TransportError> {
         match decision {
             ReplicaDeletion::CreatedBefore(epoch) => {
@@ -486,7 +525,7 @@ impl ZoneRaftRegistry {
                 {
                     return Ok(false);
                 }
-                self.requires_mount_retirement(zone)
+                self.requires_mount_retirement(zone, access)
                     .map(|prepared| !prepared)
             }
             ReplicaDeletion::MountTarget(target) => {
@@ -495,7 +534,7 @@ impl ZoneRaftRegistry {
                 } else {
                     let group = ZonePersistence::open(&self.base_path, zone)
                         .map_err(|error| TransportError::Connection(error.to_string()))?;
-                    super::mount_references::cold_target(&group.sm_path())
+                    super::mount_references::cold_target(&group.sm_path(), access)
                 }
                 .map_err(|error| TransportError::Connection(error.to_string()))?;
                 local.map(|id| id == target).ok_or_else(|| {
@@ -507,18 +546,22 @@ impl ZoneRaftRegistry {
         }
     }
 
-    pub(crate) fn requires_mount_retirement(&self, zone: &str) -> Result<bool, TransportError> {
+    fn requires_mount_retirement(
+        &self,
+        zone: &str,
+        access: ColdRead,
+    ) -> Result<bool, TransportError> {
         if let Some(entry) = self.zones.get(zone) {
             return Ok(entry.node.mount_reference_reader_prepared());
         }
         let replica = ZonePersistence::open(&self.base_path, zone)
             .map_err(|error| TransportError::Connection(error.to_string()))?;
-        RaftStorage::cold_mount_reader_required(&replica.raft_path())
+        RaftStorage::cold_mount_reader_required(&replica.raft_path(), access)
             .map_err(|error| TransportError::Connection(error.to_string()))
     }
 
     pub(crate) fn check_legacy_global_removal(&self, zone: &str) -> Result<(), TransportError> {
-        if self.requires_mount_retirement(zone)? {
+        if self.requires_mount_retirement(zone, ColdRead::Inspect)? {
             return Err(TransportError::Connection(format!(
                 "zone '{zone}' requires a physical mount retirement decision"
             )));
@@ -543,9 +586,6 @@ impl ZoneRaftRegistry {
             let Some(decision) = self.replica_deletion(&zone) else {
                 continue;
             };
-            if matches!(self.deletion_matches(&zone, decision), Ok(false)) {
-                continue;
-            }
             if let Err(error) = bridge_block_on(
                 rt,
                 self.remove_zone_for(&zone, ReplicaRemoval::Published(decision)),
@@ -1385,8 +1425,12 @@ impl ZoneRaftRegistry {
             self.check_legacy_global_removal(zone_id)?;
         }
         if let ReplicaRemoval::Published(decision) = removal {
-            if !self.deletion_matches(zone_id, decision)? {
+            if !self.inspect_deletion(zone_id, decision, ColdRead::Recover)? {
                 return Ok(());
+            }
+            if let ReplicaDeletion::MountTarget(target) = decision {
+                self.creating
+                    .insert(zone_id.to_owned(), ZoneOp::Retiring(target));
             }
             if !self.zones.contains_key(zone_id) {
                 ZonePersistence::cleanup_tombstoned(&self.base_path, zone_id)
@@ -1758,6 +1802,26 @@ mod tests {
             !reg.deletion_outranks_disk("victim"),
             "deletion older than the replica's creation: a pre-deletion copy is not stale"
         );
+    }
+
+    #[test]
+    fn retirement_status_survives_unlink_before_catalog_removal() {
+        let dir = TempDir::new().unwrap();
+        let reg = ZoneRaftRegistry::new(dir.path().to_owned(), 1);
+        let target = [1; 16];
+        reg.hosted.insert("victim".to_owned());
+        reg.creating.insert("victim".to_owned(), ZoneOp::Removing);
+        assert!(reg.reports_retirement("victim", target).is_err());
+
+        // The sweeper has matched the original target and unlinked its disk.
+        reg.creating
+            .insert("victim".to_owned(), ZoneOp::Retiring(target));
+        assert!(reg.reports_retirement("victim", target).unwrap());
+        assert!(reg.reports_retirement("victim", [2; 16]).is_err());
+
+        reg.hosted.remove("victim");
+        reg.creating.remove("victim");
+        assert!(reg.reports_retirement("victim", target).unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -46,6 +46,40 @@ pub struct DeletionRecord {
     pub initiated_by_node: u64,
 }
 
+/// Recovery is permitted while the registry owns removal of a stopped replica.
+#[derive(Clone, Copy)]
+pub(crate) enum ColdRead {
+    Inspect,
+    Recover,
+}
+
+impl ColdRead {
+    pub(crate) fn read<T>(
+        self,
+        path: &Path,
+        inspect: impl FnOnce(&redb::ReadTransaction) -> super::Result<T>,
+    ) -> super::Result<T> {
+        use redb::{Database, DatabaseError, ReadOnlyDatabase, ReadableDatabase};
+        let error = |err: DatabaseError| {
+            super::RaftError::Storage(format!("open {}: {err}", path.display()))
+        };
+        let read = |database: &dyn ReadableDatabase| {
+            let txn = database
+                .begin_read()
+                .map_err(|err| super::RaftError::Storage(err.to_string()))?;
+            inspect(&txn)
+        };
+        match ReadOnlyDatabase::open(path) {
+            Ok(db) => read(&db),
+            Err(DatabaseError::RepairAborted) if matches!(self, Self::Recover) => {
+                let db = Database::open(path).map_err(error)?;
+                read(&db)
+            }
+            Err(err) => Err(error(err)),
+        }
+    }
+}
+
 /// Owns the on-disk dir for a single zone. See module doc.
 #[derive(Debug)]
 pub struct ZonePersistence {
@@ -256,6 +290,22 @@ impl Drop for ZonePersistence {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn cold_reads_preserve_missing_and_owned_stores() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("replica.redb");
+        for access in [ColdRead::Inspect, ColdRead::Recover] {
+            assert!(access.read(&path, |_| Ok(())).is_err());
+            assert!(!path.exists());
+        }
+        let owner = redb::Database::create(&path).unwrap();
+        for access in [ColdRead::Inspect, ColdRead::Recover] {
+            assert!(access.read(&path, |_| Ok(())).is_err());
+        }
+        drop(owner);
+        ColdRead::Inspect.read(&path, |_| Ok(())).unwrap();
+    }
 
     #[test]
     fn test_create_then_commit_leaves_dir() {
