@@ -47,6 +47,23 @@ pub(crate) const DT_MOUNT: i32 = 2;
 /// Raft counter key for a zone's POSIX i_links_count.
 pub(crate) const I_LINKS_COUNT_KEY: &str = "__i_links_count__";
 
+fn read_links_count(state: &FullStateMachine) -> Result<i64> {
+    let Some(bytes) = state.get_metadata(I_LINKS_COUNT_KEY)? else {
+        return Ok(0);
+    };
+    let value: [u8; 8] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| RaftError::Storage(format!("invalid i_links_count length {}", bytes.len())))?;
+    let count = i64::from_be_bytes(value);
+    if count < 0 {
+        return Err(RaftError::Storage(format!(
+            "negative i_links_count {count}"
+        )));
+    }
+    Ok(count)
+}
+
 /// Encode a minimal `FileMetadata` proto for federation mount writes.
 pub(crate) fn encode_file_metadata(
     path: &str,
@@ -1638,22 +1655,9 @@ impl ZoneManager {
             RaftError::InvalidState(format!("Target zone '{}' not found", target_zone))
         })?;
         let handle = self.rt().handle().clone();
-        let key = I_LINKS_COUNT_KEY.to_string();
-
         loop {
-            let bytes = bridge_block_on(&handle, {
-                let key = key.clone();
-                let node = target_node.clone();
-                async move {
-                    node.with_state_machine(|sm: &FullStateMachine| sm.get_metadata(&key))
-                        .await
-                }
-            })
-            .map_err(|e| RaftError::Raft(format!("get_metadata: {}", e)))?;
-            let current = bytes
-                .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
-                .map(i64::from_be_bytes)
-                .unwrap_or(0);
+            let current =
+                bridge_block_on(&handle, target_node.with_state_machine(read_links_count))?;
             if current >= expected {
                 return Ok(());
             }
@@ -1672,16 +1676,11 @@ impl ZoneManager {
         let Some(node) = self.try_get_node(zone_id)? else {
             return Ok(None);
         };
-        let key = I_LINKS_COUNT_KEY.to_string();
-        let bytes = bridge_block_on(self.rt().handle(), async move {
-            node.with_state_machine(|sm: &FullStateMachine| sm.get_metadata(&key))
-                .await
-        })?;
-        let count = bytes
-            .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
-            .map(i64::from_be_bytes)
-            .unwrap_or(0);
-        Ok(Some(count))
+        bridge_block_on(
+            self.rt().handle(),
+            node.with_state_machine(read_links_count),
+        )
+        .map(Some)
     }
 
     /// Linearizable twin of [`Self::get_links_count`]: the ReadIndex barrier
@@ -1694,16 +1693,7 @@ impl ZoneManager {
         let Some(node) = self.try_get_node(zone_id)? else {
             return Ok(None);
         };
-        let key = I_LINKS_COUNT_KEY.to_string();
-        let bytes = bridge_block_on(self.rt().handle(), async move {
-            node.read_linearizable(|sm: &FullStateMachine| sm.get_metadata(&key))
-                .await?
-        })?;
-        let count = bytes
-            .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
-            .map(i64::from_be_bytes)
-            .unwrap_or(0);
-        Ok(Some(count))
+        bridge_block_on(self.rt().handle(), node.read_linearizable(read_links_count))?.map(Some)
     }
 
     /// Remove a zone — shut down transport loop, delete on-disk dir.
