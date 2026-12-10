@@ -1608,53 +1608,11 @@ impl ZoneApiService for ZoneApiServiceImpl {
             "JoinZone request received",
         );
 
-        // ── Learner-then-promote membership change (raft-canonical) ──
-        //
-        // A JoinZone-as-voter NEVER adds a voter directly.  A direct
-        // `AddNode` grows the voter set — and hence the quorum — the
-        // instant it commits, so if the joiner is unreachable (mis-bound
-        // to loopback, dead, firewalled) the leader is stranded needing
-        // an ack it can never get: the "not leader" deadlock + zombie
-        // voter this path used to produce.  Instead we follow the raft
-        // membership-change discipline:
-        //   1. add the joiner as a LEARNER — quorum unchanged, so the
-        //      leader stays available no matter what;
-        //   2. wait, event-driven, until the leader has replicated up to
-        //      it (`await_peer_caught_up`) — this PROVES the joiner is
-        //      reachable AND caught up;
-        //   3. only then promote it to voter.
-        // If step 2 times out, the joiner stays a healthy learner (a
-        // learner never affects quorum) and we fail loud with an
-        // actionable error naming its advertise address — the joiner (or
-        // operator) re-joins to promote once it is reachable.  An
-        // explicitly-requested learner (`as_learner`) skips 2–3.
-        //
-        // (Historical note: JoinZone used to bump `i_links_count` here
-        // under the old dynamic-bootstrap contract.  Under the opaque-ID
-        // contract it is raft-membership only; the mount-reference count
-        // lives at the DT_MOUNT entry, not here.)
+        // A new member starts as a learner. Requests to become a voter retry
+        // until the learner has replicated through the leader's commit index.
+        // An unreachable learner therefore cannot increase the required quorum.
         use raft::eraftpb::ConfChangeType;
 
-        // How far the leader has replicated to one learner. Takes the pairs as
-        // a slice — no `Membership` type in scope here.
-        fn matched_for(learner_matched: &[(u64, u64)], node_id: u64) -> u64 {
-            learner_matched
-                .iter()
-                .find(|(id, _)| *id == node_id)
-                .map_or(0, |(_, matched)| *matched)
-        }
-        // Response configs carry the recorded member addresses, read after
-        // any membership change this handler commits (the change writes the
-        // joiner's record at its own index).
-        let use_tls = self.registry.tls_enabled();
-        let make_config = |voters: Vec<u64>, learners: Vec<u64>| {
-            let node = node.clone();
-            async move {
-                recorded_endpoints(&node, use_tls)
-                    .await
-                    .map(|addresses| cluster_config(&addresses, &voters, &learners))
-            }
-        };
         // Turn a raft error into the redirect/failure response shape.
         let fail = |e: RaftError| match e {
             RaftError::NotLeader { leader_hint } => JoinZoneResponse {
@@ -1686,146 +1644,93 @@ impl ZoneApiService for ZoneApiServiceImpl {
             Err(e) => return Ok(Response::new(fail(e))),
         };
 
-        // Idempotent: already a voter → nothing to change.
-        if membership.is_voter(req.node_id) {
-            return Ok(Response::new(JoinZoneResponse {
-                success: true,
-                error: None,
-                leader_address: None,
-                config: Some(
-                    make_config(membership.voters.clone(), membership.learners.clone()).await?,
-                ),
-                catching_up: false,
-                commit_index: 0,
-                applied_index: 0,
-            }));
-        }
+        let already_admitted = membership.is_voter(req.node_id)
+            || (req.as_learner && membership.is_learner(req.node_id));
+        let use_tls = self.registry.tls_enabled();
+        let progress = |commit_index, applied_index, config| JoinZoneResponse {
+            success: false,
+            error: Some(format!(
+                "learner in zone '{}' catching up; re-join to promote to voter \
+                 once the leader has replicated to advertise-addr {}",
+                req.zone_id, req.node_address
+            )),
+            leader_address: None,
+            config: Some(config),
+            catching_up: true,
+            commit_index,
+            applied_index,
+        };
+        let matched = |learners: &[(u64, u64)]| {
+            learners
+                .iter()
+                .find(|(id, _)| *id == req.node_id)
+                .map_or(0, |(_, index)| *index)
+        };
 
-        // An explicitly-requested learner (`as_learner`): ensure it is a
-        // learner and stop — the caller wants a read-along replica, never a
-        // voter. Idempotent.
-        if req.as_learner {
-            if !membership.is_learner(req.node_id) {
-                if let Err(e) = node
-                    .propose_conf_change(ConfChangeType::AddLearnerNode, req.node_id, ctx)
-                    .await
-                {
-                    return Ok(Response::new(fail(e)));
-                }
+        let view = if already_admitted {
+            // No proposal will commit for this request. Confirm the existing
+            // admission with ReadIndex before issuing the same receipt again.
+            tokio::time::timeout(
+                crate::raft::REPLICA_READ_BUDGET,
+                node.read_member_addresses(),
+            )
+            .await
+            .map_err(|_| Status::unavailable("join membership read timed out"))?
+            .map_err(|e| Status::unavailable(format!("read join membership: {e}")))?
+        } else {
+            let change = if !membership.is_learner(req.node_id) {
+                ConfChangeType::AddLearnerNode
+            } else if membership.is_caught_up_learner(req.node_id) {
+                ConfChangeType::AddNode
+            } else {
+                let addresses = recorded_endpoints(&node, use_tls).await?;
+                return Ok(Response::new(progress(
+                    membership.commit_index,
+                    matched(&membership.learner_matched),
+                    cluster_config(&addresses, &membership.voters, &membership.learners),
+                )));
+            };
+            if let Err(e) = node.propose_conf_change(change, req.node_id, ctx).await {
+                return Ok(Response::new(fail(e)));
+            }
+            if change == ConfChangeType::AddNode {
                 tracing::info!(
                     zone = req.zone_id,
                     peer_node_id = req.node_id,
-                    "JoinZone: added as learner (explicit)",
+                    "JoinZone: caught-up learner promoted to voter"
+                );
+            } else {
+                tracing::info!(
+                    zone = req.zone_id,
+                    peer_node_id = req.node_id,
+                    "JoinZone: added as learner"
                 );
             }
-            let m = node.membership().await.unwrap_or_default();
+            // The proposal already committed and applied. Read roles and
+            // endpoints in one actor turn, without a second quorum round.
+            node.applied_member_addresses()
+                .await
+                .map_err(|e| Status::unavailable(format!("read committed join membership: {e}")))?
+        };
+
+        let m = view.membership;
+        let addresses = member_endpoints(view.addresses, use_tls);
+        let config = cluster_config(&addresses, &m.voters, &m.learners);
+        if m.is_voter(req.node_id) || (req.as_learner && m.is_learner(req.node_id)) {
             return Ok(Response::new(JoinZoneResponse {
                 success: true,
-                error: None,
-                leader_address: None,
-                config: Some(make_config(m.voters.clone(), m.learners.clone()).await?),
-                catching_up: false,
-                commit_index: 0,
-                applied_index: 0,
+                config: Some(config),
+                ..Default::default()
             }));
         }
-
-        // Voter requested (and not yet a voter). Stateless, retry-driven
-        // learner-then-promote — NO waiting inside this RPC:
-        //   * not yet a learner → add it as a learner (quorum unchanged, so
-        //     the leader stays available regardless of the joiner) and tell
-        //     the joiner to re-join once we have replicated to it;
-        //   * a learner that has CAUGHT UP (reachable AND replicated to our
-        //     commit index) → promote it to voter;
-        //   * a learner still behind → tell it to re-join.
-        // The joiner's join loop re-calls us each round (it is the durable
-        // owner of the "become a voter" intent — its `--as voter`), so an
-        // unreachable joiner is simply never caught up, hence never promoted:
-        // it stays a harmless learner and never strands quorum. No timeout,
-        // no held RPC, no leader-side promotion state.
-        if !membership.is_learner(req.node_id) {
-            if let Err(e) = node
-                .propose_conf_change(ConfChangeType::AddLearnerNode, req.node_id, ctx)
-                .await
-            {
-                return Ok(Response::new(fail(e)));
-            }
-            tracing::info!(
-                zone = req.zone_id,
-                peer_node_id = req.node_id,
-                peer_addr = %req.node_address,
-                "JoinZone: added as learner; re-join to promote once replicated",
-            );
-            let m = node.membership().await.unwrap_or_default();
-            return Ok(Response::new(JoinZoneResponse {
-                success: false,
-                error: Some(format!(
-                    "added as learner in zone '{}' — catching up; re-join to promote to voter \
-                     once the leader has replicated to advertise-addr {}",
-                    req.zone_id, req.node_address
-                )),
-                leader_address: None,
-                config: Some(make_config(m.voters.clone(), m.learners.clone()).await?),
-                // Progress, not misconfiguration — see JoinZoneResponse.catching_up.
-                catching_up: true,
-                commit_index: m.commit_index,
-                applied_index: matched_for(&m.learner_matched, req.node_id),
-            }));
+        if m.is_learner(req.node_id) {
+            return Ok(Response::new(progress(
+                m.commit_index,
+                matched(&m.learner_matched),
+                config,
+            )));
         }
-
-        // Already a learner: promote to voter iff it has caught up (reachable
-        // + replicated to our commit index). Otherwise ask it to re-join.
-        if membership.is_caught_up_learner(req.node_id) {
-            match node
-                .propose_conf_change(ConfChangeType::AddNode, req.node_id, ctx)
-                .await
-            {
-                Ok(conf_state) => {
-                    tracing::info!(
-                        zone = req.zone_id,
-                        peer_node_id = req.node_id,
-                        "JoinZone: caught-up learner promoted to voter",
-                    );
-                    let learners = node
-                        .membership()
-                        .await
-                        .map(|m| m.learners)
-                        .unwrap_or_default();
-                    Ok(Response::new(JoinZoneResponse {
-                        success: true,
-                        error: None,
-                        leader_address: None,
-                        config: Some(make_config(conf_state.voters.clone(), learners).await?),
-                        catching_up: false,
-                        commit_index: 0,
-                        applied_index: 0,
-                    }))
-                }
-                Err(e) => Ok(Response::new(fail(e))),
-            }
-        } else {
-            tracing::debug!(
-                zone = req.zone_id,
-                peer_node_id = req.node_id,
-                peer_addr = %req.node_address,
-                "JoinZone: learner not yet caught up; re-join to promote",
-            );
-            Ok(Response::new(JoinZoneResponse {
-                success: false,
-                error: Some(format!(
-                    "learner in zone '{}' not yet caught up to the leader; re-join to promote \
-                     (still replicating to advertise-addr {})",
-                    req.zone_id, req.node_address
-                )),
-                leader_address: None,
-                config: Some(
-                    make_config(membership.voters.clone(), membership.learners.clone()).await?,
-                ),
-                catching_up: true,
-                commit_index: membership.commit_index,
-                applied_index: matched_for(&membership.learner_matched, req.node_id),
-            }))
-        }
+        Err(Status::unavailable("membership changed during join; retry"))
     }
 
     /// Report the responder's local federation mount table.
