@@ -48,19 +48,35 @@ fn read_backend_object(
 
 /// Serve peer requests using the kernel that owns the mounted backends.
 pub struct KernelBlobFetcher {
-    kernel: Arc<Kernel>,
+    kernel: ServingKernel,
+}
+
+enum ServingKernel {
+    Owned(Arc<Kernel>),
+    Installed(std::sync::Weak<Kernel>),
 }
 
 impl KernelBlobFetcher {
     pub fn new(kernel: Arc<Kernel>) -> Self {
-        Self { kernel }
+        Self {
+            kernel: ServingKernel::Owned(kernel),
+        }
+    }
+
+    fn acquire_kernel(&self) -> Result<Arc<Kernel>, String> {
+        match &self.kernel {
+            ServingKernel::Owned(kernel) => Ok(kernel.clone()),
+            ServingKernel::Installed(kernel) => kernel
+                .upgrade()
+                .ok_or_else(|| "peer filesystem is unavailable".into()),
+        }
     }
 }
 
 #[tonic::async_trait]
 impl BlobFetcher for KernelBlobFetcher {
     async fn read_in_zone(&self, zone_id: &str, content_id: &str) -> Result<Vec<u8>, String> {
-        let kernel = Arc::clone(&self.kernel);
+        let kernel = self.acquire_kernel()?;
         let zone = zone_id.to_owned();
         let content = content_id.to_owned();
         tokio::task::spawn_blocking(move || kernel.read_local_zone_content(&zone, &content))
@@ -97,10 +113,11 @@ impl BlobFetcher for KernelBlobFetcher {
         if content_id.is_empty() {
             return Err("empty content_id".to_string());
         }
+        let kernel = self.acquire_kernel()?;
         let mut ctx = OperationContext::new("system", contracts::ROOT_ZONE_ID, true, None, true);
         ctx.propagates_cross_node = true;
         if content_id.starts_with('/') {
-            if let Some(bytes) = self.kernel.read_local_path_content(content_id, &ctx)? {
+            if let Some(bytes) = kernel.read_local_path_content(content_id, &ctx)? {
                 return Ok(bytes);
             }
         }
@@ -111,7 +128,7 @@ impl BlobFetcher for KernelBlobFetcher {
         // for federation-share / crosslink reads where the writer's
         // local routing doesn't carry over verbatim to the peer's
         // mount table.
-        let backends = self.kernel.vfs_router_arc().backends();
+        let backends = kernel.vfs_router_arc().backends();
         if backends.is_empty() {
             return Err(format!("read_content({content_id}): no local backends"));
         }
@@ -150,6 +167,8 @@ pub fn install(kernel: &Arc<kernel::kernel::Kernel>) {
             return;
         }
     };
-    let fetcher = Arc::new(KernelBlobFetcher::new(Arc::clone(kernel)));
+    let fetcher = Arc::new(KernelBlobFetcher {
+        kernel: ServingKernel::Installed(Arc::downgrade(kernel)),
+    });
     *slot.write() = Some(fetcher as Arc<dyn BlobFetcher>);
 }
