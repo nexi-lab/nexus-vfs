@@ -20,13 +20,13 @@ use super::proto::nexus::raft::{
     JoinZoneRequest, JoinZoneResponse, ListForeignCasRequest, ListForeignCasResponse,
     ListKeysRequest, ListKeysResponse, ListMetadataResult, ListRegisteredAgentsRequest,
     ListRegisteredAgentsResponse, ListSessionMintersRequest, ListSessionMintersResponse, ListedKey,
-    LockInfoResult, LockResult, MintAgentRequest, MintAgentResponse, MintKeyRequest,
-    MintKeyResponse, MintSessionAgentRequest, MintSessionAgentResponse, NodeInfo as ProtoNodeInfo,
-    PrepareReplicaControlReaderRequest, PrepareReplicaControlReaderResponse, ProposeRequest,
-    ProposeResponse, QueryRequest, QueryResponse, RaftCommand, RaftQueryResponse, RaftResponse,
-    ReadBlobRequest, ReadBlobResponse, ReadZoneBlobRequest, RegisterForeignCaRequest,
-    RegisterForeignCaResponse, RemoveVoterRequest, RemoveVoterResponse,
-    RenewLocalNodeCertificateRequest, RenewLocalNodeCertificateResponse,
+    LockInfoResult, LockOccupancyResult, LockResult, MintAgentRequest, MintAgentResponse,
+    MintKeyRequest, MintKeyResponse, MintSessionAgentRequest, MintSessionAgentResponse,
+    NodeInfo as ProtoNodeInfo, PrepareReplicaControlReaderRequest,
+    PrepareReplicaControlReaderResponse, ProposeRequest, ProposeResponse, QueryRequest,
+    QueryResponse, RaftCommand, RaftQueryResponse, RaftResponse, ReadBlobRequest, ReadBlobResponse,
+    ReadZoneBlobRequest, RegisterForeignCaRequest, RegisterForeignCaResponse, RemoveVoterRequest,
+    RemoveVoterResponse, RenewLocalNodeCertificateRequest, RenewLocalNodeCertificateResponse,
     RenewNodeCertificateRequest, RenewNodeCertificateResponse, RenewSessionAgentRequest,
     ReplicateEntriesRequest, ReplicateEntriesResponse, RevokeAgentCertRequest,
     RevokeAgentCertResponse, RevokeKeyRequest, RevokeKeyResponse, SearchCapabilities,
@@ -1338,6 +1338,27 @@ impl ZoneApiService for ZoneApiServiceImpl {
             &self.registry,
             &request.get_ref().zone_id,
         )?;
+        let submitted = request.get_ref();
+        let occupancy = if let Some(ProtoQueryVariant::GetLockOccupancy(batch)) =
+            submitted.query.as_ref().and_then(|q| q.query.as_ref())
+        {
+            super::node_authority::require_authenticated_control_node(request.extensions())?;
+            if !submitted.read_from_leader {
+                return Err(Status::invalid_argument(
+                    "lock occupancy requires a leader read",
+                ));
+            }
+            if !(1..=256).contains(&batch.lock_ids.len())
+                || batch.lock_ids.iter().any(String::is_empty)
+            {
+                return Err(Status::invalid_argument(
+                    "supply 1 through 256 nonempty lock keys",
+                ));
+            }
+            true
+        } else {
+            false
+        };
         let req = request.into_inner();
         let node = get_zone_node(&self.registry, &req.zone_id)?;
 
@@ -1347,6 +1368,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
             req.read_from_leader
         );
 
+        let occupancy_term = occupancy.then(|| node.term());
         if req.read_from_leader && !node.is_leader() {
             let peers = self.registry.get_peers(&req.zone_id).unwrap_or_default();
             let leader_addr = node
@@ -1430,6 +1452,19 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     result: None,
                 },
             },
+            Some(ProtoQueryVariant::GetLockOccupancy(batch)) => {
+                let (observed_at_unix_secs, unexpired_holders) = sm.lock_occupancy(&batch.lock_ids);
+                RaftQueryResponse {
+                    success: true,
+                    error: None,
+                    result: Some(ProtoQueryResultVariant::LockOccupancyResult(
+                        LockOccupancyResult {
+                            observed_at_unix_secs,
+                            unexpired_holders,
+                        },
+                    )),
+                }
+            }
             Some(ProtoQueryVariant::GetLockInfo(gli)) => match sm.get_lock(&gli.lock_id) {
                 Ok(Some(lock_info)) => {
                     let first_holder = lock_info.holders.first();
@@ -1482,6 +1517,12 @@ impl ZoneApiService for ZoneApiServiceImpl {
         } else {
             node.with_state_machine(evaluate).await
         };
+
+        if occupancy_term.is_some_and(|term| !node.is_leader() || node.term() != term) {
+            return Err(Status::unavailable(
+                "leadership changed during the lock observation",
+            ));
+        }
 
         let error = query_result.error.clone();
         Ok(Response::new(QueryResponse {

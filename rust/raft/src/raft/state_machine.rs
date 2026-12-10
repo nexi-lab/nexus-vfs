@@ -2011,6 +2011,18 @@ impl FullStateMachine {
         }))
     }
 
+    /// Sample all requested keys with one clock reading while holding the advisory map.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn lock_occupancy(&self, keys: &[String]) -> (u64, Vec<u32>) {
+        let state = self.advisory.lock();
+        let now = Self::now();
+        let counts = keys
+            .iter()
+            .map(|key| state.unexpired_holders(key, now))
+            .collect();
+        (now, counts)
+    }
+
     /// Get lock info by path (reads the shared advisory map).
     pub fn get_lock(&self, path: &str) -> Result<Option<LockInfo>> {
         Ok(self.advisory.lock().get_lock(path))
