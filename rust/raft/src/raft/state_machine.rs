@@ -3147,12 +3147,17 @@ impl StateMachine for FullStateMachine {
         let mut metadata = HashMap::new();
         for item in self.metadata.iter() {
             let (key, value) = item?;
-            if let Ok(path) = String::from_utf8(key) {
-                // Skip internal keys
-                if !path.starts_with("__") {
-                    metadata.insert(path, value);
-                }
+            // The snapshot header carries the applied index. Every other row belongs to the image.
+            if key == KEY_LAST_APPLIED {
+                continue;
             }
+            let path = String::from_utf8(key).map_err(|err| {
+                super::RaftError::Storage(format!(
+                    "invalid metadata key in {TREE_METADATA}: {}",
+                    err.utf8_error()
+                ))
+            })?;
+            metadata.insert(path, value);
         }
 
         // R19.1b': serialize stream_entries as its own map. Keys are
