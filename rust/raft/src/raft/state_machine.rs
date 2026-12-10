@@ -3120,12 +3120,17 @@ impl StateMachine for FullStateMachine {
         let mut metadata = HashMap::new();
         for item in self.metadata.iter() {
             let (key, value) = item?;
-            if let Ok(path) = String::from_utf8(key) {
-                // Skip internal keys
-                if !path.starts_with("__") {
-                    metadata.insert(path, SnapshotValue(value));
-                }
+            // The snapshot header carries the applied index. Every other row belongs to the image.
+            if key == KEY_LAST_APPLIED {
+                continue;
             }
+            let path = String::from_utf8(key).map_err(|err| {
+                super::RaftError::Storage(format!(
+                    "invalid metadata key in {TREE_METADATA}: {}",
+                    err.utf8_error()
+                ))
+            })?;
+            metadata.insert(path, SnapshotValue(value));
         }
 
         // R19.1b': serialize stream_entries as its own map. Keys are
@@ -4099,9 +4104,23 @@ mod tests {
             delta: 1,
         };
         source.apply(1, &increment).unwrap();
+        source
+            .apply(
+                2,
+                &Command::SetMetadata {
+                    key: "__hidden_fact__".into(),
+                    value: b"original".to_vec(),
+                },
+            )
+            .unwrap();
         assert!(source.list_metadata("").unwrap().is_empty());
 
         let image = source.snapshot().unwrap();
+        let view: SnapshotView<'_> = bincode::deserialize(&image).unwrap();
+        assert_eq!(view.last_applied, 2);
+        assert!(!view
+            .metadata
+            .contains_key(std::str::from_utf8(KEY_LAST_APPLIED).unwrap()));
         let target_store = RedbStore::open_temporary().unwrap();
         let mut target = FullStateMachine::new(&target_store).unwrap();
         target.restore_snapshot(&image).unwrap();
@@ -4110,7 +4129,11 @@ mod tests {
             Some(1_i64.to_be_bytes().to_vec())
         );
         target.apply(1, &increment).unwrap();
-        target.apply(2, &increment).unwrap();
+        assert_eq!(
+            target.get_metadata("__hidden_fact__").unwrap().unwrap(),
+            b"original"
+        );
+        target.apply(3, &increment).unwrap();
         assert_eq!(
             target.get_metadata(key).unwrap(),
             Some(2_i64.to_be_bytes().to_vec())
