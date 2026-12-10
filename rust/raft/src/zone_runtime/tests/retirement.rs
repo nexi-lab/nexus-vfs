@@ -4,6 +4,15 @@ use kernel::kernel::vfs_proto::ZoneMutationHeader;
 
 #[test]
 fn an_offline_parent_keeps_its_original_mount_when_the_flat_target_reports_zero() {
+    check_retirement_with_an_offline_parent(false);
+}
+
+#[test]
+fn an_offline_parent_keeps_its_counted_mount_when_the_boot_declaration_was_first() {
+    check_retirement_with_an_offline_parent(true);
+}
+
+fn check_retirement_with_an_offline_parent(boot_first: bool) {
     let home = tempfile::tempdir().unwrap();
     let offline = tempfile::tempdir().unwrap();
     let (backend, _) = open_backend(home.path());
@@ -14,16 +23,35 @@ fn an_offline_parent_keeps_its_original_mount_when_the_flat_target_reports_zero(
             .unwrap()
             .wait_for_leader(Duration::from_secs(10)));
     }
-    backend
-        .zm
-        .mount("parent", "/manual", "files", true)
-        .unwrap();
     let declarations = std::collections::BTreeMap::from([(
         "/boot".into(),
         MountDecl::subtree_of("files", "/books"),
     )]);
-    backend.zm.bootstrap_static(&[], &declarations).unwrap();
-    assert!(backend.zm.apply_topology("parent").unwrap());
+    let boot = || {
+        backend.zm.bootstrap_static(&[], &declarations).unwrap();
+        assert!(backend.zm.apply_topology("parent").unwrap());
+    };
+    if boot_first {
+        boot();
+    }
+    backend
+        .zm
+        .mount("parent", "/manual", "files", true)
+        .unwrap();
+    if !boot_first {
+        boot();
+    }
+    backend.zm.shutdown();
+    drop(backend);
+
+    let (backend, _) = open_backend(home.path());
+    for zone in ["parent", "files"] {
+        assert!(backend
+            .zm
+            .get_zone(zone)
+            .unwrap()
+            .wait_for_leader(Duration::from_secs(10)));
+    }
     assert_eq!(
         backend.zm.unmount("parent", "/manual").unwrap().as_deref(),
         Some("files")
@@ -77,11 +105,15 @@ fn an_offline_parent_keeps_its_original_mount_when_the_flat_target_reports_zero(
         assert!(target.wait_for_leader(Duration::from_secs(10)));
         assert_eq!(
             backend.zm.get_links_count_linearizable("files").unwrap(),
-            Some(0)
+            Some(if boot_first { 1 } else { 0 })
         );
         let outcome = backend.zone_deprovision(&request);
         assert!(
-            matches!(outcome, Err(ZoneRuntimeError::RecoveryRequired(_))),
+            matches!(
+                (boot_first, &outcome),
+                (true, Err(ZoneRuntimeError::Conflict(_)))
+                    | (false, Err(ZoneRuntimeError::RecoveryRequired(_)))
+            ),
             "{outcome:?}"
         );
         assert!(journal.lookup("retire-files").unwrap().is_none());
