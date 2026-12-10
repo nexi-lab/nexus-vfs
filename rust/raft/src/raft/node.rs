@@ -2369,6 +2369,14 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     let _ = tx.send(Err(RaftError::NotLeader { leader_hint: None }));
                     return;
                 }
+                // raft-rs would append a no-op for a second configuration before
+                // the first has applied. Reject it while its outcome is still known.
+                if self.raw_node.raft.has_pending_conf() {
+                    let _ = tx.send(Err(RaftError::ProposalRejected(
+                        "membership change waits for the pending Raft configuration".into(),
+                    )));
+                    return;
+                }
                 let target_node_id = change.node_id;
                 tracing::debug!(
                     peer_node_id = target_node_id,
