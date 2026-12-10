@@ -78,9 +78,22 @@ pub(super) fn notify(sink: &MountSink, update: MountUpdate<'_>) {
 
 impl FullStateMachine {
     pub(crate) fn install_mount_sink(&self, sink: MountSink) -> Result<()> {
-        let image = self.mount_declarations()?;
-        sink(MountUpdate::Image(image));
-        *self.mount_sink.write() = Some(sink);
+        let mut installed = self.mount_sink.write();
+        let sink = installed.insert(sink);
+        sink(MountUpdate::Image(self.mount_declarations()?));
+        Ok(())
+    }
+
+    /// Ordinary readers share the state machine's read guard. Serialize their
+    /// initial scans with observer installation and recheck after taking the lock.
+    pub(crate) fn recover_mount_image(&self, needs_image: impl FnOnce() -> bool) -> Result<()> {
+        let installed = self.mount_sink.write();
+        if needs_image() {
+            let sink = installed.as_ref().ok_or_else(|| {
+                crate::raft::RaftError::InvalidState("mount observer is not installed".into())
+            })?;
+            sink(MountUpdate::Image(self.mount_declarations()?));
+        }
         Ok(())
     }
 
