@@ -46,6 +46,21 @@ impl ResidentMountDeclarations {
         self.views.node.coherence_id() == node.coherence_id()
     }
 
+    pub(crate) fn ensure_image(&self, runtime: &Handle) -> Result<(), MetaStoreError> {
+        if !self.image.has_image() {
+            lib::rt::block_on_via(
+                runtime,
+                self.views
+                    .node
+                    .with_state_machine(|sm| sm.recover_mount_image(|| !self.image.has_image())),
+            )
+            .map_err(|e| {
+                MetaStoreError::Unavailable(format!("mount declarations unavailable: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn confirm_route(
         &self,
         previous: &mut Option<MountRouteRead>,

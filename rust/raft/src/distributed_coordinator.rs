@@ -268,6 +268,9 @@ impl RaftDistributedCoordinator {
                     }
                     Ok(match rows {
                         Some(rows) => {
+                            if !matches!(request, ZoneLookup::Resident) {
+                                rows.ensure_image(&handle)?;
+                            }
                             if let ZoneLookup::Through(source) = request {
                                 let parent = lookup(source.zone).ok_or_else(|| {
                                     kernel::meta_store::MetaStoreError::Unavailable(
@@ -445,12 +448,7 @@ impl RaftDistributedCoordinator {
         let Some(runtime) = self.runtime.get() else {
             return;
         };
-        // `iter_dt_mount_entries` uses `try_read` on the async state-machine
-        // lock and returns empty on contention — indistinguishable from "no
-        // DT_MOUNTs". At boot the driver is actively applying entries restored
-        // from storage, so scanning inside that window silently yields nothing
-        // and the mount stays unwired until an operator notices. Wait for
-        // `applied_index >= commit_index` first.
+        // Wait for restored entries to apply before replaying the mount table.
         //
         // The budget measures STALL, not total: a joiner replaying a founder's
         // whole history takes as long as the history is (7317 entries at ~200/s
@@ -467,12 +465,15 @@ impl RaftDistributedCoordinator {
             );
             return;
         }
-        let entries = consensus.iter_dt_mount_entries(runtime).unwrap_or_default();
-        if !entries.is_empty() {
-            let mut deferred = self.deferred_mounts.lock();
-            for (path, decl) in entries {
-                deferred.push((zone_id.to_string(), path, decl));
+        match consensus.iter_dt_mount_entries(runtime) {
+            Ok(entries) if !entries.is_empty() => {
+                let mut deferred = self.deferred_mounts.lock();
+                for (path, decl) in entries {
+                    deferred.push((zone_id.to_string(), path, decl));
+                }
             }
+            Ok(_) => {}
+            Err(error) => tracing::error!(zone = zone_id, %error, "cannot replay applied mounts"),
         }
         self.drain_deferred_mounts(kernel);
     }
@@ -2716,7 +2717,8 @@ fn install_mount_apply_cb_impl(
         &install_runtime,
         consensus.with_state_machine(|sm| sm.install_mount_sink(cb)),
     ) {
-        tracing::error!(zone=parent_zone_id, %error, "cannot install mount image");
+        tracing::error!(zone=parent_zone_id, %error, "cannot load the initial mount declarations");
+        return;
     }
     tracing::info!(parent_zone_id = %parent_zone_id, "install_mount_apply_cb: observer registered");
 }
@@ -2797,6 +2799,7 @@ mod tests {
     use super::*;
 
     mod managed_unlink;
+    mod mount_image_recovery;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retirement_detaches_mount_publishers_while_a_request_holds_the_image() {

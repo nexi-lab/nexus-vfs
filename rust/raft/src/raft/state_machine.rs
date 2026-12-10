@@ -1747,6 +1747,11 @@ impl FullStateMachine {
         has_metadata_children_in(&txn, self.metadata.name(), path)
     }
 
+    #[cfg(all(test, feature = "grpc", has_protos))]
+    pub(crate) fn metadata_tree_for_test(&self) -> RedbTree {
+        self.metadata.clone()
+    }
+
     /// List all metadata with prefix.
     pub fn list_metadata(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let txn = self
