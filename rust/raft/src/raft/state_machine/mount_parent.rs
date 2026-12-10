@@ -2,6 +2,11 @@
 use super::mount_references::{Decision, Receipt};
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(feature = "grpc", has_protos))]
+mod namespace_view;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use namespace_view::NamespaceView;
+
 pub(super) const NAMESPACE: &str = "zone-mount-parent-v1";
 pub type Id = [u8; 16];
 
@@ -112,7 +117,7 @@ impl Operation {
 }
 
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) struct MountWithdrawal {
+pub(crate) struct SelectedMount {
     pub parent: Id,
     pub generation: u64,
     pub target: Selection,

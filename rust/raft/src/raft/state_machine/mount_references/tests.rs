@@ -221,6 +221,14 @@ fn private_grants_and_receipts_follow_the_allocation_across_target_recovery() {
             target.mount_reference_view().unwrap().link_count().unwrap(),
             2
         );
+        for (replica, active) in [(Some(32), false), (Some(33), true), (None, true)] {
+            assert_eq!(
+                target
+                    .has_mount_grant(PARENT, 7, replica.and_then(std::num::NonZeroU64::new))
+                    .unwrap(),
+                active
+            );
+        }
         assert!(target.retained_mount_receipt(alice).unwrap().is_none());
         for operation in [bob, cluster, released] {
             assert_eq!(
