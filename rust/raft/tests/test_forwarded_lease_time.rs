@@ -5,20 +5,30 @@ mod cluster;
 mod common;
 
 use cluster::{await_leader, consensus, eventually, found, join_as_learner, stop, Node};
-use nexus_raft::raft::{Command, FullStateMachine};
+use contracts::Locks;
+use nexus_raft::federation::DistributedLocks;
+use nexus_raft::raft::{Command, CommandResult, FullStateMachine};
+use nexus_raft::ZoneManager;
+use std::sync::Arc;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_forwarded_grant_and_renewal_start_at_the_accepting_leader() {
-    let founder = Node::new();
-    let follower = Node::new();
-    let leader = found(&founder, vec![]).await;
+async fn start_pair(founder: &Node, follower: &Node) -> (Arc<ZoneManager>, Arc<ZoneManager>) {
+    let leader = found(founder, vec![]).await;
     let peer = follower.start(vec![founder.endpoint()]).await;
-    join_as_learner(&peer, &follower, &founder, &follower.bind).await;
+    join_as_learner(&peer, follower, founder, &follower.bind).await;
     let origin = consensus(&peer);
     eventually("the learner to see the leader", || async {
         origin.leader_id() == Some(founder.id)
     })
     .await;
+    (leader, peer)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_grant_and_renewal_start_at_the_accepting_leader() {
+    let founder = Node::new();
+    let follower = Node::new();
+    let (leader, peer) = start_pair(&founder, &follower).await;
+    let origin = consensus(&peer);
 
     const PATH: &str = "/receiver";
     const ID: &str = "holder-1";
@@ -92,4 +102,43 @@ async fn a_forwarded_grant_and_renewal_start_at_the_accepting_leader() {
         (renew_start + 120..=renew_end + 120).contains(&renewed.holders[0].expires_at),
         "renewal must start during its own admission: {renewed:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forwarded_renewal_preserves_exclusive_ownership_against_a_leader_side_contender() {
+    let founder = Node::new();
+    let follower = Node::new();
+    let (leader, peer) = start_pair(&founder, &follower).await;
+    let primary = consensus(&leader);
+    let term = primary.term();
+    let locks = DistributedLocks::new(primary.clone(), leader.runtime_handle());
+    const SEAT: &str = "/receiver";
+    const TTL: u32 = 30;
+    tokio::task::block_in_place(|| {
+        assert!(locks.acquire(SEAT, "owner", 1, TTL, "").unwrap());
+    });
+
+    // The two hosts can have different clocks throughout one uninterrupted term.
+    let renewal = consensus(&peer)
+        .propose(Command::ExtendLock {
+            path: SEAT.into(),
+            lock_id: "owner".into(),
+            new_ttl_secs: TTL,
+            now_secs: FullStateMachine::now() - u64::from(TTL) * 2,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(renewal, CommandResult::Success));
+    tokio::task::block_in_place(|| {
+        assert!(!locks.acquire(SEAT, "contender", 1, TTL, "").unwrap());
+        assert!(locks.extend(SEAT, "owner", TTL).unwrap());
+        assert!(locks.release(SEAT, "owner").unwrap());
+        assert!(locks.acquire(SEAT, "contender", 1, TTL, "").unwrap());
+        assert!(!locks.extend(SEAT, "owner", TTL).unwrap());
+        assert!(locks.release(SEAT, "contender").unwrap());
+    });
+    assert_eq!(primary.term(), term);
+    drop((locks, primary));
+    stop(peer).await;
+    stop(leader).await;
 }

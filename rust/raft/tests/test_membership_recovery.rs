@@ -164,50 +164,115 @@ async fn snapshot_rebuilds_locks_and_keeps_newer_working_data() {
         snapshot.mut_metadata().set_conf_state(conf);
         let log = RaftStorage::open(dir.path()).unwrap();
         log.apply_snapshot(&snapshot).unwrap();
-        let later = lock("/after");
-        log.append(&[normal(3, &later), normal(4, &Command::Noop)])
-            .unwrap();
+        let tail = [
+            (3, lock("/after")),
+            (
+                4,
+                Command::ReleaseLock {
+                    path: "/before".into(),
+                    lock_id: "holder".into(),
+                },
+            ),
+            (
+                5,
+                Command::AcquireLock {
+                    path: "/before".into(),
+                    lock_id: "replacement".into(),
+                    holder_info: "resumed receiver".into(),
+                    max_holders: 1,
+                    now_secs: 110,
+                    ttl_secs: 30,
+                },
+            ),
+            (
+                6,
+                Command::ExtendLock {
+                    path: "/before".into(),
+                    lock_id: "replacement".into(),
+                    now_secs: 120,
+                    new_ttl_secs: 45,
+                },
+            ),
+            (7, Command::Noop),
+        ];
+        for (index, command) in tail {
+            log.append(&[normal(index, &command)]).unwrap();
+            app.apply(index, &command).unwrap();
+        }
+        // A release reached this disk but did not reach a quorum.
+        let uncommitted = Command::ReleaseLock {
+            path: "/before".into(),
+            lock_id: "replacement".into(),
+        };
+        log.append(&[normal(8, &uncommitted)]).unwrap();
         log.set_hard_state(&HardState {
-            commit: 4,
+            commit: 7,
             term: 2,
             ..Default::default()
         })
         .unwrap();
-        app.apply(3, &later).unwrap();
-        app.apply(4, &Command::Noop).unwrap();
         app.apply_local(&Command::SetMetadata {
             key: "/working".into(),
             value: b"post-snapshot".to_vec(),
         })
         .unwrap();
     }
-    for _ in 0..2 {
-        let db = RedbStore::open(dir.path().join("sm")).unwrap();
-        let state = FullStateMachine::new(&db).unwrap();
-        let (node, _driver) = ZoneConsensus::new(
-            RaftConfig {
-                id: 1,
-                ..Default::default()
-            },
-            RaftStorage::open(dir.path()).unwrap(),
-            state,
-            None,
-        )
-        .unwrap();
-        node.with_state_machine(|app| {
-            assert!(app.get_lock("/before").unwrap().is_some());
-            assert!(app.get_lock("/after").unwrap().is_some());
-            assert_eq!(
-                app.get_metadata("/working").unwrap().as_deref(),
-                Some(b"post-snapshot".as_slice())
-            );
-            assert_eq!(
-                app.member_addresses().unwrap().unwrap(),
-                [(2, "from-snapshot:9000".into())]
-            );
-            assert_eq!(app.last_applied_index(), 4);
-        })
-        .await;
+    // A subsequent quorum acknowledgement commits the release already on disk.
+    for committed in [7, 8] {
+        if committed == 8 {
+            RaftStorage::open(dir.path())
+                .unwrap()
+                .set_hard_state(&HardState {
+                    commit: committed,
+                    term: 2,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let db = RedbStore::open(dir.path().join("sm")).unwrap();
+            let state = FullStateMachine::new(&db).unwrap();
+            let (node, _driver) = ZoneConsensus::new(
+                RaftConfig {
+                    id: 1,
+                    ..Default::default()
+                },
+                RaftStorage::open(dir.path()).unwrap(),
+                state,
+                None,
+            )
+            .unwrap();
+            node.with_state_machine(|app| {
+                let recovered = app.get_lock("/before").unwrap();
+                if committed == 7 {
+                    let lease = recovered.expect("replacement holder survived recovery");
+                    let [holder] = lease.holders.as_slice() else {
+                        panic!("expected exactly one recovered receiver");
+                    };
+                    assert_eq!(lease.max_holders, 1);
+                    assert_eq!(holder.lock_id, "replacement");
+                    assert_eq!(holder.holder_info, "resumed receiver");
+                    assert_eq!(holder.acquired_at, 110);
+                    assert_eq!(holder.expires_at, 165);
+                } else {
+                    assert!(
+                        recovered.is_none(),
+                        "committed release must survive recovery"
+                    );
+                }
+                assert!(app.get_lock("/after").unwrap().is_some());
+                assert_eq!(
+                    app.get_metadata("/working").unwrap().as_deref(),
+                    Some(b"post-snapshot".as_slice())
+                );
+                assert_eq!(
+                    app.member_addresses().unwrap().unwrap(),
+                    [(2, "from-snapshot:9000".into())]
+                );
+                assert_eq!(app.last_applied_index(), committed);
+            })
+            .await;
+        }
     }
 }
 

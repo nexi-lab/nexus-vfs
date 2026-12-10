@@ -99,7 +99,7 @@ using a node-local table. Bare embedded kernels retain their local backend.
 ┌──────────────────────────────────────┬──────────────────────────────────────┐
 │  I/O Lock (Rust LockManager)         │  Advisory Lock (Rust LockManager)    │
 ├──────────────────────────────────────┼──────────────────────────────────────┤
-│  Condvar-based per-path RW lock      │  VFSSemaphore / Raft — redb storage  │
+│  Condvar-based per-path RW lock      │  Local or replicated zone state       │
 │  ~200ns, sync                        │  ~5μs standalone / ~ms Raft          │
 │  Process-scoped (crash → released)   │  TTL-based (expire → released)       │
 │  Kernel-internal (sys_read/write)    │  User/service-facing (coordination)  │
@@ -107,11 +107,11 @@ using a node-local table. Bare embedded kernels retain their local backend.
 └──────────────────────────────────────┴──────────────────────────────────────┘
 ```
 
-**Fingerprint**: Advisory locks require `ttl > 0` (mandatory, prevents orphans).
-I/O locks have no TTL (kernel manages lifecycle in try/finally).
-
-**Restart behavior**: Advisory locks survive in redb. Dead holders stop renewing →
-TTL expires → auto-released. No orphans.
+An advisory grant records a holder ID and expiration. I/O locks last for the
+local syscall. Embedded advisory state lasts for the lifetime of its local
+lock table. A federated zone reconstructs its advisory table from the Raft
+snapshot and subsequent committed log entries. Recovery preserves each
+replacement, renewal and release in commit order.
 
 ### 3.3 Kernel Ownership Model
 
@@ -127,6 +127,23 @@ Rust `LockManager` owns I/O serialization and the embedded local advisory fallba
 Federated advisory state belongs to each zone's consensus. Mount wiring never
 copies local holders into a replicated map or installs the first zone as the
 backend for every other zone.
+
+A shared grant survives a leader change and recovery of a voting majority
+from its original stores. While the grant remains valid, its holder can renew
+it through another mounted endpoint using the same ID. The replicated record
+contains an absolute expiration in Unix seconds. After an election, the serving
+leader evaluates a renewal against its own clock. A clock ahead of the former
+leader can refuse the original holder before the requested interval has elapsed.
+A clock behind it can accept that holder later. Consumers must handle the
+renewal result even when their own elapsed time is below the requested TTL.
+[Cross-host renewal measurements](https://github.com/nexi-lab/nexus-vfs/issues/729#issuecomment-7543264903).
+
+During a rolling upgrade, the serving leader determines how forwarded leases
+are timed. A leader on v0.8.29-rc.21 uses the originating node's timestamp.
+When that clock trails the leader by more than the TTL, a renewal can succeed
+and a different holder can immediately acquire the same exclusive seat. Upgrade
+the voting nodes before relying on leader-timed renewals from learners. Check
+that a contender is refused after renewal and can acquire after release.
 
 This is advisory exclusion, not a fenced write transaction. A successful renew
 followed by a separate write does not stop a paused old holder from writing after
@@ -171,8 +188,8 @@ Exposed via kernel syscalls:
 advisory lock (user-facing, TTL-based) are fundamentally different.
 Like Linux `i_rwsem` vs `flock(2)`.
 
-**D2: Advisory locks are metadata** — stored in redb `sm_locks` table (separate from
-FileMetadata), queryable, Raft-replicated in federation. Like HDFS leases in NameNode.
+**D2. Advisory state belongs to its zone.** Raft applies holder changes to the
+zone's `LockState`, which also supplies its queries and snapshot image.
 
 **D3: Kernel-owned, not service-owned** — Rust `Kernel::new()` constructs `LockManager`.
 Federation auto-upgrades via `upgrade_to_distributed()` at DLC mount time when
