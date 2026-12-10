@@ -212,6 +212,8 @@ nexusd-cluster --node-home ./file-node --cluster-init alpha,beta --cluster-init-
 
 An alias for `alpha` reads the same bodies as `/books`. A file at the same relative path under `/archive` belongs to `beta`. Use the initializer to provision replicated file bodies before declaring their mounts.
 
+Provisioning a fresh node does not import earlier files. In a flat installation, distinct mounted data zones can refer to the same relative key in the host's path-backed store. Before importing such files, reconcile each zone against a trusted original or backup. The surviving bytes and their length alone cannot establish both originals. [File isolation issue](https://github.com/nexi-lab/nexus-vfs/issues/760)
+
 A managed home keeps each zone at `<home>/<zone>/` and the host filesystem, TLS credentials, agent bundles and local databases in `<home>/.node-state/`. `<home>/.node_id` records the managed layout. The stored Node ID is the eight-byte identity in the host directory. The same binary opens an existing flat installation with its ordinary `--data-dir` setting. Its original host files and replica paths stay in place.
 
 Use `--node-home` in the service command and in `doctor`, including after a binary rollback. Releases predating this option refuse it during argument parsing. A fresh joining node uses `--node-home <new-home> --peers <founder-address> --token <join-token>` and follows normal membership admission. Its bootstrap creates the host identity without founding a local data-zone voter. An explicit `--root-path` may select an independent directory or the managed public filesystem. All other locations inside the node home belong to the node.

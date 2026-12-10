@@ -168,21 +168,37 @@ async fn host_storage_names_remain_usable_as_zone_ids() {
 fn concurrent_initializers_install_one_complete_founder() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
-    let first = initialize(root.path(), &data).spawn().unwrap();
-    let second = initialize(root.path(), &data).spawn().unwrap();
-    let replies = [first, second].map(|p| p.wait_with_output().unwrap());
-    let winners: Vec<_> = replies.iter().filter(|r| r.status.success()).collect();
-    assert_eq!(winners.len(), 1, "{replies:?}");
-    let receipt: serde_json::Value = serde_json::from_slice(&winners[0].stdout).unwrap();
+    let launch = |extra| initialize(root.path(), &data).arg(extra).spawn().unwrap();
+    let replies = [launch("alpha"), launch("beta")].map(|p| p.wait_with_output().unwrap());
     let winner = nexus_raft::distributed_coordinator::read_node_id(&data)
         .unwrap()
         .unwrap();
-    assert_eq!(receipt["node_id"], winner.to_string());
-    assert_eq!(receipt["zone"], "library");
-    assert!(uuid::Uuid::parse_str(receipt["publication"].as_str().unwrap()).is_ok());
-    assert!(nexus_raft::raft::ZonePersistence::looks_like_zone_dir(
-        &data.join("library")
-    ));
+    assert_eq!(
+        replies.iter().filter(|r| r.status.success()).count(),
+        1,
+        "{replies:?}"
+    );
+    for (reply, extra) in replies.iter().zip(["alpha", "beta"]) {
+        assert_eq!(data.join(extra).exists(), reply.status.success());
+        if !reply.status.success() {
+            assert!(reply.stdout.is_empty());
+            continue;
+        }
+        let receipts: Vec<serde_json::Value> = std::str::from_utf8(&reply.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(receipts.len(), 2);
+        for (receipt, zone) in receipts.iter().zip(["library", extra]) {
+            assert_eq!(receipt["zone"], zone);
+            assert_eq!(receipt["node_id"], winner.to_string());
+            uuid::Uuid::parse_str(receipt["publication"].as_str().unwrap()).unwrap();
+            assert!(nexus_raft::raft::ZonePersistence::looks_like_zone_dir(
+                &data.join(zone)
+            ));
+        }
+    }
     assert!(!initialize(root.path(), &data).status().unwrap().success());
     assert_eq!(
         nexus_raft::distributed_coordinator::read_node_id(&data).unwrap(),
