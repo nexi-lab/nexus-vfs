@@ -42,6 +42,10 @@ service NexusVFSService {
   // per-item; outer Status is reserved for transport-level failures.
   rpc BatchRead(BatchReadRequest) returns (BatchReadResponse);
 
+  // Read native files exported by a single enrolled device. Each path uses
+  // the caller's ordinary mount and grants. Results follow the input order.
+  rpc ReadFromDevice(ReadFromDeviceRequest) returns (BatchReadResponse);
+
   // Vectored batch write — native bytes (no base64 tax) + per-item
   // error isolation. Replaces the generic `write_batch` Call.
   rpc BatchWrite(BatchWriteRequest) returns (BatchWriteResponse);
@@ -324,6 +328,12 @@ message PingResponse {
 message BatchReadRequest {
   string auth_token = 1;
   repeated BatchReadItemRequest items = 2;
+}
+
+message ReadFromDeviceRequest {
+  string auth_token = 1;
+  uint64 device_id = 2; // Data-zone member ID of the exporting Node.
+  repeated BatchReadItemRequest items = 3;
 }
 
 message BatchReadItemRequest {
