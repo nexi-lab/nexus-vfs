@@ -13,6 +13,91 @@ fn image(data: &Path, zone: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
+async fn backup_verification_detects_an_unaccounted_original_mount() {
+    let prior = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let data = root.join("data");
+    let port = common::free_port_pair();
+    {
+        let (_daemon, mut operator, _) = open_node(&prior, root, port).await;
+        assert_eq!(
+            operator
+                .zone_create("library", "create-library", "")
+                .await
+                .unwrap()
+                .outcome,
+            "CREATED"
+        );
+        assert_eq!(
+            operator
+                .zone_mount("root", "/runtime", "library", "mount-runtime", "")
+                .await
+                .unwrap()
+                .outcome,
+            "MOUNTED"
+        );
+    }
+    {
+        let (_daemon, _, mut files) = super::open_node_with_topology(
+            &prior,
+            root,
+            port,
+            &[
+                "--cluster-init",
+                "base,library",
+                "--cluster-init-mount",
+                "/declared=library",
+            ],
+        )
+        .await;
+        files.create_stream("/runtime/events", "").await.unwrap();
+        files
+            .stream_write("/runtime/events", b"same target", "")
+            .await
+            .unwrap();
+        let read = files
+            .stream_read_at("/declared/events", 0, "")
+            .await
+            .unwrap();
+        assert!(!read.is_error && read.data == b"same target");
+    }
+    let parent = image(&data, "root");
+    let target = image(&data, "library");
+    let path = root.join("mounts.json");
+    let verify = |routes: &[&str]| {
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({"parent": parent, "target": target, "paths": routes}))
+                .unwrap(),
+        )
+        .unwrap();
+        inspect(
+            &data,
+            "root",
+            &["--verify-mount-backup", path.to_str().unwrap()],
+        )
+    };
+    let pair = verify(&["/runtime", "/declared"]);
+    let error = String::from_utf8_lossy(&pair.stderr);
+    assert!(
+        !pair.status.success()
+            && pair.stdout.is_empty()
+            && error.contains("2 original routes")
+            && error.contains("1 unattributed reference"),
+        "exit {}: {}; {}",
+        pair.status,
+        error,
+        String::from_utf8_lossy(&pair.stdout)
+    );
+    let single = json_output(verify(&["/runtime"]));
+    assert_eq!(single["observed"]["target"]["unattributed_references"], 1);
+    assert_eq!(parent, image(&data, "root"));
+    assert_eq!(target, image(&data, "library"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
 async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_routes() {
     let prior = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
     let temp = tempfile::tempdir().unwrap();

@@ -51,28 +51,34 @@ async fn open_node(
     root: &Path,
     port: u16,
 ) -> (common::Daemon, common::ZoneRuntime, common::Vfs) {
+    open_node_with_topology(binary, root, port, &["--cluster-init", "base"]).await
+}
+
+async fn open_node_with_topology(
+    binary: &str,
+    root: &Path,
+    port: u16,
+    topology: &[&str],
+) -> (common::Daemon, common::ZoneRuntime, common::Vfs) {
     let address = format!("127.0.0.1:{port}");
     let data = root.join("data");
     let identity = root.join("identity");
     let disk = root.join("disk");
-    let mut daemon = common::Daemon::spawn_binary(
-        binary,
-        &[
-            "--bind-addr",
-            &address,
-            "--advertise-addr",
-            &address,
-            "--data-dir",
-            data.to_str().unwrap(),
-            "--identity-dir",
-            identity.to_str().unwrap(),
-            "--root-path",
-            disk.to_str().unwrap(),
-            "--cluster-init",
-            "base",
-        ],
-        &[("RUST_LOG", common::LOG_FILTER)],
-    );
+    let mut args = vec![
+        "--bind-addr",
+        &address,
+        "--advertise-addr",
+        &address,
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--identity-dir",
+        identity.to_str().unwrap(),
+        "--root-path",
+        disk.to_str().unwrap(),
+    ];
+    args.extend_from_slice(topology);
+    let mut daemon =
+        common::Daemon::spawn_binary(binary, &args, &[("RUST_LOG", common::LOG_FILTER)]);
     daemon.wait_ready(BUDGET).await.unwrap();
     let tls = node_tls(&data);
     let operator =
