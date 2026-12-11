@@ -2158,6 +2158,25 @@ pub async fn call_list_foreign_cas_rpc(
 mod tests {
     use super::*;
 
+    #[test]
+    fn file_publication_has_distinct_wire_tags_from_released_lock_occupancy() {
+        use crate::transport::proto::nexus::raft::{
+            raft_query_response::Result as QueryValue, RaftQueryResponse,
+        };
+        use prost::Message;
+
+        // rc.23 uses query 4 and result 6 for lock occupancy.
+        let query = RaftQuery {
+            query: Some(ProtoQueryVariant::GetFilePublication(Default::default())),
+        };
+        let reply = RaftQueryResponse {
+            result: Some(QueryValue::FilePublication(Default::default())),
+            ..Default::default()
+        };
+        assert_eq!(query.encode_to_vec(), [0x2a, 0]); // query 5
+        assert_eq!(reply.encode_to_vec(), [0x3a, 0]); // result 7
+    }
+
     #[tokio::test]
     async fn test_client_pool() {
         let pool = RaftClientPool::new();
