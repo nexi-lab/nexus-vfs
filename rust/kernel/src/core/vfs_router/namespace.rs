@@ -37,7 +37,8 @@ impl AppliedMount {
         }
     }
 
-    pub(super) fn is_driver_in(&self, owner: &str) -> bool {
+    /// Whether the durable row declares a driver in this zone without redirecting to a subtree.
+    pub fn is_driver_in(&self, owner: &str) -> bool {
         self.zone == owner && self.subtree.is_none()
     }
 }

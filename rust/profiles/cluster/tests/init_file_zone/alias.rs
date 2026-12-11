@@ -110,4 +110,23 @@ async fn check_alias(target: &str, editions: &str, storage: Storage) {
             assert_eq!(std::fs::read(&disk_book).unwrap(), b"second");
         }
     }
+    let report = operator(home, &data)
+        .args(["doctor", "--zone", "library", "--mounts"])
+        .output()
+        .unwrap();
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let inventory: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    let alias = inventory["published_mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["path"] == "/users/alias")
+        .unwrap();
+    assert_eq!(alias["target_zone"], "library");
+    assert_eq!(alias["target_subtree"], target);
+    assert_eq!(alias["driver_declaration"], false);
 }
