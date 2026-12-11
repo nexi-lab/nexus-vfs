@@ -1,4 +1,5 @@
 use super::*;
+use crate::backup::{open_node_with_topology, BUDGET};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
@@ -26,7 +27,7 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
         receipt
     };
     {
-        let (_daemon, _, mut files) = super::open_node_with_topology(
+        let (_daemon, _, mut files) = open_node_with_topology(
             &prior,
             root,
             port,
@@ -109,7 +110,9 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
         let read = files.stream_read_at(path, 0, "").await.unwrap();
         assert!(
             !read.is_error && read.data == b"same target",
-            "{path}: {read:?}"
+            "{path}, error={}, bytes={:?}",
+            read.is_error,
+            read.data
         );
     }
     let mut replay = operator
@@ -156,10 +159,7 @@ fn recover_underrecorded_mounts(
         let library = manager.get_zone("library").unwrap();
         let base_group = manager.get_zone("base").unwrap();
         for zone in ["root", "library", "base"] {
-            assert!(manager
-                .get_zone(zone)
-                .unwrap()
-                .wait_for_leader(super::BUDGET));
+            assert!(manager.get_zone(zone).unwrap().wait_for_leader(BUDGET));
         }
         let first = rt.block_on(async {
             assert_eq!(
@@ -197,7 +197,7 @@ fn recover_underrecorded_mounts(
     let manager = recovery_manager(data, &["root", "library"]);
     let root = manager.get_zone("root").unwrap();
     let library = manager.get_zone("library").unwrap();
-    assert!(root.wait_for_leader(super::BUDGET) && library.wait_for_leader(super::BUDGET));
+    assert!(root.wait_for_leader(BUDGET) && library.wait_for_leader(BUDGET));
     manager.runtime_handle().block_on(async {
         let parent = VerifiedMountParent::resume(source_parent(), root, MountEnrollment::Parent)
             .await
