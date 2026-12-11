@@ -1803,17 +1803,19 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             // Refused here rather than by the leader: a forward the bound
             // cannot carry would fail in transit, reading as an unknown outcome.
             super::message_bound::admit_entry(8 + bincode::serialized_size(&command)? as usize)?;
-            let election_deadline =
-                deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
+            let election_deadline = deadline
+                .min(tokio::time::Instant::now() + super::proposal::LEADER_DISCOVERY_TIMEOUT);
             while self.leader_id().is_none() {
                 if tokio::time::Instant::now() >= election_deadline {
                     return Err(RaftError::NotLeader { leader_hint: None });
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let committed = super::proposal::retry_leader_refusals(deadline, || {
-                self.forward_to_leader_once(ctx, &command, deadline)
-            })
+            let committed = super::proposal::retry_leader_refusals(
+                deadline,
+                || self.leader_id(),
+                |leader| self.forward_to_leader_once(ctx, leader, &command, deadline),
+            )
             .await?;
             return self.applied_here(committed, deadline).await;
         }
@@ -1828,12 +1830,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     async fn forward_to_leader_once(
         &self,
         ctx: &ForwardContext,
+        leader: Option<u64>,
         command: &Command,
         deadline: tokio::time::Instant,
     ) -> Result<super::proposal::Committed> {
-        let leader_id = self
-            .leader_id()
-            .ok_or(RaftError::NotLeader { leader_hint: None })?;
+        let leader_id = leader.ok_or(RaftError::NotLeader { leader_hint: None })?;
 
         // A current local leader can answer directly. A refusal returns to the
         // forwarding loop so it can sample the current leader on its next attempt.
