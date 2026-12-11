@@ -505,6 +505,19 @@ async fn a_witness_preserves_its_state_if_its_voting_history_is_missing() {
     assert!(!database.exists());
     assert!(std::fs::read(path.join("sm")).unwrap() == before);
 
+    let machine = path.join("sm");
+    let saved_machine = witness.dir.path().join("saved-machine");
+    std::fs::rename(&machine, &saved_machine).unwrap();
+    let offline = witness.start_unregistered().await;
+    assert!(offline
+        .registry
+        .auto_join_zone(ZONE, &tokio::runtime::Handle::current())
+        .is_err());
+    offline.stop().await;
+    assert!(!database.exists());
+    assert!(!machine.exists());
+
+    std::fs::rename(saved_machine, machine).unwrap();
     std::fs::rename(saved, database).unwrap();
     let restored = witness.boot(&[&founder], &[ZONE]).await;
     let leader = restart_member(&founder, vec![]).await;

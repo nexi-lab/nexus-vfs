@@ -274,8 +274,7 @@ fn write_authority(
     Ok(signed)
 }
 
-/// Include a surviving state machine when its replica is named explicitly or
-/// its recorded creation identifies it in an unfiltered audit.
+/// Discover allocated replicas, including those whose databases are unavailable.
 fn discover_zones(data_dir: &Path, zone_filter: Option<&str>) -> Result<Vec<(String, PathBuf)>> {
     let mut zones: Vec<(String, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(data_dir)
@@ -292,16 +291,12 @@ fn discover_zones(data_dir: &Path, zone_filter: Option<&str>) -> Result<Vec<(Str
             continue;
         }
         let path = entry.path();
-        let raft_dir = path.join("raft");
-        if !raft_dir.join("raft.redb").is_file()
-            && !(path.join("sm").is_file()
-                && (zone_filter.is_some()
-                    || nexus_raft::raft::ZonePersistence::read_creation_epoch(data_dir, &name)
-                        .is_some()))
+        if path.is_dir()
+            && (nexus_raft::raft::ZonePersistence::has_replica_record(&path)?
+                || (zone_filter.is_some() && path.join("sm").is_file()))
         {
-            continue;
+            zones.push((name, path.join("raft")));
         }
-        zones.push((name, raft_dir));
     }
     zones.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(zones)
@@ -949,12 +944,34 @@ mod tests {
         replica.commit();
         std::fs::create_dir(dir.path().join("other")).unwrap();
         std::fs::write(dir.path().join("other/sm"), b"ordinary file").unwrap();
+        std::fs::write(dir.path().join("other/raft"), b"ordinary file").unwrap();
         for filter in [None, Some("books")] {
             let zones = discover_zones(dir.path(), filter).unwrap();
             assert_eq!(zones, vec![("books".into(), replica.raft_path())]);
             assert_eq!(audit_zones(dir.path(), filter, zones).unwrap(), 1);
             assert!(!replica.raft_path().exists());
             assert_eq!(std::fs::read(replica.sm_path()).unwrap(), b"retained state");
+        }
+    }
+
+    #[test]
+    fn missing_database_pair_is_reported_by_a_named_or_full_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut replica = nexus_raft::raft::ZonePersistence::create(dir.path(), "books").unwrap();
+        replica.commit();
+        std::fs::create_dir(replica.raft_path()).unwrap();
+        for only_creation_record in [false, true] {
+            if only_creation_record {
+                replica.write_creation_epoch(123).unwrap();
+                std::fs::remove_dir(replica.raft_path()).unwrap();
+            }
+            for filter in [None, Some("books")] {
+                let zones = discover_zones(dir.path(), filter).unwrap();
+                assert_eq!(zones, vec![("books".into(), replica.raft_path())]);
+                assert_eq!(audit_zones(dir.path(), filter, zones).unwrap(), 1);
+                assert!(!replica.raft_path().join("raft.redb").exists());
+                assert!(!replica.sm_path().exists());
+            }
         }
     }
 
