@@ -95,7 +95,7 @@ message RaftQuery {
     GetMetadata get_metadata = 1;
     ListMetadata list_metadata = 2;
     GetLockInfo get_lock_info = 3;
-    GetFilePublication get_file_publication = 4;
+    GetFilePublication get_file_publication = 5;
   }
 }
 
@@ -139,7 +139,7 @@ message RaftQueryResponse {
     GetMetadataResult get_metadata_result = 3;
     ListMetadataResult list_metadata_result = 4;
     LockInfoResult lock_info_result = 5;
-    FilePublicationResult file_publication = 6;
+    FilePublicationResult file_publication = 7;
   }
 }
 
