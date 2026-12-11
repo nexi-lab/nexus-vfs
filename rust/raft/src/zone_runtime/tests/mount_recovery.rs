@@ -4,7 +4,7 @@ use crate::raft::{
     mount_parent::{Intent, Selection, Status},
     NewZone,
 };
-use crate::zone_op_journal::{ClaimBinding, NamespaceMount, STATUS_PENDING};
+use crate::zone_op_journal::{NamespaceMount, OperationClaim, STATUS_PENDING};
 use kernel::kernel::vfs_proto::ZoneMutationHeader;
 
 fn open_mount_backend(dir: &std::path::Path, parent: &str, target: &str) -> ZoneRuntimeBackend {
@@ -35,9 +35,15 @@ fn losing_each_target_reply_recovers_the_original_mount_and_release_after_restar
             let source = backend.zm.get_zone(PARENT).unwrap();
             let target = backend.zm.get_zone(TARGET).unwrap().consensus_node();
             let rt = source.runtime_handle();
-            let (parent, generation) = rt
-                .block_on(mounts::select_mount_parent(&source, Some(PATH)))
-                .unwrap();
+            let mounts::ParentSlot::Selected(parent, generation) = rt
+                .block_on(mounts::select_mount_parent(
+                    &source,
+                    (!granting).then_some(PATH),
+                ))
+                .unwrap()
+            else {
+                panic!("expected a selected mount parent")
+            };
             let intent = if granting {
                 assert!(generation.is_none());
                 let target = rt
@@ -76,7 +82,7 @@ fn losing_each_target_reply_recovers_the_original_mount_and_release_after_restar
                     hash,
                     kind,
                     receipt_zone,
-                    ClaimBinding::Namespace(binding.clone())
+                    OperationClaim::Namespace(binding.clone())
                 ),
                 Ok(BeginOutcome::Begin)
             ));
@@ -301,6 +307,98 @@ fn missing_mount_refusal_survives_restart_and_later_use_of_the_slot() {
     assert_eq!(
         backend.zm.get_links_count_linearizable("teams").unwrap(),
         Some(1)
+    );
+    backend.zm.shutdown();
+}
+
+#[test]
+fn unmounting_a_missing_flat_slot_preserves_the_original_namespace_and_refusal() {
+    let directory = tempfile::tempdir().unwrap();
+    let open = || {
+        let (backend, _) = open_backend(directory.path());
+        for zone in ["archive", "files"] {
+            let handle = backend.zm.create_zone(zone).unwrap();
+            assert!(handle.wait_for_leader(Duration::from_secs(10)));
+        }
+        backend
+    };
+    let request = |id: &str, path: &str| ZoneUnmountRequest {
+        parent_zone_id: "archive".into(),
+        mount_path: path.into(),
+        mutation: Some(ZoneMutationHeader {
+            operation_id: id.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let query = |backend: &ZoneRuntimeBackend, id: &str| {
+        backend
+            .get_zone_operation(&GetZoneOperationRequest {
+                operation_id: id.into(),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let backend = open();
+    let parent = backend.zm.get_zone("archive").unwrap();
+    for (id, path) in [("empty-refusal", "/empty"), ("sibling-refusal", "/later")] {
+        let refusal = backend.zone_unmount(&request(id, path)).unwrap_err();
+        assert!(
+            matches!(refusal, ZoneRuntimeError::Conflict(_)),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            query(&backend, id).status,
+            crate::zone_op_journal::STATUS_REJECTED
+        );
+        assert!(
+            parent
+                .runtime_handle()
+                .block_on(
+                    parent
+                        .consensus_node()
+                        .confirmed_read(|sm| sm.mount_parent_identity())
+                )
+                .unwrap()
+                .is_none(),
+            "refusing an absent path enrolled the parent"
+        );
+        if path == "/empty" {
+            backend
+                .zm
+                .mount("archive", "/sibling", "files", true)
+                .unwrap();
+        }
+    }
+    backend
+        .zm
+        .mount("archive", "/later", "files", true)
+        .unwrap();
+    let original = parent.get_metadata("/later").unwrap().unwrap();
+    let sibling = parent.get_metadata("/sibling").unwrap().unwrap();
+    drop(parent);
+    backend.zm.shutdown();
+    drop(backend);
+
+    let backend = open();
+    let parent = backend.zm.get_zone("archive").unwrap();
+    let replay = backend
+        .zone_unmount(&request("sibling-refusal", "/later"))
+        .unwrap_err();
+    assert!(matches!(replay, ZoneRuntimeError::Conflict(_)));
+    assert_eq!(
+        query(&backend, "sibling-refusal").status,
+        crate::zone_op_journal::STATUS_REJECTED
+    );
+    let fresh = backend
+        .zone_unmount(&request("remove-existing", "/later"))
+        .unwrap_err();
+    assert!(matches!(fresh, ZoneRuntimeError::RecoveryRequired(_)));
+    assert_eq!(parent.get_metadata("/later").unwrap(), Some(original));
+    assert_eq!(parent.get_metadata("/sibling").unwrap(), Some(sibling));
+    assert_eq!(
+        backend.zm.get_links_count_linearizable("files").unwrap(),
+        Some(2)
     );
     backend.zm.shutdown();
 }

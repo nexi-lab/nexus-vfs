@@ -1,7 +1,7 @@
 //! Resolve a public operation ID to the physical namespace that owns its outcome.
 use super::*;
 use crate::raft::mount_parent::{Id, Intent, RecordedMount, Selection, Status};
-use crate::zone_op_journal::{ClaimBinding, NamespaceMount};
+use crate::zone_op_journal::{NamespaceMount, OperationClaim};
 use crate::ZoneHandle;
 use lib::rt::block_on_via;
 
@@ -9,11 +9,17 @@ fn unavailable(error: impl std::fmt::Display) -> ZoneRuntimeError {
     ZoneRuntimeError::Unavailable(error.to_string())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ParentSlot {
+    Missing,
+    Selected(Id, Option<u64>),
+}
+
 /// Capture the original namespace and slot at one quorum-confirmed read point.
 pub(super) async fn select_mount_parent(
     source: &ZoneHandle,
     unmount_path: Option<&str>,
-) -> Result<(Id, Option<u64>), ZoneRuntimeError> {
+) -> Result<ParentSlot, ZoneRuntimeError> {
     use std::ops::ControlFlow;
     let node = source.consensus_node();
     let observation = node
@@ -26,7 +32,9 @@ pub(super) async fn select_mount_parent(
                     .map(|path| sm.mount_generation_at(parent.id, path))
                     .transpose()?
                     .flatten();
-                return Ok(ControlFlow::Break((parent.id, generation)));
+                return Ok(ControlFlow::Break(ParentSlot::Selected(
+                    parent.id, generation,
+                )));
             }
             Ok(ControlFlow::Continue((
                 sm.mount_reference_target()?,
@@ -41,30 +49,30 @@ pub(super) async fn select_mount_parent(
     };
     // Scan a stable read view outside the apply lock. Found checks the live
     // namespace again in its own transaction if another publisher races this read.
-    let selected = unmount_path.map(str::to_owned);
-    let existing =
-        tokio::task::spawn_blocking(move || inventory.first_mount_path(selected.as_deref()))
-            .await
-            .map_err(unavailable)?
-            .map_err(unavailable)?;
-    if let Some(path) = existing {
-        return Err(ZoneRuntimeError::RecoveryRequired(format!(
+    let enrollment = |path: &str| {
+        ZoneRuntimeError::RecoveryRequired(format!(
             "zone '{}' requires enrollment of existing mount '{path}'",
             source.zone_id()
-        )));
-    }
-    if let Some(id) = physical {
-        return Ok((id, None));
-    }
-    let parent = source.ensure_mount_parent().await.map_err(unavailable)?;
-    let generation = match unmount_path {
-        Some(path) => node
-            .confirmed_read(|sm| sm.mount_generation_at(parent.id, path))
-            .await
-            .map_err(unavailable)?,
-        None => None,
+        ))
     };
-    Ok((parent.id, generation))
+    if let Some(path) = unmount_path {
+        if inventory.is_mount_at(path).map_err(unavailable)? {
+            return Err(enrollment(path));
+        }
+        return Ok(ParentSlot::Missing);
+    }
+    let existing = tokio::task::spawn_blocking(move || inventory.first_mount_path())
+        .await
+        .map_err(unavailable)?
+        .map_err(unavailable)?;
+    if let Some(path) = existing {
+        return Err(enrollment(&path));
+    }
+    let parent = match physical {
+        Some(id) => id,
+        None => source.ensure_mount_parent().await.map_err(unavailable)?.id,
+    };
+    Ok(ParentSlot::Selected(parent, None))
 }
 
 impl ZoneRuntimeBackend {
@@ -90,14 +98,12 @@ impl ZoneRuntimeBackend {
         let rt = self.zm.runtime_handle();
         let selection = if let Some(target) = target {
             if self.zm.deleted_newer_than_disk(target) {
-                if let Some(receipt) = self.begin_or_replay(id, hash, kind, receipt_zone)? {
-                    return Ok(receipt);
-                }
-                return self.fail(
+                return self.refuse_namespace(
                     id,
-                    ZoneRuntimeError::Conflict(format!("zone '{target}' was deprovisioned")),
+                    hash,
                     kind,
                     receipt_zone,
+                    format!("zone '{target}' was deprovisioned"),
                 );
             }
             let group = self.mount_group(target)?;
@@ -123,10 +129,21 @@ impl ZoneRuntimeBackend {
             None
         };
         let source = self.mount_group(zone)?;
-        let (parent, generation) = block_on_via(
+        let (parent, generation) = match block_on_via(
             &rt,
             select_mount_parent(&source, target.is_none().then_some(path)),
-        )?;
+        )? {
+            ParentSlot::Selected(parent, generation) => (parent, generation),
+            ParentSlot::Missing => {
+                return self.refuse_namespace(
+                    id,
+                    hash,
+                    kind,
+                    receipt_zone,
+                    format!("namespace decision for '{id}': {:?}", Status::Missing),
+                )
+            }
+        };
         let intent = if let Some(selection) = selection {
             Intent::Mount {
                 path: path.into(),
@@ -150,13 +167,41 @@ impl ZoneRuntimeBackend {
                 hash,
                 kind,
                 receipt_zone,
-                ClaimBinding::Namespace(binding.clone()),
+                OperationClaim::Namespace(binding.clone()),
             )
             .map_err(journal_error)?
         {
             return self.resume_namespace_request(id, hash, kind, receipt_zone, *record);
         }
         self.drive_namespace(id, kind, receipt_zone, &binding, false)
+    }
+
+    fn refuse_namespace(
+        &self,
+        id: &str,
+        hash: u64,
+        kind: &str,
+        zone: &str,
+        reason: String,
+    ) -> Result<ZoneReceipt, ZoneRuntimeError> {
+        // Record the refusal in the first claim. A crash must not leave a
+        // pending operation that could select a different slot on replay.
+        match self
+            .journal
+            .claim(
+                id,
+                hash,
+                kind,
+                zone,
+                OperationClaim::Rejected(reason.clone()),
+            )
+            .map_err(journal_error)?
+        {
+            BeginOutcome::Begin => Err(ZoneRuntimeError::Conflict(reason)),
+            BeginOutcome::AlreadyInProgress(record) => {
+                self.resume_namespace_request(id, hash, kind, zone, *record)
+            }
+        }
     }
 
     fn resume_namespace_request(
