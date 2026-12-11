@@ -1474,7 +1474,7 @@ impl ZoneManager {
 
     /// Resolve boot declarations in parent-first order. An enrolled target grants
     /// a reference to the physical parent generation before the path is published.
-    /// An unqualified parent and target use their existing directory and link count.
+    /// An unqualified parent and target publish the mount entry directly and retain scalar link accounting.
     /// A deferred declaration and its descendants stay pending for the next tick.
     pub fn apply_topology(&self, root_zone_id: &str) -> Result<bool> {
         // Root "/" entry must exist before any mount path resolution.
@@ -1617,10 +1617,8 @@ impl ZoneManager {
         }
     }
 
-    /// Write a DT_MOUNT entry at `local_path` in `parent_zone`. No-op
-    /// if a DT_MOUNT to the same `target_zone` is already present.
-    /// Also auto-creates a DT_DIR placeholder if `local_path` is
-    /// missing (mkdir -p semantics, matches `mount()` behavior).
+    /// Publish the declared target and subtree at `local_path` in `parent_zone`.
+    /// An identical declaration already satisfies the topology.
     fn write_mount_entry(
         &self,
         parent_zone: &str,
@@ -1646,9 +1644,6 @@ impl ZoneManager {
             {
                 return Ok(());
             }
-        } else {
-            let dir_bytes = encode_file_metadata(local_path, DT_DIR, parent_zone, "");
-            propose_set_metadata(&handle, &parent_node, local_path, dir_bytes)?;
         }
 
         let mount_bytes =
@@ -2029,10 +2024,6 @@ impl ZoneManager {
                     parent.zone_id()
                 )));
             }
-        } else {
-            // Auto-create DT_DIR (mkdir -p semantics).
-            let dir_bytes = encode_file_metadata(mount_path, DT_DIR, parent.zone_id(), "");
-            propose_set_metadata(&handle, &parent_node, mount_path, dir_bytes)?;
         }
 
         propose_set_metadata(&handle, &parent_node, mount_path, mount_bytes)?;
@@ -2685,6 +2676,51 @@ mod tests {
             Some(original)
         );
         restored.shutdown();
+    }
+
+    #[test]
+    fn new_mounts_publish_only_the_mount_image_in_the_parent() {
+        let (manager, _directory) = make_zm(1);
+        let root = contracts::ROOT_ZONE_ID;
+        let parent = manager.create_zone(root).unwrap();
+        let target = manager.create_zone("books").unwrap();
+        for zone in [&parent, &target] {
+            assert!(zone.wait_for_leader(std::time::Duration::from_secs(5)));
+        }
+        let (send, applied) = std::sync::mpsc::channel();
+        let _subscription = parent
+            .consensus_node()
+            .subscribe_apply_observer(move |entry| {
+                if let Command::SetMetadata { key, value } = entry.command {
+                    if matches!(key.as_str(), "/declared" | "/requested") {
+                        let image = decode_file_metadata(value).unwrap();
+                        send.send((key.clone(), image.entry_type)).unwrap();
+                    }
+                }
+            })
+            .unwrap();
+
+        let declared = BTreeMap::from([("/declared".into(), MountDecl::whole_zone("books"))]);
+        manager
+            .bootstrap_static(&["books".into()], &declared)
+            .unwrap();
+        assert!(manager.apply_topology(root).unwrap());
+        manager.mount(root, "/requested", "books", true).unwrap();
+        manager.mount(root, "/requested", "books", true).unwrap();
+        assert_eq!(manager.get_links_count("books").unwrap(), Some(2));
+        assert_eq!(
+            manager.unmount(root, "/requested").unwrap().as_deref(),
+            Some("books")
+        );
+        let images: Vec<_> = applied.try_iter().collect();
+        assert_eq!(
+            images,
+            [
+                ("/declared".into(), DT_MOUNT),
+                ("/requested".into(), DT_MOUNT),
+                ("/requested".into(), DT_DIR),
+            ]
+        );
     }
 
     #[test]
