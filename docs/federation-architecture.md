@@ -256,7 +256,7 @@ Stage the stopped parent and target zone directories under one backup root, reta
 }
 ```
 
-The command verifies the four database files, then checks the specified routes at the parent's local commit and the target's applied history. Its JSON report contains both image identities, each route's original metadata digest and the target's physical ID if already recorded. A digest mismatch, missing route or unapplied commit stops verification. Reserve temporary space for the database copies. The operating system releases those files when the command exits, including after forced termination. The report describes that backup cut. Registering a live mount and retiring an old target are separate operations.
+The command verifies the four database files, then checks the specified routes at the parent's local commit and the target's applied history. Its JSON report contains both image identities, each route's original metadata digest and the target's physical ID if already recorded. A digest mismatch, missing route or unapplied commit stops verification. Reserve temporary space for the database copies. The operating system releases those files when the command exits, including after forced termination. The report describes that backup cut. Even the original target can have different database digests after a normal Raft election or restart. Registering a live mount and retiring an old target are separate operations.
 
 
 A stopped audit opens the source databases read-only. After an unclean shutdown, it can need temporary disk space to recover a private copy of a database. Stop the daemon before inspecting its files.

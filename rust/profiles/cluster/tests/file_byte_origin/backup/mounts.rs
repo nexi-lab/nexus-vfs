@@ -144,28 +144,43 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
             .contains(row));
     }
     reject(&mixed, &evidence, "differs from its backup SHA-256");
-    {
-        let (_daemon, mut operator, mut files) = open_node(&prior, &fork, port).await;
-        for (path, op, original) in original_receipts {
+    assert_eq!(verified, json_output(verify(&data, &evidence)));
+    assert_eq!(inputs["parent"], image(&data, "root"));
+    assert_eq!(inputs["target"], image(&data, "library"));
+    for (volume, expected) in [
+        (&fork, b"second".as_slice()),
+        (&original, b"first".as_slice()),
+    ] {
+        let (_daemon, mut operator, mut files) = open_node(&prior, volume, port).await;
+        for (path, op, original) in &original_receipts {
             let mut receipt = operator
                 .zone_mount("root", path, "library", op, "")
                 .await
                 .unwrap();
             assert!(receipt.replayed);
             receipt.replayed = false;
-            assert_eq!(receipt, original);
+            assert_eq!(&receipt, original);
         }
         files.create_stream("/east/events", "").await.unwrap();
         let record = files.stream_read_at("/west/events", 0, "").await.unwrap();
-        assert!(!record.is_error && record.data == b"second");
+        assert!(!record.is_error && record.data == expected);
     }
+    reject(&data, &evidence, "differs from its backup SHA-256");
+    let mut current = evidence.clone();
+    current["parent"] = image(&data, "root");
+    current["target"] = image(&data, "library");
+    let restarted = json_output(verify(&data, &current));
+    assert_eq!(&restarted["observed"]["parent"]["published_mounts"], rows);
+    assert!(
+        restarted["observed"]["target"]["local_commit_index"]
+            .as_u64()
+            .unwrap()
+            > target["local_commit_index"].as_u64().unwrap()
+    );
     let closed = nexus_raft::raft::ZonePersistence::open(&mixed, "library").unwrap();
     closed.write_tombstone().unwrap();
     let mut marked = evidence.clone();
     marked["parent"] = image(&mixed, "root");
     marked["target"] = image(&mixed, "library");
     reject(&mixed, &marked, "marked for removal");
-    assert_eq!(verified, json_output(verify(&data, &evidence)));
-    assert_eq!(inputs["parent"], image(&data, "root"));
-    assert_eq!(inputs["target"], image(&data, "library"));
 }
