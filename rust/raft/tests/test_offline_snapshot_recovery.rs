@@ -124,6 +124,59 @@ async fn a_surviving_state_machine_never_founds_a_new_raft_history() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn losing_both_databases_does_not_reallocate_a_replica() {
+    let founder = Node::new();
+    let running = found(&founder, vec![]).await;
+    write(&running, "/original").await;
+    let committed = consensus(&running).commit_index();
+    stop(running).await;
+
+    let raft = founder.raft_dir();
+    let database = raft.join("raft.redb");
+    let machine = raft.parent().unwrap().join("sm");
+    let backup = tempfile::tempdir().unwrap();
+    std::fs::rename(&database, backup.path().join("history")).unwrap();
+    std::fs::rename(&machine, backup.path().join("machine")).unwrap();
+
+    // First retain the Raft directory, then retain only the replica creation record.
+    for keep_raft_dir in [true, false] {
+        if !keep_raft_dir {
+            std::fs::remove_dir(&raft).unwrap();
+        }
+        let node = founder.start(vec![]).await;
+        assert!(node.hosts_zone(zone_cluster::ZONE));
+        let result = node.create_zone(zone_cluster::ZONE);
+        stop(node).await;
+        assert!(result.is_err(), "damaged replica was accepted");
+        assert!(!database.exists());
+        assert!(!machine.exists());
+        assert_eq!(raft.exists(), keep_raft_dir);
+    }
+
+    // Even if the last on-disk record disappears after cataloguing, a cold open
+    // must not allocate a new group for the already known replica.
+    let node = founder.start(vec![]).await;
+    let zone = raft.parent().unwrap();
+    let saved_zone = backup.path().join("allocation");
+    std::fs::rename(zone, &saved_zone).unwrap();
+    assert!(node.get_zone(zone_cluster::ZONE).is_none());
+    assert!(node.create_zone(zone_cluster::ZONE).is_err());
+    assert!(!zone.exists());
+    stop(node).await;
+    std::fs::rename(saved_zone, zone).unwrap();
+
+    std::fs::create_dir(&raft).unwrap();
+    std::fs::rename(backup.path().join("history"), database).unwrap();
+    std::fs::rename(backup.path().join("machine"), machine).unwrap();
+    let restored = restart_member(&founder, vec![]).await;
+    await_leader(&restored, founder.id).await;
+    assert!(consensus(&restored).commit_index() >= committed);
+    assert!(has_key(&restored, "/original").await);
+    write(&restored, "/after-restore").await;
+    stop(restored).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_original_raft_history_can_rebuild_a_missing_state_machine() {
     let founder = Node::new();
     let running = found(&founder, vec![]).await;
