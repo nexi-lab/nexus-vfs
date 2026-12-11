@@ -7,7 +7,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 #[cfg(all(feature = "grpc", has_protos))]
+mod recovery;
+#[cfg(all(feature = "grpc", has_protos))]
 mod view;
+#[cfg(all(feature = "grpc", has_protos))]
+pub use recovery::{OriginalTargetBackup, VerifiedMountTarget};
 
 pub(super) const NAMESPACE: &str = "zone-mount-references-v1";
 type Id = [u8; 16];
@@ -44,6 +48,10 @@ pub enum Operation {
         target: Id,
         change: Change,
     },
+    EnrollOriginal {
+        target: Id,
+        backup: [u8; 32],
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +65,8 @@ pub enum Decision {
     SequenceConflict,
     Superseded,
     PublicationMismatch,
+    OriginalReferencesUnresolved,
+    OriginMismatch,
 }
 
 /// The source can settle only the matching head of its own transfer queue.
@@ -77,6 +87,8 @@ struct Cursor {
     change: Change,
     decision: Decision,
 }
+
+const ORIGINAL_BACKUP: &str = "original-backup";
 
 fn key(name: &str) -> Vec<u8> {
     control_key(NAMESPACE, name)
@@ -153,6 +165,22 @@ pub(super) fn target_state_in(
     Ok(read::<Lifecycle>(table, &key("lifecycle"))?.map(Lifecycle::target_state))
 }
 
+fn validate_original(backup: Option<&[u8]>, life: Option<&Lifecycle>, members: u16) -> Result<()> {
+    if backup.is_some() != crate::raft::MemberReader::OriginalMountTarget.included(members) {
+        return Err(failed(
+            "original target provenance and reader requirement disagree",
+        ));
+    }
+    if let Some(bytes) = backup {
+        if bytes.len() != 32
+            || !life.is_some_and(|life| life.closed_by.is_none() && life.target != [0; 16])
+        {
+            return Err(failed("invalid original mount target provenance"));
+        }
+    }
+    Ok(())
+}
+
 impl FullStateMachine {
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn has_mount_grant(
@@ -202,7 +230,21 @@ impl FullStateMachine {
             return Ok(None);
         };
         let decision = match operation {
-            Operation::Found { target } if target == life.target => Decision::Accepted,
+            Operation::Found { target }
+                if target == life.target
+                    && rows
+                        .get(key(ORIGINAL_BACKUP).as_slice())
+                        .map_err(failed)?
+                        .is_none() =>
+            {
+                Decision::Accepted
+            }
+            Operation::EnrollOriginal { target, backup }
+                if target == life.target
+                    && read::<[u8; 32]>(rows, &key(ORIGINAL_BACKUP))? == Some(backup) =>
+            {
+                Decision::Accepted
+            }
             Operation::Retire {
                 target,
                 operation: id,
@@ -226,8 +268,11 @@ impl FullStateMachine {
         }))
     }
 
-    pub(super) fn validate_mount_storage(&self, required: bool) -> Result<()> {
-        if self.mount_lifecycle()?.is_some() != required {
+    pub(super) fn validate_mount_storage(&self, required: bool, members: u16) -> Result<()> {
+        let life = self.mount_lifecycle()?;
+        let backup = self.control_state.get(&key(ORIGINAL_BACKUP))?;
+        validate_original(backup.as_deref(), life.as_ref(), members)?;
+        if life.is_some() != required {
             return Err(failed("target incarnation and reader requirement disagree"));
         }
         Ok(())
@@ -237,6 +282,7 @@ impl FullStateMachine {
         &self,
         image: &SnapshotView<'_>,
         required: bool,
+        members: u16,
     ) -> Result<()> {
         let lifecycle_key = String::from_utf8(key("lifecycle")).map_err(failed)?;
         let incoming = image
@@ -244,6 +290,9 @@ impl FullStateMachine {
             .get(&lifecycle_key)
             .map(|row| bincode::deserialize::<Lifecycle>(row))
             .transpose()?;
+        let backup_key = String::from_utf8(key(ORIGINAL_BACKUP)).map_err(failed)?;
+        let backup = image.control_state.get(&backup_key).copied();
+        validate_original(backup, incoming.as_ref(), members)?;
         if required != incoming.is_some() {
             return Err(failed(
                 "snapshot incarnation and reader requirement disagree",
@@ -251,10 +300,11 @@ impl FullStateMachine {
         }
         if let Some(current) = self.mount_lifecycle()? {
             if image.last_applied >= self.last_applied_index()
-                && !incoming.is_some_and(|next| {
-                    next.target == current.target
-                        && (current.closed_by.is_none() || next.closed_by == current.closed_by)
-                })
+                && (self.control_state.get(&key(ORIGINAL_BACKUP))?.as_deref() != backup
+                    || !incoming.is_some_and(|next| {
+                        next.target == current.target
+                            && (current.closed_by.is_none() || next.closed_by == current.closed_by)
+                    }))
             {
                 return Err(failed(
                     "snapshot replaces the target incarnation or reopens it",
@@ -288,7 +338,13 @@ impl FullStateMachine {
         let life_key = key("lifecycle");
         let life: Option<Lifecycle> = read(&rows, &life_key)?;
         let decision = match (life, op) {
-            (None, Operation::Found { target }) => {
+            (None, Operation::EnrollOriginal { target, .. }) if *target == [0; 16] => {
+                Decision::OriginMismatch
+            }
+            (None, Operation::Found { target } | Operation::EnrollOriginal { target, .. }) => {
+                if let Operation::EnrollOriginal { backup, .. } = op {
+                    put(&mut rows, &key(ORIGINAL_BACKUP), backup)?;
+                }
                 put(
                     &mut rows,
                     &life_key,
@@ -299,17 +355,39 @@ impl FullStateMachine {
                 )?;
                 drop(rows);
                 self.require_mount_reader(txn)?;
+                if matches!(op, Operation::EnrollOriginal { .. }) {
+                    self.require_membership_reader(
+                        txn,
+                        crate::raft::MemberReader::OriginalMountTarget,
+                    )?;
+                }
                 Decision::Accepted
             }
             (None, _) => Decision::Uninitialized,
             (
                 Some(life),
                 Operation::Found { target }
+                | Operation::EnrollOriginal { target, .. }
                 | Operation::Transfer { target, .. }
                 | Operation::PrivateTransfer { target, .. }
                 | Operation::Retire { target, .. },
             ) if life.target != *target => Decision::WrongTarget,
+            (Some(_), Operation::Found { .. })
+                if rows
+                    .get(key(ORIGINAL_BACKUP).as_slice())
+                    .map_err(failed)?
+                    .is_some() =>
+            {
+                Decision::OriginMismatch
+            }
             (Some(_), Operation::Found { .. }) => Decision::Accepted,
+            (Some(_), Operation::EnrollOriginal { backup, .. }) => {
+                if read::<[u8; 32]>(&rows, &key(ORIGINAL_BACKUP))? == Some(*backup) {
+                    Decision::Accepted
+                } else {
+                    Decision::OriginMismatch
+                }
+            }
             (Some(life), Operation::Retire { operation, .. }) => {
                 if let Some(original) = life.closed_by {
                     if original == *operation {
@@ -317,6 +395,12 @@ impl FullStateMachine {
                     } else {
                         Decision::Closed
                     }
+                } else if rows
+                    .get(key(ORIGINAL_BACKUP).as_slice())
+                    .map_err(failed)?
+                    .is_some()
+                {
+                    Decision::OriginalReferencesUnresolved
                 } else {
                     let prefix = key("grant/");
                     let first = rows

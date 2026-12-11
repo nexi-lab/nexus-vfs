@@ -172,6 +172,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             || MemberReader::MountDeclarations.included(readers)
             || MemberReader::MountWithdrawals.included(readers)
             || MemberReader::PrivateMounts.included(readers)
+            || MemberReader::OriginalMountTarget.included(readers)
     }
 
     /// The outbound dialect follows the original durable reader floor.
@@ -267,7 +268,8 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             self.storage_activation_view()?.confirm(observed)?;
         }
         if let Command::RequireMemberReader(reader) = submission.command {
-            if self.config.membership_policy == MembershipPolicy::Managed
+            if reader != MemberReader::OriginalMountTarget
+                && self.config.membership_policy == MembershipPolicy::Managed
                 && submission.configuration.is_some()
                 && reader.included(self.member_reader_mask.load(Ordering::Acquire))
             {
@@ -347,12 +349,31 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 ));
             }
         }
+        if matches!(
+            submission.command,
+            Command::MountReference(
+                crate::raft::mount_references::Operation::EnrollOriginal { .. }
+            )
+        ) {
+            self.config.membership_policy.require_managed()?;
+            if submission.configuration.is_none()
+                || !MemberReader::OriginalMountTarget
+                    .included(self.member_reader_mask.load(Ordering::Acquire))
+            {
+                return Err(RaftError::UnsupportedOperation(
+                    "original target requires qualified membership",
+                ));
+            }
+        }
         if self.config.membership_policy == MembershipPolicy::Managed
             && submission.protocol == StorageProtocol::MountReferences
         {
             let founding = matches!(
                 submission.command,
-                Command::MountReference(crate::raft::mount_references::Operation::Found { .. })
+                Command::MountReference(
+                    crate::raft::mount_references::Operation::Found { .. }
+                        | crate::raft::mount_references::Operation::EnrollOriginal { .. }
+                )
             ) && submission.configuration.is_some();
             if !self.mount_reader_prepared() || !(self.mount_target_active || founding) {
                 return Err(RaftError::UnsupportedOperation(

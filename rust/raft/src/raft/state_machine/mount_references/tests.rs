@@ -515,3 +515,85 @@ fn retained_decisions_match_target_sequence_generation_effect_and_retirement_id(
     assert_eq!(apply(&mut sm, refused), Decision::Closed);
     assert_eq!(lookup(&sm, refused), Some(Decision::Closed));
 }
+
+#[cfg(all(feature = "grpc", has_protos))]
+#[test]
+fn original_target_snapshot_preserves_custody_and_unresolved_mounts() {
+    let owned = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&owned).unwrap();
+    let enroll = Operation::EnrollOriginal {
+        target: TARGET,
+        backup: [11; 32],
+    };
+    let found = Operation::Found { target: TARGET };
+    let readers = crate::raft::StorageReaders {
+        mount_references: true,
+        original_mount_target: true,
+        ..Default::default()
+    };
+    assert_eq!(apply(&mut sm, enroll), Decision::Accepted);
+    assert_eq!(apply(&mut sm, found), Decision::OriginMismatch);
+    assert_eq!(sm.retained_mount_receipt(found).unwrap(), None);
+    for op in [
+        transfer(PARENT, 1, GRANT),
+        transfer(PARENT, 2, Effect::Release),
+    ] {
+        assert_eq!(apply(&mut sm, op), Decision::Accepted);
+    }
+    assert_eq!(sm.mount_reference_view().unwrap().link_count().unwrap(), 0);
+    let snapshot = sm.snapshot().unwrap();
+    let restored_db = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&restored_db).unwrap();
+    assert!(restored
+        .restore_snapshot_for_reader(
+            &snapshot,
+            MembershipPolicy::Managed,
+            crate::raft::StorageReaders {
+                original_mount_target: false,
+                ..readers
+            }
+        )
+        .is_err());
+    restored
+        .restore_snapshot_for_reader(&snapshot, MembershipPolicy::Managed, readers)
+        .unwrap();
+    for live in [&mut sm, &mut restored] {
+        assert_eq!(apply(live, enroll), Decision::Accepted);
+        assert_eq!(
+            apply(
+                live,
+                Operation::EnrollOriginal {
+                    target: TARGET,
+                    backup: [12; 32]
+                }
+            ),
+            Decision::OriginMismatch
+        );
+        assert_eq!(apply(live, close()), Decision::OriginalReferencesUnresolved);
+    }
+    let provenance = String::from_utf8(key(ORIGINAL_BACKUP)).unwrap();
+    for corruption in [None, Some(vec![0; 31]), Some(vec![0; 32])] {
+        let mut altered = Snapshot::<Vec<u8>>::decode(&snapshot).unwrap();
+        altered.last_applied = restored.last_applied_index() + 1;
+        if let Some(value) = corruption {
+            altered.control_state.insert(provenance.clone(), value);
+        } else {
+            altered.control_state.remove(&provenance);
+        }
+        assert!(restored
+            .restore_snapshot_for_reader(
+                &altered.encode().unwrap(),
+                MembershipPolicy::Managed,
+                readers
+            )
+            .is_err());
+    }
+    let fresh = RedbStore::open_temporary().unwrap();
+    let mut ordinary = FullStateMachine::new(&fresh).unwrap();
+    assert_eq!(apply(&mut ordinary, found), Decision::Accepted);
+    assert!(ordinary
+        .restore_snapshot_for_reader(&snapshot, MembershipPolicy::Managed, readers)
+        .is_err());
+    assert_eq!(apply(&mut ordinary, enroll), Decision::OriginMismatch);
+    assert_eq!(apply(&mut ordinary, close()), Decision::Accepted);
+}

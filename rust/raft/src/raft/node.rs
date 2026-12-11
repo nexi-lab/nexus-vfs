@@ -3126,7 +3126,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     let result = sm.apply(entry.index, &command)?;
                     if matches!(
                         command,
-                        Command::MountReference(super::mount_references::Operation::Found { .. })
+                        Command::MountReference(
+                            super::mount_references::Operation::Found { .. }
+                                | super::mount_references::Operation::EnrollOriginal { .. }
+                        )
                     ) {
                         self.mount_target_active = sm.mount_target_initialized()?;
                     }

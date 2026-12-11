@@ -143,6 +143,9 @@ impl ZoneRuntimeBackend {
             })?;
             match receipt.decision {
                 Decision::Accepted => Ok(view.binding),
+                Decision::OriginalReferencesUnresolved => Err(ZoneRuntimeError::RecoveryRequired(format!(
+                    "zone '{}' retains original mounts whose parent references require reconciliation", req.zone_id
+                ))),
                 Decision::InUse => Err(ZoneRuntimeError::Conflict(format!(
                     "zone '{}' has outstanding mount grants",
                     req.zone_id

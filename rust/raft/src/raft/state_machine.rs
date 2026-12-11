@@ -2326,6 +2326,9 @@ impl FullStateMachine {
             Command::ParentMount(_) => Err(super::RaftError::UnsupportedOperation(
                 "parent mount codec unavailable",
             )),
+            Command::RequireMemberReader(super::MemberReader::OriginalMountTarget) => Ok(
+                CommandResult::Error("original target reader is selected by enrollment".into()),
+            ),
             Command::RequireMemberReader(reader) => self.require_membership_reader(txn, *reader),
             Command::MountReference(operation) => self.apply_mount_reference(txn, operation),
             #[cfg(all(feature = "grpc", has_protos))]
