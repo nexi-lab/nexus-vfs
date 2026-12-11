@@ -110,21 +110,25 @@ impl MembershipPolicy {
                     ))
                 };
             }
-            if let Command::MountReference(super::mount_references::Operation::PrivateTransfer {
-                ..
-            }) = &command
-            {
-                if self != Self::Managed || !readers.private_mounts || !readers.mount_references {
+            if let Command::MountReference(operation) = &command {
+                if matches!(
+                    operation,
+                    super::mount_references::Operation::PrivateTransfer { .. }
+                ) && (self != Self::Managed
+                    || !readers.private_mounts
+                    || !readers.mount_references)
+                {
                     return Err(RaftError::Config(
                         "private mounts require prepared target storage".into(),
                     ));
                 }
-            }
-            if protocol == Some(super::storage_protocol::StorageProtocol::MountReferences)
-                && self == Self::Managed
-                && readers.mount_references
-            {
-                return Ok(());
+                return if self == Self::FixedLocal || readers.mount_references {
+                    Ok(())
+                } else {
+                    Err(RaftError::Config(
+                        "mount-reference log requires a prepared target reader".into(),
+                    ))
+                };
             }
             if self == Self::Managed && protocol.is_some() && !qualified_replica {
                 return Err(RaftError::Config(
