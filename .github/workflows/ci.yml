@@ -65,11 +65,11 @@ jobs:
         env:
           NEXUS_E2E_BASELINE_CLUSTER_BINARY: ${{ steps.released_cluster.outputs.binary }}
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss three_voter_zone_survives_founder_loss_via_new_leader -- --exact
-      - name: Read and write ordinary unmounted zones after rollback
+      - name: Read and write flat zones and their original aliases through binary changes
         if: ${{ !cancelled() && steps.released_cluster.outcome == 'success' }}
         env:
           NEXUS_E2E_BASELINE_CLUSTER_BINARY: ${{ steps.released_cluster.outputs.binary }}
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_idempotency rollback::unmounted_flat_zones_serve_acknowledged_writes_after_rollback -- --exact --ignored
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_idempotency rollback:: -- --ignored --test-threads=1
       - name: Forwarded lease timing and exclusive ownership
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_forwarded_lease_time
       - name: "Database bootstrap: Committed record notifications on the native filesystem"
