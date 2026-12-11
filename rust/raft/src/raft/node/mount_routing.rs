@@ -138,6 +138,24 @@ impl ZoneConsensus<FullStateMachine> {
             .is_some())
     }
 
+    /// Read through a published route or report the physical hop that no longer matches.
+    pub(crate) async fn read_published_mount<T>(
+        &self,
+        parent: &str,
+        path: &str,
+        target: &str,
+        selected: Option<&crate::raft::mount_parent::SelectedMount>,
+        read: impl FnOnce(&FullStateMachine) -> Result<T>,
+    ) -> Result<T> {
+        self.read_mount_source(parent, target, selected, read)
+            .await?
+            .ok_or_else(|| {
+                RaftError::InvalidState(format!(
+                    "target '{target}' cannot confirm the published mount '{parent}:{path}'"
+                ))
+            })
+    }
+
     /// Observe this group at the same applied point used to accept the incoming grant.
     pub(crate) async fn read_mount_source<T>(
         &self,

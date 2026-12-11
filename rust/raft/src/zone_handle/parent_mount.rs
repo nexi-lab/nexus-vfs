@@ -157,19 +157,16 @@ impl ZoneHandle {
         target: &ZoneHandle,
         selected: &SelectedMount,
     ) -> Result<Status> {
-        let parent = self.zone_id();
-        let zone = target.zone_id();
-        if target
+        target
             .node
-            .confirms_mount_source(parent, zone, Some(selected))
-            .await?
-        {
-            Ok(Status::Mounted)
-        } else {
-            Err(RaftError::InvalidState(format!(
-                "target '{zone}' cannot confirm the published mount '{parent}:{path}'"
-            )))
-        }
+            .read_published_mount(
+                self.zone_id(),
+                path,
+                target.zone_id(),
+                Some(selected),
+                |_| Ok(Status::Mounted),
+            )
+            .await
     }
 
     async fn declare_mount(

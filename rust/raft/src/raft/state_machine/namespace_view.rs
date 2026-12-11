@@ -66,6 +66,23 @@ impl NamespaceView {
         Ok(())
     }
 
+    pub(crate) fn mount_at(&self, path: &str) -> Result<Option<kernel::vfs_router::AppliedMount>> {
+        let Some(bytes) = self.metadata.get(path.as_bytes()).map_err(failed)? else {
+            return Ok(None);
+        };
+        let row = decode_file_metadata(bytes.value()).map_err(failed)?;
+        Ok((row.entry_type == DT_MOUNT).then(|| {
+            kernel::vfs_router::AppliedMount::from_row(row.target_zone_id, row.target_subtree)
+        }))
+    }
+
+    pub(crate) fn has_children(&self, path: &str) -> Result<bool> {
+        super::table_has_prefix(
+            &self.metadata,
+            format!("{}/", path.trim_end_matches('/')).as_bytes(),
+        )
+    }
+
     pub(crate) fn routed_slot(
         &self,
         zone: &str,
