@@ -130,3 +130,76 @@ async fn check_alias(target: &str, editions: &str, storage: Storage) {
     assert_eq!(alias["target_subtree"], target);
     assert_eq!(alias["driver_declaration"], false);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publishing_a_parent_with_existing_mounts_writes_into_the_child_zone() {
+    use super::{file_records, serve_mount};
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let result = initialize(root.path(), &data).output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let port = common::free_port_pair();
+    let address = format!("127.0.0.1:{port}");
+    let budget = Duration::from_secs(60);
+    let body = vec![0x53; 72_037];
+    for first in [true, false] {
+        let mut daemon = serve_mount(root.path(), &data, "library", &address);
+        daemon.wait_ready(budget).await.unwrap();
+        let tls = nexus_raft::node_storage::host_directory(&data)
+            .unwrap()
+            .join("tls");
+        let ca = std::fs::read(tls.join("ca.pem")).unwrap();
+        let cert = std::fs::read(tls.join("node.pem")).unwrap();
+        let key = std::fs::read(tls.join("node-key.pem")).unwrap();
+        let mut files = common::Vfs::connect_mtls(port, &ca, &cert, &key, budget).await;
+        if first {
+            let mut control = common::ZoneRuntime::dial_tls(port, &ca, &cert, &key, budget).await;
+            control
+                .zone_create("catalog", "create-catalog", "")
+                .await
+                .unwrap();
+            for (parent, path, target, operation) in [
+                ("catalog", "/east", "library", "publish-east"),
+                ("catalog", "/west", "library", "publish-west"),
+                ("root", "/catalog", "catalog", "publish-catalog"),
+            ] {
+                let reply = control
+                    .zone_mount(parent, path, target, operation, "")
+                    .await
+                    .unwrap();
+                assert_eq!(reply.outcome, "MOUNTED");
+            }
+            files
+                .write_file("/catalog/east/ledger", &body, "")
+                .await
+                .unwrap();
+        }
+        for path in [
+            "/catalog/east/ledger",
+            "/catalog/west/ledger",
+            "/shared/ledger",
+        ] {
+            let bytes = files.read_file(path, "").await.unwrap();
+            assert!(
+                bytes == body,
+                "{path} returned a different body ({} bytes)",
+                bytes.len()
+            );
+        }
+    }
+    assert_eq!(
+        file_records(root.path(), &data, "catalog")["files"],
+        serde_json::json!([])
+    );
+    let source = file_records(root.path(), &data, "library");
+    let rows = source["files"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["path"], "/ledger");
+    assert_eq!(rows[0]["size"], body.len());
+}
