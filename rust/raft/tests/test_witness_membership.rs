@@ -287,7 +287,7 @@ async fn witness_publishes_the_installed_snapshot_cut_before_any_suffix() {
     use nexus_raft::storage::RedbStore;
     use raft::eraftpb::{ConfState, Message, MessageType, Snapshot};
 
-    for command in [None, Some(Command::Noop), Some(Command::EnableFileFormat)] {
+    for include_body in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let state_path = directory.path().join("sm");
         let raft_path = directory.path().join("raft");
@@ -301,10 +301,10 @@ async fn witness_publishes_the_installed_snapshot_cut_before_any_suffix() {
             let (handle, mut driver) =
                 ZoneConsensus::new(RaftConfig::witness(2), disk, state, None).unwrap();
             let mut snap = Snapshot::default();
-            if let Some(command) = command {
+            if include_body {
                 let donor = RedbStore::open_temporary().unwrap();
                 let mut data = FullStateMachine::new(&donor).unwrap();
-                data.apply(cut, &command).unwrap();
+                data.apply(cut, &Command::Noop).unwrap();
                 snap.data = data.snapshot().unwrap().into();
             }
             let meta = snap.mut_metadata();
@@ -402,7 +402,7 @@ async fn witness_publishes_the_installed_snapshot_cut_before_any_suffix() {
 }
 
 #[tokio::test]
-async fn witness_checks_full_snapshot_index_before_live_step_and_recovery() {
+async fn witness_checks_snapshot_index_and_file_eligibility_before_live_step_and_recovery() {
     use nexus_raft::raft::{
         Command, FullStateMachine, RaftConfig, RaftError, RaftStorage, StateMachine,
         WitnessStateMachine, WitnessStateMachineInMemory, ZoneConsensus,
@@ -410,7 +410,11 @@ async fn witness_checks_full_snapshot_index_before_live_step_and_recovery() {
     use nexus_raft::storage::RedbStore;
     use raft::eraftpb::{ConfState, Message, MessageType, Snapshot};
 
-    async fn check<S: StateMachine + 'static>(state: impl Fn() -> S, image: &Snapshot) {
+    async fn check<S: StateMachine + 'static>(
+        state: impl Fn() -> S,
+        image: &Snapshot,
+        expected: fn(&RaftError) -> bool,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let disk = RaftStorage::open(dir.path().join("live")).unwrap();
         let (node, _driver) =
@@ -429,14 +433,27 @@ async fn witness_checks_full_snapshot_index_before_live_step_and_recovery() {
         disk.apply_snapshot(image).unwrap();
         let cold = ZoneConsensus::new(RaftConfig::witness(2), disk, state(), None).err();
         assert!(
-            [&live, &cold].into_iter().all(|err| matches!(err,
-                Some(RaftError::InvalidState(reason)) if reason.contains("differs from Raft index"))),
-            "mismatched snapshot admitted: live={live:?}, cold={cold:?}"
+            [&live, &cold]
+                .into_iter()
+                .all(|err| err.as_ref().is_some_and(expected)),
+            "unexpected snapshot admission: live={live:?}, cold={cold:?}"
         );
         assert_eq!(node.applied_index(), 0);
     }
 
-    for command in [Command::Noop, Command::EnableFileFormat] {
+    fn index_mismatch(error: &RaftError) -> bool {
+        matches!(error, RaftError::InvalidState(reason) if reason.contains("differs from Raft index"))
+    }
+
+    fn unprepared_file_storage(error: &RaftError) -> bool {
+        matches!(error, RaftError::Config(reason) if reason.contains("requires prepared managed storage"))
+    }
+
+    for (command, raft_index, expected) in [
+        (Command::Noop, 9, index_mismatch as fn(&RaftError) -> bool),
+        (Command::EnableFileFormat, 8, unprepared_file_storage),
+        (Command::EnableFileFormat, 9, unprepared_file_storage),
+    ] {
         let store = RedbStore::open_temporary().unwrap();
         let mut source = FullStateMachine::new(&store).unwrap();
         source.apply(8, &command).unwrap();
@@ -444,16 +461,17 @@ async fn witness_checks_full_snapshot_index_before_live_step_and_recovery() {
             data: source.snapshot().unwrap().into(),
             ..Default::default()
         };
-        image.mut_metadata().index = 9;
+        image.mut_metadata().index = raft_index;
         image.mut_metadata().term = 3;
         image.mut_metadata().set_conf_state(ConfState {
             voters: vec![1, 2],
             ..Default::default()
         });
-        check(WitnessStateMachineInMemory::new, &image).await;
+        check(WitnessStateMachineInMemory::new, &image, expected).await;
         check(
             || WitnessStateMachine::new(&RedbStore::open_temporary().unwrap()).unwrap(),
             &image,
+            expected,
         )
         .await;
     }
