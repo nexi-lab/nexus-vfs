@@ -1,5 +1,5 @@
-//! Verify ordinary file and mailbox acknowledgements across loss of a founder
-//! and a cold restart of both surviving voters with their original disks.
+//! Exercise ordinary file writes, mailbox appends and receiver leases across founder
+//! loss. The two surviving voters reopen their original disks and serve the public VFS.
 
 mod common;
 #[path = "three_voter_survives_founder_loss/regular_files.rs"]
@@ -188,10 +188,11 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
     let zone_registered = format!("Zone '{ZONE}' registered");
 
     // ── 1. Boot founder, then two DiscoverZones joiners (each a VOTER). ──
-    let mut founder = Daemon::spawn(
-        &["--bind-addr", &fbind],
-        &founder_env(&fdata, &fid, &fadv, &mounts),
-    );
+    let baseline = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY")
+        .unwrap_or_else(|_| common::bin().to_owned());
+    let founder_args = ["--bind-addr", fbind.as_str()];
+    let founder_settings = founder_env(&fdata, &fid, &fadv, &mounts);
+    let mut founder = Daemon::spawn_binary(&baseline, &founder_args, &founder_settings);
     founder
         .wait_tcp(fport, BUDGET)
         .await
@@ -274,10 +275,24 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
     await_replicated(&mut j1c, &mailbox, "", BUDGET).await;
     await_replicated(&mut j2c, &mailbox, "", BUDGET).await;
 
+    let seat = format!("{MOUNT}/probe-ai/receiver.lock");
+    let ttl_ms = 600_000;
+    let holder = fc
+        .try_lock(&seat, "", ttl_ms)
+        .await
+        .expect("acquire receiver seat")
+        .expect("unoccupied seat");
+
     // ── 3. KILL the founder (the initial leader). 2 of 3 voters remain. ──
     drop(founder);
 
     assert_eq!(await_voting_majority(all, &pair).await, membership);
+    let renewal = j1c.try_lock(&seat, &holder, ttl_ms).await.unwrap();
+    assert_eq!(
+        renewal.as_ref(),
+        Some(&holder),
+        "survivors renew the original grant"
+    );
     let envelope = br#"{"from":"probe-ai","to":"probe-ai","body":"post-founder-loss"}"#;
     j1c.create_stream(&mailbox, "")
         .await
@@ -318,4 +333,54 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
     let next = b"after cold restart";
     assert_eq!(j2c.stream_write(&mailbox, next, "").await.unwrap(), 1);
     await_entry(&mut j1c, &mailbox, 1, next).await;
+    let renewal = j2c.try_lock(&seat, &holder, ttl_ms).await.unwrap();
+    assert_eq!(
+        renewal.as_ref(),
+        Some(&holder),
+        "cold majority restores the same grant"
+    );
+    // Both surviving voters stay up while the original founder catches up on
+    // each binary. Drive the original grant through the reopened mount.
+    let mut confirmed = vec![envelope.as_slice(), next.as_slice()];
+    for (binary, message, release_after_renewal) in [
+        (common::bin(), b"after founder upgrade".as_slice(), false),
+        (
+            baseline.as_str(),
+            b"after founder rollback".as_slice(),
+            true,
+        ),
+    ] {
+        let mut founder = Daemon::spawn_binary(binary, &founder_args, &founder_settings);
+        founder
+            .wait_for_log("VFS data plane ready", BUDGET)
+            .await
+            .expect("reopened founder installs its shared mount");
+        assert_eq!(await_voting_majority(all, &all).await, membership);
+        let mut client = Vfs::dial_ready(fport, BUDGET).await;
+        let renew = client.try_lock(&seat, &holder, ttl_ms).await.unwrap();
+        assert_eq!(renew.as_ref(), Some(&holder), "reopened founder renews");
+        for (offset, body) in confirmed.iter().enumerate() {
+            await_entry(&mut client, &mailbox, offset as u64, body).await;
+        }
+        let offset = confirmed.len() as u64;
+        assert_eq!(
+            client.stream_write(&mailbox, message, "").await.unwrap(),
+            offset
+        );
+        for peer in [&mut j1c, &mut j2c] {
+            await_entry(peer, &mailbox, offset, message).await;
+        }
+        confirmed.push(message);
+        if release_after_renewal {
+            assert!(client.unlock(&seat, &holder).await.unwrap());
+        }
+    }
+    assert_eq!(await_voting_majority(all, &pair).await, membership);
+    let replacement = j1c
+        .try_lock(&seat, "", ttl_ms)
+        .await
+        .unwrap()
+        .expect("released seat admits a new owner");
+    assert_ne!(replacement, holder);
+    assert!(j2c.unlock(&seat, &replacement).await.unwrap());
 }
