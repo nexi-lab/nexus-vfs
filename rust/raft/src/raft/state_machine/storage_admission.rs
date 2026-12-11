@@ -502,7 +502,7 @@ impl FullStateMachine {
                 "parent namespace identity and reader requirement disagree",
             ));
         }
-        self.validate_mount_storage(mount_active)?;
+        self.validate_mount_storage(mount_active, domains.selected_members)?;
         validate_owned_namespaces(
             policy,
             active && readers.replica_control,
@@ -574,7 +574,7 @@ impl FullStateMachine {
                 "snapshot changes the committed mount parent identity or receipt format",
             ));
         }
-        self.validate_mount_snapshot(snapshot, domains.target)?;
+        self.validate_mount_snapshot(snapshot, domains.target, domains.selected_members)?;
         let incoming = snapshot_activation(snapshot)?;
         if self
             .read_replica_control_activation()?

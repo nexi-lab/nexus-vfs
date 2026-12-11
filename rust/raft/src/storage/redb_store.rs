@@ -138,6 +138,14 @@ impl RedbStore {
         Self::open_with(path, |path, builder| builder.open(path))
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn from_locked_backend(
+        path: &Path,
+        backend: redb::backends::FileBackend,
+    ) -> Result<Self> {
+        Self::open_with(path, |_, builder| builder.create_with_backend(backend))
+    }
+
     fn open_with(
         path: &Path,
         open: impl FnOnce(&Path, &redb::Builder) -> std::result::Result<Database, redb::DatabaseError>,

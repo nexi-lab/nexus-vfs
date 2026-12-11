@@ -30,6 +30,7 @@ pub struct StorageReaders {
     pub mount_declarations: bool,
     pub mount_withdrawals: bool,
     pub private_mounts: bool,
+    pub original_mount_target: bool,
 }
 
 impl StorageReaders {
@@ -43,6 +44,7 @@ impl StorageReaders {
             MemberReader::MountDeclarations => self.mount_declarations,
             MemberReader::MountWithdrawals => self.mount_withdrawals,
             MemberReader::PrivateMounts => self.private_mounts,
+            MemberReader::OriginalMountTarget => self.original_mount_target,
         }
     }
 
@@ -57,6 +59,7 @@ impl StorageReaders {
             mount_declarations: super::MemberReader::MountDeclarations.included(mask),
             mount_withdrawals: super::MemberReader::MountWithdrawals.included(mask),
             private_mounts: super::MemberReader::PrivateMounts.included(mask),
+            original_mount_target: super::MemberReader::OriginalMountTarget.included(mask),
         }
     }
 }
@@ -122,6 +125,17 @@ impl MembershipPolicy {
                         "private mounts require prepared target storage".into(),
                     ));
                 }
+                if matches!(
+                    operation,
+                    super::mount_references::Operation::EnrollOriginal { .. }
+                ) && (self != Self::Managed
+                    || !readers.original_mount_target
+                    || !readers.mount_references)
+                {
+                    return Err(RaftError::Config(
+                        "original mount enrollment requires prepared target storage".into(),
+                    ));
+                }
                 return if self == Self::FixedLocal || readers.mount_references {
                     Ok(())
                 } else {
@@ -181,7 +195,8 @@ impl MembershipPolicy {
             ));
         }
         if (super::MemberReader::MountReferences.included(prepared)
-            || super::MemberReader::PrivateMounts.included(prepared))
+            || super::MemberReader::PrivateMounts.included(prepared)
+            || super::MemberReader::OriginalMountTarget.included(prepared))
             && (config.is_witness || self != Self::Managed)
         {
             return Err(RaftError::Config(

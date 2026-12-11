@@ -27,10 +27,11 @@ pub enum MemberReader {
     MountDeclarations = 32,
     MountWithdrawals = 64,
     PrivateMounts = 256,
+    OriginalMountTarget = 512,
 }
 
 impl MemberReader {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Files,
         Self::MountReferences,
         Self::ParentMounts,
@@ -38,6 +39,7 @@ impl MemberReader {
         Self::MountDeclarations,
         Self::MountWithdrawals,
         Self::PrivateMounts,
+        Self::OriginalMountTarget,
     ];
 
     pub(crate) fn in_mask(mask: u16) -> impl Iterator<Item = Self> {
@@ -57,7 +59,10 @@ impl Command {
         match self {
             Self::RequireMemberReader(_)
             | Self::EnableFileFormat
-            | Self::MountReference(super::mount_references::Operation::Found { .. }) => true,
+            | Self::MountReference(
+                super::mount_references::Operation::Found { .. }
+                | super::mount_references::Operation::EnrollOriginal { .. },
+            ) => true,
             Self::ParentMount(op) => op.activates_reader(),
             _ => false,
         }

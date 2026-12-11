@@ -12,6 +12,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// Founding a managed target qualifies all its members. After founding, the
     /// existing voters decide grants and retirement with the ordinary Raft quorum.
     pub async fn commit_mount_reference(&self, operation: Operation) -> Result<Receipt> {
+        if matches!(operation, Operation::EnrollOriginal { .. }) {
+            return Err(RaftError::UnsupportedOperation(
+                "original enrollment requires the verified target stores",
+            ));
+        }
         if matches!(operation, Operation::PrivateTransfer { .. }) {
             return Err(RaftError::UnsupportedOperation(
                 "private transfer requires confirmation from its owner",
@@ -109,6 +114,25 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
 
 #[cfg(all(feature = "grpc", has_protos))]
 impl ZoneConsensus<crate::raft::FullStateMachine> {
+    pub(in crate::raft) async fn enroll_original_target(
+        &self,
+        target: [u8; 16],
+        backup: [u8; 32],
+    ) -> Result<Receipt> {
+        let op = Operation::EnrollOriginal { target, backup };
+        if let Some(receipt) = self.read_mount_reference_receipt(op).await? {
+            return Ok(receipt);
+        }
+        let original = self
+            .prepare_full_member_readers(MemberReader::OriginalMountTarget)
+            .await?;
+        let membership = self
+            .prepare_full_member_readers(MemberReader::MountReferences)
+            .await?;
+        membership.confirm(&original)?;
+        self.submit_mount_reference(op, Some(membership)).await
+    }
+
     pub(crate) fn mount_reference_reader_prepared(&self) -> bool {
         MemberReader::MountReferences.included(
             self.member_reader_mask

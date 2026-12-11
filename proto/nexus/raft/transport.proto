@@ -333,6 +333,7 @@ enum StorageReader {
   STORAGE_READER_MOUNT_WITHDRAWALS = 6;
   STORAGE_READER_FILE_BODIES_V7 = 7;
   STORAGE_READER_PRIVATE_MOUNTS = 8;
+  STORAGE_READER_ORIGINAL_MOUNT_TARGET = 9;
 }
 // Identifies one committed parent queue head. Only a grant or release can be selected.
 message QueuedMountTransfer {

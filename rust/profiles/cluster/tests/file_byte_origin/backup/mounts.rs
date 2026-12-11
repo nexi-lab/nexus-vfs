@@ -183,10 +183,87 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
             .unwrap()
             > target["local_commit_index"].as_u64().unwrap()
     );
+    let retained = temp.path().join("enrollment");
+    common::copy_stopped_data(&original, &retained);
+    enroll_released_target(&retained.join("data"), &mixed, &current["target"]).await;
+
     let closed = nexus_raft::raft::ZonePersistence::open(&mixed, "library").unwrap();
     closed.write_tombstone().unwrap();
     let mut marked = evidence.clone();
     marked["parent"] = image(&mixed, "root");
     marked["target"] = image(&mixed, "library");
     reject(&mixed, &marked, "marked for removal");
+}
+
+async fn enroll_released_target(data: &Path, namesake: &Path, manifest: &Value) {
+    use nexus_raft::raft::{
+        mount_references::{Decision, Operation, OriginalTargetBackup},
+        ZoneRaftRegistry,
+    };
+    let digest = |name: &str| {
+        hex::decode(manifest[name].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    };
+    let backup = OriginalTargetBackup {
+        raft_sha256: digest("raft_sha256"),
+        state_sha256: digest("state_sha256"),
+    };
+    let id = nexus_raft::distributed_coordinator::read_node_id(data)
+        .unwrap()
+        .unwrap();
+    let rt = tokio::runtime::Handle::current();
+    let wrong = ZoneRaftRegistry::new(namesake.into(), id);
+    let rejected = wrong.open_verified_mount_target("library", backup, &rt);
+    assert!(rejected
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("differs from its backup SHA-256"));
+    wrong.shutdown().released().await;
+    let registry = ZoneRaftRegistry::new(data.into(), id);
+    let verified = registry
+        .open_verified_mount_target("library", backup, &rt)
+        .unwrap();
+    let node = registry.get_node("library").unwrap();
+    let electing = node.clone();
+    assert!(tokio::task::spawn_blocking(
+        move || electing.wait_for_leader(std::time::Duration::from_secs(15))
+    )
+    .await
+    .unwrap());
+    let target = uuid::Uuid::now_v7();
+    let enrolled = verified.enroll(target).await.unwrap();
+    assert_eq!(enrolled.decision, Decision::Accepted);
+    assert_eq!(
+        enrolled.operation,
+        Operation::EnrollOriginal {
+            target: *target.as_bytes(),
+            backup: backup.commitment("library")
+        }
+    );
+    assert_eq!(
+        node.read_mount_reference_receipt(enrolled.operation)
+            .await
+            .unwrap(),
+        Some(enrolled)
+    );
+    assert!(node
+        .read_linearizable(|sm| sm.get_metadata("/events"))
+        .await
+        .unwrap()
+        .unwrap()
+        .is_some());
+    let retired = node
+        .commit_mount_reference(Operation::Retire {
+            target: *target.as_bytes(),
+            operation: [17; 16],
+        })
+        .await
+        .unwrap();
+    assert_eq!(retired.decision, Decision::OriginalReferencesUnresolved);
+    drop(verified);
+    drop(node);
+    registry.shutdown().released().await;
 }
