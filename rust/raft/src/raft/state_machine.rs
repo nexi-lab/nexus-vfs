@@ -1751,6 +1751,11 @@ impl FullStateMachine {
         has_metadata_children_in(&txn, self.metadata.name(), path)
     }
 
+    #[cfg(all(test, feature = "grpc", has_protos))]
+    pub(crate) fn metadata_tree_for_test(&self) -> RedbTree {
+        self.metadata.clone()
+    }
+
     /// List all metadata with prefix.
     pub fn list_metadata(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let txn = self
@@ -1790,7 +1795,11 @@ impl FullStateMachine {
     /// or have an empty target_zone_id.
     #[cfg(feature = "grpc")]
     pub fn iter_dt_mount_entries(&self) -> Result<Vec<(String, MountDecl)>> {
-        Ok(self.mount_declarations()?.into_iter().collect())
+        Ok(self
+            .mount_declarations()?
+            .into_iter()
+            .map(|(path, row)| (path, row.into_target()))
+            .collect())
     }
 
     /// Get a stream entry by key (R19.1b').
@@ -3504,7 +3513,7 @@ mod tests {
             MountUpdate::Image(rows) => declarations.replace(rows),
             MountUpdate::Row { path, target } if declarations.update(path, target.as_ref()) => {
                 let key = path.to_owned();
-                let event = match target {
+                let event = match target.map(|row| row.into_target()) {
                     Some(decl) => MountApplyEvent::Set {
                         key,
                         target_zone_id: decl.zone,

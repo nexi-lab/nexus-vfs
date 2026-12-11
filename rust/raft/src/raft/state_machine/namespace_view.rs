@@ -66,6 +66,28 @@ impl NamespaceView {
         Ok(())
     }
 
+    pub(crate) fn routed_slot(
+        &self,
+        zone: &str,
+        path: &str,
+        target: &str,
+        subtree: &str,
+    ) -> Result<Option<super::mount_parent::SelectedMount>> {
+        let changed = || RaftError::InvalidState(format!("mount '{zone}:{path}' changed"));
+        let bytes = self
+            .metadata
+            .get(path.as_bytes())
+            .map_err(failed)?
+            .ok_or_else(changed)?;
+        let current = super::mount_projection::decode(bytes.value())
+            .map_err(failed)?
+            .ok_or_else(changed)?;
+        if current.zone != target || current.subtree() != subtree {
+            return Err(changed());
+        }
+        self.published_slot(zone, path, target, bytes.value())
+    }
+
     pub(crate) fn needs_copy(&self, path: &str, bytes: &[u8]) -> Result<bool> {
         let Some(current) = self.metadata.get(path.as_bytes()).map_err(failed)? else {
             return Ok(true);

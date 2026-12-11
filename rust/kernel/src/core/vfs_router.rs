@@ -23,7 +23,10 @@ mod projection;
 mod scopes;
 use crate::core::metadata_sync::MountObserver;
 pub use crate::core::metadata_sync::MountObserverRef;
-pub use namespace::{MountDeclarations, MountNamespace, MountedStorage, ZoneImage};
+pub use namespace::{
+    AppliedMount, MountDeclarations, MountNamespace, MountSource, MountedStorage, ZoneImage,
+    ZoneLookup,
+};
 pub use projection::MountProjection;
 pub(crate) use scopes::MountScan;
 
@@ -998,37 +1001,23 @@ impl VFSRouter {
         let Some(ns) = self.mount_namespace.get() else {
             return Ok(self.host_route(path, zone_id));
         };
-        if zone_id != contracts::ROOT_ZONE_ID {
-            let local = self.host_route(path, zone_id);
-            if let Some(route) = &local {
-                if route.zone_id == zone_id && route.target_zone_id.is_none() {
-                    return Ok(local);
-                }
+        let root = contracts::ROOT_ZONE_ID;
+        if zone_id != root {
+            if let Some(local) = self.route_matching(path, zone_id, true) {
+                return Ok(Some(local));
             }
-            // A zone-scoped caller can use a globally projected spelling of
-            // its native mount. Other spellings retain the zone's own lookup.
-            return match ns.resolve(path, allow_open) {
-                Ok(namespace::Resolution::Driver(site)) if site.zone == zone_id => {
-                    site.route(self, ns, path).map(Some)
-                }
-                Ok(namespace::Resolution::Federation {
-                    surface,
-                    target,
-                    export: Some(disk),
-                }) if target.zone == zone_id => disk.route(ns, &surface, target).map(Some),
-                _ => Ok(local),
-            };
         }
         match ns.resolve(path, allow_open)? {
             namespace::Resolution::Driver(site) => site.route(self, ns, path).map(Some),
-            namespace::Resolution::Local => Ok(self.route_matching(path, zone_id, true)),
+            namespace::Resolution::Local => Ok(self.route_matching(path, root, true)),
             namespace::Resolution::Federation {
                 surface,
                 target,
+                image,
                 export,
             } => {
-                let local = self.route_matching(path, zone_id, true);
-                let mount_point = canonicalize_mount_path(&surface, zone_id);
+                let local = self.route_matching(path, root, true);
+                let mount_point = canonicalize_mount_path(&surface, root);
                 if local
                     .as_ref()
                     .is_some_and(|route| route.mount_point.len() > mount_point.len())
@@ -1036,9 +1025,9 @@ impl VFSRouter {
                     return Ok(local);
                 }
                 if let Some(disk) = export {
-                    return disk.route(ns, &surface, target).map(Some);
+                    return disk.route(&image, &surface, target).map(Some);
                 }
-                let storage = (ns.open_storage)(&target.zone, &surface, &target.subtree)?;
+                let storage = image.storage(&surface, &target.subtree)?;
                 let backend_path = zone_relative_path(path, &surface, Some(&target.subtree));
                 let backend = self
                     .get("/", contracts::ROOT_ZONE_ID)

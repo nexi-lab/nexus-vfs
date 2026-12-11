@@ -1,5 +1,6 @@
 //! The same configured learner and Node certificate return from both sides of an upgrade.
 use super::*;
+use common::copy_stopped_data;
 use nexus_raft::{raft::ReplicaPreparationError, transport::call_join_zone_rpc};
 
 #[test]
