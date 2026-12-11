@@ -2,6 +2,17 @@
 use super::*;
 use nexus_raft::transport::proto::nexus::{core::FileMetadata, raft::raft_query_response};
 
+async fn committed_metadata(group: &mut RaftApiClient, zone: &str, path: &str) -> FileMetadata {
+    let reply = group.get_metadata(path, zone, true).await.unwrap();
+    assert!(reply.success, "read {zone}:{path}: {reply:?}");
+    let Some(raft_query_response::Result::GetMetadataResult(row)) = reply.result.unwrap().result
+    else {
+        panic!("missing metadata reply for {zone}:{path}");
+    };
+    row.metadata
+        .unwrap_or_else(|| panic!("missing {zone}:{path}"))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
 async fn unmounted_flat_zones_serve_acknowledged_writes_after_rollback() {
@@ -57,14 +68,7 @@ async fn unmounted_flat_zones_serve_acknowledged_writes_after_rollback() {
             .expect("the reopened group elects its sole voter");
 
             if let Some((_, expected)) = prior {
-                let reply = group.get_metadata("/marker", zone, true).await.unwrap();
-                assert!(reply.success, "{stage}: read {zone}: {reply:?}");
-                let Some(raft_query_response::Result::GetMetadataResult(row)) =
-                    reply.result.unwrap().result
-                else {
-                    panic!("{stage}: missing metadata reply for {zone}");
-                };
-                let row = row.metadata.expect("the previously acknowledged marker");
+                let row = committed_metadata(&mut group, zone, "/marker").await;
                 assert_eq!(
                     (row.zone_id.as_str(), row.content_id.as_str()),
                     (zone, *expected)
@@ -100,27 +104,45 @@ async fn a_new_mount_preserves_an_existing_flat_alias_to_the_same_file() {
     const NEW: &str = "/gateway/new/ledger";
     let original = b"file written by the released daemon";
     let updated = b"new version written through the second alias";
-    {
+    let (saved_mounts, original_row) = {
         let mut daemon = Daemon::spawn_binary(&released, &args, &env);
         daemon
             .wait_for_log("ZoneRuntimeService live", BUDGET)
             .await
             .unwrap();
         let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
+        let mut saved_mounts = Vec::new();
         for (id, path) in [("parent-zone", "/gateway"), ("target-zone", "/original")] {
             operator
                 .zone_create(id, &format!("create-{id}"), "")
                 .await
                 .unwrap();
-            operator
+            let receipt = operator
                 .zone_mount("root", path, id, &format!("mount-{id}"), "")
                 .await
                 .unwrap();
+            assert_eq!(receipt.outcome, "MOUNTED");
+            assert!(!receipt.replayed);
+            saved_mounts.push((id, path, receipt));
         }
+        let mut root =
+            RaftApiClient::connect(&format!("http://{address}"), ClientConfig::default())
+                .await
+                .unwrap()
+                .with_zone_id("root".into());
+        let mut original_row = committed_metadata(&mut root, "root", "/original").await;
+        original_row.created_at = "2020-04-11T01:02:03Z".into();
+        let put = root.put_metadata(original_row.clone()).await.unwrap();
+        assert!(put.success, "{put:?}");
+        assert_eq!(
+            committed_metadata(&mut root, "root", "/original").await,
+            original_row
+        );
         let mut fs = common::Vfs::dial_ready(port, BUDGET).await;
         fs.write_file(OLD, original, "").await.unwrap();
         assert_eq!(fs.read_file(OLD, "").await.unwrap(), original);
-    }
+        (saved_mounts, original_row)
+    };
     let mut first_grant = None;
     for reopened in [false, true] {
         let mut daemon = Daemon::spawn_binary(common::bin(), &args, &env);
@@ -156,6 +178,24 @@ async fn a_new_mount_preserves_an_existing_flat_alias_to_the_same_file() {
                 .await
                 .expect("the original flat alias must still serve the acknowledged file"),
             updated
+        );
+        for (id, path, saved) in &saved_mounts {
+            let mut replay = operator
+                .zone_mount("root", path, id, &saved.operation_id, "")
+                .await
+                .unwrap();
+            assert!(replay.replayed);
+            replay.replayed = false;
+            assert_eq!(&replay, saved);
+        }
+        let mut root =
+            RaftApiClient::connect(&format!("http://{address}"), ClientConfig::default())
+                .await
+                .unwrap()
+                .with_zone_id("root".into());
+        assert_eq!(
+            committed_metadata(&mut root, "root", "/original").await,
+            original_row
         );
     }
 }
