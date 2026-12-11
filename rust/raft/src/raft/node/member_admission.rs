@@ -101,18 +101,22 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
-    pub(crate) async fn confirm_joined_readers(
+    pub(crate) async fn confirm_rejoin(
         &self,
         member: u64,
         address: &[u8],
         as_learner: bool,
-    ) -> Result<()> {
+    ) -> Result<super::MemberAddressView> {
         let observed = self.confirmed_preparation_view().await?;
         self.prepare_joining_readers(&observed, member, address, as_learner)
             .await?;
+        // Return the applied roles and addresses sampled inside the confirmed
+        // configuration. A change during the remote preparation invalidates the read.
+        let members = self.applied_member_addresses().await?;
         self.storage_activation_view()
             .await?
-            .confirm_rejoin(&observed, member, as_learner)
+            .confirm_rejoin(&observed, member, as_learner)?;
+        Ok(members)
     }
 }
 
