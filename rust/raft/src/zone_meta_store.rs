@@ -518,11 +518,11 @@ impl ZoneMetaStore {
 /// `/`" written four times is four chances to write something else. An empty
 /// value is what a record or a peer predating subtrees sends, and what every
 /// non-DT_MOUNT entry carries.
-pub(crate) fn subtree_or_whole_zone(raw: &str) -> String {
+pub(crate) fn subtree_or_whole_zone(raw: &str) -> &str {
     if raw.is_empty() {
-        VFS_ROOT.to_string()
+        VFS_ROOT
     } else {
-        raw.to_string()
+        raw
     }
 }
 
