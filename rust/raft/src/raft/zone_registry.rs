@@ -18,7 +18,9 @@
 
 use super::zone_persistence::ColdRead;
 use crate::raft::zone_persistence::DeletionRecord;
-use crate::raft::{FullStateMachine, RaftConfig, RaftStorage, ReplicationLog, ZoneConsensus, ZonePersistence};
+use crate::raft::{
+    FullStateMachine, RaftConfig, RaftStorage, ReplicationLog, ZoneConsensus, ZonePersistence,
+};
 use crate::transport::{
     NodeAddress, SharedPeerMap, TlsConfig, TransportError, ZoneTasks, ZonesStopped,
 };
