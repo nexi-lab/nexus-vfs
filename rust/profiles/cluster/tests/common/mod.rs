@@ -41,22 +41,6 @@ pub fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_nexusd-cluster")
 }
 
-/// Copy a complete stopped fixture into an independent directory.
-pub fn copy_stopped_data(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        let kind = entry.file_type().unwrap();
-        if kind.is_dir() {
-            copy_stopped_data(&entry.path(), &target);
-        } else {
-            assert!(kind.is_file());
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
 /// Record the operator's voting role before a joiner opens its empty Raft disk.
 pub fn declare_voter(identity_dir: &std::path::Path, zone: &str) {
     use nexus_raft::identity::{load, persist_zone_intent, IdentityZoneRole};
