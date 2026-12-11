@@ -715,7 +715,21 @@ fn original_voter_can_finish_enrollment_after_a_raft_leadership_transfer() {
         .unwrap();
     let node = local.registry().get_node(ZONE).unwrap();
     assert!(local.registry().wait_for_zone_leader(ZONE, TIMEOUT));
-    assert_ne!(node.leader_id(), Some(recovered.id));
+    // Restart can elect the recovered voter. Establish a remote leader for this trial.
+    let founder_node = manager.registry().get_node(ZONE).unwrap();
+    rt.block_on(async {
+        let mut transfer = Message::default();
+        transfer.set_msg_type(MessageType::MsgTransferLeader);
+        transfer.from = founder_node.id();
+        founder_node.step(transfer).await.unwrap();
+        tokio::time::timeout(TIMEOUT, async {
+            while !founder_node.is_leader() || node.leader_id() != Some(founder.id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the restored voter observes the remote leader");
+    });
     let enrollment = Operation::EnrollOriginal {
         target: TARGET,
         backup: backup.commitment(ZONE),
