@@ -341,12 +341,19 @@ pub use lib::transport_primitives::{
 #[cfg(feature = "grpc")]
 pub type Result<T> = lib::transport_primitives::Result<T>;
 
+#[cfg(feature = "grpc")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplicaOpen {
+    Existing,
+    CreateIfVacant,
+}
+
 /// Open the consensus history before the state machine on both full replicas and
-/// witnesses. A surviving state machine can only be resumed with its original history.
+/// witnesses. An allocated replica must resume its original consensus history.
 #[cfg(feature = "grpc")]
 pub(crate) fn open_zone_stores(
-    raft_dir: std::path::PathBuf,
-    sm_path: std::path::PathBuf,
+    zone_dir: &std::path::Path,
+    mode: ReplicaOpen,
 ) -> Result<(crate::raft::RaftStorage, crate::storage::RedbStore)> {
     use crate::{raft::RaftStorage, storage::RedbStore};
     let open_error = |path: &std::path::Path, error: crate::storage::StorageError| {
@@ -356,11 +363,18 @@ pub(crate) fn open_zone_stores(
             TransportError::Connection(format!("cannot open {}: {error}", path.display()))
         }
     };
-    let history = RaftStorage::database_path(&raft_dir);
-    let existing_machine = sm_path.try_exists().map_err(|error| {
-        TransportError::Connection(format!("cannot inspect {}: {error}", sm_path.display()))
-    })?;
-    let db = if existing_machine {
+    let history = RaftStorage::database_path(&zone_dir.join("raft"));
+    let sm_path = zone_dir.join("sm");
+    let inspect_error = |error| {
+        TransportError::Connection(format!(
+            "cannot inspect replica {}: {error}",
+            zone_dir.display()
+        ))
+    };
+    let existing = mode == ReplicaOpen::Existing
+        || crate::raft::ZonePersistence::has_replica_record(zone_dir).map_err(inspect_error)?
+        || sm_path.try_exists().map_err(inspect_error)?;
+    let db = if existing {
         RedbStore::open_existing(&history)
     } else {
         RedbStore::open(&history)

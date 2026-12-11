@@ -2979,7 +2979,7 @@ impl WitnessZoneRegistry {
     ) -> Result<ZoneConsensus<WitnessStateMachine>> {
         let zone_path = self.base_path.join(zone_id);
         let (raft_storage, store) =
-            super::open_zone_stores(zone_path.join("raft"), zone_path.join("sm"))?;
+            super::open_zone_stores(&zone_path, super::ReplicaOpen::CreateIfVacant)?;
         let state_machine = WitnessStateMachine::new(&store).map_err(|e| {
             TransportError::Connection(format!("Failed to create witness state machine: {}", e))
         })?;
