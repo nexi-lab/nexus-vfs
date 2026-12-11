@@ -139,7 +139,7 @@ egress-gate = { workspace = true, optional = true }
 # injects the in-process provider without creating a kernel dependency cycle.
 managed-agent = { workspace = true, features = ["subprocess-host"] }
 rand = "0.10"
-uuid = { version = "1", features = ["v7"] }
+uuid = { version = "1", features = ["serde", "v7"] }
 
 tonic = { workspace = true }
 anyhow = "1"
