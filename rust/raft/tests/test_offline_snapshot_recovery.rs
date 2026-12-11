@@ -82,3 +82,43 @@ async fn a_returning_learner_restores_from_snapshot_on_its_original_disk() {
     stop(learner).await;
     stop(leader).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_surviving_state_machine_never_founds_a_new_raft_history() {
+    let founder = Node::new();
+    let running = found(&founder, vec![]).await;
+    write(&running, "/before-recovery").await;
+    let committed = consensus(&running).commit_index();
+    stop(running).await;
+
+    let history = founder.raft_dir();
+    let machine = history.parent().unwrap().join("sm");
+    let saved = tempfile::tempdir().unwrap();
+    let original = saved.path().join("original-raft");
+    std::fs::rename(&history, &original).unwrap();
+    let before = std::fs::read(&machine).unwrap();
+
+    let running = founder.start(vec![]).await;
+    let result = running.create_zone(zone_cluster::ZONE);
+    assert!(
+        result.is_err(),
+        "ZoneCreate must preserve the surviving replica"
+    );
+    stop(running).await;
+    assert!(
+        !history.exists(),
+        "recovery initialized a replacement consensus history"
+    );
+    assert!(
+        std::fs::read(&machine).unwrap() == before,
+        "recovery opened the surviving state machine for writing"
+    );
+
+    std::fs::rename(original, history).unwrap();
+    let restored = restart_member(&founder, vec![]).await;
+    await_leader(&restored, founder.id).await;
+    assert!(consensus(&restored).commit_index() >= committed);
+    assert!(has_key(&restored, "/before-recovery").await);
+    write(&restored, "/after-recovery").await;
+    stop(restored).await;
+}

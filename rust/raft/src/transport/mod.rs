@@ -341,22 +341,36 @@ pub use lib::transport_primitives::{
 #[cfg(feature = "grpc")]
 pub type Result<T> = lib::transport_primitives::Result<T>;
 
-/// Open a zone's state-machine store, in the transport layer's error vocabulary.
-///
-/// Every zone opening — data node and witness alike — goes through here, so "another
-/// process holds this data dir" keeps its own error variant instead of collapsing into
-/// a generic connection failure at one call site and not the other. The conversion
-/// lives with the vocabulary it produces: storage classifies
-/// ([`crate::storage::StorageError::is_data_dir_locked`]), transport names.
+/// Open the consensus history before the state machine on both full replicas and
+/// witnesses. A surviving state machine can only be resumed with its original history.
 #[cfg(feature = "grpc")]
-pub(crate) fn open_zone_store(sm_path: std::path::PathBuf) -> Result<crate::storage::RedbStore> {
-    crate::storage::RedbStore::open(&sm_path).map_err(|e| {
-        if e.is_data_dir_locked() {
-            TransportError::DataDirLocked(sm_path.display().to_string())
+pub(crate) fn open_zone_stores(
+    raft_dir: std::path::PathBuf,
+    sm_path: std::path::PathBuf,
+) -> Result<(crate::raft::RaftStorage, crate::storage::RedbStore)> {
+    use crate::{raft::RaftStorage, storage::RedbStore};
+    let open_error = |path: &std::path::Path, error: crate::storage::StorageError| {
+        if error.is_data_dir_locked() {
+            TransportError::DataDirLocked(path.display().to_string())
         } else {
-            TransportError::Connection(format!("Failed to open store: {e}"))
+            TransportError::Connection(format!("cannot open {}: {error}", path.display()))
         }
-    })
+    };
+    let history = RaftStorage::database_path(&raft_dir);
+    let existing_machine = sm_path.try_exists().map_err(|error| {
+        TransportError::Connection(format!("cannot inspect {}: {error}", sm_path.display()))
+    })?;
+    let db = if existing_machine {
+        RedbStore::open_existing(&history)
+    } else {
+        RedbStore::open(&history)
+    }
+    .map_err(|error| open_error(&history, error))?;
+    let raft = RaftStorage::new(db).map_err(|error| {
+        TransportError::Connection(format!("cannot open Raft history: {error}"))
+    })?;
+    let machine = RedbStore::open(&sm_path).map_err(|error| open_error(&sm_path, error))?;
+    Ok((raft, machine))
 }
 
 /// A started zone: its route book and the tasks that run it.
