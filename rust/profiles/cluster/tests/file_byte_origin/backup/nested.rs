@@ -1,8 +1,8 @@
-use super::{common, inspect, json_output, sha256, BUDGET};
+use super::{common, inspect, json_output, publication_digest, sha256, submit_import, BUDGET};
 use serde_json::json;
 use std::{fs, path::Path};
 
-async fn open_released(
+async fn open_node(
     binary: &str,
     root: &Path,
     port: u16,
@@ -53,7 +53,7 @@ async fn both_zone_backups_preserve_their_version_of_one_nested_filename() {
     let mut target_body = parent_body.clone();
     target_body[65_536] ^= 1;
     {
-        let (_daemon, mut operator, mut files) = open_released(&prior, &original, port).await;
+        let (_daemon, mut operator, mut files) = open_node(&prior, &original, port).await;
         for zone in ["catalog", "library"] {
             let receipt = operator
                 .zone_create(zone, &format!("create-{zone}"), "")
@@ -79,7 +79,7 @@ async fn both_zone_backups_preserve_their_version_of_one_nested_filename() {
         assert!(files.read_file(first_path, "").await.unwrap() == parent_body);
     }
     {
-        let (_daemon, _operator, mut files) = open_released(&prior, &original, port).await;
+        let (_daemon, _operator, mut files) = open_node(&prior, &original, port).await;
         files
             .write_file(second_path, &target_body, "")
             .await
@@ -90,7 +90,7 @@ async fn both_zone_backups_preserve_their_version_of_one_nested_filename() {
     let copy = temp.path().join("copy");
     common::copy_stopped_data(&original, &copy);
     {
-        let (_daemon, mut operator, mut files) = open_released(&prior, &copy, port).await;
+        let (_daemon, mut operator, mut files) = open_node(&prior, &copy, port).await;
         let receipt = operator
             .zone_unmount("catalog", "/east", "recover-parent", "")
             .await
@@ -142,5 +142,32 @@ async fn both_zone_backups_preserve_their_version_of_one_nested_filename() {
         let refusal = verify(other);
         assert!(!refusal.status.success() && refusal.stdout.is_empty());
         assert!(String::from_utf8_lossy(&refusal.stderr).contains("SHA-256"));
+
+        let destination = copy.join("data");
+        let recovered = fs::read(temp.path().join(name)).unwrap();
+        let digest = publication_digest(&receipt);
+        tokio::task::spawn_blocking(move || {
+            submit_import(&destination, zone, &[(key, &recovered, digest, true)]);
+        })
+        .await
+        .unwrap();
+    }
+    fs::rename(copy.join("disk"), copy.join("external-backup")).unwrap();
+    let updated_parent = b"new edition in the recovered parent";
+    for first in [true, false] {
+        let (_daemon, _operator, mut files) = open_node(common::bin(), &copy, port).await;
+        let expected_parent = if first {
+            parent_body.as_slice()
+        } else {
+            updated_parent
+        };
+        assert!(files.read_file(first_path, "").await.unwrap() == expected_parent);
+        if first {
+            files
+                .write_file(first_path, updated_parent, "")
+                .await
+                .unwrap();
+        }
+        assert!(files.read_file(second_path, "").await.unwrap() == target_body);
     }
 }

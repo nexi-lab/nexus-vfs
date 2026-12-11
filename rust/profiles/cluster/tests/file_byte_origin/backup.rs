@@ -63,13 +63,7 @@ fn publication_digest(report: &Value) -> [u8; 32] {
         .unwrap()
 }
 
-fn submit_original(
-    data: &Path,
-    old_digest: [u8; 32],
-    digest: [u8; 32],
-    stale: &[u8],
-    confirmed: &[u8],
-) {
+fn submit_import(data: &Path, zone_id: &str, attempts: &[(&str, &[u8], [u8; 32], bool)]) {
     let node_id = nexus_raft::distributed_coordinator::read_node_id(data)
         .unwrap()
         .unwrap();
@@ -92,7 +86,7 @@ fn submit_original(
         None,
     )
     .unwrap();
-    let zone = manager.get_zone("library").unwrap();
+    let zone = manager.get_zone(zone_id).unwrap();
     assert!(zone.wait_for_leader(BUDGET));
     let group = zone.consensus_node();
     manager.runtime_handle().block_on(async {
@@ -100,12 +94,7 @@ fn submit_original(
             group.enable_file_format().await.unwrap(),
             CommandResult::Success
         ));
-        for (key, body, receipt, expect_ready) in [
-            ("/empty", &[][..], digest, false),
-            ("/files/ledger", stale, old_digest, false),
-            ("/files/ledger", stale, digest, false),
-            ("/files/ledger", confirmed, digest, true),
-        ] {
+        for &(key, body, receipt, expect_ready) in attempts {
             let attributes = group
                 .read_linearizable(|sm| sm.get_metadata(key))
                 .await
@@ -343,7 +332,16 @@ async fn trusted_backup_selects_only_the_original_file_versions() {
     let stale = prior_body.clone();
     let checked = body.clone();
     tokio::task::spawn_blocking(move || {
-        submit_original(&path, old_digest, manifest, &stale, &checked)
+        submit_import(
+            &path,
+            "library",
+            &[
+                ("/empty", &[], manifest, false),
+                ("/files/ledger", &stale, old_digest, false),
+                ("/files/ledger", &stale, manifest, false),
+                ("/files/ledger", &checked, manifest, true),
+            ],
+        )
     })
     .await
     .unwrap();
