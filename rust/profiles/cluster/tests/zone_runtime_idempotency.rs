@@ -226,10 +226,41 @@ async fn a_join_retried_after_its_leader_appears_joins_exactly_once() {
         .expect("the joiner serves its typed surface without its seed");
     let mut j_rt = ZoneRuntime::dial_ready(jport, BUDGET).await;
 
-    let refused = j_rt
-        .zone_join(ZONE, false, JOIN_OP, "")
+    let mut joining_client = ZoneRuntime::dial_ready(jport, BUDGET).await;
+    let join =
+        tokio::spawn(async move { joining_client.zone_join(ZONE, false, JOIN_OP, "").await });
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let status = j_rt
+                .zone_status(ZONE, "")
+                .await
+                .expect("joining replica status");
+            if status.cluster.is_some_and(|facts| {
+                facts.has_store && facts.commit_index == 0 && facts.voter_count == 0
+            }) {
+                break;
+            }
+            assert!(
+                !join.is_finished(),
+                "join ended before an unadmitted replica was observed"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("join staged an unadmitted replica");
+    let create_id = "op-create-while-joining";
+    let create = j_rt
+        .zone_create(ZONE, create_id, "")
         .await
-        .expect_err("no leader is reachable");
+        .expect_err("an unadmitted replica has no group to confirm");
+    assert_eq!(create.code(), Code::Unavailable);
+    assert_eq!(
+        j_rt.get_zone_operation(create_id, "").await.unwrap().status,
+        "PENDING"
+    );
+
+    let refused = join.await.unwrap().expect_err("no leader is reachable");
     assert_eq!(refused.code(), Code::Unavailable, "{}", refused.message());
     let status = j_rt.zone_status(ZONE, "").await.expect("joiner status");
     assert_eq!(
@@ -260,6 +291,19 @@ async fn a_join_retried_after_its_leader_appears_joins_exactly_once() {
         .expect("the same operation id joins once its leader is reachable");
     assert_eq!(joined.outcome, "JOINED");
     assert!(!joined.replayed, "the retry drove the join: {joined:?}");
+    let created = j_rt
+        .zone_create(ZONE, create_id, "")
+        .await
+        .expect("same operation confirms the existing group after admission");
+    assert_eq!(created.outcome, "ALREADY_PRESENT");
+    let membership = created.cluster.unwrap();
+    assert!(membership.commit_index > 0 && membership.voter_count >= 1);
+    assert!(
+        j_rt.zone_create(ZONE, create_id, "")
+            .await
+            .unwrap()
+            .replayed
+    );
     let again = j_rt
         .zone_join(ZONE, false, JOIN_OP, "")
         .await
