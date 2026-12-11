@@ -19,7 +19,7 @@
 use crate::raft::zone_persistence::DeletionRecord;
 use crate::raft::{FullStateMachine, RaftConfig, ReplicationLog, ZoneConsensus, ZonePersistence};
 use crate::transport::{
-    NodeAddress, SharedPeerMap, TlsConfig, TransportError, ZoneTasks, ZonesStopped,
+    NodeAddress, ReplicaOpen, SharedPeerMap, TlsConfig, TransportError, ZoneTasks, ZonesStopped,
 };
 use crate::zone_deletion_registry::DeletionEpochSource;
 use dashmap::DashMap;
@@ -645,6 +645,7 @@ impl ZoneRaftRegistry {
             config,
             runtime_handle,
             crate::identity::IdentityZoneRole::Voter,
+            ReplicaOpen::CreateIfVacant,
         )
     }
 
@@ -689,7 +690,13 @@ impl ZoneRaftRegistry {
         } else {
             crate::identity::IdentityZoneRole::Voter
         };
-        self.setup_zone(zone_id, config, runtime_handle, intended_role)
+        self.setup_zone(
+            zone_id,
+            config,
+            runtime_handle,
+            intended_role,
+            ReplicaOpen::CreateIfVacant,
+        )
     }
 
     /// Open a previously-persisted zone from disk WITHOUT bootstrapping.
@@ -717,7 +724,13 @@ impl ZoneRaftRegistry {
         };
         // Restart preserves the persisted role intent (SSOT) — don't re-guess.
         let intended_role = self.persisted_intent(zone_id);
-        let node = self.setup_zone(zone_id, config, runtime_handle, intended_role)?;
+        let node = self.setup_zone(
+            zone_id,
+            config,
+            runtime_handle,
+            intended_role,
+            ReplicaOpen::Existing,
+        )?;
         // Deliberately not fatal here, and deliberately not re-logged: the wait
         // itself warns with the zone and both indices, and this path has no
         // error variant that could carry them (`TransportError` is tier-neutral,
@@ -790,7 +803,7 @@ impl ZoneRaftRegistry {
             if ZonePersistence::looks_like_zone_dir(&entry.path()) {
                 self.storage_policy.membership(&zone_id)?;
             }
-            if self.index_persisted_zone_if_present(&zone_id) {
+            if self.index_persisted_zone_if_present(&zone_id)? {
                 self.hosted.insert(zone_id);
             }
         }
@@ -808,7 +821,7 @@ impl ZoneRaftRegistry {
     /// R12: a zone the replicated registry says is DELETED (epoch greater
     /// than this dir's creation epoch) is a stale replica that missed the
     /// deprovision fan-out — destroy it, never materialize it.
-    fn index_persisted_zone_if_present(&self, zone_id: &str) -> bool {
+    fn index_persisted_zone_if_present(&self, zone_id: &str) -> Result<bool, TransportError> {
         if ZonePersistence::has_tombstone(&self.base_path, zone_id) {
             match ZonePersistence::cleanup_tombstoned(&self.base_path, zone_id) {
                 Ok(()) => {
@@ -820,7 +833,7 @@ impl ZoneRaftRegistry {
                     "Failed to clean up tombstoned zone dir at startup",
                 ),
             }
-            return false;
+            return Ok(false);
         }
         // Replicated deletion check (the anti-resurrection ladder's step 2):
         // no LOCAL tombstone, but the control zone recorded a deletion
@@ -850,13 +863,17 @@ impl ZoneRaftRegistry {
                              un-indexed (not materialized) this boot",
                         ),
                     }
-                    return false;
+                    return Ok(false);
                 }
             }
         }
-        // If `{zone}/raft/` doesn't exist, this isn't a persisted zone — skip.
-        // Matches `RaftStorage::open`, which is what creates that subdir.
-        self.base_path.join(zone_id).join("raft").exists()
+        let path = self.base_path.join(zone_id);
+        ZonePersistence::has_replica_record(&path).map_err(|error| {
+            TransportError::Connection(format!(
+                "cannot inspect replica {}: {error}",
+                path.display()
+            ))
+        })
     }
 
     /// Materialize the named zones NOW, if they are present on disk.
@@ -874,7 +891,7 @@ impl ZoneRaftRegistry {
     ) -> Result<usize, TransportError> {
         let mut count: usize = 0;
         for zone_id in zone_ids {
-            if !self.index_persisted_zone_if_present(zone_id) {
+            if !self.index_persisted_zone_if_present(zone_id)? {
                 continue;
             }
             self.hosted.insert(zone_id.clone());
@@ -897,6 +914,7 @@ impl ZoneRaftRegistry {
         // want"; the achieved role is ConfState-derived and never
         // persisted. See `identity::persist_zone_intent`.
         intended_role: crate::identity::IdentityZoneRole,
+        mode: ReplicaOpen,
     ) -> Result<ZoneConsensus<FullStateMachine>, TransportError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(TransportError::Connection(
@@ -999,8 +1017,19 @@ impl ZoneRaftRegistry {
             )));
         }
         let zone_dir = self.base_path.join(zone_id);
-        let is_fresh_zone = !zone_dir.exists();
-        let mut persistence = if zone_dir.exists() {
+        let mode = if self.hosted.contains(zone_id) {
+            ReplicaOpen::Existing
+        } else {
+            mode
+        };
+        let is_fresh_zone = mode == ReplicaOpen::CreateIfVacant
+            && !zone_dir.try_exists().map_err(|error| {
+                TransportError::Connection(format!(
+                    "cannot inspect {}: {error}",
+                    zone_dir.display()
+                ))
+            })?;
+        let mut persistence = if !is_fresh_zone {
             ZonePersistence::open(&self.base_path, zone_id).map_err(|e| {
                 TransportError::Connection(format!(
                     "Failed to open existing zone dir for '{}': {}",
@@ -1015,12 +1044,15 @@ impl ZoneRaftRegistry {
                 ))
             })?
         };
+        let created_at = is_fresh_zone.then(now_ms);
+        let (raft_storage, store) =
+            crate::transport::open_zone_stores(persistence.zone_path(), mode)?;
         // R12: stamp the fresh replica's creation wall-clock — the boot
         // resurrection check compares the replicated deletion epoch against
         // it. Best-effort: a missing marker reads as epoch 0, which only
         // makes the check more conservative.
-        if is_fresh_zone {
-            if let Err(e) = persistence.write_creation_epoch(now_ms()) {
+        if let Some(epoch) = created_at {
+            if let Err(e) = persistence.write_creation_epoch(epoch) {
                 tracing::warn!(
                     zone = %zone_id,
                     error = %e,
@@ -1030,9 +1062,6 @@ impl ZoneRaftRegistry {
             }
         }
 
-        // Open zone-specific redb + state machine
-        let (raft_storage, store) =
-            crate::transport::open_zone_stores(persistence.raft_path(), persistence.sm_path())?;
         let state_machine = FullStateMachine::new(&store).map_err(|e| {
             TransportError::Connection(format!("Failed to create state machine: {}", e))
         })?;

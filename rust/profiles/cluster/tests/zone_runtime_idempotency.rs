@@ -149,6 +149,58 @@ async fn a_lost_response_never_creates_a_second_zone() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_replica_history_cannot_complete_a_create_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let settings = env(data.to_str().unwrap(), identity.to_str().unwrap(), &addr);
+    let args = ["--bind-addr", addr.as_str(), "--no-tls"];
+    let founder = Daemon::spawn(&args, &settings);
+    let mut client = ZoneRuntime::dial_ready(port, BUDGET).await;
+    let creation = client.zone_create(ZONE, OP, "").await.unwrap();
+    assert_eq!(creation.outcome, "CREATED");
+    drop(client);
+    drop(founder);
+
+    let history = data.join(ZONE).join("raft").join("raft.redb");
+    let machine = data.join(ZONE).join("sm");
+    let original_history = tmp.path().join("original-history");
+    let original_machine = tmp.path().join("original-machine");
+    std::fs::rename(&history, &original_history).unwrap();
+    std::fs::rename(&machine, &original_machine).unwrap();
+
+    let _founder = Daemon::spawn(&args, &settings);
+    let mut client = ZoneRuntime::dial_ready(port, BUDGET).await;
+    let retry = "op-recover-original-replica";
+    let error = client.zone_create(ZONE, retry, "").await.unwrap_err();
+    assert!(
+        matches!(error.code(), Code::Unavailable | Code::Internal),
+        "{error}"
+    );
+    assert_eq!(
+        client.get_zone_operation(retry, "").await.unwrap().status,
+        "PENDING"
+    );
+    assert!(!history.exists());
+    assert!(!machine.exists());
+
+    std::fs::rename(original_history, history).unwrap();
+    std::fs::rename(original_machine, machine).unwrap();
+    let resumed = client.zone_create(ZONE, retry, "").await.unwrap();
+    assert_eq!(resumed.outcome, "ALREADY_PRESENT");
+    let facts = resumed.cluster.unwrap();
+    assert_eq!(facts.voter_count, 1);
+    assert!(facts.commit_index >= creation.cluster.unwrap().commit_index);
+    assert_eq!(
+        client.get_zone_operation(retry, "").await.unwrap().status,
+        "COMPLETED"
+    );
+    assert!(client.zone_create(ZONE, retry, "").await.unwrap().replayed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_join_retried_after_its_leader_appears_joins_exactly_once() {
     const JOIN_OP: &str = "op-idem-join-0001";
     let tmp = tempfile::tempdir().expect("tempdir");
