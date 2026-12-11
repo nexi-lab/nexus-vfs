@@ -128,8 +128,12 @@ impl RaftStorage {
     /// Appends `raft.redb` to the path so callers can pass a directory
     /// (sled used the path as a directory; redb uses it as a file).
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let store = RedbStore::open(path.as_ref().join(RAFT_DB_FILE))?;
+        let store = RedbStore::open(Self::database_path(path.as_ref()))?;
         Self::new(store)
+    }
+
+    pub(crate) fn database_path(directory: &std::path::Path) -> std::path::PathBuf {
+        directory.join(RAFT_DB_FILE)
     }
 
     /// Read one durable image without initializing or repairing the source.
