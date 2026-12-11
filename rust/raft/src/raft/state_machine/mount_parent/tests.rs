@@ -552,10 +552,10 @@ fn declarations_require_a_reader_floor_and_reuse_the_reserved_generation() {
     assert_eq!(first.status, Status::Pending);
     let pending = sm.pending_mount_transfer(T, "library").unwrap().unwrap();
     assert_eq!(apply(&mut sm, op.clone()).generation, first.generation);
-    assert_eq!(
-        sm.declared_mount_status(P, &path, &selection).unwrap(),
-        Some(Status::Pending)
-    );
+    assert!(matches!(
+        sm.declared_slot("root", &path, &selection).unwrap(),
+        DeclaredSlot::Owned(P, Some(Status::Pending))
+    ));
     assert_eq!(sm.get_metadata(&path).unwrap(), None);
     let image = sm.snapshot().unwrap();
     let old = StorageReaders {
@@ -589,11 +589,51 @@ fn declarations_require_a_reader_floor_and_reuse_the_reserved_generation() {
         Status::Mounted
     );
     assert_eq!(apply(&mut sm, op).generation, first.generation);
-    assert_eq!(
-        sm.declared_mount_status(P, &path, &selection).unwrap(),
-        Some(Status::Mounted)
-    );
+    assert!(matches!(
+        sm.declared_slot("root", &path, &selection).unwrap(),
+        DeclaredSlot::Published(slot) if slot.parent == P && slot.generation == first.generation.unwrap() && slot.target == selection
+    ));
     assert_eq!(sm.pending_mount_transfer(T, "library").unwrap(), None);
+}
+
+#[test]
+fn a_reopened_parent_requires_the_selected_row_before_reporting_a_mount_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("parent");
+    let Intent::Mount { path, selection } = mount("/shelf") else {
+        unreachable!()
+    };
+    let attributed = {
+        let store = RedbStore::open(&db).unwrap();
+        let mut sm = FullStateMachine::new(&store).unwrap();
+        apply(&mut sm, Operation::Found(owner()));
+        apply(&mut sm, accept("original", mount(&path)));
+        let grant = sm.pending_mount_transfer(T, "library").unwrap().unwrap();
+        assert_eq!(
+            settle(&mut sm, grant, Decision::Accepted).status,
+            Status::Mounted
+        );
+        let mut row = sm.get_metadata(&path).unwrap().unwrap();
+        // A backup contains the same route with an additional protobuf field.
+        row.extend_from_slice(&[0x98, 0x06, 0x01]);
+        sm.metadata.set(path.as_bytes(), &row).unwrap();
+        row
+    };
+    let store = RedbStore::open(&db).unwrap();
+    let sm = FullStateMachine::new(&store).unwrap();
+    assert!(sm
+        .namespace_view()
+        .unwrap()
+        .routed_slot("root", &path, "library", "/docs")
+        .is_err());
+    assert!(sm.declared_slot("root", &path, &selection).is_err());
+    assert_eq!(sm.get_metadata(&path).unwrap().unwrap(), attributed);
+    assert!(sm.pending_mount_transfer(T, "library").unwrap().is_none());
+    let receipt = sm
+        .recorded_mount(P, "original", &mount(&path))
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.status, Status::Mounted);
 }
 
 #[test]
@@ -607,7 +647,7 @@ fn unenrolled_inventory_keeps_its_read_point_across_namespace_apply() {
     let observe =
         |sm: &FullStateMachine| match sm.declared_slot("root", "/alias", &select()).unwrap() {
             DeclaredSlot::Unenrolled(inventory) => inventory,
-            DeclaredSlot::Owned(..) => panic!("unexpected parent owner"),
+            _ => panic!("unexpected parent owner"),
         };
     let empty = observe(&sm);
     let result = sm
