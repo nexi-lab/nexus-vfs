@@ -11,6 +11,7 @@ use std::{
 
 pub struct VerifiedMountReplica {
     zone: String,
+    backup: crate::raft::mount_backup::MountBackup,
     log: StoppedRaftState,
     state: Database,
 }
@@ -45,12 +46,23 @@ impl VerifiedMountReplica {
             .map_err(|e| RaftError::Storage(e.to_string()))?;
         Ok(Self {
             zone: zone.into(),
+            backup: crate::raft::mount_backup::MountBackup {
+                raft_sha256,
+                state_sha256,
+            },
             log: RaftStorage::inspect_transaction(txn)?,
             state: open(state)?,
         })
     }
 
-    pub(super) fn inspect<T>(
+    pub(in crate::raft) fn zone(&self) -> &str {
+        &self.zone
+    }
+    pub(in crate::raft) fn backup(&self) -> crate::raft::mount_backup::MountBackup {
+        self.backup
+    }
+
+    pub(in crate::raft::state_machine) fn inspect<T>(
         &self,
         inspect: impl FnOnce(
             inspection::Position,

@@ -489,7 +489,7 @@ fn restating_an_older_whole_zone_mount_keeps_its_exact_row_and_reference_count()
     use crate::zone_manager::{encode_mount_metadata, MountDecl};
     use kernel::kernel::vfs_proto::ZoneMutationHeader;
 
-    let (backend, _journal, _dir) = make_backend();
+    let (backend, journal, dir) = make_backend();
     let parent = backend.zm.create_zone("parent").unwrap();
     let target = backend.zm.create_zone("target").unwrap();
     for group in [&parent, &target] {
@@ -520,6 +520,63 @@ fn restating_an_older_whole_zone_mount_keeps_its_exact_row_and_reference_count()
         }),
         ..Default::default()
     };
+    let driver = encode_mount_metadata("/disk", "parent", "parent", "");
+    parent
+        .set_metadata("/disk", driver.clone(), Consistency::Sc)
+        .unwrap();
+    assert!(matches!(
+        backend.zone_mount(&request),
+        Err(ZoneRuntimeError::RecoveryRequired(_))
+    ));
+    drop((parent, target, journal));
+    backend.zm.shutdown();
+    drop(backend);
+
+    use crate::raft::{
+        mount_backup::MountBackup, mount_parent::VerifiedMountReplica, RaftStorage, ZonePersistence,
+    };
+    use sha2::{Digest, Sha256};
+    let stopped = |zone: &str| {
+        let replica = ZonePersistence::open(dir.path(), zone).unwrap();
+        let digest = |file| Sha256::digest(std::fs::read(file).unwrap()).into();
+        let backup = MountBackup {
+            raft_sha256: digest(RaftStorage::database_path(&replica.raft_path())),
+            state_sha256: digest(replica.sm_path()),
+        };
+        (replica, backup)
+    };
+    let (replica, parent_cut) = stopped("parent");
+    let (_, target_cut) = stopped("target");
+    let source =
+        VerifiedMountReplica::read(&replica, parent_cut.raft_sha256, parent_cut.state_sha256)
+            .unwrap();
+    let (backend, _journal) = open_backend(dir.path());
+    let rt = backend.zm.runtime_handle();
+    let registry = backend.zm.registry();
+    let voter = registry
+        .open_verified_mount_target("target", target_cut, &rt)
+        .unwrap();
+    let verified = registry.open_verified_mount_parent(source, &rt).unwrap();
+    let parent = backend.zm.get_zone("parent").unwrap();
+    let target = backend.zm.get_zone("target").unwrap();
+    for group in [&parent, &target] {
+        assert!(group.wait_for_leader(Duration::from_secs(10)));
+    }
+    let id = uuid::Uuid::now_v7();
+    rt.block_on(async {
+        assert_eq!(
+            voter.enroll(id).await.unwrap().decision,
+            crate::raft::mount_references::Decision::Accepted
+        );
+        assert_eq!(
+            verified
+                .adopt(path, &target, id, target_cut)
+                .await
+                .unwrap()
+                .status,
+            crate::raft::mount_parent::Status::Mounted
+        );
+    });
     let original_receipt = backend.zone_mount(&request).unwrap();
     assert_eq!(original_receipt.outcome, OUTCOME_MOUNTED);
     assert_eq!(original_receipt.mount.as_ref().unwrap().i_links_count, 1);
@@ -537,10 +594,6 @@ fn restating_an_older_whole_zone_mount_keeps_its_exact_row_and_reference_count()
         Some(1)
     );
 
-    let driver = encode_mount_metadata("/disk", "parent", "parent", "");
-    parent
-        .set_metadata("/disk", driver.clone(), Consistency::Sc)
-        .unwrap();
     assert!(backend.zm.mount("parent", "/disk", "parent", true).is_err());
     assert_eq!(parent.get_metadata("/disk").unwrap(), Some(driver));
     backend.zm.shutdown();

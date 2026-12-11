@@ -1,3 +1,5 @@
+mod original;
+
 use super::super::{
     control_key,
     mount_references::{Change, Effect, Operation as TargetOp},
@@ -33,6 +35,8 @@ struct Generation {
     selection: Selection,
     grant: Option<Decision>,
     release: Release,
+    #[serde(skip)]
+    original_image: Option<[u8; 32]>,
 }
 
 impl Selection {
@@ -40,8 +44,20 @@ impl Selection {
         crate::zone_manager::encode_mount_metadata(path, parent, &self.zone, &self.subtree)
     }
 
-    fn require_image(&self, parent: &str, path: &str, image: Option<&[u8]>) -> Result<()> {
-        if image != Some(self.mount_image(parent, path).as_slice()) {
+    fn require_image(
+        &self,
+        parent: &str,
+        path: &str,
+        image: Option<&[u8]>,
+        original: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let matches = match original {
+            Some(expected) => {
+                image.is_some_and(|bytes| blake3::hash(bytes).as_bytes() == &expected)
+            }
+            None => image == Some(self.mount_image(parent, path).as_slice()),
+        };
+        if !matches {
             return Err(crate::raft::RaftError::InvalidState(format!(
                 "mount '{parent}:{path}' differs from its selected routing image"
             )));
@@ -51,6 +67,13 @@ impl Selection {
 }
 
 impl Generation {
+    fn matches_original(&self, path: &str, selection: &Selection, image: [u8; 32]) -> bool {
+        self.path == path
+            && &self.selection == selection
+            && self.original_image == Some(image)
+            && self.release == Release::Idle
+    }
+
     fn selected(self, parent: Id, generation: u64, readers: ReaderFeatures) -> SelectedMount {
         SelectedMount {
             parent,
@@ -58,6 +81,7 @@ impl Generation {
             target: self.selection,
             pending: self.release == Release::Pending,
             enabled: readers.withdrawals,
+            original_image: self.original_image,
         }
     }
 
@@ -117,7 +141,63 @@ fn generation(
     rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
     id: u64,
 ) -> Result<Generation> {
-    read(rows, &generation_key(id))?.ok_or_else(|| failed("missing mount generation"))
+    let row = rows
+        .get(generation_key(id).as_slice())
+        .map_err(failed)?
+        .ok_or_else(|| failed("missing mount generation"))?;
+    decode_generation(row.value())
+}
+
+fn decode_generation(bytes: &[u8]) -> Result<Generation> {
+    if let Some(body) = bytes.strip_prefix(ORIGINAL_GENERATION) {
+        let (hash, fields) = body
+            .split_first_chunk::<32>()
+            .ok_or_else(|| failed("missing original mount row digest"))?;
+        let mut fact: Generation = bincode::deserialize(fields)?;
+        fact.original_image = Some(*hash);
+        Ok(fact)
+    } else {
+        Ok(bincode::deserialize(bytes)?)
+    }
+}
+
+// A generated record starts with the little-endian length of a validated path.
+const ORIGINAL_GENERATION: &[u8; 8] = b"NXMROW01";
+
+fn put_generation(rows: &mut Rows<'_>, id: u64, fact: &Generation) -> Result<()> {
+    let key = generation_key(id);
+    let Some(hash) = fact.original_image else {
+        return put(rows, &key, fact);
+    };
+    let mut bytes = ORIGINAL_GENERATION.to_vec();
+    bytes.extend_from_slice(&hash);
+    bincode::serialize_into(&mut bytes, fact)?;
+    rows.insert(key.as_slice(), bytes.as_slice())
+        .map_err(failed)?;
+    Ok(())
+}
+
+fn reserve_generation(
+    rows: &mut Rows<'_>,
+    parent: Id,
+    index: u64,
+    fact: &Generation,
+) -> Result<()> {
+    enqueue(
+        rows,
+        parent,
+        index,
+        &fact.selection,
+        if fact.original_image.is_some() {
+            Effect::Adopt
+        } else {
+            Effect::Grant {
+                publication: fact.selection.publication,
+            }
+        },
+    )?;
+    put_generation(rows, index, fact)?;
+    put(rows, &slot_key(&fact.path), &index)
 }
 
 fn enqueue(
@@ -309,7 +389,12 @@ impl FullStateMachine {
                 ))
                 .map_err(failed)?;
             let row = metadata.get(path.as_bytes()).map_err(failed)?;
-            selection.require_image(zone, path, row.as_ref().map(|value| value.value()))?;
+            selection.require_image(
+                zone,
+                path,
+                row.as_ref().map(|value| value.value()),
+                fact.original_image,
+            )?;
             return Ok(DeclaredSlot::Published(fact.selected(
                 owner.id,
                 id,
@@ -393,6 +478,9 @@ impl FullStateMachine {
         let identity = identity_key();
         let existing: Option<Parent> = read(&rows, &identity)?;
         match op {
+            Operation::AdoptOriginal(original) => {
+                self.adopt_original(txn, rows, index, existing, original)
+            }
             Operation::Found(parent) => {
                 if !valid_zone(&parent.zone) || parent.id == [0; 16] {
                     return Ok(Outcome::new(Status::Invalid));
@@ -607,18 +695,9 @@ impl FullStateMachine {
                     selection: selection.clone(),
                     grant: None,
                     release: Release::Idle,
+                    original_image: None,
                 };
-                enqueue(
-                    rows,
-                    parent.id,
-                    index,
-                    selection,
-                    Effect::Grant {
-                        publication: selection.publication,
-                    },
-                )?;
-                put(rows, &generation_key(index), &fact)?;
-                put(rows, &slot, &index)?;
+                reserve_generation(rows, parent.id, index, &fact)?;
                 Ok((index, Action::Mount, fact, None))
             }
             (Intent::Mount { selection, .. }, Some(id)) => {
@@ -636,9 +715,15 @@ impl FullStateMachine {
                 } else {
                     let mut row = None;
                     if fact.release == Release::Idle {
-                        let declaration = fact.selection.mount_image(&parent.zone, path);
-                        if self.metadata_in_txn(txn, path)?.as_deref()
-                            != Some(declaration.as_slice())
+                        if fact
+                            .selection
+                            .require_image(
+                                &parent.zone,
+                                path,
+                                self.metadata_in_txn(txn, path)?.as_deref(),
+                                fact.original_image,
+                            )
+                            .is_err()
                         {
                             return Ok(Outcome::new(Status::Occupied));
                         }
@@ -652,7 +737,7 @@ impl FullStateMachine {
                         row = Some((path.to_owned(), bytes));
                         enqueue(rows, parent.id, id, &fact.selection, Effect::Release)?;
                         fact.release = Release::Pending;
-                        put(rows, &generation_key(id), &fact)?;
+                        put_generation(rows, id, &fact)?;
                     }
                     Ok((id, Action::Unmount, fact, row))
                 }
@@ -715,20 +800,32 @@ impl FullStateMachine {
         }
         let mut row = None;
         let action = match (change.effect, receipt.decision) {
-            (Effect::Grant { .. }, Decision::Accepted) => {
+            (Effect::Grant { .. } | Effect::Adopt, Decision::Accepted) => {
                 if links == Some(0) {
                     return Ok(Outcome::new(Status::Invalid));
                 }
-                if !self.mount_slot_available(txn, &fact.path)? {
-                    return Ok(Outcome::new(Status::Occupied));
+                if fact.original_image.is_some() {
+                    fact.selection.require_image(
+                        &owner.zone,
+                        &fact.path,
+                        self.metadata_in_txn(txn, &fact.path)?.as_deref(),
+                        fact.original_image,
+                    )?;
+                } else {
+                    if !self.mount_slot_available(txn, &fact.path)? {
+                        return Ok(Outcome::new(Status::Occupied));
+                    }
+                    let bytes = fact.selection.mount_image(&owner.zone, &fact.path);
+                    self.replace_parent_row(txn, &fact.path, &bytes)?;
+                    row = Some((fact.path.clone(), bytes));
                 }
-                let bytes = fact.selection.mount_image(&owner.zone, &fact.path);
-                self.replace_parent_row(txn, &fact.path, &bytes)?;
-                row = Some((fact.path.clone(), bytes));
                 fact.grant = Some(Decision::Accepted);
                 Action::Mount
             }
-            (Effect::Grant { .. }, d @ (Decision::Closed | Decision::PublicationMismatch)) => {
+            (
+                Effect::Grant { .. } | Effect::Adopt,
+                d @ (Decision::Closed | Decision::PublicationMismatch | Decision::OriginMismatch),
+            ) => {
                 fact.grant = Some(d);
                 rows.remove(slot.as_slice()).map_err(failed)?;
                 Action::Mount
@@ -743,7 +840,7 @@ impl FullStateMachine {
         if let Some(links) = links {
             put(rows, &count_key(change.generation, action), &links)?;
         }
-        put(rows, &generation_key(change.generation), &fact)?;
+        put_generation(rows, change.generation, &fact)?;
         rows.remove(queue_key(target, change.sequence).as_slice())
             .map_err(failed)?;
         let mut out = fact.outcome(change.generation, action);
@@ -751,7 +848,7 @@ impl FullStateMachine {
         Ok(out)
     }
 
-    fn mount_slot_available(&self, txn: &WriteTransaction, path: &str) -> Result<bool> {
+    fn mount_ancestors_available(&self, txn: &WriteTransaction, path: &str) -> Result<bool> {
         for (end, _) in path.match_indices('/').skip(1) {
             if let Some(bytes) = self.metadata_in_txn(txn, &path[..end])? {
                 if crate::zone_manager::decode_file_metadata(&bytes)
@@ -761,6 +858,13 @@ impl FullStateMachine {
                     return Ok(false);
                 }
             }
+        }
+        Ok(true)
+    }
+
+    fn mount_slot_available(&self, txn: &WriteTransaction, path: &str) -> Result<bool> {
+        if !self.mount_ancestors_available(txn, path)? {
+            return Ok(false);
         }
         let Some(bytes) = self.metadata_in_txn(txn, path)? else {
             return Ok(true);
@@ -795,7 +899,8 @@ impl super::super::namespace_view::NamespaceView {
         let selected =
             FullStateMachine::selected_mount_in(self.transaction(), zone, path, Some(target))?;
         if let Some(slot) = &selected {
-            slot.target.require_image(zone, path, Some(image))?;
+            slot.target
+                .require_image(zone, path, Some(image), slot.original_image)?;
         }
         Ok(selected)
     }

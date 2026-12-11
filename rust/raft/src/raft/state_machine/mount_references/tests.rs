@@ -597,3 +597,75 @@ fn original_target_snapshot_preserves_custody_and_unresolved_mounts() {
     assert_eq!(apply(&mut ordinary, enroll), Decision::OriginMismatch);
     assert_eq!(apply(&mut ordinary, close()), Decision::Accepted);
 }
+
+#[cfg(all(feature = "grpc", has_protos))]
+#[test]
+fn original_parent_adoption_moves_one_count_per_committed_reference() {
+    use crate::raft::{MemberReader, StorageReaders};
+    let db = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&db).unwrap();
+    sm.metadata
+        .set(I_LINKS_COUNT_KEY.as_bytes(), &2i64.to_be_bytes())
+        .unwrap();
+    let enroll = Operation::EnrollOriginal {
+        target: TARGET,
+        backup: [11; 32],
+    };
+    assert_eq!(apply(&mut sm, enroll), Decision::Accepted);
+    sm.apply(
+        sm.last_applied_index() + 1,
+        &Command::RequireMemberReader(MemberReader::OriginalMountAdoption),
+    )
+    .unwrap();
+    let first = transfer(PARENT, 1, Effect::Adopt);
+    assert_eq!(apply(&mut sm, first), Decision::Accepted);
+    assert_eq!(apply(&mut sm, first), Decision::Accepted);
+    let readers = StorageReaders {
+        mount_references: true,
+        original_mount_target: true,
+        original_mount_adoption: true,
+        ..Default::default()
+    };
+    let snapshot = sm.snapshot().unwrap();
+    let restored_db = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&restored_db).unwrap();
+    assert!(restored
+        .restore_snapshot_for_reader(
+            &snapshot,
+            MembershipPolicy::Managed,
+            StorageReaders {
+                original_mount_adoption: false,
+                ..readers
+            }
+        )
+        .is_err());
+    restored
+        .restore_snapshot_for_reader(&snapshot, MembershipPolicy::Managed, readers)
+        .unwrap();
+    for state in [&mut sm, &mut restored] {
+        let count = |s: &FullStateMachine| s.mount_reference_view().unwrap().link_count().unwrap();
+        assert_eq!(apply(state, first), Decision::Accepted);
+        assert_eq!(count(state), 2);
+        assert_eq!(apply(state, transfer(OTHER, 1, GRANT)), Decision::Accepted);
+        assert_eq!(count(state), 3);
+        assert_eq!(
+            apply(state, transfer(PARENT, 2, Effect::Release)),
+            Decision::Accepted
+        );
+        assert_eq!(count(state), 2);
+        assert_eq!(
+            apply(state, transfer(CLOSE, 1, Effect::Adopt)),
+            Decision::Accepted
+        );
+        assert_eq!(count(state), 2);
+        assert_eq!(
+            apply(state, transfer([77; 16], 1, Effect::Adopt)),
+            Decision::OriginMismatch
+        );
+        assert_eq!(count(state), 2);
+        assert_eq!(
+            apply(state, close()),
+            Decision::OriginalReferencesUnresolved
+        );
+    }
+}

@@ -671,6 +671,7 @@ fn requested_storage_reader(
                     crate::raft::MemberReader::Files
                         | crate::raft::MemberReader::PrivateMounts
                         | crate::raft::MemberReader::OriginalMountTarget
+                        | crate::raft::MemberReader::OriginalMountAdoption
                 ))
                 && StorageReader::from(reader) as i32 == requested
         })

@@ -12,6 +12,7 @@ const REPLICA_READER: StorageReaders = StorageReaders {
     mount_withdrawals: false,
     private_mounts: false,
     original_mount_target: false,
+    original_mount_adoption: false,
     parent_mounts: false,
 };
 

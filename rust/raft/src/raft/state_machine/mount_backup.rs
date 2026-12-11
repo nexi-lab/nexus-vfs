@@ -1,5 +1,5 @@
-//! Admission of an existing target from its custodian's stopped backup.
-use super::{target_state_in, Receipt};
+//! Admission of original mount replicas from a custodian's stopped backup.
+use super::mount_references::{target_state_in, Receipt};
 use crate::raft::{
     FullStateMachine, RaftError, RaftStorage, Result, ZoneConsensus, ZonePersistence,
 };
@@ -11,12 +11,21 @@ use uuid::Uuid;
 
 /// Digests of the exact log and state files from the same stopped backup cut.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct OriginalTargetBackup {
+pub struct MountBackup {
     pub raft_sha256: [u8; 32],
     pub state_sha256: [u8; 32],
 }
 
-impl OriginalTargetBackup {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::raft) enum BackupRole {
+    Parent,
+    Target,
+}
+
+mod parent;
+pub use parent::VerifiedMountParent;
+
+impl MountBackup {
     pub fn commitment(&self, zone: &str) -> [u8; 32] {
         Sha256::new()
             .chain_update(b"nexus.mount-target.backup.v1\0")
@@ -32,6 +41,7 @@ impl OriginalTargetBackup {
         replica: &ZonePersistence,
         zone: &str,
         node_id: u64,
+        role: BackupRole,
     ) -> Result<(RaftStorage, RedbStore)> {
         replica.require_retained_backup()?;
         let history = RaftStorage::database_path(&replica.raft_path());
@@ -45,18 +55,24 @@ impl OriginalTargetBackup {
         let disk = RaftStorage::inspect_transaction(log.raw().begin_read().map_err(storage)?)?;
         if !disk.state.conf_state.voters.contains(&node_id) {
             return Err(RaftError::InvalidState(
-                "original target recovery requires a voter of the retained group".into(),
+                "original mount recovery requires a voter of the retained group".into(),
             ));
         }
-        super::super::inspection::namespace_at(
+        super::inspection::namespace_at(
             zone,
             state.raw().begin_read().map_err(storage)?,
             &disk,
             |position, _, rows| {
                 position.require_local_commit()?;
-                if position.local_commit_index == 0 || target_state_in(rows)?.is_some() {
+                let lifecycle = target_state_in(rows)?;
+                if position.local_commit_index == 0
+                    || match role {
+                        BackupRole::Target => lifecycle.is_some(),
+                        BackupRole::Parent => lifecycle.is_some_and(|(_, open)| !open),
+                    }
+                {
                     return Err(RaftError::InvalidState(
-                        "expected committed history of an unenrolled mount target".into(),
+                        "expected retained committed history suitable for mount enrollment".into(),
                     ));
                 }
                 Ok(())
@@ -177,17 +193,17 @@ mod tests {
         let disk = ZonePersistence::open(root, zone).unwrap();
         let log = RaftStorage::database_path(&disk.raft_path());
         let hash = |path: &Path| <[u8; 32]>::from(Sha256::digest(std::fs::read(path).unwrap()));
-        let backup = OriginalTargetBackup {
+        let backup = MountBackup {
             raft_sha256: hash(&log),
             state_sha256: hash(&disk.sm_path()),
         };
         let current = registry();
         for wrong in [
-            OriginalTargetBackup {
+            MountBackup {
                 raft_sha256: [0; 32],
                 ..backup
             },
-            OriginalTargetBackup {
+            MountBackup {
                 state_sha256: [0; 32],
                 ..backup
             },

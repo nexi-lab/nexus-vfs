@@ -749,3 +749,106 @@ fn withdrawal_survives_snapshot_and_cannot_release_a_replacement() {
     );
     assert!(sm.pending_mount_transfer(T, "library").unwrap().is_none());
 }
+
+#[test]
+fn original_parent_pending_and_settled_snapshots_preserve_the_exact_route() {
+    use crate::raft::state_machine::Snapshot;
+    use crate::raft::{MembershipPolicy, StorageReaders};
+    let db = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&db).unwrap();
+    let path = "/books";
+    let mut row = crate::zone_manager::encode_mount_metadata(path, "root", "library", "");
+    row.extend_from_slice(&[0x9a, 0x06, 0x01, b'x']);
+    let source = OriginalMount {
+        parent: owner(),
+        backup: [8; 32],
+        path: path.into(),
+        selection: Selection {
+            target: T,
+            zone: "library".into(),
+            subtree: "/".into(),
+            publication: None,
+        },
+        image: *blake3::hash(&row).as_bytes(),
+    };
+    let adopt = Operation::AdoptOriginal(source.clone());
+    sm.metadata.set(path.as_bytes(), b"changed").unwrap();
+    assert_eq!(apply(&mut sm, adopt.clone()).status, Status::Occupied);
+    assert!(sm.mount_parent_identity().unwrap().is_none());
+    sm.metadata.set(path.as_bytes(), &row).unwrap();
+    let pending = apply(&mut sm, adopt.clone());
+    assert_eq!(pending.status, Status::Pending);
+    let readers = StorageReaders {
+        parent_mounts: true,
+        mount_receipts: true,
+        original_mount_adoption: true,
+        ..Default::default()
+    };
+    let policy = MembershipPolicy::Managed;
+    let snapshot = sm.snapshot().unwrap();
+    let restored_db = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&restored_db).unwrap();
+    assert!(restored
+        .restore_snapshot_for_reader(
+            &snapshot,
+            policy,
+            StorageReaders {
+                original_mount_adoption: false,
+                ..readers
+            }
+        )
+        .is_err());
+    restored
+        .restore_snapshot_for_reader(&snapshot, policy, readers)
+        .unwrap();
+    for live in [&mut sm, &mut restored] {
+        assert_eq!(apply(live, adopt.clone()).generation, pending.generation);
+        let head = live.pending_mount_transfer(T, "library").unwrap().unwrap();
+        assert!(matches!(
+            head,
+            Target::Transfer {
+                change: Change {
+                    effect: Effect::Adopt,
+                    ..
+                },
+                ..
+            }
+        ));
+        let settled = apply(
+            live,
+            Operation::SettleObserved {
+                receipt: Receipt {
+                    operation: head,
+                    decision: Decision::Accepted,
+                },
+                links: 1,
+            },
+        );
+        assert_eq!(settled.status, Status::Mounted);
+        assert_eq!(live.get_metadata(path).unwrap().as_ref(), Some(&row));
+        assert_eq!(
+            live.original_mount_outcome(&source)
+                .unwrap()
+                .unwrap()
+                .generation,
+            pending.generation
+        );
+        let original = live.snapshot().unwrap();
+        for key in [
+            None,
+            Some(String::from_utf8(original_backup_key()).unwrap()),
+            Some(String::from_utf8(slot_key(path)).unwrap()),
+        ] {
+            let mut changed = Snapshot::<Vec<u8>>::decode(&original).unwrap();
+            if let Some(key) = key {
+                changed.control_state.remove(&key);
+            } else {
+                changed.metadata.get_mut(path).unwrap().pop();
+            }
+            assert!(live
+                .restore_snapshot_for_reader(&changed.encode().unwrap(), policy, readers)
+                .is_err());
+        }
+        assert_eq!(live.get_metadata(path).unwrap().as_ref(), Some(&row));
+    }
+}

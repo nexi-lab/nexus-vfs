@@ -185,7 +185,41 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
     );
     let retained = temp.path().join("enrollment");
     common::copy_stopped_data(&original, &retained);
-    enroll_released_target(&retained.join("data"), &mixed, &current["target"]).await;
+    let retained_data = retained.join("data");
+    let mixed_data = mixed.clone();
+    let claims = current.clone();
+    tokio::task::spawn_blocking(move || {
+        enroll_released_mounts(&retained_data, &mixed_data, &claims)
+    })
+    .await
+    .unwrap();
+    let (_daemon, mut operator, mut files) = open_node(common::bin(), &retained, port).await;
+    for (path, op, original_receipt) in &original_receipts {
+        let mut receipt = operator
+            .zone_mount("root", path, "library", op, "")
+            .await
+            .unwrap();
+        assert!(receipt.replayed);
+        receipt.replayed = false;
+        assert_eq!(&receipt, original_receipt);
+        let record = files
+            .stream_read_at(&format!("{path}/events"), 0, "")
+            .await
+            .unwrap();
+        assert!(!record.is_error && record.data == b"first");
+    }
+    let fresh = operator
+        .zone_mount("root", "/east", "library", "confirm-recovered-east", "")
+        .await
+        .unwrap();
+    assert_eq!(fresh.outcome, "MOUNTED");
+    let mut again = operator
+        .zone_mount("root", "/east", "library", "confirm-recovered-east", "")
+        .await
+        .unwrap();
+    assert!(again.replayed);
+    again.replayed = false;
+    assert_eq!(fresh, again);
 
     let closed = nexus_raft::raft::ZonePersistence::open(&mixed, "library").unwrap();
     closed.write_tombstone().unwrap();
@@ -195,75 +229,138 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
     reject(&mixed, &marked, "marked for removal");
 }
 
-async fn enroll_released_target(data: &Path, namesake: &Path, manifest: &Value) {
+fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value) {
     use nexus_raft::raft::{
-        mount_references::{Decision, Operation, OriginalTargetBackup},
-        ZoneRaftRegistry,
+        mount_backup::{MountBackup, VerifiedMountParent},
+        mount_parent::{Status, VerifiedMountReplica},
+        mount_references::{Decision, Operation},
+        ZoneLoadPolicy, ZonePersistence, ZoneRaftRegistry,
     };
-    let digest = |name: &str| {
-        hex::decode(manifest[name].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap()
+    let backup = |side: &str| {
+        let digest = |key: &str| {
+            hex::decode(manifest[side][key].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        MountBackup {
+            raft_sha256: digest("raft_sha256"),
+            state_sha256: digest("state_sha256"),
+        }
     };
-    let backup = OriginalTargetBackup {
-        raft_sha256: digest("raft_sha256"),
-        state_sha256: digest("state_sha256"),
+    let original = backup("target");
+    let parent_backup = backup("parent");
+    let source = || {
+        VerifiedMountReplica::read(
+            &ZonePersistence::open(data, "root").unwrap(),
+            parent_backup.raft_sha256,
+            parent_backup.state_sha256,
+        )
+        .unwrap()
     };
+    // Keep a separately verified cut across the simulated loss of the controller.
+    let checkpoint = source();
+    let restart_checkpoint = source();
     let id = nexus_raft::distributed_coordinator::read_node_id(data)
         .unwrap()
         .unwrap();
-    let rt = tokio::runtime::Handle::current();
+    let tls = data.join("tls");
+    let manager = nexus_raft::ZoneManager::with_node_id_opts(
+        "recovery",
+        id,
+        data.to_str().unwrap(),
+        vec![],
+        "127.0.0.1:0",
+        Some(nexus_raft::TlsFiles {
+            cert_path: tls.join("node.pem"),
+            key_path: tls.join("node-key.pem"),
+            ca_path: tls.join("ca.pem"),
+            ca_key_path: None,
+            join_token_hash: None,
+        }),
+        None,
+        None,
+        ZoneLoadPolicy::Only(vec![]),
+    )
+    .unwrap();
+    let rt = manager.runtime_handle();
+    let registry = manager.registry();
     let wrong = ZoneRaftRegistry::new(namesake.into(), id);
-    let rejected = wrong.open_verified_mount_target("library", backup, &rt);
+    let rejected = wrong.open_verified_mount_target("library", original, &rt);
     assert!(rejected
         .err()
         .unwrap()
         .to_string()
         .contains("differs from its backup SHA-256"));
-    wrong.shutdown().released().await;
-    let registry = ZoneRaftRegistry::new(data.into(), id);
-    let verified = registry
-        .open_verified_mount_target("library", backup, &rt)
+    rt.block_on(wrong.shutdown().released());
+    let voter = registry
+        .open_verified_mount_target("library", original, &rt)
         .unwrap();
-    let node = registry.get_node("library").unwrap();
-    let electing = node.clone();
-    assert!(tokio::task::spawn_blocking(
-        move || electing.wait_for_leader(std::time::Duration::from_secs(15))
-    )
-    .await
-    .unwrap());
-    let target = uuid::Uuid::now_v7();
-    let enrolled = verified.enroll(target).await.unwrap();
-    assert_eq!(enrolled.decision, Decision::Accepted);
-    assert_eq!(
-        enrolled.operation,
-        Operation::EnrollOriginal {
-            target: *target.as_bytes(),
-            backup: backup.commitment("library")
-        }
-    );
-    assert_eq!(
-        node.read_mount_reference_receipt(enrolled.operation)
+    let group = manager.get_zone("library").unwrap();
+    assert!(group.wait_for_leader(super::BUDGET));
+    let parent = registry
+        .open_verified_mount_parent(checkpoint, &rt)
+        .unwrap();
+    let root = manager.get_zone("root").unwrap();
+    assert!(root.wait_for_leader(super::BUDGET));
+    let images = ["/east", "/west"].map(|path| root.get_metadata(path).unwrap().unwrap());
+    rt.block_on(async {
+        let target_id = uuid::Uuid::now_v7();
+        let receipt = voter.enroll(target_id).await.unwrap();
+        assert_eq!(receipt.decision, Decision::Accepted);
+        assert_eq!(
+            receipt.operation,
+            Operation::EnrollOriginal {
+                target: *target_id.as_bytes(),
+                backup: original.commitment("library")
+            }
+        );
+        let bogus = MountBackup {
+            raft_sha256: [0; 32],
+            ..original
+        };
+        assert!(parent
+            .adopt("/east", &group, target_id, bogus)
             .await
-            .unwrap(),
-        Some(enrolled)
+            .is_err());
+        let mounted = parent
+            .adopt("/east", &group, target_id, original)
+            .await
+            .unwrap();
+        assert_eq!(mounted.status, Status::Mounted);
+        drop(parent);
+        let resumed = VerifiedMountParent::resume(restart_checkpoint, root.clone())
+            .await
+            .unwrap();
+        let repeat = resumed
+            .adopt("/east", &group, target_id, original)
+            .await
+            .unwrap();
+        assert_eq!(repeat.generation, mounted.generation);
+        assert_eq!(repeat.status, Status::Mounted);
+        let west = resumed
+            .adopt("/west", &group, target_id, original)
+            .await
+            .unwrap();
+        assert_ne!(west.generation, mounted.generation);
+        assert_eq!(west.status, Status::Mounted);
+        let retired = group
+            .consensus_node()
+            .commit_mount_reference(Operation::Retire {
+                target: *target_id.as_bytes(),
+                operation: [17; 16],
+            })
+            .await
+            .unwrap();
+        assert_eq!(retired.decision, Decision::OriginalReferencesUnresolved);
+    });
+    assert_eq!(
+        manager.get_links_count_linearizable("library").unwrap(),
+        Some(2)
     );
-    assert!(node
-        .read_linearizable(|sm| sm.get_metadata("/events"))
-        .await
-        .unwrap()
-        .unwrap()
-        .is_some());
-    let retired = node
-        .commit_mount_reference(Operation::Retire {
-            target: *target.as_bytes(),
-            operation: [17; 16],
-        })
-        .await
-        .unwrap();
-    assert_eq!(retired.decision, Decision::OriginalReferencesUnresolved);
-    drop(verified);
-    drop(node);
-    registry.shutdown().released().await;
+    assert_eq!(
+        images,
+        ["/east", "/west"].map(|path| root.get_metadata(path).unwrap().unwrap())
+    );
+    manager.shutdown();
 }

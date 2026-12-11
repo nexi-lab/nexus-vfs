@@ -12,6 +12,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// Founding a managed target qualifies all its members. After founding, the
     /// existing voters decide grants and retirement with the ordinary Raft quorum.
     pub async fn commit_mount_reference(&self, operation: Operation) -> Result<Receipt> {
+        if operation.adopts_original() {
+            return Err(RaftError::UnsupportedOperation(
+                "original transfer requires a parent reservation",
+            ));
+        }
         if matches!(operation, Operation::EnrollOriginal { .. }) {
             return Err(RaftError::UnsupportedOperation(
                 "original enrollment requires the verified target stores",
@@ -49,12 +54,29 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
-    pub(crate) async fn commit_confirmed_transfer(
+    pub(crate) async fn commit_queued_transfer(
         &self,
         transfer: Operation,
-        view: super::StorageActivationView,
+        view: Option<super::StorageActivationView>,
     ) -> Result<Receipt> {
-        self.submit_mount_reference(transfer, Some(view)).await
+        if transfer.adopts_original() {
+            self.config.membership_policy.require_managed()?;
+            if !self.is_leader() {
+                return Err(RaftError::NotLeader { leader_hint: None });
+            }
+            let active = self.state_machine.read().await.required_member_readers()?;
+            if !MemberReader::OriginalMountTarget.included(active) {
+                return Err(RaftError::InvalidState(
+                    "target has no original enrollment".into(),
+                ));
+            }
+            if !MemberReader::OriginalMountAdoption.included(active) {
+                self.select_member_reader(MemberReader::OriginalMountAdoption)
+                    .await
+                    .map_err(super::ReplicaPreparationError::before_storage_submission)?;
+            }
+        }
+        self.submit_mount_reference(transfer, view).await
     }
 
     async fn submit_mount_reference(

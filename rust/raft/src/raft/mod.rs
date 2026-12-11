@@ -111,6 +111,8 @@ pub(crate) use proposal::PROPOSAL_TIMEOUT_SECS;
 pub use state_machine::inspection::file_backup::{verify_file_backup, VerifiedBackupFile};
 #[cfg(all(feature = "grpc", has_protos))]
 pub use state_machine::inspection::{visit_file_records, FileRecord, FileRecordSource};
+#[cfg(all(feature = "grpc", has_protos))]
+pub use state_machine::mount_backup;
 pub use state_machine::{mount_parent, mount_references};
 #[cfg(feature = "consensus")]
 pub use storage::RaftStorage;

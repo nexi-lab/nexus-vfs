@@ -7,19 +7,35 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 #[cfg(all(feature = "grpc", has_protos))]
-mod recovery;
-#[cfg(all(feature = "grpc", has_protos))]
 mod view;
-#[cfg(all(feature = "grpc", has_protos))]
-pub use recovery::{OriginalTargetBackup, VerifiedMountTarget};
 
 pub(super) const NAMESPACE: &str = "zone-mount-references-v1";
+/// Raft counter key for a zone's POSIX i_links_count.
+pub(crate) const I_LINKS_COUNT_KEY: &str = "__i_links_count__";
+
+pub(crate) fn decode_links_count(bytes: Option<&[u8]>) -> Result<i64> {
+    let Some(bytes) = bytes else {
+        return Ok(0);
+    };
+    let value: [u8; 8] = bytes.try_into().map_err(|_| {
+        crate::raft::RaftError::Storage(format!("invalid i_links_count length {}", bytes.len()))
+    })?;
+    let count = i64::from_be_bytes(value);
+    if count < 0 {
+        return Err(crate::raft::RaftError::Storage(format!(
+            "negative i_links_count {count}"
+        )));
+    }
+    Ok(count)
+}
+
 type Id = [u8; 16];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Effect {
     Grant { publication: Option<Id> },
     Release,
+    Adopt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +135,10 @@ impl Origin {
 }
 
 impl Operation {
+    pub(crate) fn adopts_original(&self) -> bool {
+        matches!(self, Self::Transfer { change, .. } | Self::PrivateTransfer { change, .. } if change.effect == Effect::Adopt)
+    }
+
     fn origin(&self, parent: Id) -> Origin {
         let replica = match self {
             Self::PrivateTransfer { replica, .. } => Some(*replica),
@@ -335,6 +355,16 @@ impl FullStateMachine {
                 "private mount transfer has no committed reader selection",
             ));
         }
+        if op.adopts_original()
+            && !Self::member_reader_selected_in(
+                &rows,
+                crate::raft::MemberReader::OriginalMountAdoption,
+            )?
+        {
+            return Err(failed(
+                "original transfer has no committed reader selection",
+            ));
+        }
         let life_key = key("lifecycle");
         let life: Option<Lifecycle> = read(&rows, &life_key)?;
         let decision = match (life, op) {
@@ -469,13 +499,44 @@ impl FullStateMachine {
         }
         let grant = origin.grant_key(change.generation);
         let decision = match change.effect {
-            Effect::Grant { .. } if life.closed_by.is_some() => Decision::Closed,
+            Effect::Grant { .. } | Effect::Adopt if life.closed_by.is_some() => Decision::Closed,
             Effect::Grant {
                 publication: Some(id),
             } if self.mount_publication(txn)? != Some(id) => Decision::PublicationMismatch,
             Effect::Grant { .. } => {
                 rows.insert(grant.as_slice(), &[][..]).map_err(failed)?;
                 Decision::Accepted
+            }
+            Effect::Adopt => {
+                // The old parent already counted this reference. Transfer that count to
+                // the identified grant in the same transaction as the sequence receipt.
+                if rows
+                    .get(key(ORIGINAL_BACKUP).as_slice())
+                    .map_err(failed)?
+                    .is_none()
+                    || rows.get(grant.as_slice()).map_err(failed)?.is_some()
+                {
+                    Decision::OriginMismatch
+                } else {
+                    let mut metadata = txn
+                        .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
+                        .map_err(failed)?;
+                    let counter = I_LINKS_COUNT_KEY.as_bytes();
+                    let remaining = {
+                        let raw = metadata.get(counter).map_err(failed)?;
+                        decode_links_count(raw.as_ref().map(|r| r.value()))
+                    };
+                    match remaining {
+                        Ok(n) if n > 0 => {
+                            metadata
+                                .insert(counter, (n - 1).to_be_bytes().as_slice())
+                                .map_err(failed)?;
+                            rows.insert(grant.as_slice(), &[][..]).map_err(failed)?;
+                            Decision::Accepted
+                        }
+                        _ => Decision::OriginMismatch,
+                    }
+                }
             }
             Effect::Release => {
                 rows.remove(grant.as_slice()).map_err(failed)?;

@@ -173,6 +173,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             || MemberReader::MountWithdrawals.included(readers)
             || MemberReader::PrivateMounts.included(readers)
             || MemberReader::OriginalMountTarget.included(readers)
+            || MemberReader::OriginalMountAdoption.included(readers)
     }
 
     /// The outbound dialect follows the original durable reader floor.
@@ -268,7 +269,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             self.storage_activation_view()?.confirm(observed)?;
         }
         if let Command::RequireMemberReader(reader) = submission.command {
-            if reader != MemberReader::OriginalMountTarget
+            if !matches!(reader, MemberReader::OriginalMountTarget)
                 && self.config.membership_policy == MembershipPolicy::Managed
                 && submission.configuration.is_some()
                 && reader.included(self.member_reader_mask.load(Ordering::Acquire))
@@ -305,7 +306,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             // group still contains an incompatible reader.
             use super::super::mount_parent::Operation as ParentOp;
             let active = match op.as_ref() {
-                ParentOp::Found(_) => None,
+                ParentOp::Found(_) | ParentOp::AdoptOriginal(_) => None,
                 ParentOp::EnableWithdrawals { .. }
                 | ParentOp::EnableDeclarations { .. }
                 | ParentOp::EnableReceipts { .. } => Some(MemberReader::ParentMounts),
@@ -324,13 +325,38 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             let readers = self.member_reader_mask.load(Ordering::Acquire);
             if !MemberReader::ParentMounts.included(readers)
                 || !op.reader().included(readers)
-                || (op.activates_reader() && submission.configuration.is_none())
+                || (matches!(op.as_ref(), ParentOp::AdoptOriginal(_))
+                    && !MemberReader::MountReceipts.included(readers))
+                || (submission.configuration.is_none()
+                    && op.activates_reader()
+                    && op.requires_qualification(&*self.state_machine.try_read().map_err(
+                        |_| {
+                            RaftError::ProposalRejected(
+                                "parent namespace is applying a change".into(),
+                            )
+                        },
+                    )?)?)
             {
                 return Err(RaftError::UnsupportedOperation(
                     "parent mounts require qualified namespace members",
                 ));
             }
             return Ok(());
+        }
+        if matches!(&submission.command, Command::MountReference(op) if op.adopts_original()) {
+            self.config.membership_policy.require_managed()?;
+            let state = self
+                .state_machine
+                .try_read()
+                .map_err(|_| RaftError::ProposalRejected("target is applying a change".into()))?;
+            let required = state.required_member_readers()?;
+            if !MemberReader::OriginalMountTarget.included(required)
+                || !MemberReader::OriginalMountAdoption.included(required)
+            {
+                return Err(RaftError::UnsupportedOperation(
+                    "original transfer requires an enrolled target and qualified members",
+                ));
+            }
         }
         if matches!(
             submission.command,
