@@ -125,7 +125,10 @@ struct Children {
 }
 
 impl Children {
-    fn next(&mut self, prefix: &str) -> Result<Option<(String, MountDecl)>, MetaStoreError> {
+    fn next(
+        &mut self,
+        prefix: &str,
+    ) -> Result<Option<(String, super::AppliedMount)>, MetaStoreError> {
         let guard = self.image.rows.read();
         let rows = guard
             .as_ref()
@@ -184,7 +187,7 @@ impl Images {
         if let Some(seen) = self.0.get(zone) {
             return Ok(seen.as_ref().map(|(image, _)| image.clone()));
         }
-        let image = match (ns.open_zone)(zone, true)? {
+        let image = match (ns.open_zone)(zone, super::ZoneLookup::Open)? {
             ZoneImage::Ready(image) => Some(image),
             ZoneImage::Unhosted => None,
             ZoneImage::Cold => return Err(unavailable(zone)),
@@ -200,7 +203,7 @@ impl Images {
 
     fn verify(&self, ns: &MountNamespace) -> Result<(), MetaStoreError> {
         for (zone, seen) in &self.0 {
-            match (seen, (ns.open_zone)(zone, false)?) {
+            match (seen, (ns.open_zone)(zone, super::ZoneLookup::Resident)?) {
                 (None, ZoneImage::Unhosted) => {}
                 (Some((image, generation)), ZoneImage::Ready(current))
                     if Arc::ptr_eq(image, &current) && image.generation() == *generation => {}
@@ -238,7 +241,8 @@ impl MountNamespace {
                 Step::Children(mut children) => {
                     match children.next(prefix) {
                         Ok(Some((path, child))) => {
-                            let driver = child.zone == children.target.zone;
+                            let driver = child.is_driver_in(&children.target.zone);
+                            let child = child.into_target();
                             pending.push(Step::Children(children));
                             if driver {
                                 let action = visit(Some(&child.zone), &path, Some(&child));

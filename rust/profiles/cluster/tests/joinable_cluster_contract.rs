@@ -20,6 +20,8 @@
 //! status, and what is on disk afterwards.
 
 mod common;
+#[path = "joinable_cluster_contract/route_timing.rs"]
+mod route_timing;
 
 use std::time::Duration;
 
@@ -493,6 +495,19 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
     )
     .await
     .unwrap();
+    for (path, target) in [("/original", "original"), ("/shared", "shared")] {
+        rt.zone_mount("root", path, target, &format!("publish-{target}"), "")
+            .await
+            .unwrap();
+    }
+    let mut client = common::Vfs::dial_ready(port, BUDGET).await;
+    let path = "/original/tree/shelf/title";
+    let bytes = b"first edition on the original shelf";
+    client.write_file(path, bytes, "").await.unwrap();
+    let before = client.stat(path, "").await.unwrap();
+    assert!(before.found && !before.is_error && !before.content_id.is_empty());
+    assert_eq!(before.zone_id, "books");
+    drop(client);
     let (ok, out, err) = cli(
         &e,
         &[
@@ -557,9 +572,30 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
         assert!(ok, "{out} {err}");
     }
 
+    let published_parent = data.join("shared");
+    let backup = tmp.path().join("published-parent-backup");
+    std::fs::rename(&published_parent, &backup).unwrap();
+    common::copy_stopped_data(&backup, &published_parent);
+    let restored = stopped_mounts(&data, &e, "shared");
+    let [shelf] = restored["published_mounts"].as_array().unwrap().as_slice() else {
+        panic!("expected one restored mount, found {restored}");
+    };
+    assert_eq!(shelf["path"], "/shelf");
+    assert_eq!(shelf["grant"]["target_id"], routes[0]["grant"]["target_id"]);
+
     let mut founder = Daemon::spawn(&["--bind-addr", &adv], &e);
     founder.wait_ready(BUDGET).await.unwrap();
     let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+    let mut client = common::Vfs::dial_ready(port, BUDGET).await;
+    for spelling in [path, "/shared/shelf/title"] {
+        assert_eq!(client.read_file(spelling, "").await.unwrap(), bytes);
+        let file = client.stat(spelling, "").await.unwrap();
+        assert!(file.found && !file.is_error);
+        assert_eq!(file.content_id, before.content_id);
+        assert_eq!(file.gen, before.gen);
+        assert_eq!(file.zone_id, before.zone_id);
+    }
+    drop(client);
     assert_eq!(
         release_after_election(&mut rt, "original", "/tree/shelf", "release-original").await,
         1
@@ -582,6 +618,109 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
             .outcome,
         "DEPROVISIONED"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_reads_check_a_restored_parents_current_grant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let id = tmp.path().join("identity");
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let e = env(data.to_str().unwrap(), id.to_str().unwrap(), &addr);
+    let bind = ["--bind-addr", &addr];
+    let catalog = data.join("catalog");
+    let old = tmp.path().join("old-catalog");
+    let current = tmp.path().join("current-catalog");
+    let bytes = b"current edition";
+    {
+        let mut daemon = Daemon::spawn(&bind, &e);
+        daemon.wait_ready(BUDGET).await.unwrap();
+        let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+        for zone in ["books", "catalog"] {
+            after_election(async || rt.zone_create(zone, zone, "").await)
+                .await
+                .unwrap();
+        }
+        for (parent, path, target) in [
+            ("root", "/books", "books"),
+            ("root", "/catalog", "catalog"),
+            ("catalog", "/shelf", "books"),
+        ] {
+            after_election(async || {
+                rt.zone_mount(
+                    parent,
+                    path,
+                    target,
+                    &format!("publish-{parent}-{target}"),
+                    "",
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        }
+        let mut client = common::Vfs::dial_ready(port, BUDGET).await;
+        client
+            .write_file("/books/edition", bytes, "")
+            .await
+            .unwrap();
+    }
+    common::copy_stopped_data(&catalog, &old);
+    {
+        let mut daemon = Daemon::spawn(&bind, &e);
+        daemon.wait_ready(BUDGET).await.unwrap();
+        let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+        assert_eq!(
+            release_after_election(&mut rt, "catalog", "/shelf", "release").await,
+            1
+        );
+        after_election(async || {
+            rt.zone_mount("catalog", "/shelf", "books", "republish", "")
+                .await
+        })
+        .await
+        .unwrap();
+    }
+    std::fs::rename(&catalog, &current).unwrap();
+    std::fs::rename(&old, &catalog).unwrap();
+    {
+        let mut daemon = Daemon::spawn(&bind, &e);
+        daemon.wait_ready(BUDGET).await.unwrap();
+        let mut client = common::Vfs::dial_ready(port, BUDGET).await;
+        assert_eq!(client.read_file("/books/edition", "").await.unwrap(), bytes);
+        let probe = "/catalog/shelf/missing";
+        let status = client.stat(probe, "").await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+        let reason = "target 'books' cannot confirm the published mount 'catalog:/shelf'";
+        assert!(status.message().contains(reason), "{status}");
+        let error = client.read_file(probe, "").await.unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+    std::fs::rename(&catalog, &old).unwrap();
+    std::fs::rename(&current, &catalog).unwrap();
+    let mut daemon = Daemon::spawn(&bind, &e);
+    daemon.wait_ready(BUDGET).await.unwrap();
+    let mut client = common::Vfs::dial_ready(port, BUDGET).await;
+    let path = "/catalog/shelf/edition";
+    assert_eq!(client.read_file(path, "").await.unwrap(), bytes);
+    let file = client.stat(path, "").await.unwrap();
+    assert!(file.found && !file.is_error);
+    assert_eq!(file.zone_id, "books");
+
+    let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
+    assert_eq!(
+        release_after_election(&mut rt, "catalog", "/shelf", "change-shelf").await,
+        1
+    );
+    rt.zone_mount("catalog", "/shelf", "books", "publish-again", "")
+        .await
+        .unwrap();
+    let renewed = client.stat(path, "").await.unwrap();
+    assert!(renewed.found && !renewed.is_error);
+    assert_eq!(renewed.zone_id, "books");
+    assert_eq!(renewed.content_id, file.content_id);
+    assert_eq!(client.read_file(path, "").await.unwrap(), bytes);
 }
 
 /// rc.21 could publish a flat alias while the target was offline. Removing

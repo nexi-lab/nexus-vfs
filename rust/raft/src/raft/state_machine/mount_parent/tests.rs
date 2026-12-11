@@ -205,6 +205,7 @@ fn reservations_recover_in_order_and_show_only_settled_grants() {
             Status::TargetRefused(Decision::PublicationMismatch)
         );
         assert!(source.get_metadata("/index").unwrap().is_none());
+        let before_withdrawal = source.namespace_view().unwrap();
         let unlink = Intent::Unmount {
             path: "/shelf".into(),
         };
@@ -234,6 +235,18 @@ fn reservations_recover_in_order_and_show_only_settled_grants() {
             settle(source, release, Decision::Accepted).status,
             Status::Unmounted
         );
+        // Selecting the next hop uses the same applied view as the incoming grant.
+        let read_shelf =
+            |view: &crate::raft::NamespaceView| view.routed_slot("root", "/shelf", "library", "/docs");
+        assert_eq!(
+            read_shelf(&before_withdrawal).unwrap().unwrap().generation,
+            first_gen
+        );
+        assert!(matches!(
+            read_shelf(&source.namespace_view().unwrap()),
+            Err(crate::raft::RaftError::InvalidState(_))
+        ));
+        drop(before_withdrawal);
         assert_eq!(
             apply(source, accept("new", mount("/shelf"))).status,
             Status::Pending

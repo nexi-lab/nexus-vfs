@@ -132,25 +132,44 @@ impl ZoneConsensus<FullStateMachine> {
         target_zone: &str,
         selected: Option<&crate::raft::mount_parent::SelectedMount>,
     ) -> Result<bool> {
-        let Some(slot) = selected else {
-            return self
-                .confirmed_read(|sm| Ok(sm.mount_reference_target()?.is_none()))
-                .await;
+        Ok(self
+            .read_mount_source(parent_zone, target_zone, selected, |_| Ok(()))
+            .await?
+            .is_some())
+    }
+
+    /// Observe this group at the same applied point used to accept the incoming grant.
+    pub(crate) async fn read_mount_source<T>(
+        &self,
+        parent_zone: &str,
+        target_zone: &str,
+        selected: Option<&crate::raft::mount_parent::SelectedMount>,
+        read: impl FnOnce(&FullStateMachine) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let replica = if let Some(slot) = selected {
+            if slot.target.zone != target_zone {
+                return Ok(None);
+            }
+            self.private_mount_origin(parent_zone, target_zone)?
+        } else {
+            None
         };
-        if slot.target.zone != target_zone {
-            return Ok(false);
-        }
-        let replica = self.private_mount_origin(parent_zone, target_zone)?;
         self.confirmed_read(|sm| {
-            if sm.mount_target_for_declaration()? != Some((slot.target.target, true))
-                || !sm.has_mount_grant(slot.parent, slot.generation, replica)?
-            {
-                return Ok(false);
+            if let Some(slot) = selected {
+                if sm.mount_target_for_declaration()? != Some((slot.target.target, true))
+                    || !sm.has_mount_grant(slot.parent, slot.generation, replica)?
+                {
+                    return Ok(None);
+                }
+                if let Some(lineage) = slot.target.publication {
+                    if sm.file_publication_lineage()? != Some(lineage) {
+                        return Ok(None);
+                    }
+                }
+            } else if sm.mount_reference_target()?.is_some() {
+                return Ok(None);
             }
-            match slot.target.publication {
-                Some(expected) => Ok(sm.file_publication_lineage()? == Some(expected)),
-                None => Ok(true),
-            }
+            read(sm).map(Some)
         })
         .await
     }

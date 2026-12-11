@@ -1,4 +1,6 @@
 //! Operator admission and concurrent installation into an unused data directory.
+#[path = "init_file_zone/alias.rs"]
+mod alias;
 mod common;
 #[path = "init_file_zone/inventory.rs"]
 mod inventory;
@@ -128,9 +130,11 @@ async fn serve_fresh_zone(zone: &str) {
     assert!(before.found && !before.is_error && !before.content_id.is_empty());
     assert_eq!(before.zone_id, zone);
     drop((client, founder));
-    let mut founder = serve();
+    let reopened_port = common::free_port_pair();
+    let reopened_address = format!("127.0.0.1:{reopened_port}");
+    let mut founder = serve_mount(root.path(), &data, zone, &reopened_address);
     founder.wait_ready(BUDGET).await.unwrap();
-    let mut client = common::Vfs::connect_as_agent(port, &agent, BUDGET).await;
+    let mut client = common::Vfs::connect_as_agent(reopened_port, &agent, BUDGET).await;
     assert_eq!(client.read_file(FILE, "").await.unwrap(), bytes);
     let after = client.stat(FILE, "").await.unwrap();
     assert!(after.found && !after.is_error);

@@ -13,7 +13,7 @@ use contracts::lock_state::Locks;
 use super::{validate_path_fast, Kernel, KernelError};
 use crate::core::lock::{normalize_path, shared_lock_to_kernel, KernelLockInfo};
 use crate::core::vfs_router::{
-    extract_zone_from_canonical, project_zone_key, zone_relative_path, MountScan,
+    extract_zone_from_canonical, project_zone_key, zone_relative_path, MountScan, RouteResult,
 };
 
 impl Kernel {
@@ -24,29 +24,38 @@ impl Kernel {
         &self,
         path: &str,
         lookup_zone: &str,
+        captured: Option<&RouteResult>,
     ) -> Result<(Arc<dyn Locks>, String), KernelError> {
         validate_path_fast(path)?;
-        let path = normalize_path(path);
-        let route = self
-            .vfs_router
-            .try_route(&path, lookup_zone)
-            .map_err(|error| {
-                KernelError::from_metastore(
-                    &error,
-                    format!("resolving advisory lock at {path}: {error}"),
-                )
-            })?;
+        let normalized = normalize_path(path);
+        let selected;
+        let route = match captured.filter(|_| normalized == path) {
+            Some(route) => Some(route),
+            None => {
+                selected = self
+                    .vfs_router
+                    .try_route(&normalized, lookup_zone)
+                    .map_err(|error| {
+                        KernelError::from_metastore(
+                            &error,
+                            format!("resolving advisory lock at {normalized}: {error}"),
+                        )
+                    })?;
+                selected.as_ref()
+            }
+        };
+        let path = normalized;
         let coordinator = self.distributed_coordinator();
         if !coordinator.is_initialized(self) {
-            if route.as_ref().is_some_and(|r| r.target_zone_id.is_some()) {
+            if route.is_some_and(|r| r.target_zone_id.is_some()) {
                 return Err(KernelError::IOError(format!(
                     "advisory lock at {path}: the routed zone has no distributed coordinator"
                 )));
             }
             return Ok((self.lock_manager.locks_backend(), path.into_owned()));
         }
-        let zone = route.as_ref().map_or(lookup_zone, |r| r.zone_id.as_str());
-        let key = route.as_ref().map_or_else(
+        let zone = route.map_or(lookup_zone, |r| r.zone_id.as_str());
+        let key = route.map_or_else(
             || path.to_string(),
             |route| route.logical_path(&path).into_owned(),
         );
@@ -58,8 +67,13 @@ impl Kernel {
 
     /// Observational reads use the same zone/key as mutations. An unavailable
     /// replicated domain must never be replaced by a node-local lock table.
-    pub(crate) fn advisory_lock_info(&self, path: &str, zone: &str) -> Option<KernelLockInfo> {
-        let (backend, key) = self.advisory_lock_target(path, zone).ok()?;
+    pub(crate) fn advisory_lock_info(
+        &self,
+        path: &str,
+        zone: &str,
+        route: Option<&RouteResult>,
+    ) -> Option<KernelLockInfo> {
+        let (backend, key) = self.advisory_lock_target(path, zone, route).ok()?;
         backend.get_lock(&key).map(|mut info| {
             info.path = path.to_string();
             shared_lock_to_kernel(info)
@@ -173,7 +187,7 @@ impl Kernel {
         ttl_secs: u64,
         holder_info: &str,
     ) -> Result<Option<String>, KernelError> {
-        let (backend, key) = self.advisory_lock_target(path, contracts::ROOT_ZONE_ID)?;
+        let (backend, key) = self.advisory_lock_target(path, contracts::ROOT_ZONE_ID, None)?;
         let ttl_secs = ttl_secs.min(u32::MAX as u64) as u32;
         if lock_id.is_empty() {
             let generated_id = uuid::Uuid::new_v4().to_string();
@@ -195,7 +209,7 @@ impl Kernel {
 
     /// Release a specific holder, or force-release all holders.
     pub fn sys_unlock(&self, path: &str, lock_id: &str, force: bool) -> Result<bool, KernelError> {
-        let (backend, key) = self.advisory_lock_target(path, contracts::ROOT_ZONE_ID)?;
+        let (backend, key) = self.advisory_lock_target(path, contracts::ROOT_ZONE_ID, None)?;
         if force {
             backend
                 .force_release(&key)
@@ -280,7 +294,6 @@ mod tests {
         let ns = MountNamespace::new(
             Arc::new(MountProjection::default()),
             Box::new(|_, _| Err(MetaStoreError::Unavailable("group is opening".into()))),
-            Box::new(|_, _, _| unreachable!()),
         );
         assert!(k.vfs_router.mount_namespace.set(Arc::new(ns)).is_ok());
         let path = "/library/book";
@@ -335,7 +348,7 @@ mod tests {
             .iter()
             .all(|row| row.path != "/agents/stale"));
         assert_eq!(
-            k.advisory_lock_info("/alias/worker/seat", "root")
+            k.advisory_lock_info("/alias/worker/seat", "root", None)
                 .unwrap()
                 .holders[0]
                 .lock_id,
@@ -375,6 +388,8 @@ mod tests {
         assert!(k
             .sys_lock("/missing/seat", "", 1, 60, "no fallback")
             .is_err());
-        assert!(k.advisory_lock_info("/missing/seat", "root").is_none());
+        assert!(k
+            .advisory_lock_info("/missing/seat", "root", None)
+            .is_none());
     }
 }
