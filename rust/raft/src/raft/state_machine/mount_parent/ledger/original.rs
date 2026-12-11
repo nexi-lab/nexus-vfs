@@ -2,14 +2,19 @@
 use super::*;
 
 impl FullStateMachine {
-    pub(in crate::raft) fn has_original_mount_parent(
+    pub(in crate::raft) fn original_parent_matches(
         &self,
         parent: &Parent,
         backup: [u8; 32],
-    ) -> Result<bool> {
-        Ok(self.mount_parent_identity()?.as_ref() == Some(parent)
-            && self.control_state.get(&original_backup_key())?.as_deref()
-                == Some(backup.as_slice()))
+    ) -> Result<Option<bool>> {
+        let Some(owner) = self.mount_parent_identity()? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            &owner == parent
+                && self.control_state.get(&original_backup_key())?.as_deref()
+                    == Some(backup.as_slice()),
+        ))
     }
 
     pub(in crate::raft) fn original_mount_outcome(

@@ -48,6 +48,11 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
                     original_receipts.push((path, op, receipt));
                 }
             }
+            let nested = operator
+                .zone_mount("library", "/archive", "base", "mount-archive", "")
+                .await
+                .unwrap();
+            assert_eq!(nested.outcome, "MOUNTED");
         }
         {
             let (_daemon, _, mut files) = open_node(&prior, root, port).await;
@@ -58,6 +63,19 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
             );
             let record = files.stream_read_at("/west/events", 0, "").await.unwrap();
             assert!(!record.is_error && record.data == frame);
+            files
+                .create_stream("/east/archive/nested-events", "")
+                .await
+                .unwrap();
+            files
+                .stream_write("/east/archive/nested-events", frame, "")
+                .await
+                .unwrap();
+            let nested = files
+                .stream_read_at("/west/archive/nested-events", 0, "")
+                .await
+                .unwrap();
+            assert!(!nested.is_error && nested.data == frame);
         }
     }
     let data = original.join("data");
@@ -218,6 +236,16 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
             .unwrap();
         assert!(!record.is_error && record.data == b"first");
     }
+    let nested = files
+        .stream_read_at("/west/archive/nested-events", 0, "")
+        .await
+        .unwrap();
+    assert!(!nested.is_error && nested.data == b"first");
+    let archived = operator
+        .zone_mount("library", "/archive", "base", "mount-archive", "")
+        .await
+        .unwrap();
+    assert!(archived.replayed && archived.outcome == "MOUNTED");
     let fresh = operator
         .zone_mount("root", "/east", "library", "confirm-recovered-east", "")
         .await
@@ -269,6 +297,12 @@ fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_p
         .unwrap()
     };
     // Keep a separately verified cut across the simulated loss of the controller.
+    let library_source = VerifiedMountReplica::read(
+        &ZonePersistence::open(data, "library").unwrap(),
+        original.raft_sha256,
+        original.state_sha256,
+    )
+    .unwrap();
     let checkpoint = source();
     let restart_checkpoint = source();
     let id = nexus_raft::distributed_coordinator::read_node_id(data)
@@ -370,6 +404,14 @@ fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_p
             let result = resumed.adopt(path, &base, base_id, base_cut).await.unwrap();
             assert_eq!(result.status, Status::Mounted, "{path}");
         }
+        let intermediate = VerifiedMountParent::resume(library_source, group.clone())
+            .await
+            .unwrap();
+        let nested = intermediate
+            .adopt("/archive", &base, base_id, base_cut)
+            .await
+            .unwrap();
+        assert_eq!(nested.status, Status::Mounted);
         let retired = group
             .consensus_node()
             .commit_mount_reference(Operation::Retire {
