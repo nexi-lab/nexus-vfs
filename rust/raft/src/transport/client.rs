@@ -1563,8 +1563,7 @@ pub async fn call_discover_zones_rpc(
     let mut client = connect_zone_api(peer_addr, tls, timeout_secs, "DiscoverZones").await?;
     let response = client
         .discover_zones(DiscoverZonesRequest {})
-        .await
-        .map_err(|e| TransportError::Rpc(format!("DiscoverZones RPC failed: {e}")))?
+        .await?
         .into_inner();
 
     Ok(response
