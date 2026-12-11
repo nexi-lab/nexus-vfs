@@ -131,3 +131,100 @@ async fn losing_the_reply_after_log_append_keeps_the_outcome_unknown() {
     assert!(error.proposal_outcome_unknown());
     assert_eq!(handle.last_index(), last_index + 1);
 }
+
+#[cfg(all(feature = "grpc", has_protos))]
+#[path = "common/zone_cluster.rs"]
+mod cluster;
+#[cfg(all(feature = "grpc", has_protos))]
+mod common;
+
+#[cfg(all(feature = "grpc", has_protos))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsent_counter_commits_once_through_a_replacement_leader() {
+    use cluster::{consensus, eventually, found, join_as_learner, stop, Node, ZONE};
+    use nexus_raft::transport::{call_join_zone_rpc, NodeAddress, PeerMap, RaftClientPool};
+    use std::sync::{Arc, RwLock};
+
+    let [a, b, c] = [Node::new(), Node::new(), Node::new()];
+    let founder = found(&a, vec![]).await;
+    let second = b.start(vec![a.bind.clone()]).await;
+    let third = c.start(vec![a.bind.clone(), b.bind.clone()]).await;
+    for (node, manager) in [(&b, &second), (&c, &third)] {
+        join_as_learner(manager, node, &a, &node.endpoint()).await;
+        eventually("promote the caught-up voter", || async {
+            call_join_zone_rpc(
+                &a.endpoint(),
+                ZONE,
+                node.id,
+                &node.endpoint(),
+                false,
+                None,
+                5,
+            )
+            .await
+            .is_ok_and(|reply| reply.success)
+        })
+        .await;
+    }
+    eventually(
+        "all three voters to apply the original election and membership",
+        || async {
+            [&founder, &second, &third].iter().all(|member| {
+                let local = consensus(member);
+                local.leader_id() == Some(a.id) && local.voters().len() == 3
+            })
+        },
+    )
+    .await;
+
+    // Only this proposal handle's connection to the current leader is unavailable.
+    // The voters still exchange Raft messages until the founder actually stops.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut routes = PeerMap::new(c.id);
+    routes.observe(
+        a.id,
+        NodeAddress::new(a.id, format!("http://{}", closed.local_addr().unwrap())),
+    );
+    routes.observe(b.id, NodeAddress::new(b.id, b.endpoint()));
+    let mut writer = consensus(&third);
+    writer.set_forward_ctx(
+        RaftClientPool::new(),
+        Arc::new(RwLock::new(routes)),
+        ZONE.into(),
+    );
+    let key = "/failover-counter";
+    let mut proposal = Box::pin(writer.propose(Command::AdjustCounter {
+        key: key.into(),
+        delta: 1,
+    }));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), proposal.as_mut())
+            .await
+            .is_err(),
+        "a failed dial ended the request before an election"
+    );
+    assert_eq!(
+        consensus(&founder)
+            .read_linearizable(|sm| sm.get_metadata(key))
+            .await
+            .unwrap()
+            .unwrap(),
+        None
+    );
+    let ((), result) = tokio::join!(stop(founder), proposal);
+    result.unwrap();
+    for survivor in [&second, &third] {
+        let node = consensus(survivor);
+        assert_ne!(node.leader_id().unwrap(), a.id);
+        let bytes = node
+            .read_linearizable(|sm| sm.get_metadata(key))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(i64::from_be_bytes(bytes.try_into().unwrap()), 1);
+    }
+    stop(third).await;
+    stop(second).await;
+}
