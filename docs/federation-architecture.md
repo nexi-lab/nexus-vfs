@@ -471,7 +471,7 @@ safety argument is that it only rides the encrypted overlay.
 
 The standalone witness binary derives `node_id = hostname_to_node_id(hostname)` (SHA-256 of hostname).  Witnesses live at well-known addresses, so binding identity to hostname is sufficient for them.  A witness never founds a zone: it joins each boot zone (root and `NEXUS_FEDERATION_ZONES`) on its own through JoinZone against `NEXUS_PEERS`, resumes a zone it holds on disk from its stored ConfState, and opens any other zone when a member's message reaches it.
 
-A witness reports the highest committed index it has applied. Installing a snapshot advances that position even when no later entry arrives. A full application image must describe the same index as its Raft snapshot envelope. A witness can also install its native empty-body snapshot. After restart it recovers the installed position and applies the committed suffix. Newer entries already on disk remain pending until Raft commits them.
+A witness reports the highest committed index it has applied. Installing a snapshot advances that position even when no later entry arrives. A full application image must describe the same index as its Raft snapshot envelope. A witness can also install its native empty-body snapshot. After restart it recovers the installed position and applies the committed suffix. Newer entries already on disk remain pending until Raft commits them. A snapshot from a volume with Raft file publication requires a full managed member prepared for the file format. Members check this requirement before queuing a received snapshot and when opening stored state.
 
 #### 6.3.2 Federation Control-Plane API Surface
 
