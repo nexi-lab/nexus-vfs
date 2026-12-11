@@ -48,11 +48,46 @@ async fn check_default_query_on_follower(member: &Member) {
     );
 }
 
-async fn write(client: &mut common::Vfs, bytes: &[u8]) -> WriteResponse {
+fn initialize(
+    binary: &str,
+    root: &std::path::Path,
+    data: &std::path::Path,
+    zones: &[&str],
+) -> (u64, Vec<serde_json::Value>) {
+    let result = std::process::Command::new(binary)
+        .arg("--identity-dir")
+        .arg(root.join("founder-identity"))
+        .arg("--node-home")
+        .arg(data)
+        .arg("init-file-zone")
+        .args(zones)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let node_id = nexus_raft::distributed_coordinator::read_node_id(data)
+        .unwrap()
+        .unwrap();
+    let receipts = std::str::from_utf8(&result.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["node_id"], node_id.to_string());
+            row
+        })
+        .collect();
+    (node_id, receipts)
+}
+
+async fn write(client: &mut common::Vfs, path: &str, bytes: &[u8]) -> WriteResponse {
     let ack = client
         .rpc()
         .write(WriteRequest {
-            path: FILE.into(),
+            path: path.into(),
             content: bytes.to_vec(),
             ..Default::default()
         })
@@ -69,11 +104,11 @@ async fn write(client: &mut common::Vfs, bytes: &[u8]) -> WriteResponse {
     ack
 }
 
-async fn verify(client: &mut common::Vfs, ack: &WriteResponse, bytes: &[u8]) {
+async fn verify(client: &mut common::Vfs, path: &str, ack: &WriteResponse, bytes: &[u8]) {
     let read = client
         .rpc()
         .read(ReadRequest {
-            path: FILE.into(),
+            path: path.into(),
             ..Default::default()
         })
         .await
@@ -92,7 +127,7 @@ async fn verify(client: &mut common::Vfs, ack: &WriteResponse, bytes: &[u8]) {
         read.content == bytes,
         "regular file returned different bytes"
     );
-    let stat = client.stat(FILE, "").await.unwrap();
+    let stat = client.stat(path, "").await.unwrap();
     assert!(
         stat.found && !stat.is_error,
         "{}",
@@ -111,24 +146,10 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
         std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into());
     let (ca, key) = generate_zone_ca("root").unwrap();
     let data = tmp.path().join("founder");
-    let init = std::process::Command::new(&binary)
-        .arg("--identity-dir")
-        .arg(tmp.path().join("founder-identity"))
-        .arg("--node-home")
-        .arg(&data)
-        .args(["init-file-zone", ZONE])
-        .output()
-        .unwrap();
-    assert!(
-        init.status.success(),
-        "{}",
-        String::from_utf8_lossy(&init.stderr)
-    );
-    let receipt: serde_json::Value = serde_json::from_slice(&init.stdout).unwrap();
-    let node_id = nexus_raft::distributed_coordinator::read_node_id(&data)
-        .unwrap()
-        .unwrap();
-    assert_eq!(receipt["node_id"], node_id.to_string());
+    let (node_id, receipts) = initialize(&binary, tmp.path(), &data, &[ZONE]);
+    let [receipt] = receipts.as_slice() else {
+        panic!("expected one file volume")
+    };
     let original_lineage = uuid::Uuid::parse_str(receipt["publication"].as_str().unwrap()).unwrap();
     let a = Member::with_data(tmp.path(), data, node_id, &ca, &key);
     let [b, c] = [2, 3].map(|id| Member::new(tmp.path(), id, &ca, &key));
@@ -146,7 +167,7 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
         tls: lib::transport_primitives::SharedTlsConfig::new(Some(b.tls.clone())),
         ..Default::default()
     };
-    let original = await_endpoints(expected, all.to_vec(), config.clone()).await;
+    let original = await_endpoints(ZONE, expected, all.to_vec(), config.clone()).await;
     let mut live = [(&a, founder), (&b, left), (&c, right)];
     let writer_index = live
         .iter()
@@ -171,13 +192,19 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
         .expect("selected zone has a publication lineage");
     assert_eq!(published, original_lineage);
     let pair = vec![left_member.endpoint(), right_member.endpoint()];
-    let check_majority =
-        || await_endpoints(all.iter().cloned().collect(), pair.clone(), config.clone());
+    let check_majority = || {
+        await_endpoints(
+            ZONE,
+            all.iter().cloned().collect(),
+            pair.clone(),
+            config.clone(),
+        )
+    };
 
     let mut origin = writing.connect_agent(&agent, BUDGET).await;
-    let first = write(&mut origin, b"superseded").await;
+    let first = write(&mut origin, FILE, b"superseded").await;
     let bytes = (0..131_073).map(|v| (v % 251) as u8).collect::<Vec<_>>();
-    let ack = write(&mut origin, &bytes).await;
+    let ack = write(&mut origin, FILE, &bytes).await;
     assert!(ack.gen > first.gen);
     drop(writer);
     drop(origin);
@@ -201,8 +228,8 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     let mut reader = left_member.connect_agent(&agent, BUDGET).await;
     let mut peer = right_member.connect_agent(&agent, BUDGET).await;
     tokio::join!(
-        verify(&mut reader, &ack, &bytes),
-        verify(&mut peer, &ack, &bytes)
+        verify(&mut reader, FILE, &ack, &bytes),
+        verify(&mut peer, FILE, &ack, &bytes)
     );
     drop((left, right, reader, peer));
     let (left, right) = tokio::join!(
@@ -238,13 +265,13 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     let mut reader = left_member.connect_agent(&agent, BUDGET).await;
     let mut peer = right_member.connect_agent(&agent, BUDGET).await;
     tokio::join!(
-        verify(&mut reader, &ack, &bytes),
-        verify(&mut peer, &ack, &bytes)
+        verify(&mut reader, FILE, &ack, &bytes),
+        verify(&mut peer, FILE, &ack, &bytes)
     );
     let next = b"next version from a surviving writer";
-    let next_ack = write(&mut peer, next).await;
+    let next_ack = write(&mut peer, FILE, next).await;
     assert!(next_ack.gen > ack.gen);
-    verify(&mut reader, &next_ack, next).await;
+    verify(&mut reader, FILE, &next_ack, next).await;
 
     let (_survivor, offline) = if cold.leader == left_member.id {
         (left, right)
@@ -260,3 +287,6 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     let unavailable = elected.confirm_publication(&binary, ZONE, published);
     assert!(!unavailable.status.success() && unavailable.stdout.is_empty());
 }
+
+#[path = "mixed_volume.rs"]
+mod mixed_volume;
