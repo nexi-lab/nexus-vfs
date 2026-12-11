@@ -260,7 +260,7 @@ fn ready_group(zm: &ZoneManager, zone: &str) -> Result<std::sync::Arc<ZoneHandle
         .get_zone(zone)
         .ok_or_else(|| anyhow!("recovery replica '{zone}' is unavailable"))?;
     ensure!(
-        group.wait_for_leader(LEADER_TIMEOUT),
+        zm.registry().wait_for_zone_leader(zone, LEADER_TIMEOUT),
         "no leader for recovery replica '{zone}'"
     );
     Ok(group)
@@ -326,7 +326,7 @@ async fn recover_routes(
 fn check_deletions(zm: &ZoneManager, epoch: &str, input: &Manifest) -> Result<()> {
     if let Some(group) = zm.get_zone(epoch) {
         ensure!(
-            group.wait_for_leader(LEADER_TIMEOUT),
+            zm.registry().wait_for_zone_leader(epoch, LEADER_TIMEOUT),
             "no leader for '{epoch}'"
         );
         zm.runtime_handle().block_on(async {
