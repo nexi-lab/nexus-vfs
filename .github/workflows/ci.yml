@@ -541,10 +541,19 @@ jobs:
           done
           echo '::error::the founder cluster did not finish startup'; cat zoned.log; exit 1
 
+      - name: Install the published 0.8.15 operator client
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=nexus-ai-fs-vfs-client-0.8.15.tgz
+          curl -fsSL --retry 3 "https://sudowork-runtime-1309794936.cos.accelerate.myqcloud.com/nexus-vfs/clients/node/0.8.15/$archive" -o "$archive"
+          echo "c6667d943d82c987e17eb5c03a7b8435e31b05e2387a7f960890299fafdc1e62  $archive" | sha256sum --check --strict
+          npm install --prefix "$RUNNER_TEMP/prior-node-client" --ignore-scripts --no-audit --no-fund "./$archive"
+
       - name: Session-mint gate
         working-directory: clients/node
         env:
           NEXUS_ZONE_API_ENDPOINT: 127.0.0.1:22127
+          NEXUS_PRIOR_NODE_CLIENT: ${{ runner.temp }}/prior-node-client/node_modules/@nexus-ai-fs/vfs-client/dist/index.js
           # The founder's enrollment listener, which serves the signed revocation list.
           NEXUS_ENROLLMENT_ENDPOINT: 127.0.0.1:22128
           NEXUS_USER_RUNTIME_BIN: ${{ github.workspace }}/target/debug/nexusd-cluster
