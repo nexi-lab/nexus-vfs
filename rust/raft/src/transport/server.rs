@@ -2977,14 +2977,9 @@ impl WitnessZoneRegistry {
         config: crate::raft::RaftConfig,
         runtime_handle: &tokio::runtime::Handle,
     ) -> Result<ZoneConsensus<WitnessStateMachine>> {
-        use crate::raft::RaftStorage;
-
-        // Zone-specific storage
         let zone_path = self.base_path.join(zone_id);
-        let store = super::open_zone_store(zone_path.join("sm"))?;
-        let raft_storage = RaftStorage::open(zone_path.join("raft")).map_err(|e| {
-            TransportError::Connection(format!("Failed to open raft storage: {}", e))
-        })?;
+        let (raft_storage, store) =
+            super::open_zone_stores(zone_path.join("raft"), zone_path.join("sm"))?;
         let state_machine = WitnessStateMachine::new(&store).map_err(|e| {
             TransportError::Connection(format!("Failed to create witness state machine: {}", e))
         })?;
