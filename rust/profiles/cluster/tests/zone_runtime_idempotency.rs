@@ -13,6 +13,8 @@
 //!      exactly once.
 
 mod common;
+#[path = "zone_runtime_idempotency/rollback.rs"]
+mod rollback;
 
 use std::time::Duration;
 
