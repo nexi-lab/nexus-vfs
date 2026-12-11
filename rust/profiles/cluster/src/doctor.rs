@@ -2,7 +2,9 @@
 //! data directory, aligned by construction with the checks daemon boot runs.
 
 mod file_backup;
+mod mount_backup;
 pub(super) use file_backup::verify_file_backup;
+pub(super) use mount_backup::verify_mount_backup;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

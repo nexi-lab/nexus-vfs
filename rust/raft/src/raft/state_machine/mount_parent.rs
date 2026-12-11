@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(all(feature = "grpc", has_protos))]
 mod inspection;
 #[cfg(all(feature = "grpc", has_protos))]
-pub use inspection::{inspect_published_mounts, PublishedMounts};
+pub use inspection::{inspect_original_mount_backup, inspect_published_mounts, PublishedMounts};
 
 pub(super) const NAMESPACE: &str = "zone-mount-parent-v1";
 pub type Id = [u8; 16];

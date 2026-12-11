@@ -132,14 +132,15 @@ impl RaftStorage {
         Self::new(store)
     }
 
-    pub(crate) fn database_path(directory: &std::path::Path) -> std::path::PathBuf {
+    /// Database file containing this replica's Raft log and HardState.
+    pub fn database_path(directory: &std::path::Path) -> std::path::PathBuf {
         directory.join(RAFT_DB_FILE)
     }
 
     /// Read one durable image without initializing or repairing the source.
     #[cfg(all(feature = "grpc", has_protos))]
     pub fn inspect(path: &std::path::Path) -> Result<StoppedRaftState> {
-        super::zone_persistence::ColdRead::Audit.read(&path.join(RAFT_DB_FILE), |txn| {
+        super::zone_persistence::ColdRead::Audit.read(&Self::database_path(path), |txn| {
             let db_error = |err: redb::StorageError| RaftError::Storage(err.to_string());
             let open = |name| {
                 txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(name))

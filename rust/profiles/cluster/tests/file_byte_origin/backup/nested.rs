@@ -1,55 +1,11 @@
-use super::{common, inspect, json_output, publication_digest, sha256, submit_import, BUDGET};
-use lib::transport_primitives::SharedTlsConfig;
-use nexus_raft::transport::{
-    proto::nexus::raft::raft_query_response, ClientConfig, RaftApiClient, TlsConfig,
+use super::{
+    common, inspect, json_output, node_tls, open_node, publication_digest, sha256, submit_import,
+    BUDGET,
 };
+use lib::transport_primitives::SharedTlsConfig;
+use nexus_raft::transport::{proto::nexus::raft::raft_query_response, ClientConfig, RaftApiClient};
 use serde_json::json;
-use std::{fs, path::Path};
-
-fn node_tls(data: &Path) -> TlsConfig {
-    let tls = data.join("tls");
-    TlsConfig {
-        ca_pem: fs::read(tls.join("ca.pem")).unwrap(),
-        cert_pem: fs::read(tls.join("node.pem")).unwrap(),
-        key_pem: fs::read(tls.join("node-key.pem")).unwrap(),
-    }
-}
-
-async fn open_node(
-    binary: &str,
-    root: &Path,
-    port: u16,
-) -> (common::Daemon, common::ZoneRuntime, common::Vfs) {
-    let address = format!("127.0.0.1:{port}");
-    let data = root.join("data");
-    let identity = root.join("identity");
-    let disk = root.join("disk");
-    let mut daemon = common::Daemon::spawn_binary(
-        binary,
-        &[
-            "--bind-addr",
-            &address,
-            "--advertise-addr",
-            &address,
-            "--data-dir",
-            data.to_str().unwrap(),
-            "--identity-dir",
-            identity.to_str().unwrap(),
-            "--root-path",
-            disk.to_str().unwrap(),
-            "--cluster-init",
-            "base",
-        ],
-        &[("RUST_LOG", common::LOG_FILTER)],
-    );
-    daemon.wait_ready(BUDGET).await.unwrap();
-    let tls = node_tls(&data);
-    let operator =
-        common::ZoneRuntime::dial_tls(port, &tls.ca_pem, &tls.cert_pem, &tls.key_pem, BUDGET).await;
-    let files =
-        common::Vfs::connect_mtls(port, &tls.ca_pem, &tls.cert_pem, &tls.key_pem, BUDGET).await;
-    (daemon, operator, files)
-}
+use std::fs;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]

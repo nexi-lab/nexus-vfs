@@ -1,6 +1,8 @@
 use super::common;
 #[path = "backup/disks.rs"]
 mod disks;
+#[path = "backup/mounts.rs"]
+mod mounts;
 #[path = "backup/nested.rs"]
 mod nested;
 use disks::{Disks, Layout};
@@ -8,10 +10,56 @@ use nexus_raft::raft::{
     file_publication_trials::{ImportPage, Operation, PAGE},
     Command, CommandResult,
 };
+use nexus_raft::transport::TlsConfig;
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command as Cli, time::Duration};
 
 const BUDGET: Duration = Duration::from_secs(60);
+
+fn node_tls(data: &Path) -> TlsConfig {
+    let tls = data.join("tls");
+    TlsConfig {
+        ca_pem: fs::read(tls.join("ca.pem")).unwrap(),
+        cert_pem: fs::read(tls.join("node.pem")).unwrap(),
+        key_pem: fs::read(tls.join("node-key.pem")).unwrap(),
+    }
+}
+
+async fn open_node(
+    binary: &str,
+    root: &Path,
+    port: u16,
+) -> (common::Daemon, common::ZoneRuntime, common::Vfs) {
+    let address = format!("127.0.0.1:{port}");
+    let data = root.join("data");
+    let identity = root.join("identity");
+    let disk = root.join("disk");
+    let mut daemon = common::Daemon::spawn_binary(
+        binary,
+        &[
+            "--bind-addr",
+            &address,
+            "--advertise-addr",
+            &address,
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--identity-dir",
+            identity.to_str().unwrap(),
+            "--root-path",
+            disk.to_str().unwrap(),
+            "--cluster-init",
+            "base",
+        ],
+        &[("RUST_LOG", common::LOG_FILTER)],
+    );
+    daemon.wait_ready(BUDGET).await.unwrap();
+    let tls = node_tls(&data);
+    let operator =
+        common::ZoneRuntime::dial_tls(port, &tls.ca_pem, &tls.cert_pem, &tls.key_pem, BUDGET).await;
+    let files =
+        common::Vfs::connect_mtls(port, &tls.ca_pem, &tls.cert_pem, &tls.key_pem, BUDGET).await;
+    (daemon, operator, files)
+}
 
 fn inspect(data: &Path, zone: &str, mode: &[&str]) -> std::process::Output {
     Cli::new(common::bin())
