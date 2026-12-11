@@ -824,7 +824,7 @@ impl ZoneRaftRegistry {
         backup: super::mount_references::OriginalTargetBackup,
         runtime_handle: &tokio::runtime::Handle,
     ) -> Result<super::mount_references::VerifiedMountTarget, TransportError> {
-        contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, zone_id)
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone_id)
             .map_err(|e| TransportError::Connection(e.to_string()))?;
         let config = RaftConfig {
             id: self.node_id_for_zone(zone_id),
