@@ -267,3 +267,77 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     let unavailable = elected.confirm_publication(&binary, ZONE, published);
     assert!(!unavailable.status.success() && unavailable.stdout.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admitted_voter_recovers_its_file_mount_after_the_founder_stops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let binary = common::bin();
+    let data = tmp.path().join("founder");
+    let (id, _) = nexus_raft::raft::prepare_file_founder(&data, ZONE, None)
+        .await
+        .unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let a = Member::with_data(tmp.path(), data, id, &ca, &key);
+    let [b, c] = [2, 3].map(|id| Member::new(tmp.path(), id, &ca, &key));
+    for member in [&b, &c] {
+        common::declare_voter(&member.identity, ZONE);
+    }
+    drop(a.start(binary, ZONE, BUDGET).await);
+    let agent = a.mint_agent("file-reader");
+    let founder = a.start(binary, ZONE, BUDGET).await;
+    let bytes = b"acknowledged before voter admission";
+    let mut client = a.connect_agent(&agent, BUDGET).await;
+    let original = write(&mut client, bytes).await;
+    drop(client);
+    let routes =
+        nexus_raft::transport::call_discover_zones_rpc(&a.endpoint(), Some(a.tls.clone()), 10)
+            .await
+            .unwrap();
+    let paths = routes.iter().filter(|route| route.zone_id == ZONE).count();
+    assert!(paths > 0);
+    let _second = b.discover(binary, &a, BUDGET).await;
+    let mut third = c.spawn_discovering(binary, &[&a, &b]);
+    third
+        .wait_for_log("ConfState naming this node installed", BUDGET)
+        .await
+        .unwrap();
+    drop(founder);
+    third
+        .wait_for_log("VFS data plane ready", BUDGET)
+        .await
+        .unwrap();
+
+    let config = ClientConfig {
+        tls: lib::transport_primitives::SharedTlsConfig::new(Some(b.tls.clone())),
+        ..Default::default()
+    };
+    let expected = [&a, &b, &c].map(Member::endpoint).into_iter().collect();
+    await_endpoints(
+        ZONE,
+        BUDGET,
+        expected,
+        vec![b.endpoint(), c.endpoint()],
+        config,
+    )
+    .await;
+    let mut client = c.connect_agent(&agent, BUDGET).await;
+    verify(&mut client, &original, bytes).await;
+    let next = write(&mut client, b"surviving voter").await;
+    drop((client, third));
+
+    let mut cold = c.spawn_discovering(binary, &[&b]);
+    cold.wait_for_log("VFS data plane ready", BUDGET)
+        .await
+        .unwrap();
+    let mut client = c.connect_agent(&agent, BUDGET).await;
+    verify(&mut client, &next, b"surviving voter").await;
+    drop((client, cold));
+    tokio::task::block_in_place(|| {
+        let stopped = c.open_manager();
+        assert_eq!(
+            stopped.get_links_count(ZONE).unwrap(),
+            Some(i64::try_from(3 * paths).unwrap())
+        );
+        stopped.shutdown();
+    });
+}
