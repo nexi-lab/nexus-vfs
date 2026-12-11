@@ -1,9 +1,5 @@
-use super::{
-    common, inspect, json_output, node_tls, open_node, publication_digest, sha256, submit_import,
-    BUDGET,
-};
-use lib::transport_primitives::SharedTlsConfig;
-use nexus_raft::transport::{proto::nexus::raft::raft_query_response, ClientConfig, RaftApiClient};
+use super::{common, inspect, json_output, open_node, publication_digest, sha256, submit_import};
+use nexus_raft::transport::proto::nexus::raft::raft_query_response;
 use serde_json::json;
 use std::fs;
 
@@ -56,21 +52,7 @@ async fn both_zone_backups_preserve_their_version_of_one_nested_filename() {
             .unwrap();
         assert!(files.read_file(first_path, "").await.unwrap() == target_body);
 
-        let config = ClientConfig {
-            tls: SharedTlsConfig::new(Some(node_tls(&original.join("data")))),
-            ..Default::default()
-        };
-        let mut catalog = RaftApiClient::connect(&format!("https://127.0.0.1:{port}"), config)
-            .await
-            .unwrap()
-            .with_zone_id("catalog".into());
-        tokio::time::timeout(BUDGET, async {
-            while !catalog.get_cluster_info().await.unwrap().is_leader {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("the original catalog elects its voter before the attributed write");
+        let mut catalog = super::elected_zone(&original.join("data"), port, "catalog").await;
         let reply = catalog
             .get_metadata("/east", "catalog", true)
             .await

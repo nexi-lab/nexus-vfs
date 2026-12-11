@@ -25,6 +25,27 @@ fn node_tls(data: &Path) -> TlsConfig {
     }
 }
 
+async fn elected_zone(data: &Path, port: u16, zone: &str) -> nexus_raft::transport::RaftApiClient {
+    use lib::transport_primitives::SharedTlsConfig;
+    use nexus_raft::transport::{ClientConfig, RaftApiClient};
+    let config = ClientConfig {
+        tls: SharedTlsConfig::new(Some(node_tls(data))),
+        ..Default::default()
+    };
+    let mut client = RaftApiClient::connect(&format!("https://127.0.0.1:{port}"), config)
+        .await
+        .unwrap()
+        .with_zone_id(zone.into());
+    tokio::time::timeout(BUDGET, async {
+        while !client.get_cluster_info().await.unwrap().is_leader {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the released zone elects its original voter");
+    client
+}
+
 async fn open_node(
     binary: &str,
     root: &Path,
