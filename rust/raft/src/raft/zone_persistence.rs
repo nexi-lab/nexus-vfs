@@ -172,8 +172,16 @@ impl ZonePersistence {
 
     /// Fail closed on an unreadable removal marker when verifying a backup.
     #[cfg(all(feature = "grpc", has_protos))]
-    pub(super) fn marked_for_removal(&self) -> io::Result<bool> {
-        self.tombstone_path.try_exists()
+    pub(super) fn require_retained_backup(&self) -> super::Result<()> {
+        let path = self.zone_path.display();
+        if self.tombstone_path.try_exists().map_err(|error| {
+            super::RaftError::Storage(format!("inspect removal marker for {path}: {error}"))
+        })? {
+            return Err(super::RaftError::InvalidState(format!(
+                "replica {path} is marked for removal"
+            )));
+        }
+        Ok(())
     }
 
     /// Does `dir` look like a zone's storage directory — the `raft/` + `sm` pair this

@@ -27,13 +27,7 @@ impl VerifiedMountReplica {
             .file_name()
             .and_then(|v| v.to_str())
             .ok_or_else(|| RaftError::Config("invalid zone directory name".into()))?;
-        if source.marked_for_removal().map_err(|error| {
-            RaftError::Storage(format!("inspect removal marker for '{zone}': {error}"))
-        })? {
-            return Err(RaftError::InvalidState(format!(
-                "replica '{zone}' is marked for removal"
-            )));
-        }
+        source.require_retained_backup()?;
         let log = verified_copy(
             &RaftStorage::database_path(&source.raft_path()),
             raft_sha256,
