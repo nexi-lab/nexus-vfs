@@ -484,8 +484,7 @@ struct ForwardContext {
     /// Cached API-level client for leader forwarding.
     /// Lazily connected on first use, evicted and reconnected on error.
     /// `Arc<tokio::sync::Mutex<..>>` so `ForwardContext` stays Clone + Send.
-    cached_api_client:
-        std::sync::Arc<tokio::sync::Mutex<Option<(String, crate::transport::RaftApiClient)>>>,
+    cached_api_client: std::sync::Arc<tokio::sync::Mutex<Option<crate::transport::ForwardClient>>>,
 }
 
 pub struct ZoneConsensus<S: StateMachine + 'static> {

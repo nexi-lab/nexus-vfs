@@ -696,26 +696,8 @@ where
 // DiscoverZones-based fresh-joiner auto-discovery.  See
 // `docs/federation-architecture.md` § 6.3.1 for the unified matrix.
 
-/// Read the persisted node ID, or mint a fresh random one and persist it.
-///
-/// SSOT for raft node identity under the opaque-ID contract.  See
-/// [`NODE_ID_FILE`] for the rationale and on-disk format.
-///
-/// First-ever boot (and post-`rm -rf $NEXUS_DATA_DIR` rejoin) lands
-/// in the mint branch: `rand::random::<u64>()` produces a fresh ID,
-/// retried once if it happens to be 0 (raft-rs reserves 0 as
-/// "no node").  The mint is atomic — `write` to `<file>.tmp` then
-/// `rename` to `<file>` — so a crash between sample and persist
-/// either leaves the old ID intact or no file at all (next boot
-/// re-mints).  Two daemons sharing a data dir would race here, but
-/// that configuration is operator error: a single
-/// `<NEXUS_DATA_DIR>` is bound to a single daemon.
-/// Mint or load the node-identity file at `<zones_dir>/.node_id`.
-///
-/// Public so the cluster-profile binary's `run_daemon` boot path
-/// shares this single SSOT for raft node identity.  See
-/// `bootstrap_or_join_zone` for why opaque random IDs are required
-/// under raft-rs 0.7's stale-`Progress` heartbeat invariant.
+/// Load this data directory's Raft node ID, publishing a fresh nonzero ID on first boot.
+/// Concurrent initializers return the ID whose complete eight-byte file won publication.
 pub fn read_or_mint_node_id(zones_dir: &str) -> Result<u64, String> {
     use std::io::Write;
 
@@ -736,20 +718,35 @@ pub fn read_or_mint_node_id(zones_dir: &str) -> Result<u64, String> {
         }
     }
     let final_path = dir.join(NODE_ID_FILE);
-    let tmp_path = dir.join(format!("{NODE_ID_FILE}.tmp"));
-    {
-        let mut tmp = std::fs::File::create(&tmp_path)
-            .map_err(|e| format!("create tmp node id file '{}': {e}", tmp_path.display()))?;
-        tmp.write_all(&id.to_be_bytes())
-            .map_err(|e| format!("write tmp node id file '{}': {e}", tmp_path.display()))?;
-        tmp.sync_all()
-            .map_err(|e| format!("sync tmp node id file '{}': {e}", tmp_path.display()))?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| format!("stage node id in '{}': {e}", dir.display()))?;
+    staged
+        .write_all(&id.to_be_bytes())
+        .and_then(|()| staged.as_file().sync_all())
+        .map_err(|e| format!("write staged node id for '{}': {e}", final_path.display()))?;
+    match staged.persist_noclobber(&final_path) {
+        Ok(_) => {}
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return read_node_id(dir)?.ok_or_else(|| {
+                format!(
+                    "node id disappeared after publication at '{}'",
+                    final_path.display()
+                )
+            });
+        }
+        Err(e) => {
+            return Err(format!(
+                "publish node id '{}': {}",
+                final_path.display(),
+                e.error
+            ))
+        }
     }
-    lib::file_durability::replace_file(&tmp_path, &final_path).map_err(|e| {
+    #[cfg(unix)]
+    lib::file_durability::sync_directory(dir).map_err(|e| {
         format!(
-            "rename '{}' -> '{}': {e}",
-            tmp_path.display(),
-            final_path.display(),
+            "sync directory after publishing node id '{}': {e}",
+            dir.display()
         )
     })?;
     tracing::info!(local_node_id = id, "local_node_id minted and persisted");
