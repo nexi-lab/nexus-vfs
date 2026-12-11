@@ -741,6 +741,59 @@ fn mounted_library(dir: &Path) -> (Arc<ZoneManager>, Arc<Kernel>) {
     (manager, kernel)
 }
 
+#[test]
+fn orderly_federation_shutdown_releases_kernel_and_reopens_the_root() {
+    let data = tempfile::tempdir().unwrap();
+    let addr = address();
+    let manager = node(41, data.path(), &addr);
+    assert!(manager
+        .create_zone("root")
+        .unwrap()
+        .wait_for_leader(Duration::from_secs(10)));
+    let kernel = build_kernel(&manager, &addr);
+    let peer_service = manager.blob_fetcher_slot().read().clone().unwrap();
+    let kernel_lifetime = Arc::downgrade(&kernel);
+    let manager_lifetime = Arc::downgrade(&manager);
+    store(&manager, "root")
+        .put(
+            "/saved",
+            FileMetadata {
+                path: "/saved".into(),
+                size: 17,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    manager.shutdown();
+    drop((kernel, manager));
+    assert!(
+        kernel_lifetime.upgrade().is_none(),
+        "peer serving retained the stopped kernel"
+    );
+    assert!(
+        manager_lifetime.upgrade().is_none(),
+        "the stopped manager retained a strong owner"
+    );
+    let recovered = node(41, data.path(), &addr);
+    assert!(recovered
+        .get_zone("root")
+        .unwrap()
+        .wait_for_leader(Duration::from_secs(10)));
+    assert_eq!(
+        store(&recovered, "root")
+            .get("/saved")
+            .unwrap()
+            .unwrap()
+            .size,
+        17
+    );
+    let retired = recovered
+        .runtime_handle()
+        .block_on(peer_service.read_in_zone("root", "/saved"));
+    assert!(retired.is_err());
+    recovered.shutdown();
+}
+
 fn node(id: u64, dir: &Path, addr: &str) -> Arc<ZoneManager> {
     ZoneManager::with_node_id(
         "nested-zone-views",
