@@ -210,7 +210,7 @@ enum Setup {
     Create(NewZone),
     Resume,
     Verify(
-        super::mount_backup::MountBackup,
+        super::mount_backup::BackupImage,
         super::mount_backup::BackupRole,
     ),
 }
@@ -829,7 +829,7 @@ impl ZoneRaftRegistry {
     ) -> Result<super::mount_backup::VerifiedMountTarget, TransportError> {
         let node = self.open_mount_backup(
             zone_id,
-            backup,
+            super::mount_backup::BackupImage::Original(backup),
             super::mount_backup::BackupRole::Target,
             runtime_handle,
         )?;
@@ -849,7 +849,7 @@ impl ZoneRaftRegistry {
         let zone = source.zone();
         let node = self.open_mount_backup(
             zone,
-            source.backup(),
+            super::mount_backup::BackupImage::Original(source.backup()),
             super::mount_backup::BackupRole::Parent,
             runtime_handle,
         )?;
@@ -864,7 +864,7 @@ impl ZoneRaftRegistry {
     pub(in crate::raft) fn open_mount_backup(
         &self,
         zone_id: &str,
-        backup: super::mount_backup::MountBackup,
+        backup: super::mount_backup::BackupImage,
         role: super::mount_backup::BackupRole,
         runtime_handle: &tokio::runtime::Handle,
     ) -> Result<ZoneConsensus<FullStateMachine>, TransportError> {

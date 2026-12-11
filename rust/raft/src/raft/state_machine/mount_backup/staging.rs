@@ -1,5 +1,7 @@
 //! Stage original zone files before the first working voter can advance its election term.
-use super::{storage, BackupRole, MountBackup, VerifiedMountParent, VerifiedMountTarget};
+use super::{
+    storage, BackupImage, BackupRole, MountBackup, VerifiedMountParent, VerifiedMountTarget,
+};
 use crate::raft::{
     mount_parent::{copy_database, VerifiedMountReplica},
     staging::{create_private, Staging},
@@ -219,7 +221,12 @@ impl PreparedMountReplica {
         rt: &tokio::runtime::Handle,
     ) -> Result<VerifiedMountTarget> {
         let node = registry
-            .open_mount_backup(&self.zone, self.current, BackupRole::Target, rt)
+            .open_mount_backup(
+                &self.zone,
+                BackupImage::Working(self.current),
+                BackupRole::Target,
+                rt,
+            )
             .map_err(storage)?;
         Ok(VerifiedMountTarget::new(
             node,
@@ -239,7 +246,12 @@ impl PreparedMountReplica {
             ));
         }
         let node = registry
-            .open_mount_backup(&self.zone, self.current, BackupRole::Parent, rt)
+            .open_mount_backup(
+                &self.zone,
+                BackupImage::Working(self.current),
+                BackupRole::Parent,
+                rt,
+            )
             .map_err(storage)?;
         let group = crate::zone_handle::ZoneHandle::new(node, rt.clone(), self.zone);
         Ok(VerifiedMountParent::new(source, group))
