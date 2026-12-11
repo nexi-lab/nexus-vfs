@@ -420,7 +420,7 @@ fn public_receipts_follow_the_original_generation_across_release_and_snapshot() 
     let store = RedbStore::open_temporary().unwrap();
     let mut sm = FullStateMachine::new(&store).unwrap();
     apply(&mut sm, Operation::Found(owner()));
-    let mut earlier = Snapshot::decode(&sm.snapshot().unwrap()).unwrap();
+    let mut earlier = Snapshot::<Vec<u8>>::decode(&sm.snapshot().unwrap()).unwrap();
     let first = mount("/books");
     let id = apply(&mut sm, accept("publish", first.clone()))
         .generation
@@ -572,7 +572,7 @@ fn declarations_require_a_reader_floor_and_reuse_the_reserved_generation() {
         .is_err());
     sm.validate_snapshot_reader(&image, MembershipPolicy::Managed, new)
         .unwrap();
-    let mut missing = crate::raft::state_machine::Snapshot::decode(&before).unwrap();
+    let mut missing = crate::raft::state_machine::Snapshot::<Vec<u8>>::decode(&before).unwrap();
     missing.last_applied = sm.last_applied_index() + 1;
     assert!(sm
         .validate_snapshot_reader(&missing.encode().unwrap(), MembershipPolicy::Managed, new)

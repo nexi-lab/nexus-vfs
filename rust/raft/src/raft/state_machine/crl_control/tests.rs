@@ -493,9 +493,9 @@ fn typed_adoption_preserves_existing_records_and_fences_delayed_writers() {
             ),
             "delayed generic CRL writer must refuse"
         );
-        let after: super::super::Snapshot =
-            bincode::deserialize(&state.snapshot().unwrap()).unwrap();
-        let before: super::super::Snapshot = bincode::deserialize(&before).unwrap();
+        let after = state.snapshot().unwrap();
+        let after: super::super::SnapshotView<'_> = bincode::deserialize(&after).unwrap();
+        let before: super::super::SnapshotView<'_> = bincode::deserialize(&before).unwrap();
         assert_eq!(after.control_state, before.control_state);
     }
     assert!(matches!(

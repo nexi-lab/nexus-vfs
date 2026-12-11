@@ -124,16 +124,15 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     }
 
     pub(super) fn admit_member(&self, submission: MembershipSubmission) -> Result<ConfChange> {
-        if submission.change.get_change_type() != ConfChangeType::RemoveNode
-            && (self.reader_selection_pending()
-                || self.raw_node.raft.pending_conf_index > self.raw_node.raft.raft_log.applied)
-        {
+        // raft-rs can turn overlapping configuration proposals into no-ops.
+        let adding = submission.change.get_change_type() != ConfChangeType::RemoveNode;
+        if self.raw_node.raft.has_pending_conf() || (adding && self.reader_selection_pending()) {
             return Err(RaftError::ProposalRejected(
                 "membership waits for the pending Raft configuration or reader selection".into(),
             ));
         }
         let required = self.required_member_readers.load(Ordering::Acquire);
-        if submission.change.get_change_type() != ConfChangeType::RemoveNode && required != 0 {
+        if adding && required != 0 {
             let view = submission
                 .configuration
                 .as_deref()
@@ -149,8 +148,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     pub(super) fn check_forwarded_membership(&self, msg: &Message) -> Result<()> {
         if (self.required_member_readers.load(Ordering::Acquire) != 0
             || self.reader_selection_pending()
-            || (self.is_leader()
-                && self.raw_node.raft.pending_conf_index > self.raw_node.raft.raft_log.applied))
+            || (self.is_leader() && self.raw_node.raft.has_pending_conf()))
             && msg.get_msg_type() == raft::eraftpb::MessageType::MsgPropose
             && msg.entries.iter().any(|entry| {
                 matches!(

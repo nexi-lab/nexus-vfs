@@ -2,7 +2,7 @@
 
 use super::{
     conditional_metadata::{self, storage_error},
-    control_key, FullStateMachine, Result, Snapshot, OWNED_CONTROL_NAMESPACES,
+    control_key, FullStateMachine, Result, SnapshotView, OWNED_CONTROL_NAMESPACES,
 };
 use crate::raft::{MembershipPolicy, RaftError, StateMachine, StorageReaders};
 use redb::ReadableTable;
@@ -530,7 +530,7 @@ impl FullStateMachine {
 
     pub(super) fn validate_owned_snapshot_policy(
         &self,
-        snapshot: &Snapshot,
+        snapshot: &SnapshotView<'_>,
         policy: MembershipPolicy,
     ) -> Result<()> {
         self.validate_owned_snapshot_reader(snapshot, policy, StorageReaders::default())
@@ -538,7 +538,7 @@ impl FullStateMachine {
 
     pub(super) fn validate_owned_snapshot_reader(
         &self,
-        snapshot: &Snapshot,
+        snapshot: &SnapshotView<'_>,
         policy: MembershipPolicy,
         readers: StorageReaders,
     ) -> Result<()> {
@@ -551,7 +551,7 @@ impl FullStateMachine {
             .map(|v| bincode::deserialize::<super::mount_parent::Parent>(v))
             .transpose()?;
         let domains =
-            ReaderDomains::decode(snapshot.control_state.get(&marker).map(Vec::as_slice))?;
+            ReaderDomains::decode(snapshot.control_state.get(&marker).copied())?;
         let current = self.control_state.get(&requirement_key())?;
         let selected = ReaderDomains::decode(current.as_deref())?.selected_members;
         if snapshot.last_applied >= self.last_applied_index()
@@ -589,16 +589,15 @@ impl FullStateMachine {
     }
 }
 
-fn snapshot_activation(snapshot: &Snapshot) -> Result<Option<super::ReplicaControlActivation>> {
+fn snapshot_activation(
+    snapshot: &SnapshotView<'_>,
+) -> Result<Option<super::ReplicaControlActivation>> {
     let key = String::from_utf8(requirement_key()).map_err(storage_error)?;
     let activation_key =
         String::from_utf8(super::replica_activation::activation_key()).map_err(storage_error)?;
     super::replica_activation::decode_activation(
-        snapshot.control_state.get(&key).map(Vec::as_slice),
-        snapshot
-            .control_state
-            .get(&activation_key)
-            .map(Vec::as_slice),
+        snapshot.control_state.get(&key).copied(),
+        snapshot.control_state.get(&activation_key).copied(),
     )
 }
 
@@ -611,7 +610,7 @@ pub(super) fn validate_witness_image(
     if data.is_empty() {
         return Ok(());
     }
-    let snapshot = Snapshot::decode(data)?;
+    let snapshot = SnapshotView::decode(data)?;
     if let Some(index) = raft_index {
         snapshot.validate_raft_cut(index)?;
     }
@@ -620,13 +619,13 @@ pub(super) fn validate_witness_image(
 
 /// Full replicas and witnesses validate the same incoming reader requirements.
 pub(super) fn validate_snapshot_reader(
-    snapshot: &Snapshot,
+    snapshot: &SnapshotView<'_>,
     policy: MembershipPolicy,
     readers: StorageReaders,
 ) -> Result<()> {
     let active = snapshot_activation(snapshot)?.is_some();
     let key = String::from_utf8(requirement_key()).map_err(storage_error)?;
-    let floor = snapshot.control_state.get(&key).map(Vec::as_slice);
+    let floor = snapshot.control_state.get(&key).copied();
     let domains = ReaderDomains::decode(floor)?;
     let mount_active = domains.target;
     validate_requirement(floor, policy, readers)?;
