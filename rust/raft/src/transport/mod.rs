@@ -793,6 +793,7 @@ pub mod proto {
                 MemberReader::PrivateMounts => Self::PrivateMounts,
                 MemberReader::OriginalMountTarget => Self::OriginalMountTarget,
                 MemberReader::OriginalMountAdoption => Self::OriginalMountAdoption,
+                MemberReader::OriginalMountReconciliation => Self::OriginalMountReconciliation,
             }
         }
     }

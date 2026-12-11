@@ -669,3 +669,99 @@ fn original_parent_adoption_moves_one_count_per_committed_reference() {
         );
     }
 }
+
+#[cfg(all(feature = "grpc", has_protos))]
+#[test]
+fn original_mount_reconciliation_recovers_a_missing_count_without_rewriting_receipts() {
+    use crate::raft::{MemberReader, StorageReaders};
+    let db = RedbStore::open_temporary().unwrap();
+    let mut state = FullStateMachine::new(&db).unwrap();
+    assert_eq!(
+        apply(
+            &mut state,
+            Operation::EnrollOriginal {
+                target: TARGET,
+                backup: [11; 32]
+            }
+        ),
+        Decision::Accepted
+    );
+    let select = |s: &mut FullStateMachine, reader| {
+        assert!(matches!(
+            s.apply(
+                s.last_applied_index() + 1,
+                &Command::RequireMemberReader(reader)
+            )
+            .unwrap(),
+            CommandResult::Success
+        ));
+    };
+    select(&mut state, MemberReader::OriginalMountAdoption);
+    let declined = transfer(PARENT, 1, Effect::Adopt);
+    assert_eq!(apply(&mut state, declined), Decision::OriginMismatch);
+    select(&mut state, MemberReader::OriginalMountReconciliation);
+    // Selecting a new reader leaves a committed refusal intact.
+    assert_eq!(apply(&mut state, declined), Decision::OriginMismatch);
+    let confirmed = transfer(PARENT, 2, Effect::Adopt);
+    assert_eq!(apply(&mut state, confirmed), Decision::Accepted);
+    assert_eq!(
+        state.mount_reference_view().unwrap().link_count().unwrap(),
+        1
+    );
+
+    let saved = state.snapshot().unwrap();
+    let destination = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&destination).unwrap();
+    let readers = StorageReaders {
+        mount_references: true,
+        original_mount_target: true,
+        original_mount_adoption: true,
+        ..Default::default()
+    };
+    assert!(restored
+        .restore_snapshot_for_reader(&saved, MembershipPolicy::Managed, readers)
+        .is_err());
+    restored
+        .restore_snapshot_for_reader(
+            &saved,
+            MembershipPolicy::Managed,
+            StorageReaders {
+                original_mount_reconciliation: true,
+                ..readers
+            },
+        )
+        .unwrap();
+    assert_eq!(apply(&mut restored, confirmed), Decision::Accepted);
+    assert_eq!(
+        restored
+            .mount_reference_view()
+            .unwrap()
+            .link_count()
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        apply(&mut restored, close()),
+        Decision::OriginalReferencesUnresolved
+    );
+    // A new request for a generation that already owns a grant cannot mint another.
+    assert_eq!(
+        apply(&mut restored, transfer(PARENT, 3, Effect::Adopt)),
+        Decision::OriginMismatch
+    );
+
+    for (sequence, raw) in [(1, vec![0xff]), (2, (-1i64).to_be_bytes().to_vec())] {
+        restored
+            .metadata
+            .set(I_LINKS_COUNT_KEY.as_bytes(), &raw)
+            .unwrap();
+        assert_eq!(
+            apply(&mut restored, transfer(OTHER, sequence, Effect::Adopt)),
+            Decision::OriginMismatch
+        );
+        assert_eq!(
+            restored.metadata.get(I_LINKS_COUNT_KEY.as_bytes()).unwrap(),
+            Some(raw)
+        );
+    }
+}

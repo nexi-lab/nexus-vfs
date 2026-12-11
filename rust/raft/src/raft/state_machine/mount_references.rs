@@ -509,37 +509,7 @@ impl FullStateMachine {
                 rows.insert(grant.as_slice(), &[][..]).map_err(failed)?;
                 Decision::Accepted
             }
-            Effect::Adopt => {
-                // The old parent already counted this reference. Transfer that count to
-                // the identified grant in the same transaction as the sequence receipt.
-                if rows
-                    .get(key(ORIGINAL_BACKUP).as_slice())
-                    .map_err(failed)?
-                    .is_none()
-                    || rows.get(grant.as_slice()).map_err(failed)?.is_some()
-                {
-                    Decision::OriginMismatch
-                } else {
-                    let mut metadata = txn
-                        .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
-                        .map_err(failed)?;
-                    let counter = I_LINKS_COUNT_KEY.as_bytes();
-                    let remaining = {
-                        let raw = metadata.get(counter).map_err(failed)?;
-                        decode_links_count(raw.as_ref().map(|r| r.value()))
-                    };
-                    match remaining {
-                        Ok(n) if n > 0 => {
-                            metadata
-                                .insert(counter, (n - 1).to_be_bytes().as_slice())
-                                .map_err(failed)?;
-                            rows.insert(grant.as_slice(), &[][..]).map_err(failed)?;
-                            Decision::Accepted
-                        }
-                        _ => Decision::OriginMismatch,
-                    }
-                }
-            }
+            Effect::Adopt => self.adopt_original_reference(txn, rows, &grant)?,
             Effect::Release => {
                 rows.remove(grant.as_slice()).map_err(failed)?;
                 Decision::Accepted
@@ -547,6 +517,47 @@ impl FullStateMachine {
         };
         put(rows, &cursor_key, &Cursor { change, decision })?;
         Ok(decision)
+    }
+
+    fn adopt_original_reference(
+        &self,
+        txn: &WriteTransaction,
+        rows: &mut Rows<'_>,
+        grant: &[u8],
+    ) -> Result<Decision> {
+        if rows
+            .get(key(ORIGINAL_BACKUP).as_slice())
+            .map_err(failed)?
+            .is_none()
+            || rows.get(grant).map_err(failed)?.is_some()
+        {
+            return Ok(Decision::OriginMismatch);
+        }
+        let mut metadata = txn
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
+            .map_err(failed)?;
+        let counter = I_LINKS_COUNT_KEY.as_bytes();
+        let remaining = {
+            let raw = metadata.get(counter).map_err(failed)?;
+            decode_links_count(raw.as_ref().map(|v| v.value()))
+        };
+        // Each proved original route owns one grant. Consume an anonymous reference
+        // when available. A group that selected reconciliation can restore a missing one.
+        match remaining {
+            Ok(n) if n > 0 => {
+                metadata
+                    .insert(counter, (n - 1).to_be_bytes().as_slice())
+                    .map_err(failed)?;
+            }
+            Ok(0)
+                if Self::member_reader_selected_in(
+                    rows,
+                    crate::raft::MemberReader::OriginalMountReconciliation,
+                )? => {}
+            _ => return Ok(Decision::OriginMismatch),
+        }
+        rows.insert(grant, &[][..]).map_err(failed)?;
+        Ok(Decision::Accepted)
     }
 
     fn mount_publication(&self, txn: &WriteTransaction) -> Result<Option<Id>> {

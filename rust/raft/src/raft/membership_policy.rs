@@ -32,6 +32,7 @@ pub struct StorageReaders {
     pub private_mounts: bool,
     pub original_mount_target: bool,
     pub original_mount_adoption: bool,
+    pub original_mount_reconciliation: bool,
 }
 
 impl StorageReaders {
@@ -47,6 +48,7 @@ impl StorageReaders {
             MemberReader::PrivateMounts => self.private_mounts,
             MemberReader::OriginalMountTarget => self.original_mount_target,
             MemberReader::OriginalMountAdoption => self.original_mount_adoption,
+            MemberReader::OriginalMountReconciliation => self.original_mount_reconciliation,
         }
     }
 
@@ -63,6 +65,8 @@ impl StorageReaders {
             private_mounts: super::MemberReader::PrivateMounts.included(mask),
             original_mount_target: super::MemberReader::OriginalMountTarget.included(mask),
             original_mount_adoption: super::MemberReader::OriginalMountAdoption.included(mask),
+            original_mount_reconciliation: super::MemberReader::OriginalMountReconciliation
+                .included(mask),
         }
     }
 }
@@ -214,7 +218,8 @@ impl MembershipPolicy {
         if (super::MemberReader::MountReferences.included(prepared)
             || super::MemberReader::PrivateMounts.included(prepared)
             || super::MemberReader::OriginalMountTarget.included(prepared)
-            || super::MemberReader::OriginalMountAdoption.included(prepared))
+            || super::MemberReader::OriginalMountAdoption.included(prepared)
+            || super::MemberReader::OriginalMountReconciliation.included(prepared))
             && (config.is_witness || self != Self::Managed)
         {
             return Err(RaftError::Config(

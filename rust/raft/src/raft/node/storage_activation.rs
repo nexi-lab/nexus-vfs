@@ -174,6 +174,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             || MemberReader::PrivateMounts.included(readers)
             || MemberReader::OriginalMountTarget.included(readers)
             || MemberReader::OriginalMountAdoption.included(readers)
+            || MemberReader::OriginalMountReconciliation.included(readers)
     }
 
     /// The outbound dialect follows the original durable reader floor.
