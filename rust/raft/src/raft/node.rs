@@ -2164,8 +2164,14 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             }
         }
         if msg.get_msg_type() == raft::eraftpb::MessageType::MsgSnapshot || msg.has_snapshot() {
+            let snapshot = msg.get_snapshot();
+            self.config.membership_policy.validate_file_storage(
+                self.config.is_witness,
+                readers.files,
+                super::state_machine::file_snapshot_image(&snapshot.data),
+            )?;
             self.state_machine.read().await.validate_raft_snapshot(
-                msg.get_snapshot(),
+                snapshot,
                 self.config.membership_policy,
                 readers,
             )?;
