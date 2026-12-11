@@ -122,3 +122,20 @@ async fn a_surviving_state_machine_never_founds_a_new_raft_history() {
     write(&restored, "/after-recovery").await;
     stop(restored).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_original_raft_history_can_rebuild_a_missing_state_machine() {
+    let founder = Node::new();
+    let running = found(&founder, vec![]).await;
+    write(&running, "/retained-by-raft").await;
+    stop(running).await;
+
+    let machine = founder.raft_dir().parent().unwrap().join("sm");
+    let saved = tempfile::tempdir().unwrap();
+    std::fs::rename(machine, saved.path().join("old-state")).unwrap();
+    let recovered = restart_member(&founder, vec![]).await;
+    await_leader(&recovered, founder.id).await;
+    assert!(has_key(&recovered, "/retained-by-raft").await);
+    write(&recovered, "/after-replay").await;
+    stop(recovered).await;
+}

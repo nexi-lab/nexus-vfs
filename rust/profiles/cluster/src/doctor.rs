@@ -38,9 +38,8 @@ const CERTIFICATE_EXPIRY_WARNING_DAYS: i64 = 14;
 ///     and daemon-boot stay aligned by construction.
 ///
 /// `--data-dir` is the same path passed to `nexusd-cluster
-/// --data-dir`. The audit includes known replicas whose Raft database is missing.  redb's exclusive lock
-/// means the daemon must be stopped first — the failure mode
-/// otherwise is a clear "could not open zone storage" error per zone.
+/// --data-dir`. The audit includes known replicas whose Raft database is missing.
+/// Stop the daemon before auditing its databases so doctor can acquire the redb lock.
 /// Replication health is not on disk; [`run_live`] asks the running daemon.
 pub(super) fn run(data_dir: &Path, zone_filter: Option<&str>) -> Result<()> {
     if !data_dir.exists() {
