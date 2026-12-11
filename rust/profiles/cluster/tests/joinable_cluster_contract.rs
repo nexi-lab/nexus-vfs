@@ -697,9 +697,28 @@ async fn ordinary_reads_check_a_restored_parents_current_grant() {
         let error = client.read_file(probe, "").await.unwrap_err();
         assert!(error.contains(reason), "{error}");
     }
+    // The parent still has the exact published row. Its target has since released
+    // that generation. A boot declaration must hold readiness for the same reason.
+    let mut declared = e.clone();
+    declared.retain(|(key, _)| *key != "RUST_LOG");
+    declared.extend([
+        ("RUST_LOG", "info,nexus_raft::zone_manager=debug"),
+        ("NEXUS_CLUSTER_INIT_MOUNTS", "/catalog/shelf=books"),
+    ]);
+    {
+        let mut daemon = Daemon::spawn(&bind, &declared);
+        daemon
+            .wait_for_log(
+                "target 'books' cannot confirm the published mount 'catalog:/shelf'",
+                BUDGET,
+            )
+            .await
+            .unwrap();
+        assert!(!daemon.log_contains("VFS data plane ready"));
+    }
     std::fs::rename(&catalog, &old).unwrap();
     std::fs::rename(&current, &catalog).unwrap();
-    let mut daemon = Daemon::spawn(&bind, &e);
+    let mut daemon = Daemon::spawn(&bind, &declared);
     daemon.wait_ready(BUDGET).await.unwrap();
     let mut client = common::Vfs::dial_ready(port, BUDGET).await;
     let path = "/catalog/shelf/edition";

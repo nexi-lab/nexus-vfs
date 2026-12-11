@@ -35,7 +35,32 @@ struct Generation {
     release: Release,
 }
 
+impl Selection {
+    fn mount_image(&self, parent: &str, path: &str) -> Vec<u8> {
+        crate::zone_manager::encode_mount_metadata(path, parent, &self.zone, &self.subtree)
+    }
+
+    fn require_image(&self, parent: &str, path: &str, image: Option<&[u8]>) -> Result<()> {
+        if image != Some(self.mount_image(parent, path).as_slice()) {
+            return Err(crate::raft::RaftError::InvalidState(format!(
+                "mount '{parent}:{path}' differs from its selected routing image"
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Generation {
+    fn selected(self, parent: Id, generation: u64, readers: ReaderFeatures) -> SelectedMount {
+        SelectedMount {
+            parent,
+            generation,
+            target: self.selection,
+            pending: self.release == Release::Pending,
+            enabled: readers.withdrawals,
+        }
+    }
+
     fn matches(&self, id: u64, intent: &Intent, action: Action) -> bool {
         match (intent, action) {
             (Intent::Mount { path, selection }, Action::Mount) => {
@@ -233,13 +258,11 @@ impl FullStateMachine {
         {
             return Err(changed());
         }
-        Ok(Some(SelectedMount {
-            parent: owner.id,
-            generation: id,
-            target: fact.selection,
-            pending: fact.release == Release::Pending,
-            enabled: Self::mount_readers_in(&rows)?.withdrawals,
-        }))
+        Ok(Some(fact.selected(
+            owner.id,
+            id,
+            Self::mount_readers_in(&rows)?,
+        )))
     }
 
     pub(crate) fn mount_release_settled(&self, parent: Id, id: u64) -> Result<bool> {
@@ -251,28 +274,49 @@ impl FullStateMachine {
         Ok(generation(&rows, id)?.release == Release::Accepted)
     }
 
-    pub(crate) fn declared_mount_status(
+    pub(crate) fn declared_slot(
         &self,
-        parent: Id,
+        zone: &str,
         path: &str,
-        selected: &Selection,
-    ) -> Result<Option<Status>> {
+        selection: &Selection,
+    ) -> Result<DeclaredSlot> {
         let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
         let rows = txn
             .open_table(TableDefinition::new(self.control_state.name()))
             .map_err(failed)?;
-        require_parent(&rows, parent)?;
+        let Some(owner) = read::<Parent>(&rows, &identity_key())? else {
+            return Ok(DeclaredSlot::Unenrolled(guard::MountInventory::open(&txn)?));
+        };
+        if owner.zone != zone {
+            return Err(crate::raft::RaftError::InvalidState(
+                "wrong parent zone".into(),
+            ));
+        }
         let Some(id) = read(&rows, &slot_key(path))? else {
-            return Ok(None);
+            return Ok(DeclaredSlot::Owned(owner.id, None));
         };
         let fact = generation(&rows, id)?;
-        Ok(Some(
-            if fact.selection == *selected && fact.release == Release::Idle {
+        let status =
+            if fact.path == path && fact.selection == *selection && fact.release == Release::Idle {
                 fact.outcome(id, Action::Mount).status
             } else {
                 Status::Occupied
-            },
-        ))
+            };
+        if status == Status::Mounted {
+            let metadata = txn
+                .open_table(TableDefinition::<&[u8], &[u8]>::new(
+                    super::super::TREE_METADATA,
+                ))
+                .map_err(failed)?;
+            let row = metadata.get(path.as_bytes()).map_err(failed)?;
+            selection.require_image(zone, path, row.as_ref().map(|value| value.value()))?;
+            return Ok(DeclaredSlot::Published(fact.selected(
+                owner.id,
+                id,
+                Self::mount_readers_in(&rows)?,
+            )));
+        }
+        Ok(DeclaredSlot::Owned(owner.id, Some(status)))
     }
 
     pub(crate) fn recorded_mount(
@@ -553,12 +597,7 @@ impl FullStateMachine {
                         txn,
                         &crate::raft::Command::SetMetadata {
                             key: path.into(),
-                            value: crate::zone_manager::encode_mount_metadata(
-                                path,
-                                &parent.zone,
-                                &selection.zone,
-                                &selection.subtree,
-                            ),
+                            value: selection.mount_image(&parent.zone, path),
                         },
                     )?
                     && !super::guard::overlaps_slot(rows, path)? =>
@@ -597,12 +636,7 @@ impl FullStateMachine {
                 } else {
                     let mut row = None;
                     if fact.release == Release::Idle {
-                        let declaration = crate::zone_manager::encode_mount_metadata(
-                            path,
-                            &parent.zone,
-                            &fact.selection.zone,
-                            &fact.selection.subtree,
-                        );
+                        let declaration = fact.selection.mount_image(&parent.zone, path);
                         if self.metadata_in_txn(txn, path)?.as_deref()
                             != Some(declaration.as_slice())
                         {
@@ -688,12 +722,7 @@ impl FullStateMachine {
                 if !self.mount_slot_available(txn, &fact.path)? {
                     return Ok(Outcome::new(Status::Occupied));
                 }
-                let bytes = crate::zone_manager::encode_mount_metadata(
-                    &fact.path,
-                    &owner.zone,
-                    &fact.selection.zone,
-                    &fact.selection.subtree,
-                );
+                let bytes = fact.selection.mount_image(&owner.zone, &fact.path);
                 self.replace_parent_row(txn, &fact.path, &bytes)?;
                 row = Some((fact.path.clone(), bytes));
                 fact.grant = Some(Decision::Accepted);
@@ -766,18 +795,7 @@ impl super::super::namespace_view::NamespaceView {
         let selected =
             FullStateMachine::selected_mount_in(self.transaction(), zone, path, Some(target))?;
         if let Some(slot) = &selected {
-            if image
-                != crate::zone_manager::encode_mount_metadata(
-                    path,
-                    zone,
-                    &slot.target.zone,
-                    &slot.target.subtree,
-                )
-            {
-                return Err(crate::raft::RaftError::InvalidState(format!(
-                    "mount '{zone}:{path}' differs from its selected routing image"
-                )));
-            }
+            slot.target.require_image(zone, path, Some(image))?;
         }
         Ok(selected)
     }

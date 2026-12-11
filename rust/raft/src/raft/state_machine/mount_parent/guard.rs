@@ -30,6 +30,13 @@ pub(super) fn overlaps_slot(
 pub(crate) struct MountInventory(ReadOnlyTable<&'static [u8], &'static [u8]>);
 
 impl MountInventory {
+    pub(super) fn open(txn: &redb::ReadTransaction) -> Result<Self> {
+        let rows = txn
+            .open_table(TableDefinition::new(super::super::TREE_METADATA))
+            .map_err(failed)?;
+        Ok(Self(rows))
+    }
+
     pub(crate) fn is_mount_at(&self, path: &str) -> Result<bool> {
         let Some(value) = self.0.get(path.as_bytes()).map_err(failed)? else {
             return Ok(false);
@@ -149,10 +156,7 @@ impl FullStateMachine {
 
     pub(crate) fn mount_inventory(&self) -> Result<MountInventory> {
         let txn = self.metadata.raw_db().begin_read().map_err(failed)?;
-        let rows = txn
-            .open_table(TableDefinition::new(self.metadata.name()))
-            .map_err(failed)?;
-        Ok(MountInventory(rows))
+        MountInventory::open(&txn)
     }
 
     pub(in crate::raft::state_machine) fn refuses_parent_namespace_write(
