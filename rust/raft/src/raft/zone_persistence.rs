@@ -96,14 +96,9 @@ impl ColdRead {
                         path.display()
                     ))
                 };
-                let scratch = tempfile::tempdir().map_err(scratch_error)?;
-                let copy = scratch.path().join("copy.redb");
-                io::copy(
-                    &mut source,
-                    &mut std::fs::File::create(&copy).map_err(scratch_error)?,
-                )
-                .map_err(scratch_error)?;
-                let db = Database::open(copy).map_err(|err| {
+                let mut copy = tempfile::NamedTempFile::new().map_err(scratch_error)?;
+                io::copy(&mut source, copy.as_file_mut()).map_err(scratch_error)?;
+                let db = Database::open(copy.path()).map_err(|err| {
                     super::RaftError::Storage(format!(
                         "recover temporary copy of {}: {err}",
                         path.display()

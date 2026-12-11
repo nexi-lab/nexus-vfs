@@ -246,6 +246,19 @@ A legacy disk overlay can leave a mount in the original parent after the disk mo
 
 When restoring a parent backup, inspect it before exposing its paths. For a legacy row with a null grant, two physical targets with the same zone name and subtree can produce the same metadata digest. Recover the original target identity from a record that links this alias to a particular physical target. For a copied alias, a backup of the source grant identifies its target when the copy history also establishes the source path and generation. If `ZoneMount` reports that the returned zone requires mount reference enrollment, preserve both stores for reconciliation. Existing managed routes can continue to serve their files.
 
+Stage the stopped parent and target zone directories under one backup root, retaining their zone names. Run `nexusd-cluster doctor --data-dir <backup> --zone catalog --verify-mount-backup <manifest.json>`. A backup custodian must already have recorded which parent and target images belonged together when these paths were mounted. The SHA-256 values in this example stand for the 64 hexadecimal digits recorded for each zone's `raft/raft.redb` and `sm` files.
+
+```json
+{
+  "parent": {"zone": "catalog", "raft_sha256": "<catalog log digest>", "state_sha256": "<catalog state digest>"},
+  "target": {"zone": "library", "raft_sha256": "<library log digest>", "state_sha256": "<library state digest>"},
+  "paths": ["/east", "/west"]
+}
+```
+
+The command verifies the four database files, then checks the specified routes at the parent's local commit and the target's applied history. Its JSON report contains both image identities, each route's original metadata digest and the target's physical ID if already recorded. A digest mismatch, missing route or unapplied commit stops verification. Reserve temporary space for the database copies and redb recovery. The report describes that backup cut. Registering a live mount and retiring an old target are separate operations.
+
+
 A stopped audit opens the source databases read-only. After an unclean shutdown, it can need temporary disk space to recover a private copy of a database. Stop the daemon before inspecting its files.
 
 Existing mount reconciliation and populated-volume migration remain under design. An existing `ZoneCreate` receipt confirms zone creation. Older servers accept unknown protobuf fields on `ZoneCreate` and can return `CREATED` for an ordinary zone. For a managed parent and target, `ZoneMount` binds its operation ID to the physical parent and target. The parent publishes the alias after the target quorum confirms its grant. `ZoneUnmount` captures the selected path generation. A target quorum outage can leave either request pending. Query `GetZoneOperation` or repeat the same request with its original ID. A completed receipt includes the target link count observed for that operation, even after the path is reused. An unmount that selects no mount is recorded as a refusal. Replaying its operation ID preserves that refusal if the path is later mounted.

@@ -136,7 +136,21 @@ pub(crate) fn cold_target(
 pub(super) fn target_in(
     table: &impl ReadableTable<&'static [u8], &'static [u8]>,
 ) -> Result<Option<Id>> {
-    Ok(read::<Lifecycle>(table, &key("lifecycle"))?.map(|life| life.target))
+    Ok(target_state_in(table)?.map(|(target, _)| target))
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+impl Lifecycle {
+    fn target_state(self) -> (Id, bool) {
+        (self.target, self.closed_by.is_none())
+    }
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+pub(super) fn target_state_in(
+    table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<Option<(Id, bool)>> {
+    Ok(read::<Lifecycle>(table, &key("lifecycle"))?.map(Lifecycle::target_state))
 }
 
 impl FullStateMachine {
@@ -166,9 +180,7 @@ impl FullStateMachine {
 
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn mount_target_for_declaration(&self) -> Result<Option<(Id, bool)>> {
-        Ok(self
-            .mount_lifecycle()?
-            .map(|life| (life.target, life.closed_by.is_none())))
+        Ok(self.mount_lifecycle()?.map(Lifecycle::target_state))
     }
 
     /// A retained decision must belong to both the physical target and the exact request.

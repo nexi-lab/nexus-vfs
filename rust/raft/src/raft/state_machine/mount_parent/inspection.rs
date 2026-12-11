@@ -83,6 +83,64 @@ pub fn inspect_published_mounts(replica: &ZonePersistence) -> Result<PublishedMo
     })
 }
 
+/// Observe the mounted paths on byte-verified copies from a trusted backup set.
+pub fn inspect_original_mount_backup(
+    parent: &ZonePersistence,
+    target: &ZonePersistence,
+    paths: &std::collections::BTreeSet<String>,
+) -> Result<impl Serialize> {
+    #[derive(Serialize)]
+    struct Target {
+        #[serde(flatten)]
+        position: inspection::Position,
+        physical_target: Option<String>,
+    }
+
+    #[derive(Serialize)]
+    struct Pair {
+        parent: PublishedMounts,
+        target: Target,
+    }
+
+    let target = inspection::with_namespace(target, |position, _, rows| {
+        position.require_local_commit()?;
+        if position.local_commit_index == 0 {
+            return Err(RaftError::InvalidState(
+                "target has no committed history".into(),
+            ));
+        }
+        let physical = super::super::mount_references::target_state_in(rows)?;
+        if physical.is_some_and(|(_, open)| !open) {
+            return Err(RaftError::InvalidState("the target was retired".into()));
+        }
+        Ok(Target {
+            position,
+            physical_target: physical.map(|(target, _)| id(target)),
+        })
+    })?;
+    let mut parent = inspect_published_mounts(parent)?;
+    parent
+        .published_mounts
+        .retain(|mount| paths.contains(&mount.path));
+    if paths.is_empty() || paths.len() != parent.published_mounts.len() {
+        return Err(RaftError::InvalidState(
+            "original mount missing from the parent backup".into(),
+        ));
+    }
+    for mount in &parent.published_mounts {
+        if mount.driver_declaration
+            || mount.grant.is_some()
+            || mount.target_zone != target.position.zone
+        {
+            return Err(RaftError::InvalidState(format!(
+                "mount '{}' is not an unenrolled route to '{}'",
+                mount.path, target.position.zone
+            )));
+        }
+    }
+    Ok(Pair { parent, target })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
