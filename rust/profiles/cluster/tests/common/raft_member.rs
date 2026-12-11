@@ -125,13 +125,32 @@ impl Member {
     }
 
     async fn boot(&self, binary: &str, topology: (&str, &str), budget: Duration) -> Daemon {
+        let mut daemon = self.spawn(binary, topology);
+        daemon
+            .wait_for_log("VFS data plane ready", budget)
+            .await
+            .unwrap();
+        daemon
+    }
+
+    /// Start a joiner before its namespace is ready, so a test can interrupt boot.
+    pub fn spawn_discovering(&self, binary: &str, seeds: &[&Self]) -> Daemon {
+        let peers = seeds
+            .iter()
+            .map(|member| member.address.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        self.spawn(binary, ("NEXUS_PEERS", &peers))
+    }
+
+    fn spawn(&self, binary: &str, topology: (&str, &str)) -> Daemon {
         let host = nexus_raft::node_storage::host_directory(&self.data).unwrap();
         let flag = if host == self.data {
             "--data-dir"
         } else {
             "--node-home"
         };
-        let mut daemon = Daemon::spawn_binary(
+        Daemon::spawn_binary(
             binary,
             &[
                 flag,
@@ -145,12 +164,7 @@ impl Member {
                 topology,
                 ("RUST_LOG", LOG_FILTER),
             ],
-        );
-        daemon
-            .wait_for_log("VFS data plane ready", budget)
-            .await
-            .unwrap();
-        daemon
+        )
     }
 
     pub async fn join(&self, leader_url: &str, zone: &str, learner: bool, budget: Duration) {
