@@ -2,6 +2,8 @@
 //! loss. The two surviving voters reopen their original disks and serve the public VFS.
 
 mod common;
+#[path = "three_voter_survives_founder_loss/join_mount.rs"]
+mod join_mount;
 #[path = "three_voter_survives_founder_loss/regular_files.rs"]
 mod regular_files;
 
