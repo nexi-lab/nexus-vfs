@@ -802,6 +802,9 @@ enum Cmd {
         /// Print the regular-file records and local Raft position of a stopped zone as JSON.
         #[arg(long, requires = "zone", conflicts_with_all = ["live", "mounts"])]
         file_records: bool,
+        /// Verify the stopped zone's recorded regular files against trusted backup evidence.
+        #[arg(long, value_name = "MANIFEST", requires = "zone", conflicts_with_all = ["live", "mounts", "file_records"])]
+        verify_file_backup: Option<PathBuf>,
         /// With `--live`: how long a peer may hold Snapshot/Probe, or an
         /// index stand still behind the commit index, before it alarms.
         #[arg(long, default_value_t = nexus_raft::raft::REPLICATION_STALL.as_secs(), requires = "live")]
@@ -1330,6 +1333,11 @@ where
                 }
                 Some(Cmd::Auth { action }) => run_auth(args.common, action).await,
                 Some(Cmd::ForeignCa { action }) => run_foreign_ca(args.common, action).await,
+                Some(Cmd::Doctor {
+                    zone: Some(zone),
+                    verify_file_backup: Some(manifest),
+                    ..
+                }) => doctor::verify_file_backup(args.common.inspection_root()?, &zone, &manifest),
                 Some(Cmd::Doctor {
                     zone: Some(zone),
                     mounts: true,

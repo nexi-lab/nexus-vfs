@@ -211,6 +211,25 @@ To inspect one stopped parent replica, run `nexusd-cluster doctor --data-dir <di
 
 Run `nexusd-cluster doctor --node-home <dir> --zone <zone> --file-records` on a stopped data zone to list the regular files at its local applied index. Use `--data-dir <dir>` for a flat installation. The JSON includes each path, content ID, recorded writer, size, version, generation and BLAKE3 digest of the stored metadata row. The source identifies the physical target and Raft file publication when recorded. Consume the inventory after a successful exit and a complete JSON document. To recover historical file contents, obtain independent evidence linking the candidate bytes to the recorded version.
 
+For a stopped external-file volume, `nexusd-cluster doctor --data-dir <dir> --zone <zone> --verify-file-backup <manifest.json>` verifies the backup of every recorded regular-file head. Use `--node-home` for a managed installation. The manifest pairs each original metadata digest with the SHA-256 of the bytes known to belong to that version. Obtain these pairs from an independently trusted backup or write record. Computing both digests from a disputed copy cannot establish its origin.
+
+```json
+{
+  "zone": "library",
+  "physical_target": null,
+  "files": [
+    {
+      "path": "/ledger",
+      "file": "original/ledger",
+      "metadata_blake3": "<64 hexadecimal digits from the original record>",
+      "body_sha256": "<64 hexadecimal digits from the trusted body checksum>"
+    }
+  ]
+}
+```
+
+Use the target UUID from the original volume inventory when one exists. Supply a regular file under the manifest directory for every head, including empty files. A successful JSON receipt identifies the source replica's local commit, the number of verified regular files and the `manifest_sha256` that Raft checks at publication. Missing, extra and mismatched versions fail before a receipt is emitted. The check reads the backups and stopped databases without changing either. Its scope is the recorded heads of that image. Native files present only on an attached disk require their own inventory, and a live cutover still requires control of the original writers.
+
 When restoring a parent backup, inspect it before exposing its paths. For a legacy row with a null grant, two physical targets with the same zone name and subtree can produce the same metadata digest. Recover the original target identity from a record that links this alias to a particular physical target. For a copied alias, a backup of the source grant identifies its target when the copy history also establishes the source path and generation. If `ZoneMount` reports that the returned zone requires mount reference enrollment, preserve both stores for reconciliation. Existing managed routes can continue to serve their files.
 
 A stopped audit opens the source databases read-only. After an unclean shutdown, it can need temporary disk space to recover a private copy of a database. Stop the daemon before inspecting its files.
