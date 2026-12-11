@@ -133,7 +133,7 @@ impl RaftStorage {
     }
 
     /// Database file containing this replica's Raft log and HardState.
-    pub(crate) fn database_path(directory: &std::path::Path) -> std::path::PathBuf {
+    pub fn database_path(directory: &std::path::Path) -> std::path::PathBuf {
         directory.join(RAFT_DB_FILE)
     }
 

@@ -4,10 +4,10 @@ use super::{
 };
 use std::{path::Path, time::Duration};
 
-mod staging;
+use super::staging;
 
 struct FreshNode {
-    _staged: staging::Staging,
+    staged: staging::Staging,
     destination: std::path::PathBuf,
     id: u64,
     data: std::path::PathBuf,
@@ -46,7 +46,7 @@ impl FreshNode {
             crate::node_mount::validate(&destination, Some(&data), mount).map_err(storage)?;
         }
         Ok(Self {
-            _staged: staged,
+            staged,
             data,
             destination,
             id: node_id,
@@ -54,27 +54,9 @@ impl FreshNode {
     }
 
     fn install(self) -> Result<u64> {
-        let root = self.data.as_path();
-        let destination = self.destination.as_path();
-        #[cfg(unix)]
-        lib::file_durability::sync_directory(root)
+        self.staged
+            .install(&self.data, &self.destination)
             .map_err(|e| RaftError::Storage(e.to_string()))?;
-        lib::file_durability::install_new_directory(root, destination)
-            .map_err(|e| RaftError::Storage(e.to_string()))?;
-
-        #[cfg(unix)]
-        lib::file_durability::sync_directory(root.parent().expect("staging slot"))
-            .and_then(|()| {
-                lib::file_durability::sync_directory(
-                    destination.parent().expect("installation parent"),
-                )
-            })
-            .map_err(|e| {
-                RaftError::Storage(format!(
-                    "node installed at '{}', parent synchronization failed: {e}",
-                    destination.display()
-                ))
-            })?;
         Ok(self.id)
     }
 }

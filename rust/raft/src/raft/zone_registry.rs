@@ -210,7 +210,7 @@ enum Setup {
     Create(NewZone),
     Resume,
     Verify(
-        super::mount_backup::MountBackup,
+        super::mount_backup::BackupImage,
         super::mount_backup::BackupRole,
     ),
 }
@@ -827,19 +827,11 @@ impl ZoneRaftRegistry {
         backup: super::mount_backup::MountBackup,
         runtime_handle: &tokio::runtime::Handle,
     ) -> Result<super::mount_backup::VerifiedMountTarget, TransportError> {
-        contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone_id)
-            .map_err(|e| TransportError::Connection(e.to_string()))?;
-        let config = RaftConfig {
-            id: self.node_id_for_zone(zone_id),
-            skip_bootstrap: true,
-            ..Default::default()
-        };
-        let node = self.setup_zone(
+        let node = self.open_mount_backup(
             zone_id,
-            config,
+            super::mount_backup::BackupImage::Original(backup),
+            super::mount_backup::BackupRole::Target,
             runtime_handle,
-            self.persisted_intent(zone_id),
-            Setup::Verify(backup, super::mount_backup::BackupRole::Target),
         )?;
         Ok(super::mount_backup::VerifiedMountTarget::new(
             node,
@@ -855,24 +847,41 @@ impl ZoneRaftRegistry {
         runtime_handle: &tokio::runtime::Handle,
     ) -> Result<super::mount_backup::VerifiedMountParent, TransportError> {
         let zone = source.zone();
-        contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone)
-            .map_err(|e| TransportError::Connection(e.to_string()))?;
-        let node = self.setup_zone(
+        let node = self.open_mount_backup(
             zone,
-            RaftConfig {
-                id: self.node_id_for_zone(zone),
-                skip_bootstrap: true,
-                ..Default::default()
-            },
+            super::mount_backup::BackupImage::Original(source.backup()),
+            super::mount_backup::BackupRole::Parent,
             runtime_handle,
-            self.persisted_intent(zone),
-            Setup::Verify(source.backup(), super::mount_backup::BackupRole::Parent),
         )?;
         let handle =
             crate::zone_handle::ZoneHandle::new(node, runtime_handle.clone(), zone.to_owned());
         Ok(super::mount_backup::VerifiedMountParent::new(
             source, handle,
         ))
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(in crate::raft) fn open_mount_backup(
+        &self,
+        zone_id: &str,
+        backup: super::mount_backup::BackupImage,
+        role: super::mount_backup::BackupRole,
+        runtime_handle: &tokio::runtime::Handle,
+    ) -> Result<ZoneConsensus<FullStateMachine>, TransportError> {
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone_id)
+            .map_err(|e| TransportError::Connection(e.to_string()))?;
+        let config = RaftConfig {
+            id: self.node_id_for_zone(zone_id),
+            skip_bootstrap: true,
+            ..Default::default()
+        };
+        self.setup_zone(
+            zone_id,
+            config,
+            runtime_handle,
+            self.persisted_intent(zone_id),
+            Setup::Verify(backup, role),
+        )
     }
 
     /// The DURABLE role intent persisted for `zone_id` in `identity.json`,

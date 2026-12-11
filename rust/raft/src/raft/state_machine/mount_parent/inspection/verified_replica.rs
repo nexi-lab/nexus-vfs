@@ -79,6 +79,17 @@ impl VerifiedMountReplica {
 }
 
 fn verified_copy(path: &Path, expected: [u8; 32]) -> Result<File> {
+    let (copy, digest) = copy_database(path)?;
+    if digest != expected {
+        return Err(RaftError::Storage(format!(
+            "{} differs from its backup SHA-256",
+            path.display()
+        )));
+    }
+    Ok(copy)
+}
+
+pub(in crate::raft::state_machine) fn copy_database(path: &Path) -> Result<(File, [u8; 32])> {
     let failed =
         |err: std::io::Error| RaftError::Storage(format!("verify {}: {err}", path.display()));
     let mut input = File::open(path).map_err(failed)?;
@@ -104,13 +115,7 @@ fn verified_copy(path: &Path, expected: [u8; 32]) -> Result<File> {
         digest.update(&buffer[..count]);
         copy.write_all(&buffer[..count]).map_err(failed)?;
     }
-    if <[u8; 32]>::from(digest.finalize()) != expected {
-        return Err(RaftError::Storage(format!(
-            "{} differs from its backup SHA-256",
-            path.display()
-        )));
-    }
-    Ok(copy)
+    Ok((copy, digest.finalize().into()))
 }
 
 #[cfg(test)]

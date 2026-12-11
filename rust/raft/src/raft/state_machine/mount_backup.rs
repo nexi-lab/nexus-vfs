@@ -22,8 +22,18 @@ pub(in crate::raft) enum BackupRole {
     Target,
 }
 
+/// Exact custodian images must have a fully applied cut. A verified working
+/// replica can have a committed suffix from an interrupted Raft application.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::raft) enum BackupImage {
+    Original(MountBackup),
+    Working(MountBackup),
+}
+
 mod parent;
+mod staging;
 pub use parent::{MountEnrollment, VerifiedMountParent};
+pub use staging::{require_outside_backup, stage_original_mounts, PreparedMountReplica};
 
 impl MountBackup {
     pub fn commitment(&self, zone: &str) -> [u8; 32] {
@@ -35,7 +45,9 @@ impl MountBackup {
             .finalize()
             .into()
     }
+}
 
+impl BackupImage {
     pub(in crate::raft) fn open_stores(
         self,
         replica: &ZonePersistence,
@@ -48,8 +60,9 @@ impl MountBackup {
         let state_path = replica.sm_path();
         // Both hashes must match before redb can repair either file. The same locked
         // backends then pass into the running group without a reopen by pathname.
-        let log = verified_backend(&history, &self.raft_sha256)?;
-        let state = verified_backend(&state_path, &self.state_sha256)?;
+        let (Self::Original(bytes) | Self::Working(bytes)) = self;
+        let log = verified_backend(&history, &bytes.raft_sha256)?;
+        let state = verified_backend(&state_path, &bytes.state_sha256)?;
         let log = RedbStore::from_locked_backend(&history, log).map_err(storage)?;
         let state = RedbStore::from_locked_backend(&state_path, state).map_err(storage)?;
         let disk = RaftStorage::inspect_transaction(log.raw().begin_read().map_err(storage)?)?;
@@ -63,7 +76,9 @@ impl MountBackup {
             state.raw().begin_read().map_err(storage)?,
             &disk,
             |position, _, rows| {
-                position.require_local_commit()?;
+                if matches!(self, Self::Original(_)) {
+                    position.require_local_commit()?;
+                }
                 let lifecycle = target_state_in(rows)?;
                 if position.local_commit_index == 0
                     || match role {

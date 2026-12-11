@@ -6,7 +6,7 @@ use std::{
 
 /// Physical existing ancestor and still-missing path components. Resolve links before
 /// processing a parent component. A dangling link cannot establish a serving root.
-fn location(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
+pub(crate) fn location(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let mut anchor = PathBuf::new();
     let mut tail = PathBuf::new();
     for component in std::path::absolute(path)?.components() {
@@ -46,7 +46,7 @@ fn location(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
     Ok((anchor, tail))
 }
 
-fn contains(ancestor: &Path, child: &Path) -> io::Result<bool> {
+pub(crate) fn contains(ancestor: &Path, child: &Path) -> io::Result<bool> {
     for path in child.ancestors() {
         if same_file::is_same_file(ancestor, path)? {
             return Ok(true);
