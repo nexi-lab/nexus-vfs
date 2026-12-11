@@ -21,31 +21,13 @@ mod common;
 
 use std::time::Duration;
 
+use nexus_raft::distributed_coordinator::read_or_mint_node_id;
 use nexus_raft::transport::call_join_zone_rpc;
 use nexus_raft::ZoneManager;
 use tempfile::TempDir;
 
-const NODE_ID_FILE: &str = ".node_id";
-
-fn read_persisted_node_id(dir: &std::path::Path) -> u64 {
-    let bytes = std::fs::read(dir.join(NODE_ID_FILE)).expect("read .node_id");
-    u64::from_be_bytes(bytes.try_into().expect("8 bytes"))
-}
-
-fn mint_random_id() -> u64 {
-    // Mirror `read_or_mint_node_id`'s behavior so tests can pre-seed a
-    // node_id without having to construct a path-only fixture.
-    let id = rand::random::<u64>();
-    if id == 0 {
-        1
-    } else {
-        id
-    }
-}
-
-fn write_node_id(dir: &std::path::Path, id: u64) {
-    std::fs::create_dir_all(dir).expect("create dir");
-    std::fs::write(dir.join(NODE_ID_FILE), id.to_be_bytes()).expect("write .node_id");
+fn node_id(dir: &TempDir) -> u64 {
+    read_or_mint_node_id(dir.path().to_str().unwrap()).unwrap()
 }
 
 /// Build a `ZoneManager` bound to an OS-allocated port + return its
@@ -81,12 +63,9 @@ async fn test_async_bootstrap_1voter_then_join() {
     let dir_a = TempDir::new().expect("dir-a");
     let dir_b = TempDir::new().expect("dir-b");
 
-    // Mint node IDs as the production path would (read_or_mint_node_id).
-    let id_a = mint_random_id();
-    let id_b = mint_random_id();
+    let id_a = node_id(&dir_a);
+    let id_b = node_id(&dir_b);
     assert_ne!(id_a, id_b, "two random mints must differ");
-    write_node_id(dir_a.path(), id_a);
-    write_node_id(dir_b.path(), id_b);
 
     let (zm_a, bind_a) = make_node(id_a, dir_a.path()).await;
     let (zm_b, bind_b) = make_node(id_b, dir_b.path()).await;
@@ -185,13 +164,10 @@ async fn test_share_join_learner_survives_joiner_wipe_rejoin() {
     let dir_b1 = TempDir::new().expect("dir-b1");
     let dir_b2 = TempDir::new().expect("dir-b2");
 
-    let id_owner = mint_random_id();
-    let id_b1 = mint_random_id();
-    let id_b2 = mint_random_id();
+    let id_owner = node_id(&dir_owner);
+    let id_b1 = node_id(&dir_b1);
+    let id_b2 = node_id(&dir_b2);
     assert_ne!(id_b1, id_b2, "wipe must produce a fresh id");
-    write_node_id(dir_owner.path(), id_owner);
-    write_node_id(dir_b1.path(), id_b1);
-    write_node_id(dir_b2.path(), id_b2);
 
     let (zm_owner, bind_owner) = make_node(id_owner, dir_owner.path()).await;
     let (zm_b1, bind_b1) = make_node(id_b1, dir_b1.path()).await;
@@ -303,16 +279,28 @@ async fn test_share_join_learner_survives_joiner_wipe_rejoin() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_node_id_persists_across_restart() {
-    // First "boot" mints + persists.  Second "boot" against the same
-    // dir reads the same id off disk.
-    let dir = TempDir::new().expect("tempdir");
-    let id = mint_random_id();
-    write_node_id(dir.path(), id);
-    let read_back = read_persisted_node_id(dir.path());
-    assert_eq!(read_back, id, "persisted id must round-trip");
-    // Sanity: re-reading remains stable (no rewrite on second access).
-    let read_back_2 = read_persisted_node_id(dir.path());
-    assert_eq!(read_back, read_back_2);
+#[test]
+fn concurrent_first_boots_return_the_persisted_node_id() {
+    let dir = TempDir::new().unwrap();
+    let start = std::sync::Barrier::new(16);
+    let observations = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..16)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    read_or_mint_node_id(dir.path().to_str().unwrap())
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let persisted = node_id(&dir);
+    assert_ne!(persisted, 0);
+    assert!(
+        observations.iter().all(|id| id.as_ref() == Ok(&persisted)),
+        "persisted {persisted}, callers observed {observations:?}"
+    );
 }
