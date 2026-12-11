@@ -3,6 +3,9 @@
 /// Commit budget shared by local proposals, forwarding and forwarded RPCs.
 pub(crate) const PROPOSAL_TIMEOUT_SECS: u64 = 10;
 
+#[cfg(all(feature = "grpc", has_protos))]
+pub(super) const LEADER_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A command the leader applied: its result, and the index the leader had
 /// applied when it answered, when it says so. Every entry through that index
 /// is committed, the command's own included, so a replica that has applied
@@ -29,32 +32,47 @@ pub(super) async fn wait_for_commit(
 #[cfg(all(feature = "grpc", has_protos))]
 pub(super) async fn retry_leader_refusals<T, F, Fut>(
     deadline: tokio::time::Instant,
+    current_leader: impl Fn() -> Option<u64>,
     mut attempt: F,
 ) -> super::Result<T>
 where
-    F: FnMut() -> Fut,
+    F: FnMut(Option<u64>) -> Fut,
     Fut: std::future::Future<Output = super::Result<T>>,
 {
     use super::RaftError;
     use std::time::Duration;
-    use tokio::time::{sleep, timeout_at, Instant};
+    use tokio::time::{sleep_until, timeout_at, Instant};
 
+    let mut destination = current_leader();
     loop {
-        let result = timeout_at(deadline, attempt())
+        let result = timeout_at(deadline, attempt(destination))
             .await
             .map_err(|_| RaftError::Timeout(PROPOSAL_TIMEOUT_SECS))?;
-        match result {
-            Err(error @ RaftError::NotLeader { .. }) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(error);
-                }
-                sleep(Duration::from_millis(20).min(remaining)).await;
-                if Instant::now() >= deadline {
-                    return Err(error);
-                }
+        let wait_for_new_leader = match &result {
+            Err(RaftError::NotLeader { .. }) => false,
+            Err(RaftError::NotSubmitted { .. }) => true,
+            _ => return result,
+        };
+        // An explicit leader refusal can be retried on the same route. A failed
+        // dial supplies no redirect. Wait for Raft to name a different leader.
+        let (until, interval) = if wait_for_new_leader {
+            (
+                deadline.min(Instant::now() + LEADER_DISCOVERY_TIMEOUT),
+                Duration::from_millis(100),
+            )
+        } else {
+            (deadline, Duration::from_millis(20))
+        };
+        loop {
+            sleep_until((Instant::now() + interval).min(until)).await;
+            if Instant::now() >= until {
+                return result;
             }
-            result => return result,
+            let next = current_leader();
+            if !wait_for_new_leader || (next.is_some() && next != destination) {
+                destination = next;
+                break;
+            }
         }
     }
 }
@@ -103,17 +121,80 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let state = state(directory.path());
         let attempts = AtomicUsize::new(0);
-        retry_leader_refusals(Instant::now() + Duration::from_secs(5), || async {
-            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Err(RaftError::NotLeader { leader_hint: None });
-            }
-            increment(&state);
-            Ok(())
-        })
+        retry_leader_refusals(
+            Instant::now() + Duration::from_secs(5),
+            || Some(1),
+            |_| async {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(RaftError::NotLeader { leader_hint: None });
+                }
+                increment(&state);
+                Ok(())
+            },
+        )
         .await
         .unwrap();
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(count(&state), 1);
+    }
+
+    fn connection_refused() -> RaftError {
+        RaftError::NotSubmitted {
+            endpoint: "old-leader".into(),
+            reason: "connection refused".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsent_counter_waits_for_a_new_leader_and_commits_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = state(directory.path());
+        let mut attempts = Vec::new();
+        let observations = AtomicUsize::new(0);
+        let leader = || match observations.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => Some(1),
+            2 => None,
+            _ => Some(2),
+        };
+        retry_leader_refusals(
+            Instant::now() + Duration::from_secs(5),
+            leader,
+            |destination| {
+                attempts.push(destination);
+                let result = match destination {
+                    Some(1) => Err(connection_refused()),
+                    Some(2) => {
+                        increment(&state);
+                        Ok(())
+                    }
+                    _ => panic!("no elected destination"),
+                };
+                std::future::ready(result)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts, [Some(1), Some(2)]);
+        assert_eq!(count(&state), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_with_no_replacement_keeps_its_original_receipt() {
+        let attempts = AtomicUsize::new(0);
+        let result: super::super::Result<()> = retry_leader_refusals(
+            Instant::now() + Duration::from_millis(40),
+            || Some(1),
+            |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err(connection_refused()))
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(RaftError::NotSubmitted { endpoint, reason })
+            if endpoint == "old-leader" && reason == "connection refused")
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -121,13 +202,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let state = state(directory.path());
         let attempts = AtomicUsize::new(0);
-        let result: super::super::Result<()> =
-            retry_leader_refusals(Instant::now() + Duration::from_secs(5), || async {
+        let result: super::super::Result<()> = retry_leader_refusals(
+            Instant::now() + Duration::from_secs(5),
+            || Some(1),
+            |_| async {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 increment(&state);
                 Err(RaftError::Transport("reply lost after commit".into()))
-            })
-            .await;
+            },
+        )
+        .await;
         assert!(result.unwrap_err().proposal_outcome_unknown());
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert_eq!(count(&state), 1);
@@ -135,11 +219,12 @@ mod tests {
 
     #[tokio::test]
     async fn exhausted_refusals_keep_their_definite_outcome() {
-        let result: super::super::Result<()> =
-            retry_leader_refusals(Instant::now() + Duration::from_millis(1), || async {
-                Err(RaftError::NotLeader { leader_hint: None })
-            })
-            .await;
+        let result: super::super::Result<()> = retry_leader_refusals(
+            Instant::now() + Duration::from_millis(1),
+            || Some(1),
+            |_| async { Err(RaftError::NotLeader { leader_hint: None }) },
+        )
+        .await;
         let error = result.unwrap_err();
         assert!(matches!(error, RaftError::NotLeader { .. }));
         assert!(!error.proposal_outcome_unknown());
@@ -150,13 +235,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let state = state(directory.path());
         let attempts = AtomicUsize::new(0);
-        let result: super::super::Result<()> =
-            retry_leader_refusals(Instant::now() + Duration::from_millis(20), || async {
+        let result: super::super::Result<()> = retry_leader_refusals(
+            Instant::now() + Duration::from_millis(20),
+            || Some(1),
+            |_| async {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 increment(&state);
                 std::future::pending().await
-            })
-            .await;
+            },
+        )
+        .await;
         assert!(matches!(result, Err(RaftError::Timeout(_))));
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert_eq!(count(&state), 1);
