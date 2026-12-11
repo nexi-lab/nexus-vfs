@@ -792,6 +792,7 @@ pub mod proto {
                 MemberReader::MountWithdrawals => Self::MountWithdrawals,
                 MemberReader::PrivateMounts => Self::PrivateMounts,
                 MemberReader::OriginalMountTarget => Self::OriginalMountTarget,
+                MemberReader::OriginalMountAdoption => Self::OriginalMountAdoption,
             }
         }
     }

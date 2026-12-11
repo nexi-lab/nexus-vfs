@@ -31,6 +31,7 @@ pub struct StorageReaders {
     pub mount_withdrawals: bool,
     pub private_mounts: bool,
     pub original_mount_target: bool,
+    pub original_mount_adoption: bool,
 }
 
 impl StorageReaders {
@@ -45,6 +46,7 @@ impl StorageReaders {
             MemberReader::MountWithdrawals => self.mount_withdrawals,
             MemberReader::PrivateMounts => self.private_mounts,
             MemberReader::OriginalMountTarget => self.original_mount_target,
+            MemberReader::OriginalMountAdoption => self.original_mount_adoption,
         }
     }
 
@@ -60,6 +62,7 @@ impl StorageReaders {
             mount_withdrawals: super::MemberReader::MountWithdrawals.included(mask),
             private_mounts: super::MemberReader::PrivateMounts.included(mask),
             original_mount_target: super::MemberReader::OriginalMountTarget.included(mask),
+            original_mount_adoption: super::MemberReader::OriginalMountAdoption.included(mask),
         }
     }
 }
@@ -96,7 +99,12 @@ impl MembershipPolicy {
             if let Command::ParentMount(op) = &command {
                 if cfg!(all(feature = "grpc", has_protos))
                     && (self == Self::FixedLocal
-                        || (readers.parent_mounts && readers.supports(op.reader())))
+                        || (readers.parent_mounts
+                            && readers.supports(op.reader())
+                            && (!matches!(
+                                op.as_ref(),
+                                super::mount_parent::Operation::AdoptOriginal(_)
+                            ) || readers.mount_receipts)))
                 {
                     return Ok(());
                 }
@@ -114,6 +122,15 @@ impl MembershipPolicy {
                 };
             }
             if let Command::MountReference(operation) = &command {
+                if operation.adopts_original()
+                    && (self != Self::Managed
+                        || !readers.original_mount_adoption
+                        || !readers.original_mount_target)
+                {
+                    return Err(RaftError::Config(
+                        "original transfer requires prepared target storage".into(),
+                    ));
+                }
                 if matches!(
                     operation,
                     super::mount_references::Operation::PrivateTransfer { .. }
@@ -196,7 +213,8 @@ impl MembershipPolicy {
         }
         if (super::MemberReader::MountReferences.included(prepared)
             || super::MemberReader::PrivateMounts.included(prepared)
-            || super::MemberReader::OriginalMountTarget.included(prepared))
+            || super::MemberReader::OriginalMountTarget.included(prepared)
+            || super::MemberReader::OriginalMountAdoption.included(prepared))
             && (config.is_witness || self != Self::Managed)
         {
             return Err(RaftError::Config(

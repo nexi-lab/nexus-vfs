@@ -67,7 +67,7 @@ impl ZoneConsensus<FullStateMachine> {
         // A signed owner is a data learner. Only its target voter may certify a
         // private transfer, even if an unrelated cluster receipt is visible here.
         let local = if replica.is_none() {
-            match self.commit_mount_reference(operation).await {
+            match self.commit_queued_transfer(operation, None).await {
                 Ok(receipt) if !report_count => return Ok((receipt, None)),
                 Ok(receipt) => Some(receipt),
                 Err(RaftError::NotLeader { .. }) => None,

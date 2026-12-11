@@ -25,6 +25,7 @@ const MEMBER_READERS: &[u8] = b"member-readers-v1\0";
 const MEMBER_READERS_WIDE: &[u8] = b"member-readers-v2\0";
 const MOUNT_READER: &[u8] = b"mount-references-v1\0";
 
+const ORIGINAL_PARENT_READER: &[u8] = b"original-mount-parent-v1\0";
 const WITHDRAWAL_READER: &[u8] = b"mount-withdrawals-v1\0";
 const DECLARATION_READER: &[u8] = b"mount-declarations-v1\0";
 const RECEIPT_READER: &[u8] = b"mount-receipts-v1\0";
@@ -33,6 +34,7 @@ const PARENT_READER: &[u8] = b"mount-parent-v1\0";
 #[derive(Default)]
 struct ReaderDomains<'a> {
     selected_members: u16,
+    originals: bool,
     withdrawals: bool,
     declarations: bool,
     reported: bool,
@@ -72,6 +74,8 @@ impl<'a> ReaderDomains<'a> {
         if selected_members != known {
             return Err(storage_error("unknown membership reader selection"));
         }
+        let originals = bytes.strip_prefix(ORIGINAL_PARENT_READER);
+        let bytes = originals.unwrap_or(bytes);
         let withdrawals = bytes.strip_prefix(WITHDRAWAL_READER);
         let bytes = withdrawals.unwrap_or(bytes);
         let declarations = bytes.strip_prefix(DECLARATION_READER);
@@ -84,6 +88,7 @@ impl<'a> ReaderDomains<'a> {
         let records = target_inner.unwrap_or(records);
         Ok(Self {
             selected_members,
+            originals: originals.is_some(),
             withdrawals: withdrawals.is_some(),
             declarations: declarations.is_some(),
             reported: reports.is_some(),
@@ -109,6 +114,9 @@ impl<'a> ReaderDomains<'a> {
                 bytes.extend_from_slice(MEMBER_READERS_WIDE);
                 bytes.extend_from_slice(&self.selected_members.to_be_bytes());
             }
+        }
+        if self.originals {
+            bytes.extend_from_slice(ORIGINAL_PARENT_READER);
         }
         if self.withdrawals {
             bytes.extend_from_slice(WITHDRAWAL_READER);
@@ -225,6 +233,15 @@ fn validate_requirement(
     {
         return Err(RaftError::Config(
             "mount declarations require a qualified parent reader".into(),
+        ));
+    }
+    if domains.originals
+        && (!domains.reported
+            || !domains.parent
+            || (policy != MembershipPolicy::FixedLocal && !readers.original_mount_adoption))
+    {
+        return Err(storage_error(
+            "original mount references require a qualified parent reader",
         ));
     }
     if domains.reported
@@ -351,6 +368,11 @@ impl FullStateMachine {
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn require_original_mount_parent(&self, txn: &redb::WriteTransaction) -> Result<()> {
+        self.require_namespace_reader(txn, |d| &mut d.originals)
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(super) fn require_mount_receipts(&self, txn: &redb::WriteTransaction) -> Result<()> {
         self.require_namespace_reader(txn, |d| &mut d.reported)
     }
@@ -373,7 +395,8 @@ impl FullStateMachine {
             .get(requirement_key().as_slice())
             .map_err(storage_error)?;
         let domains = ReaderDomains::decode(marker.as_ref().map(|v| v.value()))?;
-        Ok(reader.included(domains.selected_members))
+        Ok(reader.included(domains.selected_members)
+            || (reader == crate::raft::MemberReader::OriginalMountAdoption && domains.originals))
     }
 
     pub(super) fn has_selected_member_readers(&self) -> Result<bool> {
@@ -394,6 +417,7 @@ impl FullStateMachine {
             (domains.reported, MemberReader::MountReceipts),
             (domains.declarations, MemberReader::MountDeclarations),
             (domains.withdrawals, MemberReader::MountWithdrawals),
+            (domains.originals, MemberReader::OriginalMountAdoption),
         ] {
             if active {
                 required |= reader as u16;
@@ -411,6 +435,7 @@ impl FullStateMachine {
         let marker = self.control_state.get(&requirement_key())?;
         let domains = ReaderDomains::decode(marker.as_deref())?;
         Ok(match reader {
+            MemberReader::OriginalMountAdoption => domains.originals,
             MemberReader::ParentMounts => domains.parent,
             MemberReader::MountReceipts => domains.reported,
             MemberReader::MountWithdrawals => domains.withdrawals,
@@ -502,6 +527,14 @@ impl FullStateMachine {
                 "parent namespace identity and reader requirement disagree",
             ));
         }
+        let orig = self
+            .control_state
+            .get(&super::mount_parent::original_backup_key())?;
+        if domains.originals != orig.is_some() || orig.is_some_and(|b| b.len() != 32) {
+            return Err(storage_error(
+                "original parent provenance and reader requirement disagree",
+            ));
+        }
         self.validate_mount_storage(mount_active, domains.selected_members)?;
         validate_owned_namespaces(
             policy,
@@ -574,6 +607,23 @@ impl FullStateMachine {
                 "snapshot changes the committed mount parent identity or receipt format",
             ));
         }
+        let original_key = super::mount_parent::original_backup_key();
+        let original = snapshot
+            .control_state
+            .get(std::str::from_utf8(&original_key).map_err(storage_error)?)
+            .copied();
+        if domains.originals != original.is_some()
+            || original.is_some_and(|b| b.len() != 32)
+            || (snapshot.last_applied >= self.last_applied_index()
+                && self.mount_parent_identity()?.is_some()
+                && self.control_state.get(&original_key)?.as_deref() != original)
+        {
+            return Err(storage_error(
+                "snapshot changes original mount parent provenance",
+            ));
+        }
+        #[cfg(all(feature = "grpc", has_protos))]
+        Self::validate_original_mount_rows(snapshot, domains.originals)?;
         self.validate_mount_snapshot(snapshot, domains.target, domains.selected_members)?;
         let incoming = snapshot_activation(snapshot)?;
         if self

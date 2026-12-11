@@ -27,6 +27,7 @@ impl QueuedMountTransfer {
                 Effect::Grant { publication } => queued_mount_transfer::Effect::Grant(
                     publication.map(|id| id.to_vec()).unwrap_or_default(),
                 ),
+                Effect::Adopt => queued_mount_transfer::Effect::Adopt(true),
                 Effect::Release => queued_mount_transfer::Effect::Release(true),
             }),
         }
@@ -50,10 +51,11 @@ impl QueuedMountTransfer {
                     Some(identity(bytes)?)
                 },
             },
+            Some(queued_mount_transfer::Effect::Adopt(true)) => Effect::Adopt,
             Some(queued_mount_transfer::Effect::Release(true)) => Effect::Release,
             _ => {
                 return Err(Status::invalid_argument(
-                    "expected a mount grant or release",
+                    "expected a grant, release or original mount adoption",
                 ))
             }
         };
@@ -190,7 +192,7 @@ pub(super) async fn apply_queued_mount(
         None => Operation::Transfer { target, change },
     };
     group
-        .commit_confirmed_transfer(transfer, view)
+        .commit_queued_transfer(transfer, Some(view))
         .await
         .map_err(unavailable)?;
     Ok(true)

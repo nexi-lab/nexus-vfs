@@ -209,7 +209,10 @@ pub(crate) enum NewZone {
 enum Setup {
     Create(NewZone),
     Resume,
-    Verify(super::mount_references::OriginalTargetBackup),
+    Verify(
+        super::mount_backup::MountBackup,
+        super::mount_backup::BackupRole,
+    ),
 }
 
 impl Setup {
@@ -217,9 +220,9 @@ impl Setup {
         self,
         entry: &ZoneEntry,
     ) -> Result<ZoneConsensus<FullStateMachine>, TransportError> {
-        if matches!(self, Self::Verify(_)) {
+        if matches!(self, Self::Verify(..)) {
             return Err(TransportError::Connection(
-                "original mount verification requires a stopped target replica".into(),
+                "original mount verification requires a stopped replica".into(),
             ));
         }
         Ok(entry.node.clone())
@@ -821,9 +824,9 @@ impl ZoneRaftRegistry {
     pub fn open_verified_mount_target(
         &self,
         zone_id: &str,
-        backup: super::mount_references::OriginalTargetBackup,
+        backup: super::mount_backup::MountBackup,
         runtime_handle: &tokio::runtime::Handle,
-    ) -> Result<super::mount_references::VerifiedMountTarget, TransportError> {
+    ) -> Result<super::mount_backup::VerifiedMountTarget, TransportError> {
         contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone_id)
             .map_err(|e| TransportError::Connection(e.to_string()))?;
         let config = RaftConfig {
@@ -836,11 +839,39 @@ impl ZoneRaftRegistry {
             config,
             runtime_handle,
             self.persisted_intent(zone_id),
-            Setup::Verify(backup),
+            Setup::Verify(backup, super::mount_backup::BackupRole::Target),
         )?;
-        Ok(super::mount_references::VerifiedMountTarget::new(
+        Ok(super::mount_backup::VerifiedMountTarget::new(
             node,
             backup.commitment(zone_id),
+        ))
+    }
+
+    /// Resume the source voter from the same cut inspected by the custodian.
+    #[allow(clippy::result_large_err)]
+    pub fn open_verified_mount_parent(
+        &self,
+        source: super::mount_parent::VerifiedMountReplica,
+        runtime_handle: &tokio::runtime::Handle,
+    ) -> Result<super::mount_backup::VerifiedMountParent, TransportError> {
+        let zone = source.zone();
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone)
+            .map_err(|e| TransportError::Connection(e.to_string()))?;
+        let node = self.setup_zone(
+            zone,
+            RaftConfig {
+                id: self.node_id_for_zone(zone),
+                skip_bootstrap: true,
+                ..Default::default()
+            },
+            runtime_handle,
+            self.persisted_intent(zone),
+            Setup::Verify(source.backup(), super::mount_backup::BackupRole::Parent),
+        )?;
+        let handle =
+            crate::zone_handle::ZoneHandle::new(node, runtime_handle.clone(), zone.to_owned());
+        Ok(super::mount_backup::VerifiedMountParent::new(
+            source, handle,
         ))
     }
 
@@ -1095,10 +1126,12 @@ impl ZoneRaftRegistry {
             )));
         }
         let zone_dir = self.base_path.join(zone_id);
-        if matches!(origin, Setup::Verify(_)) {
-            membership_policy
-                .require_managed()
-                .map_err(|e| TransportError::Connection(e.to_string()))?;
+        if let Setup::Verify(_, role) = origin {
+            if role == super::mount_backup::BackupRole::Target {
+                membership_policy
+                    .require_managed()
+                    .map_err(|e| TransportError::Connection(e.to_string()))?;
+            }
             if self.deletion_outranks_disk(zone_id) {
                 return Err(TransportError::Connection(format!(
                     "zone '{zone_id}' has a published deletion"
@@ -1134,8 +1167,8 @@ impl ZoneRaftRegistry {
         };
         let created_at = is_fresh_zone.then(now_ms);
         let (raft_storage, store) = match origin {
-            Setup::Verify(backup) => backup
-                .open_stores(&persistence, zone_id, node_id)
+            Setup::Verify(backup, role) => backup
+                .open_stores(&persistence, zone_id, node_id, role)
                 .map_err(|e| TransportError::Connection(e.to_string()))?,
             _ => crate::transport::open_zone_stores(persistence.zone_path(), mode)?,
         };

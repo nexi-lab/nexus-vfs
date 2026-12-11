@@ -53,6 +53,15 @@ impl Intent {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OriginalMount {
+    pub(crate) parent: Parent,
+    pub(crate) backup: [u8; 32],
+    pub(crate) path: String,
+    pub(crate) selection: Selection,
+    pub(crate) image: [u8; 32],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Operation {
     Found(Parent),
     Accept {
@@ -84,6 +93,7 @@ pub enum Operation {
         path: String,
         generation: u64,
     },
+    AdoptOriginal(OriginalMount),
 }
 
 #[cfg(feature = "consensus")]
@@ -91,6 +101,7 @@ impl Operation {
     pub(crate) fn reader(&self) -> crate::raft::MemberReader {
         use crate::raft::MemberReader;
         match self {
+            Self::AdoptOriginal(_) => MemberReader::OriginalMountAdoption,
             Self::EnableWithdrawals { .. } | Self::Withdraw { .. } => {
                 MemberReader::MountWithdrawals
             }
@@ -107,10 +118,21 @@ impl Operation {
         }
     }
 
+    pub(crate) fn requires_qualification(
+        &self,
+        state: &impl crate::raft::StateMachine,
+    ) -> crate::raft::Result<bool> {
+        if matches!(self, Self::AdoptOriginal(_)) {
+            return Ok(!state.parent_reader_active(self.reader())?);
+        }
+        Ok(self.activates_reader())
+    }
+
     pub(crate) fn activates_reader(&self) -> bool {
         matches!(
             self,
             Self::Found(_)
+                | Self::AdoptOriginal(_)
                 | Self::EnableReceipts { .. }
                 | Self::EnableDeclarations { .. }
                 | Self::EnableWithdrawals { .. }
@@ -125,6 +147,7 @@ pub(crate) struct SelectedMount {
     pub target: Selection,
     pub pending: bool,
     pub enabled: bool,
+    pub(super) original_image: Option<[u8; 32]>,
 }
 
 #[cfg(all(feature = "grpc", has_protos))]
@@ -196,6 +219,10 @@ impl Outcome {
             row: None,
         }
     }
+}
+
+pub(super) fn original_backup_key() -> Vec<u8> {
+    super::control_key(NAMESPACE, "original-backup")
 }
 
 pub(super) fn identity_key() -> Vec<u8> {

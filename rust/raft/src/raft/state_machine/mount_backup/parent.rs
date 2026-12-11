@@ -1,0 +1,174 @@
+//! Recover original routes using the parent's verified cut and the target's committed enrollment.
+use super::MountBackup;
+use crate::raft::{
+    mount_parent::{
+        Operation, OriginalMount, Outcome, Parent, Selection, Status, VerifiedMountReplica,
+    },
+    mount_references::{Decision, Operation as TargetOp},
+    RaftError, Result,
+};
+use crate::zone_handle::ZoneHandle;
+use redb::TableDefinition;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use uuid::Uuid;
+
+pub struct VerifiedMountParent {
+    source: VerifiedMountReplica,
+    group: Arc<ZoneHandle>,
+    owner: Parent,
+    backup: [u8; 32],
+}
+
+impl VerifiedMountParent {
+    pub(in crate::raft) fn new(source: VerifiedMountReplica, group: Arc<ZoneHandle>) -> Self {
+        let digest = source.backup();
+        let zone = source.zone();
+        let backup: [u8; 32] = Sha256::new()
+            .chain_update(b"nexus.mount-parent.backup.v1\0")
+            .chain_update(zone.as_bytes())
+            .chain_update(digest.raft_sha256)
+            .chain_update(digest.state_sha256)
+            .finalize()
+            .into();
+        let mut short = [0; 16];
+        short.copy_from_slice(&backup[..16]);
+        let owner = Parent {
+            zone: zone.into(),
+            id: *uuid::Builder::from_custom_bytes(short)
+                .into_uuid()
+                .as_bytes(),
+        };
+        Self {
+            source,
+            group,
+            owner,
+            backup,
+        }
+    }
+
+    /// Resume on a live replica once the original group has committed its backup identity.
+    pub async fn resume(source: VerifiedMountReplica, group: Arc<ZoneHandle>) -> Result<Self> {
+        if source.zone() != group.zone_id() {
+            return Err(RaftError::InvalidState(
+                "mount source and live parent differ".into(),
+            ));
+        }
+        let original = Self::new(source, group);
+        if !original
+            .group
+            .consensus_node()
+            .confirmed_read(|sm| sm.has_original_mount_parent(&original.owner, original.backup))
+            .await?
+        {
+            return Err(RaftError::InvalidState(
+                "live parent has no matching original enrollment".into(),
+            ));
+        }
+        Ok(original)
+    }
+
+    /// Attach the existing source row, retaining its exact bytes and the target grant.
+    pub async fn adopt(
+        &self,
+        path: &str,
+        target: &ZoneHandle,
+        target_id: Uuid,
+        target_backup: MountBackup,
+    ) -> Result<Outcome> {
+        let (selection, image) = self.source.inspect(|position, view, _| {
+            position.require_local_commit()?;
+            let rows = view
+                .transaction()
+                .open_table(TableDefinition::<&[u8], &[u8]>::new(
+                    super::super::TREE_METADATA,
+                ))
+                .map_err(super::storage)?;
+            let raw = rows
+                .get(path.as_bytes())
+                .map_err(super::storage)?
+                .ok_or_else(|| {
+                    RaftError::InvalidState(format!("original mount '{path}' is absent"))
+                })?;
+            let row =
+                crate::zone_manager::decode_file_metadata(raw.value()).map_err(super::storage)?;
+            let route =
+                kernel::vfs_router::AppliedMount::from_row(row.target_zone_id, row.target_subtree);
+            if row.entry_type != crate::zone_manager::DT_MOUNT
+                || row.path != path
+                || row.zone_id != self.owner.zone
+                || route.is_driver_in(&self.owner.zone)
+            {
+                return Err(RaftError::InvalidState(format!(
+                    "'{path}' is not an original cross-zone or subtree mount"
+                )));
+            }
+            let route = route.into_target();
+            if target.zone_id() != route.zone {
+                return Err(RaftError::InvalidState(format!(
+                    "'{path}' refers to a different target zone"
+                )));
+            }
+            Ok((
+                Selection {
+                    target: *target_id.as_bytes(),
+                    zone: route.zone,
+                    subtree: route.subtree,
+                    publication: None,
+                },
+                *blake3::hash(raw.value()).as_bytes(),
+            ))
+        })?;
+        let target_op = TargetOp::EnrollOriginal {
+            target: selection.target,
+            backup: target_backup.commitment(target.zone_id()),
+        };
+        if !target
+            .consensus_node()
+            .read_mount_reference_receipt(target_op)
+            .await?
+            .is_some_and(|r| r.decision == Decision::Accepted)
+        {
+            return Err(RaftError::InvalidState(
+                "target has no matching original enrollment".into(),
+            ));
+        }
+        let node = self.group.consensus_node();
+        let original = OriginalMount {
+            parent: self.owner.clone(),
+            backup: self.backup,
+            path: path.into(),
+            selection,
+            image,
+        };
+        let observed = || node.confirmed_read(|sm| sm.original_mount_outcome(&original));
+        let mut outcome = match observed().await? {
+            Some(outcome) => outcome,
+            None => {
+                node.commit_parent_mount(Operation::AdoptOriginal(original.clone()))
+                    .await?
+            }
+        };
+        while outcome.status == Status::Pending {
+            let settled = self
+                .group
+                .settle_next_mount(original.selection.target, target)
+                .await?;
+            if let Some(step) = &settled {
+                if step.generation == outcome.generation && step.status.settled_transfer() {
+                    return Ok(step.clone());
+                }
+            }
+            outcome = observed().await?.ok_or_else(|| {
+                RaftError::InvalidState("original mount reservation disappeared".into())
+            })?;
+            if outcome.status == Status::Pending
+                && !settled.is_some_and(|step| step.status.settled_transfer())
+            {
+                // A competing caller may have advanced the queue. Resume from its committed head.
+                return Ok(outcome);
+            }
+        }
+        Ok(outcome)
+    }
+}

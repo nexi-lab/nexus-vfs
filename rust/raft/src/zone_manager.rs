@@ -38,27 +38,10 @@ pub(crate) const DT_REG: i32 = 0;
 pub(crate) const DT_DIR: i32 = 1;
 pub(crate) const DT_MOUNT: i32 = 2;
 
-/// Raft counter key for a zone's POSIX i_links_count.
-pub(crate) const I_LINKS_COUNT_KEY: &str = "__i_links_count__";
+pub(crate) use crate::raft::mount_references::{decode_links_count, I_LINKS_COUNT_KEY};
 
 pub(crate) fn read_links_count(state: &FullStateMachine) -> Result<i64> {
     decode_links_count(state.get_metadata(I_LINKS_COUNT_KEY)?.as_deref())
-}
-
-pub(crate) fn decode_links_count(bytes: Option<&[u8]>) -> Result<i64> {
-    let Some(bytes) = bytes else {
-        return Ok(0);
-    };
-    let value: [u8; 8] = bytes
-        .try_into()
-        .map_err(|_| RaftError::Storage(format!("invalid i_links_count length {}", bytes.len())))?;
-    let count = i64::from_be_bytes(value);
-    if count < 0 {
-        return Err(RaftError::Storage(format!(
-            "negative i_links_count {count}"
-        )));
-    }
-    Ok(count)
 }
 
 /// Encode a minimal `FileMetadata` proto for federation mount writes.

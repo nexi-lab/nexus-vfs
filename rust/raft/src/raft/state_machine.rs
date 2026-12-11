@@ -36,6 +36,8 @@ mod metadata_rename;
 mod mount_projection;
 #[cfg(feature = "grpc")]
 pub(crate) use mount_projection::MountUpdate;
+#[cfg(all(feature = "grpc", has_protos))]
+pub mod mount_backup;
 pub mod mount_parent;
 pub mod mount_references;
 mod mount_rows;
@@ -2327,7 +2329,7 @@ impl FullStateMachine {
                 "parent mount codec unavailable",
             )),
             Command::RequireMemberReader(super::MemberReader::OriginalMountTarget) => Ok(
-                CommandResult::Error("original target reader is selected by enrollment".into()),
+                CommandResult::Error("original mount readers are selected by enrollment".into()),
             ),
             Command::RequireMemberReader(reader) => self.require_membership_reader(txn, *reader),
             Command::MountReference(operation) => self.apply_mount_reference(txn, operation),

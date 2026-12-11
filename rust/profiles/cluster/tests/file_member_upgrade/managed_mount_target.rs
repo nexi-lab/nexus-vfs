@@ -486,7 +486,7 @@ fn target_quorum_loss_before_deprovision_leaves_the_original_request_retryable()
 
 #[test]
 fn original_target_enrollment_follows_new_voters_across_founder_loss() {
-    use nexus_raft::raft::{mount_references::OriginalTargetBackup, ZonePersistence};
+    use nexus_raft::raft::{mount_backup::MountBackup, ZonePersistence};
     let dir = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
     let [founder, second, third] = [41, 42, 43].map(|id| Member::new(dir.path(), id, &ca, &key));
@@ -513,7 +513,7 @@ fn original_target_enrollment_follows_new_voters_across_founder_loss() {
             .try_into()
             .unwrap()
     };
-    let backup = OriginalTargetBackup {
+    let backup = MountBackup {
         raft_sha256: hash(&disk.raft_path().join("raft.redb")),
         state_sha256: hash(&disk.sm_path()),
     };

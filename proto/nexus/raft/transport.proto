@@ -334,6 +334,7 @@ enum StorageReader {
   STORAGE_READER_FILE_BODIES_V7 = 7;
   STORAGE_READER_PRIVATE_MOUNTS = 8;
   STORAGE_READER_ORIGINAL_MOUNT_TARGET = 9;
+  STORAGE_READER_ORIGINAL_MOUNT_ADOPTION = 10;
 }
 // Identifies one committed parent queue head. Only a grant or release can be selected.
 message QueuedMountTransfer {
@@ -347,6 +348,7 @@ message QueuedMountTransfer {
     // Empty grants the zone. A 16-byte value requires that publication.
     bytes grant = 7;
     bool release = 8;
+    bool adopt = 9;
   }
 }
 message MountWithdrawalCall {
