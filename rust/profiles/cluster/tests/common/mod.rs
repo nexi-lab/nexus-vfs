@@ -21,8 +21,8 @@ use kernel::kernel::vfs_proto::{
     zone_runtime_service_client::ZoneRuntimeServiceClient, CallRequest, DeleteRequest,
     GetRuntimeCapabilitiesRequest, GetZoneOperationRequest, IpcPathRequest, MkdirRequest,
     PingRequest, ReadRequest, ReaddirRequest, SetattrRequest, SetattrResponse, StatRequest,
-    StatResponse, StreamReadAtRequest, StreamWriteRequest, WatchRequest, WriteRequest,
-    ZoneCreateRequest, ZoneDeprovisionRequest, ZoneJoinRequest, ZoneMountRequest,
+    StatResponse, StreamReadAtRequest, StreamWriteRequest, StreamWriteResponse, WatchRequest,
+    WriteRequest, ZoneCreateRequest, ZoneDeprovisionRequest, ZoneJoinRequest, ZoneMountRequest,
     ZoneMutationHeader, ZoneRemoveReplicaRequest, ZoneStatusRequest, ZoneUnmountRequest,
 };
 use lib::transport_primitives::{AgentCredential, LoadedCredential};
@@ -1009,17 +1009,27 @@ impl Vfs {
         token: &str,
     ) -> Result<u64, String> {
         let r = self
-            .c
+            .stream_write_raw(path, data, token)
+            .await
+            .map_err(|e| format!("stream_write rpc: {e}"))?;
+        err_if(r.is_error, &r.error_payload, "stream_write")?;
+        Ok(r.offset)
+    }
+
+    pub async fn stream_write_raw(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        token: &str,
+    ) -> Result<StreamWriteResponse, tonic::Status> {
+        self.c
             .stream_write_nowait(StreamWriteRequest {
                 path: path.to_string(),
                 data: data.to_vec(),
                 auth_token: token.to_string(),
             })
             .await
-            .map_err(|e| format!("stream_write rpc: {e}"))?
-            .into_inner();
-        err_if(r.is_error, &r.error_payload, "stream_write")?;
-        Ok(r.offset)
+            .map(|r| r.into_inner())
     }
 
     pub async fn stream_collect_all(&mut self, path: &str, token: &str) -> Result<Vec<u8>, String> {
