@@ -147,7 +147,7 @@ jobs:
       - name: Build the separate operator client
         run: python scripts/ci/build_cluster_release.py --package nexus-cluster --bin nexus-agent-enroll --map "${{ runner.temp }}/cluster-link-maps/${{ matrix.operator_artifact_name }}.map" --features operator-agent-enrollment ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
-      - name: Check daemon and operator client sizes
+      - name: Check daemon and operator client release artifacts
         shell: bash
         env:
           MAX_SIZE_BYTES: ${{ matrix.max_size_bytes }}
@@ -165,6 +165,13 @@ jobs:
               actual=$(stat -f '%z' "$candidate")
             else
               actual=$(stat -c '%s' "$candidate")
+            fi
+            if [[ "$RUNNER_OS" = "Linux" ]]; then
+              sections=$(readelf --section-headers --wide "$candidate")
+              if grep -Eq '[[:space:]]\.symtab[[:space:]]+SYMTAB' <<< "$sections"; then
+                echo "::error::$artifact retains its static symbol table"
+                exit 1
+              fi
             fi
             echo "$artifact binary size: $actual bytes (max: $MAX_SIZE_BYTES)"
             if [ "$actual" -gt "$MAX_SIZE_BYTES" ]; then
