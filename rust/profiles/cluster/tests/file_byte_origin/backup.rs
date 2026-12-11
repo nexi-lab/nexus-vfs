@@ -349,6 +349,17 @@ async fn trusted_backup_selects_only_the_original_file_versions() {
     let next_file = b"replicated version after cutover";
     let next_disk = b"native version after cutover";
     for first in [true, false] {
+        if !first {
+            let mut previous = start(&prior, Layout::Original);
+            let logs = previous
+                .wait_exit(BUDGET)
+                .await
+                .expect("the released reader must refuse the prepared storage before serving");
+            assert!(
+                logs.contains("unsupported Raft log-boundary format"),
+                "{logs}"
+            );
+        }
         let mut daemon = start(common::bin(), Layout::Separated);
         daemon
             .wait_for_log("VFS data plane ready", BUDGET)
