@@ -159,7 +159,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let root = home.path();
         let registry = || ZoneRaftRegistry::new(root.into(), 7);
-        let zone = "photos";
+        let zone = contracts::ROOT_ZONE_ID;
         let rt = tokio::runtime::Handle::current();
         let previous = registry();
         let member = previous.create_zone(zone, &rt).unwrap();
