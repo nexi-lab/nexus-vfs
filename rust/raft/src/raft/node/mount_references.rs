@@ -141,6 +141,39 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
 
 #[cfg(all(feature = "grpc", has_protos))]
 impl ZoneConsensus<crate::raft::FullStateMachine> {
+    /// A freshly recovered voter holds the local proof needed for a new original
+    /// enrollment. Ask Raft to hand leadership to that voter before proposing.
+    /// The current leader controls the transfer and catches the voter up first.
+    pub(in crate::raft) async fn lead_original_recovery(&self) -> Result<()> {
+        if self.is_leader() {
+            return Ok(());
+        }
+        let refused = || RaftError::NotLeader {
+            leader_hint: self.leader_hint_addr(),
+        };
+        if self.is_witness()
+            || self.leader_id().is_none()
+            || !self.membership().await?.voters.contains(&self.id())
+        {
+            return Err(refused());
+        }
+        let mut request = raft::eraftpb::Message::default();
+        request.set_msg_type(raft::eraftpb::MessageType::MsgTransferLeader);
+        request.from = self.id();
+        self.step(request).await?;
+        let local = self.clone();
+        let elected = tokio::task::spawn_blocking(move || {
+            local.wait_for_leader(std::time::Duration::from_secs(30))
+        })
+        .await
+        .map_err(|error| RaftError::InvalidState(error.to_string()))?;
+        if elected {
+            Ok(())
+        } else {
+            Err(refused())
+        }
+    }
+
     pub(in crate::raft) async fn enroll_original_target(
         &self,
         target: [u8; 16],
@@ -150,6 +183,7 @@ impl ZoneConsensus<crate::raft::FullStateMachine> {
         if let Some(receipt) = self.read_mount_reference_receipt(op).await? {
             return Ok(receipt);
         }
+        self.lead_original_recovery().await?;
         let original = self
             .prepare_full_member_readers(MemberReader::OriginalMountTarget)
             .await?;

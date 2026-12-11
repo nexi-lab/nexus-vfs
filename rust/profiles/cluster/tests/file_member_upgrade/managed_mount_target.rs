@@ -727,33 +727,27 @@ fn original_voter_can_finish_enrollment_after_a_raft_leadership_transfer() {
             .unwrap()
             .is_none());
         let id = uuid::Uuid::from_bytes(TARGET);
-        let receipt = match recovered_target.enroll(id).await {
-            Ok(receipt) => receipt,
-            Err(RaftError::NotLeader { .. }) => {
-                eprintln!("original voter declined fresh enrollment while another voter led");
-                assert!(node
-                    .read_mount_reference_receipt(enrollment)
-                    .await
-                    .unwrap()
-                    .is_none());
-                let mut transfer = Message::default();
-                transfer.set_msg_type(MessageType::MsgTransferLeader);
-                transfer.from = node.id();
-                node.step(transfer).await.unwrap();
-                tokio::time::timeout(TIMEOUT, async {
-                    while !node.is_leader() {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                })
-                .await
-                .expect("current leader hands off to the authenticated recovered voter");
-                recovered_target.enroll(id).await.unwrap()
-            }
-            Err(error) => panic!("original voter enrollment failed: {error}"),
-        };
+        let previous_term = node.term();
+        let receipt = recovered_target.enroll(id).await.unwrap();
+        assert!(node.is_leader() && node.term() > previous_term);
         assert_eq!(receipt.operation, enrollment);
         assert_eq!(receipt.decision, Decision::Accepted);
+        let original_leader = manager.registry().get_node(ZONE).unwrap();
+        let mut handback = Message::default();
+        handback.set_msg_type(MessageType::MsgTransferLeader);
+        handback.from = original_leader.id();
+        original_leader.step(handback).await.unwrap();
+        tokio::time::timeout(TIMEOUT, async {
+            while !original_leader.is_leader() || node.leader_id() != Some(original_leader.id()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("remote leader is elected before the replay");
+        let remote_term = original_leader.term();
         assert_eq!(recovered_target.enroll(id).await.unwrap(), receipt);
+        assert_eq!(node.leader_id(), Some(original_leader.id()));
+        assert_eq!(original_leader.term(), remote_term);
         assert_eq!(
             manager
                 .registry()
