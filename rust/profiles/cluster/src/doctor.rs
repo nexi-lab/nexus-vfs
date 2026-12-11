@@ -38,10 +38,8 @@ const CERTIFICATE_EXPIRY_WARNING_DAYS: i64 = 14;
 ///     and daemon-boot stay aligned by construction.
 ///
 /// `--data-dir` is the same path passed to `nexusd-cluster
-/// --data-dir`.  Subdirectories that contain a `raft/raft.redb` file
-/// are treated as zones; others are skipped.  redb's exclusive lock
-/// means the daemon must be stopped first — the failure mode
-/// otherwise is a clear "could not open zone storage" error per zone.
+/// --data-dir`. The audit includes known replicas whose Raft database is missing.
+/// Stop the daemon before auditing its databases so doctor can acquire the redb lock.
 /// Replication health is not on disk; [`run_live`] asks the running daemon.
 pub(super) fn run(data_dir: &Path, zone_filter: Option<&str>) -> Result<()> {
     if !data_dir.exists() {
@@ -273,9 +271,8 @@ fn write_authority(
     Ok(signed)
 }
 
-/// Candidate zones: any subdir whose `raft/raft.redb` file exists. Same shape
-/// `ZoneRaftRegistry::enumerate_*` uses at boot, without instantiating the
-/// live state machine.
+/// Include a surviving state machine when its replica is named explicitly or
+/// its recorded creation identifies it in an unfiltered audit.
 fn discover_zones(data_dir: &Path, zone_filter: Option<&str>) -> Result<Vec<(String, PathBuf)>> {
     let mut zones: Vec<(String, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(data_dir)
@@ -285,14 +282,18 @@ fn discover_zones(data_dir: &Path, zone_filter: Option<&str>) -> Result<Vec<(Str
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        let raft_dir = entry.path().join("raft");
-        if !raft_dir.join("raft.redb").exists() {
+        if zone_filter.is_some_and(|requested| requested != name) {
             continue;
         }
-        if let Some(filter) = zone_filter {
-            if name != filter {
-                continue;
-            }
+        let path = entry.path();
+        let raft_dir = path.join("raft");
+        if !raft_dir.join("raft.redb").is_file()
+            && !(path.join("sm").is_file()
+                && (zone_filter.is_some()
+                    || nexus_raft::raft::ZonePersistence::read_creation_epoch(data_dir, &name)
+                        .is_some()))
+        {
+            continue;
         }
         zones.push((name, raft_dir));
     }
@@ -326,11 +327,16 @@ fn audit_zones(
 
     let mut alarmed = 0usize;
     for (zone_id, raft_dir) in zones {
-        let storage = match RaftStorage::open(&raft_dir) {
+        let storage = match RaftStorage::open_existing(&raft_dir) {
             Ok(s) => s,
             Err(e) => {
                 println!("## zone '{zone_id}'");
-                println!("  ALARM  STORAGE_LOCKED: could not open raft storage at {} — is the daemon still running?  {e}", raft_dir.display());
+                let alarm = if matches!(e, nexus_raft::raft::RaftError::DataDirLocked(_)) {
+                    "STORAGE_LOCKED"
+                } else {
+                    "STORAGE_UNAVAILABLE"
+                };
+                println!("  ALARM  {alarm}: {e}");
                 println!();
                 alarmed += 1;
                 continue;
@@ -897,6 +903,24 @@ mod tests {
         (params.not_before, params.not_after) = (from.into(), until.into());
         let key = rcgen::KeyPair::generate().unwrap();
         params.signed_by(&key, &issuer).unwrap().pem().into_bytes()
+    }
+
+    #[test]
+    fn missing_history_is_an_offline_alarm_without_creating_a_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut replica = nexus_raft::raft::ZonePersistence::create(dir.path(), "books").unwrap();
+        replica.write_creation_epoch(123).unwrap();
+        std::fs::write(replica.sm_path(), b"retained state").unwrap();
+        replica.commit();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        std::fs::write(dir.path().join("other/sm"), b"ordinary file").unwrap();
+        for filter in [None, Some("books")] {
+            let zones = discover_zones(dir.path(), filter).unwrap();
+            assert_eq!(zones, vec![("books".into(), replica.raft_path())]);
+            assert_eq!(audit_zones(dir.path(), filter, zones).unwrap(), 1);
+            assert!(!replica.raft_path().exists());
+            assert_eq!(std::fs::read(replica.sm_path()).unwrap(), b"retained state");
+        }
     }
 
     #[test]

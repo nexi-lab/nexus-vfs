@@ -94,7 +94,24 @@ impl RaftStorage {
     /// Appends `raft.redb` to the path so callers can pass a directory
     /// (sled used the path as a directory; redb uses it as a file).
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let store = RedbStore::open(path.as_ref().join("raft.redb"))?;
+        let store = RedbStore::open(Self::database_path(path.as_ref()))?;
+        Self::new(store)
+    }
+
+    pub(crate) fn database_path(directory: &std::path::Path) -> std::path::PathBuf {
+        directory.join("raft.redb")
+    }
+
+    /// Open the journal of an existing replica without initializing a missing database.
+    pub fn open_existing(directory: &std::path::Path) -> Result<Self> {
+        let path = Self::database_path(directory);
+        let store = RedbStore::open_existing(&path).map_err(|error| {
+            if error.is_data_dir_locked() {
+                RaftError::DataDirLocked(path.display().to_string())
+            } else {
+                RaftError::Storage(format!("cannot open {}: {error}", path.display()))
+            }
+        })?;
         Self::new(store)
     }
 
