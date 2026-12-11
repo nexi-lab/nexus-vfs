@@ -151,6 +151,8 @@ Creates a **new independent zone**. VFS permissions govern access. Raft membersh
 | Voter (CLI default) | Two voters require both online for a commit. Three voters can continue after one loss while the remaining two can communicate. |
 | Learner | Receives replicated state and can forward authorized writes. Disconnecting or replacing a learner leaves the voting quorum unchanged. |
 
+A newly enrolled daemon that discovers a zone through its seeds joins it as a learner. An explicit `nexusd-cluster join` uses the role in the table above. The daemon records that choice per zone and reuses it after restart.
+
 | Aspect | Behavior |
 |--------|----------|
 | Read latency | ~5µs (local redb) — always local |

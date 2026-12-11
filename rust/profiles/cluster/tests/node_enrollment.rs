@@ -49,11 +49,17 @@ async fn an_explicit_learner_keeps_its_role_after_restart() {
     enrollment_journey(JoinMode::ExplicitLearner).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_explicit_join_without_a_role_keeps_its_vote_after_restart() {
+    enrollment_journey(JoinMode::DefaultJoin).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JoinMode {
     AutoEnroll,
     RepairEnrollment,
     ExplicitLearner,
+    DefaultJoin,
 }
 
 fn assert_enrolled_identity(data: &str) -> (u64, Vec<u8>) {
@@ -93,14 +99,14 @@ async fn assert_joiner_membership(
     voters.sort_unstable();
     let learners: Vec<_> = members.learners.iter().map(|n| n.id).collect();
     assert!(members.witnesses.is_empty());
-    if mode == JoinMode::ExplicitLearner {
-        assert_eq!(voters, [founder]);
-        assert_eq!(learners, [joiner]);
-    } else {
+    if mode == JoinMode::DefaultJoin {
         let mut expected = [founder, joiner];
         expected.sort_unstable();
         assert_eq!(voters, expected);
         assert!(learners.is_empty());
+    } else {
+        assert_eq!(voters, [founder]);
+        assert_eq!(learners, [joiner]);
     }
 }
 
@@ -237,12 +243,13 @@ async fn enrollment_journey(mode: JoinMode) {
             assert_eq!(identity.0, persisted_id);
             assert_ne!(identity.1, legacy_cert);
         }
-        if mode == JoinMode::ExplicitLearner {
-            let (ok, _, error) = cli(
-                &joiner_env,
-                &["join", &fadv, ZONE, WHOLE_ZONE_MOUNT, "--as", "learner"],
-            );
-            assert!(ok, "explicit learner join failed: {error}");
+        if matches!(mode, JoinMode::ExplicitLearner | JoinMode::DefaultJoin) {
+            let mut args = vec!["join", fadv.as_str(), ZONE, WHOLE_ZONE_MOUNT];
+            if mode == JoinMode::ExplicitLearner {
+                args.extend(["--as", "learner"]);
+            }
+            let (ok, _, error) = cli(&joiner_env, &args);
+            assert!(ok, "explicit join failed: {error}");
         }
         Some(identity)
     } else {

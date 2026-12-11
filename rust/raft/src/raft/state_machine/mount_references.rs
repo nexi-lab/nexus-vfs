@@ -221,7 +221,11 @@ impl FullStateMachine {
         Ok(())
     }
 
-    pub(super) fn validate_mount_snapshot(&self, image: &SnapshotView<'_>, required: bool) -> Result<()> {
+    pub(super) fn validate_mount_snapshot(
+        &self,
+        image: &SnapshotView<'_>,
+        required: bool,
+    ) -> Result<()> {
         let lifecycle_key = String::from_utf8(key("lifecycle")).map_err(failed)?;
         let incoming = image
             .control_state

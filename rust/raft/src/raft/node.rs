@@ -425,7 +425,9 @@ pub enum RaftMsg {
         tx: oneshot::Sender<Result<CommandResult>>,
     },
     /// Durably prepare this driver's local reader before member qualification.
-    PrepareReplicaControlReader { tx: oneshot::Sender<Result<()>> },
+    PrepareReplicaControlReader {
+        tx: oneshot::Sender<Result<()>>,
+    },
     PrepareMemberReader {
         reader: MemberReader,
         local_only: bool,
