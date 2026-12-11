@@ -23,7 +23,7 @@ pub(in crate::raft) enum BackupRole {
 }
 
 mod parent;
-pub use parent::VerifiedMountParent;
+pub use parent::{MountEnrollment, VerifiedMountParent};
 
 impl MountBackup {
     pub fn commitment(&self, zone: &str) -> [u8; 32] {

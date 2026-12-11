@@ -269,7 +269,7 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
 
 fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_paths: &[String]) {
     use nexus_raft::raft::{
-        mount_backup::{MountBackup, VerifiedMountParent},
+        mount_backup::{MountBackup, MountEnrollment, VerifiedMountParent},
         mount_parent::{Status, VerifiedMountReplica},
         mount_references::{Decision, Operation},
         ZoneLoadPolicy, ZonePersistence, ZoneRaftRegistry,
@@ -297,12 +297,17 @@ fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_p
         .unwrap()
     };
     // Keep a separately verified cut across the simulated loss of the controller.
-    let library_source = VerifiedMountReplica::read(
-        &ZonePersistence::open(data, "library").unwrap(),
-        original.raft_sha256,
-        original.state_sha256,
-    )
-    .unwrap();
+    let read_library = || {
+        VerifiedMountReplica::read(
+            &ZonePersistence::open(data, "library").unwrap(),
+            original.raft_sha256,
+            original.state_sha256,
+        )
+        .unwrap()
+    };
+    let library_source = read_library();
+    let before_adoption = read_library();
+    let after_adoption = read_library();
     let namesake_cut = backup(&image(namesake, "library"));
     let namesake_source = VerifiedMountReplica::read(
         &ZonePersistence::open(namesake, "library").unwrap(),
@@ -380,15 +385,21 @@ fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_p
             .adopt("/east", &group, target_id, bogus)
             .await
             .is_err());
+        let other_id = uuid::Uuid::now_v7();
+        assert!(parent
+            .adopt("/east", &group, other_id, original)
+            .await
+            .is_err());
         let mounted = parent
             .adopt("/east", &group, target_id, original)
             .await
             .unwrap();
         assert_eq!(mounted.status, Status::Mounted);
         drop(parent);
-        let resumed = VerifiedMountParent::resume(restart_checkpoint, root.clone())
-            .await
-            .unwrap();
+        let resumed =
+            VerifiedMountParent::resume(restart_checkpoint, root.clone(), MountEnrollment::Parent)
+                .await
+                .unwrap();
         let repeat = resumed
             .adopt("/east", &group, target_id, original)
             .await
@@ -411,17 +422,40 @@ fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_p
             let result = resumed.adopt(path, &base, base_id, base_cut).await.unwrap();
             assert_eq!(result.status, Status::Mounted, "{path}");
         }
-        assert!(VerifiedMountParent::resume(namesake_source, group.clone())
-            .await
-            .is_err());
-        let intermediate = VerifiedMountParent::resume(library_source, group.clone())
-            .await
-            .unwrap();
+        assert!(VerifiedMountParent::resume(
+            namesake_source,
+            group.clone(),
+            MountEnrollment::Target(target_id)
+        )
+        .await
+        .is_err());
+        assert!(VerifiedMountParent::resume(
+            before_adoption,
+            group.clone(),
+            MountEnrollment::Target(other_id)
+        )
+        .await
+        .is_err());
+        let intermediate = VerifiedMountParent::resume(
+            library_source,
+            group.clone(),
+            MountEnrollment::Target(target_id),
+        )
+        .await
+        .unwrap();
         let nested = intermediate
             .adopt("/archive", &base, base_id, base_cut)
             .await
             .unwrap();
         assert_eq!(nested.status, Status::Mounted);
+        // Even an existing outgoing enrollment cannot stand in for the expected target.
+        assert!(VerifiedMountParent::resume(
+            after_adoption,
+            group.clone(),
+            MountEnrollment::Target(other_id)
+        )
+        .await
+        .is_err());
         let retired = group
             .consensus_node()
             .commit_mount_reference(Operation::Retire {
