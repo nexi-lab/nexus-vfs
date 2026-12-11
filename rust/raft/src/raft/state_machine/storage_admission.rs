@@ -602,6 +602,22 @@ fn snapshot_activation(snapshot: &Snapshot) -> Result<Option<super::ReplicaContr
     )
 }
 
+pub(super) fn validate_witness_image(
+    data: &[u8],
+    policy: MembershipPolicy,
+    readers: StorageReaders,
+    raft_index: Option<u64>,
+) -> Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let snapshot = Snapshot::decode(data)?;
+    if let Some(index) = raft_index {
+        snapshot.validate_raft_cut(index)?;
+    }
+    validate_snapshot_reader(&snapshot, policy, readers)
+}
+
 /// Full replicas and witnesses validate the same incoming reader requirements.
 pub(super) fn validate_snapshot_reader(
     snapshot: &Snapshot,
