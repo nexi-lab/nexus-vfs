@@ -54,7 +54,16 @@ async fn hand_back(
     transfer.from = to.id();
     to.step(transfer).await.unwrap();
     tokio::time::timeout(TIMEOUT, async {
-        while !to.is_leader() || from.leader_id() != Some(to.id()) {
+        loop {
+            if to.is_leader() && from.leader_id() == Some(to.id()) {
+                let read =
+                    tokio::time::timeout(Duration::from_secs(2), from.read_linearizable(|_| ()))
+                        .await;
+                if matches!(read, Ok(Ok(()))) && to.is_leader() && from.leader_id() == Some(to.id())
+                {
+                    break;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
