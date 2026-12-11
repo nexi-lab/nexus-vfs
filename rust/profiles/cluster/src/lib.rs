@@ -40,6 +40,7 @@ mod csr_cli;
 mod doctor;
 mod enrollment_handoff;
 mod federation_mounts;
+mod file_founder;
 mod founder_mounts;
 use founder_mounts::{
     declared_mount_targets, parse_founder_subtree, refuse_aliased_subtrees,
@@ -634,6 +635,12 @@ enum ForeignCaCmd {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// Initialize a new founder data directory with one zone that replicates regular-file bodies.
+    /// The data directory must be absent. Start the daemon with this directory and declare its mount.
+    InitFileZone {
+        /// Name of the new data zone.
+        zone: String,
+    },
     /// Detach a local subtree into a new federation zone.
     ///
     /// The subtree under `<path>` (in the parent zone) is copied into a
@@ -1183,6 +1190,7 @@ where
         .block_on(async move {
             match args.cmd {
                 None => run_daemon(args.common, build_decls).await,
+                Some(Cmd::InitFileZone { zone }) => file_founder::run(&args.common, &zone).await,
                 Some(Cmd::ServeUser {
                     owner,
                     credential,

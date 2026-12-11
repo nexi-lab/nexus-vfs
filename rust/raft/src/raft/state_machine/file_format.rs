@@ -195,11 +195,7 @@ pub enum Operation {
 }
 
 impl Operation {
-    #[cfg(all(
-        feature = "grpc",
-        has_protos,
-        any(test, feature = "file-publication-test-support")
-    ))]
+    #[cfg(all(feature = "grpc", has_protos))]
     pub fn activate_publication(manifest: [u8; 32]) -> Self {
         Self::ActivatePublication(FileActivation {
             manifest,
