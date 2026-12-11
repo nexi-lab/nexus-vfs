@@ -341,7 +341,7 @@ pub use lib::transport_primitives::{
 #[cfg(feature = "grpc")]
 pub type Result<T> = lib::transport_primitives::Result<T>;
 
-#[cfg(feature = "grpc")]
+#[cfg(all(feature = "grpc", has_protos))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplicaOpen {
     Existing,
@@ -350,7 +350,7 @@ pub(crate) enum ReplicaOpen {
 
 /// Open the consensus history before the state machine on both full replicas and
 /// witnesses. An allocated replica must resume its original consensus history.
-#[cfg(feature = "grpc")]
+#[cfg(all(feature = "grpc", has_protos))]
 pub(crate) fn open_zone_stores(
     zone_dir: &std::path::Path,
     mode: ReplicaOpen,
