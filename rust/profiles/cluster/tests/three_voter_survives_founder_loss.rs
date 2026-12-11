@@ -11,99 +11,21 @@ use std::{
 };
 
 use common::{await_replicated, free_port, Daemon, Vfs, LOG_FILTER};
-use nexus_raft::transport::{ClientConfig, ClusterInfoResult, RaftApiClient};
+use nexus_raft::transport::ClientConfig;
+#[path = "common/voting.rs"]
+mod voting;
+use voting::await_endpoints;
 
 const ZONE: &str = "sharedzone";
 const MOUNT: &str = "/agents";
 const BUDGET: Duration = Duration::from_secs(90);
 
-fn voters(info: &ClusterInfoResult) -> Option<BTreeMap<String, u64>> {
-    let config = info.config.as_ref()?;
-    if config.voters.len() != 3 || !config.learners.is_empty() || !config.witnesses.is_empty() {
-        return None;
-    }
-    Some(
-        config
-            .voters
-            .iter()
-            .map(|v| (v.address.clone(), v.id))
-            .collect(),
-    )
-}
-
-struct Election {
-    members: BTreeMap<String, u64>,
-    term: u64,
-    leader: u64,
-}
-
-fn agreed_membership(
-    views: &[(String, ClusterInfoResult)],
-    expected: &BTreeSet<String>,
-) -> Option<Election> {
-    let (_, leader) = views
-        .iter()
-        .find(|(_, i)| i.is_leader && i.leader_id == i.node_id && i.node_id != 0)?;
-    let membership = voters(leader)?;
-    let agrees = membership.keys().eq(expected.iter())
-        && views.iter().all(|(address, info)| {
-            info.term == leader.term
-                && info.leader_id == leader.node_id
-                && membership.get(address) == Some(&info.node_id)
-                && voters(info).as_ref() == Some(&membership)
-        });
-    agrees.then_some(Election {
-        members: membership,
-        leader: leader.node_id,
-        term: leader.term,
-    })
-}
-
 async fn await_voting_majority(all: [&str; 3], online: &[&str]) -> BTreeMap<String, u64> {
     let expected: BTreeSet<_> = all.iter().map(|addr| format!("http://{addr}")).collect();
     let endpoints = online.iter().map(|addr| format!("http://{addr}")).collect();
-    await_endpoints(expected, endpoints, ClientConfig::default())
+    await_endpoints(ZONE, BUDGET, expected, endpoints, ClientConfig::default())
         .await
         .members
-}
-
-async fn await_endpoints(
-    expected: BTreeSet<String>,
-    online: Vec<String>,
-    config: ClientConfig,
-) -> Election {
-    assert_eq!(expected.len(), 3);
-    let deadline = tokio::time::Instant::now() + BUDGET;
-    let mut clients = Vec::new();
-    for endpoint in &online {
-        let client =
-            tokio::time::timeout_at(deadline, RaftApiClient::connect(endpoint, config.clone()))
-                .await
-                .expect("membership connection within budget")
-                .expect("connect to running daemon");
-        clients.push((endpoint.clone(), client.with_zone_id(ZONE.into())));
-    }
-    loop {
-        let mut views = Vec::new();
-        let mut errors = Vec::new();
-        for (address, client) in &mut clients {
-            match tokio::time::timeout_at(deadline, client.get_cluster_info()).await {
-                Ok(Ok(info)) => views.push((address.clone(), info)),
-                Ok(Err(error)) => errors.push(format!("{address}: {error}")),
-                Err(error) => errors.push(format!("{address}: {error}")),
-            }
-        }
-        if views.len() == online.len() {
-            if let Some(membership) = agreed_membership(&views, &expected) {
-                return membership;
-            }
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "online voters must agree on the election and membership: {views:?}, errors: {errors:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 }
 
 async fn await_entry(client: &mut Vfs, mailbox: &str, offset: u64, data: &[u8]) {

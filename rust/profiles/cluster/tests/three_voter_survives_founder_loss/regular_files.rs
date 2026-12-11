@@ -146,7 +146,7 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
         tls: lib::transport_primitives::SharedTlsConfig::new(Some(b.tls.clone())),
         ..Default::default()
     };
-    let original = await_endpoints(expected, all.to_vec(), config.clone()).await;
+    let original = await_endpoints(ZONE, BUDGET, expected, all.to_vec(), config.clone()).await;
     let mut live = [(&a, founder), (&b, left), (&c, right)];
     let writer_index = live
         .iter()
@@ -171,8 +171,15 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
         .expect("selected zone has a publication lineage");
     assert_eq!(published, original_lineage);
     let pair = vec![left_member.endpoint(), right_member.endpoint()];
-    let check_majority =
-        || await_endpoints(all.iter().cloned().collect(), pair.clone(), config.clone());
+    let check_majority = || {
+        await_endpoints(
+            ZONE,
+            BUDGET,
+            all.iter().cloned().collect(),
+            pair.clone(),
+            config.clone(),
+        )
+    };
 
     let mut origin = writing.connect_agent(&agent, BUDGET).await;
     let first = write(&mut origin, b"superseded").await;
