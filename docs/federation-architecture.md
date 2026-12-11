@@ -260,7 +260,21 @@ The command verifies the four database files, then checks the specified routes a
 
 A target can have two original aliases and a recorded total of one when an older founder combined a runtime mount with a boot declaration. For recovery, keep the stopped images that prove each original route and its target. When all current target members support reconciliation, Raft can select that reader for the group. Each verified original route then takes one anonymous reference if available, or establishes its own grant when the count is zero. The grant and the target receipt commit together. Resuming the same route returns the recorded grant. A previously committed refusal keeps its original outcome. Invalid counter bytes and negative counts require separate investigation. A recovered target still requires evidence about its other historical parents before retirement. Binary rollback must support the reader selected on that target.
 
+For the first recovery, stop the original voter and fence other processes that could serve its Node identity. Take the final stopped cut of its Raft log and state. An old backup cannot replace the hard state of a voter that has continued participating. Keep that cut offline. Before starting the recovery voter, prepare all original parent and target zones together in a new directory. Supply a manifest for each pair.
 
+```sh
+nexusd-cluster stage-mount-backup <manifest.json> [<other-manifest.json> ...] \
+  --backup-dir <stopped-backup> --output <new-directory>
+```
+
+The command copies the complete directories for the named zones, verifies the original database digests, records their origin in the working copies and publishes the directory in one rename. It requires room for those zones and temporary database verification. Keep any external file backends available separately. As part of the normal restore of the stopped node, install those prepared zone directories alongside its retained Node ID, TLS configuration and other data. Keep the usual bind, advertise, identity and peer settings. Use one UUID per physical target and retain it with the manifest.
+
+```sh
+nexusd-cluster --data-dir <working-node> --identity-dir <working-identity> \
+  recover-mounts <manifest.json> --backup-dir <stopped-backup> --target-id <uuid>
+```
+
+Recovery verifies each original route even when the historical reference count is low. Initial enrollment requires the original voting member, a quorum and preparation of the current members for the required readers. Each target grant and parent publication is confirmed through the appropriate group. After an interruption, run `recover-mounts` on the same working databases with the same manifest and UUID. Keeping the current working files preserves every election and committed grant, including an election that completed before the first enrollment. A successful JSON result maps each path to its committed generation. For a previously enrolled intermediate parent, supply its incoming target UUID with `--parent-target-id`. Validate the original operation receipts and reads through every recovered path before serving users.
 
 A stopped audit opens the source databases read-only. After an unclean shutdown, it can need temporary disk space to recover a private copy of a database. Stop the daemon before inspecting its files.
 

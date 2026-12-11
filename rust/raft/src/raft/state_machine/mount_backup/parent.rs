@@ -14,6 +14,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 /// The committed enrollment the custodian expects on the live group.
+#[derive(Clone, Copy)]
 pub enum MountEnrollment {
     /// A parent that has already adopted a route from this backup.
     Parent,
@@ -30,23 +31,7 @@ pub struct VerifiedMountParent {
 
 impl VerifiedMountParent {
     pub(in crate::raft) fn new(source: VerifiedMountReplica, group: Arc<ZoneHandle>) -> Self {
-        let digest = source.backup();
-        let zone = source.zone();
-        let backup: [u8; 32] = Sha256::new()
-            .chain_update(b"nexus.mount-parent.backup.v1\0")
-            .chain_update(zone.as_bytes())
-            .chain_update(digest.raft_sha256)
-            .chain_update(digest.state_sha256)
-            .finalize()
-            .into();
-        let mut short = [0; 16];
-        short.copy_from_slice(&backup[..16]);
-        let owner = Parent {
-            zone: zone.into(),
-            id: *uuid::Builder::from_custom_bytes(short)
-                .into_uuid()
-                .as_bytes(),
-        };
+        let (owner, backup) = source.backup().parent_identity(source.zone());
         Self {
             source,
             group,
@@ -198,5 +183,56 @@ impl VerifiedMountParent {
             }
         }
         Ok(outcome)
+    }
+}
+
+impl MountBackup {
+    fn parent_identity(&self, zone: &str) -> (Parent, [u8; 32]) {
+        let backup: [u8; 32] = Sha256::new()
+            .chain_update(b"nexus.mount-parent.backup.v1\0")
+            .chain_update(zone.as_bytes())
+            .chain_update(self.raft_sha256)
+            .chain_update(self.state_sha256)
+            .finalize()
+            .into();
+        let mut short = [0; 16];
+        short.copy_from_slice(&backup[..16]);
+        (
+            Parent {
+                zone: zone.into(),
+                id: *uuid::Builder::from_custom_bytes(short)
+                    .into_uuid()
+                    .as_bytes(),
+            },
+            backup,
+        )
+    }
+
+    /// Check the stopped replica before choosing the cold-open or committed-resume path.
+    /// The running group confirms custody again through Raft before adopting a route.
+    pub fn enrolled_at(
+        &self,
+        working: &crate::raft::ZonePersistence,
+        enrollment: MountEnrollment,
+    ) -> Result<bool> {
+        use crate::raft::state_machine::{inspection, FullStateMachine};
+        working.require_retained_backup()?;
+        inspection::with_namespace(working, |position, _, rows| match enrollment {
+            MountEnrollment::Parent => {
+                let (parent, backup) = self.parent_identity(&position.zone);
+                Ok(
+                    FullStateMachine::original_parent_matches_in(rows, &parent, backup)?
+                        == Some(true),
+                )
+            }
+            MountEnrollment::Target(id) => {
+                let op = TargetOp::EnrollOriginal {
+                    target: *id.as_bytes(),
+                    backup: self.commitment(&position.zone),
+                };
+                Ok(FullStateMachine::receipt_in(rows, op)?
+                    .is_some_and(|r| r.decision == Decision::Accepted))
+            }
+        })
     }
 }

@@ -2,9 +2,8 @@
 //! data directory, aligned by construction with the checks daemon boot runs.
 
 mod file_backup;
-mod mount_backup;
+pub(super) use crate::mount_recovery::verify_mount_backup;
 pub(super) use file_backup::verify_file_backup;
-pub(super) use mount_backup::verify_mount_backup;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -304,7 +303,10 @@ fn discover_zones(data_dir: &Path, zone_filter: Option<&str>) -> Result<Vec<(Str
     Ok(zones)
 }
 
-fn stopped_replica(data_dir: &Path, zone: &str) -> Result<nexus_raft::raft::ZonePersistence> {
+pub(super) fn stopped_replica(
+    data_dir: &Path,
+    zone: &str,
+) -> Result<nexus_raft::raft::ZonePersistence> {
     anyhow::ensure!(
         !discover_zones(data_dir, Some(zone))?.is_empty(),
         "no zone '{zone}' found under {}",

@@ -59,6 +59,8 @@ pub mod message_bound;
 mod node;
 #[cfg(feature = "consensus")]
 pub(crate) mod proposal;
+#[cfg(all(feature = "grpc", has_protos))]
+mod staging;
 #[cfg(feature = "consensus")]
 mod storage;
 #[cfg(all(feature = "grpc", has_protos))]

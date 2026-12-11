@@ -7,6 +7,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 mod verified_replica;
+pub(in crate::raft::state_machine) use verified_replica::copy_database;
 pub use verified_replica::VerifiedMountReplica;
 
 #[derive(Serialize)]
@@ -92,26 +93,40 @@ fn published_mounts(
     })
 }
 
-/// Observe the mounted paths on byte-verified copies from a trusted backup set.
-pub fn inspect_original_mount_backup(
+/// Independent observations of the stopped groups named by the custodian.
+#[derive(Serialize)]
+pub struct OriginalMountBackup {
+    parent: PublishedMounts,
+    target: OriginalTarget,
+}
+
+#[derive(Serialize)]
+struct OriginalTarget {
+    #[serde(flatten)]
+    position: inspection::Position,
+    physical_target: Option<String>,
+    reference_count: i64,
+}
+
+impl OriginalMountBackup {
+    pub fn require_recorded_references(&self) -> Result<()> {
+        let routes = self.parent.published_mounts.len();
+        if i64::try_from(routes).map_or(true, |count| count > self.target.reference_count) {
+            return Err(RaftError::InvalidState(format!(
+                "backup includes {routes} original routes from '{}' to '{}', but the target records {} mount references",
+                self.parent.position.zone, self.target.position.zone, self.target.reference_count
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Authenticate the selected routes independently of the target's historical scalar count.
+pub fn read_original_mount_backup(
     parent: &VerifiedMountReplica,
     target: &VerifiedMountReplica,
     paths: &std::collections::BTreeSet<String>,
-) -> Result<impl Serialize> {
-    #[derive(Serialize)]
-    struct Target {
-        #[serde(flatten)]
-        position: inspection::Position,
-        physical_target: Option<String>,
-        reference_count: i64,
-    }
-
-    #[derive(Serialize)]
-    struct Pair {
-        parent: PublishedMounts,
-        target: Target,
-    }
-
+) -> Result<OriginalMountBackup> {
     let target = target.inspect(|position, view, rows| {
         position.require_local_commit()?;
         if position.local_commit_index == 0 {
@@ -123,7 +138,7 @@ pub fn inspect_original_mount_backup(
         if physical.is_some_and(|(_, open)| !open) {
             return Err(RaftError::InvalidState("the target was retired".into()));
         }
-        Ok(Target {
+        Ok(OriginalTarget {
             position,
             physical_target: physical.map(|(target, _)| id(target)),
             reference_count: mount_references::link_count_in(view.transaction(), rows)?,
@@ -149,13 +164,18 @@ pub fn inspect_original_mount_backup(
             )));
         }
     }
-    if i64::try_from(paths.len()).map_or(true, |count| count > target.reference_count) {
-        return Err(RaftError::InvalidState(format!(
-            "backup includes {} original routes from '{}' to '{}', but the target records {} mount references",
-            paths.len(), parent.position.zone, target.position.zone, target.reference_count,
-        )));
-    }
-    Ok(Pair { parent, target })
+    Ok(OriginalMountBackup { parent, target })
+}
+
+/// Verify the stopped target recorded enough references for these original routes.
+pub fn inspect_original_mount_backup(
+    parent: &VerifiedMountReplica,
+    target: &VerifiedMountReplica,
+    paths: &std::collections::BTreeSet<String>,
+) -> Result<impl Serialize> {
+    let pair = read_original_mount_backup(parent, target, paths)?;
+    pair.require_recorded_references()?;
+    Ok(pair)
 }
 
 #[cfg(test)]
