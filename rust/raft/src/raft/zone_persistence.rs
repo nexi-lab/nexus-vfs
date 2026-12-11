@@ -96,9 +96,9 @@ impl ColdRead {
                         path.display()
                     ))
                 };
-                let mut copy = tempfile::NamedTempFile::new().map_err(scratch_error)?;
-                io::copy(&mut source, copy.as_file_mut()).map_err(scratch_error)?;
-                let db = Database::open(copy.path()).map_err(|err| {
+                let mut copy = tempfile::tempfile().map_err(scratch_error)?;
+                io::copy(&mut source, &mut copy).map_err(scratch_error)?;
+                let db = Database::builder().create_file(copy).map_err(|err| {
                     super::RaftError::Storage(format!(
                         "recover temporary copy of {}: {err}",
                         path.display()
@@ -168,6 +168,12 @@ impl ZonePersistence {
     /// `cleanup_tombstoned` instead of opening.
     pub fn has_tombstone(base: &Path, zone_id: &str) -> bool {
         base.join(zone_id).join(TOMBSTONE_NAME).exists()
+    }
+
+    /// Fail closed on an unreadable removal marker when verifying a backup.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn marked_for_removal(&self) -> io::Result<bool> {
+        self.tombstone_path.try_exists()
     }
 
     /// Does `dir` look like a zone's storage directory — the `raft/` + `sm` pair this

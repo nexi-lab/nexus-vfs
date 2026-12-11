@@ -116,6 +116,16 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
         bad["paths"] = paths;
         reject(&data, &bad, reason);
     }
+    let mut wrong_target = evidence.clone();
+    wrong_target["target"] = inputs["parent"].clone();
+    reject(&data, &wrong_target, "not an unenrolled route");
+    wrong_target["target"]["raft_sha256"] = "ff".repeat(32).into();
+    reject(
+        &data,
+        &wrong_target,
+        "same-zone route must use one backup image",
+    );
+
     let owner = fs::File::open(data.join("library/sm")).unwrap();
     owner.try_lock().unwrap();
     reject(&data, &evidence, "lock stopped database");
@@ -149,6 +159,12 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
         let record = files.stream_read_at("/west/events", 0, "").await.unwrap();
         assert!(!record.is_error && record.data == b"second");
     }
+    let closed = nexus_raft::raft::ZonePersistence::open(&mixed, "library").unwrap();
+    closed.write_tombstone().unwrap();
+    let mut marked = evidence.clone();
+    marked["parent"] = image(&mixed, "root");
+    marked["target"] = image(&mixed, "library");
+    reject(&mixed, &marked, "marked for removal");
     assert_eq!(verified, json_output(verify(&data, &evidence)));
     assert_eq!(inputs["parent"], image(&data, "root"));
     assert_eq!(inputs["target"], image(&data, "library"));

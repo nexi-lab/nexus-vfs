@@ -6,6 +6,9 @@ use crate::zone_manager::DT_MOUNT;
 use serde::Serialize;
 use uuid::Uuid;
 
+mod verified_replica;
+pub use verified_replica::VerifiedMountReplica;
+
 #[derive(Serialize)]
 pub struct PublishedMounts {
     #[serde(flatten)]
@@ -39,54 +42,60 @@ fn id(bytes: [u8; 16]) -> String {
 /// Observe the namespace at this replica's durable commit. Another replica
 /// can have a later commit.
 pub fn inspect_published_mounts(replica: &ZonePersistence) -> Result<PublishedMounts> {
-    inspection::with_namespace(replica, |position, view, rows| {
-        let zone = position.zone.as_str();
-        position.require_local_commit()?;
-        let parent: Option<Parent> = mount_rows::read(rows, &identity_key())?;
-        if parent.as_ref().is_some_and(|p| p.zone != zone) {
-            return Err(RaftError::Storage(format!(
-                "stored parent identity differs from '{zone}'"
-            )));
+    inspection::with_namespace(replica, published_mounts)
+}
+
+fn published_mounts(
+    position: inspection::Position,
+    view: &crate::raft::state_machine::namespace_view::NamespaceView,
+    rows: &redb::ReadOnlyTable<&'static [u8], &'static [u8]>,
+) -> Result<PublishedMounts> {
+    let zone = position.zone.as_str();
+    position.require_local_commit()?;
+    let parent: Option<Parent> = mount_rows::read(rows, &identity_key())?;
+    if parent.as_ref().is_some_and(|p| p.zone != zone) {
+        return Err(RaftError::Storage(format!(
+            "stored parent identity differs from '{zone}'"
+        )));
+    }
+    let mut mounts = Vec::new();
+    inspection::visit_entries(zone, view, |path, bytes, row| {
+        if row.entry_type != DT_MOUNT {
+            return Ok(());
         }
-        let mut mounts = Vec::new();
-        inspection::visit_entries(zone, view, |path, bytes, row| {
-            if row.entry_type != DT_MOUNT {
-                return Ok(());
-            }
-            let grant = view
-                .published_slot(zone, path, &row.target_zone_id, bytes)?
-                .map(|slot| PublishedGrant {
-                    generation: slot.generation,
-                    target_id: id(slot.target.target),
-                    publication_id: slot.target.publication.map(id),
-                    release_pending: slot.pending,
-                });
-            let route =
-                kernel::vfs_router::AppliedMount::from_row(row.target_zone_id, row.target_subtree);
-            let driver_declaration = route.is_driver_in(zone);
-            let target = route.into_target();
-            mounts.push(PublishedMount {
-                path: path.into(),
-                target_zone: target.zone,
-                target_subtree: target.subtree,
-                driver_declaration,
-                metadata_blake3: blake3::hash(bytes).to_hex().to_string(),
-                grant,
+        let grant = view
+            .published_slot(zone, path, &row.target_zone_id, bytes)?
+            .map(|slot| PublishedGrant {
+                generation: slot.generation,
+                target_id: id(slot.target.target),
+                publication_id: slot.target.publication.map(id),
+                release_pending: slot.pending,
             });
-            Ok(())
-        })?;
-        Ok(PublishedMounts {
-            position,
-            parent_id: parent.map(|parent| id(parent.id)),
-            published_mounts: mounts,
-        })
+        let route =
+            kernel::vfs_router::AppliedMount::from_row(row.target_zone_id, row.target_subtree);
+        let driver_declaration = route.is_driver_in(zone);
+        let target = route.into_target();
+        mounts.push(PublishedMount {
+            path: path.into(),
+            target_zone: target.zone,
+            target_subtree: target.subtree,
+            driver_declaration,
+            metadata_blake3: blake3::hash(bytes).to_hex().to_string(),
+            grant,
+        });
+        Ok(())
+    })?;
+    Ok(PublishedMounts {
+        position,
+        parent_id: parent.map(|parent| id(parent.id)),
+        published_mounts: mounts,
     })
 }
 
 /// Observe the mounted paths on byte-verified copies from a trusted backup set.
 pub fn inspect_original_mount_backup(
-    parent: &ZonePersistence,
-    target: &ZonePersistence,
+    parent: &VerifiedMountReplica,
+    target: &VerifiedMountReplica,
     paths: &std::collections::BTreeSet<String>,
 ) -> Result<impl Serialize> {
     #[derive(Serialize)]
@@ -102,7 +111,7 @@ pub fn inspect_original_mount_backup(
         target: Target,
     }
 
-    let target = inspection::with_namespace(target, |position, _, rows| {
+    let target = target.inspect(|position, _, rows| {
         position.require_local_commit()?;
         if position.local_commit_index == 0 {
             return Err(RaftError::InvalidState(
@@ -118,7 +127,7 @@ pub fn inspect_original_mount_backup(
             physical_target: physical.map(|(target, _)| id(target)),
         })
     })?;
-    let mut parent = inspect_published_mounts(parent)?;
+    let mut parent = parent.inspect(published_mounts)?;
     parent
         .published_mounts
         .retain(|mount| paths.contains(&mount.path));
