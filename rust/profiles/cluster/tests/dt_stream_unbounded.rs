@@ -19,6 +19,8 @@
 //!     history, a late reader collects it).
 
 mod common;
+#[path = "common/voting.rs"]
+mod voting;
 
 use std::time::Duration;
 
@@ -195,6 +197,32 @@ async fn single_node_append_past_window_seals_and_cold_reads_whole_log() {
     await_collect(&mut fc, &log, &expected_log()).await;
 }
 
+async fn start_cold_reader(directory: &std::path::Path, name: &str, peers: &str) -> (Daemon, u16) {
+    let port = free_port();
+    let address = format!("127.0.0.1:{port}");
+    let data = directory.join(format!("{name}-data"));
+    let identity = directory.join(format!("{name}-identity"));
+    common::declare_voter(&identity, ZONE);
+    let mut daemon = Daemon::spawn(
+        &["--bind-addr", &address],
+        &joiner_env(
+            data.to_str().unwrap(),
+            identity.to_str().unwrap(),
+            &address,
+            peers,
+        ),
+    );
+    daemon
+        .wait_for_log(&format!("Zone '{ZONE}' registered"), BUDGET)
+        .await
+        .expect("storage voter joins the zone");
+    daemon
+        .wait_ready(BUDGET)
+        .await
+        .expect("storage voter serves its published routes");
+    (daemon, port)
+}
+
 /// CROSS NODE: the founder writes a long log past several seals; a joiner that
 /// booted afterwards cold-reads the entire thing with a bare `collect_all`,
 /// pulling each sealed segment from the founder over `ReadBlob`.
@@ -218,27 +246,20 @@ async fn joiner_cold_reads_a_sealed_log_and_reports_unavailable_segments() {
         .await
         .expect("founder must seal at least two segments before the joiner joins");
 
-    // Boot a joiner that reaches the zone purely by DiscoverZones.
-    let jport = free_port();
-    let jdata = tmp.path().join("j-data");
-    let jid = tmp.path().join("j-id");
-    let jadv = format!("127.0.0.1:{jport}");
-    let peers = format!("127.0.0.1:{fport}");
-    let jbind = format!("127.0.0.1:{jport}");
-    let mut joiner = Daemon::spawn(
-        &["--bind-addr", &jbind],
-        &joiner_env(
-            &jdata.to_string_lossy(),
-            &jid.to_string_lossy(),
-            &jadv,
-            &peers,
-        ),
-    );
-    joiner.wait_tcp(jport, BUDGET).await.expect("joiner serves");
-    joiner
-        .wait_for_log(&format!("Zone '{ZONE}' registered"), BUDGET)
-        .await
-        .expect("joiner joins the zone");
+    let founder_address = format!("127.0.0.1:{fport}");
+    let (joiner, jport) = start_cold_reader(tmp.path(), "reader", &founder_address).await;
+    let reader_address = format!("127.0.0.1:{jport}");
+    let peers = format!("{founder_address},{reader_address}");
+    let (third, tport) = start_cold_reader(tmp.path(), "third", &peers).await;
+    let endpoints = [fport, jport, tport].map(|port| format!("http://127.0.0.1:{port}"));
+    let before = voting::await_endpoints(
+        ZONE,
+        BUDGET,
+        endpoints.iter().cloned().collect(),
+        endpoints.to_vec(),
+        Default::default(),
+    )
+    .await;
     let mut jc = Vfs::dial_ready(jport, BUDGET).await;
 
     // Joiner cold-reads the ENTIRE log — no create_stream, no watch. Early seqs
@@ -250,8 +271,27 @@ async fn joiner_cold_reads_a_sealed_log_and_reports_unavailable_segments() {
     // The WAL reader caches only its last segment. At least two were sealed,
     // so offset 0 needs a new fetch after this full drain. Losing the source
     // must be an I/O error, never a successful empty/truncated transcript.
-    // These are reads of committed content; they do not need a Raft quorum.
     drop(founder);
+    let after = voting::await_endpoints(
+        ZONE,
+        BUDGET,
+        endpoints.iter().cloned().collect(),
+        endpoints[1..].to_vec(),
+        Default::default(),
+    )
+    .await;
+    assert_eq!(after.members, before.members);
+    assert_ne!(after.leader, before.members[&endpoints[0]]);
+    assert!(after.term >= before.term);
+    let hot = jc
+        .stream_read_at(&log, (N_FRAMES - 1) as u64, "")
+        .await
+        .unwrap();
+    assert!(
+        !hot.is_error && hot.data == frame(N_FRAMES - 1),
+        "{}",
+        hot.error_payload
+    );
     let error = jc.stream_collect_all(&log, "").await.unwrap_err();
     assert!(error.contains("stream read failed"), "{error}");
     assert!(error.contains("cold segment"), "{error}");
@@ -260,6 +300,8 @@ async fn joiner_cold_reads_a_sealed_log_and_reports_unavailable_segments() {
     assert!(read.error_payload.contains("stream read failed"));
     let error = jc.read_file(&log, "").await.unwrap_err();
     assert!(error.contains("stream read failed"), "{error}");
+    drop(third);
+    assert!(jc.stream_collect_all(&log, "").await.is_err());
     drop(joiner);
 }
 
