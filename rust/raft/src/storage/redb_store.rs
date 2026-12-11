@@ -130,17 +130,24 @@ impl RedbStore {
     ///
     /// Creates parent directories if they don't exist (matching sled behavior).
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref();
+        Self::open_with(path.as_ref(), lib::redb_storage::open_or_create)
+    }
+
+    pub(crate) fn open_existing(path: &Path) -> Result<Self> {
+        Self::open_with(path, |path, builder| builder.open(path))
+    }
+
+    fn open_with(
+        path: &Path,
+        open: impl FnOnce(&Path, &redb::Builder) -> std::result::Result<Database, redb::DatabaseError>,
+    ) -> Result<Self> {
         let cache_bytes = std::env::var("NEXUS_REDB_CACHE_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(64)
             * 1024
             * 1024;
-        let db = lib::redb_storage::open_or_create(
-            path,
-            Database::builder().set_cache_size(cache_bytes),
-        )?;
+        let db = open(path, Database::builder().set_cache_size(cache_bytes))?;
         Ok(Self {
             db: Arc::new(db),
             #[cfg(all(feature = "grpc", has_protos))]

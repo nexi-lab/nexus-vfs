@@ -18,9 +18,7 @@
 
 use super::zone_persistence::ColdRead;
 use crate::raft::zone_persistence::DeletionRecord;
-use crate::raft::{
-    FullStateMachine, RaftConfig, RaftStorage, ReplicationLog, ZoneConsensus, ZonePersistence,
-};
+use crate::raft::{FullStateMachine, RaftConfig, RaftStorage, ReplicationLog, ZoneConsensus, ZonePersistence};
 use crate::transport::{
     NodeAddress, SharedPeerMap, TlsConfig, TransportError, ZoneTasks, ZonesStopped,
 };
@@ -1073,10 +1071,8 @@ impl ZoneRaftRegistry {
         }
 
         // Open zone-specific redb + state machine
-        let store = crate::transport::open_zone_store(persistence.sm_path())?;
-        let raft_storage = RaftStorage::open(persistence.raft_path()).map_err(|e| {
-            TransportError::Connection(format!("Failed to open raft storage: {}", e))
-        })?;
+        let (raft_storage, store) =
+            crate::transport::open_zone_stores(persistence.raft_path(), persistence.sm_path())?;
         let state_machine = FullStateMachine::new(&store).map_err(|e| {
             TransportError::Connection(format!("Failed to create state machine: {}", e))
         })?;
