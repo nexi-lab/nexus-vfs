@@ -133,6 +133,7 @@ impl RedbStore {
         Self::open_with(path.as_ref(), lib::redb_storage::open_or_create)
     }
 
+    #[cfg(feature = "consensus")]
     pub(crate) fn open_existing(path: &Path) -> Result<Self> {
         Self::open_with(path, |path, builder| builder.open(path))
     }
