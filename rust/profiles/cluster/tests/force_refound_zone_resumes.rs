@@ -13,9 +13,8 @@
 //!   5. Data written under the re-found zone survives the normal reboot
 //!      (the replica is real, not a metadata illusion).
 //!
-//! Documented trade (pinned here): the deletion RECORD is never cleared,
-//! so `zone_status` keeps answering DELETED for the zone even while it
-//! serves — recorded-epoch semantics.
+//! A name-wide deletion remains visible after re-founding. A deletion bound to a
+//! physical target applies only to the retired instance; its original receipt survives.
 
 mod common;
 
@@ -29,7 +28,24 @@ const BUDGET: Duration = Duration::from_secs(240);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn force_refound_survives_subsequent_normal_boots() {
-    verify_recovery(common::bin(), common::bin()).await;
+    verify_recovery(
+        common::bin(),
+        common::bin(),
+        "--data-dir",
+        Presence::Deleted,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_managed_replacement_survives_normal_boot_and_replays_the_original_retirement() {
+    verify_recovery(
+        common::bin(),
+        common::bin(),
+        "--node-home",
+        Presence::Resident,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -37,11 +53,16 @@ async fn force_refound_survives_subsequent_normal_boots() {
 async fn retirement_receipts_survive_upgrade_and_rollback() {
     let previous =
         std::env::var("NEXUS_RECOVERY_PREVIOUS_BINARY").expect("previous cluster binary");
-    verify_recovery(&previous, common::bin()).await;
-    verify_recovery(common::bin(), &previous).await;
+    verify_recovery(&previous, common::bin(), "--data-dir", Presence::Deleted).await;
+    verify_recovery(common::bin(), &previous, "--data-dir", Presence::Deleted).await;
 }
 
-async fn verify_recovery(publisher: &str, reader: &str) {
+async fn verify_recovery(
+    publisher: &str,
+    reader: &str,
+    storage: &str,
+    expected_presence: Presence,
+) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let fdata = tmp.path().join("f-data").to_string_lossy().into_owned();
     let fid = tmp.path().join("f-id").to_string_lossy().into_owned();
@@ -56,7 +77,6 @@ async fn verify_recovery(publisher: &str, reader: &str) {
     // (the mount lives in the per-node root's persistent metastore, so it
     // survives the reboots below).
     let founder_env = vec![
-        ("NEXUS_DATA_DIR", fdata.as_str()),
         ("NEXUS_IDENTITY_DIR", fid.as_str()),
         ("NEXUS_ADVERTISE_ADDR", fadv.as_str()),
         ("NEXUS_ACCEPT_ENROLLMENTS", "true"),
@@ -65,13 +85,16 @@ async fn verify_recovery(publisher: &str, reader: &str) {
     ];
 
     // ── 1. Found, then deprovision ──────────────────────────────────
-    let mut founder = Daemon::spawn_binary(publisher, &["--bind-addr", &fadv], &founder_env);
+    let args = [storage, fdata.as_str(), "--bind-addr", fadv.as_str()];
+    let mut founder = Daemon::spawn_binary(publisher, &args, &founder_env);
     founder
         .wait_for_log("ZoneRuntimeService live", BUDGET)
         .await
         .expect("TLS founder boots the typed surface");
     let tls = |data: &str| {
-        let dir = std::path::Path::new(data).join("tls");
+        let dir = nexus_raft::node_storage::host_directory(std::path::Path::new(data))
+            .unwrap()
+            .join("tls");
         (
             std::fs::read(dir.join("ca.pem")).expect("ca"),
             std::fs::read(dir.join("node.pem")).expect("cert"),
@@ -136,7 +159,9 @@ async fn verify_recovery(publisher: &str, reader: &str) {
     drop(founder);
 
     // ── 2. --force boot re-founds it ────────────────────────────────
-    let mut forced = Daemon::spawn_binary(reader, &["--bind-addr", &fadv, "--force"], &founder_env);
+    let mut force_args = args.to_vec();
+    force_args.push("--force");
+    let mut forced = Daemon::spawn_binary(reader, &force_args, &founder_env);
     forced
         .wait_for_log(
             "--force: re-founding registry-deleted zones is ENABLED",
@@ -178,13 +203,11 @@ async fn verify_recovery(publisher: &str, reader: &str) {
         .await
         .expect("write through the re-found zone's mount");
 
-    // Documented trade: the deletion record stays, so status answers
-    // DELETED even while the zone serves.
     let status = rt2.zone_status(ZONE, "").await.expect("status");
+    assert_eq!(status.presence, i32::from(expected_presence));
     assert_eq!(
-        status.presence,
-        i32::from(Presence::Deleted),
-        "the deletion RECORD is never cleared — recorded-epoch semantics"
+        status.deletion.is_some(),
+        expected_presence == Presence::Deleted
     );
     drop(rt2);
     drop(vfs);
@@ -194,7 +217,7 @@ async fn verify_recovery(publisher: &str, reader: &str) {
     // The re-found dir is already hosted, so the normal boot produces no
     // "registered" log for it (hosted zones skip the bootstrap loop and
     // materialize on first access) — the RESUME proof is the data path.
-    let mut normal = Daemon::spawn_binary(reader, &["--bind-addr", &fadv], &founder_env);
+    let mut normal = Daemon::spawn_binary(reader, &args, &founder_env);
     normal
         .wait_for_log("VFS data plane ready", BUDGET)
         .await
