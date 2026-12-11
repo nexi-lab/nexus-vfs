@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 #[cfg(all(feature = "grpc", has_protos))]
 mod view;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(super) use view::link_count_in;
 
 pub(super) const NAMESPACE: &str = "zone-mount-references-v1";
 /// Raft counter key for a zone's POSIX i_links_count.
