@@ -9,12 +9,27 @@ use crate::zone_manager::{decode_file_metadata, DT_REG};
 use redb::{ReadOnlyTable, TableDefinition};
 use serde::Serialize;
 
+pub(crate) mod file_backup;
+
 #[derive(Serialize)]
 pub(super) struct Position {
     pub(super) zone: String,
     pub(super) local_applied_index: u64,
     pub(super) local_commit_index: u64,
     pub(super) local_last_log_index: u64,
+}
+
+impl Position {
+    pub(super) fn require_local_commit(&self) -> Result<()> {
+        if self.local_applied_index < self.local_commit_index {
+            return Err(RaftError::InvalidState(format!(
+                "'{}' has committed entries awaiting application (applied {}, local commit {}). \
+                 Recover this replica through normal startup and retry the inspection after shutdown",
+                self.zone, self.local_applied_index, self.local_commit_index
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn failed(error: impl std::fmt::Display) -> RaftError {
@@ -107,6 +122,24 @@ pub fn visit_file_records(
     replica: &ZonePersistence,
     mut visit: impl FnMut(FileRecord<'_>) -> std::io::Result<()>,
 ) -> Result<FileRecordSource> {
+    visit_regular_heads(replica, |path, bytes, row| {
+        visit(FileRecord {
+            path,
+            content_id: row.content_id,
+            last_writer_address: row.last_writer_address,
+            size: row.size,
+            version: row.version,
+            gen: row.gen,
+            metadata_blake3: blake3::hash(bytes).to_hex().to_string(),
+        })
+        .map_err(failed)
+    })
+}
+
+fn visit_regular_heads(
+    replica: &ZonePersistence,
+    mut visit: impl FnMut(&str, &[u8], FileMetadata) -> Result<()>,
+) -> Result<FileRecordSource> {
     with_namespace(replica, |position, view, rows| {
         let physical_target =
             mount_references::target_in(rows)?.map(|id| uuid::Uuid::from_bytes(id).to_string());
@@ -125,16 +158,7 @@ pub fn visit_file_records(
         };
         visit_entries(&position.zone, view, |path, bytes, row| {
             if row.entry_type == DT_REG {
-                visit(FileRecord {
-                    path,
-                    content_id: row.content_id,
-                    last_writer_address: row.last_writer_address,
-                    size: row.size,
-                    version: row.version,
-                    gen: row.gen,
-                    metadata_blake3: blake3::hash(bytes).to_hex().to_string(),
-                })
-                .map_err(failed)?;
+                visit(path, bytes, row)?;
             }
             Ok(())
         })?;

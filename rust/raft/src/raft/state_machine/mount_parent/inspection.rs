@@ -40,14 +40,7 @@ fn id(bytes: [u8; 16]) -> String {
 pub fn inspect_published_mounts(replica: &ZonePersistence) -> Result<PublishedMounts> {
     inspection::with_namespace(replica, |position, view, rows| {
         let zone = position.zone.as_str();
-        let applied = position.local_applied_index;
-        let commit = position.local_commit_index;
-        if applied < commit {
-            return Err(RaftError::InvalidState(format!(
-                "'{zone}' has committed entries awaiting application (applied {applied}, local commit {commit}). \
-                 Recover this replica through normal startup and retry the inspection after shutdown"
-            )));
-        }
+        position.require_local_commit()?;
         let parent: Option<Parent> = mount_rows::read(rows, &identity_key())?;
         if parent.as_ref().is_some_and(|p| p.zone != zone) {
             return Err(RaftError::Storage(format!(
@@ -168,6 +161,13 @@ mod tests {
         let source = serde_json::to_value(source).unwrap();
         assert_eq!(source["local_applied_index"], 1);
         assert_eq!(source["local_commit_index"], 2);
+        let refusal = crate::raft::verify_file_backup(&group, None, Default::default())
+            .err()
+            .unwrap();
+        assert!(
+            refusal.to_string().contains("applied 1, local commit 2"),
+            "{refusal}"
+        );
         apply(2, "/broken", vec![0xff]);
         let err = inspect_published_mounts(&group).err().unwrap();
         assert!(err.to_string().contains("parent:/broken"), "{err}");

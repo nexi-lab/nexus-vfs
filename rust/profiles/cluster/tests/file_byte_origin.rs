@@ -1,4 +1,6 @@
 //! Byte ownership on ordinary zone mounts and content-addressed stores.
+#[path = "file_byte_origin/backup.rs"]
+mod backup;
 mod common;
 
 use kernel::kernel::vfs_proto::StatResponse;

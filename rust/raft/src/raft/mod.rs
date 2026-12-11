@@ -108,6 +108,8 @@ pub use node::{PreparedReplicaControl, ReplicaPreparationError};
 #[cfg(feature = "consensus")]
 pub(crate) use proposal::PROPOSAL_TIMEOUT_SECS;
 #[cfg(all(feature = "grpc", has_protos))]
+pub use state_machine::inspection::file_backup::{verify_file_backup, VerifiedBackupFile};
+#[cfg(all(feature = "grpc", has_protos))]
 pub use state_machine::inspection::{visit_file_records, FileRecord, FileRecordSource};
 pub use state_machine::{mount_parent, mount_references};
 #[cfg(feature = "consensus")]
