@@ -187,9 +187,19 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
     common::copy_stopped_data(&original, &retained);
     let retained_data = retained.join("data");
     let mixed_data = mixed.clone();
-    let claims = current.clone();
+    let mut claims = current.clone();
+    claims["base"] = image(&data, "base");
+    let inventory = json_output(inspect(&data, "root", &["--mounts"]));
+    let base_paths: Vec<String> = inventory["published_mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|route| route["target_zone"] == "base")
+        .map(|route| route["path"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!base_paths.is_empty());
     tokio::task::spawn_blocking(move || {
-        enroll_released_mounts(&retained_data, &mixed_data, &claims)
+        enroll_released_mounts(&retained_data, &mixed_data, &claims, &base_paths)
     })
     .await
     .unwrap();
@@ -229,7 +239,7 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
     reject(&mixed, &marked, "marked for removal");
 }
 
-fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value) {
+fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_paths: &[String]) {
     use nexus_raft::raft::{
         mount_backup::{MountBackup, VerifiedMountParent},
         mount_parent::{Status, VerifiedMountReplica},
@@ -298,6 +308,12 @@ fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value) {
         .unwrap();
     let group = manager.get_zone("library").unwrap();
     assert!(group.wait_for_leader(super::BUDGET));
+    let base_cut = backup("base");
+    let base_voter = registry
+        .open_verified_mount_target("base", base_cut, &rt)
+        .unwrap();
+    let base = manager.get_zone("base").unwrap();
+    assert!(base.wait_for_leader(super::BUDGET));
     let parent = registry
         .open_verified_mount_parent(checkpoint, &rt)
         .unwrap();
@@ -344,6 +360,16 @@ fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value) {
             .unwrap();
         assert_ne!(west.generation, mounted.generation);
         assert_eq!(west.status, Status::Mounted);
+        // The released founder also restates its own boot declarations before opening the VFS.
+        let base_id = uuid::Uuid::now_v7();
+        assert_eq!(
+            base_voter.enroll(base_id).await.unwrap().decision,
+            Decision::Accepted
+        );
+        for path in base_paths {
+            let result = resumed.adopt(path, &base, base_id, base_cut).await.unwrap();
+            assert_eq!(result.status, Status::Mounted, "{path}");
+        }
         let retired = group
             .consensus_node()
             .commit_mount_reference(Operation::Retire {
