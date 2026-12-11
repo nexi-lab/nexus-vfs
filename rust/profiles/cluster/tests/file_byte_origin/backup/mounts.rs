@@ -152,6 +152,12 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
         (&original, b"first".as_slice()),
     ] {
         let (_daemon, mut operator, mut files) = open_node(&prior, volume, port).await;
+        let mut target = super::elected_zone(&volume.join("data"), port, "library").await;
+        let barrier = target
+            .get_metadata("/events", "library", true)
+            .await
+            .unwrap();
+        assert!(barrier.success, "{barrier:?}");
         for (path, op, original) in &original_receipts {
             let mut receipt = operator
                 .zone_mount("root", path, "library", op, "")
