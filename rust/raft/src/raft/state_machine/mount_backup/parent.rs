@@ -13,6 +13,14 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// The committed enrollment the custodian expects on the live group.
+pub enum MountEnrollment {
+    /// A parent that has already adopted a route from this backup.
+    Parent,
+    /// An incoming mount's target, identified by the original enrollment request.
+    Target(Uuid),
+}
+
 pub struct VerifiedMountParent {
     source: VerifiedMountReplica,
     group: Arc<ZoneHandle>,
@@ -49,7 +57,11 @@ impl VerifiedMountParent {
 
     /// Resume from an enrollment for this exact cut. An intermediate zone may have
     /// enrolled as a target before adopting any of its own outgoing mounts.
-    pub async fn resume(source: VerifiedMountReplica, group: Arc<ZoneHandle>) -> Result<Self> {
+    pub async fn resume(
+        source: VerifiedMountReplica,
+        group: Arc<ZoneHandle>,
+        enrollment: MountEnrollment,
+    ) -> Result<Self> {
         if source.zone() != group.zone_id() {
             return Err(RaftError::InvalidState(
                 "mount source and live parent differ".into(),
@@ -60,21 +72,20 @@ impl VerifiedMountParent {
             .group
             .consensus_node()
             .confirmed_read(|sm| {
-                if let Some(matches) =
-                    sm.original_parent_matches(&original.owner, original.backup)?
-                {
-                    return Ok(matches);
+                let parent = sm.original_parent_matches(&original.owner, original.backup)?;
+                match enrollment {
+                    MountEnrollment::Parent => Ok(parent == Some(true)),
+                    MountEnrollment::Target(_) if parent == Some(false) => Ok(false),
+                    MountEnrollment::Target(id) => {
+                        let operation = TargetOp::EnrollOriginal {
+                            target: *id.as_bytes(),
+                            backup: original.source.backup().commitment(original.source.zone()),
+                        };
+                        Ok(sm
+                            .retained_mount_receipt(operation)?
+                            .is_some_and(|r| r.decision == Decision::Accepted))
+                    }
                 }
-                let Some(target) = sm.mount_reference_target()? else {
-                    return Ok(false);
-                };
-                let operation = TargetOp::EnrollOriginal {
-                    target,
-                    backup: original.source.backup().commitment(original.source.zone()),
-                };
-                Ok(sm
-                    .retained_mount_receipt(operation)?
-                    .is_some_and(|r| r.decision == Decision::Accepted))
             })
             .await?
         {
