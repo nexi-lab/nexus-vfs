@@ -105,6 +105,13 @@ test(
           assert.ok(observation.observedAtUnixSecs > 0)
           assert.deepEqual(observation.locks, keys.map(key => ({ key, unexpiredHolders: 0 })))
           assert.ok((await operator.listRegisteredAgents()).includes(AGENT))
+          if (prior) {
+            // The two-client CI founder publishes a named subtree under this alias.
+            const mounts = await operator.listZoneMounts()
+            assert.deepEqual(mounts.find(row => row.mountPath === '/operator-docs'), {
+              zone: 'citest', mountPath: '/operator-docs', targetSubtree: '/docs',
+            })
+          }
         } finally {
           operator.close()
         }

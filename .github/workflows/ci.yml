@@ -523,6 +523,7 @@ jobs:
         run: |
           set -euo pipefail
           RUST_LOG=info,h2=warn,hyper=warn,tonic=warn ./target/debug/nexusd-cluster --cluster-init citest \
+            --cluster-init-subtree /operator-docs=citest:/docs \
             --hostname ci-founder \
             --advertise-addr 127.0.0.1:22127 \
             --accept-enrollments \
