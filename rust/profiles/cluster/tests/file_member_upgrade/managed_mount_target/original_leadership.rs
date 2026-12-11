@@ -129,7 +129,11 @@ fn original_voter_can_finish_enrollment_after_a_raft_leadership_transfer() {
         .unwrap();
     let node = local.registry().get_node(ZONE).unwrap();
     assert!(local.registry().wait_for_zone_leader(ZONE, TIMEOUT));
-    assert_ne!(node.leader_id(), Some(recovered.id));
+    let original_leader = manager.registry().get_node(ZONE).unwrap();
+    // Reopening can legitimately elect the restored member. Establish the remote
+    // leader explicitly so that the next operation must run from a follower.
+    rt.block_on(hand_back(&original_leader, &node));
+    assert_eq!(node.leader_id(), Some(founder.id));
     let enrollment = Operation::EnrollOriginal {
         target: TARGET,
         backup: backup.commitment(ZONE),
@@ -146,7 +150,6 @@ fn original_voter_can_finish_enrollment_after_a_raft_leadership_transfer() {
         assert!(node.is_leader() && node.term() > previous_term);
         assert_eq!(receipt.operation, enrollment);
         assert_eq!(receipt.decision, Decision::Accepted);
-        let original_leader = manager.registry().get_node(ZONE).unwrap();
         let remote_term = hand_back(&original_leader, &node).await;
         assert_eq!(recovered_target.enroll(id).await.unwrap(), receipt);
         assert_eq!(node.leader_id(), Some(original_leader.id()));
