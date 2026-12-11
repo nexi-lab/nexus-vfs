@@ -84,3 +84,78 @@ async fn unmounted_flat_zones_serve_acknowledged_writes_after_rollback() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn a_new_mount_preserves_an_existing_flat_alias_to_the_same_file() {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let data = scratch.path().join("data");
+    let identity = scratch.path().join("identity");
+    let port = free_port();
+    let address = format!("127.0.0.1:{port}");
+    let env = env(data.to_str().unwrap(), identity.to_str().unwrap(), &address);
+    let args = ["--bind-addr", address.as_str(), "--no-tls"];
+    const OLD: &str = "/original/ledger";
+    const NEW: &str = "/gateway/new/ledger";
+    let original = b"file written by the released daemon";
+    let updated = b"new version written through the second alias";
+    {
+        let mut daemon = Daemon::spawn_binary(&released, &args, &env);
+        daemon
+            .wait_for_log("ZoneRuntimeService live", BUDGET)
+            .await
+            .unwrap();
+        let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
+        for (id, path) in [("parent-zone", "/gateway"), ("target-zone", "/original")] {
+            operator
+                .zone_create(id, &format!("create-{id}"), "")
+                .await
+                .unwrap();
+            operator
+                .zone_mount("root", path, id, &format!("mount-{id}"), "")
+                .await
+                .unwrap();
+        }
+        let mut fs = common::Vfs::dial_ready(port, BUDGET).await;
+        fs.write_file(OLD, original, "").await.unwrap();
+        assert_eq!(fs.read_file(OLD, "").await.unwrap(), original);
+    }
+    let mut first_grant = None;
+    for reopened in [false, true] {
+        let mut daemon = Daemon::spawn_binary(common::bin(), &args, &env);
+        daemon
+            .wait_for_log("ZoneRuntimeService live", BUDGET)
+            .await
+            .unwrap();
+        let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
+        let mut fs = common::Vfs::dial_ready(port, BUDGET).await;
+        let before: &[u8] = if reopened { updated } else { original };
+        assert_eq!(fs.read_file(OLD, "").await.unwrap(), before);
+        let mut grant = operator
+            .zone_mount("parent-zone", "/new", "target-zone", "second-alias", "")
+            .await
+            .unwrap();
+        assert_eq!(grant.outcome, "MOUNTED");
+        assert_eq!(grant.replayed, reopened);
+        grant.replayed = false;
+        assert_eq!(fs.read_file(NEW, "").await.unwrap(), before);
+        if let Some(previous) = &first_grant {
+            assert_eq!(&grant, previous);
+            let released = operator
+                .zone_unmount("parent-zone", "/new", "release-second-alias", "")
+                .await
+                .unwrap();
+            assert_eq!(released.outcome, "UNMOUNTED");
+        } else {
+            fs.write_file(NEW, updated, "").await.unwrap();
+            first_grant = Some(grant);
+        }
+        assert_eq!(
+            fs.read_file(OLD, "")
+                .await
+                .expect("the original flat alias must still serve the acknowledged file"),
+            updated
+        );
+    }
+}
