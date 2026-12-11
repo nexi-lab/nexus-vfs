@@ -197,6 +197,110 @@ async fn managed_mount_target_founding_rechecks_the_original_configuration() {
     );
 }
 
+#[cfg(all(feature = "grpc", has_protos))]
+#[tokio::test]
+async fn mount_genesis_append_requires_the_receiving_disk_to_be_prepared() {
+    use super::member_preparation::drive;
+    let target = [4; 16];
+    let open = |directory: &TempDir, config| {
+        let store = RedbStore::open(directory.path().join("state")).unwrap();
+        ZoneConsensus::new(
+            config,
+            RaftStorage::open(directory.path()).unwrap(),
+            FullStateMachine::new(&store).unwrap(),
+            None,
+        )
+        .unwrap()
+    };
+    let founder = TempDir::new().unwrap();
+    RaftStorage::open(founder.path())
+        .unwrap()
+        .bootstrap_empty_store(1, Some(target))
+        .unwrap();
+    let (leader, mut source) = open(
+        &founder,
+        RaftConfig {
+            id: 1,
+            ..Default::default()
+        },
+    );
+    drive(&mut source, leader.campaign()).await.unwrap();
+    let commit = leader.commit_index();
+    assert!(commit >= 2);
+    let mut append = Message {
+        msg_type: raft::eraftpb::MessageType::MsgAppend,
+        from: leader.id(),
+        to: 2,
+        term: leader.term(),
+        commit,
+        ..Default::default()
+    };
+    for index in 1..=commit {
+        append
+            .entries
+            .push(source.raw_node.store().get_entry(index).unwrap().unwrap());
+    }
+
+    let joining = RaftConfig {
+        id: 2,
+        skip_bootstrap: true,
+        ..Default::default()
+    };
+    let original = TempDir::new().unwrap();
+    let replacement = TempDir::new().unwrap();
+    let reject_unprepared = async |disk: &TempDir| {
+        let (member, mut receiver) = open(disk, joining.clone());
+        let error = drive(
+            &mut receiver,
+            member.step_transport(append.clone(), RaftMessageProtocol::Legacy),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, RaftError::Config(ref reason) if reason.contains("mount-reference log")),
+            "{error}"
+        );
+        assert_eq!(receiver.raw_node.store().last_index_impl().unwrap(), 0);
+        assert_eq!(receiver.raw_node.store().member_reader_mask().unwrap(), 0);
+        assert_eq!(member.applied_index(), 0);
+    };
+    reject_unprepared(&original).await;
+    let (member, mut receiver) = open(&original, joining.clone());
+    drive(
+        &mut receiver,
+        member.prepare_reader_store(MemberReader::MountReferences, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(member.required_member_readers.load(Ordering::Acquire), 0);
+    drop((member, receiver));
+
+    let (member, mut receiver) = open(&original, joining.clone());
+    assert_eq!(member.required_member_readers.load(Ordering::Acquire), 0);
+    drive(
+        &mut receiver,
+        member.step_transport(append.clone(), RaftMessageProtocol::Legacy),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receiver.raw_node.store().last_index_impl().unwrap(), commit);
+    assert_eq!(member.applied_index(), commit);
+    assert_eq!(
+        member
+            .state_machine
+            .read()
+            .await
+            .mount_reference_target()
+            .unwrap(),
+        Some(target)
+    );
+    assert!(MemberReader::MountReferences
+        .included(member.required_member_readers.load(Ordering::Acquire)));
+
+    // Reusing the replica ID does not transfer the prepared reader to a fresh disk.
+    reject_unprepared(&replacement).await;
+}
+
 #[tokio::test]
 async fn managed_mount_target_snapshot_needs_its_own_reader_and_restores_its_grant() {
     use super::member_preparation::drive;

@@ -30,17 +30,6 @@ mod mount_withdrawal;
 mod share;
 mod static_mounts;
 
-/// Preserve storage admission failures across eager, lazy and join opens.
-fn zone_open_error(
-    error: crate::transport::TransportError,
-    context: impl std::fmt::Display,
-) -> RaftError {
-    match error {
-        crate::transport::TransportError::DataDirLocked(path) => RaftError::DataDirLocked(path),
-        other => RaftError::Raft(format!("{context}: {other}")),
-    }
-}
-
 // ── Federation mount helpers ─────────────────────────────────────────
 
 /// DirEntryType codes — must match proto/nexus/core/metadata.proto and
@@ -49,27 +38,10 @@ pub(crate) const DT_REG: i32 = 0;
 pub(crate) const DT_DIR: i32 = 1;
 pub(crate) const DT_MOUNT: i32 = 2;
 
-/// Raft counter key for a zone's POSIX i_links_count.
-pub(crate) const I_LINKS_COUNT_KEY: &str = "__i_links_count__";
+pub(crate) use crate::raft::mount_references::{decode_links_count, I_LINKS_COUNT_KEY};
 
 pub(crate) fn read_links_count(state: &FullStateMachine) -> Result<i64> {
     decode_links_count(state.get_metadata(I_LINKS_COUNT_KEY)?.as_deref())
-}
-
-pub(crate) fn decode_links_count(bytes: Option<&[u8]>) -> Result<i64> {
-    let Some(bytes) = bytes else {
-        return Ok(0);
-    };
-    let value: [u8; 8] = bytes
-        .try_into()
-        .map_err(|_| RaftError::Storage(format!("invalid i_links_count length {}", bytes.len())))?;
-    let count = i64::from_be_bytes(value);
-    if count < 0 {
-        return Err(RaftError::Storage(format!(
-            "negative i_links_count {count}"
-        )));
-    }
-    Ok(count)
 }
 
 /// Encode a minimal `FileMetadata` proto for federation mount writes.
@@ -125,6 +97,25 @@ pub(crate) fn encode_mount_metadata(
         ..Default::default()
     };
     proto.encode_to_vec()
+}
+
+/// Compare a declaration to the stored route without rewriting its metadata.
+/// An empty subtree in a same-zone row can designate a local driver.
+pub(crate) fn mount_points_to(
+    row: &crate::transport::proto::nexus::core::FileMetadata,
+    parent: &str,
+    target: &str,
+    subtree: &str,
+) -> bool {
+    use crate::zone_meta_store::subtree_or_whole_zone;
+
+    if row.entry_type != DT_MOUNT || row.target_zone_id != target {
+        return false;
+    }
+    if parent == target {
+        return row.target_subtree == subtree;
+    }
+    subtree_or_whole_zone(&row.target_subtree) == subtree_or_whole_zone(subtree)
 }
 
 /// Decode `FileMetadata` proto bytes.
@@ -656,7 +647,7 @@ impl PreparedZoneManager {
         registry
             .materialize_now(&eager, runtime.handle())
             .map_err(|e| {
-                zone_open_error(e, format!("Failed to open zones {eager:?} on startup"))
+                RaftError::zone_open(e, format!("Failed to open zones {eager:?} on startup"))
             })?;
 
         let blob_fetcher_slot = crate::blob_fetcher::new_blob_fetcher_slot();
@@ -1298,7 +1289,7 @@ impl ZoneManager {
         let node = self
             .registry
             .create_zone_with(zone_id, self.rt().handle(), origin)
-            .map_err(|e| zone_open_error(e, "Failed to create zone"))?;
+            .map_err(|e| RaftError::zone_open(e, "Failed to create zone"))?;
 
         Ok(ZoneHandle::new(
             node,
@@ -1333,7 +1324,7 @@ impl ZoneManager {
         let node = self
             .registry
             .join_zone(zone_id, learner, self.rt().handle())
-            .map_err(|e| zone_open_error(e, "Failed to join zone"))?;
+            .map_err(|e| RaftError::zone_open(e, "Failed to join zone"))?;
 
         Ok(ZoneHandle::new(
             node,
@@ -1355,7 +1346,7 @@ impl ZoneManager {
     ) -> Result<Option<ZoneConsensus<FullStateMachine>>> {
         self.registry
             .try_get_node(zone_id)
-            .map_err(|e| zone_open_error(e, format_args!("open zone '{zone_id}'")))
+            .map_err(|e| RaftError::zone_open(e, format_args!("open zone '{zone_id}'")))
     }
 
     pub(crate) fn try_get_zone(&self, zone_id: &str) -> Result<Option<Arc<ZoneHandle>>> {
@@ -1474,7 +1465,7 @@ impl ZoneManager {
 
     /// Resolve boot declarations in parent-first order. An enrolled target grants
     /// a reference to the physical parent generation before the path is published.
-    /// An unqualified parent and target use their existing directory and link count.
+    /// An unqualified parent and target publish the mount entry directly and retain scalar link accounting.
     /// A deferred declaration and its descendants stay pending for the next tick.
     pub fn apply_topology(&self, root_zone_id: &str) -> Result<bool> {
         // Root "/" entry must exist before any mount path resolution.
@@ -1617,10 +1608,8 @@ impl ZoneManager {
         }
     }
 
-    /// Write a DT_MOUNT entry at `local_path` in `parent_zone`. No-op
-    /// if a DT_MOUNT to the same `target_zone` is already present.
-    /// Also auto-creates a DT_DIR placeholder if `local_path` is
-    /// missing (mkdir -p semantics, matches `mount()` behavior).
+    /// Publish the declared target and subtree at `local_path` in `parent_zone`.
+    /// An identical declaration already satisfies the topology.
     fn write_mount_entry(
         &self,
         parent_zone: &str,
@@ -1635,20 +1624,11 @@ impl ZoneManager {
 
         let existing = plain_mount_entry(&handle, &parent_node, local_path)?;
 
-        if let Some(ref meta) = existing {
-            // The subtree is part of what this record SAYS, so a declaration
-            // that changed it is not already applied. Comparing only the target
-            // zone would silently keep an old whole-zone mount in place and the
-            // aliasing with it.
-            if meta.entry_type == DT_MOUNT
-                && meta.target_zone_id == target_zone
-                && meta.target_subtree == target_subtree
-            {
-                return Ok(());
-            }
-        } else {
-            let dir_bytes = encode_file_metadata(local_path, DT_DIR, parent_zone, "");
-            propose_set_metadata(&handle, &parent_node, local_path, dir_bytes)?;
+        if existing
+            .as_ref()
+            .is_some_and(|row| mount_points_to(row, parent_zone, target_zone, target_subtree))
+        {
+            return Ok(());
         }
 
         let mount_bytes =
@@ -1990,21 +1970,11 @@ impl ZoneManager {
         let existing = plain_mount_entry(&handle, &parent_node, mount_path)?;
 
         if let Some(ref meta) = existing {
+            if mount_points_to(meta, parent.zone_id(), target.zone_id(), target_subtree) {
+                return Ok(());
+            }
             if meta.entry_type == DT_MOUNT {
                 if meta.target_zone_id == target.zone_id() {
-                    // The subtree is part of a mount's identity (a whole-zone
-                    // mount and a subtree mount of the same zone are
-                    // DIFFERENT mounts — write_mount_entry compares both on
-                    // the topology path). Answering idempotent-success for a
-                    // same-target/different-subtree request would report a
-                    // mount that was not made; upgrading in place instead
-                    // would double-count the target's i_links (this path
-                    // has no ensure_links_count reconciliation), so a
-                    // subtree change is a refusal: unmount first.
-                    if meta.target_subtree == target_subtree {
-                        // Idempotent.
-                        return Ok(());
-                    }
                     return Err(RaftError::InvalidState(format!(
                         "Mount point '{}' already mounts a different subtree of zone '{}' \
                          ('{}' != '{}'); unmount first",
@@ -2029,10 +1999,6 @@ impl ZoneManager {
                     parent.zone_id()
                 )));
             }
-        } else {
-            // Auto-create DT_DIR (mkdir -p semantics).
-            let dir_bytes = encode_file_metadata(mount_path, DT_DIR, parent.zone_id(), "");
-            propose_set_metadata(&handle, &parent_node, mount_path, dir_bytes)?;
         }
 
         propose_set_metadata(&handle, &parent_node, mount_path, mount_bytes)?;
@@ -2685,6 +2651,51 @@ mod tests {
             Some(original)
         );
         restored.shutdown();
+    }
+
+    #[test]
+    fn new_mounts_publish_only_the_mount_image_in_the_parent() {
+        let (manager, _directory) = make_zm(1);
+        let root = contracts::ROOT_ZONE_ID;
+        let parent = manager.create_zone(root).unwrap();
+        let target = manager.create_zone("books").unwrap();
+        for zone in [&parent, &target] {
+            assert!(zone.wait_for_leader(std::time::Duration::from_secs(5)));
+        }
+        let (send, applied) = std::sync::mpsc::channel();
+        let _subscription = parent
+            .consensus_node()
+            .subscribe_apply_observer(move |entry| {
+                if let Command::SetMetadata { key, value } = entry.command {
+                    if matches!(key.as_str(), "/declared" | "/requested") {
+                        let image = decode_file_metadata(value).unwrap();
+                        send.send((key.clone(), image.entry_type)).unwrap();
+                    }
+                }
+            })
+            .unwrap();
+
+        let declared = BTreeMap::from([("/declared".into(), MountDecl::whole_zone("books"))]);
+        manager
+            .bootstrap_static(&["books".into()], &declared)
+            .unwrap();
+        assert!(manager.apply_topology(root).unwrap());
+        manager.mount(root, "/requested", "books", true).unwrap();
+        manager.mount(root, "/requested", "books", true).unwrap();
+        assert_eq!(manager.get_links_count("books").unwrap(), Some(2));
+        assert_eq!(
+            manager.unmount(root, "/requested").unwrap().as_deref(),
+            Some("books")
+        );
+        let images: Vec<_> = applied.try_iter().collect();
+        assert_eq!(
+            images,
+            [
+                ("/declared".into(), DT_MOUNT),
+                ("/requested".into(), DT_MOUNT),
+                ("/requested".into(), DT_DIR),
+            ]
+        );
     }
 
     #[test]

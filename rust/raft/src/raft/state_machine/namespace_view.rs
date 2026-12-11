@@ -66,6 +66,45 @@ impl NamespaceView {
         Ok(())
     }
 
+    pub(crate) fn mount_at(&self, path: &str) -> Result<Option<kernel::vfs_router::AppliedMount>> {
+        let Some(bytes) = self.metadata.get(path.as_bytes()).map_err(failed)? else {
+            return Ok(None);
+        };
+        let row = decode_file_metadata(bytes.value()).map_err(failed)?;
+        Ok((row.entry_type == DT_MOUNT).then(|| {
+            kernel::vfs_router::AppliedMount::from_row(row.target_zone_id, row.target_subtree)
+        }))
+    }
+
+    pub(crate) fn has_children(&self, path: &str) -> Result<bool> {
+        super::table_has_prefix(
+            &self.metadata,
+            format!("{}/", path.trim_end_matches('/')).as_bytes(),
+        )
+    }
+
+    pub(crate) fn routed_slot(
+        &self,
+        zone: &str,
+        path: &str,
+        target: &str,
+        subtree: &str,
+    ) -> Result<Option<super::mount_parent::SelectedMount>> {
+        let changed = || RaftError::InvalidState(format!("mount '{zone}:{path}' changed"));
+        let bytes = self
+            .metadata
+            .get(path.as_bytes())
+            .map_err(failed)?
+            .ok_or_else(changed)?;
+        let current = super::mount_projection::decode(bytes.value())
+            .map_err(failed)?
+            .ok_or_else(changed)?;
+        if current.zone != target || current.subtree() != subtree {
+            return Err(changed());
+        }
+        self.published_slot(zone, path, target, bytes.value())
+    }
+
     pub(crate) fn needs_copy(&self, path: &str, bytes: &[u8]) -> Result<bool> {
         let Some(current) = self.metadata.get(path.as_bytes()).map_err(failed)? else {
             return Ok(true);

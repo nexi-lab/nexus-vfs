@@ -136,80 +136,10 @@ pub use server::{
 #[cfg(all(feature = "grpc", has_protos))]
 pub use transport_loop::TransportLoop;
 
-/// Forward a Raft proposal to a leader node via gRPC Propose RPC.
-///
-/// Used by `ZoneConsensus::propose()` when the local node is a follower.
-/// Serializes the command with bincode and sends as `raw_command` bytes
-/// in `ProposeRequest` — avoids double serialization (bincode→proto→bincode).
-///
-/// `cached_client` holds ONE client per leader endpoint, shared by every
-/// concurrent forward: a tonic channel multiplexes calls and reconnects on
-/// its own. Only a broken channel (`Unavailable`) is dropped; an answer the
-/// leader refused, or a call that ran out of time, leaves it in place.
-///
-/// What a failure says about the proposal follows from where it happened. A
-/// failed dial is [`RaftError::NotSubmitted`]: the dial sends no request. Any
-/// failure of the call itself is [`RaftError::Transport`], an unknown outcome.
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) async fn forward_propose(
-    client_pool: &RaftClientPool,
-    leader_addr: &NodeAddress,
-    command: &crate::raft::Command,
-    zone_id: &str,
-    deadline: tokio::time::Instant,
-    cached_client: &tokio::sync::Mutex<Option<(String, RaftApiClient)>>,
-) -> crate::raft::Result<crate::raft::proposal::Committed> {
-    use crate::raft::RaftError;
-
-    let request = propose_request(command, zone_id, true, deadline)?;
-    let mut api_client = {
-        let mut cached = cached_client.lock().await;
-        match cached.as_ref() {
-            Some((endpoint, client))
-                if *endpoint == leader_addr.endpoint
-                    && client.uses_current_credentials(client_pool.config()) =>
-            {
-                client.clone()
-            }
-            // Dialed under the lock: overlapping forwards share the one dial.
-            _ => {
-                *cached = None;
-                let client =
-                    connect_api_client(client_pool.config(), &leader_addr.endpoint).await?;
-                *cached = Some((leader_addr.endpoint.clone(), client.clone()));
-                client
-            }
-        }
-    };
-    match api_client
-        .inner_mut()
-        .map_err(|e| RaftError::NotSubmitted {
-            endpoint: leader_addr.endpoint.clone(),
-            reason: e.to_string(),
-        })?
-        .propose(request)
-        .await
-    {
-        Ok(response) => decode_propose_response(response.into_inner()),
-        Err(status) => {
-            // `Unavailable` here is not proof that nothing was sent. The channel
-            // reconnects on its own, and the same code reports a reconnect that
-            // failed before this request was written and a connection that broke
-            // (an HTTP/2 keep-alive timeout, a reset) after it was. Only the
-            // explicit dial above can prove the leader received nothing.
-            if status.code() == tonic::Code::Unavailable {
-                let mut cached = cached_client.lock().await;
-                if cached
-                    .as_ref()
-                    .is_some_and(|(endpoint, _)| *endpoint == leader_addr.endpoint)
-                {
-                    *cached = None;
-                }
-            }
-            Err(RaftError::Transport(status.to_string()))
-        }
-    }
-}
+mod proposal_client;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use proposal_client::{forward_propose, ForwardClient};
 
 /// Submit `command` to the node at `endpoint` as an original request
 /// (`forwarded=false`): that node admits it as coming from this node and may
@@ -389,14 +319,15 @@ fn proto_result_to_command_result(
     let Some(resp) = result else {
         return CommandResult::Success;
     };
-    if !resp.success {
-        return CommandResult::Error(
+    match resp.result {
+        Some(ProtoVariant::CasVersion(current_version)) => CommandResult::CasResult {
+            success: resp.success,
+            current_version,
+        },
+        _ if !resp.success => CommandResult::Error(
             resp.error
                 .unwrap_or_else(|| "raft command refused".to_string()),
-        );
-    }
-
-    match resp.result {
+        ),
         Some(ProtoVariant::LockResult(lr)) => {
             let holders = if lr.acquired {
                 vec![HolderInfo {
@@ -433,22 +364,50 @@ pub use lib::transport_primitives::{
 #[cfg(feature = "grpc")]
 pub type Result<T> = lib::transport_primitives::Result<T>;
 
-/// Open a zone's state-machine store, in the transport layer's error vocabulary.
-///
-/// Every zone opening — data node and witness alike — goes through here, so "another
-/// process holds this data dir" keeps its own error variant instead of collapsing into
-/// a generic connection failure at one call site and not the other. The conversion
-/// lives with the vocabulary it produces: storage classifies
-/// ([`crate::storage::StorageError::is_data_dir_locked`]), transport names.
-#[cfg(feature = "grpc")]
-pub(crate) fn open_zone_store(sm_path: std::path::PathBuf) -> Result<crate::storage::RedbStore> {
-    crate::storage::RedbStore::open(&sm_path).map_err(|e| {
-        if e.is_data_dir_locked() {
-            TransportError::DataDirLocked(sm_path.display().to_string())
+#[cfg(all(feature = "grpc", has_protos))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplicaOpen {
+    Existing,
+    CreateIfVacant,
+}
+
+/// Open the consensus history before the state machine on both full replicas and
+/// witnesses. An allocated replica must resume its original consensus history.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) fn open_zone_stores(
+    zone_dir: &std::path::Path,
+    mode: ReplicaOpen,
+) -> Result<(crate::raft::RaftStorage, crate::storage::RedbStore)> {
+    use crate::{raft::RaftStorage, storage::RedbStore};
+    let open_error = |path: &std::path::Path, error: crate::storage::StorageError| {
+        if error.is_data_dir_locked() {
+            TransportError::DataDirLocked(path.display().to_string())
         } else {
-            TransportError::Connection(format!("Failed to open store: {e}"))
+            TransportError::Connection(format!("cannot open {}: {error}", path.display()))
         }
-    })
+    };
+    let history = RaftStorage::database_path(&zone_dir.join("raft"));
+    let sm_path = zone_dir.join("sm");
+    let inspect_error = |error| {
+        TransportError::Connection(format!(
+            "cannot inspect replica {}: {error}",
+            zone_dir.display()
+        ))
+    };
+    let existing = mode == ReplicaOpen::Existing
+        || crate::raft::ZonePersistence::has_replica_record(zone_dir).map_err(inspect_error)?
+        || sm_path.try_exists().map_err(inspect_error)?;
+    let db = if existing {
+        RedbStore::open_existing(&history)
+    } else {
+        RedbStore::open(&history)
+    }
+    .map_err(|error| open_error(&history, error))?;
+    let raft = RaftStorage::new(db).map_err(|error| {
+        TransportError::Connection(format!("cannot open Raft history: {error}"))
+    })?;
+    let machine = RedbStore::open(&sm_path).map_err(|error| open_error(&sm_path, error))?;
+    Ok((raft, machine))
 }
 
 /// A started zone: its route book and the tasks that run it.
@@ -832,6 +791,9 @@ pub mod proto {
                 MemberReader::MountDeclarations => Self::MountDeclarations,
                 MemberReader::MountWithdrawals => Self::MountWithdrawals,
                 MemberReader::PrivateMounts => Self::PrivateMounts,
+                MemberReader::OriginalMountTarget => Self::OriginalMountTarget,
+                MemberReader::OriginalMountAdoption => Self::OriginalMountAdoption,
+                MemberReader::OriginalMountReconciliation => Self::OriginalMountReconciliation,
             }
         }
     }

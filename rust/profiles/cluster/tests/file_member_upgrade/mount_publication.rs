@@ -488,3 +488,61 @@ fn mount_from_learner(role: LearnerZone) {
         ));
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the previous release executable in NEXUS_FILE_PRIOR_BINARY"]
+async fn flat_mount_refusal_survives_a_released_publisher_reusing_the_path() {
+    use super::managed_mount_target::reopen_public_api;
+    const REMOVE: &str = "remove-before-reuse";
+    let previous = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let member = Member::new(dir.path(), 41, &ca, &key);
+
+    let (process, mut api) = reopen_public_api(&member, &previous).await;
+    api.zone_create(ZONE, "create-library", "").await.unwrap();
+    api.zone_mount("root", "/sibling", ZONE, "publish-sibling", "")
+        .await
+        .unwrap();
+    drop((api, process));
+
+    let (process, mut api) = reopen_public_api(&member, common::bin()).await;
+    let refusal = api
+        .zone_unmount("root", ALIAS, REMOVE, "")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+    let original = api.get_zone_operation(REMOVE, "").await.unwrap();
+    assert_eq!(original.status, "REJECTED");
+    drop((api, process));
+
+    let (process, mut api) = reopen_public_api(&member, &previous).await;
+    assert_eq!(api.get_zone_operation(REMOVE, "").await.unwrap(), original);
+    let mounted = api
+        .zone_mount("root", ALIAS, ZONE, "publish-later", "")
+        .await
+        .unwrap();
+    assert_eq!(mounted.mount.unwrap().i_links_count, 2);
+    drop((api, process));
+
+    let (_process, mut api) = reopen_public_api(&member, common::bin()).await;
+    let replay = api
+        .zone_unmount("root", ALIAS, REMOVE, "")
+        .await
+        .unwrap_err();
+    assert_eq!(replay.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(api.get_zone_operation(REMOVE, "").await.unwrap(), original);
+    let config = ClientConfig {
+        tls: lib::transport_primitives::SharedTlsConfig::new(Some(member.tls.clone())),
+        ..Default::default()
+    };
+    let mut reader = RaftApiClient::connect(&member.endpoint(), config)
+        .await
+        .unwrap()
+        .with_zone_id("root".into());
+    let row = read_parent_alias(&mut reader, "root")
+        .await
+        .expect("the released publisher's mount remains in its original parent");
+    assert_eq!(row.target_zone_id, ZONE);
+    assert_eq!(row.entry_type, i32::from(kernel::meta_store::DT_MOUNT));
+}

@@ -101,18 +101,25 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
-    pub(crate) async fn confirm_joined_readers(
+    pub(crate) async fn confirm_rejoin(
         &self,
         member: u64,
         address: &[u8],
         as_learner: bool,
-    ) -> Result<()> {
+    ) -> Result<super::MemberAddressView> {
         let observed = self.confirmed_preparation_view().await?;
         self.prepare_joining_readers(&observed, member, address, as_learner)
             .await?;
-        self.storage_activation_view()
-            .await?
-            .confirm_rejoin(&observed, member, as_learner)
+        // Return the applied roles and addresses sampled inside the confirmed
+        // configuration. A change during the remote preparation invalidates the read.
+        super::bounded_replica_read(async {
+            let members = self.applied_member_addresses().await?;
+            self.storage_activation_view()
+                .await?
+                .confirm_rejoin(&observed, member, as_learner)?;
+            Ok(members)
+        })
+        .await
     }
 }
 
@@ -124,16 +131,15 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     }
 
     pub(super) fn admit_member(&self, submission: MembershipSubmission) -> Result<ConfChange> {
-        if submission.change.get_change_type() != ConfChangeType::RemoveNode
-            && (self.reader_selection_pending()
-                || self.raw_node.raft.pending_conf_index > self.raw_node.raft.raft_log.applied)
-        {
+        // raft-rs can turn overlapping configuration proposals into no-ops.
+        let adding = submission.change.get_change_type() != ConfChangeType::RemoveNode;
+        if self.raw_node.raft.has_pending_conf() || (adding && self.reader_selection_pending()) {
             return Err(RaftError::ProposalRejected(
                 "membership waits for the pending Raft configuration or reader selection".into(),
             ));
         }
         let required = self.required_member_readers.load(Ordering::Acquire);
-        if submission.change.get_change_type() != ConfChangeType::RemoveNode && required != 0 {
+        if adding && required != 0 {
             let view = submission
                 .configuration
                 .as_deref()
@@ -149,8 +155,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     pub(super) fn check_forwarded_membership(&self, msg: &Message) -> Result<()> {
         if (self.required_member_readers.load(Ordering::Acquire) != 0
             || self.reader_selection_pending()
-            || (self.is_leader()
-                && self.raw_node.raft.pending_conf_index > self.raw_node.raft.raft_log.applied))
+            || (self.is_leader() && self.raw_node.raft.has_pending_conf()))
             && msg.get_msg_type() == raft::eraftpb::MessageType::MsgPropose
             && msg.entries.iter().any(|entry| {
                 matches!(

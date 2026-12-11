@@ -102,6 +102,59 @@ async fn no_activation(node: &ZoneConsensus<FullStateMachine>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_voting_majority_preserves_the_reachable_learners_original_reader() {
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let first = RunningNode::start(1, node_tls(&ca, &key, 1)).await;
+    let learner = RunningNode::start(2, node_tls(&ca, &key, 2)).await;
+    let voter = RunningNode::start(3, node_tls(&ca, &key, 3)).await;
+    let zone = "preparation-quorum";
+    let runtime = tokio::runtime::Handle::current();
+    let replica = learner.registry.join_zone(zone, false, &runtime).unwrap();
+    let other = voter.registry.join_zone(zone, false, &runtime).unwrap();
+    let mut node = settled_leader(&first, zone, &[2, 3]).await;
+    for (id, address) in [(2, &learner.address), (3, &voter.address)] {
+        assert!(first.registry.learn_peer_address(zone, id, address));
+    }
+    node.set_forward_ctx(
+        pool(node_tls(&ca, &key, 1)),
+        routes(1, &[(2, 2, &learner.address), (3, 3, &voter.address)]),
+        zone.into(),
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let members = node.membership().await.unwrap();
+            if members.is_caught_up_learner(2) && members.is_caught_up_learner(3) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both learners caught up before promoting the second voter");
+    node.propose_conf_change(raft::eraftpb::ConfChangeType::AddNode, 3, Vec::new())
+        .await
+        .unwrap();
+    assert!(node.membership().await.unwrap().is_voter(3));
+    tokio::time::timeout(Duration::from_secs(5), node.read_linearizable(|_| ()))
+        .await
+        .expect("the two voters confirmed a read before shutdown")
+        .unwrap();
+    drop(other);
+    voter.stop().await;
+    assert!(node.prepare_replica_control_members().await.is_err());
+    no_activation(&replica).await;
+    drop((node, replica));
+    let directory = learner.stop().await;
+    first.stop().await;
+    let storage =
+        nexus_raft::raft::RaftStorage::open(directory.path().join(zone).join("raft")).unwrap();
+    assert!(
+        !storage.replica_control_reader_required().unwrap(),
+        "preparation without a voting majority changed the learner's durable reader"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_configured_learners_prepare_but_unconfigured_routes_do_not() {
     let (ca, key) = generate_zone_ca("root").unwrap();
     let first = RunningNode::start(1, node_tls(&ca, &key, 1)).await;

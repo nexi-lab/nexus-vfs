@@ -7,6 +7,7 @@ on:
       - "rust/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/config.toml"
       - "proto/**"
       # The compiler decides the binary size these budgets assert. Omitting it
       # meant a pin bump ran NO size check at all — verified on PR #390, where
@@ -16,24 +17,33 @@ on:
       - ".github/workflows/cluster-binary.yml"
       - ".github/workflows/cluster-binary-build.yml"
       - ".github/workflows/release.yml"
+      - ".github/actions/package-cluster/**"
+      - ".github/actions/setup-protoc/**"
+      - "scripts/cluster/**"
       - "scripts/e2e/cluster_binary_enrollment.py"
+      - "scripts/e2e/cluster_node_record.py"
       - "scripts/e2e/operator_agent_enrollment.py"
       - "scripts/e2e/windows_enrollment_accounts.*"
-      - "scripts/ci/build_release_with_map.py"
+      - "scripts/ci/build_cluster_release.py"
   pull_request:
     paths:
       - "rust/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/config.toml"
       - "proto/**"
       - "rust-toolchain.toml"
       - ".github/workflows/cluster-binary.yml"
       - ".github/workflows/cluster-binary-build.yml"
       - ".github/workflows/release.yml"
+      - ".github/actions/package-cluster/**"
+      - ".github/actions/setup-protoc/**"
+      - "scripts/cluster/**"
       - "scripts/e2e/cluster_binary_enrollment.py"
+      - "scripts/e2e/cluster_node_record.py"
       - "scripts/e2e/operator_agent_enrollment.py"
       - "scripts/e2e/windows_enrollment_accounts.*"
-      - "scripts/ci/build_release_with_map.py"
+      - "scripts/ci/build_cluster_release.py"
 
 jobs:
   build:

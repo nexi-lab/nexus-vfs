@@ -6,6 +6,8 @@ mod common;
 mod enrollment;
 #[path = "node_rpc_boundaries/listener_start.rs"]
 mod listener_start;
+#[path = "node_rpc_boundaries/lock_occupancy.rs"]
+mod lock_occupancy;
 #[path = "node_rpc_boundaries/member_preparation.rs"]
 mod member_preparation;
 #[path = "node_rpc_boundaries/mount_transfer.rs"]
@@ -14,6 +16,8 @@ mod mount_transfer;
 mod reader_capability;
 #[path = "node_rpc_boundaries/reader_preparation.rs"]
 mod reader_preparation;
+#[path = "node_rpc_boundaries/registered_agents.rs"]
+mod registered_agents;
 #[path = "node_rpc_boundaries/replica_join.rs"]
 mod replica_join;
 #[path = "node_rpc_boundaries/replica_transport.rs"]

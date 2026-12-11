@@ -79,6 +79,7 @@ mod proposal_receipt;
 #[cfg(test)]
 mod proposal_receipt_tests;
 mod recovery;
+mod snapshot_install;
 use proposal_receipt::{ProposalReceipts, Reply as ProposalReply};
 mod read_index;
 #[cfg(test)]
@@ -134,6 +135,15 @@ pub const RETAINED_LOG_THRESHOLDS: u64 = 8;
 
 /// Budget for a replica to establish the observation required by a metadata read.
 pub(crate) const REPLICA_READ_BUDGET: Duration = Duration::from_secs(2);
+
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) async fn bounded_replica_read<T>(
+    read: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(REPLICA_READ_BUDGET, read)
+        .await
+        .map_err(|_| RaftError::ReadBarrierTimeout)?
+}
 
 /// Convert a bounded channel `TrySendError` to a `RaftError`.
 fn channel_try_send_err<T>(e: mpsc::error::TrySendError<T>) -> RaftError {
@@ -369,8 +379,12 @@ impl Membership {
 /// on `RawNode` sequentially. Request-response variants include a `oneshot`
 /// sender for the caller to await the result.
 pub enum RaftMsg {
+    PeerUnreachable(u64),
+    SnapshotStatus(u64, raft::SnapshotStatus),
     /// Feed an inbound Raft message (from a peer) into raft-rs.
-    Step { msg: Message },
+    Step {
+        msg: Message,
+    },
     /// A network exchange acknowledges the driver's serialized admission.
     StepTransport {
         msg: Message,
@@ -381,6 +395,11 @@ pub enum RaftMsg {
     Propose {
         data: Vec<u8>,
         file_operation: bool,
+        tx: oneshot::Sender<Result<CommandResult>>,
+    },
+    /// The driver supplies the decision time for a lease grant or renewal.
+    ProposeAdvisory {
+        command: Command,
         tx: oneshot::Sender<Result<CommandResult>>,
     },
     /// Submit through a native storage authority; the actor checks its domain.
@@ -406,7 +425,9 @@ pub enum RaftMsg {
         tx: oneshot::Sender<Result<CommandResult>>,
     },
     /// Durably prepare this driver's local reader before member qualification.
-    PrepareReplicaControlReader { tx: oneshot::Sender<Result<()>> },
+    PrepareReplicaControlReader {
+        tx: oneshot::Sender<Result<()>>,
+    },
     PrepareMemberReader {
         reader: MemberReader,
         local_only: bool,
@@ -420,15 +441,21 @@ pub enum RaftMsg {
         tx: oneshot::Sender<Result<ConfState>>,
     },
     /// Campaign to become leader.
-    Campaign { tx: oneshot::Sender<Result<()>> },
+    Campaign {
+        tx: oneshot::Sender<Result<()>>,
+    },
     /// Linearizable read request (ReadIndex).
     ///
     /// Wait for a quorum round issued after admission and for the local
     /// state machine to apply through its confirmed index.
-    ReadIndex { tx: oneshot::Sender<Result<()>> },
+    ReadIndex {
+        tx: oneshot::Sender<Result<()>>,
+    },
     /// ReadIndex without the apply wait: resolve `tx` with the leader's
     /// commit index once raft-rs confirms it.
-    LeaderCommit { tx: oneshot::Sender<Result<u64>> },
+    LeaderCommit {
+        tx: oneshot::Sender<Result<u64>>,
+    },
     /// Resolve `tx` once the local state machine has applied through
     /// `index`. The second half of ReadIndex, offered on its own to callers
     /// that already know the index they need: a write forwarded to the
@@ -442,7 +469,9 @@ pub enum RaftMsg {
     /// `ProgressTracker`.  A cheap point read used by the JoinZone handler
     /// to classify an incoming join and decide promotion statelessly,
     /// without holding the RPC open to wait for catch-up.
-    Membership { tx: oneshot::Sender<Membership> },
+    Membership {
+        tx: oneshot::Sender<Membership>,
+    },
     /// Capture applied membership and its address records in one actor turn.
     #[cfg(all(feature = "grpc", has_protos))]
     MemberAddressView {
@@ -479,8 +508,7 @@ struct ForwardContext {
     /// Cached API-level client for leader forwarding.
     /// Lazily connected on first use, evicted and reconnected on error.
     /// `Arc<tokio::sync::Mutex<..>>` so `ForwardContext` stays Clone + Send.
-    cached_api_client:
-        std::sync::Arc<tokio::sync::Mutex<Option<(String, crate::transport::RaftApiClient)>>>,
+    cached_api_client: std::sync::Arc<tokio::sync::Mutex<Option<crate::transport::ForwardClient>>>,
 }
 
 pub struct ZoneConsensus<S: StateMachine + 'static> {
@@ -526,13 +554,8 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     /// applied through it ([`Self::own_writes_visible`]). Memory only: the
     /// write itself is durable in the log.
     own_write_floor: Arc<AtomicU64>,
-    /// Shared clone of the state machine's ``last_applied`` atomic — not
-    /// a second cache, the state machine IS the SSOT for applied index.
-    /// ``commit_index`` reflects ``raft_log.committed`` which raft-rs
-    /// can advance via ``step()`` BEFORE the next ``advance()`` has
-    /// applied the entries, so callers that need "state is visible"
-    /// (sys_stat/list/follower-catchup gates) must consult
-    /// ``applied_index``, not ``commit_index``.
+    /// Released by the state machine or its driver after application.
+    /// Commit can advance before these state changes are visible.
     applied_index_atom: Arc<AtomicU64>,
     /// EC replication WAL (None for witness nodes that don't store data).
     replication_log: Option<Arc<ReplicationLog>>,
@@ -652,6 +675,7 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     /// All access must go through the channel ([`RaftMsg`]). Exposing this
     /// field will cause `"not leader but has new msg after advance"` panics.
     raw_node: RawNode<RaftStorage>,
+    installing_snapshot: Option<snapshot_install::InstallingSnapshot>,
     /// Process-local identity and configuration generation for probe results.
     incarnation: Arc<()>,
     membership_epoch: Option<u64>,
@@ -678,10 +702,9 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     /// [`RaftMsg::AwaitApplied`]. Released after every apply and every
     /// snapshot install.
     applied_waiters: Vec<(u64, oneshot::Sender<Result<()>>)>,
-    /// The state machine's own `last_applied` atomic (shared with the
-    /// handle), so a waiter is checked at admission without the async
-    /// state-machine lock.
+    /// Local application progress shared with the handle and applied waiters.
     applied_index_atom: Arc<AtomicU64>,
+    driver_publishes_applied: bool,
     /// Node, driver incarnation and monotonic request sequence.
     read_request_ids: ReadRequestIds,
     /// Proposal ID counter (shared with handle for ID generation).
@@ -818,15 +841,12 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         // a tokio runtime, e.g. the mount-apply callback that
         // constructs ``DistributedLocks::new``).
         let advisory_handle = state_machine.advisory_handle();
-        // The state machine is the SSOT for applied index — borrow its
-        // atomic so sync readers can observe it without acquiring the
-        // async RwLock the SM lives behind. Grabbed before the SM moves
-        // into the Arc<RwLock<..>> wrapper. State machines without an
-        // atomic (witness, test harnesses) fall back to an empty Arc
-        // that stays at 0 — those callers don't gate on applied_index.
-        let applied_index_atom = state_machine
-            .last_applied_shared()
-            .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+        // Full state machines publish directly. For other implementations the
+        // driver publishes their recovered position and each completed apply batch.
+        let shared_progress = state_machine.last_applied_shared();
+        let driver_publishes_applied = shared_progress.is_none();
+        let applied_index_atom = shared_progress
+            .unwrap_or_else(|| Arc::new(AtomicU64::new(state_machine.last_applied_index())));
 
         // Shared state.  The cached atoms exist so sync callers (boot
         // `bootstrap_or_join_zone`, doctor, stats) can read raft state
@@ -909,6 +929,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         let replica_control_reader_prepared = raw_node.store().replica_control_reader_required()?;
         let read_request_ids = ReadRequestIds::new(config.id);
         let driver = ZoneConsensusDriver {
+            installing_snapshot: None,
             raw_node,
             incarnation: Arc::new(()),
             membership_epoch: Some(0),
@@ -926,6 +947,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             pending_reads_by_ctx: BTreeMap::new(),
             applied_waiters: Vec::new(),
             applied_index_atom,
+            driver_publishes_applied,
             read_request_ids,
             proposal_id,
             last_tick: Instant::now(),
@@ -1146,13 +1168,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// Get the highest raft log index that has actually been applied to
     /// the state machine (atomic read, no channel).
     ///
-    /// Reads directly from the state machine's own ``last_applied``
-    /// atomic — state machine is SSOT, no shadow cache. Strictly
-    /// ``<= commit_index()`` and the correct "state is visible" signal:
-    /// a reader that sees ``applied_index >= N`` is guaranteed to also
-    /// see every state-machine effect of log entries with ``index <= N``
-    /// (the write path uses ``Release`` ordering on the store, paired
-    /// with ``Acquire`` here).
+    /// An acquire load observes the state-machine effects through this index.
+    /// Machines with a shared progress counter publish directly during apply.
+    /// The driver publishes other machines' progress after each successful batch.
     pub fn applied_index(&self) -> u64 {
         self.applied_index_atom.load(Ordering::Acquire)
     }
@@ -1398,9 +1416,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
 
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn confirmed_read<R>(&self, read: impl FnOnce(&S) -> Result<R>) -> Result<R> {
-        tokio::time::timeout(REPLICA_READ_BUDGET, self.read_linearizable(read))
-            .await
-            .map_err(|_| RaftError::ReadBarrierTimeout)??
+        bounded_replica_read(self.read_linearizable(read)).await?
     }
 
     /// The leader's commit index, confirmed through ReadIndex — the first
@@ -1451,15 +1467,21 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             });
         }
 
-        let data = bincode::serialize(command)?;
         let (tx, rx) = oneshot::channel();
-
-        self.msg_tx
-            .try_send(RaftMsg::Propose {
-                data,
+        let message = if command.is_lock_command() {
+            RaftMsg::ProposeAdvisory {
+                command: command.clone(),
+                tx,
+            }
+        } else {
+            RaftMsg::Propose {
+                data: bincode::serialize(command)?,
                 file_operation: matches!(command, Command::FileVersion(_)),
                 tx,
-            })
+            }
+        };
+        self.msg_tx
+            .try_send(message)
             .map_err(channel_try_send_err)?;
 
         Ok(rx)
@@ -1655,11 +1677,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     ///
     /// Latency: ~5-10μs (serialize + channel send).
     pub async fn propose_ec(&self, command: Command) -> Result<()> {
-        if matches!(command, Command::FileVersion(_)) {
-            return Err(RaftError::UnsupportedOperation(
-                "file operations require strong submission",
-            ));
-        }
+        command.validate_ec_submission()?;
         let _rx = self.submit_to_channel(&command)?; // drop receiver
         Ok(())
     }
@@ -1785,17 +1803,19 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             // Refused here rather than by the leader: a forward the bound
             // cannot carry would fail in transit, reading as an unknown outcome.
             super::message_bound::admit_entry(8 + bincode::serialized_size(&command)? as usize)?;
-            let election_deadline =
-                deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
+            let election_deadline = deadline
+                .min(tokio::time::Instant::now() + super::proposal::LEADER_DISCOVERY_TIMEOUT);
             while self.leader_id().is_none() {
                 if tokio::time::Instant::now() >= election_deadline {
                     return Err(RaftError::NotLeader { leader_hint: None });
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let committed = super::proposal::retry_leader_refusals(deadline, || {
-                self.forward_to_leader_once(ctx, &command, deadline)
-            })
+            let committed = super::proposal::retry_leader_refusals(
+                deadline,
+                || self.leader_id(),
+                |leader| self.forward_to_leader_once(ctx, leader, &command, deadline),
+            )
             .await?;
             return self.applied_here(committed, deadline).await;
         }
@@ -1810,12 +1830,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     async fn forward_to_leader_once(
         &self,
         ctx: &ForwardContext,
+        leader: Option<u64>,
         command: &Command,
         deadline: tokio::time::Instant,
     ) -> Result<super::proposal::Committed> {
-        let leader_id = self
-            .leader_id()
-            .ok_or(RaftError::NotLeader { leader_hint: None })?;
+        let leader_id = leader.ok_or(RaftError::NotLeader { leader_hint: None })?;
 
         // A current local leader can answer directly. A refusal returns to the
         // forwarding loop so it can sample the current leader on its next attempt.
@@ -1916,6 +1935,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     ///
     /// Latency: ~5-50μs (redb write, no network).
     pub async fn propose_ec_local(&self, command: Command) -> Result<u64> {
+        command.validate_ec_submission()?;
         // Reject BEFORE appending to the EC WAL. A successful-looking local
         // no-op would otherwise be returned as a replicated write token.
         if self
@@ -2169,8 +2189,14 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             }
         }
         if msg.get_msg_type() == raft::eraftpb::MessageType::MsgSnapshot || msg.has_snapshot() {
+            let snapshot = msg.get_snapshot();
+            self.config.membership_policy.validate_file_storage(
+                self.config.is_witness,
+                readers.files,
+                super::state_machine::file_snapshot_image(&snapshot.data),
+            )?;
             self.state_machine.read().await.validate_raft_snapshot(
-                msg.get_snapshot(),
+                snapshot,
                 self.config.membership_policy,
                 readers,
             )?;
@@ -2285,7 +2311,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// decides to sleep, so a zone that still owes an append / apply / send
     /// never parks on it.
     pub fn has_ready(&self) -> bool {
-        self.raw_node.has_ready()
+        self.installing_snapshot.is_some() || self.raw_node.has_ready()
     }
 
     /// Whether ticking this zone right now is **provably unobservable**, so the
@@ -2349,7 +2375,15 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// Idempotent and cheap (raft-rs no-ops when the peer is
     /// already in a non-Replicate state).
     pub fn report_unreachable(&mut self, peer_id: u64) {
-        self.raw_node.report_unreachable(peer_id);
+        self.transport_report(RaftMsg::PeerUnreachable(peer_id));
+    }
+
+    fn transport_report(&mut self, report: RaftMsg) {
+        if let Some(install) = self.installing_snapshot.as_mut() {
+            install.transport_reports.push(report);
+        } else {
+            self.handle_msg(report);
+        }
     }
 
     /// Record one send to `peer_id` for replication status: `failure` is its
@@ -2380,7 +2414,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// Without it, a single snapshot send failure freezes
     /// replication to that peer permanently.
     pub fn report_snapshot(&mut self, peer_id: u64, status: raft::SnapshotStatus) {
-        self.raw_node.report_snapshot(peer_id, status);
+        self.transport_report(RaftMsg::SnapshotStatus(peer_id, status));
     }
 
     /// Whether raft-rs still awaits the outcome of the snapshot at `index`
@@ -2407,6 +2441,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// Each message is executed **sequentially** on `raw_node`, which is the
     /// entire point of this architecture — no concurrent access.
     pub fn process_messages(&mut self) {
+        if self.installing_snapshot.is_some() {
+            return;
+        }
         while let Ok(msg) = self.msg_rx.try_recv() {
             self.handle_msg(msg);
         }
@@ -2427,6 +2464,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// a `select!` that picks another branch can never drop a received message
     /// on the floor.
     pub async fn recv_and_handle(&mut self) -> bool {
+        if self.installing_snapshot.is_some() {
+            return true; // The outstanding Ready needs to be advanced first.
+        }
         match self.msg_rx.recv().await {
             Some(msg) => {
                 self.handle_msg(msg);
@@ -2443,6 +2483,8 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// so the two entry points can never drift in what a message means.
     fn handle_msg(&mut self, msg: RaftMsg) {
         match msg {
+            RaftMsg::PeerUnreachable(peer) => self.raw_node.report_unreachable(peer),
+            RaftMsg::SnapshotStatus(peer, status) => self.raw_node.report_snapshot(peer, status),
             RaftMsg::Step { msg } => {
                 if let Err(error) = self.step_message(msg, RaftMessageProtocol::Legacy) {
                     tracing::warn!(%error, "raft step refused");
@@ -2464,23 +2506,28 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     self.propose_data(data, tx);
                 }
             }
+            RaftMsg::ProposeAdvisory { mut command, tx } => {
+                if let Command::AcquireLock { now_secs, .. }
+                | Command::ExtendLock { now_secs, .. } = &mut command
+                {
+                    *now_secs = super::state_machine::FullStateMachine::now();
+                }
+                self.propose_command(&command, tx);
+            }
             RaftMsg::ProposeStorage { submission, tx } => {
                 if let Err(error) = self.validate_storage_submission(&submission) {
                     let _ = tx.send(Err(error.before_storage_submission()));
                     return;
                 }
-                match bincode::serialize(&submission.command) {
-                    Ok(data) if submission.command.selects_member_reader() => {
-                        let before = self.raw_node.raft.raft_log.last_index();
-                        self.propose_data(data, tx);
-                        let index = self.raw_node.raft.raft_log.last_index();
-                        if index > before {
-                            self.pending_reader_selection = Some((self.raw_node.raft.term, index));
-                        }
-                    }
-                    Ok(data) => self.propose_data(data, tx),
-                    Err(error) => {
-                        let _ = tx.send(Err(RaftError::ProposalRejected(error.to_string())));
+                let original_index = submission
+                    .command
+                    .selects_member_reader()
+                    .then(|| self.raw_node.raft.raft_log.last_index());
+                self.propose_command(&submission.command, tx);
+                if let Some(before) = original_index {
+                    let index = self.raw_node.raft.raft_log.last_index();
+                    if index > before {
+                        self.pending_reader_selection = Some((self.raw_node.raft.term, index));
                     }
                 }
             }
@@ -2599,6 +2646,15 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             self.leader_contact.touch();
         }
         Ok(())
+    }
+
+    fn propose_command(&mut self, command: &Command, tx: oneshot::Sender<Result<CommandResult>>) {
+        match bincode::serialize(command) {
+            Ok(data) => self.propose_data(data, tx),
+            Err(error) => {
+                let _ = tx.send(Err(RaftError::ProposalRejected(error.to_string())));
+            }
+        }
     }
 
     fn propose_data(&mut self, data: Vec<u8>, tx: oneshot::Sender<Result<CommandResult>>) {
@@ -2725,29 +2781,29 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     async fn advance_ready(&mut self) -> Result<Vec<Message>> {
         let mut messages = vec![];
 
-        // Tick if needed
-        if self.last_tick.elapsed() >= self.config.tick_interval {
-            self.raw_node.tick();
-            if self.last_waiter_cleanup.elapsed() >= Duration::from_secs(PROPOSAL_TIMEOUT_SECS) {
-                self.receipts.discard_closed();
-                self.discard_closed_reads();
-                self.applied_waiters.retain(|(_, reply)| !reply.is_closed());
-                self.last_waiter_cleanup = Instant::now();
+        if self.installing_snapshot.is_none() {
+            // A new Ready starts with the current tick and any pending reads.
+            if self.last_tick.elapsed() >= self.config.tick_interval {
+                self.raw_node.tick();
+                if self.last_waiter_cleanup.elapsed() >= Duration::from_secs(PROPOSAL_TIMEOUT_SECS)
+                {
+                    self.receipts.discard_closed();
+                    self.discard_closed_reads();
+                    self.applied_waiters.retain(|(_, reply)| !reply.is_closed());
+                    self.last_waiter_cleanup = Instant::now();
+                }
+                self.last_tick = Instant::now();
             }
-            self.last_tick = Instant::now();
+
+            self.submit_ready_reads(self.last_tick);
+            self.submit_commit_probe();
+            if !self.raw_node.has_ready() {
+                self.update_cached_status();
+                self.observe_replication();
+                return Ok(messages);
+            }
         }
-
-        self.submit_ready_reads(self.last_tick);
-        self.submit_commit_probe();
-
-        // Process ready state
-        if !self.raw_node.has_ready() {
-            self.update_cached_status();
-            self.observe_replication();
-            return Ok(messages);
-        }
-
-        let mut ready = self.raw_node.ready();
+        let (mut ready, transport_reports) = self.take_installed_ready().await?;
 
         // Handle messages to send
         if !ready.messages().is_empty() {
@@ -2779,50 +2835,6 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if !ready.snapshot().is_empty() {
             self.membership_epoch = self.membership_epoch.and_then(|epoch| epoch.checked_add(1));
             let snapshot = ready.snapshot();
-            // A snapshot puts a ConfState in force on this node exactly as applying a
-            // ConfChange entry does, so it reports membership in the SAME shape —
-            // `voter_count` beside `voters`. A joiner receives its own promotion by
-            // whichever path the leader picks (an entry if the log still holds it, a
-            // snapshot once compaction has dropped it), and that choice is a race:
-            // without this field, an observer waiting for "membership is 2 voters"
-            // passes or hangs depending on how loaded the machine is.
-            tracing::info!(
-                index = snapshot.get_metadata().index,
-                term = snapshot.get_metadata().term,
-                voters = ?snapshot.get_metadata().get_conf_state().voters,
-                voter_count = snapshot.get_metadata().get_conf_state().voters.len(),
-                "Applying snapshot from leader"
-            );
-            self.raw_node
-                .mut_store()
-                .apply_snapshot(snapshot)
-                .map_err(|e| RaftError::Storage(e.to_string()))?;
-            // Restore state machine from snapshot data (raft contract:
-            // application must restore its state from the snapshot).
-            if !snapshot.data.is_empty() {
-                let mut sm = self.state_machine.write().await;
-                sm.restore_snapshot_for_reader(
-                    &snapshot.data,
-                    self.config.membership_policy,
-                    super::StorageReaders::for_member(
-                        self.replica_control_reader_prepared,
-                        self.member_reader_mask.load(Ordering::Acquire),
-                    ),
-                )
-                .map_err(|e| RaftError::Storage(format!("restore snapshot: {e}")))?;
-                self.replica_control_active = sm.replica_control_activation()?.is_some();
-                self.required_member_readers.store(
-                    self.raw_node.store().membership_reader_baseline()?
-                        | sm.required_member_readers()?,
-                    Ordering::Release,
-                );
-                self.mount_target_active = sm.mount_target_initialized()?;
-                self.file_format_active
-                    .store(sm.file_format_enabled()?, Ordering::Release);
-            }
-            // Reset the cheap compaction gate: the log now starts at the
-            // snapshot index, so a freshly-installed follower does not re-open
-            // the gate every ready.
             self.last_index_at_snapshot = snapshot.get_metadata().index;
             self.receipts
                 .installed_snapshot(self.last_index_at_snapshot);
@@ -2831,7 +2843,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 self.routes_stale = true;
             }
             // The install moved the applied index as far as an apply would.
-            self.release_applied_waiters().await;
+            self.release_applied_waiters();
         }
 
         // 2. Persist entries and hard state
@@ -2856,7 +2868,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if !committed.is_empty() {
             tracing::debug!(count = committed.len(), "raft.apply");
             self.apply_entries(committed).await?;
-            self.release_applied_waiters().await;
+            self.release_applied_waiters();
         }
 
         // Advance the ready — NO TOCTOU: we never dropped ownership
@@ -2877,10 +2889,13 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if !light_rd.committed_entries().is_empty() {
             let committed = light_rd.take_committed_entries();
             self.apply_entries(committed).await?;
-            self.release_applied_waiters().await;
+            self.release_applied_waiters();
         }
 
         self.raw_node.advance_apply();
+        for report in transport_reports {
+            self.handle_msg(report);
+        }
 
         // Successful persistence and apply can commit the leader's first
         // entry. Submit reads before the transport loop decides to park.
@@ -3112,7 +3127,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     let result = sm.apply(entry.index, &command)?;
                     if matches!(
                         command,
-                        Command::MountReference(super::mount_references::Operation::Found { .. })
+                        Command::MountReference(
+                            super::mount_references::Operation::Found { .. }
+                                | super::mount_references::Operation::EnrollOriginal { .. }
+                        )
                     ) {
                         self.mount_target_active = sm.mount_target_initialized()?;
                     }
@@ -3180,17 +3198,24 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             }
         }
 
+        self.publish_applied_progress(|| sm.last_applied_index());
         Ok(())
+    }
+
+    fn publish_applied_progress(&self, applied: impl FnOnce() -> u64) {
+        if self.driver_publishes_applied {
+            self.applied_index_atom.store(applied(), Ordering::Release);
+        }
     }
 
     /// Release every waiter whose index the state machine's
     /// `last_applied` now covers. Called after every successful
     /// `apply_entries` pass and snapshot install.
-    async fn release_applied_waiters(&mut self) {
+    fn release_applied_waiters(&mut self) {
         if self.applied_waiters.is_empty() {
             return;
         }
-        let applied = self.state_machine.read().await.last_applied_index();
+        let applied = self.applied_index_atom.load(Ordering::Acquire);
         let mut i = 0;
         while i < self.applied_waiters.len() {
             if self.applied_waiters[i].0 <= applied {
@@ -3203,12 +3228,6 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     }
 
     /// Update the atomic cached status values from the current raw_node state.
-    ///
-    /// ``applied_index`` intentionally does NOT live here — the state
-    /// machine publishes its own ``last_applied`` atomic via
-    /// ``FullStateMachine::last_applied`` (Release-stored inside
-    /// ``apply``), and ``ZoneConsensus::applied_index_atom`` borrows
-    /// that Arc. Keeping the SSOT on the state machine avoids shadowing.
     fn update_cached_status(&self) {
         refresh_cached_status_from_raw_node(
             &self.raw_node,

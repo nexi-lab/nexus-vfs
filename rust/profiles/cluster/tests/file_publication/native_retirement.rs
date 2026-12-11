@@ -288,6 +288,15 @@ fn a_logical_mount_follows_a_recreated_zone_while_its_open_view_keeps_the_origin
 
 #[test]
 fn a_cross_zone_disk_attachment_preserves_the_selected_file_publisher() {
+    check_disk_attachment_to_published_volume("/desk");
+}
+
+#[test]
+fn a_same_zone_disk_attachment_preserves_the_selected_file_publisher() {
+    check_disk_attachment_to_published_volume("/all/books");
+}
+
+fn check_disk_attachment_to_published_volume(attachment: &str) {
     let data = tempfile::tempdir().unwrap();
     let disk = tempfile::tempdir().unwrap();
     let addr = "127.0.0.1:0";
@@ -305,20 +314,31 @@ fn a_cross_zone_disk_attachment_preserves_the_selected_file_publisher() {
     let backend = Arc::new(PathLocalBackend::new(disk.path(), true).unwrap());
     let ctx = OperationContext::new("owner", "root", true, None, true);
     std::fs::write(disk.path().join("unpublished"), b"disk only").unwrap();
-    host.attach_backend("/desk", &ctx, "library", "path-local", backend)
+    host.attach_backend(attachment, &ctx, "library", "path-local", backend)
         .unwrap();
 
+    let written = host.write("/desk/unpublished", &ctx, b"zone version", 0);
+    assert_eq!(
+        std::fs::read(disk.path().join("unpublished")).unwrap(),
+        b"disk only"
+    );
+    assert!(written.unwrap().hit);
+    assert_eq!(
+        host.read("/all/books/unpublished", &ctx, 0, 0)
+            .unwrap()
+            .data
+            .as_deref(),
+        Some(b"zone version".as_slice())
+    );
+    std::fs::write(disk.path().join("private"), b"unpublished").unwrap();
     assert!(!host
         .readdir_paged("/desk", "root", true, 0, None)
         .items
         .iter()
-        .any(|(path, _)| path.ends_with("/unpublished")));
+        .any(|(path, _)| path.ends_with("/private")));
+    assert!(host.try_stat("/desk/private", "root").unwrap().is_none());
     assert!(host
-        .try_stat("/desk/unpublished", "root")
-        .unwrap()
-        .is_none());
-    assert!(host
-        .read_local_zone_content("library", "/books/unpublished")
+        .read_local_zone_content("library", "/books/private")
         .is_err());
     assert!(
         host.write("/desk/published", &ctx, b"published in Raft", 0)

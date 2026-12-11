@@ -805,6 +805,9 @@ enum Cmd {
         /// Verify the stopped zone's recorded regular files against trusted backup evidence.
         #[arg(long, value_name = "MANIFEST", requires = "zone", conflicts_with_all = ["live", "mounts", "file_records"])]
         verify_file_backup: Option<PathBuf>,
+        /// Check original mount paths against independently recorded parent and target backups.
+        #[arg(long, value_name = "MANIFEST", requires = "zone", conflicts_with_all = ["live", "mounts", "file_records", "verify_file_backup"])]
+        verify_mount_backup: Option<PathBuf>,
         /// With `--live`: how long a peer may hold Snapshot/Probe, or an
         /// index stand still behind the commit index, before it alarms.
         #[arg(long, default_value_t = nexus_raft::raft::REPLICATION_STALL.as_secs(), requires = "live")]
@@ -850,32 +853,13 @@ enum Cmd {
         peer_addr: String,
         /// Zone id to join on the remote side.
         remote_zone_id: String,
-        /// Local path to mount the remote zone at.
+        /// Local mount point for the whole remote zone.
         local_path: String,
         /// Parent zone for the mount entry; defaults to root.
         #[arg(long, default_value = "root")]
         parent_zone: String,
-        /// Membership role on the shared zone — ``voter`` (default,
-        /// symmetric-peer pattern: joiner counts toward quorum, equal
-        /// write authority as the founder) or ``learner``
-        /// (owner-pattern: joiner gets full replication but doesn't
-        /// affect the owner's ability to commit; wipe-rejoin-safe).
-        ///
-        /// ``voter`` is the default because the canonical federation
-        /// workflows we ship for (cc-tasks-share Mac↔Win, corp-zone
-        /// partition smoke) are symmetric — both sides write and need
-        /// to keep writing during partition.  It also aligns the CLI
-        /// with the wire-level protocol default: `JoinZoneRequest`'s
-        /// `bool as_learner` field defaults to `false` (voter) under
-        /// proto3, so operators driving JoinZone via grpcurl already
-        /// got voter by omission.
-        ///
-        /// ``learner`` is the right pick for owner-pattern workloads
-        /// (single owner, dispensable followers): the guarantees from
-        /// nexus-vfs PR #57 mean losing or replacing a learner has
-        /// zero impact on the owner's ability to commit, so SSD swap
-        /// / OS reinstall / device migration cannot strand the zone
-        /// in `not leader` deadlock.  Pass `--as learner` to opt in.
+        /// Voting role in the remote zone. Authorized writes through either role
+        /// can reach the leader. Committing a Raft write requires a voting majority.
         // Field name is `as_role` because `as` is a Rust keyword.
         // `long = "as"` overrides clap's default snake-to-kebab
         // derivation (which would give `--as-role`) so the
@@ -1028,14 +1012,11 @@ enum Cmd {
 }
 
 /// Membership role a new node takes when joining an existing zone.
-///
-/// See the doc comment on ``Cmd::Join::as_role`` for the operator
-/// decision matrix.
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum JoinRole {
-    /// Joiner does not count toward quorum.  Wipe-rejoin-safe.
+    /// Replicate the zone without casting a vote.
     Learner,
-    /// Joiner counts toward quorum.  Symmetric peer authority.
+    /// Participate in elections and count toward the commit quorum.
     Voter,
 }
 
@@ -1333,6 +1314,11 @@ where
                 }
                 Some(Cmd::Auth { action }) => run_auth(args.common, action).await,
                 Some(Cmd::ForeignCa { action }) => run_foreign_ca(args.common, action).await,
+                Some(Cmd::Doctor {
+                    zone: Some(zone),
+                    verify_mount_backup: Some(manifest),
+                    ..
+                }) => doctor::verify_mount_backup(args.common.inspection_root()?, &zone, &manifest),
                 Some(Cmd::Doctor {
                     zone: Some(zone),
                     verify_file_backup: Some(manifest),
@@ -4083,14 +4069,11 @@ async fn run_share(
 /// is watching. Read through the accessor the RPC answers from
 /// ([`nexus_raft::raft::ZoneRaftRegistry::published_federation_mounts`]), so the log and
 /// the wire cannot disagree.
-///
-/// Empty is normal for a single-node daemon, so both branches are INFO — this reports a
-/// state, it does not complain about a configuration nobody asked to change.
 async fn report_published_federation_zones(zm: &Arc<ZoneManager>) {
     let published = match zm.registry().published_federation_mounts().await {
         Ok(mounts) => mounts,
         Err(error) => {
-            tracing::warn!(%error, "could not read local federation mounts");
+            tracing::warn!(%error, "Could not read the local federation mount inventory");
             return;
         }
     };
@@ -4440,30 +4423,6 @@ async fn run_join(
     // RPC to ``peer_addr``, then (c) returns once the leader's response
     // confirms the change + the snapshot has installed authoritative
     // ConfState locally.
-    //
-    // ``as_learner`` is now operator-configurable via ``--as
-    // learner|voter`` (default ``learner``):
-    //
-    //   * **learner** — owner-pattern subtree-mount flow.  The creator
-    //     of the shared zone (`share`) is the authoritative voter;
-    //     joiners enter as Learners so they receive full replication
-    //     but never participate in quorum.  Wipe-rejoin-safe — losing
-    //     or replacing a learner has zero impact on the owner's
-    //     ability to commit, so SSD swap / OS reinstall / device
-    //     migration cannot strand the zone in `not leader` deadlock
-    //     (this was the failure that motivated PR #57's Learner
-    //     default).  Default because the owner-pattern is the broader
-    //     use case.
-    //
-    //   * **voter** — symmetric-peer pattern (cc-tasks-share-style,
-    //     Mac↔Win mutually sharing CC task dirs).  Joiner counts
-    //     toward quorum.  Per-write EC routing on sys_setattr means
-    //     a voter joiner can still write metadata locally when the
-    //     founder is offline (Ec WAL + local apply, async replicate);
-    //     only SC writes (locks, CAS) require quorum.  The
-    //     wipe-rejoin risk re-emerges if a voter goes through
-    //     SSD swap without first transferring its voter slot away —
-    //     operator-aware tradeoff.
     //
     // ``BOUNDED_JOIN_ATTEMPTS`` (≈ 30 s) bounds the operator command —
     // long enough to absorb a leader election round on the remote, short
@@ -7957,12 +7916,6 @@ mod tests {
             other => panic!("expected Join, got {other:?}"),
         }
 
-        // Default (no --as flag) is Voter — symmetric peer is the
-        // canonical workload (Mac↔Win cc-tasks-share, corp-zone
-        // partition) and aligns the CLI default with the wire-level
-        // protocol default (`JoinZoneRequest.as_learner` defaults to
-        // `false` under proto3).  Operators wanting owner-pattern
-        // semantics opt in with `--as learner`.
         let parsed_default = Args::try_parse_from([
             "nexusd-cluster",
             "join",

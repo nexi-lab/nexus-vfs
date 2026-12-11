@@ -205,6 +205,7 @@ fn reservations_recover_in_order_and_show_only_settled_grants() {
             Status::TargetRefused(Decision::PublicationMismatch)
         );
         assert!(source.get_metadata("/index").unwrap().is_none());
+        let before_withdrawal = source.namespace_view().unwrap();
         let unlink = Intent::Unmount {
             path: "/shelf".into(),
         };
@@ -234,6 +235,19 @@ fn reservations_recover_in_order_and_show_only_settled_grants() {
             settle(source, release, Decision::Accepted).status,
             Status::Unmounted
         );
+        // Selecting the next hop uses the same applied view as the incoming grant.
+        let read_shelf = |view: &crate::raft::NamespaceView| {
+            view.routed_slot("root", "/shelf", "library", "/docs")
+        };
+        assert_eq!(
+            read_shelf(&before_withdrawal).unwrap().unwrap().generation,
+            first_gen
+        );
+        assert!(matches!(
+            read_shelf(&source.namespace_view().unwrap()),
+            Err(crate::raft::RaftError::InvalidState(_))
+        ));
+        drop(before_withdrawal);
         assert_eq!(
             apply(source, accept("new", mount("/shelf"))).status,
             Status::Pending
@@ -406,7 +420,7 @@ fn public_receipts_follow_the_original_generation_across_release_and_snapshot() 
     let store = RedbStore::open_temporary().unwrap();
     let mut sm = FullStateMachine::new(&store).unwrap();
     apply(&mut sm, Operation::Found(owner()));
-    let mut earlier = Snapshot::decode(&sm.snapshot().unwrap()).unwrap();
+    let mut earlier = Snapshot::<Vec<u8>>::decode(&sm.snapshot().unwrap()).unwrap();
     let first = mount("/books");
     let id = apply(&mut sm, accept("publish", first.clone()))
         .generation
@@ -538,10 +552,10 @@ fn declarations_require_a_reader_floor_and_reuse_the_reserved_generation() {
     assert_eq!(first.status, Status::Pending);
     let pending = sm.pending_mount_transfer(T, "library").unwrap().unwrap();
     assert_eq!(apply(&mut sm, op.clone()).generation, first.generation);
-    assert_eq!(
-        sm.declared_mount_status(P, &path, &selection).unwrap(),
-        Some(Status::Pending)
-    );
+    assert!(matches!(
+        sm.declared_slot("root", &path, &selection).unwrap(),
+        DeclaredSlot::Owned(P, Some(Status::Pending))
+    ));
     assert_eq!(sm.get_metadata(&path).unwrap(), None);
     let image = sm.snapshot().unwrap();
     let old = StorageReaders {
@@ -558,7 +572,7 @@ fn declarations_require_a_reader_floor_and_reuse_the_reserved_generation() {
         .is_err());
     sm.validate_snapshot_reader(&image, MembershipPolicy::Managed, new)
         .unwrap();
-    let mut missing = crate::raft::state_machine::Snapshot::decode(&before).unwrap();
+    let mut missing = crate::raft::state_machine::Snapshot::<Vec<u8>>::decode(&before).unwrap();
     missing.last_applied = sm.last_applied_index() + 1;
     assert!(sm
         .validate_snapshot_reader(&missing.encode().unwrap(), MembershipPolicy::Managed, new)
@@ -575,11 +589,51 @@ fn declarations_require_a_reader_floor_and_reuse_the_reserved_generation() {
         Status::Mounted
     );
     assert_eq!(apply(&mut sm, op).generation, first.generation);
-    assert_eq!(
-        sm.declared_mount_status(P, &path, &selection).unwrap(),
-        Some(Status::Mounted)
-    );
+    assert!(matches!(
+        sm.declared_slot("root", &path, &selection).unwrap(),
+        DeclaredSlot::Published(slot) if slot.parent == P && slot.generation == first.generation.unwrap() && slot.target == selection
+    ));
     assert_eq!(sm.pending_mount_transfer(T, "library").unwrap(), None);
+}
+
+#[test]
+fn a_reopened_parent_requires_the_selected_row_before_reporting_a_mount_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("parent");
+    let Intent::Mount { path, selection } = mount("/shelf") else {
+        unreachable!()
+    };
+    let attributed = {
+        let store = RedbStore::open(&db).unwrap();
+        let mut sm = FullStateMachine::new(&store).unwrap();
+        apply(&mut sm, Operation::Found(owner()));
+        apply(&mut sm, accept("original", mount(&path)));
+        let grant = sm.pending_mount_transfer(T, "library").unwrap().unwrap();
+        assert_eq!(
+            settle(&mut sm, grant, Decision::Accepted).status,
+            Status::Mounted
+        );
+        let mut row = sm.get_metadata(&path).unwrap().unwrap();
+        // A backup contains the same route with an additional protobuf field.
+        row.extend_from_slice(&[0x98, 0x06, 0x01]);
+        sm.metadata.set(path.as_bytes(), &row).unwrap();
+        row
+    };
+    let store = RedbStore::open(&db).unwrap();
+    let sm = FullStateMachine::new(&store).unwrap();
+    assert!(sm
+        .namespace_view()
+        .unwrap()
+        .routed_slot("root", &path, "library", "/docs")
+        .is_err());
+    assert!(sm.declared_slot("root", &path, &selection).is_err());
+    assert_eq!(sm.get_metadata(&path).unwrap().unwrap(), attributed);
+    assert!(sm.pending_mount_transfer(T, "library").unwrap().is_none());
+    let receipt = sm
+        .recorded_mount(P, "original", &mount(&path))
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.status, Status::Mounted);
 }
 
 #[test]
@@ -593,7 +647,7 @@ fn unenrolled_inventory_keeps_its_read_point_across_namespace_apply() {
     let observe =
         |sm: &FullStateMachine| match sm.declared_slot("root", "/alias", &select()).unwrap() {
             DeclaredSlot::Unenrolled(inventory) => inventory,
-            DeclaredSlot::Owned(..) => panic!("unexpected parent owner"),
+            _ => panic!("unexpected parent owner"),
         };
     let empty = observe(&sm);
     let result = sm
@@ -606,9 +660,9 @@ fn unenrolled_inventory_keeps_its_read_point_across_namespace_apply() {
         )
         .unwrap();
     assert!(matches!(result, CommandResult::Success));
-    assert_eq!(empty.first_mount_path(None).unwrap(), None);
+    assert_eq!(empty.first_mount_path().unwrap(), None);
     assert_eq!(
-        observe(&sm).first_mount_path(None).unwrap().as_deref(),
+        observe(&sm).first_mount_path().unwrap().as_deref(),
         Some("/team")
     );
 }
@@ -694,4 +748,107 @@ fn withdrawal_survives_snapshot_and_cannot_release_a_replacement() {
         replacement
     );
     assert!(sm.pending_mount_transfer(T, "library").unwrap().is_none());
+}
+
+#[test]
+fn original_parent_pending_and_settled_snapshots_preserve_the_exact_route() {
+    use crate::raft::state_machine::Snapshot;
+    use crate::raft::{MembershipPolicy, StorageReaders};
+    let db = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&db).unwrap();
+    let path = "/books";
+    let mut row = crate::zone_manager::encode_mount_metadata(path, "root", "library", "");
+    row.extend_from_slice(&[0x9a, 0x06, 0x01, b'x']);
+    let source = OriginalMount {
+        parent: owner(),
+        backup: [8; 32],
+        path: path.into(),
+        selection: Selection {
+            target: T,
+            zone: "library".into(),
+            subtree: "/".into(),
+            publication: None,
+        },
+        image: *blake3::hash(&row).as_bytes(),
+    };
+    let adopt = Operation::AdoptOriginal(source.clone());
+    sm.metadata.set(path.as_bytes(), b"changed").unwrap();
+    assert_eq!(apply(&mut sm, adopt.clone()).status, Status::Occupied);
+    assert!(sm.mount_parent_identity().unwrap().is_none());
+    sm.metadata.set(path.as_bytes(), &row).unwrap();
+    let pending = apply(&mut sm, adopt.clone());
+    assert_eq!(pending.status, Status::Pending);
+    let readers = StorageReaders {
+        parent_mounts: true,
+        mount_receipts: true,
+        original_mount_adoption: true,
+        ..Default::default()
+    };
+    let policy = MembershipPolicy::Managed;
+    let snapshot = sm.snapshot().unwrap();
+    let restored_db = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&restored_db).unwrap();
+    assert!(restored
+        .restore_snapshot_for_reader(
+            &snapshot,
+            policy,
+            StorageReaders {
+                original_mount_adoption: false,
+                ..readers
+            }
+        )
+        .is_err());
+    restored
+        .restore_snapshot_for_reader(&snapshot, policy, readers)
+        .unwrap();
+    for live in [&mut sm, &mut restored] {
+        assert_eq!(apply(live, adopt.clone()).generation, pending.generation);
+        let head = live.pending_mount_transfer(T, "library").unwrap().unwrap();
+        assert!(matches!(
+            head,
+            Target::Transfer {
+                change: Change {
+                    effect: Effect::Adopt,
+                    ..
+                },
+                ..
+            }
+        ));
+        let settled = apply(
+            live,
+            Operation::SettleObserved {
+                receipt: Receipt {
+                    operation: head,
+                    decision: Decision::Accepted,
+                },
+                links: 1,
+            },
+        );
+        assert_eq!(settled.status, Status::Mounted);
+        assert_eq!(live.get_metadata(path).unwrap().as_ref(), Some(&row));
+        assert_eq!(
+            live.original_mount_outcome(&source)
+                .unwrap()
+                .unwrap()
+                .generation,
+            pending.generation
+        );
+        let original = live.snapshot().unwrap();
+        for key in [
+            None,
+            Some(String::from_utf8(original_backup_key()).unwrap()),
+            Some(String::from_utf8(slot_key(path)).unwrap()),
+        ] {
+            let mut changed = Snapshot::<Vec<u8>>::decode(&original).unwrap();
+            if let Some(key) = key {
+                changed.control_state.remove(&key);
+            } else {
+                changed.metadata.get_mut(path).unwrap().pop();
+            }
+            assert!(live
+                .restore_snapshot_for_reader(&changed.encode().unwrap(), policy, readers)
+                .is_err());
+        }
+        assert_eq!(live.get_metadata(path).unwrap().as_ref(), Some(&row));
+    }
 }

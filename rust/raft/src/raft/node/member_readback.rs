@@ -5,7 +5,7 @@ use super::{
     StateMachine, ZoneConsensus, ZoneConsensusDriver,
 };
 
-/// One actor observation after the existing Raft read barrier.
+/// Roles and member addresses from the same applied configuration.
 pub struct MemberAddressView {
     pub(crate) membership: Membership,
     pub(crate) addresses: Vec<(u64, String)>,
@@ -14,6 +14,10 @@ pub struct MemberAddressView {
 impl<S: StateMachine + 'static> ZoneConsensus<S> {
     pub(crate) async fn read_member_addresses(&self) -> Result<MemberAddressView> {
         self.read_linearizable(|_| ()).await?;
+        self.applied_member_addresses().await
+    }
+
+    pub(crate) async fn applied_member_addresses(&self) -> Result<MemberAddressView> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx
             .try_send(RaftMsg::MemberAddressView { tx })

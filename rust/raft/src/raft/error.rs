@@ -170,6 +170,18 @@ impl RaftError {
         }
     }
 
+    /// Preserve storage admission failures across eager, lazy and join opens.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn zone_open(
+        error: crate::transport::TransportError,
+        context: impl std::fmt::Display,
+    ) -> Self {
+        match error {
+            crate::transport::TransportError::DataDirLocked(path) => Self::DataDirLocked(path),
+            other => Self::Raft(format!("{context}: {other}")),
+        }
+    }
+
     /// Whether a failed proposal may nonetheless have been committed.
     ///
     /// Raft gives a client three outcomes, not two, and the third is the one that

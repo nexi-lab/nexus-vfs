@@ -75,7 +75,7 @@ use prost::Message;
 mod cache;
 mod native;
 mod views;
-pub(crate) use views::resident_storage;
+pub(crate) use views::ResidentMountDeclarations;
 mod conditional;
 pub(crate) mod files;
 mod protected;
@@ -388,11 +388,7 @@ impl ZoneMetaStore {
     fn node(&self) -> Result<Arc<ZoneConsensus<FullStateMachine>>, MetaStoreError> {
         match &self.binding {
             ZoneBinding::Ready(node) => Ok(node.clone()),
-            ZoneBinding::Resident(zone) => {
-                zone.upgrade().map(|z| z.node.clone()).ok_or_else(|| {
-                    MetaStoreError::Unavailable("the mounted zone instance has retired".into())
-                })
-            }
+            ZoneBinding::Resident(zone) => Ok(views::MountedViews::acquire(zone)?.node.clone()),
             ZoneBinding::Deferred {
                 registry,
                 zone_id,
@@ -522,11 +518,11 @@ impl ZoneMetaStore {
 /// `/`" written four times is four chances to write something else. An empty
 /// value is what a record or a peer predating subtrees sends, and what every
 /// non-DT_MOUNT entry carries.
-pub(crate) fn subtree_or_whole_zone(raw: &str) -> String {
+pub(crate) fn subtree_or_whole_zone(raw: &str) -> &str {
     if raw.is_empty() {
-        VFS_ROOT.to_string()
+        VFS_ROOT
     } else {
-        raw.to_string()
+        raw
     }
 }
 

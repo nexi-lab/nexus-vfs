@@ -258,6 +258,22 @@ impl ZoneRuntimeBackend {
         };
         let mut facts = self.cluster_facts_caught_up(&req.zone_id);
         facts.has_store = facts.has_store && self.zm.hosts_zone(&req.zone_id);
+        // A joiner opens its stores before the leader admits it. Only a
+        // formed group can substantiate a terminal create receipt.
+        if !facts.has_store
+            || facts.commit_index == 0
+            || (facts.voter_count == 0 && facts.witness_count == 0)
+        {
+            return self.fail(
+                &header.operation_id,
+                ZoneRuntimeError::Unavailable(format!(
+                    "committed Raft membership for zone '{}' is not yet visible here",
+                    req.zone_id
+                )),
+                "create",
+                &req.zone_id,
+            );
+        }
         let mut receipt = base_receipt(&header.operation_id, &req.zone_id, "create", outcome);
         receipt.cluster = Some(facts);
         receipt.evidence = vec![
@@ -575,7 +591,7 @@ impl ZoneRuntimeBackend {
                     hash,
                     kind,
                     zone_id,
-                    crate::zone_op_journal::ClaimBinding::Ordinary,
+                    crate::zone_op_journal::OperationClaim::Ordinary,
                 )
                 .map_err(journal_error)?
             {
@@ -1074,6 +1090,31 @@ mod tests {
         );
         let bytes = serde_json::to_vec(rec).expect("record encode");
         store.put(operation_id, &bytes).expect("plant record");
+    }
+
+    #[test]
+    fn an_unadmitted_replica_cannot_complete_a_create_receipt() {
+        use kernel::kernel::vfs_proto::ZoneMutationHeader;
+
+        let (backend, journal, _dir) = make_backend();
+        let zone = "awaiting-admission";
+        let joining = backend.zm.join_zone(zone, true).unwrap();
+        assert!(joining.consensus_node().voters().is_empty());
+        let id = "op-create-unadmitted";
+        let result = backend.zone_create(&ZoneCreateRequest {
+            zone_id: zone.into(),
+            mutation: Some(ZoneMutationHeader {
+                operation_id: id.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(
+            matches!(result, Err(ZoneRuntimeError::Unavailable(_))),
+            "{result:?}"
+        );
+        assert_eq!(journal.get(id).unwrap().unwrap().status, "PENDING");
+        assert!(joining.consensus_node().voters().is_empty());
     }
 
     #[test]

@@ -60,7 +60,14 @@ impl Index {
             if !self.discovered.insert(owner.clone()) {
                 continue;
             }
-            let state = (namespace.open_zone)(&owner, open)?;
+            let state = (namespace.open_zone)(
+                &owner,
+                if open {
+                    super::ZoneLookup::Open
+                } else {
+                    super::ZoneLookup::Resident
+                },
+            )?;
             let guard = match &state {
                 ZoneImage::Unhosted => continue,
                 ZoneImage::Ready(image) => Some(image.rows.read()),
@@ -76,7 +83,7 @@ impl Index {
                 continue;
             };
             for (mount, target) in rows {
-                if target.zone == owner {
+                if target.is_driver_in(&owner) {
                     continue;
                 }
                 self.parents
@@ -85,7 +92,7 @@ impl Index {
                     .push(Parent {
                         owner: owner.clone(),
                         mount: mount.clone(),
-                        subtree: target.subtree.clone(),
+                        subtree: target.subtree().to_owned(),
                     });
                 pending.push((target.zone.clone(), false));
                 added = true;
@@ -283,7 +290,7 @@ mod tests {
     use super::*;
     use crate::core::meta_store::LocalMetaStore;
     use crate::core::vfs_router::MountDeclarations;
-    use contracts::mount::MountDecl;
+    use crate::vfs_router::AppliedMount;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
@@ -295,14 +302,25 @@ mod tests {
     }
 
     fn fixture(
-        rows: BTreeMap<String, BTreeMap<String, MountDecl>>,
+        rows: BTreeMap<String, BTreeMap<String, AppliedMount>>,
         cold: BTreeSet<String>,
     ) -> Fixture {
         let projection = Arc::new(MountProjection::default());
+        let store = Arc::new(LocalMetaStore::in_memory().unwrap());
         let images: BTreeMap<_, _> = rows
             .into_iter()
             .map(|(zone, rows)| {
-                let image = Arc::new(MountDeclarations::new(projection.clone()));
+                let store = store.clone();
+                let image = Arc::new(MountDeclarations::for_store(
+                    projection.clone(),
+                    None,
+                    Box::new(move |_, _| {
+                        Ok(super::super::MountedStorage {
+                            metadata: store.clone(),
+                            publisher: None,
+                        })
+                    }),
+                ));
                 image.replace(rows);
                 (zone, image)
             })
@@ -314,10 +332,10 @@ mod tests {
         let opened = opens.clone();
         let revisions = projection.clone();
         let cold = parking_lot::Mutex::new(cold);
-        let store = Arc::new(LocalMetaStore::in_memory().unwrap());
         let ns = MountNamespace::new(
             projection,
-            Box::new(move |zone, open| {
+            Box::new(move |zone, lookup| {
+                let open = !matches!(lookup, crate::vfs_router::ZoneLookup::Resident);
                 count.fetch_add(1, Ordering::Relaxed);
                 let Some(image) = local.get(zone) else {
                     return Ok(ZoneImage::Unhosted);
@@ -333,12 +351,6 @@ mod tests {
                 }
                 Ok(ZoneImage::Ready(image.clone()))
             }),
-            Box::new(move |_, _, _| {
-                Ok(super::super::MountedStorage {
-                    metadata: store.clone(),
-                    publisher: None,
-                })
-            }),
         );
         let router = VFSRouter::new();
         assert!(router.mount_namespace.set(Arc::new(ns)).is_ok());
@@ -350,8 +362,8 @@ mod tests {
         }
     }
 
-    fn mount(zone: &str, subtree: &str) -> MountDecl {
-        MountDecl::subtree_of(zone, subtree)
+    fn mount(zone: &str, subtree: &str) -> AppliedMount {
+        AppliedMount::from_row(zone.into(), subtree.into())
     }
 
     #[test]
@@ -482,7 +494,7 @@ mod tests {
                 (
                     "library".into(),
                     BTreeMap::from([
-                        ("/books/disk".into(), mount("library", "/")),
+                        ("/books/disk".into(), mount("library", "")),
                         ("/books/disk/hidden".into(), mount("former", "/")),
                         ("/books/remote".into(), mount("elsewhere", "/")),
                         ("/bookshelf".into(), mount("unrelated", "/")),

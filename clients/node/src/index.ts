@@ -13,6 +13,9 @@
  * release.
  */
 
+import { occupancyQuery, occupancyResult, type LockOccupancyQuery, type LockOccupancyReply,
+  type NexusLockOccupancy } from './lockOccupancy.js'
+export type { NexusLockOccupancy } from './lockOccupancy.js'
 import { readFileSync } from 'node:fs'
 import { createHash, createPrivateKey, sign, X509Certificate } from 'node:crypto'
 import { assertUserRuntimeCredential, userRuntimeServerName, type SessionCredential } from './credentials.js'
@@ -1342,6 +1345,9 @@ export class NexusZoneApiClient {
 interface SessionMinterResult { success: boolean; error?: string }
 interface SessionMinterList extends SessionMinterResult { agent_ids: string[] }
 interface NodeOperatorMethods {
+  DiscoverZones: GrpcMethod<Record<string, never>, { zones: Array<{ zone_id: string; mount_path: string; target_subtree: string }> }>
+  Query: GrpcMethod<LockOccupancyQuery, LockOccupancyReply>
+  ListRegisteredAgents: GrpcMethod<Record<string, never>, { agent_names: string[] }>
   ControlReplicaV1: GrpcMethod<NexusReplicaControlRequest, unknown>
   IssueReplicaCsrV1: GrpcMethod<NexusReplicaCsrRequest, unknown>
   QueryReplicaCsrV1: GrpcMethod<NexusReplicaCsrRequest, unknown>
@@ -1366,17 +1372,43 @@ export class NexusOperatorOutcomeUnknown extends Error {
 export class NexusNodeOperatorClient {
   readonly target: string
   private readonly client: NodeOperatorMethods
+  private readonly connection: Dialled
   private readonly timeout: number
   private readonly calls = new Set<grpc.ClientUnaryCall>()
   private closed = false
 
   constructor(endpoint: string, tls: NexusVfsTlsConfig, options: Omit<NexusVfsClientOptions, 'tls'> = {}) {
     if (!tls) throw new Error('node administration requires explicit mTLS')
-    const Service = zoneApiConstructor()
-    const connection = dial(endpoint, { ...options, tls })
-    this.target = connection.target
+    this.connection = dial(endpoint, { ...options, tls })
+    this.target = this.connection.target
     this.timeout = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
-    this.client = new Service(connection.target, connection.credentials, connection.channelOptions) as unknown as NodeOperatorMethods
+    this.client = this.channel(this.target)
+  }
+
+  private channel(target: string): NodeOperatorMethods {
+    const Service = zoneApiConstructor()
+    return new Service(target, this.connection.credentials, this.connection.channelOptions) as unknown as NodeOperatorMethods
+  }
+
+  /** Observe a batch on one leader. A certified peer may redirect this read once. */
+  async observeLockOccupancy(zone: string, keys: readonly string[]): Promise<NexusLockOccupancy> {
+    this.open()
+    const query = occupancyQuery(zone, keys)
+    const deadline = Date.now() + this.timeout
+    const read = (client: NodeOperatorMethods) =>
+      invoke(client, client.Query, 'observe lock occupancy', query, Math.max(0, deadline - Date.now()), this.calls)
+    const first = await read(this.client)
+    if (first.success || !first.leader_address) return occupancyResult(this.target, query, first)
+
+    this.open()
+    // Membership advertises TCP endpoints. Never follow a resolver URI or a local socket.
+    const target = toGrpcTarget(first.leader_address)
+    if (!/^(?:[a-zA-Z0-9._-]+|\[[a-fA-F0-9:.]+\]):[0-9]+$/.test(target)) {
+      throw new Error('The zone returned an invalid leader endpoint')
+    }
+    const leader = this.channel(target)
+    try { return occupancyResult(target, query, await read(leader)) }
+    finally { leader.close() }
   }
 
   private open(): void {
@@ -1413,6 +1445,21 @@ export class NexusNodeOperatorClient {
     const response = await invoke(this.client, this.client.QueryReplicaCsrV1, 'query replica CSR', original,
       this.timeout, this.calls)
     return decodeReplicaCsrResponse(response)
+  }
+
+  /** Permanent names at one control-zone ReadIndex. RPC failures leave the roster unknown. */
+  async listRegisteredAgents(): Promise<string[]> {
+    this.open()
+    const reply = await invoke(this.client, this.client.ListRegisteredAgents, 'list registered agents',
+      {}, this.timeout, this.calls)
+    return reply.agent_names
+  }
+
+  /** Federation mounts published by this endpoint's own root namespace. */
+  async listZoneMounts(): Promise<Array<{ zone: string; mountPath: string; targetSubtree: string }>> {
+    this.open()
+    const reply = await invoke(this.client, this.client.DiscoverZones, 'list zone mounts', {}, this.timeout, this.calls)
+    return reply.zones.map(row => ({ zone: row.zone_id, mountPath: row.mount_path, targetSubtree: row.target_subtree || '/' }))
   }
 
   async listSessionMinters(): Promise<string[]> {

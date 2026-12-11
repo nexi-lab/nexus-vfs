@@ -101,9 +101,9 @@ Per-call routing — same zone exposes both surfaces, the call site picks via th
 
 #### EC kernel-hot-path activation (deferred)
 
-nexi-lab/nexus-vfs PR #61 attempted to route `ZoneMetaStore::put` / `delete` through `propose_ec_local` so the cc-tasks-share Mac↔Win symmetric peer workflow could write metadata without quorum (Mac as a Learner blocks on `NotLeader` under SC).  The activation exposed correctness / liveness issues in `transport_loop.rs::replicate_ec_entries` that only surface in a 1-voter + 1-learner topology: after a larger founder-side write attempt, subsequent founder→learner sys_setattr writes stop reaching the learner's local state machine within typical wait-budgets — per-peer exponential backoff accumulates without recovery.
+nexi-lab/nexus-vfs PR #61 attempted to route `ZoneMetaStore::put` / `delete` through `propose_ec_local` so the cc-tasks-share Mac↔Win symmetric peer workflow could write metadata without quorum.  The activation exposed correctness / liveness issues in `transport_loop.rs::replicate_ec_entries` that only surface in a 1-voter + 1-learner topology: after a larger founder-side write attempt, subsequent founder→learner sys_setattr writes stop reaching the learner's local state machine within typical wait-budgets — per-peer exponential backoff accumulates without recovery.
 
-Until the EC drain is hardened (separate substrate work), the kernel hot path stays on SC.  Operators reach the cc-tasks-share-style symmetric peer pattern via `nexusd-cluster join --as voter` so both peers can propose SC writes (PR #62 finalised the `--as` CLI surface).
+The kernel write path uses Raft consensus. Both learners and voting followers can forward authorized writes to the leader. The leader needs a voting majority to commit.
 
 ---
 
@@ -144,12 +144,14 @@ Security (GDPR data sovereignty), space (millions of users), latency (cross-cont
 nexus mount /my-project bob:/my-project
 ```
 
-Creates a **new independent zone**.  Permissions (read-only vs read-write) live in ReBAC, not Raft roles — so membership role is an availability tradeoff, not an authorization tradeoff:
+Creates a **new independent zone**. VFS permissions govern access. Raft membership determines which nodes elect the leader and count toward the commit quorum.
 
-| Role | Quorum impact | Wipe-rejoin | When to pick |
-|------|---------------|-------------|--------------|
-| **Voter** | Counts toward quorum | Hard — re-introducing a wiped voter with stale ConfState risks `not leader` deadlock until manual recovery | Symmetric peer workflows (cc-tasks-share: Mac↔Win mutually sharing CC task dirs).  Each side has equal SC-write authority.  EC-routed sys_setattr (the kernel hot path; see §4.1) means a voter can still write metadata locally when peers are offline. |
-| **Learner** (default) | Zero quorum impact | Safe — losing or replacing a learner leaves the owner-side commit ability untouched | Owner-pattern share-with-readers (one authoritative writer publishes a subtree, many machines mirror).  SSD swap / OS reinstall / device migration is operator-trivial. |
+| Role in an explicit `nexusd-cluster join` | Availability |
+| --- | --- |
+| Voter (CLI default) | Two voters require both online for a commit. Three voters can continue after one loss while the remaining two can communicate. |
+| Learner | Receives replicated state and can forward authorized writes. Disconnecting or replacing a learner leaves the voting quorum unchanged. |
+
+A newly enrolled daemon that discovers a zone through its seeds joins it as a learner. An explicit `nexusd-cluster join` uses the role in the table above. The daemon records that choice per zone and reuses it after restart.
 
 | Aspect | Behavior |
 |--------|----------|
@@ -160,7 +162,9 @@ Creates a **new independent zone**.  Permissions (read-only vs read-write) live 
 
 **Why not redirect + cache?** Redirect = gRPC every read (~200ms). Client cache = re-inventing weaker Raft. Raft already solves consistent multi-party views.
 
-**Sharer side**: `nexusd-cluster share <path> --zone-id <id> [--mount-at <local-path>]` creates the new zone's raft group as the single founding voter + copies the subtree's metadata in; with `--mount-at` it also writes the DT_MOUNT entry under the parent zone in the same operation. A zone is *discoverable* only once a path is mounted at it: `DiscoverZones` answers from the root zone's DT_MOUNT entries, so a zone that exists but is unmounted publishes nothing, and a founder's own root zone is never discoverable. `share` is offline — it opens the data dir directly, so the daemon must be stopped; a running founder declares the same topology at boot instead (`--cluster-init <zone> --cluster-init-mount <path>=<zone>`). Either way each node states what it publishes once its data plane is ready, which is the log line to read when a joiner reports `discovered=0`. **Joiner side**: `nexusd-cluster join <peer> <zone> <local-path> [--as voter|learner]` subscribes to the zone's raft replica set + writes the same DT_MOUNT entry; `--as voter` is the default (symmetric-peer pattern, what the cc-tasks-share and corp-zone partition workflows we ship for need), `--as learner` is the owner-pattern opt-in. The mount entry lives in the parent zone's raft state, so every member converges to the same mount table without separate coordination — symmetric semantics either side. Decision logic: contributes new metadata + wants symmetric write authority (default) → join `--as voter`; only consumes (or contributes but wants owner-pattern wipe-rejoin safety) → join `--as learner`.
+**Sharer side**: `nexusd-cluster share <path> --zone-id <id> [--mount-at <local-path>]` creates the new zone's raft group as the single founding voter + copies the subtree's metadata in; with `--mount-at` it also writes the DT_MOUNT entry under the parent zone in the same operation. A zone is *discoverable* only once a path is mounted at it: `DiscoverZones` answers from the root zone's DT_MOUNT entries, so a zone that exists but is unmounted publishes nothing, and a founder's own root zone is never discoverable. `share` is offline — it opens the data dir directly, so the daemon must be stopped; a running founder declares the same topology at boot instead (`--cluster-init <zone> --cluster-init-mount <path>=<zone>`). Either way each node states what it publishes once its data plane is ready, which is the log line to read when a joiner reports `discovered=0`.
+
+**Joiner side.** `nexusd-cluster join <peer> <zone> <local-path> [--as voter|learner]` requests membership in that zone and mounts the whole zone at the requested path in the joiner’s parent zone. Keep this path distinct from published subtree mounts. Supply the intended role explicitly in deployment configuration.
 
 If the shared subtree contains a nested mount, keep its target available to the sharing node. For a target with a physical identity, the destination obtains a reference to the original target and file publication before it exposes the copied path. The sharing node first checks the source parent and grant generation against the target’s active grants at a quorum-confirmed read point. A private root uses its authenticated replica identity for this check. An old parent backup whose grant has been released cannot publish a new alias. Sharing proceeds entry by entry. After an interruption, restore access to the original target and repeat the same command with the same destination zone. A settled managed mount keeps its single reference on retry.
 
@@ -201,13 +205,17 @@ nexusd-cluster --node-home ./file-node --identity-dir ./file-identity init-file-
 nexusd-cluster --node-home ./file-node --identity-dir ./file-identity --cluster-init library --cluster-init-mount /shared=library
 ```
 
-The initializer prints the node ID, zone name and publication lineage as JSON. It commits the physical mount target, reader format and file publication on a private Raft group before exclusively installing the complete data directory. Declaring or sharing a fresh federation data zone in an authenticated `--node-home` installation also gives it a physical mount identity. An existing flat installation retains its boot and rollback behavior. Each published alias acquires its own grant. Reopening a zone preserves its original on-disk identity and reader requirements. A single voter has one physical copy. Admit additional data-bearing voters to cover loss of that machine. `init-file-zone` requires an absent destination even when an existing directory is empty. After an interrupted initialization with no destination, rerun the same command. If the receipt stream closes after installation, stderr identifies the installed Node and publication and reports the output error. Repeating initialization refuses the occupied destination. To recover the current publication, use the installed node home and its normal service configuration, then query the zone leader using the Node credentials above. The query identifies the current selection. If two callers competed for the same destination and neither kept a receipt, it cannot identify which caller installed it. The initializer uses an OS lock and a private, reusable staging slot beside the destination. The filesystem must support locking, hard links and exclusive directory rename.
+The initializer prints the node ID, zone name and publication lineage as JSON. It commits the physical mount target, reader format and file publication on a private Raft group before exclusively installing the complete data directory. Declaring or sharing a fresh federation data zone in an authenticated `--node-home` installation also gives it a physical mount identity. Each published alias acquires its own grant. Reopening a zone preserves its original on-disk identity and reader requirements. A single voter has one physical copy. Admit additional data-bearing voters to cover loss of that machine. `init-file-zone` requires an absent destination even when an existing directory is empty. After an interrupted initialization with no destination, rerun the same command. If the receipt stream closes after installation, stderr identifies the installed Node and publication and reports the output error. Repeating initialization refuses the occupied destination. To recover the current publication, use the installed node home and its normal service configuration, then query the zone leader using the Node credentials above. The query identifies the current selection. If two callers competed for the same destination and neither kept a receipt, it cannot identify which caller installed it. The initializer uses an OS lock and a private, reusable staging slot beside the destination. The filesystem must support locking, hard links and exclusive directory rename.
+
+A binary rollback must reopen each affected data group and serve its last acknowledged write. The control group's journal can replay a completed `ZoneCreate` while the addressed group is unreadable. In an existing flat installation, rc.23 could read and write a zone newly declared at startup by this candidate. In the same installation it returned `Unavailable` for a zone created by the candidate's public `ZoneCreate`, even before the first mount. Restarting the candidate recovered the committed metadata from that group.
+
+Qualify a reader before enabling writers for a new format. In an isolated trial, the intermediate binary kept ordinary zone creation compatible with rc.23. After the writer selected a physical target, that intermediate binary reopened the target, read its acknowledged metadata, committed another write, added a second alias and withdrew the first. The writer then reopened the surviving alias and the later write. The intermediate binary also refused the first public mount on an ordinary flat target. The original create, mount and join sequence remains a release requirement for this rollout.
 
 A managed home keeps each zone at `<home>/<zone>/` and the host filesystem, TLS credentials, agent bundles and local databases in `<home>/.node-state/`. `<home>/.node_id` records the managed layout. The stored Node ID is the eight-byte identity in the host directory. The same binary opens an existing flat installation with its ordinary `--data-dir` setting. Its original host files and replica paths stay in place.
 
 Use `--node-home` in the service command and in `doctor`, including after a binary rollback. Releases predating this option refuse it during argument parsing. A fresh joining node uses `--node-home <new-home> --peers <founder-address> --token <join-token>` and follows normal membership admission. Its bootstrap creates the host identity without founding a local data-zone voter. An explicit `--root-path` may select an independent directory or the managed public filesystem. All other locations inside the node home belong to the node.
 
-To inspect one stopped parent replica, run `nexusd-cluster doctor --data-dir <dir> --zone <parent> --mounts`. Use `--node-home <dir>` for a managed node. The JSON lists published paths, target zones and subtrees, and a BLAKE3 digest of each exact stored metadata row. A managed grant also identifies the physical target, generation and publication. Legacy rows have a null grant. The inventory covers this disk through its local commit. If the state machine still has committed entries to apply, the command exits unsuccessfully with the applied and commit indices and emits no inventory. Recover the replica using its normal startup configuration. For an on-demand zone, an authorized `GetClusterInfo` request for that zone opens its store and runs recovery. Inspect it after shutdown. The log may contain later, uncommitted entries. A detached parent, a more current replica or a pending publication can carry additional information. Physical retirement still requires the target's retirement protocol and evidence covering its historical publishers.
+To inspect one stopped parent replica, run `nexusd-cluster doctor --data-dir <dir> --zone <parent> --mounts`. Use `--node-home <dir>` for a managed node. The JSON lists published paths, target zones and subtrees, and a BLAKE3 digest of each exact stored metadata row. A managed grant also identifies the physical target, generation and publication. Legacy rows have a null grant. For a same-zone row, `driver_declaration: true` identifies a disk driver declaration without an explicit target subtree. An explicit redirect to `/` reports `false`. The declaration survives detaching the disk. The inventory covers this disk through its local commit. If the state machine still has committed entries to apply, the command exits unsuccessfully with the applied and commit indices and emits no inventory. Recover the replica using its normal startup configuration. For an on-demand zone, an authorized `GetClusterInfo` request for that zone opens its store and runs recovery. Inspect it after shutdown. The log may contain later, uncommitted entries. A detached parent, a more current replica or a pending publication can carry additional information. Physical retirement still requires the target's retirement protocol and evidence covering its historical publishers.
 
 Run `nexusd-cluster doctor --node-home <dir> --zone <zone> --file-records` on a stopped data zone to list the regular files at its local applied index. Use `--data-dir <dir>` for a flat installation. The JSON includes each path, content ID, recorded writer, size, version, generation and BLAKE3 digest of the stored metadata row. The source identifies the physical target and Raft file publication when recorded. Consume the inventory after a successful exit and a complete JSON document. To recover historical file contents, obtain independent evidence linking the candidate bytes to the recorded version.
 
@@ -230,7 +238,29 @@ For a stopped external-file volume, `nexusd-cluster doctor --data-dir <dir> --zo
 
 Use the target UUID from the original volume inventory when one exists. Supply a regular file under the manifest directory for every head, including empty files. A successful JSON receipt identifies the source replica's local commit, the number of verified regular files and the `manifest_sha256` that Raft checks at publication. Missing, extra and mismatched versions fail before a receipt is emitted. The check reads the backups and stopped databases without changing either. Its scope is the recorded heads of that image. Native files present only on an attached disk require their own inventory, and a live cutover still requires control of the original writers.
 
+For a historical nested mount, inspect the target zone and each parent on the original path. For example, if `catalog:/books` mounts `library:/`, a file once accessed as `/catalog/books/ledger` can have a recorded version at `catalog:/books/ledger` as well as a different version at `library:/ledger`. The currently visible version can hide the other. Use `--file-records` on both stopped groups, then verify each backup against its own zone, stored path, metadata digest and trusted body checksum. If exposing a covered file requires withdrawing a mount, do it on an isolated copy disconnected from the original cluster. Keep both verified versions available for the operator's choice of destination.
+
+A mounted path selects the live target instance and gets its metadata and file publisher from that instance. Retiring the target invalidates its cached storage views. A later request can select a reopened target. Restoring a parent from backup also requires checking the durable grant described below.
+
+A legacy disk overlay can leave a mount in the original parent after the disk moves. Keep the original file group and give the disk a separate target. For example, with an ordinary file at `library:/files/ledger` and a disk exported at `media:/files`, declare each alias with its own `--cluster-init-subtree` argument. Check the original file through both its public path and an alias to `library:/files`. Check the disk bytes through an alias to `media:/files` and on the disk itself. Confirm the independent versions again after restart. A binary rollback after reader preparation requires a release that supports the selected on-disk format. Qualify that binary with a copy containing writes acknowledged after cutover.
+
 When restoring a parent backup, inspect it before exposing its paths. For a legacy row with a null grant, two physical targets with the same zone name and subtree can produce the same metadata digest. Recover the original target identity from a record that links this alias to a particular physical target. For a copied alias, a backup of the source grant identifies its target when the copy history also establishes the source path and generation. If `ZoneMount` reports that the returned zone requires mount reference enrollment, preserve both stores for reconciliation. Existing managed routes can continue to serve their files.
+
+Stage the stopped parent and target zone directories under one backup root, retaining their zone names. Run `nexusd-cluster doctor --data-dir <backup> --zone catalog --verify-mount-backup <manifest.json>`. A backup custodian must already have recorded which parent and target images belonged together when these paths were mounted. The SHA-256 values in this example stand for the 64 hexadecimal digits recorded for each zone's `raft/raft.redb` and `sm` files.
+
+```json
+{
+  "parent": {"zone": "catalog", "raft_sha256": "<catalog log digest>", "state_sha256": "<catalog state digest>"},
+  "target": {"zone": "library", "raft_sha256": "<library log digest>", "state_sha256": "<library state digest>"},
+  "paths": ["/east", "/west"]
+}
+```
+
+The command verifies the four database files, then checks the specified routes at the parent's local commit and the target's applied history. Its JSON report contains both image identities, each route's original metadata digest, the target's recorded reference count and its physical ID if already recorded. Verification stops if the selected routes outnumber the target's recorded references. Other parents may contribute to that count. A passing check establishes whether the recorded total can cover the selected paths. Individual ownership requires the original route and grant evidence. A digest mismatch, missing route or unapplied commit also stops verification. Reserve temporary space for the database copies. The operating system releases those files when the command exits, including after forced termination. The report describes that backup cut. Even the original target can have different database digests after a normal Raft election or restart. Registering a live mount and retiring an old target are separate operations.
+
+A target can have two original aliases and a recorded total of one when an older founder combined a runtime mount with a boot declaration. For recovery, keep the stopped images that prove each original route and its target. When all current target members support reconciliation, Raft can select that reader for the group. Each verified original route then takes one anonymous reference if available, or establishes its own grant when the count is zero. The grant and the target receipt commit together. Resuming the same route returns the recorded grant. A previously committed refusal keeps its original outcome. Invalid counter bytes and negative counts require separate investigation. A recovered target still requires evidence about its other historical parents before retirement. Binary rollback must support the reader selected on that target.
+
+
 
 A stopped audit opens the source databases read-only. After an unclean shutdown, it can need temporary disk space to recover a private copy of a database. Stop the daemon before inspecting its files.
 
@@ -397,10 +427,7 @@ Coverage today (S3 Phase A + B + C-lite + D + F + G):
   * **`remove-voter` (Phase C-lite) does not rescue this case either** — RemoveNode(B_old) is also a ConfChange requiring the same broken quorum.  The tool is useful for pruning dead voters when quorum IS intact (e.g., healthy 3-voter cluster where one dies → RemoveNode commits via A + C without B's ack).
   * **Operator escape hatch for a wedged 2-voter cluster is external state surgery** — restore from backup, or delete the failed node's data on the surviving side and re-form as SOLO founder (loses uncommitted state but recovers the cluster).
 - **Ghost cleanup on healthy 3+-voter clusters** — `nexusd-cluster remove-voter <peer> <zone> --target <old_id>` prunes a genuinely-dead voter when quorum is intact.  Straight `RemoveNode` ConfChange through raft-rs's public API; no protocol surgery.
-- **Operator guidance for symmetric-peer topologies (cc-tasks-share Mac↔Win)** — pure 2-voter is wipe-fragile as documented above.  Prefer:
-  1. **1-voter + N learners**: single writer (voter) side, learners read via Phase D auto-discovery + local metastore replicas.  Learner wipe-rejoin auto-heals.  Trade-off: only the voter side can propose writes.
-  2. **3-voter with witness**: add the standalone witness binary as a third voter.  Any single voter can wipe + rejoin without wedging quorum.  See `nexus:dockerfiles/docker-compose.federation-runbook.yml` for the witness topology.
-  3. **Wait for Phase C proper** (below) — the three-part protocol is designed exactly for 2-voter symmetric-write safety.
+- For bidirectional clients, choose the voting quorum by the failures the deployment must survive (see §6.2). With one voter and several learners, every authorized client can submit a write while the voter is reachable. With three independent voters, a connected majority can commit after one voter goes offline.
 
 ##### S3 Phase C — Same-id wipe recovery (deferred design)
 
@@ -466,6 +493,8 @@ safety argument is that it only rides the encrypted overlay.
 ##### Witness
 
 The standalone witness binary derives `node_id = hostname_to_node_id(hostname)` (SHA-256 of hostname).  Witnesses live at well-known addresses, so binding identity to hostname is sufficient for them.  A witness never founds a zone: it joins each boot zone (root and `NEXUS_FEDERATION_ZONES`) on its own through JoinZone against `NEXUS_PEERS`, resumes a zone it holds on disk from its stored ConfState, and opens any other zone when a member's message reaches it.
+
+A witness reports the highest committed index it has applied. Installing a snapshot advances that position even when no later entry arrives. A full application image must describe the same index as its Raft snapshot envelope. A witness can also install its native empty-body snapshot. After restart it recovers the installed position and applies the committed suffix. Newer entries already on disk remain pending until Raft commits them. A snapshot from a volume with Raft file publication requires a full managed member prepared for the file format. Members check this requirement before queuing a received snapshot and when opening stored state.
 
 #### 6.3.2 Federation Control-Plane API Surface
 
@@ -582,6 +611,8 @@ Documented in `document-ai/notes/` discussions; brief summary for reference:
 
 ### 7f. Federation Content CRUD: Implementation & Caveats
 
+This section describes mounts that write file contents on the originating host and fetch them from that host on a peer read. For path-addressed files, keep the writer reachable at its recorded advertised address across restarts. Changing that address can leave Stat reporting the original version while Read still contacts the old endpoint. A zone initialized with `init-file-zone` serves its regular files from the Raft publication. A surviving single voter can reopen the same disk at a new endpoint and read the original version. [Writer address tracking](https://github.com/nexi-lab/nexus-vfs/issues/743).
+
 #### Architecture Alignment: HDFS/GFS, Not UNIX ext4
 
 Nexus's metadata/content separation (Metastore + ObjectStore) aligns with distributed filesystem
@@ -607,7 +638,7 @@ what the router hands back.
 | Plane | Mechanism |
 |-------|-----------|
 | **Metadata** | The mount carries `target_zone_id` + `target_subtree`; `VFSRouter::route` resolves to the target zone and the mount's per-zone `ZoneMetaStore` keys the entry raft-replicated. |
-| **Content** | `RouteResult.backend_path` addresses bytes in the mount's backend. When metadata says the bytes live on another node (`last_writer_address`), `Kernel::try_remote_fetch` pulls them with the peer's `ReadBlob`. |
+| **Content** | `RouteResult.backend_path` addresses bytes in the mount's backend. When metadata selects another byte host, `Kernel::try_remote_fetch` requests the canonical zone path from the recorded writer with `ReadZoneBlob`. |
 
 **One rule for both.** `vfs_router::zone_relative_path(path, mount_point,
 target_subtree)` is the single definition of where a path sits inside its zone,
@@ -623,13 +654,10 @@ place. The subtree is declared per mount (`add_federation_mount(..,
 target_subtree, ..)`), never derived from the local mount path — two nodes may
 mount one zone at different local paths and must still agree on its keys.
 
-**Cross-node content fetch addresses by PATH.** `try_remote_fetch` sends the
-caller-facing global path, never the local `content_id`. A `content_id` is a
-backend-internal address (a CAS hash, or a path-addressed mount's
-`backend_path`), and the peer resolves the path against ITS OWN metadata to get
-whichever content_id its backends understand. That indirection names strictly
-more than the writer's own address could, and it keeps a backend-internal
-identifier from crossing a node boundary.
+**Cross-node content fetch.** `try_remote_fetch` sends the owning zone and
+its canonical backing path. The peer resolves that pair through its own mount
+and metadata to obtain the backend's `content_id`. Peers can therefore publish
+the same target subtree under different local path names.
 
 **Zone-backed A2A mailboxes.** The mounted metadata store proposes directory
 updates and WAL stream appends through Raft. A mailbox append needs a

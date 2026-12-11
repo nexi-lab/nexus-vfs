@@ -1563,8 +1563,7 @@ pub async fn call_discover_zones_rpc(
     let mut client = connect_zone_api(peer_addr, tls, timeout_secs, "DiscoverZones").await?;
     let response = client
         .discover_zones(DiscoverZonesRequest {})
-        .await
-        .map_err(|e| TransportError::Rpc(format!("DiscoverZones RPC failed: {e}")))?
+        .await?
         .into_inner();
 
     Ok(response
@@ -1575,7 +1574,8 @@ pub async fn call_discover_zones_rpc(
             mount_path: z.mount_path,
             // Empty is what a founder running a build without subtrees sends,
             // and it means the whole zone.
-            target_subtree: crate::zone_meta_store::subtree_or_whole_zone(&z.target_subtree),
+            target_subtree: crate::zone_meta_store::subtree_or_whole_zone(&z.target_subtree)
+                .to_owned(),
         })
         .collect())
 }
@@ -2157,6 +2157,25 @@ pub async fn call_list_foreign_cas_rpc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_publication_has_distinct_wire_tags_from_released_lock_occupancy() {
+        use crate::transport::proto::nexus::raft::{
+            raft_query_response::Result as QueryValue, RaftQueryResponse,
+        };
+        use prost::Message;
+
+        // rc.23 uses query 4 and result 6 for lock occupancy.
+        let query = RaftQuery {
+            query: Some(ProtoQueryVariant::GetFilePublication(Default::default())),
+        };
+        let reply = RaftQueryResponse {
+            result: Some(QueryValue::FilePublication(Default::default())),
+            ..Default::default()
+        };
+        assert_eq!(query.encode_to_vec(), [0x2a, 0]); // query 5
+        assert_eq!(reply.encode_to_vec(), [0x3a, 0]); // result 7
+    }
 
     #[tokio::test]
     async fn test_client_pool() {

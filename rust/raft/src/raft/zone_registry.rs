@@ -22,7 +22,7 @@ use crate::raft::{
     FullStateMachine, RaftConfig, RaftStorage, ReplicationLog, ZoneConsensus, ZonePersistence,
 };
 use crate::transport::{
-    NodeAddress, SharedPeerMap, TlsConfig, TransportError, ZoneTasks, ZonesStopped,
+    NodeAddress, ReplicaOpen, SharedPeerMap, TlsConfig, TransportError, ZoneTasks, ZonesStopped,
 };
 use crate::zone_deletion_registry::{DeletionEpochSource, ReplicaDeletion};
 use dashmap::DashMap;
@@ -203,6 +203,30 @@ struct ZoneEntry {
 pub(crate) enum NewZone {
     Plain,
     MountTarget,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Setup {
+    Create(NewZone),
+    Resume,
+    Verify(
+        super::mount_backup::MountBackup,
+        super::mount_backup::BackupRole,
+    ),
+}
+
+impl Setup {
+    fn resident(
+        self,
+        entry: &ZoneEntry,
+    ) -> Result<ZoneConsensus<FullStateMachine>, TransportError> {
+        if matches!(self, Self::Verify(..)) {
+            return Err(TransportError::Connection(
+                "original mount verification requires a stopped replica".into(),
+            ));
+        }
+        Ok(entry.node.clone())
+    }
 }
 
 /// Registry of multiple Raft zones running in a single process.
@@ -698,7 +722,7 @@ impl ZoneRaftRegistry {
             config,
             runtime_handle,
             crate::identity::IdentityZoneRole::Voter,
-            origin,
+            Setup::Create(origin),
         )
     }
 
@@ -748,7 +772,7 @@ impl ZoneRaftRegistry {
             config,
             runtime_handle,
             intended_role,
-            NewZone::Plain,
+            Setup::Create(NewZone::Plain),
         )
     }
 
@@ -782,7 +806,7 @@ impl ZoneRaftRegistry {
             config,
             runtime_handle,
             intended_role,
-            NewZone::Plain,
+            Setup::Resume,
         )?;
         // Deliberately not fatal here, and deliberately not re-logged: the wait
         // itself warns with the zone and both indices, and this path has no
@@ -793,6 +817,62 @@ impl ZoneRaftRegistry {
         // "no mounts" for a zone that has them.
         let _caught_up = wait_until_caught_up(&node, zone_id, RESUME_STALL_BUDGET);
         Ok(node)
+    }
+
+    /// Resume the exact stopped target from a trusted backup cut using its existing voters.
+    #[allow(clippy::result_large_err)]
+    pub fn open_verified_mount_target(
+        &self,
+        zone_id: &str,
+        backup: super::mount_backup::MountBackup,
+        runtime_handle: &tokio::runtime::Handle,
+    ) -> Result<super::mount_backup::VerifiedMountTarget, TransportError> {
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone_id)
+            .map_err(|e| TransportError::Connection(e.to_string()))?;
+        let config = RaftConfig {
+            id: self.node_id_for_zone(zone_id),
+            skip_bootstrap: true,
+            ..Default::default()
+        };
+        let node = self.setup_zone(
+            zone_id,
+            config,
+            runtime_handle,
+            self.persisted_intent(zone_id),
+            Setup::Verify(backup, super::mount_backup::BackupRole::Target),
+        )?;
+        Ok(super::mount_backup::VerifiedMountTarget::new(
+            node,
+            backup.commitment(zone_id),
+        ))
+    }
+
+    /// Resume the source voter from the same cut inspected by the custodian.
+    #[allow(clippy::result_large_err)]
+    pub fn open_verified_mount_parent(
+        &self,
+        source: super::mount_parent::VerifiedMountReplica,
+        runtime_handle: &tokio::runtime::Handle,
+    ) -> Result<super::mount_backup::VerifiedMountParent, TransportError> {
+        let zone = source.zone();
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone)
+            .map_err(|e| TransportError::Connection(e.to_string()))?;
+        let node = self.setup_zone(
+            zone,
+            RaftConfig {
+                id: self.node_id_for_zone(zone),
+                skip_bootstrap: true,
+                ..Default::default()
+            },
+            runtime_handle,
+            self.persisted_intent(zone),
+            Setup::Verify(source.backup(), super::mount_backup::BackupRole::Parent),
+        )?;
+        let handle =
+            crate::zone_handle::ZoneHandle::new(node, runtime_handle.clone(), zone.to_owned());
+        Ok(super::mount_backup::VerifiedMountParent::new(
+            source, handle,
+        ))
     }
 
     /// The DURABLE role intent persisted for `zone_id` in `identity.json`,
@@ -861,7 +941,7 @@ impl ZoneRaftRegistry {
             if ZonePersistence::looks_like_zone_dir(&entry.path()) {
                 self.storage_policy.membership(&zone_id)?;
             }
-            if self.index_persisted_zone_if_present(&zone_id) {
+            if self.index_persisted_zone_if_present(&zone_id)? {
                 self.hosted.insert(zone_id);
             }
         }
@@ -878,7 +958,7 @@ impl ZoneRaftRegistry {
     /// send raft messages to peers who — correctly — return NotFound.
     /// Keep cataloguing and physical retirement separate. The deletion sweep
     /// serializes removal with creation and checks the selected replica.
-    fn index_persisted_zone_if_present(&self, zone_id: &str) -> bool {
+    fn index_persisted_zone_if_present(&self, zone_id: &str) -> Result<bool, TransportError> {
         if ZonePersistence::has_tombstone(&self.base_path, zone_id) {
             match ZonePersistence::cleanup_tombstoned(&self.base_path, zone_id) {
                 Ok(()) => {
@@ -890,11 +970,15 @@ impl ZoneRaftRegistry {
                     "Failed to clean up tombstoned zone dir at startup",
                 ),
             }
-            return false;
+            return Ok(false);
         }
-        // If `{zone}/raft/` doesn't exist, this isn't a persisted zone — skip.
-        // Matches `RaftStorage::open`, which is what creates that subdir.
-        self.base_path.join(zone_id).join("raft").exists()
+        let path = self.base_path.join(zone_id);
+        ZonePersistence::has_replica_record(&path).map_err(|error| {
+            TransportError::Connection(format!(
+                "cannot inspect replica {}: {error}",
+                path.display()
+            ))
+        })
     }
 
     /// Materialize the named zones NOW, if they are present on disk.
@@ -912,7 +996,7 @@ impl ZoneRaftRegistry {
     ) -> Result<usize, TransportError> {
         let mut count: usize = 0;
         for zone_id in zone_ids {
-            if !self.index_persisted_zone_if_present(zone_id) {
+            if !self.index_persisted_zone_if_present(zone_id)? {
                 continue;
             }
             self.hosted.insert(zone_id.clone());
@@ -938,7 +1022,7 @@ impl ZoneRaftRegistry {
         // want"; the achieved role is ConfState-derived and never
         // persisted. See `identity::persist_zone_intent`.
         intended_role: crate::identity::IdentityZoneRole,
-        origin: NewZone,
+        origin: Setup,
     ) -> Result<ZoneConsensus<FullStateMachine>, TransportError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(TransportError::Connection(
@@ -952,7 +1036,7 @@ impl ZoneRaftRegistry {
         }
         // Fast path: zone already exists — no work needed.
         if let Some(entry) = self.zones.get(zone_id) {
-            return Ok(entry.node.clone());
+            return origin.resident(&entry);
         }
 
         // Per-zone concurrent-op guard using DashMap::entry for atomic
@@ -972,18 +1056,19 @@ impl ZoneRaftRegistry {
                     // first setup to publish the handle before treating it as
                     // an actual conflict.
                     if let Some(entry) = self.zones.get(zone_id) {
-                        return Ok(entry.node.clone());
+                        return origin.resident(&entry);
                     }
                     if setup_wait_started.elapsed() >= std::time::Duration::from_secs(3) {
                         return self
                             .zones
                             .get(zone_id)
-                            .map(|e| e.node.clone())
-                            .ok_or_else(|| {
-                                TransportError::Connection(format!(
+                            .as_deref()
+                            .map(|entry| origin.resident(entry))
+                            .unwrap_or_else(|| {
+                                Err(TransportError::Connection(format!(
                                     "Zone '{}' concurrent op in progress",
                                     zone_id,
-                                ))
+                                )))
                             });
                     }
                     // sync sleep — `setup_zone` is now sync (no campaign
@@ -1024,7 +1109,7 @@ impl ZoneRaftRegistry {
         // Re-check: zone may have been created between the fast-path check
         // and acquiring the per-zone guard.
         if let Some(entry) = self.zones.get(zone_id) {
-            return Ok(entry.node.clone());
+            return origin.resident(&entry);
         }
 
         // Open the zone dir via ZonePersistence. Existing dir →
@@ -1041,8 +1126,31 @@ impl ZoneRaftRegistry {
             )));
         }
         let zone_dir = self.base_path.join(zone_id);
-        let is_fresh_zone = !zone_dir.exists();
-        let mut persistence = if zone_dir.exists() {
+        if let Setup::Verify(_, role) = origin {
+            if role == super::mount_backup::BackupRole::Target {
+                membership_policy
+                    .require_managed()
+                    .map_err(|e| TransportError::Connection(e.to_string()))?;
+            }
+            if self.deletion_outranks_disk(zone_id) {
+                return Err(TransportError::Connection(format!(
+                    "zone '{zone_id}' has a published deletion"
+                )));
+            }
+        }
+        let mode = if matches!(origin, Setup::Create(_)) && !self.hosted.contains(zone_id) {
+            ReplicaOpen::CreateIfVacant
+        } else {
+            ReplicaOpen::Existing
+        };
+        let is_fresh_zone = mode == ReplicaOpen::CreateIfVacant
+            && !zone_dir.try_exists().map_err(|error| {
+                TransportError::Connection(format!(
+                    "cannot inspect {}: {error}",
+                    zone_dir.display()
+                ))
+            })?;
+        let mut persistence = if !is_fresh_zone {
             ZonePersistence::open(&self.base_path, zone_id).map_err(|e| {
                 TransportError::Connection(format!(
                     "Failed to open existing zone dir for '{}': {}",
@@ -1057,12 +1165,19 @@ impl ZoneRaftRegistry {
                 ))
             })?
         };
+        let created_at = is_fresh_zone.then(now_ms);
+        let (raft_storage, store) = match origin {
+            Setup::Verify(backup, role) => backup
+                .open_stores(&persistence, zone_id, node_id, role)
+                .map_err(|e| TransportError::Connection(e.to_string()))?,
+            _ => crate::transport::open_zone_stores(persistence.zone_path(), mode)?,
+        };
         // R12: stamp the fresh replica's creation wall-clock — the boot
         // resurrection check compares the replicated deletion epoch against
         // it. Best-effort: a missing marker reads as epoch 0, which only
         // makes the check more conservative.
-        if is_fresh_zone {
-            if let Err(e) = persistence.write_creation_epoch(now_ms()) {
+        if let Some(epoch) = created_at {
+            if let Err(e) = persistence.write_creation_epoch(epoch) {
                 tracing::warn!(
                     zone = %zone_id,
                     error = %e,
@@ -1072,11 +1187,6 @@ impl ZoneRaftRegistry {
             }
         }
 
-        // Open zone-specific redb + state machine
-        let store = crate::transport::open_zone_store(persistence.sm_path())?;
-        let raft_storage = RaftStorage::open(persistence.raft_path()).map_err(|e| {
-            TransportError::Connection(format!("Failed to open raft storage: {}", e))
-        })?;
         let state_machine = FullStateMachine::new(&store).map_err(|e| {
             TransportError::Connection(format!("Failed to create state machine: {}", e))
         })?;
@@ -1090,7 +1200,7 @@ impl ZoneRaftRegistry {
             None
         };
 
-        if origin == NewZone::MountTarget
+        if origin == Setup::Create(NewZone::MountTarget)
             && is_fresh_zone
             && !config.skip_bootstrap
             && config.membership_policy == super::MembershipPolicy::Managed
@@ -1240,25 +1350,21 @@ impl ZoneRaftRegistry {
     /// Founding one (`--cluster-init <zone>`) without mounting it
     /// (`--cluster-init-mount <path>=<zone>`) publishes nothing.
     ///
-    /// Empty is a legitimate steady state — a single-node daemon has nothing to
-    /// federate — so this is never an error here, only a fact a caller may report.
+    /// A node serving no root publishes an empty list. Opening or reading a
+    /// served root can fail, in which case its published mounts are unknown.
     pub async fn published_federation_mounts(
         &self,
     ) -> super::Result<Vec<(String, crate::raft::state_machine::MountDecl)>> {
-        let Some(root) = self.get_node(contracts::ROOT_ZONE_ID) else {
-            if self.closed.load(Ordering::Acquire) || self.hosted.contains(contracts::ROOT_ZONE_ID)
-            {
-                return Err(super::RaftError::InvalidState(
-                    "cannot open local root for federation discovery".into(),
-                ));
-            }
+        let Some(root) = self
+            .try_get_node(contracts::ROOT_ZONE_ID)
+            .map_err(|error| super::RaftError::zone_open(error, "open federation root"))?
+        else {
             return Ok(Vec::new());
         };
         let mut mounts = root
             .with_state_machine(|sm: &FullStateMachine| sm.iter_dt_mount_entries())
             .await?;
-        // By path, which is the order a joiner needs: a parent mount has to be
-        // applied before anything nested under it.
+        // A joiner applies each parent mount before its descendants.
         mounts.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(mounts)
     }

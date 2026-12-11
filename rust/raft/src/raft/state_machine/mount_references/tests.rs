@@ -1,4 +1,5 @@
 use super::*;
+use crate::raft::state_machine::Snapshot;
 use crate::raft::{Command, MembershipPolicy};
 use crate::storage::RedbStore;
 
@@ -393,10 +394,10 @@ fn rollback_cannot_reopen_a_retired_target_or_edit_it_through_metadata() {
     assert_eq!(apply(&mut state, close()), Decision::Accepted);
     assert!(state.restore_snapshot(&legacy).is_err());
     assert!(state.restore_snapshot(&open).is_err());
-    let mut future = Snapshot::decode(&open).unwrap();
+    let mut future = Snapshot::<Vec<u8>>::decode(&open).unwrap();
     future.last_applied = 10;
     assert!(state.restore_snapshot(&future.encode().unwrap()).is_err());
-    let mut no_floor = Snapshot::decode(&state.snapshot().unwrap()).unwrap();
+    let mut no_floor = Snapshot::<Vec<u8>>::decode(&state.snapshot().unwrap()).unwrap();
     no_floor
         .control_state
         .remove(&String::from_utf8(super::super::storage_admission::requirement_key()).unwrap());
@@ -513,4 +514,254 @@ fn retained_decisions_match_target_sequence_generation_effect_and_retirement_id(
     let refused = transfer(OTHER, 1, GRANT);
     assert_eq!(apply(&mut sm, refused), Decision::Closed);
     assert_eq!(lookup(&sm, refused), Some(Decision::Closed));
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+#[test]
+fn original_target_snapshot_preserves_custody_and_unresolved_mounts() {
+    let owned = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&owned).unwrap();
+    let enroll = Operation::EnrollOriginal {
+        target: TARGET,
+        backup: [11; 32],
+    };
+    let found = Operation::Found { target: TARGET };
+    let readers = crate::raft::StorageReaders {
+        mount_references: true,
+        original_mount_target: true,
+        ..Default::default()
+    };
+    assert_eq!(apply(&mut sm, enroll), Decision::Accepted);
+    assert_eq!(apply(&mut sm, found), Decision::OriginMismatch);
+    assert_eq!(sm.retained_mount_receipt(found).unwrap(), None);
+    for op in [
+        transfer(PARENT, 1, GRANT),
+        transfer(PARENT, 2, Effect::Release),
+    ] {
+        assert_eq!(apply(&mut sm, op), Decision::Accepted);
+    }
+    assert_eq!(sm.mount_reference_view().unwrap().link_count().unwrap(), 0);
+    let snapshot = sm.snapshot().unwrap();
+    let restored_db = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&restored_db).unwrap();
+    assert!(restored
+        .restore_snapshot_for_reader(
+            &snapshot,
+            MembershipPolicy::Managed,
+            crate::raft::StorageReaders {
+                original_mount_target: false,
+                ..readers
+            }
+        )
+        .is_err());
+    restored
+        .restore_snapshot_for_reader(&snapshot, MembershipPolicy::Managed, readers)
+        .unwrap();
+    for live in [&mut sm, &mut restored] {
+        assert_eq!(apply(live, enroll), Decision::Accepted);
+        assert_eq!(
+            apply(
+                live,
+                Operation::EnrollOriginal {
+                    target: TARGET,
+                    backup: [12; 32]
+                }
+            ),
+            Decision::OriginMismatch
+        );
+        assert_eq!(apply(live, close()), Decision::OriginalReferencesUnresolved);
+    }
+    let provenance = String::from_utf8(key(ORIGINAL_BACKUP)).unwrap();
+    for corruption in [None, Some(vec![0; 31]), Some(vec![0; 32])] {
+        let mut altered = Snapshot::<Vec<u8>>::decode(&snapshot).unwrap();
+        altered.last_applied = restored.last_applied_index() + 1;
+        if let Some(value) = corruption {
+            altered.control_state.insert(provenance.clone(), value);
+        } else {
+            altered.control_state.remove(&provenance);
+        }
+        assert!(restored
+            .restore_snapshot_for_reader(
+                &altered.encode().unwrap(),
+                MembershipPolicy::Managed,
+                readers
+            )
+            .is_err());
+    }
+    let fresh = RedbStore::open_temporary().unwrap();
+    let mut ordinary = FullStateMachine::new(&fresh).unwrap();
+    assert_eq!(apply(&mut ordinary, found), Decision::Accepted);
+    assert!(ordinary
+        .restore_snapshot_for_reader(&snapshot, MembershipPolicy::Managed, readers)
+        .is_err());
+    assert_eq!(apply(&mut ordinary, enroll), Decision::OriginMismatch);
+    assert_eq!(apply(&mut ordinary, close()), Decision::Accepted);
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+#[test]
+fn original_parent_adoption_moves_one_count_per_committed_reference() {
+    use crate::raft::{MemberReader, StorageReaders};
+    let db = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&db).unwrap();
+    sm.metadata
+        .set(I_LINKS_COUNT_KEY.as_bytes(), &2i64.to_be_bytes())
+        .unwrap();
+    let enroll = Operation::EnrollOriginal {
+        target: TARGET,
+        backup: [11; 32],
+    };
+    assert_eq!(apply(&mut sm, enroll), Decision::Accepted);
+    sm.apply(
+        sm.last_applied_index() + 1,
+        &Command::RequireMemberReader(MemberReader::OriginalMountAdoption),
+    )
+    .unwrap();
+    let first = transfer(PARENT, 1, Effect::Adopt);
+    assert_eq!(apply(&mut sm, first), Decision::Accepted);
+    assert_eq!(apply(&mut sm, first), Decision::Accepted);
+    let readers = StorageReaders {
+        mount_references: true,
+        original_mount_target: true,
+        original_mount_adoption: true,
+        ..Default::default()
+    };
+    let snapshot = sm.snapshot().unwrap();
+    let restored_db = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&restored_db).unwrap();
+    assert!(restored
+        .restore_snapshot_for_reader(
+            &snapshot,
+            MembershipPolicy::Managed,
+            StorageReaders {
+                original_mount_adoption: false,
+                ..readers
+            }
+        )
+        .is_err());
+    restored
+        .restore_snapshot_for_reader(&snapshot, MembershipPolicy::Managed, readers)
+        .unwrap();
+    for state in [&mut sm, &mut restored] {
+        let count = |s: &FullStateMachine| s.mount_reference_view().unwrap().link_count().unwrap();
+        assert_eq!(apply(state, first), Decision::Accepted);
+        assert_eq!(count(state), 2);
+        assert_eq!(apply(state, transfer(OTHER, 1, GRANT)), Decision::Accepted);
+        assert_eq!(count(state), 3);
+        assert_eq!(
+            apply(state, transfer(PARENT, 2, Effect::Release)),
+            Decision::Accepted
+        );
+        assert_eq!(count(state), 2);
+        assert_eq!(
+            apply(state, transfer(CLOSE, 1, Effect::Adopt)),
+            Decision::Accepted
+        );
+        assert_eq!(count(state), 2);
+        assert_eq!(
+            apply(state, transfer([77; 16], 1, Effect::Adopt)),
+            Decision::OriginMismatch
+        );
+        assert_eq!(count(state), 2);
+        assert_eq!(
+            apply(state, close()),
+            Decision::OriginalReferencesUnresolved
+        );
+    }
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+#[test]
+fn original_mount_reconciliation_recovers_a_missing_count_without_rewriting_receipts() {
+    use crate::raft::{MemberReader, StorageReaders};
+    let db = RedbStore::open_temporary().unwrap();
+    let mut state = FullStateMachine::new(&db).unwrap();
+    assert_eq!(
+        apply(
+            &mut state,
+            Operation::EnrollOriginal {
+                target: TARGET,
+                backup: [11; 32]
+            }
+        ),
+        Decision::Accepted
+    );
+    let select = |s: &mut FullStateMachine, reader| {
+        assert!(matches!(
+            s.apply(
+                s.last_applied_index() + 1,
+                &Command::RequireMemberReader(reader)
+            )
+            .unwrap(),
+            CommandResult::Success
+        ));
+    };
+    select(&mut state, MemberReader::OriginalMountAdoption);
+    let declined = transfer(PARENT, 1, Effect::Adopt);
+    assert_eq!(apply(&mut state, declined), Decision::OriginMismatch);
+    select(&mut state, MemberReader::OriginalMountReconciliation);
+    // Selecting a new reader leaves a committed refusal intact.
+    assert_eq!(apply(&mut state, declined), Decision::OriginMismatch);
+    let confirmed = transfer(PARENT, 2, Effect::Adopt);
+    assert_eq!(apply(&mut state, confirmed), Decision::Accepted);
+    assert_eq!(
+        state.mount_reference_view().unwrap().link_count().unwrap(),
+        1
+    );
+
+    let saved = state.snapshot().unwrap();
+    let destination = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&destination).unwrap();
+    let readers = StorageReaders {
+        mount_references: true,
+        original_mount_target: true,
+        original_mount_adoption: true,
+        ..Default::default()
+    };
+    assert!(restored
+        .restore_snapshot_for_reader(&saved, MembershipPolicy::Managed, readers)
+        .is_err());
+    restored
+        .restore_snapshot_for_reader(
+            &saved,
+            MembershipPolicy::Managed,
+            StorageReaders {
+                original_mount_reconciliation: true,
+                ..readers
+            },
+        )
+        .unwrap();
+    assert_eq!(apply(&mut restored, confirmed), Decision::Accepted);
+    assert_eq!(
+        restored
+            .mount_reference_view()
+            .unwrap()
+            .link_count()
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        apply(&mut restored, close()),
+        Decision::OriginalReferencesUnresolved
+    );
+    // A new request for a generation that already owns a grant cannot mint another.
+    assert_eq!(
+        apply(&mut restored, transfer(PARENT, 3, Effect::Adopt)),
+        Decision::OriginMismatch
+    );
+
+    for (sequence, raw) in [(1, vec![0xff]), (2, (-1i64).to_be_bytes().to_vec())] {
+        restored
+            .metadata
+            .set(I_LINKS_COUNT_KEY.as_bytes(), &raw)
+            .unwrap();
+        assert_eq!(
+            apply(&mut restored, transfer(OTHER, sequence, Effect::Adopt)),
+            Decision::OriginMismatch
+        );
+        assert_eq!(
+            restored.metadata.get(I_LINKS_COUNT_KEY.as_bytes()).unwrap(),
+            Some(raw)
+        );
+    }
 }

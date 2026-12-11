@@ -133,13 +133,15 @@ async fn missing_committed_tail_preserves_working_state() {
     refused(InvalidImage::MissingCommittedTail).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn full_member_checks_the_raft_cut_before_enqueuing_a_snapshot() {
+async fn check_full_member_snapshot(prepared_files: bool) {
     use nexus_raft::raft::{RaftConfig, ZoneConsensus};
     use raft::eraftpb::{Message, MessageType};
 
     let root = tempfile::tempdir().unwrap();
     let log = RaftStorage::open(root.path()).unwrap();
+    if prepared_files {
+        log.prepare_file_reader().unwrap();
+    }
     let conf = ConfState {
         voters: vec![1, 2, 3],
         ..Default::default()
@@ -147,7 +149,7 @@ async fn full_member_checks_the_raft_cut_before_enqueuing_a_snapshot() {
     log.set_conf_state(&conf).unwrap();
     let store = RedbStore::open(root.path().join("sm")).unwrap();
     let app = FullStateMachine::new(&store).unwrap();
-    let (handle, _driver) = ZoneConsensus::new(
+    let (handle, mut driver) = ZoneConsensus::new(
         RaftConfig {
             id: 2,
             skip_bootstrap: true,
@@ -160,6 +162,9 @@ async fn full_member_checks_the_raft_cut_before_enqueuing_a_snapshot() {
     .unwrap();
     let donor = RedbStore::open_temporary().unwrap();
     let mut donor = FullStateMachine::new(&donor).unwrap();
+    if prepared_files {
+        donor.apply(3, &Command::EnableFileFormat).unwrap();
+    }
     donor.apply(4, &put(b"sender image")).unwrap();
     let snap = full_image(&donor, &conf);
 
@@ -178,4 +183,26 @@ async fn full_member_checks_the_raft_cut_before_enqueuing_a_snapshot() {
     assert!(handle.step(message.clone()).await.is_err());
     message.set_snapshot(snap);
     handle.step(message).await.unwrap();
+    driver.process_messages();
+    driver.advance().await.unwrap();
+    assert_eq!(handle.applied_index(), 4);
+    handle
+        .with_state_machine(|app| {
+            assert_eq!(
+                app.get_metadata("/file").unwrap().as_deref(),
+                Some(b"sender image".as_slice())
+            );
+            assert_eq!(app.file_format_enabled().unwrap(), prepared_files);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_member_checks_the_raft_cut_before_enqueuing_a_snapshot() {
+    check_full_member_snapshot(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_full_member_installs_the_file_image_at_its_committed_index() {
+    check_full_member_snapshot(true).await;
 }

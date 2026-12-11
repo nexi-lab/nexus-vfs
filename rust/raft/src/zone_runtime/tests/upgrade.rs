@@ -151,7 +151,7 @@ fn journaled_mount_selection_preserves_an_existing_parent_identity() {
             .unwrap();
         assert_eq!(
             mounts::select_mount_parent(&handle, None).await.unwrap(),
-            (physical, None)
+            mounts::ParentSlot::Selected(physical, None)
         );
         let mut earlier_parent = physical;
         earlier_parent[0] ^= 1;
@@ -178,7 +178,7 @@ fn journaled_mount_selection_preserves_an_existing_parent_identity() {
             mounts::select_mount_parent(&handle, Some("/absent"))
                 .await
                 .unwrap(),
-            (earlier_parent, None)
+            mounts::ParentSlot::Selected(earlier_parent, None)
         );
         assert!(handle.qualify_mount_parent(physical, None).await.is_err());
         assert!(!node.confirmed_read(|sm| sm.reports_mounts()).await.unwrap());
@@ -480,5 +480,121 @@ fn deletion_recovery_uses_the_published_decision_across_cold_reopen() {
         backend.zone_deprovision(&request(operation)).unwrap(),
         recovered
     );
+    backend.zm.shutdown();
+}
+
+#[test]
+fn restating_an_older_whole_zone_mount_keeps_its_exact_row_and_reference_count() {
+    use crate::zone_handle::Consistency;
+    use crate::zone_manager::{encode_mount_metadata, MountDecl};
+    use kernel::kernel::vfs_proto::ZoneMutationHeader;
+
+    let (backend, journal, dir) = make_backend();
+    let parent = backend.zm.create_zone("parent").unwrap();
+    let target = backend.zm.create_zone("target").unwrap();
+    for group in [&parent, &target] {
+        assert!(group.wait_for_leader(Duration::from_secs(10)));
+    }
+    let path = "/books";
+    backend.zm.mount("parent", path, "target", true).unwrap();
+    let mut original = encode_mount_metadata(path, "parent", "target", "");
+    // A later writer's unknown length-delimited field 99 must also survive.
+    original.extend_from_slice(&[0x9a, 0x06, 0x01, b'x']);
+    parent
+        .set_metadata(path, original.clone(), Consistency::Sc)
+        .unwrap();
+
+    let mounts = [(path.into(), MountDecl::whole_zone("target"))].into();
+    backend.zm.bootstrap_static(&[], &mounts).unwrap();
+    assert!(backend.zm.apply_topology("parent").unwrap());
+    assert_eq!(parent.get_metadata(path).unwrap().as_ref(), Some(&original));
+
+    backend.zm.mount("parent", path, "target", true).unwrap();
+    let request = ZoneMountRequest {
+        parent_zone_id: "parent".into(),
+        mount_path: path.into(),
+        target_zone_id: "target".into(),
+        mutation: Some(ZoneMutationHeader {
+            operation_id: "confirm-books".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let driver = encode_mount_metadata("/disk", "parent", "parent", "");
+    parent
+        .set_metadata("/disk", driver.clone(), Consistency::Sc)
+        .unwrap();
+    assert!(matches!(
+        backend.zone_mount(&request),
+        Err(ZoneRuntimeError::RecoveryRequired(_))
+    ));
+    drop((parent, target, journal));
+    backend.zm.shutdown();
+    drop(backend);
+
+    use crate::raft::{
+        mount_backup::MountBackup, mount_parent::VerifiedMountReplica, RaftStorage, ZonePersistence,
+    };
+    use sha2::{Digest, Sha256};
+    let stopped = |zone: &str| {
+        let replica = ZonePersistence::open(dir.path(), zone).unwrap();
+        let digest = |file| Sha256::digest(std::fs::read(file).unwrap()).into();
+        let backup = MountBackup {
+            raft_sha256: digest(RaftStorage::database_path(&replica.raft_path())),
+            state_sha256: digest(replica.sm_path()),
+        };
+        (replica, backup)
+    };
+    let (replica, parent_cut) = stopped("parent");
+    let (_, target_cut) = stopped("target");
+    let source =
+        VerifiedMountReplica::read(&replica, parent_cut.raft_sha256, parent_cut.state_sha256)
+            .unwrap();
+    let (backend, _journal) = open_backend(dir.path());
+    let rt = backend.zm.runtime_handle();
+    let registry = backend.zm.registry();
+    let voter = registry
+        .open_verified_mount_target("target", target_cut, &rt)
+        .unwrap();
+    let verified = registry.open_verified_mount_parent(source, &rt).unwrap();
+    let parent = backend.zm.get_zone("parent").unwrap();
+    let target = backend.zm.get_zone("target").unwrap();
+    for group in [&parent, &target] {
+        assert!(group.wait_for_leader(Duration::from_secs(10)));
+    }
+    let id = uuid::Uuid::now_v7();
+    rt.block_on(async {
+        assert_eq!(
+            voter.enroll(id).await.unwrap().decision,
+            crate::raft::mount_references::Decision::Accepted
+        );
+        assert_eq!(
+            verified
+                .adopt(path, &target, id, target_cut)
+                .await
+                .unwrap()
+                .status,
+            crate::raft::mount_parent::Status::Mounted
+        );
+    });
+    let original_receipt = backend.zone_mount(&request).unwrap();
+    assert_eq!(original_receipt.outcome, OUTCOME_MOUNTED);
+    assert_eq!(original_receipt.mount.as_ref().unwrap().i_links_count, 1);
+    let mut replay = backend.zone_mount(&request).unwrap();
+    assert!(replay.replayed);
+    replay.replayed = false;
+    assert_eq!(replay, original_receipt);
+    assert!(backend
+        .zm
+        .mount_subtree("parent", path, "target", "/other", true)
+        .is_err());
+    assert_eq!(parent.get_metadata(path).unwrap().as_ref(), Some(&original));
+    assert_eq!(
+        backend.zm.get_links_count_linearizable("target").unwrap(),
+        Some(1)
+    );
+
+    assert!(backend.zm.mount("parent", "/disk", "parent", true).is_err());
+    assert_eq!(parent.get_metadata("/disk").unwrap(), Some(driver));
     backend.zm.shutdown();
 }

@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nexus_raft::raft::message_bound::MAX_RAFT_MESSAGE_BYTES;
@@ -23,6 +23,7 @@ use nexus_raft::transport::proto::nexus::raft::{
 };
 use protobuf::Message as _;
 use raft_proto::eraftpb::MessageType;
+use tokio::sync::watch;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
 
@@ -37,10 +38,14 @@ pub const SWALLOW_NEXT_SNAPSHOT: u8 = 2;
 /// Drop the first ReadIndex response for each opaque context, including
 /// background probes. Only a repeated context can reach the reader.
 pub const LOSE_FIRST_READ_REPLY: u8 = 3;
+/// Hold the completing snapshot call while admitting earlier chunks and heartbeats.
+pub const HOLD_SNAPSHOT_COMPLETION: u8 = 4;
+/// Hold data-bearing log appends while admitting probes and heartbeats.
+pub const HOLD_LOG_ENTRIES: u8 = 5;
 
 /// The node's side of the network, as the other members see it.
 pub struct LossyLink {
-    mode: AtomicU8,
+    mode: watch::Sender<u8>,
     target: ZoneTransportServiceClient<Channel>,
     /// Snapshot transfers whose completing call was forwarded.
     pub snapshots_forwarded: AtomicUsize,
@@ -66,7 +71,7 @@ impl LossyLink {
         .max_decoding_message_size(MAX_RAFT_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_RAFT_MESSAGE_BYTES);
         let link = Arc::new(Self {
-            mode: AtomicU8::new(PASS),
+            mode: watch::channel(PASS).0,
             target,
             snapshots_forwarded: AtomicUsize::new(0),
             last_snapshot_index: AtomicU64::new(0),
@@ -88,7 +93,15 @@ impl LossyLink {
     }
 
     pub fn set(&self, mode: u8) {
-        self.mode.store(mode, Ordering::SeqCst);
+        self.mode.send_replace(mode);
+    }
+
+    async fn wait_while(&self, held: u8) {
+        let mut changes = self.mode.subscribe();
+        changes
+            .wait_for(|mode| *mode != held)
+            .await
+            .expect("link owns sender");
     }
 
     async fn step(
@@ -97,7 +110,11 @@ impl LossyLink {
     ) -> Result<Response<StepMessageResponse>, Status> {
         let message = raft_proto::eraftpb::Message::parse_from_bytes(&request.get_ref().message)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        match (self.mode.load(Ordering::SeqCst), message.get_msg_type()) {
+        let mode = *self.mode.borrow();
+        match (mode, message.get_msg_type()) {
+            (HOLD_LOG_ENTRIES, MessageType::MsgAppend) if !message.entries.is_empty() => {
+                self.wait_while(HOLD_LOG_ENTRIES).await;
+            }
             (STARVE, MessageType::MsgAppend) => {
                 return Err(Status::unavailable("lossy link: starving the learner"));
             }
@@ -124,7 +141,11 @@ impl LossyLink {
     ) -> Result<Response<SnapshotChunkResponse>, Status> {
         let call = request.get_ref();
         let completing = !call.message.is_empty();
-        match self.mode.load(Ordering::SeqCst) {
+        let mode = *self.mode.borrow();
+        match mode {
+            HOLD_SNAPSHOT_COMPLETION if completing => {
+                self.wait_while(HOLD_SNAPSHOT_COMPLETION).await
+            }
             STARVE => {
                 self.snapshots_refused.fetch_add(1, Ordering::SeqCst);
                 return Err(Status::unavailable("lossy link: starving the learner"));

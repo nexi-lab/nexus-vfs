@@ -109,8 +109,8 @@ impl ZoneRuntimeBackend {
             result => result,
         };
         let claim = match &view {
-            Ok(target) => crate::zone_op_journal::ClaimBinding::Retirement(target.binding),
-            Err(_) => crate::zone_op_journal::ClaimBinding::Ordinary,
+            Ok(target) => crate::zone_op_journal::OperationClaim::Retirement(target.binding),
+            Err(_) => crate::zone_op_journal::OperationClaim::Ordinary,
         };
         if let BeginOutcome::AlreadyInProgress(record) = self
             .journal
@@ -143,6 +143,9 @@ impl ZoneRuntimeBackend {
             })?;
             match receipt.decision {
                 Decision::Accepted => Ok(view.binding),
+                Decision::OriginalReferencesUnresolved => Err(ZoneRuntimeError::RecoveryRequired(format!(
+                    "zone '{}' retains original mounts whose parent references require reconciliation", req.zone_id
+                ))),
                 Decision::InUse => Err(ZoneRuntimeError::Conflict(format!(
                     "zone '{}' has outstanding mount grants",
                     req.zone_id

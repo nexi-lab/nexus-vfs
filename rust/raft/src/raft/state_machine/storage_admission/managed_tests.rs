@@ -1,4 +1,5 @@
 use super::*;
+use crate::raft::state_machine::Snapshot;
 use crate::raft::{Command, CommandResult, StateMachine, WitnessStateMachineInMemory};
 use crate::storage::RedbStore;
 
@@ -10,6 +11,9 @@ const REPLICA_READER: StorageReaders = StorageReaders {
     mount_declarations: false,
     mount_withdrawals: false,
     private_mounts: false,
+    original_mount_target: false,
+    original_mount_adoption: false,
+    original_mount_reconciliation: false,
     parent_mounts: false,
 };
 
@@ -213,7 +217,7 @@ fn membership_selection_survives_snapshot_reopen_without_founding_a_target() {
     assert!(reopened
         .restore_snapshot_for_reader(&first, MembershipPolicy::Managed, readers)
         .is_err());
-    let mut newer = Snapshot::decode(&first).unwrap();
+    let mut newer = Snapshot::<Vec<u8>>::decode(&first).unwrap();
     newer.last_applied = 4;
     assert!(reopened
         .restore_snapshot_for_reader(&newer.encode().unwrap(), MembershipPolicy::Managed, readers)

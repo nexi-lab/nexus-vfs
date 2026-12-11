@@ -96,14 +96,9 @@ impl ColdRead {
                         path.display()
                     ))
                 };
-                let scratch = tempfile::tempdir().map_err(scratch_error)?;
-                let copy = scratch.path().join("copy.redb");
-                io::copy(
-                    &mut source,
-                    &mut std::fs::File::create(&copy).map_err(scratch_error)?,
-                )
-                .map_err(scratch_error)?;
-                let db = Database::open(copy).map_err(|err| {
+                let mut copy = tempfile::tempfile().map_err(scratch_error)?;
+                io::copy(&mut source, &mut copy).map_err(scratch_error)?;
+                let db = Database::builder().create_file(copy).map_err(|err| {
                     super::RaftError::Storage(format!(
                         "recover temporary copy of {}: {err}",
                         path.display()
@@ -175,6 +170,20 @@ impl ZonePersistence {
         base.join(zone_id).join(TOMBSTONE_NAME).exists()
     }
 
+    /// Fail closed on an unreadable removal marker when verifying a backup.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn require_retained_backup(&self) -> super::Result<()> {
+        let path = self.zone_path.display();
+        if self.tombstone_path.try_exists().map_err(|error| {
+            super::RaftError::Storage(format!("inspect removal marker for {path}: {error}"))
+        })? {
+            return Err(super::RaftError::InvalidState(format!(
+                "replica {path} is marked for removal"
+            )));
+        }
+        Ok(())
+    }
+
     /// Does `dir` look like a zone's storage directory — the `raft/` + `sm` pair this
     /// type lays out?
     ///
@@ -188,6 +197,17 @@ impl ZonePersistence {
     /// than opened, which is the safe direction for a caller deciding what NOT to do.
     pub fn looks_like_zone_dir(dir: &Path) -> bool {
         dir.join("raft").is_dir() && dir.join("sm").exists()
+    }
+
+    /// A retained Raft directory or creation record identifies an allocated replica
+    /// even when both databases are missing.
+    pub fn has_replica_record(zone_dir: &Path) -> io::Result<bool> {
+        match std::fs::metadata(zone_dir.join("raft")) {
+            Ok(metadata) if metadata.is_dir() => return Ok(true),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        zone_dir.join(CREATION_EPOCH_NAME).try_exists()
     }
 
     pub fn raft_path(&self) -> PathBuf {

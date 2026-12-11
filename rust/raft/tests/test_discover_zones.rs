@@ -260,6 +260,52 @@ async fn discover_zones_returns_empty_on_pure_joiner() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discover_zones_reports_a_locked_hosted_root_and_recovers_on_retry() {
+    use nexus_raft::transport::TransportError;
+
+    let dir = TempDir::new().unwrap();
+    let id = mint_random_id();
+    write_node_id(dir.path(), id);
+    let (reader, bind) = make_node(id, dir.path()).await;
+
+    // Keep a real mount committed and its stores open while the discovery
+    // endpoint indexes the same root for on-demand materialization.
+    let (holder, _) = make_node(id, dir.path()).await;
+    holder.create_zone("root").unwrap();
+    let mounts = BTreeMap::from([(
+        "/shared".into(),
+        MountDecl {
+            zone: "sharedzone".into(),
+            subtree: "/team".into(),
+        },
+    )]);
+    holder
+        .bootstrap_static_async(vec!["sharedzone".to_owned()], mounts)
+        .await
+        .unwrap();
+    drive_apply_topology_to_convergence(&holder, "root").await;
+    reader.registry().index_persisted_zones().unwrap();
+    assert!(reader.registry().hosts("root"));
+    let endpoint = format!("http://{bind}");
+    let error = call_discover_zones_rpc(&endpoint, None, 5)
+        .await
+        .unwrap_err();
+    let TransportError::Status(status) = error else {
+        panic!("expected a gRPC status, got {error}");
+    };
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert!(!status.message().contains(dir.path().to_str().unwrap()));
+
+    holder.shutdown_async().await;
+    let zones = call_discover_zones_rpc(&endpoint, None, 5).await.unwrap();
+    assert_eq!(zones.len(), 1);
+    assert_eq!(zones[0].mount_path, "/shared");
+    assert_eq!(zones[0].zone_id, "sharedzone");
+    assert_eq!(zones[0].target_subtree, "/team");
+    reader.shutdown_async().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn discover_zones_picks_up_dt_mount_entries_added_at_runtime() {
     // Phase F contract: runtime-added mounts (via `mount()` or a
     // `share --mount-at`) are visible on the very next DiscoverZones

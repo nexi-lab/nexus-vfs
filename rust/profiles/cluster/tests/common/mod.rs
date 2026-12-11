@@ -21,8 +21,8 @@ use kernel::kernel::vfs_proto::{
     zone_runtime_service_client::ZoneRuntimeServiceClient, CallRequest, DeleteRequest,
     GetRuntimeCapabilitiesRequest, GetZoneOperationRequest, IpcPathRequest, MkdirRequest,
     PingRequest, ReadRequest, ReaddirRequest, SetattrRequest, SetattrResponse, StatRequest,
-    StatResponse, StreamReadAtRequest, StreamWriteRequest, WatchRequest, WriteRequest,
-    ZoneCreateRequest, ZoneDeprovisionRequest, ZoneJoinRequest, ZoneMountRequest,
+    StatResponse, StreamReadAtRequest, StreamWriteRequest, StreamWriteResponse, WatchRequest,
+    WriteRequest, ZoneCreateRequest, ZoneDeprovisionRequest, ZoneJoinRequest, ZoneMountRequest,
     ZoneMutationHeader, ZoneRemoveReplicaRequest, ZoneStatusRequest, ZoneUnmountRequest,
 };
 use lib::transport_primitives::{AgentCredential, LoadedCredential};
@@ -41,7 +41,19 @@ pub fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_nexusd-cluster")
 }
 
-/// Copy a complete stopped fixture into an independent directory.
+/// Record the operator's voting role before a joiner opens its empty Raft disk.
+pub fn declare_voter(identity_dir: &std::path::Path, zone: &str) {
+    use nexus_raft::identity::{load, persist_zone_intent, IdentityZoneRole};
+    let identity = load(identity_dir).expect("read joiner identity");
+    persist_zone_intent(identity_dir, &identity, zone, IdentityZoneRole::Voter)
+        .expect("declare voter intent");
+}
+
+mod ports;
+#[allow(unused_imports)] // Each integration test uses a different subset of the harness.
+pub use ports::{free_port, free_port_pair};
+
+/// Copy a stopped test node or zone volume to a new directory.
 pub fn copy_stopped_data(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -56,18 +68,6 @@ pub fn copy_stopped_data(from: &std::path::Path, to: &std::path::Path) {
         }
     }
 }
-
-/// Record the operator's voting role before a joiner opens its empty Raft disk.
-pub fn declare_voter(identity_dir: &std::path::Path, zone: &str) {
-    use nexus_raft::identity::{load, persist_zone_intent, IdentityZoneRole};
-    let identity = load(identity_dir).expect("read joiner identity");
-    persist_zone_intent(identity_dir, &identity, zone, IdentityZoneRole::Voter)
-        .expect("declare voter intent");
-}
-
-mod ports;
-#[allow(unused_imports)] // Each integration test uses a different subset of the harness.
-pub use ports::{free_port, free_port_pair};
 
 /// A spawned `nexusd-cluster`, killed on drop. Reader threads capture
 /// stdout+stderr into a shared buffer, so `drain()` can read a refusal's prose
@@ -1009,17 +1009,27 @@ impl Vfs {
         token: &str,
     ) -> Result<u64, String> {
         let r = self
-            .c
+            .stream_write_raw(path, data, token)
+            .await
+            .map_err(|e| format!("stream_write rpc: {e}"))?;
+        err_if(r.is_error, &r.error_payload, "stream_write")?;
+        Ok(r.offset)
+    }
+
+    pub async fn stream_write_raw(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        token: &str,
+    ) -> Result<StreamWriteResponse, tonic::Status> {
+        self.c
             .stream_write_nowait(StreamWriteRequest {
                 path: path.to_string(),
                 data: data.to_vec(),
                 auth_token: token.to_string(),
             })
             .await
-            .map_err(|e| format!("stream_write rpc: {e}"))?
-            .into_inner();
-        err_if(r.is_error, &r.error_payload, "stream_write")?;
-        Ok(r.offset)
+            .map(|r| r.into_inner())
     }
 
     pub async fn stream_collect_all(&mut self, path: &str, token: &str) -> Result<Vec<u8>, String> {

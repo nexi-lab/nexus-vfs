@@ -151,6 +151,24 @@ impl ZoneHandle {
             .map(Some)
     }
 
+    async fn confirm_declared_mount(
+        &self,
+        path: &str,
+        target: &ZoneHandle,
+        selected: &SelectedMount,
+    ) -> Result<Status> {
+        target
+            .node
+            .read_published_mount(
+                self.zone_id(),
+                path,
+                target.zone_id(),
+                Some(selected),
+                |_| Ok(Status::Mounted),
+            )
+            .await
+    }
+
     async fn declare_mount(
         &self,
         path: &str,
@@ -163,15 +181,17 @@ impl ZoneHandle {
                 .confirmed_read(|sm| sm.declared_slot(self.zone_id(), path, selection))
         };
         let (parent, slot) = match observe().await? {
+            DeclaredSlot::Published(slot) => {
+                return self.confirm_declared_mount(path, target, &slot).await
+            }
             DeclaredSlot::Owned(parent, slot) => (parent, slot),
             DeclaredSlot::Unenrolled(_) if !target_open => {
                 return Ok(Status::TargetRefused(Decision::Closed))
             }
             DeclaredSlot::Unenrolled(inventory) => {
-                let occupied =
-                    tokio::task::spawn_blocking(move || inventory.first_mount_path(None))
-                        .await
-                        .map_err(|error| RaftError::Storage(error.to_string()))??;
+                let occupied = tokio::task::spawn_blocking(move || inventory.first_mount_path())
+                    .await
+                    .map_err(|error| RaftError::Storage(error.to_string()))??;
                 if let Some(path) = occupied {
                     return Err(RaftError::InvalidState(format!(
                         "existing mount {path} requires parent enrollment"
@@ -207,14 +227,23 @@ impl ZoneHandle {
                     .status
             }
         };
-        if status != Status::Pending {
-            return Ok(status);
+        match status {
+            Status::Pending => {
+                self.settle_next_mount(selection.target, target).await?;
+            }
+            // Another caller may have settled the same declaration before our proposal.
+            Status::Mounted => {}
+            other => return Ok(other),
         }
-        self.settle_next_mount(selection.target, target).await?;
-        Ok(match observe().await? {
-            DeclaredSlot::Owned(id, status) if id == parent => status.unwrap_or(Status::Missing),
-            _ => Status::WrongParent,
-        })
+        match observe().await? {
+            DeclaredSlot::Published(slot) if slot.parent == parent => {
+                self.confirm_declared_mount(path, target, &slot).await
+            }
+            DeclaredSlot::Owned(id, status) if id == parent => {
+                Ok(status.unwrap_or(Status::Missing))
+            }
+            _ => Ok(Status::WrongParent),
+        }
     }
 
     pub async fn accept_parent_mount(

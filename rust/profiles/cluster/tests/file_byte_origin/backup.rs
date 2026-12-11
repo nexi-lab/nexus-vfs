@@ -1,12 +1,92 @@
 use super::common;
+#[path = "backup/disks.rs"]
+mod disks;
+#[path = "backup/mounts.rs"]
+mod mounts;
+#[path = "backup/nested.rs"]
+mod nested;
+use disks::{Disks, Layout};
 use nexus_raft::raft::{
     file_publication_trials::{ImportPage, Operation, PAGE},
     Command, CommandResult,
 };
+use nexus_raft::transport::TlsConfig;
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command as Cli, time::Duration};
 
 const BUDGET: Duration = Duration::from_secs(60);
+
+fn node_tls(data: &Path) -> TlsConfig {
+    let tls = data.join("tls");
+    TlsConfig {
+        ca_pem: fs::read(tls.join("ca.pem")).unwrap(),
+        cert_pem: fs::read(tls.join("node.pem")).unwrap(),
+        key_pem: fs::read(tls.join("node-key.pem")).unwrap(),
+    }
+}
+
+async fn elected_zone(data: &Path, port: u16, zone: &str) -> nexus_raft::transport::RaftApiClient {
+    use lib::transport_primitives::SharedTlsConfig;
+    use nexus_raft::transport::{ClientConfig, RaftApiClient};
+    let config = ClientConfig {
+        tls: SharedTlsConfig::new(Some(node_tls(data))),
+        ..Default::default()
+    };
+    let mut client = RaftApiClient::connect(&format!("https://127.0.0.1:{port}"), config)
+        .await
+        .unwrap()
+        .with_zone_id(zone.into());
+    tokio::time::timeout(BUDGET, async {
+        while !client.get_cluster_info().await.unwrap().is_leader {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the released zone elects its original voter");
+    client
+}
+
+async fn open_node(
+    binary: &str,
+    root: &Path,
+    port: u16,
+) -> (common::Daemon, common::ZoneRuntime, common::Vfs) {
+    open_node_with_topology(binary, root, port, &["--cluster-init", "base"]).await
+}
+
+async fn open_node_with_topology(
+    binary: &str,
+    root: &Path,
+    port: u16,
+    topology: &[&str],
+) -> (common::Daemon, common::ZoneRuntime, common::Vfs) {
+    let address = format!("127.0.0.1:{port}");
+    let data = root.join("data");
+    let identity = root.join("identity");
+    let disk = root.join("disk");
+    let mut args = vec![
+        "--bind-addr",
+        &address,
+        "--advertise-addr",
+        &address,
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--identity-dir",
+        identity.to_str().unwrap(),
+        "--root-path",
+        disk.to_str().unwrap(),
+    ];
+    args.extend_from_slice(topology);
+    let mut daemon =
+        common::Daemon::spawn_binary(binary, &args, &[("RUST_LOG", common::LOG_FILTER)]);
+    daemon.wait_ready(BUDGET).await.unwrap();
+    let tls = node_tls(&data);
+    let operator =
+        common::ZoneRuntime::dial_tls(port, &tls.ca_pem, &tls.cert_pem, &tls.key_pem, BUDGET).await;
+    let files =
+        common::Vfs::connect_mtls(port, &tls.ca_pem, &tls.cert_pem, &tls.key_pem, BUDGET).await;
+    (daemon, operator, files)
+}
 
 fn inspect(data: &Path, zone: &str, mode: &[&str]) -> std::process::Output {
     Cli::new(common::bin())
@@ -36,7 +116,7 @@ fn backup_evidence(inventory: &Value, ledger_file: &str, ledger_body: &[u8]) -> 
     for record in inventory["files"].as_array().unwrap() {
         let path = record["path"].as_str().unwrap();
         let (file, body) = match path {
-            "/ledger" => (ledger_file, ledger_body),
+            "/files/ledger" => (ledger_file, ledger_body),
             "/empty" => ("empty", &[][..]),
             other => panic!("unexpected recorded file {other}"),
         };
@@ -58,13 +138,7 @@ fn publication_digest(report: &Value) -> [u8; 32] {
         .unwrap()
 }
 
-fn submit_original(
-    data: &Path,
-    old_digest: [u8; 32],
-    digest: [u8; 32],
-    stale: &[u8],
-    confirmed: &[u8],
-) {
+fn submit_import(data: &Path, zone_id: &str, attempts: &[(&str, &[u8], [u8; 32], bool)]) {
     let node_id = nexus_raft::distributed_coordinator::read_node_id(data)
         .unwrap()
         .unwrap();
@@ -87,7 +161,7 @@ fn submit_original(
         None,
     )
     .unwrap();
-    let zone = manager.get_zone("library").unwrap();
+    let zone = manager.get_zone(zone_id).unwrap();
     assert!(zone.wait_for_leader(BUDGET));
     let group = zone.consensus_node();
     manager.runtime_handle().block_on(async {
@@ -95,12 +169,7 @@ fn submit_original(
             group.enable_file_format().await.unwrap(),
             CommandResult::Success
         ));
-        for (key, body, receipt, expect_ready) in [
-            ("/empty", &[][..], digest, false),
-            ("/ledger", stale, old_digest, false),
-            ("/ledger", stale, digest, false),
-            ("/ledger", confirmed, digest, true),
-        ] {
+        for &(key, body, receipt, expect_ready) in attempts {
             let attributes = group
                 .read_linearizable(|sm| sm.get_metadata(key))
                 .await
@@ -156,39 +225,20 @@ fn submit_original(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
+#[ignore = "requires the prior release and the signed local connector fixture"]
 async fn trusted_backup_selects_only_the_original_file_versions() {
     let prior = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     let data = root.join("data");
     let identity = root.join("identity");
-    let disk = root.join("disk");
+    let disks = Disks::new(root);
+    let native_bytes = vec![65; PAGE * 2 + 11];
+    fs::write(disks.native.join("ledger"), &native_bytes).unwrap();
     let port = common::free_port_pair();
     let address = format!("127.0.0.1:{port}");
-    let start = |binary: &str| {
-        common::Daemon::spawn_binary(
-            binary,
-            &[
-                "--data-dir",
-                data.to_str().unwrap(),
-                "--identity-dir",
-                identity.to_str().unwrap(),
-                "--root-path",
-                disk.to_str().unwrap(),
-                "--bind-addr",
-                &address,
-                "--advertise-addr",
-                &address,
-                "--cluster-init",
-                "library",
-                "--cluster-init-mount",
-                "/shared=library",
-            ],
-            &[("RUST_LOG", common::LOG_FILTER)],
-        )
-    };
-    let mut daemon = start(&prior);
+    let start = |binary: &str, layout| disks.start(binary, &address, layout);
+    let mut daemon = start(&prior, Layout::Original);
     daemon
         .wait_for_log("VFS data plane ready", BUDGET)
         .await
@@ -223,14 +273,15 @@ async fn trusted_backup_selects_only_the_original_file_versions() {
     let prior_body = vec![17; PAGE * 2 + 11];
     let mut body = prior_body.clone();
     body[PAGE] = 41;
-    let mut daemon = start(&prior);
+    let mut daemon = start(&prior, Layout::Original);
     daemon
         .wait_for_log("VFS data plane ready", BUDGET)
         .await
         .unwrap();
     let mut agent = common::Vfs::connect_as_agent(port, &credential, BUDGET).await;
+    agent.mkdir("/shared/files", "").await.unwrap();
     agent
-        .write_file("/shared/ledger", &prior_body, "")
+        .write_file("/shared/files/ledger", &prior_body, "")
         .await
         .unwrap();
     agent.write_file("/shared/empty", &[], "").await.unwrap();
@@ -251,15 +302,21 @@ async fn trusted_backup_selects_only_the_original_file_versions() {
     };
     let old_evidence = backup_evidence(&first, "older/ledger", &prior_body);
     let old_digest = publication_digest(&json_output(verify(&old_evidence)));
-    let mut daemon = start(&prior);
+    let mut daemon = start(&prior, Layout::Original);
     daemon
         .wait_for_log("VFS data plane ready", BUDGET)
         .await
         .unwrap();
     let mut agent = common::Vfs::connect_as_agent(port, &credential, BUDGET).await;
-    agent.write_file("/shared/ledger", &body, "").await.unwrap();
-    let original = agent.stat("/shared/ledger", "").await.unwrap();
-    assert_eq!(agent.read_file("/shared/ledger", "").await.unwrap(), body);
+    agent
+        .write_file("/shared/files/ledger", &body, "")
+        .await
+        .unwrap();
+    let original = agent.stat("/shared/files/ledger", "").await.unwrap();
+    assert_eq!(
+        agent.read_file("/shared/files/ledger", "").await.unwrap(),
+        body
+    );
     drop((agent, daemon));
     let current = json_output(inspect(&data, "library", &["--file-records"]));
     fs::write(backup.join("ledger"), &body).unwrap();
@@ -279,7 +336,7 @@ async fn trusted_backup_selects_only_the_original_file_versions() {
     };
     let index = files
         .iter()
-        .position(|row| row["path"] == "/ledger")
+        .position(|row| row["path"] == "/files/ledger")
         .unwrap();
     let mut wrong = evidence.clone();
     wrong["files"][index]["file"] = "older/ledger".into();
@@ -309,7 +366,7 @@ async fn trusted_backup_selects_only_the_original_file_versions() {
     wrong["zone"] = "other".into();
     reject(&wrong, "expected 'library'");
     wrong = evidence.clone();
-    wrong["files"][index]["file"] = "../disk/ledger".into();
+    wrong["files"][index]["file"] = "../disk/files/ledger".into();
     reject(&wrong, "under the manifest directory");
     let report = json_output(verify(&evidence));
     assert_eq!(
@@ -323,43 +380,115 @@ async fn trusted_backup_selects_only_the_original_file_versions() {
     assert_eq!(report["source"], current["source"]);
     let manifest = publication_digest(&report);
     assert_ne!(old_digest, manifest);
+    // Released nodes persist the overlay in the parent even after the disk is detached.
+    let mut overlapping = start(&prior, Layout::Overlapping);
+    overlapping
+        .wait_for_log("VFS data plane ready", BUDGET)
+        .await
+        .unwrap();
+    drop(overlapping);
+    let previous_mounts = json_output(inspect(&data, "library", &["--mounts"]));
+    let mount = previous_mounts["published_mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["path"] == "/files")
+        .unwrap();
+    assert_eq!(mount["driver_declaration"], true);
+    assert!(mount["grant"].is_null());
+    assert_eq!(fs::read(disks.legacy.join("files/ledger")).unwrap(), body);
+    assert_eq!(fs::read(disks.native.join("ledger")).unwrap(), native_bytes);
+    assert_eq!(
+        publication_digest(&json_output(verify(&evidence))),
+        manifest
+    );
+
     let path = data.clone();
     let stale = prior_body.clone();
     let checked = body.clone();
     tokio::task::spawn_blocking(move || {
-        submit_original(&path, old_digest, manifest, &stale, &checked)
+        submit_import(
+            &path,
+            "library",
+            &[
+                ("/empty", &[], manifest, false),
+                ("/files/ledger", &stale, old_digest, false),
+                ("/files/ledger", &stale, manifest, false),
+                ("/files/ledger", &checked, manifest, true),
+            ],
+        )
     })
     .await
     .unwrap();
-    fs::write(disk.join("ledger"), &prior_body).unwrap();
-    for _ in 0..2 {
-        let mut daemon = start(common::bin());
+    fs::write(disks.legacy.join("files/ledger"), &prior_body).unwrap();
+    let next_file = b"replicated version after cutover";
+    let next_disk = b"native version after cutover";
+    for first in [true, false] {
+        if !first {
+            let mut previous = start(&prior, Layout::Original);
+            let logs = previous
+                .wait_exit(BUDGET)
+                .await
+                .expect("the released reader must refuse the prepared storage before serving");
+            assert!(
+                logs.contains("unsupported Raft log-boundary format"),
+                "{logs}"
+            );
+        }
+        let mut daemon = start(common::bin(), Layout::Separated);
         daemon
             .wait_for_log("VFS data plane ready", BUDGET)
             .await
             .unwrap();
         let mut agent = common::Vfs::connect_as_agent(port, &credential, BUDGET).await;
-        assert_eq!(agent.read_file("/shared/ledger", "").await.unwrap(), body);
-        assert!(agent
-            .read_file("/shared/empty", "")
-            .await
-            .unwrap()
-            .is_empty());
-        let restored = agent.stat("/shared/ledger", "").await.unwrap();
+        let file_bytes = if first { body.as_slice() } else { next_file };
+        let disk_bytes = if first {
+            native_bytes.as_slice()
+        } else {
+            next_disk
+        };
+        for (path, expected) in [
+            ("/shared/files/ledger", file_bytes),
+            ("/ordinary/ledger", file_bytes),
+            ("/media/files/ledger", disk_bytes),
+            ("/mounted/ledger", disk_bytes),
+            ("/shared/empty", &[][..]),
+        ] {
+            assert_eq!(
+                sha256(&agent.read_file(path, "").await.unwrap()),
+                sha256(expected),
+                "{path}"
+            );
+        }
+        assert_eq!(fs::read(disks.native.join("ledger")).unwrap(), disk_bytes);
         assert_eq!(
-            (
-                restored.gen,
-                restored.version,
-                restored.size,
-                &restored.content_id
-            ),
-            (
-                original.gen,
-                original.version,
-                original.size,
-                &original.content_id
-            )
+            fs::read(disks.legacy.join("files/ledger")).unwrap(),
+            prior_body
         );
-        assert_eq!(fs::read(disk.join("ledger")).unwrap(), prior_body);
+        if first {
+            let restored = agent.stat("/shared/files/ledger", "").await.unwrap();
+            assert_eq!(
+                (
+                    restored.gen,
+                    restored.version,
+                    restored.size,
+                    &restored.content_id
+                ),
+                (
+                    original.gen,
+                    original.version,
+                    original.size,
+                    &original.content_id
+                )
+            );
+            agent
+                .write_file("/ordinary/ledger", next_file, "")
+                .await
+                .unwrap();
+            agent
+                .write_file("/mounted/ledger", next_disk, "")
+                .await
+                .unwrap();
+        }
     }
 }
