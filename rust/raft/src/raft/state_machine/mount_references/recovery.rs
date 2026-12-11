@@ -33,6 +33,7 @@ impl OriginalTargetBackup {
         zone: &str,
         node_id: u64,
     ) -> Result<(RaftStorage, RedbStore)> {
+        replica.require_retained_backup()?;
         let history = RaftStorage::database_path(&replica.raft_path());
         let state_path = replica.sm_path();
         // Both hashes must match before redb can repair either file. The same locked

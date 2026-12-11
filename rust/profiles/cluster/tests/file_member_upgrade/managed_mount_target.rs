@@ -514,7 +514,7 @@ fn original_target_enrollment_follows_new_voters_across_founder_loss() {
             .unwrap()
     };
     let backup = OriginalTargetBackup {
-        raft_sha256: hash(&RaftStorage::database_path(&disk.raft_path())),
+        raft_sha256: hash(&disk.raft_path().join("raft.redb")),
         state_sha256: hash(&disk.sm_path()),
     };
     let manager = founder.open_manager();
