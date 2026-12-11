@@ -274,9 +274,9 @@ fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_p
         mount_references::{Decision, Operation},
         ZoneLoadPolicy, ZonePersistence, ZoneRaftRegistry,
     };
-    let backup = |side: &str| {
+    let backup = |input: &Value| {
         let digest = |key: &str| {
-            hex::decode(manifest[side][key].as_str().unwrap())
+            hex::decode(input[key].as_str().unwrap())
                 .unwrap()
                 .try_into()
                 .unwrap()
@@ -286,8 +286,8 @@ fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_p
             state_sha256: digest("state_sha256"),
         }
     };
-    let original = backup("target");
-    let parent_backup = backup("parent");
+    let original = backup(&manifest["target"]);
+    let parent_backup = backup(&manifest["parent"]);
     let source = || {
         VerifiedMountReplica::read(
             &ZonePersistence::open(data, "root").unwrap(),
@@ -301,6 +301,13 @@ fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_p
         &ZonePersistence::open(data, "library").unwrap(),
         original.raft_sha256,
         original.state_sha256,
+    )
+    .unwrap();
+    let namesake_cut = backup(&image(namesake, "library"));
+    let namesake_source = VerifiedMountReplica::read(
+        &ZonePersistence::open(namesake, "library").unwrap(),
+        namesake_cut.raft_sha256,
+        namesake_cut.state_sha256,
     )
     .unwrap();
     let checkpoint = source();
@@ -342,7 +349,7 @@ fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_p
         .unwrap();
     let group = manager.get_zone("library").unwrap();
     assert!(group.wait_for_leader(super::BUDGET));
-    let base_cut = backup("base");
+    let base_cut = backup(&manifest["base"]);
     let base_voter = registry
         .open_verified_mount_target("base", base_cut, &rt)
         .unwrap();
@@ -404,6 +411,9 @@ fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_p
             let result = resumed.adopt(path, &base, base_id, base_cut).await.unwrap();
             assert_eq!(result.status, Status::Mounted, "{path}");
         }
+        assert!(VerifiedMountParent::resume(namesake_source, group.clone())
+            .await
+            .is_err());
         let intermediate = VerifiedMountParent::resume(library_source, group.clone())
             .await
             .unwrap();
