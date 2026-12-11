@@ -111,7 +111,7 @@ async fn lost_voting_majority_preserves_the_reachable_learners_original_reader()
     let runtime = tokio::runtime::Handle::current();
     let replica = learner.registry.join_zone(zone, false, &runtime).unwrap();
     let other = voter.registry.join_zone(zone, false, &runtime).unwrap();
-    let mut node = leader(&first, zone, &[2, 3]).await;
+    let mut node = settled_leader(&first, zone, &[2, 3]).await;
     for (id, address) in [(2, &learner.address), (3, &voter.address)] {
         assert!(first.registry.learn_peer_address(zone, id, address));
     }
