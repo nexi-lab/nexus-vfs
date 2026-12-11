@@ -137,6 +137,13 @@ pub struct FileActivation {
     pub(super) lineage: Id,
 }
 
+#[cfg(all(feature = "grpc", has_protos))]
+impl FileActivation {
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
+        bincode::deserialize(bytes).map_err(failed)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Operation {
     Start(Vec<u8>),

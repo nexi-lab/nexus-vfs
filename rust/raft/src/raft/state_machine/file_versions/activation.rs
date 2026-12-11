@@ -40,8 +40,7 @@ impl FullStateMachine {
         activation: &FileActivation,
     ) -> Result<CommandResult> {
         if let Some(previous) = objects.get(ZONE_PUBLICATION).map_err(failed)? {
-            let previous: FileActivation =
-                bincode::deserialize(previous.value()).map_err(failed)?;
+            let previous = FileActivation::decode(previous.value())?;
             return Ok(if previous.manifest == activation.manifest {
                 CommandResult::Success
             } else {

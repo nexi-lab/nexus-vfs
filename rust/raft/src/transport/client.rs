@@ -865,6 +865,34 @@ impl RaftApiClient {
         self.query(query, read_from_leader).await
     }
 
+    /// Read the data zone's selected publication lineage at its elected leader.
+    /// Only an explicit response from a supporting server can establish absence.
+    pub async fn get_file_publication(&mut self) -> Result<Option<uuid::Uuid>> {
+        let query = RaftQuery {
+            query: Some(ProtoQueryVariant::GetFilePublication(Default::default())),
+        };
+        let reply = self.query(query, true).await?;
+        if !reply.success {
+            return Err(TransportError::Rpc(reply.error.unwrap_or_else(|| {
+                "data zone did not confirm file publication".into()
+            })));
+        }
+        use super::proto::nexus::raft::raft_query_response::Result as QueryValue;
+        match reply.result.filter(|r| r.success).and_then(|r| r.result) {
+            Some(QueryValue::FilePublication(publication)) => publication
+                .lineage
+                .map(|bytes| {
+                    uuid::Uuid::from_slice(&bytes).map_err(|e| {
+                        TransportError::Rpc(format!("invalid file publication lineage: {e}"))
+                    })
+                })
+                .transpose(),
+            _ => Err(TransportError::Rpc(
+                "missing file publication result".into(),
+            )),
+        }
+    }
+
     /// Get lock information.
     pub async fn get_lock_info(
         &mut self,
@@ -1909,6 +1937,25 @@ pub async fn call_list_foreign_cas_rpc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_publication_has_distinct_wire_tags_from_released_lock_occupancy() {
+        use crate::transport::proto::nexus::raft::{
+            raft_query_response::Result as QueryValue, RaftQueryResponse,
+        };
+        use prost::Message;
+
+        // rc.23 uses query 4 and result 6 for lock occupancy.
+        let query = RaftQuery {
+            query: Some(ProtoQueryVariant::GetFilePublication(Default::default())),
+        };
+        let reply = RaftQueryResponse {
+            result: Some(QueryValue::FilePublication(Default::default())),
+            ..Default::default()
+        };
+        assert_eq!(query.encode_to_vec(), [0x2a, 0]); // query 5
+        assert_eq!(reply.encode_to_vec(), [0x3a, 0]); // result 7
+    }
 
     #[tokio::test]
     async fn test_client_pool() {
