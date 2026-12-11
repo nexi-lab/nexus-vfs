@@ -723,7 +723,20 @@ fn original_voter_can_finish_enrollment_after_a_raft_leadership_transfer() {
         transfer.from = founder_node.id();
         founder_node.step(transfer).await.unwrap();
         tokio::time::timeout(TIMEOUT, async {
-            while !founder_node.is_leader() || node.leader_id() != Some(founder.id) {
+            loop {
+                if founder_node.is_leader() && node.leader_id() == Some(founder.id) {
+                    let read = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        node.read_linearizable(|_| ()),
+                    )
+                    .await;
+                    if matches!(read, Ok(Ok(())))
+                        && founder_node.is_leader()
+                        && node.leader_id() == Some(founder.id)
+                    {
+                        break;
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
