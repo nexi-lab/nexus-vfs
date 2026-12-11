@@ -70,10 +70,15 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                     "target has no original enrollment".into(),
                 ));
             }
-            if !MemberReader::OriginalMountAdoption.included(active) {
-                self.select_member_reader(MemberReader::OriginalMountAdoption)
-                    .await
-                    .map_err(super::ReplicaPreparationError::before_storage_submission)?;
+            for reader in [
+                MemberReader::OriginalMountAdoption,
+                MemberReader::OriginalMountReconciliation,
+            ] {
+                if !reader.included(active) {
+                    self.select_member_reader(reader)
+                        .await
+                        .map_err(super::ReplicaPreparationError::before_storage_submission)?;
+                }
             }
         }
         self.submit_mount_reference(transfer, view).await

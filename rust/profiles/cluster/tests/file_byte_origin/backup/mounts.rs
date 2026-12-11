@@ -1,4 +1,12 @@
+#[path = "mounts/deficit.rs"]
+mod deficit;
 use super::{common, inspect, json_output, open_node, sha256};
+use nexus_raft::raft::{
+    mount_backup::{MountBackup, MountEnrollment, VerifiedMountParent},
+    mount_parent::{Status, VerifiedMountReplica},
+    mount_references::{Decision, Operation},
+    ZoneLoadPolicy, ZonePersistence, ZoneRaftRegistry,
+};
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 
@@ -9,91 +17,6 @@ fn image(data: &Path, zone: &str) -> Value {
         "raft_sha256": sha256(&fs::read(dir.join("raft/raft.redb")).unwrap()),
         "state_sha256": sha256(&fs::read(dir.join("sm")).unwrap())
     })
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
-async fn backup_verification_detects_an_unaccounted_original_mount() {
-    let prior = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path();
-    let data = root.join("data");
-    let port = common::free_port_pair();
-    {
-        let (_daemon, mut operator, _) = open_node(&prior, root, port).await;
-        assert_eq!(
-            operator
-                .zone_create("library", "create-library", "")
-                .await
-                .unwrap()
-                .outcome,
-            "CREATED"
-        );
-        assert_eq!(
-            operator
-                .zone_mount("root", "/runtime", "library", "mount-runtime", "")
-                .await
-                .unwrap()
-                .outcome,
-            "MOUNTED"
-        );
-    }
-    {
-        let (_daemon, _, mut files) = super::open_node_with_topology(
-            &prior,
-            root,
-            port,
-            &[
-                "--cluster-init",
-                "base,library",
-                "--cluster-init-mount",
-                "/declared=library",
-            ],
-        )
-        .await;
-        files.create_stream("/runtime/events", "").await.unwrap();
-        files
-            .stream_write("/runtime/events", b"same target", "")
-            .await
-            .unwrap();
-        let read = files
-            .stream_read_at("/declared/events", 0, "")
-            .await
-            .unwrap();
-        assert!(!read.is_error && read.data == b"same target");
-    }
-    let parent = image(&data, "root");
-    let target = image(&data, "library");
-    let path = root.join("mounts.json");
-    let verify = |routes: &[&str]| {
-        fs::write(
-            &path,
-            serde_json::to_vec(&json!({"parent": parent, "target": target, "paths": routes}))
-                .unwrap(),
-        )
-        .unwrap();
-        inspect(
-            &data,
-            "root",
-            &["--verify-mount-backup", path.to_str().unwrap()],
-        )
-    };
-    let pair = verify(&["/runtime", "/declared"]);
-    let error = String::from_utf8_lossy(&pair.stderr);
-    assert!(
-        !pair.status.success()
-            && pair.stdout.is_empty()
-            && error.contains("2 original routes")
-            && error.contains("target records 1 mount reference"),
-        "exit {}: {}; {}",
-        pair.status,
-        error,
-        String::from_utf8_lossy(&pair.stdout)
-    );
-    let single = json_output(verify(&["/runtime"]));
-    assert_eq!(single["observed"]["target"]["reference_count"], 1);
-    assert_eq!(parent, image(&data, "root"));
-    assert_eq!(target, image(&data, "library"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -292,15 +215,7 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
     let mixed_data = mixed.clone();
     let mut claims = current.clone();
     claims["base"] = image(&data, "base");
-    let inventory = json_output(inspect(&data, "root", &["--mounts"]));
-    let base_paths: Vec<String> = inventory["published_mounts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|route| route["target_zone"] == "base")
-        .map(|route| route["path"].as_str().unwrap().to_owned())
-        .collect();
-    assert!(!base_paths.is_empty());
+    let base_paths = released_base_paths(&data);
     tokio::task::spawn_blocking(move || {
         enroll_released_mounts(&retained_data, &mixed_data, &claims, &base_paths)
     })
@@ -352,25 +267,58 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
     reject(&mixed, &marked, "marked for removal");
 }
 
+fn released_base_paths(data: &Path) -> Vec<String> {
+    let inventory = json_output(inspect(data, "root", &["--mounts"]));
+    let base_paths: Vec<String> = inventory["published_mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|route| route["target_zone"] == "base")
+        .map(|route| route["path"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!base_paths.is_empty());
+    base_paths
+}
+
+fn backup(input: &Value) -> MountBackup {
+    let digest = |key: &str| {
+        hex::decode(input[key].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    };
+    MountBackup {
+        raft_sha256: digest("raft_sha256"),
+        state_sha256: digest("state_sha256"),
+    }
+}
+
+fn recovery_manager(data: &Path, zones: &[&str]) -> std::sync::Arc<nexus_raft::ZoneManager> {
+    let id = nexus_raft::distributed_coordinator::read_node_id(data)
+        .unwrap()
+        .unwrap();
+    let tls = data.join("tls");
+    nexus_raft::ZoneManager::with_node_id_opts(
+        "recovery",
+        id,
+        data.to_str().unwrap(),
+        vec![],
+        "127.0.0.1:0",
+        Some(nexus_raft::TlsFiles {
+            cert_path: tls.join("node.pem"),
+            key_path: tls.join("node-key.pem"),
+            ca_path: tls.join("ca.pem"),
+            ca_key_path: None,
+            join_token_hash: None,
+        }),
+        None,
+        None,
+        ZoneLoadPolicy::Only(zones.iter().map(|s| (*s).to_owned()).collect()),
+    )
+    .unwrap()
+}
+
 fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_paths: &[String]) {
-    use nexus_raft::raft::{
-        mount_backup::{MountBackup, MountEnrollment, VerifiedMountParent},
-        mount_parent::{Status, VerifiedMountReplica},
-        mount_references::{Decision, Operation},
-        ZoneLoadPolicy, ZonePersistence, ZoneRaftRegistry,
-    };
-    let backup = |input: &Value| {
-        let digest = |key: &str| {
-            hex::decode(input[key].as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap()
-        };
-        MountBackup {
-            raft_sha256: digest("raft_sha256"),
-            state_sha256: digest("state_sha256"),
-        }
-    };
     let original = backup(&manifest["target"]);
     let parent_backup = backup(&manifest["parent"]);
     let source = || {
@@ -402,31 +350,10 @@ fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_p
     .unwrap();
     let checkpoint = source();
     let restart_checkpoint = source();
-    let id = nexus_raft::distributed_coordinator::read_node_id(data)
-        .unwrap()
-        .unwrap();
-    let tls = data.join("tls");
-    let manager = nexus_raft::ZoneManager::with_node_id_opts(
-        "recovery",
-        id,
-        data.to_str().unwrap(),
-        vec![],
-        "127.0.0.1:0",
-        Some(nexus_raft::TlsFiles {
-            cert_path: tls.join("node.pem"),
-            key_path: tls.join("node-key.pem"),
-            ca_path: tls.join("ca.pem"),
-            ca_key_path: None,
-            join_token_hash: None,
-        }),
-        None,
-        None,
-        ZoneLoadPolicy::Only(vec![]),
-    )
-    .unwrap();
+    let manager = recovery_manager(data, &[]);
     let rt = manager.runtime_handle();
     let registry = manager.registry();
-    let wrong = ZoneRaftRegistry::new(namesake.into(), id);
+    let wrong = ZoneRaftRegistry::new(namesake.into(), manager.node_id());
     let rejected = wrong.open_verified_mount_target("library", original, &rt);
     assert!(rejected
         .err()
