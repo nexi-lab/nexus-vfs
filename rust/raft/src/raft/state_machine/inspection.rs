@@ -52,31 +52,44 @@ pub(super) fn with_namespace<T>(
     ColdRead::Audit.read(&replica.sm_path(), |txn| {
         // The state machine stays locked while reading the companion log.
         let disk = RaftStorage::inspect(&replica.raft_path())?;
-        let view = NamespaceView::open(txn)?;
-        let applied = view.applied_index()?;
-        let commit = disk.state.hard_state.commit;
-        if applied > commit || commit > disk.last_index {
-            return Err(failed(format!(
-                "inconsistent indices for '{zone}': applied {applied}, commit {commit}, last log {}",
-                disk.last_index
-            )));
-        }
-        let rows = view
-            .transaction()
-            .open_table(TableDefinition::new(TREE_CONTROL_STATE))
-            .map_err(failed)?;
-        let marker = rows
-            .get(storage_admission::requirement_key().as_slice())
-            .map_err(failed)?;
-        storage_admission::StorageFormat::decode(marker.as_ref().map(|row| row.value()))?;
-        let position = Position {
-            zone: zone.into(),
-            local_applied_index: applied,
-            local_commit_index: commit,
-            local_last_log_index: disk.last_index,
-        };
-        inspect(position, &view, &rows)
+        namespace_at(zone, txn, &disk, inspect)
     })
+}
+
+pub(super) fn namespace_at<T>(
+    zone: &str,
+    txn: redb::ReadTransaction,
+    disk: &crate::raft::storage::StoppedRaftState,
+    inspect: impl FnOnce(
+        Position,
+        &NamespaceView,
+        &ReadOnlyTable<&'static [u8], &'static [u8]>,
+    ) -> Result<T>,
+) -> Result<T> {
+    let view = NamespaceView::open(txn)?;
+    let applied = view.applied_index()?;
+    let commit = disk.state.hard_state.commit;
+    if applied > commit || commit > disk.last_index {
+        return Err(failed(format!(
+            "inconsistent indices for '{zone}': applied {applied}, commit {commit}, last log {}",
+            disk.last_index
+        )));
+    }
+    let rows = view
+        .transaction()
+        .open_table(TableDefinition::new(TREE_CONTROL_STATE))
+        .map_err(failed)?;
+    let marker = rows
+        .get(storage_admission::requirement_key().as_slice())
+        .map_err(failed)?;
+    storage_admission::StorageFormat::decode(marker.as_ref().map(|row| row.value()))?;
+    let position = Position {
+        zone: zone.into(),
+        local_applied_index: applied,
+        local_commit_index: commit,
+        local_last_log_index: disk.last_index,
+    };
+    inspect(position, &view, &rows)
 }
 
 pub(super) fn visit_entries(

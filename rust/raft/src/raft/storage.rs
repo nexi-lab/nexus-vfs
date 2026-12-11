@@ -133,38 +133,39 @@ impl RaftStorage {
     }
 
     /// Database file containing this replica's Raft log and HardState.
-    pub fn database_path(directory: &std::path::Path) -> std::path::PathBuf {
+    pub(crate) fn database_path(directory: &std::path::Path) -> std::path::PathBuf {
         directory.join(RAFT_DB_FILE)
     }
 
     /// Read one durable image without initializing or repairing the source.
     #[cfg(all(feature = "grpc", has_protos))]
     pub fn inspect(path: &std::path::Path) -> Result<StoppedRaftState> {
-        super::zone_persistence::ColdRead::Audit.read(&Self::database_path(path), |txn| {
-            let db_error = |err: redb::StorageError| RaftError::Storage(err.to_string());
-            let open = |name| {
-                txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(name))
-                    .map_err(|err| RaftError::Storage(err.to_string()))
-            };
-            let state = open(TREE_STATE)?;
-            let entries = open(TREE_ENTRIES)?;
-            let hard = state.get(KEY_HARD_STATE).map_err(db_error)?;
-            let conf = state.get(KEY_CONF_STATE).map_err(db_error)?;
-            let first = state.get(KEY_FIRST_INDEX).map_err(db_error)?;
-            let first_index =
-                reader_format::LogBoundary::decode(first.as_ref().map(|v| v.value()))?.index;
-            let last = entries.last().map_err(db_error)?;
-            Ok(StoppedRaftState {
-                state: decode_raft_state(
-                    hard.as_ref().map(|v| v.value()),
-                    conf.as_ref().map(|v| v.value()),
-                )?,
-                first_index,
-                last_index: last_entry_index(
-                    first_index,
-                    last.as_ref().map(|(key, _)| key.value()),
-                )?,
-            })
+        super::zone_persistence::ColdRead::Audit
+            .read(&Self::database_path(path), Self::inspect_transaction)
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn inspect_transaction(txn: redb::ReadTransaction) -> Result<StoppedRaftState> {
+        let db_error = |err: redb::StorageError| RaftError::Storage(err.to_string());
+        let open = |name| {
+            txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(name))
+                .map_err(|err| RaftError::Storage(err.to_string()))
+        };
+        let state = open(TREE_STATE)?;
+        let entries = open(TREE_ENTRIES)?;
+        let hard = state.get(KEY_HARD_STATE).map_err(db_error)?;
+        let conf = state.get(KEY_CONF_STATE).map_err(db_error)?;
+        let first = state.get(KEY_FIRST_INDEX).map_err(db_error)?;
+        let first_index =
+            reader_format::LogBoundary::decode(first.as_ref().map(|v| v.value()))?.index;
+        let last = entries.last().map_err(db_error)?;
+        Ok(StoppedRaftState {
+            state: decode_raft_state(
+                hard.as_ref().map(|v| v.value()),
+                conf.as_ref().map(|v| v.value()),
+            )?,
+            first_index,
+            last_index: last_entry_index(first_index, last.as_ref().map(|(key, _)| key.value()))?,
         })
     }
 
