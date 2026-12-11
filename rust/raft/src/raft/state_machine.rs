@@ -1415,7 +1415,8 @@ impl FullStateMachine {
                         // which meant the whole zone.
                         target_subtree: crate::zone_meta_store::subtree_or_whole_zone(
                             &proto.target_subtree,
-                        ),
+                        )
+                        .to_owned(),
                     })
                 } else if removed_mount_key == Some(key.as_str()) {
                     // Overwrite of prior DT_MOUNT with a non-mount entry
@@ -1783,7 +1784,8 @@ impl FullStateMachine {
                         // existed holds, and it means the whole zone.
                         subtree: crate::zone_meta_store::subtree_or_whole_zone(
                             &proto.target_subtree,
-                        ),
+                        )
+                        .to_owned(),
                     },
                 ));
             }

@@ -381,3 +381,65 @@ fn deletion_recovery_uses_the_published_decision_across_cold_reopen() {
     );
     backend.zm.shutdown();
 }
+
+#[test]
+fn restating_an_older_whole_zone_mount_keeps_its_exact_row_and_reference_count() {
+    use crate::zone_handle::Consistency;
+    use crate::zone_manager::{encode_mount_metadata, MountDecl};
+    use kernel::kernel::vfs_proto::ZoneMutationHeader;
+
+    let (backend, _journal, _dir) = make_backend();
+    let parent = backend.zm.create_zone("parent").unwrap();
+    let target = backend.zm.create_zone("target").unwrap();
+    for group in [&parent, &target] {
+        assert!(group.wait_for_leader(Duration::from_secs(10)));
+    }
+    let path = "/books";
+    backend.zm.mount("parent", path, "target", true).unwrap();
+    let mut original = encode_mount_metadata(path, "parent", "target", "");
+    // A later writer's unknown length-delimited field 99 must also survive.
+    original.extend_from_slice(&[0x9a, 0x06, 0x01, b'x']);
+    parent
+        .set_metadata(path, original.clone(), Consistency::Sc)
+        .unwrap();
+
+    let mounts = [(path.into(), MountDecl::whole_zone("target"))].into();
+    backend.zm.bootstrap_static(&[], &mounts).unwrap();
+    assert!(backend.zm.apply_topology("parent").unwrap());
+    assert_eq!(parent.get_metadata(path).unwrap().as_ref(), Some(&original));
+
+    let request = ZoneMountRequest {
+        parent_zone_id: "parent".into(),
+        mount_path: path.into(),
+        target_zone_id: "target".into(),
+        mutation: Some(ZoneMutationHeader {
+            operation_id: "confirm-books".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let original_receipt = backend.zone_mount(&request).unwrap();
+    assert_eq!(original_receipt.outcome, OUTCOME_MOUNTED);
+    assert_eq!(original_receipt.mount.as_ref().unwrap().i_links_count, 1);
+    let mut replay = backend.zone_mount(&request).unwrap();
+    assert!(replay.replayed);
+    replay.replayed = false;
+    assert_eq!(replay, original_receipt);
+    assert!(backend
+        .zm
+        .mount_subtree("parent", path, "target", "/other", true)
+        .is_err());
+    assert_eq!(parent.get_metadata(path).unwrap().as_ref(), Some(&original));
+    assert_eq!(
+        backend.zm.get_links_count_linearizable("target").unwrap(),
+        Some(1)
+    );
+
+    let driver = encode_mount_metadata("/disk", "parent", "parent", "");
+    parent
+        .set_metadata("/disk", driver.clone(), Consistency::Sc)
+        .unwrap();
+    assert!(backend.zm.mount("parent", "/disk", "parent", true).is_err());
+    assert_eq!(parent.get_metadata("/disk").unwrap(), Some(driver));
+    backend.zm.shutdown();
+}

@@ -108,6 +108,25 @@ pub(crate) fn encode_mount_metadata(
     proto.encode_to_vec()
 }
 
+/// Compare a declaration to the stored route without rewriting its metadata.
+/// An empty subtree in a same-zone row can designate a local driver.
+pub(crate) fn mount_points_to(
+    row: &crate::transport::proto::nexus::core::FileMetadata,
+    parent: &str,
+    target: &str,
+    subtree: &str,
+) -> bool {
+    use crate::zone_meta_store::subtree_or_whole_zone;
+
+    if row.entry_type != DT_MOUNT || row.target_zone_id != target {
+        return false;
+    }
+    if parent == target {
+        return row.target_subtree == subtree;
+    }
+    subtree_or_whole_zone(&row.target_subtree) == subtree_or_whole_zone(subtree)
+}
+
 /// Decode `FileMetadata` proto bytes.
 pub(crate) fn decode_file_metadata(
     bytes: &[u8],
@@ -1618,17 +1637,11 @@ impl ZoneManager {
         .transpose()
         .map_err(|e| RaftError::Raft(format!("decode existing: {}", e)))?;
 
-        if let Some(ref meta) = existing {
-            // The subtree is part of what this record SAYS, so a declaration
-            // that changed it is not already applied. Comparing only the target
-            // zone would silently keep an old whole-zone mount in place and the
-            // aliasing with it.
-            if meta.entry_type == DT_MOUNT
-                && meta.target_zone_id == target_zone
-                && meta.target_subtree == target_subtree
-            {
-                return Ok(());
-            }
+        if existing
+            .as_ref()
+            .is_some_and(|row| mount_points_to(row, parent_zone, target_zone, target_subtree))
+        {
+            return Ok(());
         }
 
         let mount_bytes =
@@ -1953,21 +1966,11 @@ impl ZoneManager {
         .map_err(|e| RaftError::Raft(format!("decode existing: {}", e)))?;
 
         if let Some(ref meta) = existing {
+            if mount_points_to(meta, parent_zone_id, target_zone_id, target_subtree) {
+                return Ok(());
+            }
             if meta.entry_type == DT_MOUNT {
                 if meta.target_zone_id == target_zone_id {
-                    // The subtree is part of a mount's identity (a whole-zone
-                    // mount and a subtree mount of the same zone are
-                    // DIFFERENT mounts — write_mount_entry compares both on
-                    // the topology path). Answering idempotent-success for a
-                    // same-target/different-subtree request would report a
-                    // mount that was not made; upgrading in place instead
-                    // would double-count the target's i_links (this path
-                    // has no ensure_links_count reconciliation), so a
-                    // subtree change is a refusal: unmount first.
-                    if meta.target_subtree == target_subtree {
-                        // Idempotent.
-                        return Ok(());
-                    }
                     return Err(RaftError::InvalidState(format!(
                         "Mount point '{}' already mounts a different subtree of zone '{}' \
                          ('{}' != '{}'); unmount first",
