@@ -483,3 +483,112 @@ fn target_quorum_loss_before_deprovision_leaves_the_original_request_retryable()
         assert_eq!(replay.completed_at_ms, receipt.completed_at_ms);
     });
 }
+
+#[test]
+fn original_target_enrollment_follows_new_voters_across_founder_loss() {
+    use nexus_raft::raft::{mount_references::OriginalTargetBackup, ZonePersistence};
+    let dir = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [founder, second, third] = [41, 42, 43].map(|id| Member::new(dir.path(), id, &ca, &key));
+    let previous = founder.open_manager();
+    assert!(previous.create_zone(ZONE).unwrap().wait_for_leader(TIMEOUT));
+    let config = ClientConfig {
+        tls: previous.registry().shared_tls(),
+        ..Default::default()
+    };
+    previous.runtime_handle().block_on(async {
+        write_marker(
+            &mut client(&founder.endpoint(), &config).await,
+            "before-enrollment",
+        )
+        .await;
+    });
+    previous.shutdown();
+    drop(previous);
+
+    let disk = ZonePersistence::open(&founder.data, ZONE).unwrap();
+    let hash = |p: &std::path::Path| {
+        ring::digest::digest(&ring::digest::SHA256, &std::fs::read(p).unwrap())
+            .as_ref()
+            .try_into()
+            .unwrap()
+    };
+    let backup = OriginalTargetBackup {
+        raft_sha256: hash(&RaftStorage::database_path(&disk.raft_path())),
+        state_sha256: hash(&disk.sm_path()),
+    };
+    let manager = founder.open_manager();
+    let rt = manager.runtime_handle();
+    let verified = manager
+        .registry()
+        .open_verified_mount_target(ZONE, backup, &rt)
+        .unwrap();
+    assert!(manager
+        .registry()
+        .get_node(ZONE)
+        .unwrap()
+        .wait_for_leader(TIMEOUT));
+    let receipt = rt
+        .block_on(verified.enroll(uuid::Uuid::from_bytes(TARGET)))
+        .unwrap();
+    assert_eq!(receipt.decision, Decision::Accepted);
+    drop(verified);
+
+    let mut online = Vec::new();
+    for member in [&second, &third] {
+        let replica = member.open_manager();
+        replica.join_zone(ZONE, true).unwrap();
+        rt.block_on(async {
+            member.join(&founder.endpoint(), ZONE, true, TIMEOUT).await;
+            await_local_marker(
+                &mut client(&member.endpoint(), &config).await,
+                "before-enrollment",
+            )
+            .await;
+            member.join(&founder.endpoint(), ZONE, false, TIMEOUT).await;
+            let node = replica.registry().get_node(ZONE).unwrap();
+            assert_eq!(
+                node.read_mount_reference_receipt(receipt.operation)
+                    .await
+                    .unwrap(),
+                Some(receipt.clone())
+            );
+        });
+        online.push((member, replica));
+    }
+    manager.shutdown();
+    drop(manager);
+    let (leader, _) = election(&online, &config);
+    let rt = online[leader].1.runtime_handle();
+    rt.block_on(async {
+        let member = online[leader].0;
+        let node = online[leader].1.registry().get_node(ZONE).unwrap();
+        let mut writer = client(&member.endpoint(), &config).await;
+        await_local_marker(&mut writer, "before-enrollment").await;
+        write_marker(&mut writer, "after-founder-loss").await;
+        assert_eq!(
+            node.read_mount_reference_receipt(receipt.operation)
+                .await
+                .unwrap(),
+            Some(receipt)
+        );
+        assert_eq!(
+            node.commit_mount_reference(Operation::Retire {
+                target: TARGET,
+                operation: [6; 16]
+            })
+            .await
+            .unwrap()
+            .decision,
+            Decision::OriginalReferencesUnresolved
+        );
+        await_local_marker(
+            &mut client(&online[1 - leader].0.endpoint(), &config).await,
+            "after-founder-loss",
+        )
+        .await;
+    });
+    for (_, manager) in online {
+        manager.shutdown();
+    }
+}
