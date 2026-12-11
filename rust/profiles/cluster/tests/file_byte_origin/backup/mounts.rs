@@ -84,14 +84,14 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
         !pair.status.success()
             && pair.stdout.is_empty()
             && error.contains("2 original routes")
-            && error.contains("1 unattributed reference"),
+            && error.contains("target records 1 mount reference"),
         "exit {}: {}; {}",
         pair.status,
         error,
         String::from_utf8_lossy(&pair.stdout)
     );
     let single = json_output(verify(&["/runtime"]));
-    assert_eq!(single["observed"]["target"]["unattributed_references"], 1);
+    assert_eq!(single["observed"]["target"]["reference_count"], 1);
     assert_eq!(parent, image(&data, "root"));
     assert_eq!(target, image(&data, "library"));
 }

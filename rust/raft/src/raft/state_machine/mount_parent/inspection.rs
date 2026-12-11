@@ -1,6 +1,6 @@
 //! Published routes observed on one stopped parent replica.
 use super::{identity_key, Parent};
-use crate::raft::state_machine::{inspection, mount_rows};
+use crate::raft::state_machine::{inspection, mount_references, mount_rows};
 use crate::raft::{RaftError, Result, ZonePersistence};
 use crate::zone_manager::DT_MOUNT;
 use serde::Serialize;
@@ -103,6 +103,7 @@ pub fn inspect_original_mount_backup(
         #[serde(flatten)]
         position: inspection::Position,
         physical_target: Option<String>,
+        reference_count: i64,
     }
 
     #[derive(Serialize)]
@@ -111,20 +112,21 @@ pub fn inspect_original_mount_backup(
         target: Target,
     }
 
-    let target = target.inspect(|position, _, rows| {
+    let target = target.inspect(|position, view, rows| {
         position.require_local_commit()?;
         if position.local_commit_index == 0 {
             return Err(RaftError::InvalidState(
                 "target has no committed history".into(),
             ));
         }
-        let physical = super::super::mount_references::target_state_in(rows)?;
+        let physical = mount_references::target_state_in(rows)?;
         if physical.is_some_and(|(_, open)| !open) {
             return Err(RaftError::InvalidState("the target was retired".into()));
         }
         Ok(Target {
             position,
             physical_target: physical.map(|(target, _)| id(target)),
+            reference_count: mount_references::link_count_in(view.transaction(), rows)?,
         })
     })?;
     let mut parent = parent.inspect(published_mounts)?;
@@ -146,6 +148,12 @@ pub fn inspect_original_mount_backup(
                 mount.path, target.position.zone
             )));
         }
+    }
+    if i64::try_from(paths.len()).map_or(true, |count| count > target.reference_count) {
+        return Err(RaftError::InvalidState(format!(
+            "backup includes {} original routes from '{}' to '{}', but the target records {} mount references",
+            paths.len(), parent.position.zone, target.position.zone, target.reference_count,
+        )));
     }
     Ok(Pair { parent, target })
 }
