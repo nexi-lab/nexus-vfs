@@ -675,7 +675,10 @@ impl RedbTree {
     where
         F: FnMut(&[u8], &[u8]) -> Result<bool>,
     {
-        for entry in Self::prefix_snapshot_in(txn, name, prefix)?.into_iter().flatten() {
+        for entry in Self::prefix_snapshot_in(txn, name, prefix)?
+            .into_iter()
+            .flatten()
+        {
             let (key, value) = entry?;
             if !f(key.value(), value.value())? {
                 break;
