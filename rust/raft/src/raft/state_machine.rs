@@ -2074,32 +2074,27 @@ impl FullStateMachine {
     }
 }
 
-/// Snapshot format for FullStateMachine.
-///
-/// ``stream_entries`` is serialized with a ``#[serde(default)]`` so
-/// snapshots produced before R19.1b' (no stream table) still restore —
-/// absent entries become an empty map on the target replica.
+/// Full replica state at one applied Raft index. Bincode stores fields in declaration order.
 #[derive(Debug, Serialize, Deserialize)]
-struct Snapshot {
+struct Snapshot<V> {
     /// All metadata entries.
-    metadata: HashMap<String, Vec<u8>>,
-    /// All stream entries (R19.1b').
+    metadata: HashMap<String, V>,
+    /// All stream entries.
     #[serde(default)]
-    stream_entries: HashMap<String, Vec<u8>>,
+    stream_entries: HashMap<String, V>,
     /// All cluster-control records, keyed by the composite ``namespace\0key``
     /// (NUL is valid UTF-8, so it round-trips through the `String` map).
-    /// ``serde(default)`` so pre-control-store snapshots still restore (empty).
     #[serde(default)]
-    control_state: HashMap<String, Vec<u8>>,
+    control_state: HashMap<String, V>,
     #[serde(skip)]
-    file_versions: snapshot_image::Rows,
+    file_versions: snapshot_image::Rows<V>,
     /// Advisory lock SSOT at snapshot time (clone of the BTreeMap).
     advisory: LockState,
     /// Last applied index.
     last_applied: u64,
 }
 
-impl Snapshot {
+impl<V> Snapshot<V> {
     fn validate_raft_cut(&self, index: u64) -> Result<()> {
         if self.last_applied != index {
             return Err(super::RaftError::InvalidState(format!(
@@ -2111,10 +2106,47 @@ impl Snapshot {
     }
 }
 
+// Bincode represents a byte sequence as its length followed by its contents.
+// Borrowing the contiguous payload lets admission and restore use the original image.
+type SnapshotView<'a> = Snapshot<&'a [u8]>;
+
+struct SnapshotValue(Vec<u8>);
+
+fn snapshot_rows(
+    tree: &RedbTree,
+    excluded_key: Option<&[u8]>,
+) -> Result<HashMap<String, SnapshotValue>> {
+    let mut rows = HashMap::new();
+    for row in tree.iter() {
+        let (key, value) = row?;
+        if Some(key.as_slice()) == excluded_key {
+            continue;
+        }
+        let key = String::from_utf8(key).map_err(|error| {
+            super::RaftError::Storage(format!(
+                "invalid snapshot key in {}: {}",
+                tree.name(),
+                error.utf8_error()
+            ))
+        })?;
+        rows.insert(key, SnapshotValue(value));
+    }
+    Ok(rows)
+}
+
+impl Serialize for SnapshotValue {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
 #[cfg(all(test, feature = "grpc", has_protos))]
 pub(crate) fn assert_snapshots_equal(left: &[u8], right: &[u8]) {
-    let left = Snapshot::decode(left).unwrap();
-    let right = Snapshot::decode(right).unwrap();
+    let left = SnapshotView::decode(left).unwrap();
+    let right = SnapshotView::decode(right).unwrap();
     assert_eq!(left.file_versions, right.file_versions);
     assert_eq!(left.metadata, right.metadata);
     assert_eq!(left.stream_entries, right.stream_entries);
@@ -2819,7 +2851,7 @@ impl StateMachine for FullStateMachine {
         policy: super::MembershipPolicy,
         readers: super::StorageReaders,
     ) -> Result<()> {
-        let snapshot = Snapshot::decode(data)?;
+        let snapshot = SnapshotView::decode(data)?;
         self.validate_owned_snapshot_reader(&snapshot, policy, readers)
     }
 
@@ -2859,7 +2891,7 @@ impl StateMachine for FullStateMachine {
                     return None;
                 }
                 let id = super::member_address::node_id(key)?;
-                Some((id, value.clone()))
+                Some((id, value.to_vec()))
             })
             .collect();
         if self.last_applied_index() < snapshot.last_applied {
@@ -2919,7 +2951,7 @@ impl StateMachine for FullStateMachine {
         data: &[u8],
         policy: super::MembershipPolicy,
     ) -> Result<()> {
-        let snapshot = Snapshot::decode(data)?;
+        let snapshot = SnapshotView::decode(data)?;
         self.validate_owned_snapshot_policy(&snapshot, policy)
     }
 
@@ -3239,39 +3271,10 @@ impl StateMachine for FullStateMachine {
     }
 
     fn snapshot(&self) -> Result<Vec<u8>> {
-        let mut metadata = HashMap::new();
-        for item in self.metadata.iter() {
-            let (key, value) = item?;
-            if let Ok(path) = String::from_utf8(key) {
-                // Skip internal keys
-                if !path.starts_with("__") {
-                    metadata.insert(path, value);
-                }
-            }
-        }
-
-        // R19.1b': serialize stream_entries as its own map. Keys are
-        // opaque so no ``__``-prefix filtering here; consumers rely on
-        // the dedicated tree to keep them separate from file metadata.
-        let mut stream_entries = HashMap::new();
-        for item in self.stream_entries.iter() {
-            let (key, value) = item?;
-            if let Ok(k) = String::from_utf8(key) {
-                stream_entries.insert(k, value);
-            }
-        }
-
-        // Cluster-control records — same rationale as stream_entries: a
-        // dedicated map so they travel in the snapshot without ever
-        // touching the file-metadata map. Keys are the composite
-        // ``namespace\0key`` verbatim.
-        let mut control_state = HashMap::new();
-        for item in self.control_state.iter() {
-            let (key, value) = item?;
-            if let Ok(k) = String::from_utf8(key) {
-                control_state.insert(k, value);
-            }
-        }
+        // The snapshot carries the applied index separately from the committed metadata.
+        let metadata = snapshot_rows(&self.metadata, Some(KEY_LAST_APPLIED))?;
+        let stream_entries = snapshot_rows(&self.stream_entries, None)?;
+        let control_state = snapshot_rows(&self.control_state, None)?;
 
         // Snapshot the advisory map under its own mutex. One clone of
         // the BTreeMap is cheap (shallow tree copy) and lets us drop
@@ -3286,6 +3289,7 @@ impl StateMachine for FullStateMachine {
             file_versions: self
                 .file_versions
                 .iter()
+                .map(|row| row.map(|(key, value)| (key, SnapshotValue(value))))
                 .collect::<std::result::Result<_, _>>()?,
             last_applied: self.last_applied.load(Ordering::Relaxed),
         };
@@ -3307,7 +3311,7 @@ impl StateMachine for FullStateMachine {
         policy: super::MembershipPolicy,
         readers: super::StorageReaders,
     ) -> Result<()> {
-        let snapshot = Snapshot::decode(data)?;
+        let snapshot = SnapshotView::decode(data)?;
         self.validate_owned_snapshot_reader(&snapshot, policy, readers)?;
         if self.snapshot_predates_protected_history(snapshot.last_applied)? {
             return Err(super::RaftError::InvalidState(
@@ -3340,19 +3344,19 @@ impl StateMachine for FullStateMachine {
 
 impl FullStateMachine {
     #[cfg(feature = "consensus")]
-    fn admit_raft_snapshot(
+    fn admit_raft_snapshot<'image>(
         &self,
-        image: &raft::eraftpb::Snapshot,
+        image: &'image raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
         readers: super::StorageReaders,
-    ) -> Result<Snapshot> {
+    ) -> Result<SnapshotView<'image>> {
         let index = image.get_metadata().index;
         if index == 0 || image.data.is_empty() {
             return Err(super::RaftError::InvalidState(format!(
                 "missing full-member snapshot image or index (index {index})"
             )));
         }
-        let snapshot = Snapshot::decode(&image.data)?;
+        let snapshot = SnapshotView::decode(&image.data)?;
         snapshot.validate_raft_cut(index)?;
         self.validate_owned_snapshot_reader(&snapshot, policy, readers)?;
         Ok(snapshot)
@@ -3372,7 +3376,7 @@ impl FullStateMachine {
             });
     }
 
-    fn replace_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
+    fn replace_snapshot(&mut self, snapshot: SnapshotView<'_>) -> Result<()> {
         #[cfg(feature = "grpc")]
         let mount_changes = {
             let sink = self.mount_sink.read().clone();
@@ -3401,7 +3405,7 @@ impl FullStateMachine {
                 .map_err(|e| super::RaftError::Storage(format!("open metadata table: {e}")))?;
             for (path, value) in &snapshot.metadata {
                 meta_table
-                    .insert(path.as_bytes(), value.as_slice())
+                    .insert(path.as_bytes(), *value)
                     .map_err(|e| super::RaftError::Storage(format!("insert metadata: {e}")))?;
             }
             // Persist last_applied inside the same transaction
@@ -3426,7 +3430,7 @@ impl FullStateMachine {
             })?;
             for (key, value) in &snapshot.stream_entries {
                 stream_table
-                    .insert(key.as_bytes(), value.as_slice())
+                    .insert(key.as_bytes(), *value)
                     .map_err(|e| super::RaftError::Storage(format!("insert stream_entry: {e}")))?;
             }
 
@@ -3441,7 +3445,7 @@ impl FullStateMachine {
                 .map_err(|e| super::RaftError::Storage(format!("open control_state table: {e}")))?;
             for (key, value) in &snapshot.control_state {
                 control_table
-                    .insert(key.as_bytes(), value.as_slice())
+                    .insert(key.as_bytes(), *value)
                     .map_err(|e| super::RaftError::Storage(format!("insert control_state: {e}")))?;
             }
         }
@@ -3456,7 +3460,7 @@ impl FullStateMachine {
                 .map_err(snapshot_image::storage_error)?;
             for (key, value) in &snapshot.file_versions {
                 files
-                    .insert(key.as_slice(), value.as_slice())
+                    .insert(key.as_slice(), *value)
                     .map_err(snapshot_image::storage_error)?;
             }
         }
@@ -3494,6 +3498,41 @@ impl FullStateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_row_encoding_preserves_the_existing_image_and_restores_all_tables() {
+        // Bincode encodes struct fields in order. One row per table makes the
+        // historical Vec<u8> representation independent of hash iteration order.
+        let bytes = bincode::serialize(&(
+            HashMap::from([("/file".to_owned(), vec![0u8, 128, 255])]),
+            HashMap::from([("empty-stream-entry".to_owned(), Vec::<u8>::new())]),
+            HashMap::from([("example\0receipt".to_owned(), vec![255u8, 0])]),
+            LockState::new(),
+            42u64,
+        ))
+        .unwrap();
+        let store = RedbStore::open_temporary().unwrap();
+        {
+            let mut state = FullStateMachine::new(&store).unwrap();
+            state.restore_snapshot(&bytes).unwrap();
+            assert_eq!(state.snapshot().unwrap(), bytes);
+        }
+        drop(bytes);
+        let reopened = FullStateMachine::new(&store).unwrap();
+        assert_eq!(reopened.last_applied_index(), 42);
+        assert_eq!(
+            reopened.get_metadata("/file").unwrap(),
+            Some(vec![0, 128, 255])
+        );
+        assert_eq!(
+            reopened.get_stream_entry("empty-stream-entry").unwrap(),
+            Some(vec![])
+        );
+        assert_eq!(
+            reopened.get_control_state("example", "receipt").unwrap(),
+            Some(vec![255, 0])
+        );
+    }
 
     #[test]
     fn test_witness_state_machine() {
@@ -4011,8 +4050,8 @@ mod tests {
         // Snapshots must be logically identical (HashMap serialization order may vary).
         let snap1 = sm1.snapshot().unwrap();
         let snap2 = sm2.snapshot().unwrap();
-        let decoded1: Snapshot = bincode::deserialize(&snap1).unwrap();
-        let decoded2: Snapshot = bincode::deserialize(&snap2).unwrap();
+        let decoded1: SnapshotView<'_> = bincode::deserialize(&snap1).unwrap();
+        let decoded2: SnapshotView<'_> = bincode::deserialize(&snap2).unwrap();
         assert_eq!(decoded1.metadata, decoded2.metadata, "Metadata diverged");
         assert_eq!(
             decoded1.advisory.locks, decoded2.advisory.locks,
@@ -4212,6 +4251,69 @@ mod tests {
             assert_eq!(state.current_holders, 3);
         } else {
             panic!("Expected LockResult");
+        }
+    }
+
+    #[test]
+    fn snapshot_preserves_hidden_metadata_and_the_counter_replay_boundary() {
+        let source_store = RedbStore::open_temporary().unwrap();
+        let mut source = FullStateMachine::new(&source_store).unwrap();
+        let key = "__i_links_count__";
+        let increment = Command::AdjustCounter {
+            key: key.into(),
+            delta: 1,
+        };
+        source.apply(1, &increment).unwrap();
+        source
+            .apply(
+                2,
+                &Command::SetMetadata {
+                    key: "__hidden_fact__".into(),
+                    value: b"original".to_vec(),
+                },
+            )
+            .unwrap();
+        assert!(source.list_metadata("").unwrap().is_empty());
+
+        let image = source.snapshot().unwrap();
+        let view: SnapshotView<'_> = bincode::deserialize(&image).unwrap();
+        assert_eq!(view.last_applied, 2);
+        assert!(!view
+            .metadata
+            .contains_key(std::str::from_utf8(KEY_LAST_APPLIED).unwrap()));
+        let target_store = RedbStore::open_temporary().unwrap();
+        let mut target = FullStateMachine::new(&target_store).unwrap();
+        target.restore_snapshot(&image).unwrap();
+        assert_eq!(
+            target.get_metadata(key).unwrap(),
+            Some(1_i64.to_be_bytes().to_vec())
+        );
+        target.apply(1, &increment).unwrap();
+        assert_eq!(
+            target.get_metadata("__hidden_fact__").unwrap().unwrap(),
+            b"original"
+        );
+        target.apply(3, &increment).unwrap();
+        assert_eq!(
+            target.get_metadata(key).unwrap(),
+            Some(2_i64.to_be_bytes().to_vec())
+        );
+        assert!(target.list_metadata("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn snapshot_refuses_an_unrepresentable_row_in_each_string_keyed_table() {
+        let store = RedbStore::open_temporary().unwrap();
+        let source = FullStateMachine::new(&store).unwrap();
+        for table in [
+            &source.metadata,
+            &source.stream_entries,
+            &source.control_state,
+        ] {
+            table.set(&[0xff], b"stored value").unwrap();
+            let image = source.snapshot();
+            assert!(matches!(image, Err(super::super::RaftError::Storage(_))));
+            assert!(table.delete(&[0xff]).unwrap().is_some());
         }
     }
 
@@ -5215,7 +5317,7 @@ mod tests {
         // self-consistent map — holders only on entries whose
         // `max_holders > 0`.
         for bytes in snapshots.lock().unwrap().iter() {
-            let snap: Snapshot = bincode::deserialize(bytes).unwrap();
+            let snap: SnapshotView<'_> = bincode::deserialize(bytes).unwrap();
             for entry in snap.advisory.locks.values() {
                 if !entry.holders.is_empty() {
                     assert!(entry.max_holders > 0);
