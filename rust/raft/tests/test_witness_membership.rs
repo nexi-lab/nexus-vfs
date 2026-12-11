@@ -456,3 +456,41 @@ async fn witness_checks_full_snapshot_index_before_live_step_and_recovery() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_witness_preserves_its_state_if_its_voting_history_is_missing() {
+    let founder = Node::new();
+    let witness = Witness::new();
+    let leader = found(&founder, vec![]).await;
+    let online = witness.boot(&[&founder], &[ZONE]).await;
+    eventually("witness admitted", || async {
+        consensus(&leader).voters().contains(&witness.id)
+    })
+    .await;
+    write(&leader, "/committed-with-witness").await;
+    online.stop().await;
+    stop(leader).await;
+
+    let path = witness.dir.path().join(ZONE);
+    let database = path.join("raft").join("raft.redb");
+    let saved = witness.dir.path().join("saved-history");
+    std::fs::rename(&database, &saved).unwrap();
+    let before = std::fs::read(path.join("sm")).unwrap();
+    let offline = witness.start_unregistered().await;
+    assert!(offline
+        .registry
+        .auto_join_zone(ZONE, &tokio::runtime::Handle::current())
+        .is_err());
+    offline.stop().await;
+    assert!(!database.exists());
+    assert!(std::fs::read(path.join("sm")).unwrap() == before);
+
+    std::fs::rename(saved, database).unwrap();
+    let restored = witness.boot(&[&founder], &[ZONE]).await;
+    let leader = restart_member(&founder, vec![]).await;
+    await_leader(&leader, founder.id).await;
+    write(&leader, "/after-original-witness-returned").await;
+    assert!(consensus(&leader).voters().contains(&witness.id));
+    restored.stop().await;
+    stop(leader).await;
+}
