@@ -637,7 +637,7 @@ async fn ordinary_reads_check_a_restored_parents_current_grant() {
         let mut daemon = Daemon::spawn(&bind, &e);
         daemon.wait_ready(BUDGET).await.unwrap();
         let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
-        for zone in ["books", "catalog"] {
+        for zone in ["books", "catalog", "notes"] {
             after_election(async || rt.zone_create(zone, zone, "").await)
                 .await
                 .unwrap();
@@ -701,12 +701,11 @@ async fn ordinary_reads_check_a_restored_parents_current_grant() {
     // that generation. A boot declaration must hold readiness for the same reason.
     let mut declared = e.clone();
     declared.retain(|(key, _)| *key != "RUST_LOG");
-    declared.extend([
-        ("RUST_LOG", "info,nexus_raft::zone_manager=debug"),
-        ("NEXUS_CLUSTER_INIT_MOUNTS", "/catalog/shelf=books"),
-    ]);
-    {
-        let mut daemon = Daemon::spawn(&bind, &declared);
+    declared.push(("RUST_LOG", "info,nexus_raft::zone_manager=debug"));
+    for declaration in ["/catalog/shelf=books", "/catalog/shelf/notes=notes"] {
+        let mut restored = declared.clone();
+        restored.push(("NEXUS_CLUSTER_INIT_MOUNTS", declaration));
+        let mut daemon = Daemon::spawn(&bind, &restored);
         daemon
             .wait_for_log(
                 "target 'books' cannot confirm the published mount 'catalog:/shelf'",
@@ -716,11 +715,29 @@ async fn ordinary_reads_check_a_restored_parents_current_grant() {
             .unwrap();
         assert!(!daemon.log_contains("VFS data plane ready"));
     }
+    let held = stopped_mounts(&data, &e, "books");
+    assert!(held["published_mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["path"] != "/notes"));
     std::fs::rename(&catalog, &old).unwrap();
     std::fs::rename(&current, &catalog).unwrap();
+    declared.push((
+        "NEXUS_CLUSTER_INIT_MOUNTS",
+        "/catalog/shelf=books,/catalog/shelf/notes=notes",
+    ));
     let mut daemon = Daemon::spawn(&bind, &declared);
     daemon.wait_ready(BUDGET).await.unwrap();
     let mut client = common::Vfs::dial_ready(port, BUDGET).await;
+    client
+        .write_file("/catalog/shelf/notes/marker", b"restored child", "")
+        .await
+        .unwrap();
+    assert_eq!(
+        client.read_file("/books/notes/marker", "").await.unwrap(),
+        b"restored child"
+    );
     let path = "/catalog/shelf/edition";
     assert_eq!(client.read_file(path, "").await.unwrap(), bytes);
     let file = client.stat(path, "").await.unwrap();

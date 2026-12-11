@@ -1,25 +1,11 @@
 //! Locate a boot declaration in the published federation namespace.
-use super::{
-    bridge_block_on, decode_file_metadata, MountDecl, RaftError, Result, ZoneManager, DT_MOUNT,
-};
+use super::{bridge_block_on, MountDecl, RaftError, Result, ZoneManager};
 use crate::raft::{mount_parent::Status, FullStateMachine};
 use crate::zone_meta_store::compose_zone_key;
 use std::collections::BTreeMap;
 
 pub(super) fn ancestors(path: &str) -> impl Iterator<Item = &str> + Clone {
     path.match_indices('/').skip(1).map(|(end, _)| &path[..end])
-}
-
-fn mount_at(state: &FullStateMachine, key: &str) -> Result<Option<MountDecl>> {
-    let Some(bytes) = state.get_metadata(key)? else {
-        return Ok(None);
-    };
-    let row =
-        decode_file_metadata(&bytes).map_err(|error| RaftError::Storage(error.to_string()))?;
-    Ok((row.entry_type == DT_MOUNT).then_some(MountDecl {
-        zone: row.target_zone_id,
-        subtree: row.target_subtree,
-    }))
 }
 
 // A route may revisit a physical slot through a different sequence of mounts.
@@ -74,49 +60,60 @@ impl ZoneManager {
 
     fn static_mount_parent(&self, root: &str, path: &str) -> Result<(String, String)> {
         let mut prefixes = ancestors(path).peekable();
+        if prefixes.peek().is_none() {
+            return Ok((
+                root.to_owned(),
+                compose_zone_key(contracts::VFS_ROOT, contracts::VFS_ROOT, path),
+            ));
+        }
+        let node = |zone: &str| {
+            self.try_get_node(zone)?.ok_or_else(|| {
+                RaftError::InvalidState(format!("mount parent '{zone}' is unavailable"))
+            })
+        };
+        let rt = self.rt().handle();
+        let mut view = bridge_block_on(
+            rt,
+            node(root)?.confirmed_read(FullStateMachine::namespace_view),
+        )?;
         let mut mount_point = contracts::VFS_ROOT;
         let mut parent = MountDecl::whole_zone(root);
         let mut covered = BTreeMap::new();
-        while prefixes.peek().is_some() {
-            let node = self.try_get_node(&parent.zone)?.ok_or_else(|| {
-                RaftError::InvalidState(format!("mount parent '{}' is unavailable", parent.zone))
-            })?;
-            let read = node.read_linearizable(|state| -> Result<_> {
-                while let Some(prefix) = prefixes.next() {
-                    let key = compose_zone_key(mount_point, &parent.subtree, prefix);
-                    check_location(&covered, prefix, &parent.zone, &key)?;
-                    if let Some(target) = mount_at(state, &key)? {
-                        // A populated physical directory can survive a mount over it.
-                        // Inspect only keys on the requested path, in this same quorum read.
-                        if state.has_metadata_children(&key)? {
-                            for suffix in prefixes.clone().chain([path]) {
-                                let key = compose_zone_key(mount_point, &parent.subtree, suffix);
-                                if mount_at(state, &key)?.is_some() {
-                                    check_location(&covered, suffix, &parent.zone, &key)?;
-                                    covered
-                                        .entry(suffix)
-                                        .or_insert_with(|| (parent.zone.clone(), key));
-                                }
-                            }
-                        }
-                        return Ok(Some((prefix, target)));
+        while let Some(prefix) = prefixes.next() {
+            let key = compose_zone_key(mount_point, &parent.subtree, prefix);
+            check_location(&covered, prefix, &parent.zone, &key)?;
+            let Some(target) = view.mount_at(&key)? else {
+                continue;
+            };
+            // A populated physical directory can survive a mount over it.
+            // Only inspect keys on this path, at the same applied point as the grant.
+            if view.has_children(&key)? {
+                for suffix in prefixes.clone().chain([path]) {
+                    let key = compose_zone_key(mount_point, &parent.subtree, suffix);
+                    if view.mount_at(&key)?.is_some() {
+                        check_location(&covered, suffix, &parent.zone, &key)?;
+                        covered
+                            .entry(suffix)
+                            .or_insert_with(|| (parent.zone.clone(), key));
                     }
                 }
-                Ok(None)
-            });
-            let result = bridge_block_on(self.rt().handle(), async {
-                tokio::time::timeout(crate::raft::REPLICA_READ_BUDGET, read).await
-            })
-            .map_err(|_| {
-                RaftError::Raft(format!(
-                    "mount ancestor read timed out in '{}'",
-                    parent.zone
-                ))
-            })?;
-            if let Some((prefix, target)) = result?? {
-                mount_point = prefix;
-                parent = target;
             }
+            if !target.is_driver_in(&parent.zone) {
+                let slot = view.routed_slot(&parent.zone, &key, &target.zone, target.subtree())?;
+                drop(view);
+                view = bridge_block_on(
+                    rt,
+                    node(&target.zone)?.read_published_mount(
+                        &parent.zone,
+                        &key,
+                        &target.zone,
+                        slot.as_ref(),
+                        FullStateMachine::namespace_view,
+                    ),
+                )?;
+            }
+            mount_point = prefix;
+            parent = target.into_target();
         }
         let key = compose_zone_key(mount_point, &parent.subtree, path);
         check_location(&covered, path, &parent.zone, &key)?;
