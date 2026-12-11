@@ -155,7 +155,14 @@ impl VerifiedMountParent {
             image,
         };
         let observed = || node.confirmed_read(|sm| sm.original_mount_outcome(&original));
-        let mut outcome = match observed().await? {
+        let prior = observed().await?;
+        if prior
+            .as_ref()
+            .is_none_or(|outcome| outcome.status == Status::Pending)
+        {
+            node.lead_original_recovery().await?;
+        }
+        let mut outcome = match prior {
             Some(outcome) => outcome,
             None => {
                 node.commit_parent_mount(Operation::AdoptOriginal(original.clone()))
