@@ -69,7 +69,8 @@ jobs:
         if: ${{ !cancelled() && steps.released_cluster.outcome == 'success' }}
         env:
           NEXUS_E2E_BASELINE_CLUSTER_BINARY: ${{ steps.released_cluster.outputs.binary }}
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_idempotency rollback:: -- --ignored --test-threads=1
+        run: |
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_idempotency rollback:: -- --ignored --test-threads=1
       - name: Forwarded lease timing and exclusive ownership
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_forwarded_lease_time
       - name: "Database bootstrap: Committed record notifications on the native filesystem"
@@ -132,6 +133,7 @@ jobs:
           cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --test test_discover_zones -- --test-threads=2
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract offline_share_preserves_a_nested_target_across_restart_and_retry -- --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract ordinary_reads_check_a_restored_parents_current_grant -- --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract restored_target::a_restored_parent_serves_only_its_original_target_history -- --exact
       - name: "File format admission with a running rc.21 voter or learner"
         if: runner.os == 'Linux'
         env:
@@ -179,7 +181,8 @@ jobs:
         env:
           NEXUS_FILE_PRIOR_BINARY: ${{ steps.released_cluster.outputs.binary }}
           NEXUS_TEST_NEXUS_SOURCE: ${{ runner.temp }}/nexus-local-connector
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin backup:: -- --ignored --test-threads=1
+        run: |
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin backup:: -- --ignored --test-threads=1
       - name: Peer-shared native directories expose both exporters
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         env:
