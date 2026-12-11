@@ -710,17 +710,10 @@ pub trait StateMachine: Send + Sync {
     /// Used to determine which log entries need to be applied after restart.
     fn last_applied_index(&self) -> u64;
 
-    /// Return a shared atomic counter reflecting ``last_applied_index``.
-    ///
-    /// Implementors that need to expose applied progress to sync readers
-    /// outside the state-machine's async RwLock return an ``Arc`` clone
-    /// of the atomic they own internally. Default is ``None`` — callers
-    /// that need the signal must then fall back to ``last_applied_index``
-    /// under the async lock.
-    ///
-    /// Only ``FullStateMachine`` implements this; witness / in-memory
-    /// test state machines return ``None`` because nothing outside
-    /// raft reads their applied progress.
+    /// Optionally publish the applied index directly to synchronous readers.
+    /// Return the same atomic that advances after successful state changes.
+    /// With the default, the driver samples `last_applied_index` under the
+    /// state-machine lock after each completed batch and snapshot install.
     fn last_applied_shared(&self) -> Option<Arc<AtomicU64>> {
         None
     }
@@ -869,11 +862,22 @@ impl StateMachine for WitnessStateMachineInMemory {
         policy: super::MembershipPolicy,
         readers: super::StorageReaders,
     ) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let snapshot = Snapshot::decode(data)?;
-        storage_admission::validate_snapshot_reader(&snapshot, policy, readers)
+        storage_admission::validate_witness_image(data, policy, readers, None)
+    }
+
+    #[cfg(feature = "consensus")]
+    fn validate_raft_snapshot(
+        &self,
+        image: &raft::eraftpb::Snapshot,
+        policy: super::MembershipPolicy,
+        readers: super::StorageReaders,
+    ) -> Result<()> {
+        storage_admission::validate_witness_image(
+            &image.data,
+            policy,
+            readers,
+            Some(image.get_metadata().index),
+        )
     }
 
     fn apply(&mut self, index: u64, _command: &Command) -> Result<CommandResult> {
@@ -904,7 +908,8 @@ const KEY_WITNESS_LAST_INDEX: &[u8] = b"__witness_last_index__";
 /// This is used for production witness nodes.
 pub struct WitnessStateMachine {
     log_tree: RedbTree,
-    last_index: u64,
+    last_stored_index: u64,
+    last_applied: u64,
 }
 
 impl WitnessStateMachine {
@@ -942,7 +947,8 @@ impl WitnessStateMachine {
 
         Ok(Self {
             log_tree,
-            last_index,
+            last_stored_index: last_index,
+            last_applied: 0,
         })
     }
 
@@ -954,11 +960,11 @@ impl WitnessStateMachine {
         let key = format!("log:{:020}", index);
         self.log_tree.set(key.as_bytes(), data)?;
 
-        if index > self.last_index {
-            self.last_index = index;
+        if index > self.last_stored_index {
             // Always write big-endian (consistent with rest of codebase)
             self.log_tree
                 .set(KEY_WITNESS_LAST_INDEX, &index.to_be_bytes())?;
+            self.last_stored_index = index;
         }
         Ok(())
     }
@@ -977,16 +983,27 @@ impl StateMachine for WitnessStateMachine {
         policy: super::MembershipPolicy,
         readers: super::StorageReaders,
     ) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let snapshot = Snapshot::decode(data)?;
-        storage_admission::validate_snapshot_reader(&snapshot, policy, readers)
+        storage_admission::validate_witness_image(data, policy, readers, None)
+    }
+
+    #[cfg(feature = "consensus")]
+    fn validate_raft_snapshot(
+        &self,
+        image: &raft::eraftpb::Snapshot,
+        policy: super::MembershipPolicy,
+        readers: super::StorageReaders,
+    ) -> Result<()> {
+        storage_admission::validate_witness_image(
+            &image.data,
+            policy,
+            readers,
+            Some(image.get_metadata().index),
+        )
     }
 
     fn apply(&mut self, index: u64, _command: &Command) -> Result<CommandResult> {
         // Witness nodes don't apply commands - they just track the index
-        self.last_index = index;
+        self.last_applied = index;
         Ok(CommandResult::Success)
     }
 
@@ -1001,7 +1018,7 @@ impl StateMachine for WitnessStateMachine {
     }
 
     fn last_applied_index(&self) -> u64 {
-        self.last_index
+        self.last_applied
     }
 }
 
@@ -2080,6 +2097,18 @@ struct Snapshot {
     advisory: LockState,
     /// Last applied index.
     last_applied: u64,
+}
+
+impl Snapshot {
+    fn validate_raft_cut(&self, index: u64) -> Result<()> {
+        if self.last_applied != index {
+            return Err(super::RaftError::InvalidState(format!(
+                "snapshot application index {} differs from Raft index {index}",
+                self.last_applied
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(test, feature = "grpc", has_protos))]
@@ -3324,12 +3353,7 @@ impl FullStateMachine {
             )));
         }
         let snapshot = Snapshot::decode(&image.data)?;
-        if snapshot.last_applied != index {
-            return Err(super::RaftError::InvalidState(format!(
-                "snapshot application index {} differs from Raft index {index}",
-                snapshot.last_applied
-            )));
-        }
+        snapshot.validate_raft_cut(index)?;
         self.validate_owned_snapshot_reader(&snapshot, policy, readers)?;
         Ok(snapshot)
     }

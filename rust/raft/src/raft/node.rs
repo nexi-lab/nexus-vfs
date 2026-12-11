@@ -530,13 +530,8 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     /// applied through it ([`Self::own_writes_visible`]). Memory only: the
     /// write itself is durable in the log.
     own_write_floor: Arc<AtomicU64>,
-    /// Shared clone of the state machine's ``last_applied`` atomic — not
-    /// a second cache, the state machine IS the SSOT for applied index.
-    /// ``commit_index`` reflects ``raft_log.committed`` which raft-rs
-    /// can advance via ``step()`` BEFORE the next ``advance()`` has
-    /// applied the entries, so callers that need "state is visible"
-    /// (sys_stat/list/follower-catchup gates) must consult
-    /// ``applied_index``, not ``commit_index``.
+    /// Released by the state machine or its driver after application.
+    /// Commit can advance before these state changes are visible.
     applied_index_atom: Arc<AtomicU64>,
     /// EC replication WAL (None for witness nodes that don't store data).
     replication_log: Option<Arc<ReplicationLog>>,
@@ -682,10 +677,9 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     /// [`RaftMsg::AwaitApplied`]. Released after every apply and every
     /// snapshot install.
     applied_waiters: Vec<(u64, oneshot::Sender<Result<()>>)>,
-    /// The state machine's own `last_applied` atomic (shared with the
-    /// handle), so a waiter is checked at admission without the async
-    /// state-machine lock.
+    /// Local application progress shared with the handle and applied waiters.
     applied_index_atom: Arc<AtomicU64>,
+    driver_publishes_applied: bool,
     /// Node, driver incarnation and monotonic request sequence.
     read_request_ids: ReadRequestIds,
     /// Proposal ID counter (shared with handle for ID generation).
@@ -822,15 +816,12 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         // a tokio runtime, e.g. the mount-apply callback that
         // constructs ``DistributedLocks::new``).
         let advisory_handle = state_machine.advisory_handle();
-        // The state machine is the SSOT for applied index — borrow its
-        // atomic so sync readers can observe it without acquiring the
-        // async RwLock the SM lives behind. Grabbed before the SM moves
-        // into the Arc<RwLock<..>> wrapper. State machines without an
-        // atomic (witness, test harnesses) fall back to an empty Arc
-        // that stays at 0 — those callers don't gate on applied_index.
-        let applied_index_atom = state_machine
-            .last_applied_shared()
-            .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+        // Full state machines publish directly. For other implementations the
+        // driver publishes their recovered position and each completed apply batch.
+        let shared_progress = state_machine.last_applied_shared();
+        let driver_publishes_applied = shared_progress.is_none();
+        let applied_index_atom = shared_progress
+            .unwrap_or_else(|| Arc::new(AtomicU64::new(state_machine.last_applied_index())));
 
         // Shared state.  The cached atoms exist so sync callers (boot
         // `bootstrap_or_join_zone`, doctor, stats) can read raft state
@@ -930,6 +921,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             pending_reads_by_ctx: BTreeMap::new(),
             applied_waiters: Vec::new(),
             applied_index_atom,
+            driver_publishes_applied,
             read_request_ids,
             proposal_id,
             last_tick: Instant::now(),
@@ -1150,13 +1142,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// Get the highest raft log index that has actually been applied to
     /// the state machine (atomic read, no channel).
     ///
-    /// Reads directly from the state machine's own ``last_applied``
-    /// atomic — state machine is SSOT, no shadow cache. Strictly
-    /// ``<= commit_index()`` and the correct "state is visible" signal:
-    /// a reader that sees ``applied_index >= N`` is guaranteed to also
-    /// see every state-machine effect of log entries with ``index <= N``
-    /// (the write path uses ``Release`` ordering on the store, paired
-    /// with ``Acquire`` here).
+    /// An acquire load observes the state-machine effects through this index.
+    /// Machines with a shared progress counter publish directly during apply.
+    /// The driver publishes other machines' progress after each successful batch.
     pub fn applied_index(&self) -> u64 {
         self.applied_index_atom.load(Ordering::Acquire)
     }
@@ -2820,26 +2808,34 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 .map_err(|e| RaftError::Storage(e.to_string()))?;
             // Restore state machine from snapshot data (raft contract:
             // application must restore its state from the snapshot).
-            if !snapshot.data.is_empty() {
+            if !snapshot.data.is_empty() || self.config.is_witness {
                 let mut sm = self.state_machine.write().await;
-                sm.restore_snapshot_for_reader(
-                    &snapshot.data,
-                    self.config.membership_policy,
-                    super::StorageReaders::for_member(
-                        self.replica_control_reader_prepared,
-                        self.member_reader_mask.load(Ordering::Acquire),
-                    ),
-                )
-                .map_err(|e| RaftError::Storage(format!("restore snapshot: {e}")))?;
-                self.replica_control_active = sm.replica_control_activation()?.is_some();
-                self.required_member_readers.store(
-                    self.raw_node.store().membership_reader_baseline()?
-                        | sm.required_member_readers()?,
-                    Ordering::Release,
-                );
-                self.mount_target_active = sm.mount_target_initialized()?;
-                self.file_format_active
-                    .store(sm.file_format_enabled()?, Ordering::Release);
+                if !snapshot.data.is_empty() {
+                    sm.restore_snapshot_for_reader(
+                        &snapshot.data,
+                        self.config.membership_policy,
+                        super::StorageReaders::for_member(
+                            self.replica_control_reader_prepared,
+                            self.member_reader_mask.load(Ordering::Acquire),
+                        ),
+                    )
+                    .map_err(|e| RaftError::Storage(format!("restore snapshot: {e}")))?;
+                    self.replica_control_active = sm.replica_control_activation()?.is_some();
+                    self.required_member_readers.store(
+                        self.raw_node.store().membership_reader_baseline()?
+                            | sm.required_member_readers()?,
+                        Ordering::Release,
+                    );
+                    self.mount_target_active = sm.mount_target_initialized()?;
+                    self.file_format_active
+                        .store(sm.file_format_enabled()?, Ordering::Release);
+                }
+                recovery::apply_witness_snapshot_cut(
+                    &self.config,
+                    &mut *sm,
+                    snapshot.get_metadata().index,
+                )?;
+                self.publish_applied_progress(&sm);
             }
             // Reset the cheap compaction gate: the log now starts at the
             // snapshot index, so a freshly-installed follower does not re-open
@@ -2852,7 +2848,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 self.routes_stale = true;
             }
             // The install moved the applied index as far as an apply would.
-            self.release_applied_waiters().await;
+            self.release_applied_waiters();
         }
 
         // 2. Persist entries and hard state
@@ -2877,7 +2873,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if !committed.is_empty() {
             tracing::debug!(count = committed.len(), "raft.apply");
             self.apply_entries(committed).await?;
-            self.release_applied_waiters().await;
+            self.release_applied_waiters();
         }
 
         // Advance the ready — NO TOCTOU: we never dropped ownership
@@ -2898,7 +2894,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if !light_rd.committed_entries().is_empty() {
             let committed = light_rd.take_committed_entries();
             self.apply_entries(committed).await?;
-            self.release_applied_waiters().await;
+            self.release_applied_waiters();
         }
 
         self.raw_node.advance_apply();
@@ -3201,17 +3197,25 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             }
         }
 
+        self.publish_applied_progress(&sm);
         Ok(())
+    }
+
+    fn publish_applied_progress(&self, state: &S) {
+        if self.driver_publishes_applied {
+            self.applied_index_atom
+                .store(state.last_applied_index(), Ordering::Release);
+        }
     }
 
     /// Release every waiter whose index the state machine's
     /// `last_applied` now covers. Called after every successful
     /// `apply_entries` pass and snapshot install.
-    async fn release_applied_waiters(&mut self) {
+    fn release_applied_waiters(&mut self) {
         if self.applied_waiters.is_empty() {
             return;
         }
-        let applied = self.state_machine.read().await.last_applied_index();
+        let applied = self.applied_index_atom.load(Ordering::Acquire);
         let mut i = 0;
         while i < self.applied_waiters.len() {
             if self.applied_waiters[i].0 <= applied {
@@ -3224,12 +3228,6 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     }
 
     /// Update the atomic cached status values from the current raw_node state.
-    ///
-    /// ``applied_index`` intentionally does NOT live here — the state
-    /// machine publishes its own ``last_applied`` atomic via
-    /// ``FullStateMachine::last_applied`` (Release-stored inside
-    /// ``apply``), and ``ZoneConsensus::applied_index_atom`` borrows
-    /// that Arc. Keeping the SSOT on the state machine avoids shadowing.
     fn update_cached_status(&self) {
         refresh_cached_status_from_raw_node(
             &self.raw_node,
