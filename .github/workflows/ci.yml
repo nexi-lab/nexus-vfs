@@ -174,12 +174,12 @@ jobs:
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test native_reference_metadata authorized_reader:: -- --ignored --test-threads=1
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test founder_resume_founds_declared_topology volumes:: -- --ignored
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone alias::same_zone_redirect_writes_the_native_disk_at_its_declared_target -- --ignored --exact
-      - name: Recover a released file volume beside its overlapping native disk
+      - name: Recover released file versions from overlapping disks and nested mounts
         if: ${{ !cancelled() && steps.released_cluster.outcome == 'success' }}
         env:
           NEXUS_FILE_PRIOR_BINARY: ${{ steps.released_cluster.outputs.binary }}
           NEXUS_TEST_NEXUS_SOURCE: ${{ runner.temp }}/nexus-local-connector
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin backup::trusted_backup_selects_only_the_original_file_versions -- --ignored --exact
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin backup:: -- --ignored --test-threads=1
       - name: Peer-shared native directories expose both exporters
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         env:
