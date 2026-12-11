@@ -403,11 +403,12 @@ fn serving_roots_are_checked_before_installation() {
 }
 
 #[tokio::test]
-async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
+async fn fresh_members_read_and_update_the_file_after_the_founder_stops() {
     let founder = tempfile::tempdir().unwrap();
     let joiner = tempfile::tempdir().unwrap();
     let f = founder.path().join("node");
     let j = joiner.path().join("node");
+    let third = tempfile::tempdir().unwrap();
     let checked = |cmd: &mut Command| {
         let output = cmd.output().unwrap();
         assert!(
@@ -422,7 +423,6 @@ async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
     let fp = common::free_port_pair();
     let jp = common::free_port_pair();
     let fa = format!("127.0.0.1:{fp}");
-    let ja = format!("127.0.0.1:{jp}");
     let budget = std::time::Duration::from_secs(75);
     let start = || {
         common::Daemon::from_child(
@@ -446,17 +446,7 @@ async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
     let mut serving = start();
     serving.wait_ready(budget).await.unwrap();
     drop(serving);
-    let bundle = checked(operator(founder.path(), &f).args([
-        "auth",
-        "mint",
-        "--subject-type",
-        "agent",
-        "--subject-id",
-        "reader",
-        "--name",
-        "reader",
-    ]));
-    let agent = common::agent_credential(Path::new(&bundle));
+    let agent = mint_reader(founder.path(), &f);
     let mut serving = start();
     serving.wait_ready(budget).await.unwrap();
     let mut origin = common::Vfs::connect_as_agent(fp, &agent, budget).await;
@@ -464,22 +454,26 @@ async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
         .write_file("/shared/report", b"replicated from founder", "")
         .await
         .unwrap();
-    let mut member = common::Daemon::from_child(
-        operator(joiner.path(), &j)
-            .env("RUST_LOG", common::LOG_FILTER)
-            .args([
-                "--bind-addr",
-                &ja,
-                "--advertise-addr",
-                &ja,
-                "--peers",
-                &fa,
-                "--token",
-                &token,
-            ])
-            .spawn()
-            .unwrap(),
-    );
+    let start_member = |root: &Path, port| {
+        let address = format!("127.0.0.1:{port}");
+        common::Daemon::from_child(
+            operator(root, &root.join("node"))
+                .env("RUST_LOG", common::LOG_FILTER)
+                .args([
+                    "--bind-addr",
+                    &address,
+                    "--advertise-addr",
+                    &address,
+                    "--peers",
+                    &fa,
+                    "--token",
+                    &token,
+                ])
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut member = start_member(joiner.path(), jp);
     member.wait_ready(budget).await.unwrap();
     let mut reader = common::Vfs::connect_as_agent(jp, &agent, budget).await;
     let bytes = reader.read_file("/shared/report", "").await.unwrap();
@@ -492,6 +486,85 @@ async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
         nexus_raft::distributed_coordinator::read_node_id(&j).unwrap(),
         nexus_raft::distributed_coordinator::read_node_id(&f).unwrap()
     );
+
+    let tp = common::free_port_pair();
+    let mut last = start_member(third.path(), tp);
+    last.wait_ready(budget).await.unwrap();
+    let admit = async |root: &Path, port: u16, operation: &str| {
+        let host = nexus_raft::node_storage::host_directory(&root.join("node")).unwrap();
+        let tls = host.join("tls");
+        let mut control = common::ZoneRuntime::dial_tls(
+            port,
+            &std::fs::read(tls.join("ca.pem")).unwrap(),
+            &std::fs::read(tls.join("node.pem")).unwrap(),
+            &std::fs::read(tls.join("node-key.pem")).unwrap(),
+            budget,
+        )
+        .await;
+        let receipt = control
+            .zone_join("rootfs", false, operation, "")
+            .await
+            .unwrap();
+        assert_eq!(receipt.outcome, "JOINED");
+        (control, receipt.cluster.unwrap().voter_count)
+    };
+    let (_, voters) = admit(joiner.path(), jp, "admit-second").await;
+    assert_eq!(voters, 2);
+    let (mut control, voters) = admit(third.path(), tp, "admit-third").await;
+    assert_eq!(voters, 3);
+    let founder_id = nexus_raft::distributed_coordinator::read_node_id(&f)
+        .unwrap()
+        .unwrap();
+    let content = b"published to the three voters".repeat(2500);
+    origin
+        .write_file("/shared/report", &content, "")
+        .await
+        .unwrap();
+    drop(serving);
+    drop(origin);
+
+    tokio::time::timeout(budget, async {
+        loop {
+            if let Ok(status) = control.zone_status("rootfs", "").await {
+                if status
+                    .cluster
+                    .is_some_and(|facts| facts.leader_id != 0 && facts.leader_id != founder_id)
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the two remaining voters elect their own leader");
+
+    let mut second_reader = common::Vfs::connect_as_agent(tp, &agent, budget).await;
+    for survivor in [&mut reader, &mut second_reader] {
+        assert_eq!(
+            survivor.read_file("/shared/report", "").await.unwrap(),
+            content
+        );
+    }
+    reader
+        .write_file("/shared/report", b"surviving majority", "")
+        .await
+        .unwrap();
+    tokio::time::timeout(budget, async {
+        loop {
+            let bytes = second_reader.read_file("/shared/report", "").await.unwrap();
+            if bytes == b"surviving majority" {
+                return;
+            }
+            assert_eq!(
+                bytes, content,
+                "each read must return a complete published version"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the other survivor reads the new version while the founder is down");
 }
 
 #[tokio::test]
