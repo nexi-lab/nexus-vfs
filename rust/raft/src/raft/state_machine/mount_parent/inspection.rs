@@ -19,6 +19,7 @@ struct PublishedMount {
     path: String,
     target_zone: String,
     target_subtree: String,
+    driver_declaration: bool,
     metadata_blake3: String,
     grant: Option<PublishedGrant>,
 }
@@ -60,10 +61,15 @@ pub fn inspect_published_mounts(replica: &ZonePersistence) -> Result<PublishedMo
                     publication_id: slot.target.publication.map(id),
                     release_pending: slot.pending,
                 });
+            let route =
+                kernel::vfs_router::AppliedMount::from_row(row.target_zone_id, row.target_subtree);
+            let driver_declaration = route.is_driver_in(zone);
+            let target = route.into_target();
             mounts.push(PublishedMount {
                 path: path.into(),
-                target_zone: row.target_zone_id,
-                target_subtree: crate::zone_meta_store::subtree_or_whole_zone(&row.target_subtree),
+                target_zone: target.zone,
+                target_subtree: target.subtree,
+                driver_declaration,
                 metadata_blake3: blake3::hash(bytes).to_hex().to_string(),
                 grant,
             });
@@ -140,6 +146,7 @@ mod tests {
         );
         assert_eq!(observed.published_mounts.len(), 1);
         assert_eq!(observed.published_mounts[0].target_subtree, "/editions");
+        assert!(!observed.published_mounts[0].driver_declaration);
         assert_eq!(
             observed.published_mounts[0].metadata_blake3,
             blake3::hash(&image).to_hex().as_str()

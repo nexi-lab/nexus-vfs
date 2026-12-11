@@ -236,8 +236,9 @@ fn reservations_recover_in_order_and_show_only_settled_grants() {
             Status::Unmounted
         );
         // Selecting the next hop uses the same applied view as the incoming grant.
-        let read_shelf =
-            |view: &crate::raft::NamespaceView| view.routed_slot("root", "/shelf", "library", "/docs");
+        let read_shelf = |view: &crate::raft::NamespaceView| {
+            view.routed_slot("root", "/shelf", "library", "/docs")
+        };
         assert_eq!(
             read_shelf(&before_withdrawal).unwrap().unwrap().generation,
             first_gen
