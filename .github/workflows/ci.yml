@@ -110,21 +110,18 @@ jobs:
           cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --test test_discover_zones -- --test-threads=2
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract offline_share_preserves_a_nested_target_across_restart_and_retry -- --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract ordinary_reads_check_a_restored_parents_current_grant -- --exact
+      - name: Install the released file reader for this runner
+        id: file_reader
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/prepare-file-reader.py
       - name: "File format admission with a running rc.21 voter or learner"
         if: runner.os == 'Linux'
         env:
-          GH_TOKEN: ${{ github.token }}
+          NEXUS_FILE_PRIOR_BINARY: ${{ steps.file_reader.outputs.binary }}
         run: |
-          prior="$RUNNER_TEMP/file-reader-prior"
-          mkdir -p "$prior"
-          gh release download v0.8.29-rc.21 --repo nexi-lab/nexus-vfs --pattern nexusd-cluster-linux-x86_64.tar.gz --dir "$prior"
-          (
-            cd "$prior"
-            echo '8add28ad5bafdb27eaf928222c2aa8772e04cf46670f1d85e2499cf117df5d40  nexusd-cluster-linux-x86_64.tar.gz' | sha256sum --check --strict
-            tar -xzf nexusd-cluster-linux-x86_64.tar.gz
-          )
-          export NEXUS_FILE_PRIOR_BINARY="$prior/nexusd-cluster-linux-x86_64/nexusd-cluster"
-          export NEXUS_REPLICA_FORMAT_FIXTURES="$prior/fixtures"
+          export NEXUS_REPLICA_FORMAT_FIXTURES="$RUNNER_TEMP/file-reader-prior/fixtures"
           cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib raft::node::storage_submission_tests::mount_references::mount_reference_fixtures_for_previous_reader -- --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin a_stopped_flat_zone_from_the_previous_release_reports_its_original_file_head -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone a_released_daemon_refuses_a_managed_launch_before_touching_disk -- --ignored --exact
@@ -162,10 +159,10 @@ jobs:
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test founder_resume_founds_declared_topology volumes:: -- --ignored
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone alias::same_zone_redirect_writes_the_native_disk_at_its_declared_target -- --ignored --exact
       - name: Recover a released file volume beside its overlapping native disk
-        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.file_reader.outcome == 'success' }}
         env:
+          NEXUS_FILE_PRIOR_BINARY: ${{ steps.file_reader.outputs.binary }}
           NEXUS_TEST_NEXUS_SOURCE: ${{ runner.temp }}/nexus-local-connector
-          NEXUS_FILE_PRIOR_BINARY: ${{ runner.temp }}/file-reader-prior/nexusd-cluster-linux-x86_64/nexusd-cluster
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin backup::trusted_backup_selects_only_the_original_file_versions -- --ignored --exact
       - name: Peer-shared native directories expose both exporters
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
