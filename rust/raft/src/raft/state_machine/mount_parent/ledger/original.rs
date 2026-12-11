@@ -7,13 +7,23 @@ impl FullStateMachine {
         parent: &Parent,
         backup: [u8; 32],
     ) -> Result<Option<bool>> {
-        let Some(owner) = self.mount_parent_identity()? else {
+        let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
+        let rows = txn
+            .open_table(TableDefinition::new(self.control_state.name()))
+            .map_err(failed)?;
+        Self::original_parent_matches_in(&rows, parent, backup)
+    }
+
+    pub(in crate::raft::state_machine) fn original_parent_matches_in(
+        rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+        parent: &Parent,
+        backup: [u8; 32],
+    ) -> Result<Option<bool>> {
+        let Some(owner) = read::<Parent>(rows, &identity_key())? else {
             return Ok(None);
         };
         Ok(Some(
-            &owner == parent
-                && self.control_state.get(&original_backup_key())?.as_deref()
-                    == Some(backup.as_slice()),
+            &owner == parent && read::<[u8; 32]>(rows, &original_backup_key())? == Some(backup),
         ))
     }
 
@@ -32,11 +42,10 @@ impl FullStateMachine {
         let rows = txn
             .open_table(TableDefinition::new(self.control_state.name()))
             .map_err(failed)?;
-        let Some(owner) = read::<Parent>(&rows, &identity_key())? else {
-            return Ok(None);
-        };
-        if &owner != parent || read::<[u8; 32]>(&rows, &original_backup_key())? != Some(*backup) {
-            return Ok(Some(Outcome::new(Status::WrongParent)));
+        match Self::original_parent_matches_in(&rows, parent, *backup)? {
+            None => return Ok(None),
+            Some(false) => return Ok(Some(Outcome::new(Status::WrongParent))),
+            Some(true) => {}
         }
         let Some(id) = read::<u64>(&rows, &slot_key(path))? else {
             return Ok(None);

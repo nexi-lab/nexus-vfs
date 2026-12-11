@@ -42,6 +42,7 @@ mod enrollment_handoff;
 mod federation_mounts;
 mod file_zone;
 mod founder_mounts;
+mod mount_recovery;
 use founder_mounts::{
     declared_mount_targets, parse_founder_subtree, refuse_aliased_subtrees,
     with_default_replicated_mounts,
@@ -681,6 +682,12 @@ enum ForeignCaCmd {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// Export independently verified original zone backups into a new recovery directory.
+    StageMountBackup(mount_recovery::Stage),
+
+    /// Recover original mount grants on a stopped working node using its verified backup.
+    RecoverMounts(mount_recovery::Args),
+
     /// Initialize a new founder data directory with one zone that replicates regular-file bodies.
     /// The data directory must be absent. Start the daemon with this directory and declare its mount.
     InitFileZone {
@@ -1183,8 +1190,10 @@ where
         // build-time mismatch rather than operator input.
         Err(e) => e.exit(),
     };
-    if matches!(args.cmd, Some(Cmd::Doctor { .. } | Cmd::Reset { .. }))
-        && args.common.node_home.is_none()
+    if matches!(
+        args.cmd,
+        Some(Cmd::Doctor { .. } | Cmd::Reset { .. } | Cmd::RecoverMounts(_))
+    ) && args.common.node_home.is_none()
     {
         let selected = matches.subcommand().map(|(_, sub)| sub).unwrap_or(&matches);
         anyhow::ensure!(
@@ -1200,6 +1209,7 @@ where
         args.cmd,
         Some(
             Cmd::InitFileZone { .. }
+                | Cmd::StageMountBackup(_)
                 | Cmd::Doctor { .. }
                 | Cmd::Reset { .. }
                 | Cmd::ServeUser { .. }
@@ -1314,6 +1324,11 @@ where
                 }
                 Some(Cmd::Auth { action }) => run_auth(args.common, action).await,
                 Some(Cmd::ForeignCa { action }) => run_foreign_ca(args.common, action).await,
+                Some(Cmd::StageMountBackup(request)) => mount_recovery::stage(request),
+                Some(Cmd::RecoverMounts(request)) => {
+                    tokio::task::spawn_blocking(move || mount_recovery::run(args.common, request))
+                        .await?
+                }
                 Some(Cmd::Doctor {
                     zone: Some(zone),
                     verify_mount_backup: Some(manifest),

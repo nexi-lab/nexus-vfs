@@ -244,7 +244,7 @@ impl FullStateMachine {
         Self::receipt_in(&rows, operation)
     }
 
-    fn receipt_in(
+    pub(super) fn receipt_in(
         rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
         operation: Operation,
     ) -> Result<Option<Receipt>> {

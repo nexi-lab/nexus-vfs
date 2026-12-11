@@ -23,7 +23,9 @@ pub(in crate::raft) enum BackupRole {
 }
 
 mod parent;
+mod staging;
 pub use parent::{MountEnrollment, VerifiedMountParent};
+pub use staging::{require_outside_backup, stage_original_mounts, PreparedMountReplica};
 
 impl MountBackup {
     pub fn commitment(&self, zone: &str) -> [u8; 32] {
