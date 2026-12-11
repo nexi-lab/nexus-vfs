@@ -48,6 +48,7 @@ jobs:
                                       # managed-agent cleanup candidate. See rust/profiles/README.md.
           - os: macos-15
             artifact_name: nexusd-cluster-macos-arm64
+            package_dir: nexusd-cluster-macos-aarch64
             package: nexus-cluster
             features: ''
             bin: nexusd-cluster
@@ -232,6 +233,21 @@ jobs:
         env:
           NEXUS_LOCAL_MOUNT_BINARY: ${{ github.workspace }}/target/release/${{ matrix.binary }}
         run: node --test test/local-mount.test.mjs
+
+      - name: Package and verify the cluster release
+        id: package
+        uses: ./.github/actions/package-cluster
+        with:
+          binary-dir: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
+          package-dir: ${{ matrix.package_dir || matrix.artifact_name }}
+
+      - name: Upload the verified release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}-archive
+          path: ${{ steps.package.outputs.archive }}
+          if-no-files-found: error
+          retention-days: ${{ inputs.upload_retention_days }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

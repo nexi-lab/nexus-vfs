@@ -47,6 +47,10 @@ jobs:
         run: 'cargo --config .github/ci/functional-tests.toml test -p raft@0.1.0 --lib -- zone_runtime:: raft::storage:: raft::replication_log::tests raft::zone_persistence::tests data_zone_genesis_preserves_the_original_format_across_reopen snapshot_row_encoding_preserves_the_existing_image snapshot_preserves_hidden_metadata snapshot_refuses_an_unrepresentable_row snapshot_image::tests'
       - name: "Database bootstrap: Record I/O lifetime on the native filesystem"
         run: 'cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata -- record_io::'
+      - name: Replace a plaintext learner after zone creation
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_async_bootstrap learner
+      - name: Plaintext operator mount, file I/O and member admission
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_receipts typed_zone_lifecycle_returns_real_receipts -- --exact
       - name: Recover membership without the gRPC transport
         if: runner.os == 'Linux'
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --no-default-features --features consensus --test test_membership_recovery
@@ -352,7 +356,9 @@ jobs:
           cargo check --locked -p raft@0.1.0 --no-default-features --features consensus
           cargo check --locked -p kernel --no-default-features
       - name: Check generated contracts
-        run: cargo run -p contracts --bin contractgen -- --check
+        run: |
+          cargo run -p contracts --bin contractgen -- --check
+          python3 scripts/ci/check_contract_build_relocation.py
 
   test:
     name: cargo test

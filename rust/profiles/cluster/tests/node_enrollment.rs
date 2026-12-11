@@ -23,29 +23,44 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
+
+use lib::transport_primitives::{SharedTlsConfig, TlsConfig};
+use nexus_raft::transport::{ClientConfig, RaftApiClient};
 
 use common::{cli, free_port, free_port_pair, Daemon, LOG_FILTER};
 
 const ZONE: &str = "sharedzone";
-const MOUNT: &str = "/agents";
+const WHOLE_ZONE_MOUNT: &str = "/shared";
 const BUDGET: Duration = Duration::from_secs(120);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_certless_node_auto_enrolls_at_boot_then_federates_over_mtls() {
-    enrollment_journey(false).await;
+    enrollment_journey(JoinMode::AutoEnroll).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pre_enrolled_node_keeps_its_identity_across_federation_and_restart() {
-    enrollment_journey(true).await;
+    enrollment_journey(JoinMode::RepairEnrollment).await;
 }
 
-fn assert_enrolled_identity(data: &str) -> (Vec<u8>, Vec<u8>) {
-    let root = std::path::Path::new(data);
-    let id = std::fs::read(root.join(".node_id"))
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_explicit_learner_keeps_its_role_after_restart() {
+    enrollment_journey(JoinMode::ExplicitLearner).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinMode {
+    AutoEnroll,
+    RepairEnrollment,
+    ExplicitLearner,
+}
+
+fn assert_enrolled_identity(data: &str) -> (u64, Vec<u8>) {
+    let root = Path::new(data);
+    let node_id = nexus_raft::distributed_coordinator::read_node_id(root)
+        .unwrap()
         .expect("enrollment must persist the authoritative Raft Node ID");
-    let node_id = u64::from_be_bytes(id.as_slice().try_into().expect("8-byte Node ID"));
     let cert = std::fs::read(root.join("tls/node.pem")).unwrap();
     let ca = std::fs::read(root.join("tls/ca.pem")).unwrap();
     let identity = nexus_raft::transport::current_local_node_certificate(
@@ -57,10 +72,39 @@ fn assert_enrolled_identity(data: &str) -> (Vec<u8>, Vec<u8>) {
         identity.node_id, node_id,
         "enrollment must certify the persisted Raft Node ID"
     );
-    (id, cert)
+    (node_id, cert)
 }
 
-async fn enrollment_journey(is_pre_enrolled: bool) {
+async fn assert_joiner_membership(
+    endpoint: &str,
+    config: &ClientConfig,
+    founder: u64,
+    joiner: u64,
+    mode: JoinMode,
+) {
+    let mut client = RaftApiClient::connect(endpoint, config.clone())
+        .await
+        .unwrap()
+        .with_zone_id(ZONE.into());
+    let info = client.get_cluster_info().await.unwrap();
+    assert_eq!(info.node_id, joiner);
+    let members = info.config.expect("shared zone membership");
+    let mut voters: Vec<_> = members.voters.iter().map(|n| n.id).collect();
+    voters.sort_unstable();
+    let learners: Vec<_> = members.learners.iter().map(|n| n.id).collect();
+    assert!(members.witnesses.is_empty());
+    if mode == JoinMode::ExplicitLearner {
+        assert_eq!(voters, [founder]);
+        assert_eq!(learners, [joiner]);
+    } else {
+        let mut expected = [founder, joiner];
+        expected.sort_unstable();
+        assert_eq!(voters, expected);
+        assert!(learners.is_empty());
+    }
+}
+
+async fn enrollment_journey(mode: JoinMode) {
     let zone_registered = format!("Zone '{ZONE}' registered");
     let tmp = tempfile::tempdir().expect("tempdir");
     let fdata = tmp.path().join("f-data").to_string_lossy().into_owned();
@@ -81,7 +125,7 @@ async fn enrollment_journey(is_pre_enrolled: bool) {
     };
     let fadv = format!("127.0.0.1:{fport}");
     let jadv = format!("127.0.0.1:{jport}");
-    let mounts = format!("{MOUNT}={ZONE}");
+    let mounts = format!("/agents={ZONE},{WHOLE_ZONE_MOUNT}={ZONE}");
 
     // ── 1. TOKEN — founder mints a join token (bootstraps its cluster CA) ──
     let token = {
@@ -157,10 +201,9 @@ async fn enrollment_journey(is_pre_enrolled: bool) {
         ("NEXUS_IDENTITY_DIR", jid.as_str()),
         ("NEXUS_ADVERTISE_ADDR", jadv.as_str()),
         ("NEXUS_PEERS", fadv.as_str()),
-        ("NEXUS_JOIN_TOKEN", token.as_str()),
         ("RUST_LOG", LOG_FILTER),
     ];
-    let provisioned = if is_pre_enrolled {
+    let legacy = if mode == JoinMode::RepairEnrollment {
         let persisted_id =
             nexus_raft::distributed_coordinator::read_or_mint_node_id(&jdata).unwrap();
         let mismatched_id = persisted_id.wrapping_add(1).max(1);
@@ -182,16 +225,34 @@ async fn enrollment_journey(is_pre_enrolled: bool) {
         std::fs::write(legacy_tls.join("node.pem"), &legacy_cert).unwrap();
         lib::transport_primitives::write_secret(&legacy_tls.join("node-key.pem"), &legacy_key)
             .unwrap();
-        let (ok, _, error) = cli(&joiner_env, &["enroll", &fadv, &token]);
-        assert!(ok, "explicit enrollment failed: {error}");
-        let repaired = assert_enrolled_identity(&jdata);
-        assert_eq!(repaired.0, persisted_id.to_be_bytes());
-        assert_ne!(repaired.1, legacy_cert);
-        Some(repaired)
+        Some((persisted_id, legacy_cert))
     } else {
         None
     };
-    let mut joiner = Daemon::spawn(&["--bind-addr", &jadv], &joiner_env);
+    let provisioned = if mode != JoinMode::AutoEnroll {
+        let (ok, _, error) = cli(&joiner_env, &["enroll", &fadv, &token]);
+        assert!(ok, "explicit enrollment failed: {error}");
+        let identity = assert_enrolled_identity(&jdata);
+        if let Some((persisted_id, legacy_cert)) = legacy {
+            assert_eq!(identity.0, persisted_id);
+            assert_ne!(identity.1, legacy_cert);
+        }
+        if mode == JoinMode::ExplicitLearner {
+            let (ok, _, error) = cli(
+                &joiner_env,
+                &["join", &fadv, ZONE, WHOLE_ZONE_MOUNT, "--as", "learner"],
+            );
+            assert!(ok, "explicit learner join failed: {error}");
+        }
+        Some(identity)
+    } else {
+        None
+    };
+    let mut boot_args = vec!["--bind-addr", jadv.as_str()];
+    if mode == JoinMode::AutoEnroll {
+        boot_args.extend(["--token", &token]);
+    }
+    let mut joiner = Daemon::spawn(&boot_args, &joiner_env);
     let joined = joiner.wait_for_log(&zone_registered, BUDGET).await;
     let enrolled = assert_enrolled_identity(&jdata);
     if let Some(provisioned) = provisioned {
@@ -256,6 +317,19 @@ async fn enrollment_journey(is_pre_enrolled: bool) {
     let (ok, _, error) = cli(&joiner_env, &["auth", "list"]);
     assert!(ok, "joiner reads its live replicated auth state: {error}");
 
+    let founder_id = nexus_raft::distributed_coordinator::read_node_id(Path::new(&fdata))
+        .unwrap()
+        .expect("founder persisted its node ID");
+    let endpoint = format!("https://{jadv}");
+    let config = ClientConfig {
+        tls: SharedTlsConfig::new(Some(TlsConfig {
+            ca_pem: std::fs::read(jtls.join("ca.pem")).unwrap(),
+            cert_pem: enrolled.1.clone(),
+            key_pem: std::fs::read(jtls.join("node-key.pem")).unwrap(),
+        })),
+        ..Default::default()
+    };
+    assert_joiner_membership(&endpoint, &config, founder_id, enrolled.0, mode).await;
     drop(joiner);
     let mut restarted = Daemon::spawn(&["--bind-addr", &jadv], &joiner_env);
     restarted
@@ -269,6 +343,7 @@ async fn enrollment_journey(is_pre_enrolled: bool) {
         ok,
         "restarted joiner reads its live replicated auth state: {error}"
     );
+    assert_joiner_membership(&endpoint, &config, founder_id, enrolled.0, mode).await;
     drop(restarted);
     drop(founder);
 }
