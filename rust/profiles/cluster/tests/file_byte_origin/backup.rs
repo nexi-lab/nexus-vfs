@@ -1,6 +1,8 @@
 use super::common;
 #[path = "backup/disks.rs"]
 mod disks;
+#[path = "backup/nested.rs"]
+mod nested;
 use disks::{Disks, Layout};
 use nexus_raft::raft::{
     file_publication_trials::{ImportPage, Operation, PAGE},
