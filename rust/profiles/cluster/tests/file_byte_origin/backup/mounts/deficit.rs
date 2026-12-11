@@ -203,6 +203,24 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
     );
     assert_eq!(before, image(&mixed_data, "root"));
     assert_eq!(mixed_target, image(&mixed_data, "library"));
+    // The working state from before the election is a durable applied prefix of
+    // this same voter's log. Model a crash after log commit and before apply.
+    let lagged = restored.path().join("before-apply");
+    common::copy_stopped_data(&interrupted, &lagged);
+    let lagged_data = lagged.join("data");
+    for zone in ["library", "root"] {
+        fs::copy(
+            working.join(zone).join("sm"),
+            lagged_data.join(zone).join("sm"),
+        )
+        .unwrap();
+    }
+    let lagged_result = recover(&lagged_data, &target, &["/runtime"], id);
+    assert!(
+        lagged_result.status.success(),
+        "retry with a committed unapplied suffix: {}",
+        String::from_utf8_lossy(&lagged_result.stderr)
+    );
     let interrupted_result = recover(&interrupted.join("data"), &target, &["/runtime"], id);
     assert!(
         interrupted_result.status.success(),
@@ -211,12 +229,14 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
     );
     let first = json_output(recover(&working, &target, &["/runtime"], id));
     let generation = first["grants"]["/runtime"].as_u64().unwrap();
+    assert_reference_count(&working, 1);
     let both = json_output(recover(&working, &target, &["/declared", "/runtime"], id));
     assert_eq!(both["grants"]["/runtime"], generation);
     assert_ne!(both["grants"]["/declared"].as_u64().unwrap(), generation);
     assert_eq!(both["target_id"], id.to_string());
     let replayed = json_output(recover(&working, &target, &["/declared", "/runtime"], id));
     assert_eq!(both, replayed);
+    assert_reference_count(&working, 2);
     let wrong = recover(&working, &target, &["/declared"], uuid::Uuid::now_v7());
     assert!(!wrong.status.success() && wrong.stdout.is_empty());
     json_output(recover(&working, &base, &paths, uuid::Uuid::now_v7()));
@@ -247,6 +267,19 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
         .await
         .unwrap();
     assert!(!original.is_error && original.data == b"same target");
+}
+
+fn assert_reference_count(working: &Path, expected: i64) {
+    tokio::task::block_in_place(|| {
+        let manager = recovery_manager(working, &["library"]);
+        let library = manager.get_zone("library").unwrap();
+        assert!(library.wait_for_leader(crate::backup::BUDGET));
+        assert_eq!(
+            manager.get_links_count_linearizable("library").unwrap(),
+            Some(expected)
+        );
+        manager.shutdown();
+    });
 }
 
 fn interrupt_original_voter(
