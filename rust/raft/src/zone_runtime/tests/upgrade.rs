@@ -487,6 +487,7 @@ fn deletion_recovery_uses_the_published_decision_across_cold_reopen() {
 fn restating_an_older_whole_zone_mount_keeps_its_exact_row_and_reference_count() {
     use crate::zone_handle::Consistency;
     use crate::zone_manager::{encode_mount_metadata, MountDecl};
+    use kernel::kernel::vfs_proto::ZoneMutationHeader;
 
     let (backend, _journal, _dir) = make_backend();
     let parent = backend.zm.create_zone("parent").unwrap();
@@ -509,6 +510,23 @@ fn restating_an_older_whole_zone_mount_keeps_its_exact_row_and_reference_count()
     assert_eq!(parent.get_metadata(path).unwrap().as_ref(), Some(&original));
 
     backend.zm.mount("parent", path, "target", true).unwrap();
+    let request = ZoneMountRequest {
+        parent_zone_id: "parent".into(),
+        mount_path: path.into(),
+        target_zone_id: "target".into(),
+        mutation: Some(ZoneMutationHeader {
+            operation_id: "confirm-books".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let original_receipt = backend.zone_mount(&request).unwrap();
+    assert_eq!(original_receipt.outcome, OUTCOME_MOUNTED);
+    assert_eq!(original_receipt.mount.as_ref().unwrap().i_links_count, 1);
+    let mut replay = backend.zone_mount(&request).unwrap();
+    assert!(replay.replayed);
+    replay.replayed = false;
+    assert_eq!(replay, original_receipt);
     assert!(backend
         .zm
         .mount_subtree("parent", path, "target", "/other", true)
