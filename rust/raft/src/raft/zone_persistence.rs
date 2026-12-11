@@ -116,6 +116,17 @@ impl ZonePersistence {
         dir.join("raft").is_dir() && dir.join("sm").exists()
     }
 
+    /// A retained Raft directory or creation record identifies an allocated replica
+    /// even when both databases are missing.
+    pub fn has_replica_record(zone_dir: &Path) -> io::Result<bool> {
+        match std::fs::metadata(zone_dir.join("raft")) {
+            Ok(metadata) if metadata.is_dir() => return Ok(true),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        zone_dir.join(CREATION_EPOCH_NAME).try_exists()
+    }
+
     pub fn raft_path(&self) -> PathBuf {
         self.zone_path.join("raft")
     }
