@@ -76,6 +76,44 @@ async fn local_runtime_mounts_a_fresh_managed_target_through_its_admitted_replic
     check_owner_replica_mount(true).await;
 }
 
+async fn reopen_original_target(
+    id: u64,
+    directory: &std::path::Path,
+    address: &str,
+    identity: &TlsConfig,
+) -> Arc<ZoneManager> {
+    use nexus_raft::raft::{
+        mount_backup::MountBackup, mount_references::Decision, ZonePersistence,
+    };
+    use sha2::{Digest, Sha256};
+    let disk = ZonePersistence::open(directory, AGENT_ZONE).unwrap();
+    let digest = |file| Sha256::digest(std::fs::read(file).unwrap()).into();
+    let cut = MountBackup {
+        raft_sha256: digest(disk.raft_path().join("raft.redb")),
+        state_sha256: digest(disk.sm_path()),
+    };
+    let source = start(id, directory, address, identity).unwrap();
+    let local = Arc::clone(&source);
+    let original = tokio::task::spawn_blocking(move || {
+        local
+            .registry()
+            .open_verified_mount_target(AGENT_ZONE, cut, &local.runtime_handle())
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    ready(source.get_zone(AGENT_ZONE).unwrap().consensus_node()).await;
+    assert_eq!(
+        original
+            .enroll(uuid::Uuid::now_v7())
+            .await
+            .unwrap()
+            .decision,
+        Decision::Accepted
+    );
+    source
+}
+
 async fn check_owner_replica_mount(managed_founder: bool) {
     use kernel::kernel::vfs_proto::{
         GetZoneOperationRequest, ZoneJoinRequest as RuntimeJoin, ZoneMountRequest,
@@ -212,6 +250,32 @@ async fn check_owner_replica_mount(managed_founder: bool) {
         mount_path: "/shared".into(),
         target_zone_id: AGENT_ZONE.into(),
         ..Default::default()
+    };
+    let source = if managed_founder {
+        source
+    } else {
+        // The original cluster admits the learner under its existing contract.
+        // A fresh private mount must wait for proof of the physical target.
+        let original_request = mount.clone();
+        let local = Arc::clone(&backend);
+        let refused = tokio::task::spawn_blocking(move || local.zone_mount(&original_request))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            refused,
+            nexus_raft::zone_runtime::ZoneRuntimeError::RecoveryRequired(_)
+        ));
+        tokio::task::spawn_blocking(move || source.shutdown())
+            .await
+            .unwrap();
+        reopen_original_target(
+            source_id,
+            &source_path,
+            &source_address,
+            &controller_identity,
+        )
+        .await
     };
     let mounted = tokio::task::spawn_blocking(move || worker.zone_mount(&mount))
         .await
