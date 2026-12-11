@@ -37,6 +37,20 @@ async fn a_returning_learner_restores_from_snapshot_on_its_original_disk() {
         let storage = RaftStorage::open(learner_node.raft_dir()).unwrap();
         raft::Storage::last_index(&storage).unwrap()
     };
+    leader.create_zone("parent").unwrap();
+    eventually("the mount parent elects its founder", || async {
+        leader
+            .get_zone("parent")
+            .unwrap()
+            .consensus_node()
+            .leader_id()
+            == Some(founder.id)
+    })
+    .await;
+    leader
+        .mount("parent", "/shared", zone_cluster::ZONE, true)
+        .unwrap();
+    assert_eq!(leader.get_links_count(zone_cluster::ZONE).unwrap(), Some(1));
     for i in 0..(RETAINED_LOG_THRESHOLDS + 2) * SNAPSHOT_THRESHOLD {
         write(&leader, &format!("/offline/{i}")).await;
     }
@@ -55,6 +69,10 @@ async fn a_returning_learner_restores_from_snapshot_on_its_original_disk() {
         || async { consensus(&learner).applied_index() >= committed },
     )
     .await;
+    assert_eq!(
+        learner.get_links_count(zone_cluster::ZONE).unwrap(),
+        Some(1)
+    );
     for key in ["/before", "/offline/0", "/end"] {
         let row = consensus(&learner)
             .with_state_machine(|sm| sm.get_metadata(key).unwrap())
