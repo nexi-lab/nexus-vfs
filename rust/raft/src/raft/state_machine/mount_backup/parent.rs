@@ -47,7 +47,8 @@ impl VerifiedMountParent {
         }
     }
 
-    /// Resume on a live replica once the original group has committed its backup identity.
+    /// Resume from an enrollment for this exact cut. An intermediate zone may have
+    /// enrolled as a target before adopting any of its own outgoing mounts.
     pub async fn resume(source: VerifiedMountReplica, group: Arc<ZoneHandle>) -> Result<Self> {
         if source.zone() != group.zone_id() {
             return Err(RaftError::InvalidState(
@@ -58,7 +59,23 @@ impl VerifiedMountParent {
         if !original
             .group
             .consensus_node()
-            .confirmed_read(|sm| sm.has_original_mount_parent(&original.owner, original.backup))
+            .confirmed_read(|sm| {
+                if let Some(matches) =
+                    sm.original_parent_matches(&original.owner, original.backup)?
+                {
+                    return Ok(matches);
+                }
+                let Some(target) = sm.mount_reference_target()? else {
+                    return Ok(false);
+                };
+                let operation = TargetOp::EnrollOriginal {
+                    target,
+                    backup: original.source.backup().commitment(original.source.zone()),
+                };
+                Ok(sm
+                    .retained_mount_receipt(operation)?
+                    .is_some_and(|r| r.decision == Decision::Accepted))
+            })
             .await?
         {
             return Err(RaftError::InvalidState(
