@@ -1877,8 +1877,11 @@ impl ZoneApiService for ZoneApiServiceImpl {
 
         // Classify the join off current membership (get-before-put, #139):
         // a blind AddLearnerNode on a sitting voter would DEMOTE it.
-        let membership = match node.membership().await {
+        let membership = match crate::raft::bounded_replica_read(node.membership()).await {
             Ok(m) => m,
+            Err(RaftError::ReadBarrierTimeout) => {
+                return Err(Status::unavailable("join membership read timed out"));
+            }
             Err(e) => return Ok(Response::new(fail(e))),
         };
 
@@ -1944,7 +1947,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
             }
             // The proposal already committed and applied. Read roles and
             // endpoints in one actor turn, without a second quorum round.
-            node.applied_member_addresses()
+            crate::raft::bounded_replica_read(node.applied_member_addresses())
                 .await
                 .map_err(|e| Status::unavailable(format!("read committed join membership: {e}")))?
         };

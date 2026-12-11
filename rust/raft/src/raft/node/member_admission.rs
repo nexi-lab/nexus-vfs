@@ -112,11 +112,14 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             .await?;
         // Return the applied roles and addresses sampled inside the confirmed
         // configuration. A change during the remote preparation invalidates the read.
-        let members = self.applied_member_addresses().await?;
-        self.storage_activation_view()
-            .await?
-            .confirm_rejoin(&observed, member, as_learner)?;
-        Ok(members)
+        super::bounded_replica_read(async {
+            let members = self.applied_member_addresses().await?;
+            self.storage_activation_view()
+                .await?
+                .confirm_rejoin(&observed, member, as_learner)?;
+            Ok(members)
+        })
+        .await
     }
 }
 

@@ -88,6 +88,17 @@ async fn missing_member_transport_refuses_before_any_local_preparation() {
 }
 
 #[tokio::test]
+async fn preparation_deadline_includes_waiting_for_the_driver() {
+    let (handle, _driver, _directory) = node(MembershipPolicy::Managed);
+    let result = tokio::time::timeout(
+        super::super::REPLICA_READ_BUDGET + std::time::Duration::from_secs(2),
+        handle.confirmed_preparation_view(),
+    )
+    .await;
+    assert!(matches!(result, Ok(Err(RaftError::ReadBarrierTimeout))));
+}
+
+#[tokio::test]
 async fn preparation_barrier_rejects_a_membership_change_even_if_the_roster_returns() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
     drive(&mut driver, handle.campaign()).await.unwrap();

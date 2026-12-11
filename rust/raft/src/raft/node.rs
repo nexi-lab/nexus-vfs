@@ -136,6 +136,15 @@ pub const RETAINED_LOG_THRESHOLDS: u64 = 8;
 /// Budget for a replica to establish the observation required by a metadata read.
 pub(crate) const REPLICA_READ_BUDGET: Duration = Duration::from_secs(2);
 
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) async fn bounded_replica_read<T>(
+    read: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(REPLICA_READ_BUDGET, read)
+        .await
+        .map_err(|_| RaftError::ReadBarrierTimeout)?
+}
+
 /// Convert a bounded channel `TrySendError` to a `RaftError`.
 fn channel_try_send_err<T>(e: mpsc::error::TrySendError<T>) -> RaftError {
     match e {
@@ -1405,9 +1414,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
 
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn confirmed_read<R>(&self, read: impl FnOnce(&S) -> Result<R>) -> Result<R> {
-        tokio::time::timeout(REPLICA_READ_BUDGET, self.read_linearizable(read))
-            .await
-            .map_err(|_| RaftError::ReadBarrierTimeout)??
+        bounded_replica_read(self.read_linearizable(read)).await?
     }
 
     /// The leader's commit index, confirmed through ReadIndex — the first
