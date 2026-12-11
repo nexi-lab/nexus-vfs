@@ -20,6 +20,8 @@
 //! status, and what is on disk afterwards.
 
 mod common;
+#[path = "joinable_cluster_contract/restored_target.rs"]
+mod restored_target;
 #[path = "joinable_cluster_contract/route_timing.rs"]
 mod route_timing;
 
