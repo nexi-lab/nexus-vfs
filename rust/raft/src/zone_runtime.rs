@@ -25,7 +25,9 @@ use prost::Message;
 
 use crate::raft::{wait_until_caught_up, RaftError};
 use crate::zone_deletion_registry::ZoneDeletionRegistry;
-use crate::zone_manager::{decode_file_metadata, ZoneManager, ZonePresence, DT_MOUNT};
+use crate::zone_manager::{
+    decode_file_metadata, mount_points_to, ZoneManager, ZonePresence, DT_MOUNT,
+};
 use crate::zone_op_journal::{BeginOutcome, JournalError, JournalRecord, ZoneOpJournal};
 
 #[cfg(test)]
@@ -514,13 +516,12 @@ impl ZoneRuntimeBackend {
             .flatten()
             .and_then(|bytes| decode_file_metadata(&bytes).ok())
             .filter(|meta| {
-                // The subtree is part of the mount's identity: this RPC
-                // mounts the WHOLE zone (mount_subtree with VFS_ROOT), so a
-                // same-target subtree mount left by join/CLI must not
-                // satisfy the read-back as if it were this one.
-                meta.entry_type == DT_MOUNT
-                    && meta.target_zone_id == req.target_zone_id
-                    && meta.target_subtree == contracts::VFS_ROOT
+                mount_points_to(
+                    meta,
+                    &req.parent_zone_id,
+                    &req.target_zone_id,
+                    contracts::VFS_ROOT,
+                )
             });
         if mounted_entry.is_none() {
             // A concurrent unmount may have replaced the committed entry.

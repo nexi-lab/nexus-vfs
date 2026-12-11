@@ -1305,7 +1305,8 @@ pub async fn call_discover_zones_rpc(
             mount_path: z.mount_path,
             // Empty is what a founder running a build without subtrees sends,
             // and it means the whole zone.
-            target_subtree: crate::zone_meta_store::subtree_or_whole_zone(&z.target_subtree),
+            target_subtree: crate::zone_meta_store::subtree_or_whole_zone(&z.target_subtree)
+                .to_owned(),
         })
         .collect())
 }
