@@ -109,8 +109,8 @@ impl ZoneRuntimeBackend {
             result => result,
         };
         let claim = match &view {
-            Ok(target) => crate::zone_op_journal::ClaimBinding::Retirement(target.binding),
-            Err(_) => crate::zone_op_journal::ClaimBinding::Ordinary,
+            Ok(target) => crate::zone_op_journal::OperationClaim::Retirement(target.binding),
+            Err(_) => crate::zone_op_journal::OperationClaim::Ordinary,
         };
         if let BeginOutcome::AlreadyInProgress(record) = self
             .journal

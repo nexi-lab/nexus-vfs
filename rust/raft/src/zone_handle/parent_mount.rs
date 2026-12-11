@@ -168,10 +168,9 @@ impl ZoneHandle {
                 return Ok(Status::TargetRefused(Decision::Closed))
             }
             DeclaredSlot::Unenrolled(inventory) => {
-                let occupied =
-                    tokio::task::spawn_blocking(move || inventory.first_mount_path(None))
-                        .await
-                        .map_err(|error| RaftError::Storage(error.to_string()))??;
+                let occupied = tokio::task::spawn_blocking(move || inventory.first_mount_path())
+                    .await
+                    .map_err(|error| RaftError::Storage(error.to_string()))??;
                 if let Some(path) = occupied {
                     return Err(RaftError::InvalidState(format!(
                         "existing mount {path} requires parent enrollment"

@@ -62,10 +62,11 @@ pub struct NamespaceMount {
     pub intent: crate::raft::mount_parent::Intent,
 }
 
-pub(crate) enum ClaimBinding {
+pub(crate) enum OperationClaim {
     Ordinary,
     Retirement(MountRetirement),
     Namespace(NamespaceMount),
+    Rejected(String),
 }
 
 /// One journal entry under `zone-ops/{operation_id}`.
@@ -100,8 +101,7 @@ impl JournalRecord {
 
 /// What `begin` found for an `operation_id`.
 pub enum BeginOutcome {
-    /// No prior record — this caller is the single executor. A PENDING
-    /// record is durably in place; proceed with the mutation.
+    /// This caller inserted the initial record.
     Begin,
     /// The operation ID already has a record. `begin` verifies its request
     /// identity. Callers of `claim` must verify it before using the record.
@@ -149,7 +149,7 @@ impl ZoneOpJournal {
             request_hash,
             kind,
             zone_id,
-            ClaimBinding::Ordinary,
+            OperationClaim::Ordinary,
         )?;
         if let BeginOutcome::AlreadyInProgress(record) = &outcome {
             if !record.matches(operation_id, kind, zone_id, request_hash) {
@@ -169,27 +169,32 @@ impl ZoneOpJournal {
         request_hash: u64,
         kind: &str,
         zone_id: &str,
-        binding: ClaimBinding,
+        claim: OperationClaim,
     ) -> Result<BeginOutcome, JournalError> {
-        let pending = JournalRecord {
+        let (retirement, namespace, refusal) = match claim {
+            OperationClaim::Ordinary => (None, None, None),
+            OperationClaim::Retirement(target) => (Some(target), None, None),
+            OperationClaim::Namespace(owner) => (None, Some(Box::new(owner)), None),
+            OperationClaim::Rejected(reason) => (None, None, Some(reason)),
+        };
+        let record = JournalRecord {
             operation_id: operation_id.to_string(),
             request_hash,
             kind: kind.to_string(),
             zone_id: zone_id.to_string(),
-            status: STATUS_PENDING.to_string(),
+            status: if refusal.is_some() {
+                STATUS_REJECTED
+            } else {
+                STATUS_PENDING
+            }
+            .into(),
             receipt: None,
-            error: None,
+            error: refusal,
             updated_at_ms: now_ms(),
-            mount_retirement: match &binding {
-                ClaimBinding::Retirement(id) => Some(*id),
-                _ => None,
-            },
-            namespace_mount: match binding {
-                ClaimBinding::Namespace(owner) => Some(Box::new(owner)),
-                _ => None,
-            },
+            mount_retirement: retirement,
+            namespace_mount: namespace,
         };
-        let bytes = serde_json::to_vec(&pending)
+        let bytes = serde_json::to_vec(&record)
             .map_err(|e| JournalError::Store(format!("journal encode: {e}")))?;
         if self
             .store

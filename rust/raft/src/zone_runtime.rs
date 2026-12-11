@@ -575,7 +575,7 @@ impl ZoneRuntimeBackend {
                     hash,
                     kind,
                     zone_id,
-                    crate::zone_op_journal::ClaimBinding::Ordinary,
+                    crate::zone_op_journal::OperationClaim::Ordinary,
                 )
                 .map_err(journal_error)?
             {

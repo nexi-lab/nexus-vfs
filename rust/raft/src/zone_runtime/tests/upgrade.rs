@@ -151,7 +151,7 @@ fn journaled_mount_selection_preserves_an_existing_parent_identity() {
             .unwrap();
         assert_eq!(
             mounts::select_mount_parent(&handle, None).await.unwrap(),
-            (physical, None)
+            mounts::ParentSlot::Selected(physical, None)
         );
         let mut earlier_parent = physical;
         earlier_parent[0] ^= 1;
@@ -178,7 +178,7 @@ fn journaled_mount_selection_preserves_an_existing_parent_identity() {
             mounts::select_mount_parent(&handle, Some("/absent"))
                 .await
                 .unwrap(),
-            (earlier_parent, None)
+            mounts::ParentSlot::Selected(earlier_parent, None)
         );
         assert!(handle.qualify_mount_parent(physical, None).await.is_err());
         assert!(!node.confirmed_read(|sm| sm.reports_mounts()).await.unwrap());
