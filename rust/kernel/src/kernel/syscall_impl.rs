@@ -42,11 +42,18 @@ use crate::abc::object_store::FileReadView;
 use crate::core::vfs_router::{PathLocation, RemoteMountPath, RouteResult};
 
 struct ReadMount {
+    // A declared route owns its entire visible suffix. Standalone cross-zone
+    // routing can enter another zone through a more specific host mount.
+    declared_namespace: bool,
     route: RouteResult,
     view: Option<Arc<dyn FileReadView>>,
 }
 
 impl ReadMount {
+    fn ancestor_route(&self) -> Option<&RouteResult> {
+        self.declared_namespace.then_some(&self.route)
+    }
+
     fn metadata(&self, path: &str) -> Result<Option<FileMetadata>, KernelError> {
         match &self.view {
             Some(view) => view
@@ -342,18 +349,32 @@ impl Kernel {
             return Err(not_found());
         }
 
+        let declared_namespace = self.vfs_router.mount_namespace.get().is_some();
         let route = match self.admit_read_location(path, ctx, cursor, native)? {
             ReadLocation::Local(route) => route,
             ReadLocation::Selected(result) => return Ok(result),
         };
-        if let Some(target) = self.directory_link_target(path, &ctx.zone_id)? {
+        let ancestor_route = route.as_ref().ok().filter(|_| declared_namespace);
+        if let Some(target) =
+            self.routed_directory_link_target(path, &ctx.zone_id, ancestor_route)?
+        {
             return self.read_path(&target, ctx, cursor.follow(path, self)?, native);
         }
 
         let route = route?;
         self.check_unscoped_content_io(path, &route)?;
         let view = open_read_view(&route)?;
-        self.sys_read_from_route(path, ctx, cursor, &ReadMount { route, view }, native)
+        self.sys_read_from_route(
+            path,
+            ctx,
+            cursor,
+            &ReadMount {
+                route,
+                view,
+                declared_namespace,
+            },
+            native,
+        )
     }
 
     /// Admit a visible spelling once and capture the selected mount or its remote continuation.
@@ -425,7 +446,9 @@ impl Kernel {
         };
         // Directory aliases re-enter the gated target. Otherwise keep the
         // exact metadata/backend pair authorized in Phase A through I/O.
-        if let Some(target) = self.directory_link_target(path, &ctx.zone_id)? {
+        if let Some(target) =
+            self.routed_directory_link_target(path, &ctx.zone_id, mount.ancestor_route())?
+        {
             return self.read_path(&target, ctx, cursor.follow(path, self)?, None);
         }
         self.sys_read_from_route(path, ctx, cursor, mount, None)
@@ -3515,6 +3538,7 @@ impl Kernel {
         ctx: &OperationContext,
         native: Option<SelectSource<'_, T>>,
     ) -> Vec<Result<T, KernelError>> {
+        let declared_namespace = self.vfs_router.mount_namespace.get().is_some();
         let n = reqs.len();
         let mut results: Vec<Option<Result<T, KernelError>>> = (0..n).map(|_| None).collect();
         let mut resolved: Vec<Option<ResolvedRead>> = (0..n).map(|_| None).collect();
@@ -3563,7 +3587,11 @@ impl Kernel {
                     continue;
                 }
             };
-            let mount = ReadMount { route, view };
+            let mount = ReadMount {
+                route,
+                view,
+                declared_namespace,
+            };
             let entry = match mount.metadata(&req.path) {
                 Ok(entry) => entry,
                 Err(error) => {

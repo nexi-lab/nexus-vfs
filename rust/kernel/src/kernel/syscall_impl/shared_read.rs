@@ -117,7 +117,7 @@ impl Kernel {
         } = file;
         self.dispatch_read_hook(&path, ctx)?;
         let surface = selection.surface.trim_end_matches('/');
-        let link = Self::first_directory_link(&path, surface.len(), |ancestor| {
+        let link = Self::first_directory_link(&path, surface.len(), Some(&route), |ancestor| {
             let relative = &ancestor[surface.len() + 1..];
             let parent = RemoteMountPath {
                 relative: relative.into(),
@@ -131,6 +131,7 @@ impl Kernel {
         }
         self.check_unscoped_content_io(&path, &route)?;
         let mount = ReadMount {
+            declared_namespace: true,
             view: open_read_view(&route)?,
             route,
         };
@@ -274,7 +275,7 @@ impl Kernel {
             }
             let req = &requests[i];
             let link = self
-                .directory_link_target(&req.path, &ctx.zone_id)
+                .routed_directory_link_target(&req.path, &ctx.zone_id, r.mount.ancestor_route())
                 .and_then(|directory| {
                     if directory.is_some() {
                         return Ok(directory);

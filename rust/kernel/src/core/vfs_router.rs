@@ -289,14 +289,12 @@ impl RouteResult {
 
     /// Match the visible mount point even when it exposes a non-root target subtree.
     pub(crate) fn is_mount_point(&self, visible: &str) -> bool {
-        let canonical = self.mount_point.trim_end_matches('/');
-        let Some(prefix) = canonical.strip_suffix(visible.trim_end_matches('/')) else {
-            return false;
-        };
-        // The canonical key has exactly one component before the visible surface.
-        prefix
-            .strip_prefix('/')
-            .is_some_and(|zone| !zone.contains('/'))
+        self.visible_mount_point().trim_end_matches('/') == visible.trim_end_matches('/')
+    }
+
+    /// Visible surface of this mount, without the canonical key's zone component.
+    pub(crate) fn visible_mount_point(&self) -> &str {
+        canonical_parts(&self.mount_point).1
     }
 
     /// Zone-local key for an immediate child of the routed directory.
@@ -1280,11 +1278,14 @@ pub fn canonicalize_mount_path(path: &str, zone_id: &str) -> String {
 /// - `"/root/workspace/file.txt"` → `("root", "/workspace/file.txt")`
 /// - `"/zone-beta"` → `("zone-beta", "/")`
 pub fn extract_zone_from_canonical(canonical: &str) -> (String, String) {
-    let trimmed = canonical.trim_start_matches('/');
-    match trimmed.split_once('/') {
-        Some((zone, rest)) => (zone.to_string(), format!("/{}", rest)),
-        None => (trimmed.to_string(), "/".to_string()),
-    }
+    let (zone, surface) = canonical_parts(canonical);
+    (zone.to_owned(), surface.to_owned())
+}
+
+fn canonical_parts(canonical: &str) -> (&str, &str) {
+    let key = canonical.trim_start_matches('/');
+    key.find('/')
+        .map_or((key, "/"), |start| key.split_at(start))
 }
 
 /// Convert a zone-relative path back to a global (user-facing) path using

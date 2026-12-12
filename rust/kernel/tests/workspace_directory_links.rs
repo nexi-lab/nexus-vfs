@@ -327,3 +327,91 @@ fn a_batch_range_through_a_directory_link_uses_the_target_and_its_budget() {
         Some(b"ar".as_slice())
     );
 }
+
+#[test]
+fn a_read_checks_directory_links_in_the_selected_volume_instance() {
+    use kernel::meta_store::{FileMetadata, LocalMetaStore, MetaStore, DT_LINK};
+    use kernel::vfs_router::{
+        AppliedMount, MountDeclarations, MountNamespace, MountedStorage, ZoneImage, ZoneLookup,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let kernel = Kernel::new();
+    common::mount_mem_root(&kernel);
+    let ctx = OperationContext::new("alice", "root", false, Some("alice"), false);
+    let path = "/shelf/deep/nested/alias";
+    let root = Arc::new(MountDeclarations::default());
+    root.replace(BTreeMap::from(["/shelf", "/alias/shelf"].map(|slot| {
+        (
+            slot.into(),
+            AppliedMount::from_row("library".into(), "/editions".into()),
+        )
+    })));
+    link(&kernel, &ctx, "/alias", "/elsewhere");
+    KernelSyscall::sys_write(&kernel, "/elsewhere/shelf/page", &ctx, b"outer link", 0).unwrap();
+    let images = ["/first", "/second"].map(|target| {
+        KernelSyscall::sys_write(
+            &kernel,
+            &format!("{target}/page"),
+            &ctx,
+            target.as_bytes(),
+            0,
+        )
+        .unwrap();
+        let metadata = Arc::new(LocalMetaStore::in_memory().unwrap());
+        metadata
+            .put(
+                path,
+                FileMetadata {
+                    path: path.into(),
+                    entry_type: DT_LINK,
+                    link_target: Some(target.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let image = Arc::new(MountDeclarations::for_store(
+            Default::default(),
+            None,
+            Box::new(move |surface, subtree| {
+                assert!(matches!(surface, "/shelf" | "/alias/shelf"));
+                assert_eq!(subtree, "/editions");
+                Ok(MountedStorage {
+                    metadata: metadata.clone(),
+                    publisher: None,
+                })
+            }),
+        ));
+        image.replace(BTreeMap::new());
+        image
+    });
+    let selections = Arc::new(AtomicUsize::new(0));
+    let count = selections.clone();
+    let namespace = MountNamespace::new(
+        Default::default(),
+        Box::new(move |name, lookup| match (name, lookup) {
+            ("root", ZoneLookup::Open) => Ok(ZoneImage::Ready(root.clone())),
+            ("library", ZoneLookup::Through(_)) => {
+                let next = count.fetch_add(1, Ordering::SeqCst);
+                Ok(ZoneImage::Ready(images[next.min(1)].clone()))
+            }
+            _ => panic!("unexpected zone lookup for {name}"),
+        }),
+    );
+    assert!(kernel
+        .vfs_router_arc()
+        .mount_namespace
+        .set(Arc::new(namespace))
+        .is_ok());
+    let read = || KernelSyscall::sys_read(&kernel, &format!("{path}/page"), &ctx, 0, 0);
+    assert_eq!(read().unwrap().data.as_deref(), Some(b"/first".as_slice()));
+    assert_eq!(selections.load(Ordering::SeqCst), 1);
+    assert_eq!(read().unwrap().data.as_deref(), Some(b"/second".as_slice()));
+    assert_eq!(selections.load(Ordering::SeqCst), 2);
+    kernel.set_permission_provider(Arc::new(Box::new(DenyPath("/second"))));
+    assert!(matches!(read(), Err(KernelError::PermissionDenied(_))));
+    assert_eq!(selections.load(Ordering::SeqCst), 3);
+    let outer = KernelSyscall::sys_read(&kernel, "/alias/shelf/page", &ctx, 0, 0).unwrap();
+    assert_eq!(outer.data.as_deref(), Some(b"outer link".as_slice()));
+}

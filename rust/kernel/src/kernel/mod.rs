@@ -1384,7 +1384,16 @@ impl Kernel {
         path: &str,
         zone_id: &str,
     ) -> Result<Option<String>, KernelError> {
-        Self::first_directory_link(path, 0, |ancestor| {
+        self.routed_directory_link_target(path, zone_id, None)
+    }
+
+    fn routed_directory_link_target(
+        &self,
+        path: &str,
+        zone_id: &str,
+        route: Option<&crate::vfs_router::RouteResult>,
+    ) -> Result<Option<String>, KernelError> {
+        Self::first_directory_link(path, 0, route, |ancestor| {
             Ok(match self.vfs_router.route(ancestor, zone_id) {
                 Some(route) => self
                     .with_metastore_route(&route, |ms| ms.get(ancestor))
@@ -1401,14 +1410,33 @@ impl Kernel {
     fn first_directory_link(
         path: &str,
         surface_len: usize,
+        route: Option<&crate::vfs_router::RouteResult>,
         mut read: impl FnMut(&str) -> Result<Option<crate::meta_store::FileMetadata>, KernelError>,
     ) -> Result<Option<String>, KernelError> {
+        // The applied namespace selected the deepest mount on this spelling.
+        // Its captured adapter maps every remaining prefix in the same surface.
+        let captured = route.and_then(|route| {
+            let surface = route.visible_mount_point().trim_end_matches('/');
+            let suffix = path.strip_prefix(surface)?;
+            suffix
+                .starts_with('/')
+                .then_some((surface.len(), route.metastore.as_deref()))
+        });
         for (end, _) in path
             .match_indices('/')
             .filter(|(end, _)| *end > surface_len)
         {
             let ancestor = &path[..end];
-            let entry = read(ancestor)?;
+            let entry = match captured {
+                Some((floor, store)) if end >= floor => store
+                    .map(|s| s.get(ancestor))
+                    .transpose()
+                    .map_err(|e| {
+                        KernelError::from_metastore(&e, format!("read link at {ancestor}: {e}"))
+                    })?
+                    .flatten(),
+                _ => read(ancestor)?,
+            };
             if let Some(entry) = entry {
                 if let Some(target) = Self::dt_link_target(ancestor, &entry)? {
                     let resolved = format!("{}{}", target.trim_end_matches('/'), &path[end..]);
