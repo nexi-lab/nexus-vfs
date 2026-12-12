@@ -202,6 +202,19 @@ impl ZoneTransportService for LossyLink {
             .await
     }
 
+    async fn establish_mount_parent(
+        &self,
+        request: tonic::Request<nexus_raft::transport::proto::EstablishMountParentRequest>,
+    ) -> std::result::Result<
+        tonic::Response<nexus_raft::transport::proto::MountParentResult>,
+        tonic::Status,
+    > {
+        self.target
+            .clone()
+            .establish_mount_parent(request.into_inner())
+            .await
+    }
+
     async fn advance_journaled_mount(
         &self,
         request: tonic::Request<nexus_raft::transport::proto::JournaledMountRequest>,
