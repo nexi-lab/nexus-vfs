@@ -765,3 +765,80 @@ fn original_mount_reconciliation_recovers_a_missing_count_without_rewriting_rece
         );
     }
 }
+
+#[test]
+fn a_compatible_volume_cannot_acquire_a_clean_ledger_via_apply_or_snapshot() {
+    use crate::raft::state_machine::volume_identity;
+    let db = RedbStore::open_temporary().unwrap();
+    let mut original = FullStateMachine::new(&db).unwrap();
+    original.apply(2, &volume_identity::found(TARGET)).unwrap();
+    let retained = original.snapshot().unwrap();
+    let bare = Operation::Found { target: TARGET };
+    assert_eq!(apply(&mut original, bare), Decision::OriginMismatch);
+    assert_eq!(original.founding_volume().unwrap(), Some(TARGET));
+    assert_eq!(original.mount_reference_target().unwrap(), None);
+
+    let other = RedbStore::open_temporary().unwrap();
+    let mut native = FullStateMachine::new(&other).unwrap();
+    // A valid native snapshot with the same UUID and a newer applied index.
+    assert_eq!(apply(&mut native, bare), Decision::Accepted);
+    assert_eq!(
+        apply(&mut native, transfer(PARENT, 1, GRANT)),
+        Decision::Accepted
+    );
+    assert_eq!(
+        apply(&mut native, transfer(PARENT, 2, Effect::Release)),
+        Decision::Accepted
+    );
+    assert_eq!(apply(&mut native, close()), Decision::Accepted);
+    let image = native.snapshot().unwrap();
+    let readers = crate::raft::StorageReaders {
+        mount_references: true,
+        original_mount_target: true,
+        ..Default::default()
+    };
+    let fresh = RedbStore::open_temporary().unwrap();
+    FullStateMachine::new(&fresh)
+        .unwrap()
+        .restore_snapshot_for_reader(&image, MembershipPolicy::Managed, readers)
+        .unwrap();
+    let refused = original
+        .restore_snapshot_for_reader(&image, MembershipPolicy::Managed, readers)
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("snapshot lacks original mount enrollment"),
+        "{refused}"
+    );
+    assert_eq!(original.founding_volume().unwrap(), Some(TARGET));
+    assert!(original.retained_mount_receipt(close()).unwrap().is_none());
+
+    let db = RedbStore::open_temporary().unwrap();
+    let mut replica = FullStateMachine::new(&db).unwrap();
+    replica.restore_snapshot(&retained).unwrap();
+    let enroll = Operation::EnrollOriginal {
+        target: TARGET,
+        backup: [8; 32],
+    };
+    assert_eq!(apply(&mut original, enroll), Decision::Accepted);
+    replica
+        .restore_snapshot_for_reader(
+            &original.snapshot().unwrap(),
+            MembershipPolicy::Managed,
+            readers,
+        )
+        .unwrap();
+    assert_eq!(
+        replica
+            .retained_mount_receipt(enroll)
+            .unwrap()
+            .unwrap()
+            .decision,
+        Decision::Accepted
+    );
+    assert_eq!(
+        apply(&mut replica, close()),
+        Decision::OriginalReferencesUnresolved
+    );
+}

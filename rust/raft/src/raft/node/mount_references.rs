@@ -27,9 +27,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 "private transfer requires confirmation from its owner",
             ));
         }
-        let configuration = if self.config.membership_policy == MembershipPolicy::Managed
-            && matches!(operation, Operation::Found { .. })
-            && !self.state_machine.read().await.mount_target_initialized()?
+        let configuration = if matches!(operation, Operation::Found { .. })
+            && self
+                .confirmed_read(StateMachine::needs_mount_founding)
+                .await?
+            && self.config.membership_policy == MembershipPolicy::Managed
         {
             Some(
                 self.prepare_full_member_readers(MemberReader::MountReferences)

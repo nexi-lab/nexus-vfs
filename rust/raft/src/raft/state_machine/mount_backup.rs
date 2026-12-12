@@ -266,6 +266,16 @@ mod tests {
         assert!(live.commit_mount_reference(original).await.is_err());
         if founding.is_some() {
             let before = live.last_index();
+            let request = Operation::Found {
+                target: *target.as_bytes(),
+            };
+            let outcome = live.commit_mount_reference(request).await;
+            assert!(
+                outcome.is_err(),
+                "a founding UUID cannot certify an empty mount ledger: {outcome:?}"
+            );
+            assert_eq!(live.last_index(), before);
+            assert!(!live.mount_reference_reader_prepared());
             let wrong = verified.enroll(Uuid::now_v7()).await.unwrap_err();
             assert!(
                 wrong
