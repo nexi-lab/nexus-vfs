@@ -57,6 +57,17 @@ fn the_original_learner_must_upgrade_before_journal_transitions_can_commit() {
     drop(peer);
     upgraded.shutdown();
     drop(upgraded);
+    rt.block_on(async {
+        let mut old = rolling.spawn(&previous, ("NEXUS_CLUSTER_INIT", "personal"));
+        let logs = old
+            .wait_exit(budget)
+            .await
+            .expect("the released reader must refuse the upgraded disk");
+        assert!(
+            logs.contains("unsupported Raft log-boundary format"),
+            "{logs}"
+        );
+    });
     let recovered = rolling.open_manager();
     let peer = recovered.get_zone(ZONE).unwrap();
     let replay = ZoneOpJournal::new(peer.consensus_node(), peer.runtime_handle());
