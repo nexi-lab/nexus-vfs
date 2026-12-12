@@ -43,10 +43,24 @@ impl Member {
         format!("https://{}", self.address)
     }
 
+    fn port(&self) -> u16 {
+        self.address.parse::<std::net::SocketAddr>().unwrap().port()
+    }
+
+    pub async fn files(&self, budget: Duration) -> crate::common::Vfs {
+        crate::common::Vfs::connect_mtls(
+            self.port(),
+            &self.tls.ca_pem,
+            &self.tls.cert_pem,
+            &self.tls.key_pem,
+            budget,
+        )
+        .await
+    }
+
     pub async fn operator(&self, budget: Duration) -> crate::common::ZoneRuntime {
-        let address: std::net::SocketAddr = self.address.parse().unwrap();
         crate::common::ZoneRuntime::dial_tls(
-            address.port(),
+            self.port(),
             &self.tls.ca_pem,
             &self.tls.cert_pem,
             &self.tls.key_pem,
@@ -132,8 +146,7 @@ impl Member {
         agent: &lib::transport_primitives::LoadedCredential,
         budget: Duration,
     ) -> crate::common::Vfs {
-        let addr: std::net::SocketAddr = self.address.parse().unwrap();
-        crate::common::Vfs::connect_as_agent(addr.port(), agent, budget).await
+        crate::common::Vfs::connect_as_agent(self.port(), agent, budget).await
     }
 
     async fn boot(&self, binary: &str, topology: (&str, &str), budget: Duration) -> Daemon {

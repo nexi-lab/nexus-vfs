@@ -14,6 +14,16 @@ use uuid::Uuid;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
 async fn recover_original_mount_from_separate_voter_backups() {
+    exercise_recovery(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
+async fn read_an_ordinary_file_after_recovering_its_nested_mount() {
+    exercise_recovery(true).await;
+}
+
+async fn exercise_recovery(expose_catalog: bool) {
     let released = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
     let home = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
@@ -32,6 +42,24 @@ async fn recover_original_mount_from_separate_voter_backups() {
         .await
         .unwrap();
     assert_eq!(original.outcome, "MOUNTED");
+    let original_body: Vec<_> = (0..72_037).map(|i| (i % 251) as u8).collect();
+    let path = "/catalog/archive/ledger";
+    let (founder, original_version) = if expose_catalog {
+        let root_mount = operator
+            .zone_mount("root", "/catalog", "catalog", "expose-catalog", "")
+            .await
+            .unwrap();
+        assert_eq!(root_mount.outcome, "MOUNTED");
+        drop(founder);
+        let founder = a.start(&released, "discovery", BUDGET).await;
+        let mut files = a.files(BUDGET).await;
+        files.write_file(path, &original_body, "").await.unwrap();
+        let version = file_version(&mut files, path).await;
+        assert!(files.read_file(path, "").await.unwrap() == original_body);
+        (founder, Some(version))
+    } else {
+        (founder, None)
+    };
     let peer = b.discover(&released, &a, BUDGET).await;
     let mut peer_operator = b.operator(BUDGET).await;
     let joined = peer_operator
@@ -68,7 +96,9 @@ async fn recover_original_mount_from_separate_voter_backups() {
     })
     .await
     .expect("the second member applied its promotion before its backup cut");
-    assert!(!b.data.join("catalog").exists());
+    if !expose_catalog {
+        assert!(!b.data.join("catalog").exists());
+    }
     drop((peer_operator, operator, peer, founder));
 
     let parent = image(&a.data, "catalog");
@@ -107,7 +137,9 @@ async fn recover_original_mount_from_separate_voter_backups() {
     let other = enroll(uuid::Uuid::now_v7());
     assert!(!other.status.success() && other.stdout.is_empty());
     assert_eq!(image(&target_custody, "library"), target);
-    assert!(!b.data.join("catalog").exists());
+    if !expose_catalog {
+        assert!(!b.data.join("catalog").exists());
+    }
 
     let endpoint = a.endpoint();
     let mut peer = b.spawn(
@@ -138,6 +170,32 @@ async fn recover_original_mount_from_separate_voter_backups() {
     assert_eq!(image(&parent_custody, "catalog"), parent);
     assert!(!parent_custody.join("library").exists());
     assert!(!target_custody.join("catalog").exists());
+
+    let Some(original_version) = original_version else {
+        return;
+    };
+    let founder = a.start(common::bin(), "discovery", BUDGET).await;
+    let mut files = a.files(BUDGET).await;
+    assert_eq!(file_version(&mut files, path).await, original_version);
+    assert!(files.read_file(path, "").await.unwrap() == original_body);
+    let next = b"updated through the recovered nested route";
+    files.write_file(path, next, "").await.unwrap();
+    assert_eq!(files.read_file(path, "").await.unwrap(), next);
+    let updated_version = file_version(&mut files, path).await;
+    assert_ne!(updated_version, original_version);
+    drop((files, founder));
+    let _founder = a.start(common::bin(), "discovery", BUDGET).await;
+    let mut files = a.files(BUDGET).await;
+    assert_eq!(files.read_file(path, "").await.unwrap(), next);
+    assert_eq!(file_version(&mut files, path).await, updated_version);
+}
+
+async fn file_version(files: &mut common::Vfs, path: &str) -> (String, u64, u32, i64) {
+    let stat = files.stat(path, "").await.unwrap();
+    assert!(stat.found && !stat.is_error);
+    assert_eq!(stat.zone_id, "library");
+    assert!(!stat.content_id.is_empty());
+    (stat.content_id, stat.gen, stat.version, stat.size)
 }
 
 fn stage(member: &Member, zone: &str, manifest: &Path, root: &Path) -> PathBuf {
