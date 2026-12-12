@@ -136,6 +136,16 @@ impl ZoneDeletionRegistry {
         decode_record(zone_id, bytes)
     }
 
+    /// Read the replica identity covered by the committed deletion, if any.
+    pub fn confirmed_replica_deletion(
+        &self,
+        zone_id: &str,
+    ) -> Result<Option<ReplicaDeletion>, String> {
+        Ok(self
+            .committed_record(zone_id)?
+            .map(|record| record.info().replica_deletion()))
+    }
+
     /// The recorded deletion (epoch + timestamp), if the zone was
     /// deprovisioned. Store-unreachable degrades to `None` like
     /// [`Self::deletion_epoch`].
