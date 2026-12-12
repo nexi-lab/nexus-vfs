@@ -94,7 +94,7 @@ impl BatchFileViews {
 
 /// The local part of a published path ends at storage or at another physical mount.
 pub enum PublishedFileLocation {
-    Local(PublishedFileRoute),
+    Local(Box<PublishedFileRoute>),
     Remote(crate::vfs_router::RemoteMountPath),
 }
 
@@ -160,12 +160,12 @@ impl super::Kernel {
                 Ok(PublishedFileLocation::Remote(next))
             }
             crate::vfs_router::PathLocation::Local(Some(route)) if route.metastore.is_some() => {
-                Ok(PublishedFileLocation::Local(PublishedFileRoute {
+                Ok(PublishedFileLocation::Local(Box::new(PublishedFileRoute {
                     selection,
                     subtree,
                     identity,
                     route,
-                }))
+                })))
             }
             _ => Err(KernelError::WouldBlock(
                 "published storage route unavailable".into(),

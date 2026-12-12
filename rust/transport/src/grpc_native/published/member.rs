@@ -120,7 +120,7 @@ impl VfsServiceImpl {
                 if !matches!(operation, Observation::Owner) && file.owner_zone() != expected {
                     return Err(Status::failed_precondition("published file owner changed"));
                 }
-                MemberTarget::Local(file)
+                MemberTarget::Local(*file)
             }
             PublishedFileLocation::Remote(relay) => {
                 if relay.visible_path() != visible {
