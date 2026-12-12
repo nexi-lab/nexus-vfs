@@ -522,6 +522,9 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     config: RaftConfig,
     member_reader_mask: Arc<AtomicU16>,
     required_member_readers: Arc<AtomicU16>,
+    /// Concurrent first journal requests share one reader-selection attempt on this leader.
+    #[cfg(all(feature = "grpc", has_protos))]
+    journal_selection: Arc<tokio::sync::Mutex<()>>,
     file_format_active: Arc<AtomicBool>,
     /// Cached leader ID, updated by driver after each advance().  SSOT
     /// for [`Self::is_leader`] — `is_leader() = leader_id() == Some(self.id)`.
@@ -637,6 +640,8 @@ impl<S: StateMachine + 'static> Clone for ZoneConsensus<S> {
             config: self.config.clone(),
             member_reader_mask: self.member_reader_mask.clone(),
             required_member_readers: self.required_member_readers.clone(),
+            #[cfg(all(feature = "grpc", has_protos))]
+            journal_selection: self.journal_selection.clone(),
             file_format_active: self.file_format_active.clone(),
             cached_leader_id: self.cached_leader_id.clone(),
             cached_term: self.cached_term.clone(),
@@ -898,6 +903,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         let handle = ZoneConsensus {
             member_reader_mask: member_reader_mask.clone(),
             required_member_readers: required_member_readers.clone(),
+            #[cfg(all(feature = "grpc", has_protos))]
+            journal_selection: Arc::new(tokio::sync::Mutex::new(())),
             file_format_active: file_format_active.clone(),
             msg_tx,
             state_machine: state_machine.clone(),

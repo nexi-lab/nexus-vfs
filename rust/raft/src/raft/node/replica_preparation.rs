@@ -109,6 +109,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     }
 
     pub(super) async fn select_zone_operation_reader_here(&self) -> Result<()> {
+        let _selection = self.journal_selection.lock().await;
         let reader = crate::raft::MemberReader::ZoneOperations;
         if reader.included(
             self.required_member_readers
