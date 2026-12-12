@@ -84,6 +84,9 @@ fn volume(id: &str) -> kernel::kernel::vfs_proto::zone_mount_request::Target {
     })
 }
 
+#[path = "disjoint_mount.rs"]
+mod disjoint_mount;
+
 #[path = "qualified_parent.rs"]
 mod qualified_parent;
 
