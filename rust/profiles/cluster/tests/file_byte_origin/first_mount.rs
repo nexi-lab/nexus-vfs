@@ -43,7 +43,13 @@ async fn first_mount(root: &Path, founder: Member, ca: &[u8], key: &[u8]) {
         .unwrap();
     assert_eq!(created.outcome, "CREATED");
     let mount = operator
-        .zone_mount("sharedzone", "/archive", "library", "mount-library", "")
+        .zone_mount(
+            "sharedzone",
+            "/agents/archive",
+            "library",
+            "mount-library",
+            "",
+        )
         .await
         .unwrap();
     assert_eq!(mount.outcome, "MOUNTED");
@@ -53,6 +59,7 @@ async fn first_mount(root: &Path, founder: Member, ca: &[u8], key: &[u8]) {
     let body = b"read through the public mount";
     let path = "/agents/archive/ledger";
     local.write_file(path, body, "").await.unwrap();
+    assert_eq!(local.stat(path, "").await.unwrap().zone_id, "library");
     assert_eq!(local.read_file(path, "").await.unwrap(), body);
 
     common::declare_voter(&joiner.identity, "sharedzone");
@@ -65,5 +72,6 @@ async fn first_mount(root: &Path, founder: Member, ca: &[u8], key: &[u8]) {
         .unwrap();
     assert_eq!(joined.outcome, "JOINED");
     let mut remote = joiner.files(BUDGET).await;
+    assert_eq!(remote.stat(path, "").await.unwrap().zone_id, "library");
     assert_eq!(remote.read_file(path, "").await.unwrap(), body);
 }
