@@ -13,10 +13,24 @@ impl ZoneHandle {
     /// Bind a namespace to one physical history. Concurrent founders and cold
     /// retries use the committed identity of that history.
     pub async fn ensure_mount_parent(&self) -> Result<Parent> {
-        self.found_mount_parent(None, None).await
+        let Some(leader) = self.node.leader_id().filter(|id| *id != self.node.id()) else {
+            return self.found_mount_parent(None, None).await;
+        };
+        let namespace = self
+            .node
+            .confirmed_read(|sm| sm.mount_namespace(self.zone_id()))
+            .await?;
+        if let MountNamespace::Established(parent) = namespace {
+            return Ok(parent);
+        }
+        let id = self
+            .node
+            .establish_parent_at_leader(leader, self.zone_id())
+            .await?;
+        self.committed_mount_parent(Some(id)).await
     }
 
-    async fn found_mount_parent(
+    pub(crate) async fn found_mount_parent(
         &self,
         expected: Option<Id>,
         authority: Option<&StorageActivationView>,
@@ -46,16 +60,21 @@ impl ZoneHandle {
             .status;
         match status {
             Status::Founded => Ok(proposed),
-            Status::WrongParent => self
-                .node
-                .confirmed_read(|sm| sm.mount_parent_identity())
-                .await?
-                .filter(|parent| parent.zone == zone && expected.is_none_or(|id| parent.id == id))
-                .ok_or_else(|| RaftError::InvalidState("conflicting mount parent identity".into())),
+            Status::WrongParent => self.committed_mount_parent(expected).await,
             _ => Err(RaftError::ProposalRejected(format!(
                 "cannot found parent namespace: {status:?}"
             ))),
         }
+    }
+
+    async fn committed_mount_parent(&self, expected: Option<Id>) -> Result<Parent> {
+        self.node
+            .confirmed_read(|sm| sm.mount_parent_identity())
+            .await?
+            .filter(|parent| {
+                parent.zone == self.zone_id() && expected.is_none_or(|id| parent.id == id)
+            })
+            .ok_or_else(|| RaftError::InvalidState("conflicting mount parent identity".into()))
     }
 
     pub(crate) async fn qualify_mount_parent(

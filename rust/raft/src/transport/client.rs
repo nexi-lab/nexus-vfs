@@ -513,6 +513,25 @@ impl RaftClient {
             .into_inner())
     }
 
+    pub(crate) async fn establish_mount_parent(&mut self, zone: &str) -> Result<[u8; 16]> {
+        let reply = self
+            .mount_channel()?
+            .establish_mount_parent(super::proto::EstablishMountParentRequest {
+                zone_id: zone.into(),
+            })
+            .await?
+            .into_inner();
+        reply
+            .parent_id
+            .and_then(|id| <[u8; 16]>::try_from(id).ok())
+            .filter(|id| *id != [0; 16])
+            .ok_or_else(|| {
+                TransportError::Connection(
+                    "parent leader returned an invalid namespace identity".into(),
+                )
+            })
+    }
+
     pub(crate) async fn advance_journaled_mount(
         &mut self,
         work: super::proto::JournaledMountRequest,
@@ -1181,7 +1200,6 @@ impl RaftApiClient {
         self.query(query, read_from_leader).await
     }
 
-    /// Generic query method.
     async fn query(&mut self, query: RaftQuery, read_from_leader: bool) -> Result<QueryResult> {
         let request = tonic::Request::new(QueryRequest {
             query: Some(query),

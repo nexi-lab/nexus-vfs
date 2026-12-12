@@ -196,6 +196,9 @@ async fn a_qualified_mount_rejects_an_independent_namesake_and_replays_after_res
     );
 }
 
+#[path = "first_parent.rs"]
+mod first_parent;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
 async fn old_daemon_cannot_downgrade_a_qualified_mount_to_a_name() {
@@ -205,6 +208,10 @@ async fn old_daemon_cannot_downgrade_a_qualified_mount_to_a_name() {
     let (ca, key) = generate_zone_ca("root").unwrap();
     let member = Member::new(temp.path(), 81, &ca, &key);
     let _daemon = member.start(&prior, "discovery", BUDGET).await;
+    let establish = first_parent::request_parent(&member, &member, "discovery")
+        .await
+        .unwrap_err();
+    assert_eq!(establish.code(), tonic::Code::Unimplemented);
     let mut api = member.operator(BUDGET).await;
     api.zone_create("library", "create-library", "")
         .await

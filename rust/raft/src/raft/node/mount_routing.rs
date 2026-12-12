@@ -264,6 +264,25 @@ impl ZoneConsensus<FullStateMachine> {
         Ok((bincode::deserialize(&observation.receipt)?, links))
     }
 
+    pub(crate) async fn establish_parent_at_leader(
+        &self,
+        leader: u64,
+        zone: &str,
+    ) -> Result<crate::raft::mount_parent::Id> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(crate::raft::PROPOSAL_TIMEOUT_SECS),
+            async {
+                self.mount_peer(leader)
+                    .await?
+                    .establish_mount_parent(zone)
+                    .await
+                    .map_err(|e| RaftError::Transport(e.to_string()))
+            },
+        )
+        .await
+        .map_err(|_| RaftError::ProposalOutcomeUnknown("parent establishment timed out".into()))?
+    }
+
     pub(crate) async fn advance_mount_at_leader(
         &self,
         leader: u64,
