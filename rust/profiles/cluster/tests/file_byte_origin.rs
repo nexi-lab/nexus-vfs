@@ -2,6 +2,8 @@
 #[path = "file_byte_origin/backup.rs"]
 mod backup;
 mod common;
+#[path = "common/raft_member.rs"]
+mod raft_member;
 
 use kernel::kernel::vfs_proto::StatResponse;
 use std::{path::Path, time::Duration};

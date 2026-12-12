@@ -248,20 +248,7 @@ pub(super) async fn reopen_public_api(
 }
 
 pub(super) async fn public_api(member: &Member) -> common::ZoneRuntime {
-    let address: std::net::SocketAddr = member
-        .endpoint()
-        .strip_prefix("https://")
-        .unwrap()
-        .parse()
-        .unwrap();
-    common::ZoneRuntime::dial_tls(
-        address.port(),
-        &member.tls.ca_pem,
-        &member.tls.cert_pem,
-        &member.tls.key_pem,
-        TIMEOUT,
-    )
-    .await
+    member.operator(TIMEOUT).await
 }
 
 /// The operator can reach a cold target through the public deprovision RPC.

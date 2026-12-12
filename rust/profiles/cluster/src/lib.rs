@@ -683,7 +683,10 @@ enum ForeignCaCmd {
 #[derive(Debug, Subcommand)]
 enum Cmd {
     /// Export independently verified original zone backups into a new recovery directory.
-    StageMountBackup(mount_recovery::Stage),
+    StageMountBackup(mount_recovery::staging::Args),
+
+    /// Enroll the original target from its stopped node and confirm its Raft receipt.
+    EnrollMountTarget(mount_recovery::TargetArgs),
 
     /// Recover original mount grants on a stopped working node using its verified backup.
     RecoverMounts(mount_recovery::Args),
@@ -1192,7 +1195,12 @@ where
     };
     if matches!(
         args.cmd,
-        Some(Cmd::Doctor { .. } | Cmd::Reset { .. } | Cmd::RecoverMounts(_))
+        Some(
+            Cmd::Doctor { .. }
+                | Cmd::Reset { .. }
+                | Cmd::RecoverMounts(_)
+                | Cmd::EnrollMountTarget(_)
+        )
     ) && args.common.node_home.is_none()
     {
         let selected = matches.subcommand().map(|(_, sub)| sub).unwrap_or(&matches);
@@ -1324,7 +1332,13 @@ where
                 }
                 Some(Cmd::Auth { action }) => run_auth(args.common, action).await,
                 Some(Cmd::ForeignCa { action }) => run_foreign_ca(args.common, action).await,
-                Some(Cmd::StageMountBackup(request)) => mount_recovery::stage(request),
+                Some(Cmd::StageMountBackup(request)) => mount_recovery::staging::run(request),
+                Some(Cmd::EnrollMountTarget(request)) => {
+                    tokio::task::spawn_blocking(move || {
+                        mount_recovery::enroll(args.common, request)
+                    })
+                    .await?
+                }
                 Some(Cmd::RecoverMounts(request)) => {
                     tokio::task::spawn_blocking(move || mount_recovery::run(args.common, request))
                         .await?

@@ -43,6 +43,18 @@ impl Member {
         format!("https://{}", self.address)
     }
 
+    pub async fn operator(&self, budget: Duration) -> crate::common::ZoneRuntime {
+        let address: std::net::SocketAddr = self.address.parse().unwrap();
+        crate::common::ZoneRuntime::dial_tls(
+            address.port(),
+            &self.tls.ca_pem,
+            &self.tls.cert_pem,
+            &self.tls.key_pem,
+            budget,
+        )
+        .await
+    }
+
     pub fn confirm_publication(
         &self,
         binary: &str,
@@ -125,13 +137,22 @@ impl Member {
     }
 
     async fn boot(&self, binary: &str, topology: (&str, &str), budget: Duration) -> Daemon {
+        let mut daemon = self.spawn(binary, topology);
+        daemon
+            .wait_for_log("VFS data plane ready", budget)
+            .await
+            .unwrap();
+        daemon
+    }
+
+    pub fn spawn(&self, binary: &str, topology: (&str, &str)) -> Daemon {
         let host = nexus_raft::node_storage::host_directory(&self.data).unwrap();
         let flag = if host == self.data {
             "--data-dir"
         } else {
             "--node-home"
         };
-        let mut daemon = Daemon::spawn_binary(
+        Daemon::spawn_binary(
             binary,
             &[
                 flag,
@@ -145,12 +166,7 @@ impl Member {
                 topology,
                 ("RUST_LOG", LOG_FILTER),
             ],
-        );
-        daemon
-            .wait_for_log("VFS data plane ready", budget)
-            .await
-            .unwrap();
-        daemon
+        )
     }
 
     pub async fn join(&self, leader_url: &str, zone: &str, learner: bool, budget: Duration) {

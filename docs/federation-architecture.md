@@ -260,7 +260,7 @@ The command verifies the four database files, then checks the specified routes a
 
 A target can have two original aliases and a recorded total of one when an older founder combined a runtime mount with a boot declaration. For recovery, keep the stopped images that prove each original route and its target. When all current target members support reconciliation, Raft can select that reader for the group. Each verified original route then takes one anonymous reference if available, or establishes its own grant when the count is zero. The grant and the target receipt commit together. Resuming the same route returns the recorded grant. A previously committed refusal keeps its original outcome. Invalid counter bytes and negative counts require separate investigation. A recovered target still requires evidence about its other historical parents before retirement. Binary rollback must support the reader selected on that target.
 
-For the first recovery, stop the original voter and fence other processes that could serve its Node identity. Take the final stopped cut of its Raft log and state. An old backup cannot replace the hard state of a voter that has continued participating. Keep that cut offline. Before starting the recovery voter, prepare all original parent and target zones together in a new directory. Supply a manifest for each pair.
+For the first recovery, stop the original voter and fence other processes that could serve its Node identity. Take the final stopped cut of its Raft log and state. An old backup cannot replace the hard state of a voter that has continued participating. Keep that cut offline. Before starting a recovery voter, prepare its original zones in a new directory. Supply the same custodian manifest for each parent and target pair to everyone performing the restore. By default the command requires every zone in the supplied manifests. When custodians hold separate archives, each selects the zones on its node with a repeatable `--zone` option.
 
 ```sh
 nexusd-cluster stage-mount-backup <manifest.json> [<other-manifest.json> ...] \
@@ -273,6 +273,15 @@ The command copies the complete directories for the named zones, verifies the or
 nexusd-cluster --data-dir <working-node> --identity-dir <working-identity> \
   recover-mounts <manifest.json> --backup-dir <stopped-backup> --target-id <uuid>
 ```
+
+When the target archive is on a different original voter, stage and install it on that voter first. Run the following command there with its retained Node identity, original network settings and access to the control and target quorums.
+
+```sh
+nexusd-cluster --data-dir <target-node> --identity-dir <target-identity> \
+  enroll-mount-target <manifest.json> --backup-dir <target-backup> --target-id <uuid>
+```
+
+This command reports the target UUID, zone and backup commitment after Raft confirms enrollment. Return that voter to service. On the parent voter, run `recover-mounts` with the same manifest and UUID and the directory containing the original parent archive. The parent voter needs a working member of the target group that has applied this enrollment. It checks the exact receipt again through the target quorum before publishing a grant. If the parent custodian also supplies a target archive, its digests must match the manifest. A target enrollment alone leaves all paths awaiting parent recovery.
 
 Recovery verifies each original route even when the historical reference count is low. Initial enrollment requires the original voting member, a quorum and preparation of the current members for the required readers. The working node must host the parent, target and deletion registry. Recovery confirms the deletion record for each distinct zone through the control quorum and checks any recorded deletion against the working replica. Restore the original control replica and its quorum if the registry is unavailable. For a new enrollment or an unsettled adoption, a verified original voter can ask the current leader for a normal Raft leadership transfer. The leader catches up the requesting voter before handing off. Writes to that group can pause briefly during the election. Reading back a completed grant uses the existing quorum and preserves leadership. Each target grant and parent publication is confirmed through the appropriate group. After an interruption, run `recover-mounts` on the same working databases with the same manifest and UUID. Keeping the current working files preserves every election and committed grant, including an election that completed before the first enrollment. A successful JSON result maps each path to its committed generation. For a previously enrolled intermediate parent, supply its incoming target UUID with `--parent-target-id`. Validate the original operation receipts and reads through every recovered path before serving users.
 

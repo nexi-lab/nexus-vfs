@@ -172,6 +172,43 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
     assert_eq!(staged["zones"], json!(["base", "library", "root"]));
     let exists = stage();
     assert!(!exists.status.success() && exists.stdout.is_empty());
+    // Two custodians have the same route manifest and keep only their own original zone.
+    for (zone, expected) in [("library", &target), ("root", &parent)] {
+        let custody = restored.path().join(format!("{zone}-custody"));
+        fs::create_dir(&custody).unwrap();
+        common::copy_stopped_data(&data.join(zone), &custody.join(zone));
+        let destination = restored.path().join(format!("{zone}-staged"));
+        let stage_here = |zones: &[&str]| {
+            let mut command = std::process::Command::new(common::bin());
+            command
+                .arg("stage-mount-backup")
+                .arg(&manifest)
+                .arg("--backup-dir")
+                .arg(&custody)
+                .arg("--output")
+                .arg(&destination);
+            for selected in zones {
+                command.arg("--zone").arg(selected);
+            }
+            command.output().unwrap()
+        };
+        for selection in [&[][..], &["absent"][..], &[zone, "absent"][..]] {
+            let invalid = stage_here(selection);
+            assert!(
+                !invalid.status.success() && invalid.stdout.is_empty() && !destination.exists()
+            );
+        }
+        assert_eq!(json_output(stage_here(&[zone]))["zones"], json!([zone]));
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+        assert_eq!(image(&custody, zone), *expected);
+        // Exercise these independent outputs through the remainder of the original-voter recovery.
+        fs::rename(
+            prepared.join(zone),
+            restored.path().join(format!("{zone}-from-pair")),
+        )
+        .unwrap();
+        fs::rename(destination.join(zone), prepared.join(zone)).unwrap();
+    }
     // Install the prepared zones with the rest of the same working node backup.
     for zone in ["root", "library", "base"] {
         fs::rename(
