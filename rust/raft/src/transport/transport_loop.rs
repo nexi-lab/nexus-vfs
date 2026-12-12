@@ -25,6 +25,9 @@
 //!                                              └──────────────────┘
 //! ```
 
+mod voter_contact;
+use voter_contact::VoterContact;
+
 use super::client::{ClientConfig, RaftClient, RaftClientPool};
 use super::proto::nexus::raft::EcReplicationEntry;
 use super::snapshot_transfer::{Pacing, Route, SnapshotTransfers};
@@ -651,6 +654,7 @@ pub struct TransportLoop<S: StateMachine + 'static> {
     /// holds the zone's store: the loop joins them before it returns, and the
     /// zone's storage is released when [`Self::run`] ends.
     snapshot_readers: tokio::task::JoinSet<()>,
+    voter_contact: VoterContact,
 }
 
 impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
@@ -690,6 +694,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             appends: HashMap::new(),
             snapshot_transfers: SnapshotTransfers::new(Pacing::default()),
             snapshot_readers: tokio::task::JoinSet::new(),
+            voter_contact: VoterContact::default(),
         }
     }
 
@@ -898,6 +903,12 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
                 }
             }
             self.end_unawaited_snapshot_transfers();
+            self.voter_contact.poll(
+                &self.driver,
+                &self.peers,
+                self.client_pool.config(),
+                &self.zone_id,
+            );
 
             // 3. EC Phase C: fire-and-forget replication to peers.  Each
             //    peer's send runs as a detached task; completion lands
@@ -1872,7 +1883,7 @@ pub(super) mod tests {
     use crate::storage::RedbStore;
     use raft::eraftpb::{ConfChangeType, ConfState};
 
-    fn membership_fixture(
+    pub(super) fn membership_fixture(
         membership: ConfState,
     ) -> (
         tempfile::TempDir,

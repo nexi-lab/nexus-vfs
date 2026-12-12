@@ -869,28 +869,40 @@ pub struct RaftApiClient {
 impl RaftApiClient {
     /// Connect to a Raft cluster node.
     pub async fn connect(endpoint: &str, config: ClientConfig) -> Result<Self> {
-        let tls_snapshot = config.tls.snapshot();
         tracing::info!(
             "Connecting to Raft API at {} (tls={})",
             endpoint,
-            tls_snapshot.uses_tls()
+            config.tls.snapshot().uses_tls()
         );
+        let client = Self::connect_to(endpoint, config, None).await?;
+        tracing::info!("Connected to Raft API at {}", endpoint);
+        Ok(client)
+    }
 
+    async fn connect_to(
+        endpoint: &str,
+        config: ClientConfig,
+        member: Option<std::num::NonZeroU64>,
+    ) -> Result<Self> {
+        let tls_snapshot = config.tls.snapshot();
         let tls = tls_snapshot
             .config()
             .map_err(|e| TransportError::Connection(e.into()))?
             .cloned();
-        let channel =
-            lib::transport_primitives::create_channel(endpoint, &channel_config(&config, tls))
-                .await?;
+        let channel_config = channel_config(&config, tls);
+        let channel = match member.filter(|_| tls_snapshot.uses_tls()) {
+            Some(id) => {
+                lib::transport_primitives::create_peer_channel(endpoint, &channel_config, id)
+                    .await?
+            }
+            None => lib::transport_primitives::create_channel(endpoint, &channel_config).await?,
+        };
         if !config.tls.is_current(&tls_snapshot) {
             return Err(TransportError::Connection(
                 "Raft API TLS configuration changed while connecting".into(),
             ));
         }
         let inner = zone_api_client(channel);
-
-        tracing::info!("Connected to Raft API at {}", endpoint);
 
         Ok(Self {
             endpoint: endpoint.to_string(),
@@ -905,6 +917,21 @@ impl RaftApiClient {
     pub fn with_zone_id(mut self, zone_id: String) -> Self {
         self.zone_id = zone_id;
         self
+    }
+
+    /// Open the hosted group over the selected voter's connection. Only
+    /// local Raft protocol state establishes leadership and read authority.
+    pub(super) async fn contact_voter(
+        config: ClientConfig,
+        voter: &NodeAddress,
+        zone: String,
+    ) -> Result<()> {
+        let id = std::num::NonZeroU64::new(voter.id)
+            .ok_or_else(|| TransportError::Connection("missing voter identity".into()))?;
+        let mut peer = Self::connect_to(&voter.endpoint, config, Some(id))
+            .await?
+            .with_zone_id(zone);
+        peer.get_cluster_info().await.map(|_| ())
     }
 
     /// Get the endpoint this client is connected to.
