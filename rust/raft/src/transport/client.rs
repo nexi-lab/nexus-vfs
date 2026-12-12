@@ -924,13 +924,13 @@ impl RaftApiClient {
     pub(super) async fn contact_voter(
         config: ClientConfig,
         voter: &NodeAddress,
-        zone: String,
+        zone: &str,
     ) -> Result<()> {
         let id = std::num::NonZeroU64::new(voter.id)
             .ok_or_else(|| TransportError::Connection("missing voter identity".into()))?;
         let mut peer = Self::connect_to(&voter.endpoint, config, Some(id))
             .await?
-            .with_zone_id(zone);
+            .with_zone_id(zone.to_owned());
         peer.get_cluster_info().await.map(|_| ())
     }
 
