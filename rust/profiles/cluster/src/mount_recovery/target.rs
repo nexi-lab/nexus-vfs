@@ -1,7 +1,7 @@
 //! Enroll an original target voter and confirm its existing Raft receipt.
 use super::{
     enrolled,
-    manifest::{Manifest, Replica},
+    manifest::{Backup, Replica},
     ready_group, working, VerifiedMountReplica,
 };
 use crate::CommonArgs;
@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct TargetArgs {
-    /// Manifest of original parent and target database digests and mount paths.
+    /// Backup manifest containing the original target database digests.
     manifest: PathBuf,
     /// Separate stopped backup containing the original zones used by this command.
     #[arg(long)]
@@ -33,26 +33,22 @@ pub(crate) struct TargetArgs {
 }
 
 impl TargetArgs {
-    pub(super) fn manifest(&self) -> Result<Manifest> {
+    pub(super) fn manifest_path(&self) -> Result<&Path> {
         ensure!(
             !self.target_id.is_nil(),
             "original target IDs must be nonzero"
         );
-        Manifest::load(&self.manifest)
+        Ok(&self.manifest)
     }
 }
 
 pub(crate) fn enroll(common: CommonArgs, request: TargetArgs) -> Result<()> {
-    let input = request.manifest()?;
-    let images = [input.target.zone.as_str()];
+    let backup = Backup::load(request.manifest_path()?)?;
+    let input = backup.target();
+    let images = [input.zone.as_str()];
     working::check(&common, &request.backup_dir, &images)?;
-    let source = input.target.read(&request.backup_dir)?;
-    let target = Target::prepare(
-        common.replicas(),
-        &input.target,
-        request.target_id,
-        Some(&source),
-    )?;
+    let source = input.read(&request.backup_dir)?;
+    let target = Target::prepare(common.replicas(), input, request.target_id, Some(&source))?;
     working::run(
         &common,
         &images,
@@ -60,7 +56,7 @@ pub(crate) fn enroll(common: CommonArgs, request: TargetArgs) -> Result<()> {
         |zm, target| {
             zm.runtime_handle().block_on(target.confirm())?;
             Ok(
-                serde_json::json!({"zone":input.target.zone, "target_id":target.id, "backup_commitment":hex::encode(target.backup.commitment(target.group.zone_id()))}),
+                serde_json::json!({"zone":input.zone, "target_id":target.id, "backup_commitment":hex::encode(target.backup.commitment(target.group.zone_id()))}),
             )
         },
     )
