@@ -189,17 +189,27 @@ impl Voters {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "compares release daemon executables on an idle host"]
 async fn replicated_metadata_under_write_load() {
+    measure_write_load(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "compares forwarded writes on real daemon executables on an idle host"]
+async fn replicated_metadata_under_forwarded_write_load() {
+    measure_write_load(1).await;
+}
+
+async fn measure_write_load(writer_index: usize) {
     let mut voters = Voters::start().await;
     put(&mut voters.clients[0], PROBE, "stable").await;
     for _ in 0..20 {
-        put(&mut voters.clients[0], HOT, "warmup").await;
+        put(&mut voters.clients[writer_index], HOT, "warmup").await;
         assert_eq!(
             value(&mut voters.reader, PROBE, true).await.as_deref(),
             Some("stable")
         );
     }
     let before = voters.wait_for_marker("warmup").await;
-    let writer = &mut voters.clients[0];
+    let writer = &mut voters.clients[writer_index];
     let mut idle = Vec::new();
     for _ in 0..SAMPLES {
         let start = Instant::now();
