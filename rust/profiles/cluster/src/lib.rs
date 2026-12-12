@@ -707,6 +707,8 @@ enum Cmd {
     FilePublication(zone_inspection::Args),
     /// Read the running zone's quorum-confirmed physical mount target using this Node's credentials.
     MountTarget(zone_inspection::Args),
+    /// Read the physical mount namespace of this zone through its quorum.
+    MountParent(zone_inspection::Args),
     /// Detach a local subtree into a new federation zone.
     ///
     /// The subtree under `<path>` (in the parent zone) is copied into a
@@ -1289,6 +1291,11 @@ where
                 Some(Cmd::MountTarget(command)) => {
                     command
                         .inspect(&args.common, zone_inspection::Identity::MountTarget)
+                        .await
+                }
+                Some(Cmd::MountParent(command)) => {
+                    command
+                        .inspect(&args.common, zone_inspection::Identity::MountParent)
                         .await
                 }
                 Some(Cmd::ServeUser {

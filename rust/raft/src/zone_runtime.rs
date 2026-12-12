@@ -177,13 +177,19 @@ impl ZoneRuntimeBackend {
         })
     }
 
-    fn check_mount_parent(&self, parent: &str) -> Result<(), ZoneRuntimeError> {
-        if self.deletions.is_none() && parent != contracts::ROOT_ZONE_ID {
+    fn mount_parent<'a>(
+        &self,
+        selector: (&'a str, Option<&str>),
+    ) -> Result<mounts::MountGroup<'a>, ZoneRuntimeError> {
+        let (zone, _) = selector;
+        if self.deletions.is_none() && zone != contracts::ROOT_ZONE_ID {
             return Err(ZoneRuntimeError::PermissionDenied(
                 "owner-local mounts belong to the private root".into(),
             ));
         }
-        Ok(())
+        validate_zone_id_for(ZoneIdUse::ExistingRef, zone)
+            .map_err(|e| ZoneRuntimeError::Invalid(format!("parent_zone_id: {e}")))?;
+        mounts::MountGroup::parent(selector)
     }
 
     /// R12: a deprovisioned zone stays gone — a create for a recorded-
@@ -443,33 +449,28 @@ impl ZoneRuntimeBackend {
     /// Publish a mount after the physical target commits its reference.
     pub fn zone_mount(&self, req: &ZoneMountRequest) -> Result<ZoneReceipt, ZoneRuntimeError> {
         let _execution = self.local_execution()?;
-        self.check_mount_parent(&req.parent_zone_id)?;
-        let target = mounts::RequestedTarget::parse(req)?;
+        let parent = self.mount_parent(req.mount_parent())?;
+        let target = mounts::MountGroup::target(req)?;
         if self.deletions.is_none() && contracts::RESERVED_ZONE_IDS.contains(&target.zone) {
             return Err(ZoneRuntimeError::PermissionDenied(
                 "owner-local mounts require a data zone".into(),
             ));
         }
         let header = require_header(req.mutation.as_ref())?;
-        for (label, id) in [
-            ("parent_zone_id", req.parent_zone_id.as_str()),
-            ("target_zone_id", target.zone),
-        ] {
-            validate_zone_id_for(ZoneIdUse::ExistingRef, id)
-                .map_err(|e| ZoneRuntimeError::Invalid(format!("{label}: {e}")))?;
-        }
+        validate_zone_id_for(ZoneIdUse::ExistingRef, target.zone)
+            .map_err(|e| ZoneRuntimeError::Invalid(format!("target_zone_id: {e}")))?;
         // The zone-path contract is the API-boundary admission for the one
         // path input this surface takes (the contract module's stated
         // purpose). Ahead of the journal claim and execution: a bad path is
         // refused before it can pin an operation id or reach a metastore.
         contracts::validate_zone_wire_path(&req.mount_path)
             .map_err(|e| ZoneRuntimeError::Invalid(format!("mount_path: {e}")))?;
-        let hash = target.request_hash(&req.parent_zone_id, &req.mount_path);
+        let hash = parent.request_hash(&req.mount_path, Some(target));
 
         self.namespace_request(
             &header.operation_id,
             hash,
-            &req.parent_zone_id,
+            parent,
             &req.mount_path,
             Some(target),
         )
@@ -479,22 +480,14 @@ impl ZoneRuntimeBackend {
     /// link count of the former target.
     pub fn zone_unmount(&self, req: &ZoneUnmountRequest) -> Result<ZoneReceipt, ZoneRuntimeError> {
         let _execution = self.local_execution()?;
-        self.check_mount_parent(&req.parent_zone_id)?;
+        let parent = self.mount_parent(req.mount_parent())?;
         let header = require_header(req.mutation.as_ref())?;
-        validate_zone_id_for(ZoneIdUse::ExistingRef, &req.parent_zone_id)
-            .map_err(|e| ZoneRuntimeError::Invalid(format!("parent_zone_id: {e}")))?;
         // Same API-boundary admission as mount (see `zone_mount`).
         contracts::validate_zone_wire_path(&req.mount_path)
             .map_err(|e| ZoneRuntimeError::Invalid(format!("mount_path: {e}")))?;
-        let hash = request_hash(b"unmount", &[&req.parent_zone_id, &req.mount_path]);
+        let hash = parent.request_hash(&req.mount_path, None);
 
-        self.namespace_request(
-            &header.operation_id,
-            hash,
-            &req.parent_zone_id,
-            &req.mount_path,
-            None,
-        )
+        self.namespace_request(&header.operation_id, hash, parent, &req.mount_path, None)
     }
 
     /// Destroy this node's replica, preserving other members and the shared

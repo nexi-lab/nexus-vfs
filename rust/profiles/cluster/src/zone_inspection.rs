@@ -15,6 +15,7 @@ pub(super) struct Args {
 pub(super) enum Identity {
     FilePublication,
     MountTarget,
+    MountParent,
 }
 
 impl Args {
@@ -24,6 +25,7 @@ impl Args {
         let (label, field) = match identity {
             Identity::FilePublication => ("file publication", "publication"),
             Identity::MountTarget => ("mount target", "target_id"),
+            Identity::MountParent => ("mount parent", "parent_id"),
         };
         anyhow::ensure!(!common.no_tls, "{label} requires Node TLS credentials");
         let (endpoint, tls) = local_daemon_target(common)?;
@@ -38,6 +40,7 @@ impl Args {
             match identity {
                 Identity::FilePublication => client.get_file_publication().await,
                 Identity::MountTarget => client.get_mount_target().await,
+                Identity::MountParent => client.get_mount_parent().await,
             }
         };
         let selected = tokio::time::timeout(std::time::Duration::from_secs(10), read)

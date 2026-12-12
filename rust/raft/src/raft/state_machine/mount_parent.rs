@@ -235,7 +235,35 @@ fn slot_key(path: &str) -> Vec<u8> {
     super::control_key(NAMESPACE, &format!("slot{path}"))
 }
 
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) enum MountNamespace {
+    Established(Parent),
+    Unfounded(Option<Id>),
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+impl MountNamespace {
+    pub(crate) fn id(&self) -> Option<Id> {
+        match self {
+            Self::Established(parent) => Some(parent.id),
+            Self::Unfounded(target) => *target,
+        }
+    }
+}
+
 impl super::FullStateMachine {
+    /// A historical namespace can have a different ID from its enrolled target.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn mount_namespace(&self, zone: &str) -> crate::raft::Result<MountNamespace> {
+        match self.mount_parent_identity()? {
+            Some(parent) if parent.zone == zone => Ok(MountNamespace::Established(parent)),
+            Some(_) => Err(crate::raft::RaftError::InvalidState(
+                "wrong parent zone".into(),
+            )),
+            None => Ok(MountNamespace::Unfounded(self.mount_reference_target()?)),
+        }
+    }
+
     pub(crate) fn mount_parent_identity(&self) -> crate::raft::Result<Option<Parent>> {
         self.control_state
             .get(&identity_key())?

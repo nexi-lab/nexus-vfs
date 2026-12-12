@@ -72,7 +72,7 @@ fn runtime_mounts_share_grants_with_operator_release_across_restart() {
     drop(backend);
     let backend = open();
     let release = ZoneUnmountRequest {
-        parent_zone_id: PARENT.into(),
+        parent: Some(PARENT.into()),
         mount_path: "/east".into(),
         mutation: Some(ZoneMutationHeader {
             operation_id: "release-runtime-east".into(),
@@ -144,7 +144,7 @@ fn check_original_alias(layout: NewZone) {
             operation_id: "new-alias".into(),
             ..Default::default()
         }),
-        parent_zone_id: parent_zone.into(),
+        parent: Some(parent_zone.into()),
         mount_path: "/new".into(),
         target: Some(TargetZoneId(NEW.into())),
         ..Default::default()
@@ -154,7 +154,7 @@ fn check_original_alias(layout: NewZone) {
             operation_id: "old-alias".into(),
             ..Default::default()
         }),
-        parent_zone_id: parent_zone.into(),
+        parent: Some(parent_zone.into()),
         mount_path: "/original".into(),
         ..Default::default()
     };

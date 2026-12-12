@@ -101,6 +101,7 @@ message RaftQuery {
     GetLockOccupancy get_lock_occupancy = 4;
     GetFilePublication get_file_publication = 5;
     GetMountTarget get_mount_target = 6;
+    GetMountParent get_mount_parent = 7;
   }
 }
 
@@ -115,6 +116,12 @@ message FilePublicationResult {
 
 // Read the physical target selected by this zone through its quorum.
 message GetMountTarget {}
+
+// Namespace identity selected by a quorum of the addressed parent.
+message GetMountParent {}
+message MountParentResult {
+  optional bytes parent_id = 1;
+}
 
 message MountTargetResult {
   // Absent when the responding zone has not established a physical target.
@@ -161,6 +168,7 @@ message RaftQueryResponse {
     LockOccupancyResult lock_occupancy_result = 6;
     FilePublicationResult file_publication = 7;
     MountTargetResult mount_target = 8;
+    MountParentResult mount_parent = 9;
   }
 }
 

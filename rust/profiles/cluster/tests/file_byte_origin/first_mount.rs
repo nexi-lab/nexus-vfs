@@ -84,6 +84,9 @@ fn volume(id: &str) -> kernel::kernel::vfs_proto::zone_mount_request::Target {
     })
 }
 
+#[path = "qualified_parent.rs"]
+mod qualified_parent;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_qualified_mount_rejects_an_independent_namesake_and_replays_after_restart() {
     const BUDGET: Duration = Duration::from_secs(60);
@@ -224,9 +227,50 @@ async fn old_daemon_cannot_downgrade_a_qualified_mount_to_a_name() {
             .code(),
         tonic::Code::NotFound
     );
+    use kernel::kernel::vfs_proto::{
+        zone_mount_request, zone_unmount_request, PhysicalMountParent,
+    };
+    let parent = PhysicalMountParent {
+        zone_id: "root".into(),
+        parent_id: uuid::Uuid::new_v4().to_string(),
+    };
+    let inspection = member.inspect_zone(common::bin(), "mount-parent", "root", None);
+    assert!(!inspection.status.success() && inspection.stdout.is_empty());
+    let error = api
+        .zone_mount_target(
+            zone_mount_request::Parent::ParentNamespace(parent.clone()),
+            "/catalog",
+            zone_mount_request::Target::TargetZoneId("library".into()),
+            "old-parent-mount",
+            "",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
     let named = api
         .zone_mount("root", "/catalog", "library", "mount-library", "")
         .await
         .unwrap();
     assert_eq!(named.outcome, "MOUNTED");
+    let error = api
+        .zone_unmount(
+            zone_unmount_request::Parent::ParentNamespace(parent),
+            "/catalog",
+            "old-parent-unmount",
+            "",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    for op in ["old-parent-mount", "old-parent-unmount"] {
+        assert_eq!(
+            api.get_zone_operation(op, "").await.unwrap_err().code(),
+            tonic::Code::NotFound
+        );
+    }
+    let release = api
+        .zone_unmount("root", "/catalog", "release-named", "")
+        .await
+        .unwrap();
+    assert_eq!(release.outcome, "UNMOUNTED");
 }

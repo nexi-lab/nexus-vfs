@@ -247,7 +247,7 @@ async fn check_owner_replica_mount(managed_founder: bool) {
     let worker = Arc::clone(&backend);
     let mount = ZoneMountRequest {
         mutation: header("local-mount"),
-        parent_zone_id: contracts::ROOT_ZONE_ID.into(),
+        parent: Some(contracts::ROOT_ZONE_ID.into()),
         mount_path: "/shared".into(),
         target: Some(TargetZoneId(AGENT_ZONE.into())),
         ..Default::default()
@@ -295,7 +295,7 @@ async fn check_owner_replica_mount(managed_founder: bool) {
     let worker = Arc::clone(&backend);
     let unmount = ZoneUnmountRequest {
         mutation: header("local-unmount"),
-        parent_zone_id: contracts::ROOT_ZONE_ID.into(),
+        parent: Some(contracts::ROOT_ZONE_ID.into()),
         mount_path: "/shared".into(),
         ..Default::default()
     };

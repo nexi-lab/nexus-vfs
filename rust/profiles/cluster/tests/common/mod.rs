@@ -1285,7 +1285,7 @@ impl ZoneRuntime {
 
     pub async fn zone_mount_target(
         &mut self,
-        parent_zone_id: &str,
+        parent: impl Into<kernel::kernel::vfs_proto::zone_mount_request::Parent>,
         mount_path: &str,
         target: MountTarget,
         operation_id: &str,
@@ -1299,7 +1299,7 @@ impl ZoneRuntime {
                     operation_id: operation_id.to_string(),
                     request_hash: 0,
                 }),
-                parent_zone_id: parent_zone_id.to_string(),
+                parent: Some(parent.into()),
                 mount_path: mount_path.to_string(),
                 target: Some(target),
             })
@@ -1351,7 +1351,7 @@ impl ZoneRuntime {
 
     pub async fn zone_unmount(
         &mut self,
-        parent_zone_id: &str,
+        parent: impl Into<kernel::kernel::vfs_proto::zone_unmount_request::Parent>,
         mount_path: &str,
         operation_id: &str,
         token: &str,
@@ -1364,7 +1364,7 @@ impl ZoneRuntime {
                     operation_id: operation_id.to_string(),
                     request_hash: 0,
                 }),
-                parent_zone_id: parent_zone_id.to_string(),
+                parent: Some(parent.into()),
                 mount_path: mount_path.to_string(),
             })
             .await?

@@ -151,7 +151,9 @@ fn journaled_mount_selection_preserves_an_existing_parent_identity() {
             .unwrap()
             .unwrap();
         assert_eq!(
-            mounts::select_mount_parent(&handle, None).await.unwrap(),
+            mounts::select_mount_parent(&handle, None, None)
+                .await
+                .unwrap(),
             mounts::ParentSlot::Selected(physical, None)
         );
         let mut earlier_parent = physical;
@@ -176,11 +178,26 @@ fn journaled_mount_selection_preserves_an_existing_parent_identity() {
             .unwrap();
         assert_eq!(founded.status, Status::Founded);
         assert_eq!(
-            mounts::select_mount_parent(&handle, Some("/absent"))
+            mounts::select_mount_parent(&handle, Some("/absent"), None)
                 .await
                 .unwrap(),
             mounts::ParentSlot::Selected(earlier_parent, None)
         );
+        assert_eq!(
+            node.confirmed_read(|sm| Ok(sm.mount_namespace(zone)?.id()))
+                .await
+                .unwrap(),
+            Some(earlier_parent)
+        );
+        assert!(matches!(
+            mounts::select_mount_parent(
+                &handle,
+                Some("/absent"),
+                Some(uuid::Uuid::from_bytes(physical))
+            )
+            .await,
+            Err(ZoneRuntimeError::Conflict(_))
+        ));
         assert!(handle.qualify_mount_parent(physical, None).await.is_err());
         assert!(!node.confirmed_read(|sm| sm.reports_mounts()).await.unwrap());
         handle
@@ -209,7 +226,7 @@ fn recovering_a_pending_unmount_preserves_a_reused_path() {
     };
     let mount = |id: &str, target: &str| ZoneMountRequest {
         mutation: header(id),
-        parent_zone_id: parent_id.into(),
+        parent: Some(parent_id.into()),
         mount_path: path.into(),
         target: Some(TargetZoneId(target.into())),
         ..Default::default()
@@ -282,7 +299,7 @@ fn recovering_a_pending_unmount_preserves_a_reused_path() {
 
     let retry = backend.zone_unmount(&ZoneUnmountRequest {
         mutation: header(operation),
-        parent_zone_id: parent_id.into(),
+        parent: Some(parent_id.into()),
         mount_path: path.into(),
         ..Default::default()
     });
@@ -300,7 +317,7 @@ fn recovering_a_pending_unmount_preserves_a_reused_path() {
     backend
         .zone_unmount(&ZoneUnmountRequest {
             mutation: header("remove-replacement"),
-            parent_zone_id: parent_id.into(),
+            parent: Some(parent_id.into()),
             mount_path: path.into(),
             ..Default::default()
         })
@@ -512,7 +529,7 @@ fn restating_an_older_whole_zone_mount_keeps_its_exact_row_and_reference_count()
 
     backend.zm.mount("parent", path, "target", true).unwrap();
     let request = ZoneMountRequest {
-        parent_zone_id: "parent".into(),
+        parent: Some("parent".into()),
         mount_path: path.into(),
         target: Some(TargetZoneId("target".into())),
         mutation: Some(ZoneMutationHeader {
