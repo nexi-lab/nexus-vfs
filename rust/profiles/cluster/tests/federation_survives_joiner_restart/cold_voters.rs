@@ -142,4 +142,34 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
             );
         }
     }
+    let last_leader = api.get_cluster_info().await.unwrap().leader_id;
+    assert!([second.id, third.id].contains(&last_leader));
+    drop((_minority, _majority));
+    let mut voters = Vec::new();
+    for member in [founder, second, third]
+        .into_iter()
+        .filter(|m| m.id != last_leader)
+    {
+        voters.push(member.start(binary, "personal", BUDGET).await);
+    }
+
+    // The original learner remains online. Each write below is a distinct
+    // operation, including after a transport error with an uncertain outcome.
+    let mut landed = None;
+    for n in 0..3 {
+        let row = directory(&format!("/after-second-election-{n}"));
+        if api
+            .put_metadata(row.clone())
+            .await
+            .is_ok_and(|r| r.success && r.applied_index.is_some())
+        {
+            landed = Some(row);
+            break;
+        }
+    }
+    let row =
+        landed.expect("a warm learner must find the restored majority without its old leader");
+    let elected = api.get_cluster_info().await.unwrap().leader_id;
+    assert_ne!(elected, last_leader);
+    assert_eq!(read_directory(&mut api, &row.path, false).await, Some(row));
 }

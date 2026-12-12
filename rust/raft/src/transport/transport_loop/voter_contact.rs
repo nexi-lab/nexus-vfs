@@ -1,4 +1,4 @@
-//! A leaderless learner can open its cold voters while a local caller awaits Raft.
+//! Open cold voters when a learner has local demand and lacks recent leader contact.
 use super::{ClientConfig, SharedPeerMap, StateMachine, ZoneConsensusDriver};
 use crate::raft::proposal::LEADER_DISCOVERY_TIMEOUT;
 use crate::transport::RaftApiClient;
@@ -20,6 +20,9 @@ impl VoterContact {
         config: &ClientConfig,
         zone: &str,
     ) {
+        if !self.requests.is_empty() {
+            while self.requests.try_join_next().is_some() {}
+        }
         if !driver.needs_voter_contact()
             || self
                 .last_round
@@ -27,7 +30,6 @@ impl VoterContact {
         {
             return;
         }
-        while self.requests.try_join_next().is_some() {}
         if !self.requests.is_empty() {
             return;
         }
@@ -39,9 +41,10 @@ impl VoterContact {
             let config = config.clone();
             let zone = zone.to_owned();
             self.requests.spawn(async move {
-                tracing::debug!(voter = voter.id, %zone, "contacting voter for a waiting local operation");
-                let observation = RaftApiClient::contact_voter(config, &voter, zone);
-                let _ = tokio::time::timeout(LEADER_DISCOVERY_TIMEOUT, observation).await;
+                let result = tokio::time::timeout(
+                    LEADER_DISCOVERY_TIMEOUT, RaftApiClient::contact_voter(config, &voter, &zone),
+                ).await;
+                tracing::debug!(voter = voter.id, %zone, ?result, "voter contact for a waiting local operation");
             });
         }
     }
