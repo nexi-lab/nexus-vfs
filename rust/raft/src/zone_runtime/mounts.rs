@@ -385,7 +385,23 @@ impl ZoneRuntimeBackend {
         binding: &NamespaceMount,
         replayed: bool,
     ) -> Result<ZoneReceipt, ZoneRuntimeError> {
-        let Some(source) = self.zm.try_get_zone(&binding.zone).map_err(unavailable)? else {
+        let mut source = self.zm.try_get_zone(&binding.zone).map_err(unavailable)?;
+        if replayed {
+            if let Some(local) = source.as_ref() {
+                let observed = block_on_via(
+                    &self.zm.runtime_handle(),
+                    local.consensus_node().with_state_machine(|sm| {
+                        sm.mount_namespace(&binding.zone)
+                            .map(|namespace| namespace.id())
+                    }),
+                )
+                .map_err(unavailable)?;
+                if observed != Some(binding.parent) {
+                    source = None;
+                }
+            }
+        }
+        let Some(source) = source else {
             use crate::transport::proto::queued_mount_confirmation::Decision;
             let result = block_on_via(
                 &self.zm.runtime_handle(),
@@ -450,16 +466,9 @@ impl ZoneRuntimeBackend {
             }
             source
                 .advance_journaled_mount(id, binding, None, |zone, work| async move {
-                    let Some(target) = self.zm.try_get_zone(&zone)? else {
-                        return self
-                            .zm
-                            .registry()
-                            .resolve_remote_mount(id, &binding.zone, &zone, work)
-                            .await;
-                    };
-                    target
-                        .consensus_node()
-                        .resolve_public_mount(&binding.zone, &zone, work)
+                    self.zm
+                        .registry()
+                        .resolve_journaled_transfer(id, &binding.zone, &zone, work)
                         .await
                 })
                 .await

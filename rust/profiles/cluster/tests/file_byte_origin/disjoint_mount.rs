@@ -61,6 +61,39 @@ async fn an_unrelated_ingress_locates_exact_mount_identities() {
             assert_eq!(data[field], id.to_string());
         }
     }
+    // The original parent owns its own namesake of the requested target.
+    // A journal-bound transfer must still reach B's volume.
+    let mut advertiser = a.operator(budget).await;
+    advertiser
+        .zone_create("catalog", "create-catalog", "")
+        .await
+        .unwrap();
+    let parent = crate::elected_zone(&a.data, a.port(), "catalog")
+        .await
+        .get_mount_parent()
+        .await
+        .unwrap()
+        .unwrap();
+    let receipt = c
+        .operator(budget)
+        .await
+        .zone_mount_target(
+            zone_mount_request::Parent::ParentNamespace(PhysicalMountParent {
+                zone_id: "catalog".into(),
+                parent_id: parent.to_string(),
+            }),
+            "/selected-library",
+            zone_mount_request::Target::TargetVolume(PhysicalMountTarget {
+                zone_id: "library".into(),
+                target_id: ids[1].1.to_string(),
+            }),
+            "select-b-despite-local-namesake",
+            "",
+        )
+        .await
+        .expect("the parent must grant the original remote target");
+    assert_eq!(receipt.outcome, "MOUNTED");
+    assert_eq!(receipt.mount.unwrap().i_links_count, 1);
     let absent = c.inspect_zone(bin, "mount-target", "library", Some(uuid::Uuid::new_v4()));
     assert!(!absent.status.success() && absent.stdout.is_empty());
     let unqualified = c.inspect_zone(bin, "mount-target", "library", None);
