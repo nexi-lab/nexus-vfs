@@ -103,9 +103,9 @@ fn check_working_copy(input: &Manifest, source: &Path, working: &Path, epoch: &s
     require_outside_backup(&working, &source)?;
     let mut originals = Vec::new();
     let mut destinations = Vec::new();
-    for zone in [&input.parent.zone, &input.target.zone] {
-        originals.extend(files(&source, zone)?);
-        destinations.extend(files(&working, zone)?);
+    for image in input.replicas() {
+        originals.extend(files(&source, &image.zone)?);
+        destinations.extend(files(&working, &image.zone)?);
     }
     if working.join(epoch).is_dir() {
         destinations.extend(files(&working, epoch)?);
@@ -324,23 +324,22 @@ async fn recover_routes(
 }
 
 fn check_deletions(zm: &ZoneManager, epoch: &str, input: &Manifest) -> Result<()> {
-    if let Some(group) = zm.get_zone(epoch) {
-        ensure!(
-            zm.registry().wait_for_zone_leader(epoch, LEADER_TIMEOUT),
-            "no leader for '{epoch}'"
-        );
-        zm.runtime_handle().block_on(async {
-            tokio::time::timeout(
-                LEADER_TIMEOUT,
-                group.consensus_node().read_linearizable(|_| ()),
-            )
-            .await
-            .with_context(|| format!("timed out confirming deletions in '{epoch}'"))
-        })??;
-        crate::wire_deletion_registry(zm, false, zm.node_id());
-        for zone in [&input.parent.zone, &input.target.zone] {
+    let deletions = crate::wire_deletion_registry(zm, false, zm.node_id())
+        .with_context(|| format!("mount recovery requires deletion registry '{epoch}'"))?;
+    let replicas = zm.registry();
+    ensure!(
+        replicas.wait_for_zone_leader(epoch, LEADER_TIMEOUT),
+        "no leader for '{epoch}'"
+    );
+    for image in input.replicas() {
+        let zone = &image.zone;
+        if let Some(decision) = deletions
+            .confirmed_replica_deletion(zone)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("confirm deletion of '{zone}' in '{epoch}'"))?
+        {
             ensure!(
-                !zm.registry().deletion_outranks_disk(zone),
+                !replicas.deletion_matches(zone, decision)?,
                 "zone '{zone}' has a published deletion"
             );
         }

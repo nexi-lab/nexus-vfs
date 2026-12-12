@@ -529,7 +529,8 @@ impl ZoneRaftRegistry {
         }
     }
 
-    fn deletion_matches(
+    /// Compare a published deletion with the identity of this resident or stopped replica.
+    pub fn deletion_matches(
         &self,
         zone: &str,
         decision: ReplicaDeletion,
