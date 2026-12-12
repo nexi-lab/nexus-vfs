@@ -53,10 +53,40 @@ pub struct MountedStorage {
 
 type OpenStorage = dyn Fn(&str, &str) -> Result<MountedStorage, MetaStoreError> + Send + Sync;
 
+/// Physical mount selected by the parent at this point in a path walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MountBinding {
+    pub parent_id: [u8; 16],
+    pub generation: u64,
+    pub target_id: [u8; 16],
+}
+
+/// Continue a path walk in the exported subtree of the selected volume.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RemoteMountPath {
+    pub binding: MountBinding,
+    pub parent_zone: String,
+    pub slot: String,
+    pub target_zone: String,
+    pub surface: String,
+    pub relative: String,
+}
+
+impl RemoteMountPath {
+    pub fn visible_path(&self) -> String {
+        if self.relative.is_empty() {
+            self.surface.clone()
+        } else {
+            format!("{}/{}", self.surface.trim_end_matches('/'), self.relative)
+        }
+    }
+}
+
 pub enum ZoneImage {
     Ready(Arc<MountDeclarations>),
     Cold,
     Unhosted,
+    Remote(MountBinding),
 }
 /// The parent instance and row through which the target was selected.
 pub struct MountSource<'a> {
@@ -192,6 +222,7 @@ pub struct MountNamespace {
 }
 
 pub(super) enum Resolution {
+    Remote(RemoteMountPath),
     Local,
     Driver(DriverSite),
     Federation {
@@ -278,19 +309,71 @@ impl MountNamespace {
         allow_open: bool,
         mut found: impl FnMut(&str, &str) -> bool,
     ) -> Result<Resolution, MetaStoreError> {
-        let mut zone = contracts::ROOT_ZONE_ID.to_owned();
-        let mut key = String::from("/");
-        let mut visible = String::new();
-        let mut selection = None;
+        self.walk_from(path, allow_open, None, &mut found)
+    }
+
+    pub(super) fn resume(
+        &self,
+        path: &RemoteMountPath,
+        subtree: &str,
+        storage_identity: usize,
+    ) -> Result<Resolution, MetaStoreError> {
+        let ZoneImage::Ready(image) = (self.open_zone)(&path.target_zone, ZoneLookup::Open)? else {
+            return Err(MetaStoreError::Unavailable(
+                "target mount image unavailable".into(),
+            ));
+        };
+        if image.store_identity != Some(storage_identity) {
+            return Err(MetaStoreError::Unavailable(
+                "target mount instance changed".into(),
+            ));
+        }
+        let target = MountDecl {
+            zone: path.target_zone.clone(),
+            subtree: subtree.into(),
+        };
+        self.walk_from(
+            &path.relative,
+            true,
+            Some((&path.surface, target, image)),
+            &mut |_, _| false,
+        )
+    }
+
+    fn walk_from(
+        &self,
+        path: &str,
+        allow_open: bool,
+        start: Option<(&str, MountDecl, Arc<MountDeclarations>)>,
+        found: &mut impl FnMut(&str, &str) -> bool,
+    ) -> Result<Resolution, MetaStoreError> {
+        let (mut zone, mut key, mut visible, mut selection, mut current) = match start {
+            Some((surface, target, image)) => (
+                target.zone.clone(),
+                target.subtree.clone(),
+                surface.trim_end_matches('/').to_string(),
+                Some((surface.to_string(), target)),
+                ZoneImage::Ready(image),
+            ),
+            None => {
+                let root = contracts::ROOT_ZONE_ID;
+                let lookup = if allow_open {
+                    ZoneLookup::Open
+                } else {
+                    ZoneLookup::Resident
+                };
+                (
+                    root.into(),
+                    "/".into(),
+                    String::new(),
+                    None,
+                    (self.open_zone)(root, lookup)?,
+                )
+            }
+        };
         let mut components = path.split('/').filter(|c| !c.is_empty());
         let mut redirects = BTreeSet::new();
         let mut reader = None;
-        let first = if allow_open {
-            ZoneLookup::Open
-        } else {
-            ZoneLookup::Resident
-        };
-        let mut current = (self.open_zone)(&zone, first)?;
         loop {
             let ZoneImage::Ready(image) = current else {
                 return Err(MetaStoreError::Unavailable(format!(
@@ -341,6 +424,16 @@ impl MountNamespace {
                     } else {
                         (self.open_zone)(&target.zone, ZoneLookup::Resident)?
                     };
+                    if let ZoneImage::Remote(binding) = current {
+                        return Ok(Resolution::Remote(RemoteMountPath {
+                            binding,
+                            parent_zone: zone,
+                            slot: key,
+                            target_zone: target.zone,
+                            surface: surface.into(),
+                            relative: components.collect::<Vec<_>>().join("/"),
+                        }));
+                    }
                     zone.clone_from(&target.zone);
                     key.clone_from(&target.subtree);
                     selection = Some((surface.to_owned(), target));

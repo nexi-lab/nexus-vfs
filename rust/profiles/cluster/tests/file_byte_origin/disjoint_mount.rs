@@ -119,12 +119,34 @@ async fn a_parent_member_reads_the_original_volume_even_when_it_hosts_a_namesake
     read_published_library(true).await;
 }
 
+// These tests pre-provision the Node certificates instead of running enrollment.
+// Give both isolated members the authentication posture a joiner inherits at enrollment.
+fn provision_agent_auth(members: [&Member; 2]) {
+    let secret = uuid::Uuid::new_v4().to_string();
+    for member in members {
+        lib::transport_primitives::write_secret(
+            &member.data.join("tls/api-key-secret"),
+            secret.as_bytes(),
+        )
+        .unwrap();
+    }
+}
+
+async fn assert_ordinary_agent(files: &mut common::Vfs) {
+    let denied = files.stat("/__sys__/kernel", "").await.unwrap();
+    assert!(
+        denied.is_error,
+        "the fixture must authenticate the mTLS caller as an ordinary agent"
+    );
+}
+
 async fn read_published_library(local_namesake: bool) {
     let budget = Duration::from_secs(60);
     let tmp = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
     let [publisher, reader] = [51, 52].map(|id| Member::new(tmp.path(), id, &ca, &key));
     let bin = common::bin();
+    provision_agent_auth([&publisher, &reader]);
     drop(publisher.start(bin, "sharedzone", budget).await);
     let agent = publisher.mint_agent("library-reader");
     let _publisher = publisher.start(bin, "sharedzone", budget).await;
@@ -144,6 +166,7 @@ async fn read_published_library(local_namesake: bool) {
     let path = "/agents/books/ledger";
     let body = b"original library on the publisher";
     let mut source = publisher.connect_agent(&agent, budget).await;
+    assert_ordinary_agent(&mut source).await;
     source.write_file(path, body, "").await.unwrap();
     assert_eq!(source.stat(path, "").await.unwrap().zone_id, "library");
     assert_eq!(source.read_file(path, "").await.unwrap(), body);
@@ -177,6 +200,7 @@ async fn read_published_library(local_namesake: bool) {
         }
     }).await.expect("reader applies the published mount row");
     let mut files = reader.connect_agent(&agent, budget).await;
+    assert_ordinary_agent(&mut files).await;
     let control = "/agents/reader-control";
     files.write_file(control, b"parent file", "").await.unwrap();
     assert_eq!(files.stat(control, "").await.unwrap().zone_id, "sharedzone");
@@ -506,5 +530,152 @@ async fn mount_separate_groups(placement: Ingress) {
                 .subtree,
             "/"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
+    use kernel::kernel::vfs_proto::{
+        nexus_vfs_service_client::NexusVfsServiceClient, MountedPathRequest,
+    };
+    let budget = crate::BUDGET;
+    let tmp = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [parent, target, outsider] = [61, 62, 63].map(|id| Member::new(tmp.path(), id, &ca, &key));
+    let bin = common::bin();
+    provision_agent_auth([&parent, &target]);
+    drop(parent.start(bin, "sharedzone", budget).await);
+    let agent = parent.mint_agent("reader");
+    let _parent = parent.start(bin, "sharedzone", budget).await;
+    std::fs::remove_file(target.data.join("tls/ca-key.pem")).unwrap();
+    common::declare_voter(&target.identity, "sharedzone");
+    let _target = target.discover(bin, &parent, budget).await;
+    for (member, name) in [(&parent, "catalog"), (&target, "library")] {
+        let mut operator = member.operator(budget).await;
+        operator
+            .zone_create(name, &format!("create-{name}"), "")
+            .await
+            .unwrap();
+        crate::elected_zone(&member.data, member.port(), name).await;
+        operator
+            .zone_mount(
+                "sharedzone",
+                &format!("/agents/{name}"),
+                name,
+                &format!("publish-{name}"),
+                "",
+            )
+            .await
+            .unwrap();
+    }
+    for (member, absent) in [(&parent, "library"), (&target, "catalog")] {
+        assert_eq!(
+            member
+                .operator(budget)
+                .await
+                .zone_status(absent, "")
+                .await
+                .unwrap()
+                .presence,
+            Presence::LocalNotFound as i32
+        );
+    }
+    let parent_id = crate::elected_zone(&parent.data, parent.port(), "catalog")
+        .await
+        .get_mount_parent()
+        .await
+        .unwrap()
+        .unwrap();
+    let target_id = crate::elected_zone(&target.data, target.port(), "library")
+        .await
+        .get_mount_target()
+        .await
+        .unwrap()
+        .unwrap();
+    let mut operator = parent.operator(budget).await;
+    operator
+        .zone_mount_target(
+            zone_mount_request::Parent::ParentNamespace(PhysicalMountParent {
+                zone_id: "catalog".into(),
+                parent_id: parent_id.to_string(),
+            }),
+            "/books",
+            zone_mount_request::Target::TargetVolume(PhysicalMountTarget {
+                zone_id: "library".into(),
+                target_id: target_id.to_string(),
+            }),
+            "shelve-books",
+            "",
+        )
+        .await
+        .unwrap();
+    let data = b"edition one";
+    let leaf = "first edition";
+    let mut target_files = target.connect_agent(&agent, budget).await;
+    assert_ordinary_agent(&mut target_files).await;
+    target_files
+        .write_file(&format!("/agents/library/{leaf}"), data, "")
+        .await
+        .unwrap();
+    let mut files = parent.connect_agent(&agent, budget).await;
+    assert_ordinary_agent(&mut files).await;
+    let path = format!("/agents/catalog/books/{leaf}");
+    let stat = files.stat(&path, "").await.unwrap();
+    assert!(stat.found && !stat.is_error, "{stat:?}");
+    assert_eq!(
+        (stat.path.as_str(), stat.zone_id.as_str(), stat.size),
+        (path.as_str(), "library", data.len() as i64)
+    );
+    let missing = files
+        .stat("/agents/catalog/books/missing", "")
+        .await
+        .unwrap();
+    assert!(!missing.is_error && !missing.found, "{missing:?}");
+    let generation = published_mount::generation(&parent, parent_id, "catalog", "/books").await;
+    let request = MountedPathRequest {
+        parent_zone: "catalog".into(),
+        parent_id: parent_id.into_bytes().into(),
+        slot: "/books".into(),
+        target_zone: "library".into(),
+        target_id: target_id.into_bytes().into(),
+        generation,
+        surface: "/agents/catalog/books".into(),
+        relative: leaf.into(),
+        agent_certificate_der: ::pem::parse(&agent.cert_pem).unwrap().into_contents(),
+    };
+    for caller in [&parent, &outsider] {
+        let config = ChannelConfig {
+            tls: Some(caller.tls.clone()),
+            ..Default::default()
+        };
+        let channel = create_node_channel(
+            &target.endpoint(),
+            &config,
+            NonZeroU64::new(target.id).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut relay = NexusVfsServiceClient::new(channel);
+        if caller.id == outsider.id {
+            assert_eq!(
+                relay
+                    .stat_mounted_file(request.clone())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+        } else {
+            let mut stale = request.clone();
+            stale.generation += 1;
+            assert!(relay.stat_mounted_file(stale).await.is_err());
+            let mut invalid = request.clone();
+            invalid.agent_certificate_der =
+                ::pem::parse(&parent.tls.cert_pem).unwrap().into_contents();
+            assert_eq!(
+                relay.stat_mounted_file(invalid).await.unwrap_err().code(),
+                tonic::Code::Unauthenticated
+            );
+        }
     }
 }

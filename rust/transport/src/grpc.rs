@@ -48,7 +48,7 @@ use kernel::kernel::vfs_proto::{
     WriteRequest, WriteResponse,
 };
 use kernel::kernel::vfs_proto::{
-    NativeFileReadRequest, NativeFileReadResponse, NativeSourceRequest,
+    MountedPathRequest, NativeFileReadRequest, NativeFileReadResponse, NativeSourceRequest,
 };
 use kernel::kernel::{Kernel, KernelError, OperationContext};
 use kernel::Permission;
@@ -981,6 +981,13 @@ impl NexusVfsService for VfsServiceImpl {
             ));
         }
         Ok(Response::new(response))
+    }
+
+    async fn stat_mounted_file(
+        &self,
+        req: Request<MountedPathRequest>,
+    ) -> Result<Response<StatResponse>, Status> {
+        self.stat_published_mount(req).await.map(Response::new)
     }
 
     async fn stat_native_file(
@@ -2469,6 +2476,13 @@ pub(crate) mod tests {
             _: Request<NativeFileReadRequest>,
         ) -> Result<Response<NativeFileReadResponse>, Status> {
             Err(Status::unimplemented("test hub has no native mounts"))
+        }
+
+        async fn stat_mounted_file(
+            &self,
+            _: Request<MountedPathRequest>,
+        ) -> Result<Response<StatResponse>, Status> {
+            Err(Status::unimplemented("test hub has no mounted files"))
         }
 
         async fn stat_native_file(

@@ -32,6 +32,9 @@ macro_rules! gateway_methods {
             async fn read_native_file(&self, _: Request<NativeFileReadRequest>) -> Result<Response<NativeFileReadResponse>, Status> {
                 Err(Status::unimplemented("native file relay requires a cluster data-zone endpoint"))
             }
+            async fn stat_mounted_file(&self, _: Request<MountedPathRequest>) -> Result<Response<StatResponse>, Status> {
+                Err(Status::unimplemented("published mount observation requires a cluster endpoint"))
+            }
             async fn stat_native_file(&self, _: Request<NativeSourceRequest>) -> Result<Response<StatResponse>, Status> {
                 Err(Status::unimplemented("native file relay requires a cluster data-zone endpoint"))
             }

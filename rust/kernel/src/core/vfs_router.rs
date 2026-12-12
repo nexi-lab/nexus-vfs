@@ -24,8 +24,8 @@ mod scopes;
 use crate::core::metadata_sync::MountObserver;
 pub use crate::core::metadata_sync::MountObserverRef;
 pub use namespace::{
-    AppliedMount, MountDeclarations, MountNamespace, MountSource, MountedStorage, ZoneImage,
-    ZoneLookup,
+    AppliedMount, MountBinding, MountDeclarations, MountNamespace, MountSource, MountedStorage,
+    RemoteMountPath, ZoneImage, ZoneLookup,
 };
 pub use projection::MountProjection;
 pub(crate) use scopes::MountScan;
@@ -250,6 +250,29 @@ pub struct RouteResult {
     /// into a federation target that happens to equal the caller's
     /// zone", which is the signal the placeholder MountEntry needs.
     pub target_zone_id: Option<String>,
+}
+
+pub enum PathLocation {
+    Local(Option<RouteResult>),
+    Remote(RemoteMountPath),
+}
+
+impl PathLocation {
+    fn local(self) -> Result<Option<RouteResult>, crate::meta_store::MetaStoreError> {
+        match self {
+            Self::Local(route) => Ok(route),
+            Self::Remote(mount) => Err(crate::meta_store::MetaStoreError::Unavailable(format!(
+                "mount '{}:{}' selects remote volume '{}'",
+                mount.parent_zone, mount.slot, mount.target_zone
+            ))),
+        }
+    }
+}
+
+fn shadows_surface(local: &Option<RouteResult>, mount_point: &str) -> bool {
+    local
+        .as_ref()
+        .is_some_and(|r| r.mount_point.len() > mount_point.len())
 }
 
 impl RouteResult {
@@ -984,12 +1007,25 @@ impl VFSRouter {
         path: &str,
         zone_id: &str,
     ) -> Result<Option<RouteResult>, crate::meta_store::MetaStoreError> {
+        self.locate_path(path, zone_id)?.local()
+    }
+
+    /// Resolve the current machine's part of a path, including its selected remote hop.
+    pub fn locate_path(
+        &self,
+        path: &str,
+        zone_id: &str,
+    ) -> Result<PathLocation, crate::meta_store::MetaStoreError> {
         self.route_with_open(path, zone_id, true)
     }
 
     /// Apply-time lookup. A state machine publishing its image cannot open another group.
     pub fn route_resident(&self, path: &str, zone_id: &str) -> Option<RouteResult> {
-        self.route_with_open(path, zone_id, false).ok().flatten()
+        self.route_with_open(path, zone_id, false)
+            .ok()?
+            .local()
+            .ok()
+            .flatten()
     }
 
     fn route_with_open(
@@ -997,35 +1033,72 @@ impl VFSRouter {
         path: &str,
         zone_id: &str,
         allow_open: bool,
-    ) -> Result<Option<RouteResult>, crate::meta_store::MetaStoreError> {
+    ) -> Result<PathLocation, crate::meta_store::MetaStoreError> {
         let Some(ns) = self.mount_namespace.get() else {
-            return Ok(self.host_route(path, zone_id));
+            return Ok(PathLocation::Local(self.host_route(path, zone_id)));
         };
         let root = contracts::ROOT_ZONE_ID;
         if zone_id != root {
             if let Some(local) = self.route_matching(path, zone_id, true) {
-                return Ok(Some(local));
+                return Ok(PathLocation::Local(Some(local)));
             }
         }
-        match ns.resolve(path, allow_open)? {
-            namespace::Resolution::Driver(site) => site.route(self, ns, path).map(Some),
-            namespace::Resolution::Local => Ok(self.route_matching(path, root, true)),
+        let resolution = ns.resolve(path, allow_open)?;
+        self.location(ns, path, resolution, true)
+    }
+
+    /// Resume at the physical volume instance that confirmed the parent grant.
+    pub fn resume_mount_path(
+        &self,
+        selected: &RemoteMountPath,
+        subtree: &str,
+        storage_identity: usize,
+    ) -> Result<PathLocation, crate::meta_store::MetaStoreError> {
+        let ns = self.mount_namespace.get().ok_or_else(|| {
+            crate::meta_store::MetaStoreError::Unavailable("mount namespace unavailable".into())
+        })?;
+        let resolution = ns.resume(selected, subtree, storage_identity)?;
+        self.location(ns, &selected.visible_path(), resolution, false)
+    }
+
+    fn location(
+        &self,
+        ns: &MountNamespace,
+        path: &str,
+        resolution: namespace::Resolution,
+        from_root: bool,
+    ) -> Result<PathLocation, crate::meta_store::MetaStoreError> {
+        let root = contracts::ROOT_ZONE_ID;
+        let local_route = || {
+            from_root
+                .then(|| self.route_matching(path, root, true))
+                .flatten()
+        };
+        let local = match resolution {
+            namespace::Resolution::Remote(selected) => {
+                let local = local_route();
+                if shadows_surface(&local, &canonicalize_mount_path(&selected.surface, root)) {
+                    return Ok(PathLocation::Local(local));
+                }
+                return Ok(PathLocation::Remote(selected));
+            }
+            namespace::Resolution::Driver(site) => Some(site.route(self, ns, path)?),
+            namespace::Resolution::Local => local_route(),
             namespace::Resolution::Federation {
                 surface,
                 target,
                 image,
                 export,
             } => {
-                let local = self.route_matching(path, root, true);
+                let local = local_route();
                 let mount_point = canonicalize_mount_path(&surface, root);
-                if local
-                    .as_ref()
-                    .is_some_and(|route| route.mount_point.len() > mount_point.len())
-                {
-                    return Ok(local);
+                if shadows_surface(&local, &mount_point) {
+                    return Ok(PathLocation::Local(local));
                 }
                 if let Some(disk) = export {
-                    return disk.route(&image, &surface, target).map(Some);
+                    return disk
+                        .route(&image, &surface, target)
+                        .map(|r| PathLocation::Local(Some(r)));
                 }
                 let storage = image.storage(&surface, &target.subtree)?;
                 let backend_path = zone_relative_path(path, &surface, Some(&target.subtree));
@@ -1033,7 +1106,7 @@ impl VFSRouter {
                     .get("/", contracts::ROOT_ZONE_ID)
                     .and_then(|root| root.backend.clone());
                 let metastore = storage.metadata;
-                Ok(Some(RouteResult {
+                Some(RouteResult {
                     observer: Default::default(),
                     file_publication: storage.publisher,
                     driver_zone_path: None,
@@ -1048,9 +1121,10 @@ impl VFSRouter {
                     backend,
                     target_zone_id: Some(target.zone),
                     metastore: Some(metastore),
-                }))
+                })
             }
-        }
+        };
+        Ok(PathLocation::Local(local))
     }
 
     fn host_route(&self, path: &str, zone_id: &str) -> Option<RouteResult> {

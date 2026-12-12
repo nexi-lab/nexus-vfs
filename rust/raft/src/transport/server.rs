@@ -1677,6 +1677,10 @@ impl ZoneApiService for ZoneApiServiceImpl {
                 ));
             }
         }
+        let published = matches!(
+            submitted.query.as_ref().and_then(|q| q.query.as_ref()),
+            Some(ProtoQueryVariant::GetPublishedMount(_))
+        );
         let req = request.into_inner();
         let node = get_zone_node(&self.registry, &req.zone_id)?;
 
@@ -1886,6 +1890,11 @@ impl ZoneApiService for ZoneApiServiceImpl {
             ));
         }
 
+        if published && !node.is_replication_member(node.id()) {
+            return Err(Status::failed_precondition(
+                "responding node is outside the mount parent",
+            ));
+        }
         if query_result.success && expected.is_some() && query_result.result != expected {
             return Err(Status::failed_precondition(
                 "zone has a different physical mount identity",
