@@ -497,13 +497,12 @@ impl RaftClient {
     pub(crate) async fn advance_journaled_mount(
         &mut self,
         work: super::proto::JournaledMountRequest,
-    ) -> Result<bool> {
+    ) -> Result<super::proto::QueuedMountConfirmation> {
         Ok(self
             .mount_channel()?
             .advance_journaled_mount(work)
             .await?
-            .into_inner()
-            .confirmed)
+            .into_inner())
     }
 
     pub(crate) async fn resolve_mount_target(
@@ -860,7 +859,7 @@ fn optional_uuid(bytes: Option<Vec<u8>>, name: &str) -> Result<Option<uuid::Uuid
         .transpose()
 }
 
-fn mount_uuid(bytes: Option<Vec<u8>>, name: &str) -> Result<Option<uuid::Uuid>> {
+pub(super) fn mount_uuid(bytes: Option<Vec<u8>>, name: &str) -> Result<Option<uuid::Uuid>> {
     let id = optional_uuid(bytes, name)?;
     if id.is_some_and(|id| id.is_nil()) {
         return Err(TransportError::Rpc(format!("invalid nil {name}")));
@@ -886,6 +885,14 @@ pub struct RaftApiClient {
 impl RaftApiClient {
     /// Connect to a Raft cluster node.
     pub async fn connect(endpoint: &str, config: ClientConfig) -> Result<Self> {
+        Self::connect_node_or_endpoint(endpoint, config, None).await
+    }
+
+    pub(super) async fn connect_node_or_endpoint(
+        endpoint: &str,
+        config: ClientConfig,
+        expected: Option<std::num::NonZeroU64>,
+    ) -> Result<Self> {
         let tls_snapshot = config.tls.snapshot();
         tracing::info!(
             "Connecting to Raft API at {} (tls={})",
@@ -897,9 +904,13 @@ impl RaftApiClient {
             .config()
             .map_err(|e| TransportError::Connection(e.into()))?
             .cloned();
-        let channel =
-            lib::transport_primitives::create_channel(endpoint, &channel_config(&config, tls))
-                .await?;
+        let settings = channel_config(&config, tls);
+        let channel = match expected {
+            Some(id) => {
+                lib::transport_primitives::create_node_channel(endpoint, &settings, id).await?
+            }
+            None => lib::transport_primitives::create_channel(endpoint, &settings).await?,
+        };
         if !config.tls.is_current(&tls_snapshot) {
             return Err(TransportError::Connection(
                 "Raft API TLS configuration changed while connecting".into(),
@@ -1089,7 +1100,10 @@ impl RaftApiClient {
     pub async fn get_file_publication(&mut self) -> Result<Option<uuid::Uuid>> {
         use super::proto::nexus::raft::raft_query_response::Result as Value;
         match self
-            .confirmed_query(ProtoQueryVariant::GetFilePublication(Default::default()))
+            .confirmed_query(
+                ProtoQueryVariant::GetFilePublication(Default::default()),
+                false,
+            )
             .await?
         {
             Value::FilePublication(reply) => {
@@ -1103,49 +1117,27 @@ impl RaftApiClient {
 
     /// Read the physical mount target through the addressed zone's quorum.
     pub async fn get_mount_target(&mut self) -> Result<Option<uuid::Uuid>> {
-        use super::proto::nexus::raft::raft_query_response::Result as Value;
-        match self
-            .confirmed_query(ProtoQueryVariant::GetMountTarget(Default::default()))
-            .await?
-        {
-            Value::MountTarget(reply) => mount_uuid(reply.target_id, "mount target"),
-            _ => Err(TransportError::Rpc("missing mount target result".into())),
-        }
+        self.mount_identity(super::MountAuthority::Target, None)
+            .await
     }
 
     /// Read the physical mount namespace through the addressed zone's quorum.
     pub async fn get_mount_parent(&mut self) -> Result<Option<uuid::Uuid>> {
-        use super::proto::nexus::raft::raft_query_response::Result as Value;
-        match self
-            .confirmed_query(ProtoQueryVariant::GetMountParent(Default::default()))
-            .await?
-        {
-            Value::MountParent(reply) => mount_uuid(reply.parent_id, "mount parent"),
-            _ => Err(TransportError::Rpc("missing mount parent result".into())),
-        }
+        self.mount_identity(super::MountAuthority::Parent, None)
+            .await
     }
 
-    async fn confirmed_query(
+    pub(super) async fn confirmed_query(
         &mut self,
         operation: ProtoQueryVariant,
+        leader_only: bool,
     ) -> Result<super::proto::nexus::raft::raft_query_response::Result> {
         let query = RaftQuery {
             query: Some(operation),
         };
-        let reply = self.query(query.clone(), true).await?;
-        let hint = reply
-            .leader_address
-            .as_deref()
-            .filter(|address| !reply.success && !address.is_empty() && *address != self.endpoint);
-        let reply = match hint {
-            Some(address) => {
-                let mut leader = Self::connect(address, self.config.clone())
-                    .await?
-                    .with_zone_id(self.zone_id.clone());
-                leader.query(query, true).await?
-            }
-            None => reply,
-        };
+        // Identity queries take ReadIndex in the addressed group, including at
+        // a follower. A routing hint alone cannot identify the same physical group.
+        let reply = self.query(query, leader_only).await?;
         if !reply.success {
             return Err(TransportError::Rpc(
                 reply

@@ -5,6 +5,7 @@
 //! a single-zone deployment is simply a registry with one zone.
 
 mod journaled_mount;
+mod journaled_transfer;
 mod mount_transfer;
 mod mount_withdrawal;
 
@@ -895,6 +896,7 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
             mount_withdrawal::withdraw_mount(&self.registry, peer, request.into_inner()).await?;
         Ok(Response::new(super::proto::QueuedMountConfirmation {
             confirmed: result,
+            ..Default::default()
         }))
     }
 
@@ -917,9 +919,7 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
         let result =
             journaled_mount::advance_journaled_mount(&self.registry, peer, request.into_inner())
                 .await?;
-        Ok(Response::new(super::proto::QueuedMountConfirmation {
-            confirmed: result,
-        }))
+        Ok(Response::new(result))
     }
 
     async fn resolve_mount_target(
@@ -943,6 +943,7 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
                 .await?;
         Ok(Response::new(super::proto::QueuedMountConfirmation {
             confirmed,
+            ..Default::default()
         }))
     }
 
@@ -956,6 +957,7 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
                 .await?;
         Ok(Response::new(super::proto::QueuedMountConfirmation {
             confirmed,
+            ..Default::default()
         }))
     }
 
@@ -973,6 +975,7 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
                 .await?;
         Ok(Response::new(super::proto::QueuedMountConfirmation {
             confirmed,
+            ..Default::default()
         }))
     }
 
@@ -1570,7 +1573,77 @@ impl ZoneApiService for ZoneApiServiceImpl {
             &request.get_ref().zone_id,
         )?;
         let submitted = request.get_ref();
-        let occupancy = if let Some(ProtoQueryVariant::GetLockOccupancy(batch)) =
+        if let Some(ProtoQueryVariant::InspectMountSlot(slot)) =
+            submitted.query.as_ref().and_then(|q| q.query.as_ref())
+        {
+            let peer = super::node_authority::control_node_id(request.extensions())?;
+            if !submitted.read_from_leader {
+                return Err(Status::invalid_argument(
+                    "mount slot inspection requires a leader read",
+                ));
+            }
+            let result =
+                journaled_mount::inspect_slot(&self.registry, peer, &submitted.zone_id, slot)
+                    .await?;
+            return Ok(Response::new(QueryResponse {
+                success: true,
+                result: Some(RaftQueryResponse {
+                    success: true,
+                    result: Some(ProtoQueryResultVariant::MountSlot(result)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+        }
+        if matches!(
+            submitted.query.as_ref().and_then(|q| q.query.as_ref()),
+            Some(ProtoQueryVariant::GetMountTarget(_))
+        ) && self.registry.deletion_outranks_disk(&submitted.zone_id)
+        {
+            // A retired local copy cannot vouch for the target. An ingress
+            // without that copy can still look for the original UUID elsewhere.
+            if self.registry.hosts(&submitted.zone_id)
+                || submitted.read_from_leader
+                || super::MountAuthority::requested(
+                    submitted.query.as_ref().and_then(|q| q.query.as_ref()),
+                )
+                .is_none()
+            {
+                return Err(Status::failed_precondition(
+                    "local mount target was retired",
+                ));
+            }
+        }
+        let physical = super::MountAuthority::requested(
+            submitted.query.as_ref().and_then(|q| q.query.as_ref()),
+        );
+        let expected = if let Some((authority, bytes)) = physical {
+            contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, &submitted.zone_id)
+                .map_err(|_| Status::invalid_argument("invalid mount zone"))?;
+            let expected = uuid::Uuid::from_slice(bytes)
+                .ok()
+                .filter(|id| !id.is_nil())
+                .ok_or_else(|| Status::invalid_argument("expected a non-nil mount UUID"))?;
+            if !submitted.read_from_leader && !self.registry.hosts(&submitted.zone_id) {
+                let peer = super::node_authority::control_node_id(request.extensions())?;
+                authority
+                    .locate(&self.registry, &submitted.zone_id, expected, peer, false)
+                    .await?;
+                return Ok(Response::new(QueryResponse {
+                    success: true,
+                    result: Some(RaftQueryResponse {
+                        success: true,
+                        result: Some(authority.value(expected)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }));
+            }
+            Some(authority.value(expected))
+        } else {
+            None
+        };
+        if let Some(ProtoQueryVariant::GetLockOccupancy(batch)) =
             submitted.query.as_ref().and_then(|q| q.query.as_ref())
         {
             super::node_authority::require_authenticated_control_node(request.extensions())?;
@@ -1586,10 +1659,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     "supply 1 through 256 nonempty lock keys",
                 ));
             }
-            true
-        } else {
-            false
-        };
+        }
         let req = request.into_inner();
         let node = get_zone_node(&self.registry, &req.zone_id)?;
 
@@ -1599,10 +1669,10 @@ impl ZoneApiService for ZoneApiServiceImpl {
             req.read_from_leader
         );
 
-        let occupancy_term = occupancy.then(|| node.term());
+        let leader_term = req.read_from_leader.then(|| node.term());
         // Provisioning uses this result as evidence of the owning zone's current
         // selection. Even clients that omit the generic read flag need a quorum.
-        let leader_read = req.read_from_leader
+        let quorum_read = req.read_from_leader
             || matches!(
                 req.query.as_ref().and_then(|q| q.query.as_ref()),
                 Some(
@@ -1611,7 +1681,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
                         | ProtoQueryVariant::GetMountParent(_)
                 )
             );
-        if leader_read && !node.is_leader() {
+        if req.read_from_leader && !node.is_leader() {
             let peers = self.registry.get_peers(&req.zone_id).unwrap_or_default();
             let leader_addr = node
                 .leader_id()
@@ -1763,14 +1833,14 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     result: None,
                 },
             },
-            None => RaftQueryResponse {
+            None | Some(ProtoQueryVariant::InspectMountSlot(_)) => RaftQueryResponse {
                 success: false,
                 error: Some("Unknown query type".to_string()),
                 result: None,
             },
         };
 
-        let query_result = if leader_read {
+        let query_result = if quorum_read {
             tokio::time::timeout(
                 crate::raft::REPLICA_READ_BUDGET,
                 node.read_linearizable(evaluate),
@@ -1782,12 +1852,17 @@ impl ZoneApiService for ZoneApiServiceImpl {
             node.with_state_machine(evaluate).await
         };
 
-        if occupancy_term.is_some_and(|term| !node.is_leader() || node.term() != term) {
+        if leader_term.is_some_and(|term| !node.is_leader() || node.term() != term) {
             return Err(Status::unavailable(
-                "leadership changed during the lock observation",
+                "leadership changed during the zone query",
             ));
         }
 
+        if query_result.success && expected.is_some() && query_result.result != expected {
+            return Err(Status::failed_precondition(
+                "zone has a different physical mount identity",
+            ));
+        }
         let error = query_result.error.clone();
         Ok(Response::new(QueryResponse {
             success: query_result.success,

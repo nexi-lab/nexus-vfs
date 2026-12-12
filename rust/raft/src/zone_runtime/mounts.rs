@@ -72,13 +72,13 @@ impl<'a> MountGroup<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum ParentSlot {
+pub(crate) enum ParentSlot {
     Missing,
     Selected(Id, Option<u64>),
 }
 
 /// Capture the original namespace and slot at one quorum-confirmed read point.
-pub(super) async fn select_mount_parent(
+pub(crate) async fn select_mount_parent(
     source: &ZoneHandle,
     unmount_path: Option<&str>,
     expected: Option<uuid::Uuid>,
@@ -167,6 +167,55 @@ impl ZoneRuntimeBackend {
             .ok_or_else(|| ZoneRuntimeError::NotFound(format!("zone '{zone}' is not hosted here")))
     }
 
+    fn select_mount_target(&self, requested: MountGroup<'_>) -> Result<Id, ZoneRuntimeError> {
+        let target = requested.zone;
+        let rt = self.zm.runtime_handle();
+        let local = if self.zm.deleted_newer_than_disk(target) {
+            None
+        } else {
+            self.zm.try_get_zone(target).map_err(unavailable)?
+        };
+        let Some(group) = local else {
+            let expected = requested.physical.ok_or_else(|| {
+                ZoneRuntimeError::NotFound(format!("zone '{target}' is not hosted here"))
+            })?;
+            let registry = self.zm.registry();
+            block_on_via(
+                &rt,
+                crate::transport::MountAuthority::Target.locate(
+                    &registry,
+                    target,
+                    expected,
+                    registry.node_id(),
+                    false,
+                ),
+            )
+            .map_err(unavailable)?;
+            return Ok(*expected.as_bytes());
+        };
+        let physical = block_on_via(
+            &rt,
+            group
+                .consensus_node()
+                .confirmed_read(|sm| sm.mount_reference_target()),
+        )
+        .map_err(unavailable)?
+        .ok_or_else(|| {
+            ZoneRuntimeError::RecoveryRequired(format!(
+                "zone '{target}' requires mount reference enrollment"
+            ))
+        })?;
+        if let Some(expected) = requested.physical {
+            let observed = uuid::Uuid::from_bytes(physical);
+            if observed != expected {
+                return Err(ZoneRuntimeError::Conflict(format!(
+                    "zone '{target}' selects mount target {observed}, expected {expected}"
+                )));
+            }
+        }
+        Ok(physical)
+    }
+
     pub(super) fn namespace_request(
         &self,
         id: &str,
@@ -183,13 +232,7 @@ impl ZoneRuntimeBackend {
         let rt = self.zm.runtime_handle();
         let selection = if let Some(requested) = target {
             let target = requested.zone;
-            if self.zm.deleted_newer_than_disk(target) {
-                if let Some(expected) = requested.physical {
-                    // A tombstone indexed by zone name cannot decide an operation on this UUID.
-                    return Err(ZoneRuntimeError::NotFound(format!(
-                        "mount target {expected} for '{target}' is not hosted here"
-                    )));
-                }
+            if requested.physical.is_none() && self.zm.deleted_newer_than_disk(target) {
                 if requested_parent.physical.is_some() {
                     let parent = self.mount_group(zone)?;
                     let selected = block_on_via(
@@ -209,27 +252,7 @@ impl ZoneRuntimeBackend {
                     format!("zone '{target}' was deprovisioned"),
                 );
             }
-            let group = self.mount_group(target)?;
-            let physical = block_on_via(
-                &rt,
-                group
-                    .consensus_node()
-                    .confirmed_read(|sm| sm.mount_reference_target()),
-            )
-            .map_err(unavailable)?
-            .ok_or_else(|| {
-                ZoneRuntimeError::RecoveryRequired(format!(
-                    "zone '{target}' requires mount reference enrollment"
-                ))
-            })?;
-            if let Some(expected) = requested.physical {
-                let observed = uuid::Uuid::from_bytes(physical);
-                if observed != expected {
-                    return Err(ZoneRuntimeError::Conflict(format!(
-                        "zone '{target}' selects mount target {observed}, expected {expected}"
-                    )));
-                }
-            }
+            let physical = self.select_mount_target(requested)?;
             Some(Selection {
                 target: physical,
                 zone: target.into(),
@@ -239,15 +262,24 @@ impl ZoneRuntimeBackend {
         } else {
             None
         };
-        let source = self.mount_group(zone)?;
-        let (parent, generation) = match block_on_via(
-            &rt,
-            select_mount_parent(
-                &source,
-                target.is_none().then_some(path),
-                requested_parent.physical,
-            ),
-        )? {
+        let release = target.is_none().then_some(path);
+        let slot = if let Some(source) = self.zm.try_get_zone(zone).map_err(unavailable)? {
+            block_on_via(
+                &rt,
+                select_mount_parent(&source, release, requested_parent.physical),
+            )?
+        } else {
+            let expected = requested_parent.physical.ok_or_else(|| {
+                ZoneRuntimeError::NotFound(format!("zone '{zone}' is not hosted here"))
+            })?;
+            block_on_via(
+                &rt,
+                self.zm
+                    .registry()
+                    .inspect_remote_slot(zone, expected, release),
+            )?
+        };
+        let (parent, generation) = match slot {
             ParentSlot::Selected(parent, generation) => (parent, generation),
             ParentSlot::Missing => {
                 return self.refuse_namespace(
@@ -353,7 +385,53 @@ impl ZoneRuntimeBackend {
         binding: &NamespaceMount,
         replayed: bool,
     ) -> Result<ZoneReceipt, ZoneRuntimeError> {
-        let source = self.mount_group(&binding.zone).map_err(unavailable)?;
+        let Some(source) = self.zm.try_get_zone(&binding.zone).map_err(unavailable)? else {
+            use crate::transport::proto::queued_mount_confirmation::Decision;
+            let result = block_on_via(
+                &self.zm.runtime_handle(),
+                self.zm.registry().advance_remote_namespace(id, binding),
+            );
+            // A concurrent executor may have recorded the decision while the call was in flight.
+            if let Some(record) = self.journal.lookup(id).map_err(unavailable)? {
+                if let Some(receipt) = terminal_receipt(&record)? {
+                    return Ok(receipt);
+                }
+            }
+            let decision = match result.map_err(unavailable)? {
+                Decision::ZoneReceipt(bytes) => {
+                    let receipt = ZoneReceipt::decode(bytes.as_slice()).map_err(unavailable)?;
+                    let expected_outcome = if kind == "mount" {
+                        OUTCOME_MOUNTED
+                    } else {
+                        OUTCOME_UNMOUNTED
+                    };
+                    if receipt.operation_id != id
+                        || receipt.zone_id != zone
+                        || receipt.kind != kind
+                        || receipt.outcome != expected_outcome
+                        || !receipt.mount.as_ref().is_some_and(|m| {
+                            m.mount_path == binding.intent.path()
+                                && m.i_links_count >= 0
+                                && match &binding.intent {
+                                    Intent::Mount { selection, .. } => {
+                                        m.target_zone_id == selection.zone
+                                    }
+                                    _ => contracts::validate_zone_id_for(
+                                        contracts::ZoneIdUse::ExistingRef,
+                                        &m.target_zone_id,
+                                    )
+                                    .is_ok(),
+                                }
+                        })
+                    {
+                        return Err(unavailable("parent returned a different mount decision"));
+                    }
+                    Ok(receipt)
+                }
+                Decision::Rejection(reason) => Err(ZoneRuntimeError::Conflict(reason)),
+            };
+            return self.finish_mount_decision(id, kind, zone, decision, replayed);
+        };
         let node = source.consensus_node();
         let observed = block_on_via(&self.zm.runtime_handle(), async {
             if let Some(leader) = node.leader_id().filter(|id| *id != node.id()) {
@@ -372,9 +450,13 @@ impl ZoneRuntimeBackend {
             }
             source
                 .advance_journaled_mount(id, binding, None, |zone, work| async move {
-                    let target = self.zm.try_get_zone(&zone)?.ok_or_else(|| {
-                        RaftError::InvalidState(format!("zone '{zone}' is not hosted here"))
-                    })?;
+                    let Some(target) = self.zm.try_get_zone(&zone)? else {
+                        return self
+                            .zm
+                            .registry()
+                            .resolve_remote_mount(id, &binding.zone, &zone, work)
+                            .await;
+                    };
                     target
                         .consensus_node()
                         .resolve_public_mount(&binding.zone, &zone, work)
@@ -383,58 +465,77 @@ impl ZoneRuntimeBackend {
                 .await
         })
         .map_err(unavailable)?;
-        let RecordedMount {
-            status,
-            selection,
-            links,
-        } = observed;
-        let (outcome, count) = match status {
-            Status::Mounted | Status::Unmounted => (
-                if status == Status::Mounted {
-                    OUTCOME_MOUNTED
-                } else {
-                    OUTCOME_UNMOUNTED
-                },
-                links.ok_or_else(|| {
-                    ZoneRuntimeError::RecoveryRequired(format!(
-                        "operation '{id}' has no retained target count"
-                    ))
-                })?,
-            ),
-            Status::Pending => return Err(unavailable("target transfer is pending")),
-            Status::Missing | Status::Occupied | Status::TargetRefused(_) => {
-                return self.fail(
-                    id,
-                    ZoneRuntimeError::Conflict(format!(
-                        "namespace decision for '{id}': {status:?}"
-                    )),
-                    kind,
-                    zone,
-                )
-            }
-            _ => {
-                return Err(ZoneRuntimeError::RecoveryRequired(format!(
-                    "unresolved namespace decision: {status:?}"
-                )))
-            }
+        let decision = mount_decision(id, kind, zone, binding, observed);
+        self.finish_mount_decision(id, kind, zone, decision, replayed)
+    }
+
+    fn finish_mount_decision(
+        &self,
+        id: &str,
+        kind: &str,
+        zone: &str,
+        decision: Result<ZoneReceipt, ZoneRuntimeError>,
+        replayed: bool,
+    ) -> Result<ZoneReceipt, ZoneRuntimeError> {
+        let receipt = match decision {
+            Err(err @ ZoneRuntimeError::Conflict(_)) => return self.fail(id, err, kind, zone),
+            other => other?,
         };
-        let target = selection.ok_or_else(|| {
-            ZoneRuntimeError::RecoveryRequired(format!(
-                "operation '{id}' has no retained mount target"
-            ))
-        })?;
-        let mut receipt = base_receipt(id, zone, kind, outcome);
-        receipt.mount = Some(MountFacts {
-            mount_path: binding.intent.path().into(),
-            target_zone_id: target.zone,
-            i_links_count: count,
-        });
-        receipt.evidence = vec![format!(
-            "parent '{}' committed the {kind} outcome",
-            binding.zone
-        )];
         let mut receipt = self.complete(id, zone, receipt)?;
         receipt.replayed = replayed;
         Ok(receipt)
     }
+}
+
+pub(crate) fn mount_decision(
+    id: &str,
+    kind: &str,
+    zone: &str,
+    binding: &NamespaceMount,
+    observed: RecordedMount,
+) -> Result<ZoneReceipt, ZoneRuntimeError> {
+    let RecordedMount {
+        status,
+        selection,
+        links,
+    } = observed;
+    let (outcome, count) = match status {
+        Status::Mounted | Status::Unmounted => (
+            if status == Status::Mounted {
+                OUTCOME_MOUNTED
+            } else {
+                OUTCOME_UNMOUNTED
+            },
+            links.ok_or_else(|| {
+                ZoneRuntimeError::RecoveryRequired(format!(
+                    "operation '{id}' has no retained target count"
+                ))
+            })?,
+        ),
+        Status::Pending => return Err(unavailable("target transfer is pending")),
+        Status::Missing | Status::Occupied | Status::TargetRefused(_) => {
+            return Err(ZoneRuntimeError::Conflict(format!(
+                "namespace decision for '{id}': {status:?}"
+            )))
+        }
+        _ => {
+            return Err(ZoneRuntimeError::RecoveryRequired(format!(
+                "unresolved namespace decision: {status:?}"
+            )))
+        }
+    };
+    let target = selection.ok_or_else(|| {
+        ZoneRuntimeError::RecoveryRequired(format!("operation '{id}' has no retained mount target"))
+    })?;
+    let mut receipt = base_receipt(id, zone, kind, outcome);
+    receipt.mount = Some(MountFacts {
+        mount_path: binding.intent.path().into(),
+        target_zone_id: target.zone,
+        i_links_count: count,
+    });
+    receipt.evidence = vec![format!(
+        "parent '{}' committed the {kind} outcome",
+        binding.zone
+    )];
+    Ok(receipt)
 }
