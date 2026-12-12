@@ -136,6 +136,7 @@ async fn check_grants(measure_latency: bool) {
     let alice = publisher.mint_agent("reader-alice");
     let bob = publisher.mint_agent("reader-bob");
     let http = format!("127.0.0.1:{}", common::free_port());
+    let grants = FileGrants::new(&publisher, &http);
     publisher.env = vec![
         ("NEXUS_REBAC_ENABLED", "true".into()),
         ("NEXUS_HTTP_ADDR", http.clone()),
@@ -166,7 +167,6 @@ async fn check_grants(measure_latency: bool) {
         .zone_mount("library", "/editions", "editions", "publish-editions", "")
         .await
         .unwrap();
-    let grants = FileGrants::new(&publisher, &http);
     for (zone, subject) in [
         ("editions", "reader-alice"),
         ("sharedzone", "reader-bob"),

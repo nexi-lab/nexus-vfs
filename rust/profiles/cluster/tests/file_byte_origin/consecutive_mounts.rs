@@ -14,6 +14,12 @@ async fn a_reader_follows_two_consecutive_remote_mounts_to_the_original_file() {
     let bin = common::bin();
     drop(a.start(bin, "sharedzone", BUDGET).await);
     let agent = a.mint_agent("reader");
+    #[cfg(feature = "http-api")]
+    let (http, grants) = {
+        let http = format!("127.0.0.1:{}", common::free_port());
+        let grants = super::grants::FileGrants::new(&a, &http);
+        (http, grants)
+    };
     let _a = a.start(bin, "sharedzone", BUDGET).await;
     for member in [&b, &c] {
         std::fs::remove_file(member.data.join("tls/ca-key.pem")).unwrap();
@@ -194,8 +200,6 @@ async fn a_reader_follows_two_consecutive_remote_mounts_to_the_original_file() {
     {
         drop(_b);
         let mut b = b;
-        let http = format!("127.0.0.1:{}", common::free_port());
-        let grants = super::grants::FileGrants::new(&a, &http);
         b.env = vec![
             ("NEXUS_REBAC_ENABLED", "true".into()),
             ("NEXUS_HTTP_ADDR", http),
