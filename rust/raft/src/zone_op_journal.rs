@@ -112,9 +112,19 @@ impl ZoneOpJournal {
         zone_id: &str,
         claim: OperationClaim,
     ) -> Result<BeginOutcome, JournalError> {
-        self.store
-            .ensure_zone_operation_reader()
-            .map_err(JournalError::Store)?;
+        if !self.store.zone_operation_reader_selected() {
+            // Historical terminal decisions can be replayed from the original
+            // store. Only a new claim or an unfinished operation needs a writer.
+            let existing = self.lookup(operation_id).map_err(JournalError::Store)?;
+            if let Some(record) = existing
+                .filter(|row| matches!(row.status.as_str(), STATUS_COMPLETED | STATUS_REJECTED))
+            {
+                return Ok(BeginOutcome::AlreadyInProgress(Box::new(record)));
+            }
+            self.store
+                .ensure_zone_operation_reader()
+                .map_err(JournalError::Store)?;
+        }
         let (retirement, namespace, refusal) = match claim {
             OperationClaim::Ordinary => (None, None, None),
             OperationClaim::Retirement(target) => (Some(target), None, None),

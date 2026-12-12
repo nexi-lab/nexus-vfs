@@ -145,6 +145,10 @@ impl ControlStateStore {
             .map_err(|e| format!("control proposal({}): {e}", self.namespace))
     }
 
+    pub(crate) fn zone_operation_reader_selected(&self) -> bool {
+        self.node.zone_operation_reader_selected()
+    }
+
     pub(crate) fn ensure_zone_operation_reader(&self) -> Result<(), String> {
         bridge_block_on(&self.runtime, self.node.ensure_zone_operation_reader())
             .map_err(|error| format!("zone journal reader: {error}"))

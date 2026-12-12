@@ -15,6 +15,65 @@ async fn committed_metadata(group: &mut RaftApiClient, zone: &str, path: &str) -
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn replaying_released_zone_decisions_keeps_the_released_store_readable() {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let address = format!("127.0.0.1:{port}");
+    let env = env(data.to_str().unwrap(), identity.to_str().unwrap(), &address);
+    let args = ["--bind-addr", address.as_str(), "--no-tls"];
+    let refused = "join-without-seeds";
+
+    let (original, rejection) = {
+        let mut daemon = Daemon::spawn_binary(&released, &args, &env);
+        daemon
+            .wait_for_log("ZoneRuntimeService live", BUDGET)
+            .await
+            .unwrap();
+        let mut client = ZoneRuntime::dial_ready(port, BUDGET).await;
+        let receipt = client.zone_create(ZONE, OP, "").await.unwrap();
+        assert!(!receipt.replayed);
+        client
+            .zone_join("unavailable-zone", true, refused, "")
+            .await
+            .unwrap_err();
+        let record = client.get_zone_operation(refused, "").await.unwrap();
+        assert_eq!(record.status, "REJECTED");
+        (receipt, record)
+    };
+
+    for binary in [common::bin(), released.as_str()] {
+        let mut daemon = Daemon::spawn_binary(binary, &args, &env);
+        daemon
+            .wait_for_log("ZoneRuntimeService live", BUDGET)
+            .await
+            .unwrap();
+        let mut client = ZoneRuntime::dial_ready(port, BUDGET).await;
+        let mut replay = client.zone_create(ZONE, OP, "").await.unwrap();
+        assert!(replay.replayed);
+        replay.replayed = false;
+        assert_eq!(replay, original);
+        let mismatch = client
+            .zone_create("another-zone", OP, "")
+            .await
+            .unwrap_err();
+        assert_eq!(mismatch.code(), Code::FailedPrecondition);
+        let failure = client
+            .zone_join("unavailable-zone", true, refused, "")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code(), Code::FailedPrecondition);
+        assert_eq!(
+            client.get_zone_operation(refused, "").await.unwrap(),
+            rejection
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
 async fn unmounted_flat_zones_serve_acknowledged_writes_after_rollback() {
     let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
     let tmp = tempfile::tempdir().unwrap();

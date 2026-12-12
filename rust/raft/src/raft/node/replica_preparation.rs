@@ -95,28 +95,30 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             .await
     }
 
-    pub(crate) async fn ensure_zone_operation_reader(&self) -> Result<()> {
-        let reader = crate::raft::MemberReader::ZoneOperations;
-        if reader.included(
+    pub(crate) fn zone_operation_reader_selected(&self) -> bool {
+        crate::raft::MemberReader::ZoneOperations.included(
             self.required_member_readers
                 .load(std::sync::atomic::Ordering::Acquire),
-        ) {
+        )
+    }
+
+    pub(crate) async fn ensure_zone_operation_reader(&self) -> Result<()> {
+        if self.zone_operation_reader_selected() {
             return Ok(());
         }
-        self.propose(super::Command::RequireMemberReader(reader))
-            .await
-            .map(|_| ())
+        self.propose(super::Command::RequireMemberReader(
+            crate::raft::MemberReader::ZoneOperations,
+        ))
+        .await
+        .map(|_| ())
     }
 
     pub(super) async fn select_zone_operation_reader_here(&self) -> Result<()> {
         let _selection = self.journal_selection.lock().await;
-        let reader = crate::raft::MemberReader::ZoneOperations;
-        if reader.included(
-            self.required_member_readers
-                .load(std::sync::atomic::Ordering::Acquire),
-        ) {
+        if self.zone_operation_reader_selected() {
             return Ok(());
         }
+        let reader = crate::raft::MemberReader::ZoneOperations;
         if self.config.membership_policy == crate::raft::MembershipPolicy::Managed {
             self.select_member_reader(reader)
                 .await
