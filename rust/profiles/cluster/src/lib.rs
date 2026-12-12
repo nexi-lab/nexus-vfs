@@ -4173,7 +4173,7 @@ const JOIN_QUORUM_WAIT: Duration = Duration::from_secs(30);
 /// So, exactly like `mount -a` re-reading `/etc/fstab` on every boot, it must
 /// be re-established every boot from the SSOT rather than trusted from disk.
 /// A joiner dropped mid-join — after "Zone registered" but before
-/// `join_zones_for_boot`'s `mount_async` persisted the DT_MOUNT — otherwise
+/// the joined mount was committed — otherwise
 /// resumes with the zone fully replicated yet the mount MISSING, leaving
 /// `/agents/*` permanently unroutable because `BootAction::Resume` treats the
 /// on-disk state as complete.  This is the shared re-derivation the fresh

@@ -95,6 +95,12 @@ async fn a_joined_learner_finishes_its_original_mount_when_the_target_quorum_ret
     assert!(setup.wait_exit(Duration::from_millis(150)).await.is_none());
 
     let _leader = voter.start(bin, "sharedzone", BUDGET).await;
+    // The operator-created group opens on demand after the voter restarts.
+    let mut origin = voter.files(BUDGET).await;
+    assert_eq!(
+        origin.read_file("/catalog/ledger", "").await.unwrap(),
+        payload
+    );
     let output = setup
         .wait_exit(BUDGET)
         .await

@@ -2232,21 +2232,17 @@ impl ZoneManager {
         target_zone_id: &str,
         increment_links: bool,
     ) -> Result<()> {
-        let this = Arc::clone(self);
-        let parent = parent_zone_id.to_string();
-        let path = mount_path.to_string();
-        let target = target_zone_id.to_string();
-        tokio::task::spawn_blocking(move || this.mount(&parent, &path, &target, increment_links))
-            .await
-            .map_err(|e| RaftError::InvalidState(format!("mount_async task panicked: {e}")))?
+        self.mount_subtree_async(
+            parent_zone_id,
+            mount_path,
+            target_zone_id,
+            contracts::VFS_ROOT,
+            increment_links,
+        )
+        .await
     }
 
-    /// Async wrapper for [`Self::mount_subtree`].
-    ///
-    /// A joiner needs this, not [`Self::mount_async`]: it mounts what the
-    /// founder PUBLISHED, and a joiner that defaulted to the whole zone while
-    /// the founder declared a subtree would translate the same path to a
-    /// different key and the two would diverge silently.
+    /// Apply one subtree mount off the caller's async worker.
     pub async fn mount_subtree_async(
         self: &Arc<Self>,
         parent_zone_id: &str,
