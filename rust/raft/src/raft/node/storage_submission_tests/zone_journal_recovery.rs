@@ -42,8 +42,10 @@ async fn a_quorum_read_can_precede_an_unanswered_zone_completion_in_the_leaders_
     ));
     let prior = leader.applied_index();
 
-    let mut completion = Box::pin(leader.propose(put(terminal.clone(), false)));
-    assert!(poll(&mut completion).is_pending());
+    // Queue the entry emitted by the released leader before a binary upgrade.
+    let completion = leader
+        .enqueue_proposal(&put(terminal.clone(), false))
+        .unwrap();
     let mut withheld = Vec::new();
     cluster
         .round(|msg| {
@@ -134,7 +136,7 @@ async fn the_next_leaders_applied_state_decides_an_unanswered_zone_write() {
         let term = original.term();
         let applied = original.applied_index();
         let abandoned = original
-            .submit_to_channel(&put(terminal.clone(), false))
+            .enqueue_proposal(&put(terminal.clone(), false))
             .unwrap();
         for _ in 0..3 {
             cluster
@@ -167,5 +169,62 @@ async fn the_next_leaders_applied_state_decides_an_unanswered_zone_write() {
                 Some(expected)
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn the_original_row_survives_two_decisions_prepared_at_the_same_log_position() {
+    use crate::zone_op_journal::{JournalRecord, JournalUpdate};
+    let mut cluster = Cluster::new();
+    cluster.elect(0).await;
+    let leader = cluster.handles[0].clone();
+    let claim = leader
+        .submit_to_channel(&put(row("PENDING", 1), true))
+        .unwrap();
+    for _ in 0..8 {
+        cluster.round(|_| true).await;
+    }
+    assert!(matches!(claim.await, Ok(Ok(CommandResult::Success))));
+
+    let mut finish =
+        Box::pin(leader.decide_zone_operation(ID, JournalUpdate::Complete(b"original receipt")));
+    let mut renew = Box::pin(leader.decide_zone_operation(ID, JournalUpdate::Refresh(1)));
+    assert!(poll(&mut finish).is_pending());
+    assert!(poll(&mut renew).is_pending());
+    for _ in 0..12 {
+        cluster.round(|_| true).await;
+    }
+    let before = leader.last_index();
+    // The next poll of each caller reads the same applied PENDING row and
+    // queues its conditional append. The driver has not processed either.
+    assert!(poll(&mut finish).is_pending());
+    assert!(poll(&mut renew).is_pending());
+    assert_eq!(leader.last_index(), before);
+    for _ in 0..12 {
+        cluster.round(|_| true).await;
+    }
+    assert!(matches!(
+        poll(&mut finish),
+        Poll::Ready(Ok(CommandResult::Success))
+    ));
+    assert!(poll(&mut renew).is_pending());
+    for _ in 0..12 {
+        cluster.round(|_| true).await;
+    }
+    let Poll::Ready(Ok(CommandResult::Value(retained))) = poll(&mut renew) else {
+        panic!("the losing refresh must replay the committed receipt");
+    };
+    let row: JournalRecord = serde_json::from_slice(&retained).unwrap();
+    assert_eq!(row.receipt.as_deref(), Some(b"original receipt".as_slice()));
+    assert_eq!(leader.last_index(), before + 1);
+    for member in &cluster.handles {
+        assert_eq!(
+            member
+                .with_state_machine(|sm| sm.get_control_state(NS, ID))
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&retained)
+        );
     }
 }

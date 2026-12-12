@@ -970,12 +970,19 @@ impl ZoneRuntimeBackend {
         );
         // Restart the grace window: this execution is protected
         // like any other.
-        self.journal
-            .refresh(operation_id)
+        match self
+            .journal
+            .refresh(&rec)
             .map_err(|e| ZoneRuntimeError::Internal(format!("journal refresh for takeover: {e}")))?
-            .as_ref()
-            .map(replay_decision)
-            .transpose()
+        {
+            Some(record) if record.status == crate::zone_op_journal::STATUS_PENDING => {
+                Err(ZoneRuntimeError::InFlight(format!(
+                    "operation_id '{operation_id}' was resumed by another executor"
+                )))
+            }
+            Some(record) => replay_decision(&record).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Persist a COMPLETED record and hand back the receipt.
@@ -1414,7 +1421,9 @@ mod tests {
             contracts::CONTROL_NS_ZONE_OPS,
         );
         let bytes = serde_json::to_vec(rec).expect("record encode");
-        store.put(operation_id, &bytes).expect("plant record");
+        assert!(store
+            .put_if_absent(operation_id, &bytes)
+            .expect("plant record"));
     }
 
     #[test]
@@ -1515,10 +1524,17 @@ mod tests {
         let (backend, probe, _dir) = make_backend();
         let operation_id = "op-internal-recovery";
         let hash = request_hash(b"create", &["tenant-a"]);
-        assert!(backend
-            .begin_or_replay(operation_id, hash, "create", "tenant-a")
-            .unwrap()
-            .is_none());
+        let pending = JournalRecord {
+            operation_id: operation_id.into(),
+            request_hash: hash,
+            kind: "create".into(),
+            zone_id: "tenant-a".into(),
+            status: crate::zone_op_journal::STATUS_PENDING.into(),
+            receipt: None,
+            error: None,
+            updated_at_ms: wall_now_ms() - PENDING_TAKEOVER_GRACE_MS - 1,
+        };
+        store_put_record(&backend, operation_id, &pending);
         let before = probe.get(operation_id).unwrap().unwrap();
         let result = backend.fail(
             operation_id,
@@ -1534,9 +1550,6 @@ mod tests {
         );
         assert_eq!(after.status, crate::zone_op_journal::STATUS_PENDING);
 
-        let mut aged = after;
-        aged.updated_at_ms = wall_now_ms() - PENDING_TAKEOVER_GRACE_MS - 5_000;
-        store_put_record(&backend, operation_id, &aged);
         assert!(backend
             .begin_or_replay(operation_id, hash, "create", "tenant-a")
             .unwrap()

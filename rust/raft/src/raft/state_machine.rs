@@ -344,9 +344,30 @@ pub enum Command {
 }
 
 impl Command {
+    pub(crate) fn zone_journal_write(&self) -> bool {
+        matches!(self, Self::PutControlState { namespace, .. } | Self::DeleteControlState { namespace, .. } if namespace == contracts::CONTROL_NS_ZONE_OPS)
+    }
+
+    #[cfg(feature = "consensus")]
+    pub(crate) fn unchecked_zone_decision(&self) -> bool {
+        self.zone_journal_write()
+            && !matches!(
+                self,
+                Self::PutControlState {
+                    if_absent: true,
+                    ..
+                }
+            )
+    }
+
     /// Advisory ownership can only be reported from an applied Raft decision.
     #[cfg(feature = "consensus")]
     pub(super) fn validate_ec_submission(&self) -> Result<()> {
+        if self.zone_journal_write() {
+            return Err(super::RaftError::UnsupportedOperation(
+                "zone operation journal requires a committed Raft decision",
+            ));
+        }
         if self.is_lock_command() {
             return Err(super::RaftError::UnsupportedOperation(
                 "advisory lock mutations require a committed Raft result",
@@ -520,7 +541,8 @@ pub trait StateMachine: Send + Sync {
 
     /// Admission shared by EC origin, ingress and state-machine apply.
     fn requires_strong_consistency(&self, command: &Command) -> Result<bool> {
-        Ok(command.requires_conditional_sc()
+        Ok(command.zone_journal_write()
+            || command.requires_conditional_sc()
             || command.requires_replica_sc()
             || super::member_address::is_record_command(command))
     }
@@ -2843,7 +2865,8 @@ impl StateMachine for FullStateMachine {
     }
 
     fn requires_strong_consistency(&self, command: &Command) -> Result<bool> {
-        Ok(command.requires_conditional_sc()
+        Ok(command.zone_journal_write()
+            || command.requires_conditional_sc()
             || command.requires_replica_sc()
             || super::member_address::is_record_command(command)
             || self.ordinary_write_is_protected(command)?)

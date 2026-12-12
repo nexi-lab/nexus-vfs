@@ -80,6 +80,8 @@ mod proposal_receipt;
 mod proposal_receipt_tests;
 mod recovery;
 mod snapshot_install;
+#[cfg(all(feature = "grpc", has_protos))]
+mod zone_journal;
 use proposal_receipt::{ProposalReceipts, Reply as ProposalReply};
 mod read_index;
 #[cfg(test)]
@@ -378,6 +380,16 @@ pub enum RaftMsg {
         data: Vec<u8>,
         proposal_id: u64,
         tx: oneshot::Sender<Result<CommandResult>>,
+    },
+    /// Append a journal row only if its observed, applied prefix is still the
+    /// entire log on this leader. This admission request never enters the log.
+    #[cfg(all(feature = "grpc", has_protos))]
+    AppendZoneDecision {
+        term: u64,
+        index: u64,
+        key: String,
+        value: Vec<u8>,
+        tx: oneshot::Sender<Result<zone_journal::Admission>>,
     },
     /// The driver supplies the decision time for a lease grant or renewal.
     ProposeAdvisory {
@@ -1359,6 +1371,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         // protocol. Refuse before serialization/forwarding: mixed members may
         // not even decode the new enum variant. A future activation gate must
         // replace this refusal only after membership and storage are enforced.
+        if command.unchecked_zone_decision() {
+            return Err(RaftError::ProposalRejected(
+                "zone operation update requires a checked journal decision".into(),
+            ));
+        }
         if command.storage_protocol().is_some() {
             return Err(RaftError::Config(
                 "conditional metadata proposals are not activated".into(),
@@ -2330,6 +2347,16 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 let _ = tx.send(self.step_message(msg, protocol));
             }
             RaftMsg::Propose { data, tx, .. } => self.propose_data(data, tx),
+            #[cfg(all(feature = "grpc", has_protos))]
+            RaftMsg::AppendZoneDecision {
+                term,
+                index,
+                key,
+                value,
+                tx,
+            } => {
+                self.append_zone_decision(term, index, key, value, tx);
+            }
             RaftMsg::ProposeAdvisory { mut command, tx } => {
                 if let Command::AcquireLock { now_secs, .. }
                 | Command::ExtendLock { now_secs, .. } = &mut command
@@ -2428,6 +2455,20 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
 
     fn step_message(&mut self, msg: Message, protocol: RaftMessageProtocol) -> Result<()> {
         self.admit_raft_protocol(protocol)?;
+        if msg.get_msg_type() == raft::eraftpb::MessageType::MsgPropose {
+            for entry in &msg.entries {
+                if entry.get_entry_type() == raft::eraftpb::EntryType::EntryNormal
+                    && !entry.data.is_empty()
+                    && Command::from_log_data(&entry.data)?
+                        .1
+                        .unchecked_zone_decision()
+                {
+                    return Err(RaftError::ProposalRejected(
+                        "zone operation update requires a checked journal decision".into(),
+                    ));
+                }
+            }
+        }
         tracing::trace!(from = msg.from, to = msg.to, msg_type = ?msg.get_msg_type(),
             ?protocol, "raft.driver.step");
         let from = msg.from;

@@ -139,7 +139,7 @@ pub use transport_loop::TransportLoop;
 #[cfg(all(feature = "grpc", has_protos))]
 mod proposal_client;
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) use proposal_client::{forward_propose, ForwardClient};
+pub(crate) use proposal_client::{forward_propose, forward_zone_operation, ForwardClient};
 
 /// Submit `command` to the node at `endpoint` as an original request
 /// (`forwarded=false`): that node admits it as coming from this node and may
@@ -185,6 +185,7 @@ fn propose_request(
         zone_id: zone_id.to_string(),
         raw_command,
         forwarded,
+        zone_operation: None,
     });
     request.set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
     Ok(request)
