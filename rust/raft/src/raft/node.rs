@@ -444,6 +444,9 @@ pub enum RaftMsg {
     Campaign {
         tx: oneshot::Sender<Result<()>>,
     },
+    /// A local forwarder is waiting for Raft to observe a leader.
+    #[cfg(all(feature = "grpc", has_protos))]
+    AwaitLeader(oneshot::Sender<()>),
     /// Linearizable read request (ReadIndex).
     ///
     /// Wait for a quorum round issued after admission and for the local
@@ -695,6 +698,8 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     config: RaftConfig,
     receipts: ProposalReceipts,
     last_waiter_cleanup: Instant,
+    #[cfg(all(feature = "grpc", has_protos))]
+    leader_waiters: Vec<oneshot::Sender<()>>,
     /// Linearizable reads in admission order within this driver incarnation.
     pending_reads_by_ctx: BTreeMap<ReadContext, PendingRead>,
     /// Callers waiting for the local state machine to apply through an
@@ -944,6 +949,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             config,
             receipts: ProposalReceipts::default(),
             last_waiter_cleanup: Instant::now(),
+            #[cfg(all(feature = "grpc", has_protos))]
+            leader_waiters: Vec::new(),
             pending_reads_by_ctx: BTreeMap::new(),
             applied_waiters: Vec::new(),
             applied_index_atom,
@@ -1805,11 +1812,15 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             super::message_bound::admit_entry(8 + bincode::serialized_size(&command)? as usize)?;
             let election_deadline = deadline
                 .min(tokio::time::Instant::now() + super::proposal::LEADER_DISCOVERY_TIMEOUT);
-            while self.leader_id().is_none() {
-                if tokio::time::Instant::now() >= election_deadline {
-                    return Err(RaftError::NotLeader { leader_hint: None });
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            if self.leader_id().is_none() {
+                let (tx, rx) = oneshot::channel();
+                self.msg_tx
+                    .try_send(RaftMsg::AwaitLeader(tx))
+                    .map_err(channel_try_send_err)?;
+                tokio::time::timeout_at(election_deadline, rx)
+                    .await
+                    .map_err(|_| RaftError::NotLeader { leader_hint: None })?
+                    .map_err(|_| RaftError::ChannelClosed)?;
             }
             let committed = super::proposal::retry_leader_refusals(
                 deadline,
@@ -2270,6 +2281,22 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         self.state_machine.clone()
     }
 
+    /// A learner cannot start an election. A waiting local operation may need
+    /// the transport to open a cold voter so normal Raft messages can resume.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn needs_voter_contact(&self) -> bool {
+        self.raw_node.raft.leader_id == 0
+            && (!self.pending_reads_by_ctx.is_empty()
+                || self.leader_waiters.iter().any(|w| !w.is_closed()))
+            && self
+                .raw_node
+                .raft
+                .prs()
+                .conf()
+                .learners()
+                .contains(&self.config.id)
+    }
+
     /// Snapshot of the current voter set (raft-rs SSOT).
     ///
     /// Returns the union of incoming and outgoing voters in the active
@@ -2599,6 +2626,8 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 self.update_cached_status();
                 let _ = tx.send(result);
             }
+            #[cfg(all(feature = "grpc", has_protos))]
+            RaftMsg::AwaitLeader(tx) => self.leader_waiters.push(tx),
             RaftMsg::ReadIndex { tx } => self.queue_read(ReadReply::Applied(tx)),
             RaftMsg::LeaderCommit { tx } => self.queue_read(ReadReply::Index(tx)),
             RaftMsg::AwaitApplied { index, tx } => {
@@ -2734,7 +2763,15 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if result.is_ok() && self.routes_stale {
             self.refresh_registered_routes().await;
         }
+        #[cfg(all(feature = "grpc", has_protos))]
+        if result.is_ok() && !self.leader_waiters.is_empty() && self.raw_node.raft.leader_id != 0 {
+            for waiter in self.leader_waiters.drain(..) {
+                let _ = waiter.send(());
+            }
+        }
         if result.is_err() {
+            #[cfg(all(feature = "grpc", has_protos))]
+            self.leader_waiters.clear();
             self.failed = true;
             self.msg_rx.close();
             while self.msg_rx.try_recv().is_ok() {}
@@ -2787,6 +2824,8 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 self.raw_node.tick();
                 if self.last_waiter_cleanup.elapsed() >= Duration::from_secs(PROPOSAL_TIMEOUT_SECS)
                 {
+                    #[cfg(all(feature = "grpc", has_protos))]
+                    self.leader_waiters.retain(|waiter| !waiter.is_closed());
                     self.receipts.discard_closed();
                     self.discard_closed_reads();
                     self.applied_waiters.retain(|(_, reply)| !reply.is_closed());

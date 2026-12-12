@@ -187,6 +187,8 @@ cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster -
 
 A joining daemon completes its discovered mounts before opening the data plane. If a quorum read expires during installation, the joiner keeps the original parent and target groups and reconciles the same declaration when a quorum responds. The explicit `join` command gives those reads a 30-second retry window. The command reports success after the mount settles.
 
+A hosted Raft group may still be cold after its voter process restarts. When an admitted learner has no leader and a local quorum read or forwarded proposal is waiting, its transport contacts the current voters for that group using `GetClusterInfo`. Concurrent callers share the round. Each routable voter can open its hosted group independently, including when another voter is unreachable. The learner uses the normal Raft leader observation, ReadIndex and apply rules to complete the caller. Idle groups start no contact rounds.
+
 To qualify independent machines, use a disposable group with three full-storage voters and addresses each pair can reach directly.
 
 1. Query `GetClusterInfo` on each member for both the file zone and `__control__`. Wait for all three to report the same three voter IDs in each group.
