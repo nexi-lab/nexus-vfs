@@ -80,6 +80,8 @@ mod proposal_receipt;
 mod proposal_receipt_tests;
 mod recovery;
 mod snapshot_install;
+#[cfg(all(feature = "grpc", has_protos))]
+mod zone_journal;
 use proposal_receipt::{ProposalReceipts, Reply as ProposalReply};
 mod read_index;
 #[cfg(test)]
@@ -397,6 +399,16 @@ pub enum RaftMsg {
         file_operation: bool,
         tx: oneshot::Sender<Result<CommandResult>>,
     },
+    /// Append a row only when its observation covers prior journal decisions
+    /// in the log inherited or extended by this leader.
+    #[cfg(all(feature = "grpc", has_protos))]
+    AppendZoneDecision {
+        term: u64,
+        index: u64,
+        key: String,
+        value: Vec<u8>,
+        tx: oneshot::Sender<Result<zone_journal::Admission>>,
+    },
     /// The driver supplies the decision time for a lease grant or renewal.
     ProposeAdvisory {
         command: Command,
@@ -694,6 +706,9 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     /// Node configuration.
     config: RaftConfig,
     receipts: ProposalReceipts,
+    /// The inherited prefix or latest zone decision admitted in this leadership term.
+    #[cfg(all(feature = "grpc", has_protos))]
+    zone_decision_prefix: Option<(u64, u64)>,
     last_waiter_cleanup: Instant,
     /// Linearizable reads in admission order within this driver incarnation.
     pending_reads_by_ctx: BTreeMap<ReadContext, PendingRead>,
@@ -943,6 +958,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             state_machine,
             config,
             receipts: ProposalReceipts::default(),
+            #[cfg(all(feature = "grpc", has_protos))]
+            zone_decision_prefix: None,
             last_waiter_cleanup: Instant::now(),
             pending_reads_by_ctx: BTreeMap::new(),
             applied_waiters: Vec::new(),
@@ -1454,6 +1471,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         &self,
         command: &Command,
     ) -> Result<oneshot::Receiver<Result<CommandResult>>> {
+        if command.unchecked_zone_decision() {
+            return Err(RaftError::ProposalRejected(
+                "zone operation update requires a checked journal decision".into(),
+            ));
+        }
         if command.storage_protocol().is_some() && !matches!(command, Command::FileVersion(_)) {
             return Err(RaftError::Config(
                 "command requires its native storage authority".into(),
@@ -2511,6 +2533,16 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     self.propose_data(data, tx);
                 }
             }
+            #[cfg(all(feature = "grpc", has_protos))]
+            RaftMsg::AppendZoneDecision {
+                term,
+                index,
+                key,
+                value,
+                tx,
+            } => {
+                self.append_zone_decision(term, index, key, value, tx);
+            }
             RaftMsg::ProposeAdvisory { mut command, tx } => {
                 if let Command::AcquireLock { now_secs, .. }
                 | Command::ExtendLock { now_secs, .. } = &mut command
@@ -2636,6 +2668,20 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 return Err(RaftError::Config(
                     "snapshot does not meet the zone file format requirement".into(),
                 ));
+            }
+        }
+        if msg.get_msg_type() == raft::eraftpb::MessageType::MsgPropose {
+            for entry in &msg.entries {
+                if entry.get_entry_type() == raft::eraftpb::EntryType::EntryNormal
+                    && !entry.data.is_empty()
+                    && Command::from_log_data(&entry.data)?
+                        .1
+                        .unchecked_zone_decision()
+                {
+                    return Err(RaftError::ProposalRejected(
+                        "zone operation update requires a checked journal decision".into(),
+                    ));
+                }
             }
         }
         tracing::trace!(from = msg.from, to = msg.to, msg_type = ?msg.get_msg_type(),
