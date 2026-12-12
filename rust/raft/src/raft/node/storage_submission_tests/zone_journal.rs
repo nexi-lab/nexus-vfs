@@ -61,9 +61,9 @@ async fn drive_until(driver: &mut ZoneConsensusDriver<FullStateMachine>, done: i
     tokio::time::timeout(Duration::from_secs(5), async {
         while !done() {
             driver.process_messages();
-            while driver.has_ready() {
-                assert!(driver.advance().await.unwrap().is_empty());
-            }
+            // As in the transport loop, submit pending reads before asking
+            // raw Raft whether it has an entry or a read state to process.
+            assert!(driver.advance().await.unwrap().is_empty());
             tokio::task::yield_now().await;
         }
     })
