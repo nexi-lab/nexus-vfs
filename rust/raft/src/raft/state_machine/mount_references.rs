@@ -315,10 +315,14 @@ impl FullStateMachine {
             .get(&lifecycle_key)
             .map(|row| bincode::deserialize::<Lifecycle>(row))
             .transpose()?;
-        self.validate_volume_snapshot(image, incoming.as_ref().map(|life| life.target))?;
         let backup_key = String::from_utf8(key(ORIGINAL_BACKUP)).map_err(failed)?;
         let backup = image.control_state.get(&backup_key).copied();
         validate_original(backup, incoming.as_ref(), members)?;
+        self.validate_volume_snapshot(
+            image,
+            incoming.as_ref().map(|life| life.target),
+            backup.is_some(),
+        )?;
         if required != incoming.is_some() {
             return Err(failed(
                 "snapshot incarnation and reader requirement disagree",
@@ -377,7 +381,12 @@ impl FullStateMachine {
             (None, Operation::EnrollOriginal { target, .. }) if *target == [0; 16] => {
                 Decision::OriginMismatch
             }
-            (None, Operation::Found { target } | Operation::EnrollOriginal { target, .. })
+            (None, Operation::Found { .. })
+                if super::volume_identity::founding_id_in(&rows)?.is_some() =>
+            {
+                Decision::OriginMismatch
+            }
+            (None, Operation::EnrollOriginal { target, .. })
                 if !super::volume_identity::consume(&mut rows, *target)? =>
             {
                 Decision::WrongTarget

@@ -76,6 +76,7 @@ impl FullStateMachine {
         &self,
         image: &SnapshotView<'_>,
         native: Option<[u8; 16]>,
+        original_enrolled: bool,
     ) -> Result<()> {
         let key = String::from_utf8(key()).map_err(|e| RaftError::InvalidState(e.to_string()))?;
         let staged = image
@@ -88,13 +89,17 @@ impl FullStateMachine {
                 "snapshot contains two volume identities".into(),
             ));
         }
-        if self
-            .founding_volume()?
-            .is_some_and(|current| Some(current) != native.or(staged))
-        {
-            return Err(RaftError::InvalidState(
-                "snapshot replaces the founding volume".into(),
-            ));
+        if let Some(current) = self.founding_volume()? {
+            if Some(current) != native.or(staged) {
+                return Err(RaftError::InvalidState(
+                    "snapshot replaces the founding volume".into(),
+                ));
+            }
+            if native.is_some() && !original_enrolled {
+                return Err(RaftError::InvalidState(
+                    "snapshot lacks original mount enrollment for the existing volume".into(),
+                ));
+            }
         }
         Ok(())
     }

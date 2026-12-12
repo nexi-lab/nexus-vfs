@@ -533,6 +533,11 @@ pub trait StateMachine: Send + Sync {
         Ok(false)
     }
 
+    #[cfg(feature = "consensus")]
+    fn needs_mount_founding(&self) -> Result<bool> {
+        Ok(!self.mount_target_initialized()?)
+    }
+
     fn mount_reference_receipt(
         &self,
         _operation: mount_references::Operation,
@@ -2863,6 +2868,16 @@ impl StateMachine for FullStateMachine {
 
     fn mount_target_initialized(&self) -> Result<bool> {
         Ok(self.mount_reference_target()?.is_some())
+    }
+
+    #[cfg(feature = "consensus")]
+    fn needs_mount_founding(&self) -> Result<bool> {
+        if self.founding_volume()?.is_some() {
+            return Err(super::RaftError::UnsupportedOperation(
+                "the existing volume requires original mount enrollment",
+            ));
+        }
+        Ok(!self.mount_target_initialized()?)
     }
 
     fn mount_reference_receipt(
