@@ -1,9 +1,7 @@
 //! `nexusd-cluster doctor`: a read-only health audit of a stopped daemon's
 //! data directory, aligned by construction with the checks daemon boot runs.
 
-mod file_backup;
 pub(super) use crate::mount_recovery::verify_mount_backup;
-pub(super) use file_backup::verify_file_backup;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

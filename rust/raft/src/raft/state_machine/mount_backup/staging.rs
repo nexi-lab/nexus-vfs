@@ -3,8 +3,9 @@ use super::{
     storage, BackupImage, BackupRole, MountBackup, VerifiedMountParent, VerifiedMountTarget,
 };
 use crate::raft::{
-    mount_parent::{copy_database, VerifiedMountReplica},
+    mount_parent::VerifiedMountReplica,
     staging::{create_private, Staging},
+    state_machine::inspection::replica::copy_database,
     RaftError, RaftStorage, Result, ZonePersistence, ZoneRaftRegistry,
 };
 use redb::{ReadableDatabase, TableDefinition};

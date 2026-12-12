@@ -40,9 +40,11 @@ mod csr_cli;
 mod doctor;
 mod enrollment_handoff;
 mod federation_mounts;
+mod file_backup;
 mod file_zone;
 mod founder_mounts;
 mod mount_recovery;
+mod replica_recovery;
 use founder_mounts::{
     declared_mount_targets, parse_founder_subtree, refuse_aliased_subtrees,
     with_default_replicated_mounts,
@@ -691,6 +693,9 @@ enum Cmd {
     /// Recover original mount grants on a stopped working node using its verified backup.
     RecoverMounts(mount_recovery::Args),
 
+    /// Publish a stopped file backup on its original physical volume through Raft.
+    PublishFileBackup(file_backup::PublishArgs),
+
     /// Initialize a new founder data directory with one zone that replicates regular-file bodies.
     /// The data directory must be absent. Start the daemon with this directory and declare its mount.
     InitFileZone {
@@ -1200,6 +1205,7 @@ where
                 | Cmd::Reset { .. }
                 | Cmd::RecoverMounts(_)
                 | Cmd::EnrollMountTarget(_)
+                | Cmd::PublishFileBackup(_)
         )
     ) && args.common.node_home.is_none()
     {
@@ -1332,6 +1338,10 @@ where
                 }
                 Some(Cmd::Auth { action }) => run_auth(args.common, action).await,
                 Some(Cmd::ForeignCa { action }) => run_foreign_ca(args.common, action).await,
+                Some(Cmd::PublishFileBackup(request)) => {
+                    tokio::task::spawn_blocking(move || file_backup::publish(args.common, request))
+                        .await?
+                }
                 Some(Cmd::StageMountBackup(request)) => mount_recovery::staging::run(request),
                 Some(Cmd::EnrollMountTarget(request)) => {
                     tokio::task::spawn_blocking(move || {
@@ -1352,7 +1362,11 @@ where
                     zone: Some(zone),
                     verify_file_backup: Some(manifest),
                     ..
-                }) => doctor::verify_file_backup(args.common.inspection_root()?, &zone, &manifest),
+                }) => file_backup::verify_file_backup(
+                    args.common.inspection_root()?,
+                    &zone,
+                    &manifest,
+                ),
                 Some(Cmd::Doctor {
                     zone: Some(zone),
                     mounts: true,

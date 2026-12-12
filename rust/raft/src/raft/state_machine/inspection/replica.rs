@@ -1,4 +1,4 @@
-//! Observe only database bytes authenticated by the backup manifest.
+//! Pin a stopped log and state image to the checksums of the bytes inspected.
 use crate::raft::state_machine::{inspection, namespace_view::NamespaceView};
 use crate::raft::{storage::StoppedRaftState, RaftError, RaftStorage, Result, ZonePersistence};
 use redb::{Database, ReadOnlyTable, ReadableDatabase};
@@ -9,19 +9,32 @@ use std::{
     path::Path,
 };
 
-pub struct VerifiedMountReplica {
+pub struct ReplicaImage {
     zone: String,
     backup: crate::raft::mount_backup::MountBackup,
     log: StoppedRaftState,
     state: Database,
 }
 
-impl VerifiedMountReplica {
+impl ReplicaImage {
     /// Check the custodian's log and state digests before reading either image.
     pub fn read(
         source: &ZonePersistence,
         raft_sha256: [u8; 32],
         state_sha256: [u8; 32],
+    ) -> Result<Self> {
+        Self::capture(
+            source,
+            Some(crate::raft::mount_backup::MountBackup {
+                raft_sha256,
+                state_sha256,
+            }),
+        )
+    }
+
+    pub(in crate::raft::state_machine) fn capture(
+        source: &ZonePersistence,
+        expected: Option<crate::raft::mount_backup::MountBackup>,
     ) -> Result<Self> {
         let path = source.zone_path();
         let zone = path
@@ -29,11 +42,12 @@ impl VerifiedMountReplica {
             .and_then(|v| v.to_str())
             .ok_or_else(|| RaftError::Config("invalid zone directory name".into()))?;
         source.require_retained_backup()?;
-        let log = verified_copy(
+        let (log, raft_sha256) = verified_copy(
             &RaftStorage::database_path(&source.raft_path()),
-            raft_sha256,
+            expected.map(|pair| pair.raft_sha256),
         )?;
-        let state = verified_copy(&source.sm_path(), state_sha256)?;
+        let (state, state_sha256) =
+            verified_copy(&source.sm_path(), expected.map(|pair| pair.state_sha256))?;
         let open = |file| {
             Database::builder()
                 .set_cache_size(0)
@@ -78,15 +92,15 @@ impl VerifiedMountReplica {
     }
 }
 
-fn verified_copy(path: &Path, expected: [u8; 32]) -> Result<File> {
+fn verified_copy(path: &Path, expected: Option<[u8; 32]>) -> Result<(File, [u8; 32])> {
     let (copy, digest) = copy_database(path)?;
-    if digest != expected {
+    if expected.is_some_and(|value| digest != value) {
         return Err(RaftError::Storage(format!(
             "{} differs from its backup SHA-256",
             path.display()
         )));
     }
-    Ok(copy)
+    Ok((copy, digest))
 }
 
 pub(in crate::raft::state_machine) fn copy_database(path: &Path) -> Result<(File, [u8; 32])> {
@@ -130,7 +144,7 @@ mod tests {
         let bytes = b"backup content for the interrupted verification";
         let digest = Sha256::digest(bytes).into();
         if let Some(source) = std::env::var_os(CHILD) {
-            let _open = verified_copy(Path::new(&source), digest).unwrap();
+            let _open = verified_copy(Path::new(&source), Some(digest)).unwrap();
             println!("verified copy open");
             std::io::stdout().flush().unwrap();
             let _ = std::io::stdin().read_exact(&mut [0]);

@@ -162,7 +162,7 @@ pub(super) fn select(
     Ok(CommandResult::Value(value))
 }
 
-pub(super) fn has_attachment(
+pub(in crate::raft::state_machine) fn has_attachment(
     rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
 ) -> Result<bool> {
     for row in rows.range::<&[u8]>(SELECTED..).map_err(failed)? {

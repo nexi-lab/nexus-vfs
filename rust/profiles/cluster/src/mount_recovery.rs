@@ -1,25 +1,23 @@
 //! Recover historical mount grants with the original voter and its persisted membership.
 mod manifest;
 mod target;
-mod working;
+use crate::replica_recovery::{self as working, ready_group, write_report};
 use target::Target;
 pub(super) use target::{enroll, TargetArgs};
 pub(super) mod staging;
 
 use crate::CommonArgs;
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use manifest::{Manifest, Replica};
 use nexus_raft::raft::{
     mount_backup::{MountEnrollment, PreparedMountReplica, VerifiedMountParent},
     mount_parent::{Status, VerifiedMountReplica},
     ZonePersistence,
 };
-use nexus_raft::{ZoneHandle, ZoneManager};
+use nexus_raft::ZoneHandle;
 use serde_json::json;
-use std::{io::Write, path::Path, time::Duration};
+use std::path::Path;
 use uuid::Uuid;
-
-const LEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, clap::Args)]
 pub(super) struct Args {
@@ -38,13 +36,6 @@ pub(super) fn verify_mount_backup(data: &Path, zone: &str, manifest: &Path) -> R
     write_report(
         &json!({"images":{"parent":input.parent,"target":input.target},"observed":observed}),
     )
-}
-
-fn write_report(report: &serde_json::Value) -> Result<()> {
-    let mut out = std::io::stdout().lock();
-    serde_json::to_writer(&mut out, report)?;
-    writeln!(out)?;
-    Ok(())
 }
 
 fn enrolled(working: &Path, image: &Replica, enrollment: MountEnrollment) -> Result<bool> {
@@ -70,7 +61,7 @@ pub(super) fn run(common: CommonArgs, request: Args) -> Result<()> {
         !same_zone || parent_target_id.is_none_or(|id| id == request.target_id),
         "same-zone recovery requires one original target ID"
     );
-    let images = input.replicas().collect::<Vec<_>>();
+    let images: Vec<_> = input.replicas().map(|image| image.zone.as_str()).collect();
     working::check(&common, &request.backup_dir, &images)?;
     let working = common.replicas();
     let source = input.parent.read(&request.backup_dir)?;
@@ -78,9 +69,7 @@ pub(super) fn run(common: CommonArgs, request: Args) -> Result<()> {
     let target_image = if same_zone {
         Target::prepare(working, &input.target, request.target_id, Some(&source))?
     } else {
-        let archive = input
-            .target
-            .is_present(&request.backup_dir)?
+        let archive = working::has_zone(&request.backup_dir, &input.target.zone)?
             .then(|| input.target.read(&request.backup_dir))
             .transpose()?;
         Target::prepare(working, &input.target, request.target_id, archive.as_ref())?
@@ -134,17 +123,6 @@ pub(super) fn run(common: CommonArgs, request: Args) -> Result<()> {
                 .block_on(recover_routes(&input, target, opening, parent))
         },
     )
-}
-
-fn ready_group(zm: &ZoneManager, zone: &str) -> Result<std::sync::Arc<ZoneHandle>> {
-    let group = zm
-        .get_zone(zone)
-        .ok_or_else(|| anyhow!("recovery replica '{zone}' is unavailable"))?;
-    ensure!(
-        zm.registry().wait_for_zone_leader(zone, LEADER_TIMEOUT),
-        "no leader for recovery replica '{zone}'"
-    );
-    Ok(group)
 }
 
 enum ParentOpening {
