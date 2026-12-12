@@ -121,6 +121,11 @@ fn deprovision_preserves_a_zone_with_invalid_reference_evidence() {
 }
 
 #[test]
+fn repairing_the_count_on_an_identified_volume_does_not_prove_it_has_no_mounts() {
+    check_repaired_reference_count(crate::raft::NewZone::Identified);
+}
+
+#[test]
 fn repairing_the_count_on_an_enrolled_target_allows_the_original_retirement() {
     check_repaired_reference_count(crate::raft::NewZone::MountTarget);
 }
@@ -139,7 +144,7 @@ fn check_repaired_reference_count(format: crate::raft::NewZone) {
         })
     };
     let target = match format {
-        NewZone::Plain => backend.zm.create_zone(zone).unwrap(),
+        NewZone::Plain | NewZone::Identified => backend.zm.create_zone_with(zone, format).unwrap(),
         NewZone::MountTarget => {
             backend
                 .zone_create(&ZoneCreateRequest {
@@ -188,7 +193,7 @@ fn check_repaired_reference_count(format: crate::raft::NewZone) {
     let retry = request("short-count");
     let outcome = backend.zone_deprovision(&retry);
     match format {
-        NewZone::Plain => {
+        NewZone::Plain | NewZone::Identified => {
             assert!(
                 matches!(outcome, Err(ZoneRuntimeError::RecoveryRequired(_))),
                 "{outcome:?}"

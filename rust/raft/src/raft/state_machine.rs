@@ -53,6 +53,7 @@ mod snapshot_image;
 #[cfg(feature = "consensus")]
 pub(crate) use snapshot_image::file_snapshot_image;
 mod storage_admission;
+pub(crate) mod volume_identity;
 pub use conditional_metadata::VersionedMetadata;
 pub use record_guard::GuardedRecordMutation;
 #[cfg(all(feature = "grpc", has_protos))]
@@ -395,6 +396,11 @@ impl Command {
     /// Advisory ownership can only be reported from an applied Raft decision.
     #[cfg(feature = "consensus")]
     pub(super) fn validate_ec_submission(&self) -> Result<()> {
+        if volume_identity::writes(self) {
+            return Err(super::RaftError::UnsupportedOperation(
+                "volume identity is assigned at founding",
+            ));
+        }
         if matches!(self, Command::FileVersion(_)) {
             return Err(super::RaftError::UnsupportedOperation(
                 "file operations require strong submission",
@@ -615,7 +621,8 @@ pub trait StateMachine: Send + Sync {
 
     /// Admission shared by EC origin, ingress and state-machine apply.
     fn requires_strong_consistency(&self, command: &Command) -> Result<bool> {
-        Ok(command.zone_journal_write()
+        Ok(volume_identity::writes(command)
+            || command.zone_journal_write()
             || command.requires_conditional_sc()
             || command.requires_replica_sc()
             || super::member_address::is_record_command(command))
@@ -2288,6 +2295,11 @@ impl FullStateMachine {
         txn: &redb::WriteTransaction,
         command: &Command,
     ) -> Result<CommandResult> {
+        if volume_identity::writes(command) && !volume_identity::is_founder_entry(index, command) {
+            return Ok(CommandResult::Error(
+                "volume identity is assigned at founding".into(),
+            ));
+        }
         #[cfg(not(all(feature = "grpc", has_protos)))]
         let _ = index;
         #[cfg(all(feature = "grpc", has_protos))]
@@ -2987,7 +2999,8 @@ impl StateMachine for FullStateMachine {
         if self.ec_requires_mount_parent(command)? {
             return Ok(true);
         }
-        Ok(command.zone_journal_write()
+        Ok(volume_identity::writes(command)
+            || command.zone_journal_write()
             || command.requires_conditional_sc()
             || command.requires_replica_sc()
             || super::member_address::is_record_command(command)

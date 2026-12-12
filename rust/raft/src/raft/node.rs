@@ -1471,6 +1471,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         &self,
         command: &Command,
     ) -> Result<oneshot::Receiver<Result<CommandResult>>> {
+        if super::state_machine::volume_identity::writes(command) {
+            return Err(RaftError::ProposalRejected(
+                "volume identity is assigned at founding".into(),
+            ));
+        }
         if command.unchecked_zone_decision() {
             return Err(RaftError::ProposalRejected(
                 "zone operation update requires a checked journal decision".into(),
@@ -2672,12 +2677,18 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         }
         if msg.get_msg_type() == raft::eraftpb::MessageType::MsgPropose {
             for entry in &msg.entries {
-                if entry.get_entry_type() == raft::eraftpb::EntryType::EntryNormal
-                    && !entry.data.is_empty()
-                    && Command::from_log_data(&entry.data)?
-                        .1
-                        .unchecked_zone_decision()
+                if entry.get_entry_type() != raft::eraftpb::EntryType::EntryNormal
+                    || entry.data.is_empty()
                 {
+                    continue;
+                }
+                let (_, command) = Command::from_log_data(&entry.data)?;
+                if super::state_machine::volume_identity::writes(&command) {
+                    return Err(RaftError::ProposalRejected(
+                        "volume identity is assigned at founding".into(),
+                    ));
+                }
+                if command.unchecked_zone_decision() {
                     return Err(RaftError::ProposalRejected(
                         "zone operation update requires a checked journal decision".into(),
                     ));

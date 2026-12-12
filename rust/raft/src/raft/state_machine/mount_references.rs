@@ -292,6 +292,9 @@ impl FullStateMachine {
 
     pub(super) fn validate_mount_storage(&self, required: bool, members: u16) -> Result<()> {
         let life = self.mount_lifecycle()?;
+        if self.founding_volume()?.is_some() && life.is_some() {
+            return Err(failed("two volume identities in one state machine"));
+        }
         let backup = self.control_state.get(&key(ORIGINAL_BACKUP))?;
         validate_original(backup.as_deref(), life.as_ref(), members)?;
         if life.is_some() != required {
@@ -312,6 +315,7 @@ impl FullStateMachine {
             .get(&lifecycle_key)
             .map(|row| bincode::deserialize::<Lifecycle>(row))
             .transpose()?;
+        self.validate_volume_snapshot(image, incoming.as_ref().map(|life| life.target))?;
         let backup_key = String::from_utf8(key(ORIGINAL_BACKUP)).map_err(failed)?;
         let backup = image.control_state.get(&backup_key).copied();
         validate_original(backup, incoming.as_ref(), members)?;
@@ -338,7 +342,7 @@ impl FullStateMachine {
 
     pub(super) fn snapshot_predates_protected_history(&self, index: u64) -> Result<bool> {
         Ok(index < self.last_applied_index()
-            && (self.mount_lifecycle()?.is_some()
+            && (self.volume_identity()?.is_some()
                 || self.mount_parent_identity()?.is_some()
                 || self.has_selected_member_readers()?))
     }
@@ -372,6 +376,11 @@ impl FullStateMachine {
         let decision = match (life, op) {
             (None, Operation::EnrollOriginal { target, .. }) if *target == [0; 16] => {
                 Decision::OriginMismatch
+            }
+            (None, Operation::Found { target } | Operation::EnrollOriginal { target, .. })
+                if !super::volume_identity::consume(&mut rows, *target)? =>
+            {
+                Decision::WrongTarget
             }
             (None, Operation::Found { target } | Operation::EnrollOriginal { target, .. }) => {
                 if let Operation::EnrollOriginal { backup, .. } = op {

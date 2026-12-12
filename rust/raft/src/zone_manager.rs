@@ -550,7 +550,7 @@ impl PreparedZoneManager {
         {
             crate::raft::NewZone::MountTarget
         } else {
-            crate::raft::NewZone::Plain
+            crate::raft::NewZone::Identified
         };
         let bind_addr = bind_socket.to_string();
         // This runtime hosts BOTH the tonic gRPC server (accept loop +

@@ -102,7 +102,7 @@ pub struct OriginalMountBackup {
 pub struct OriginalMountTarget {
     #[serde(flatten)]
     position: inspection::Position,
-    physical_target: Option<String>,
+    pub physical_target: Option<Uuid>,
     reference_count: i64,
 }
 
@@ -144,9 +144,18 @@ impl VerifiedMountReplica {
             if physical.is_some_and(|(_, open)| !open) {
                 return Err(RaftError::InvalidState("the target was retired".into()));
             }
+            let founding = crate::raft::state_machine::volume_identity::founding_id_in(rows)?;
+            if founding.is_some() && physical.is_some() {
+                return Err(RaftError::InvalidState(
+                    "two volume identities in the target backup".into(),
+                ));
+            }
             Ok(OriginalMountTarget {
                 position,
-                physical_target: physical.map(|(target, _)| id(target)),
+                physical_target: physical
+                    .map(|(target, _)| target)
+                    .or(founding)
+                    .map(Uuid::from_bytes),
                 reference_count: mount_references::link_count_in(view.transaction(), rows)?,
             })
         })

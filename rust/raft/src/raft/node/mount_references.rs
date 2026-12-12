@@ -180,7 +180,20 @@ impl ZoneConsensus<crate::raft::FullStateMachine> {
         backup: [u8; 32],
     ) -> Result<Receipt> {
         let op = Operation::EnrollOriginal { target, backup };
-        if let Some(receipt) = self.read_mount_reference_receipt(op).await? {
+        let prior = self
+            .confirmed_read(|sm| {
+                if sm
+                    .volume_identity()?
+                    .is_some_and(|physical| physical != target)
+                {
+                    return Err(RaftError::InvalidState(
+                        "original target identity differs from the requested enrollment".into(),
+                    ));
+                }
+                sm.mount_reference_receipt(op)
+            })
+            .await?;
+        if let Some(receipt) = prior {
             return Ok(receipt);
         }
         self.lead_original_recovery().await?;

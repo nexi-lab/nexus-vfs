@@ -244,3 +244,96 @@ async fn a_new_mount_preserves_an_existing_flat_alias_to_the_same_file() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn an_alias_published_during_rollback_remains_readable_after_upgrade() {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let address = format!("127.0.0.1:{port}");
+    let env = env(data.to_str().unwrap(), identity.to_str().unwrap(), &address);
+    let args = ["--bind-addr", address.as_str(), "--no-tls"];
+    let contents = b"file written through the released mount";
+    let path = "/published/ledger";
+    let mut original = None;
+    let mut founding = None;
+    for (stage, bin) in [common::bin(), released.as_str(), common::bin()]
+        .into_iter()
+        .enumerate()
+    {
+        let mut daemon = Daemon::spawn_binary(bin, &args, &env);
+        daemon
+            .wait_for_log("ZoneRuntimeService live", BUDGET)
+            .await
+            .unwrap();
+        let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
+        let create = operator
+            .zone_create("library", "create-library", "")
+            .await
+            .unwrap();
+        assert_eq!(create.outcome, "CREATED");
+        assert_eq!(create.replayed, stage != 0);
+        if stage == 0 {
+            let mut group =
+                RaftApiClient::connect(&format!("http://{address}"), ClientConfig::default())
+                    .await
+                    .unwrap()
+                    .with_zone_id("library".into());
+            tokio::time::timeout(BUDGET, async {
+                while !group.get_cluster_info().await.unwrap().is_leader {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(group.get_mount_target().await.unwrap().is_none());
+            drop((group, operator, daemon));
+            founding = Some(stopped_library_id(&data));
+            continue;
+        }
+        let mut grant = operator
+            .zone_mount("root", "/published", "library", "published-on-rollback", "")
+            .await
+            .unwrap();
+        assert_eq!(grant.outcome, "MOUNTED");
+        assert_eq!(grant.replayed, stage == 2);
+        grant.replayed = false;
+        let mut files = common::Vfs::dial_ready(port, BUDGET).await;
+        if let Some(previous) = &original {
+            assert_eq!(&grant, previous);
+        } else {
+            files.write_file(path, contents, "").await.unwrap();
+            original = Some(grant);
+        }
+        assert_eq!(files.stat(path, "").await.unwrap().zone_id, "library");
+        assert_eq!(files.read_file(path, "").await.unwrap(), contents);
+        drop((files, operator, daemon));
+        assert_eq!(Some(stopped_library_id(&data)), founding);
+    }
+}
+
+fn stopped_library_id(data: &std::path::Path) -> uuid::Uuid {
+    use nexus_raft::raft::{mount_parent::VerifiedMountReplica, RaftStorage, ZonePersistence};
+    use ring::digest::{digest, SHA256};
+    let disk = ZonePersistence::open(data, "library").unwrap();
+    let hash = |path| {
+        digest(&SHA256, &std::fs::read(path).unwrap())
+            .as_ref()
+            .try_into()
+            .unwrap()
+    };
+    let saved = VerifiedMountReplica::read(
+        &disk,
+        hash(RaftStorage::database_path(&disk.raft_path())),
+        hash(disk.sm_path()),
+    )
+    .unwrap();
+    saved
+        .original_mount_target()
+        .unwrap()
+        .physical_target
+        .expect("the stopped original retains its founding UUID")
+}
