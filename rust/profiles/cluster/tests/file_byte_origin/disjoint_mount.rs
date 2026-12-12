@@ -696,6 +696,7 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
     let generation = published_mount::generation(&parent, parent_id, "catalog", "/books").await;
     let request = MountedPathRequest {
         expected_owner_zone: "library".into(),
+        stat_if_owner_zone: String::new(),
         visited: Vec::new(),
         parent_zone: "catalog".into(),
         parent_id: parent_id.into_bytes().into(),
@@ -777,15 +778,24 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
 
             // The owner lookup and the observation are separate RPCs. Replace the
             // grant between them, keeping the spelling, volume, owner and bytes.
-            assert_eq!(
-                relay
-                    .resolve_mounted_file_owner(request.clone())
+            for hint in ["", "catalog", "library"] {
+                let mut lookup = request.clone();
+                lookup.stat_if_owner_zone = hint.into();
+                let owner = relay
+                    .resolve_mounted_file_owner(lookup)
                     .await
                     .unwrap()
-                    .into_inner()
-                    .zone,
-                "library"
-            );
+                    .into_inner();
+                assert_eq!(owner.zone, "library");
+                if hint == owner.zone {
+                    let stat = owner.stat.unwrap();
+                    assert!(stat.found && !stat.is_error);
+                    assert_eq!(stat.path, path);
+                    assert_eq!(stat.size as usize, data.len());
+                } else {
+                    assert!(owner.stat.is_none());
+                }
+            }
             operator
                 .zone_unmount(
                     kernel::kernel::vfs_proto::zone_unmount_request::Parent::ParentNamespace(
@@ -810,6 +820,9 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
             let current =
                 published_mount::generation(&parent, parent_id, "catalog", "/books").await;
             assert_ne!(current, generation);
+            let mut lookup = request.clone();
+            lookup.stat_if_owner_zone = "library".into();
+            assert!(relay.resolve_mounted_file_owner(lookup).await.is_err());
             assert!(relay.stat_mounted_file(request.clone()).await.is_err());
             assert!(relay
                 .read_mounted_file(kernel::kernel::vfs_proto::MountedFileReadRequest {

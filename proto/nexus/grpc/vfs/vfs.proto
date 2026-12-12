@@ -474,6 +474,8 @@ message MountedPathRequest {
   bytes agent_certificate_der = 9;
   string expected_owner_zone = 10;
   repeated PublishedMountSlot visited = 11;
+  // ResolveMountedFileOwner may return attributes for this preauthorized owner.
+  string stat_if_owner_zone = 12;
 }
 
 message PublishedMountSlot {
@@ -483,6 +485,7 @@ message PublishedMountSlot {
 
 message MountedFileOwner {
   string zone = 1;
+  optional StatResponse stat = 2;
 }
 
 message MountedFileReadRequest {
