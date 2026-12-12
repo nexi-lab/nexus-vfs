@@ -2,6 +2,8 @@
 #[path = "file_byte_origin/backup.rs"]
 mod backup;
 mod common;
+#[path = "file_byte_origin/first_mount.rs"]
+mod first_mount;
 #[path = "common/raft_member.rs"]
 mod raft_member;
 #[path = "common/voting.rs"]
