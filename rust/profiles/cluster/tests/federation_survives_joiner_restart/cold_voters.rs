@@ -145,12 +145,18 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
     let last_leader = api.get_cluster_info().await.unwrap().leader_id;
     assert!([second.id, third.id].contains(&last_leader));
     drop((_minority, _majority));
-    let mut voters = Vec::new();
-    for member in [founder, second, third]
+    // Open both listeners before awaiting service readiness. A returning
+    // voter may already be receiving election traffic from the other two nodes.
+    let mut voters: Vec<_> = [founder, second, third]
         .into_iter()
         .filter(|m| m.id != last_leader)
-    {
-        voters.push(member.start(binary, "personal", BUDGET).await);
+        .map(|m| m.spawn(binary, ("NEXUS_CLUSTER_INIT", "personal")))
+        .collect();
+    for voter in &mut voters {
+        voter
+            .wait_for_log("VFS data plane ready", BUDGET)
+            .await
+            .unwrap();
     }
 
     // The original learner remains online. Each write below is a distinct
@@ -170,6 +176,6 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
     let row =
         landed.expect("a warm learner must find the restored majority without its old leader");
     let elected = api.get_cluster_info().await.unwrap().leader_id;
-    assert_ne!(elected, last_leader);
+    assert!(elected != 0 && elected != last_leader);
     assert_eq!(read_directory(&mut api, &row.path, false).await, Some(row));
 }
