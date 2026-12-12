@@ -70,23 +70,8 @@ pub(super) async fn advance_journaled_mount(
     let id = request.operation_id.as_str();
     let result = handle
         .advance_journaled_mount(id, binding, Some(&view), |zone, transfer| async move {
-            // A locally elected target can confirm its receipt directly.
-            if let Some(local) = registry
-                .try_get_node(&zone)
-                .map_err(|e| RaftError::Transport(e.to_string()))?
-            {
-                if local.is_leader() {
-                    return local
-                        .resolve_public_mount(&binding.zone, &zone, transfer)
-                        .await;
-                }
-            } else {
-                return registry
-                    .resolve_remote_mount(id, &binding.zone, &zone, transfer)
-                    .await;
-            }
-            group
-                .resolve_mount_on_peer(peer, &binding.zone, &zone, transfer)
+            registry
+                .resolve_journaled_transfer(id, &binding.zone, &zone, transfer)
                 .await
         })
         .await

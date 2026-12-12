@@ -77,7 +77,7 @@ impl ZoneRaftRegistry {
     }
 
     /// A journal-bound parent resolves the queued head with the exact target leader.
-    pub(crate) async fn resolve_remote_mount(
+    pub(crate) async fn resolve_journaled_transfer(
         &self,
         id: &str,
         parent_zone: &str,
@@ -90,6 +90,21 @@ impl ZoneRaftRegistry {
                 "expected a queued mount transfer".into(),
             ));
         };
+        // A node may host another volume under this name. Only the selected
+        // physical group can issue a decision for this parent queue.
+        if let Some(local) = self
+            .try_get_node(zone)
+            .map_err(|e| RaftError::Transport(e.to_string()))?
+        {
+            let observed = local
+                .with_state_machine(|sm| sm.mount_reference_target())
+                .await?;
+            if observed == Some(target) {
+                return local
+                    .resolve_public_mount(parent_zone, zone, operation)
+                    .await;
+            }
+        }
         let route = MountAuthority::Target
             .locate(self, zone, Uuid::from_bytes(target), self.node_id(), true)
             .await
