@@ -17,6 +17,72 @@ use nexus_raft::transport::{
 use std::{num::NonZeroU64, time::Duration};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_member_reads_a_published_file_without_hosting_its_volume() {
+    let budget = Duration::from_secs(60);
+    let tmp = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [publisher, reader] = [51, 52].map(|id| Member::new(tmp.path(), id, &ca, &key));
+    let bin = common::bin();
+    let _publisher = publisher.start(bin, "sharedzone", budget).await;
+    let mut operator = publisher.operator(budget).await;
+    operator
+        .zone_create("library", "new-library", "")
+        .await
+        .unwrap();
+    crate::elected_zone(&publisher.data, publisher.port(), "library").await;
+    let slot = "/agents/books";
+    let op = "publish-books";
+    let mount = operator
+        .zone_mount("sharedzone", slot, "library", op, "")
+        .await
+        .unwrap();
+    assert_eq!(mount.outcome, "MOUNTED");
+    let path = "/agents/books/ledger";
+    let body = b"original library on the publisher";
+    let mut source = publisher.files(budget).await;
+    source.write_file(path, body, "").await.unwrap();
+    assert_eq!(source.stat(path, "").await.unwrap().zone_id, "library");
+    assert_eq!(source.read_file(path, "").await.unwrap(), body);
+
+    std::fs::remove_file(reader.data.join("tls/ca-key.pem")).unwrap();
+    common::declare_voter(&reader.identity, "sharedzone");
+    let _reader = reader.discover(bin, &publisher, budget).await;
+    let mut local = reader.operator(budget).await;
+    assert_eq!(
+        local.zone_status("library", "").await.unwrap().presence,
+        Presence::LocalNotFound as i32
+    );
+    let record = local.get_zone_operation(op, "").await.unwrap();
+    assert_eq!(record.status, "COMPLETED");
+    assert_eq!(record.receipt.unwrap().mount, mount.mount);
+    let config = ClientConfig {
+        tls: SharedTlsConfig::new(Some(reader.tls.clone())),
+        ..Default::default()
+    };
+    let mut parent = RaftApiClient::connect(&reader.endpoint(), config)
+        .await
+        .unwrap()
+        .with_zone_id("sharedzone".into());
+    tokio::time::timeout(budget, async {
+        loop {
+            let metadata = parent.get_metadata(slot, "sharedzone", false).await.unwrap();
+            if matches!(metadata.result.and_then(|r| r.result), Some(raft_query_response::Result::GetMetadataResult(row)) if row.metadata.is_some()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.expect("reader applies the published mount row");
+    let mut files = reader.files(budget).await;
+    let stat = files.stat(path, "").await;
+    let bytes = files.read_file(path, "").await;
+    eprintln!(
+        "Published slot applied on a parent member without library. Stat {stat:?}. Read {bytes:?}."
+    );
+    assert_eq!(stat.unwrap().zone_id, "library");
+    assert_eq!(bytes.unwrap(), body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unrelated_ingress_mounts_two_original_disjoint_groups() {
     let budget = Duration::from_secs(60);
     let tmp = tempfile::tempdir().unwrap();
