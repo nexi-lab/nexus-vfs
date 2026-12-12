@@ -114,3 +114,58 @@ async fn a_quorum_read_can_precede_an_unanswered_zone_completion_in_the_leaders_
         );
     }
 }
+
+#[tokio::test]
+async fn the_next_leaders_applied_state_decides_an_unanswered_zone_write() {
+    for successor_received in [false, true] {
+        let mut cluster = Cluster::new();
+        cluster.elect(0).await;
+        let original = cluster.handles[0].clone();
+        let successor = cluster.handles[1].clone();
+        let pending = row("PENDING", 1);
+        let terminal = row("COMPLETED", 2);
+        let claim = original
+            .submit_to_channel(&put(pending.clone(), true))
+            .unwrap();
+        for _ in 0..8 {
+            cluster.round(|_| true).await;
+        }
+        assert!(matches!(claim.await, Ok(Ok(CommandResult::Success))));
+        let term = original.term();
+        let applied = original.applied_index();
+        let abandoned = original
+            .submit_to_channel(&put(terminal.clone(), false))
+            .unwrap();
+        for _ in 0..3 {
+            cluster
+                .round(|m| successor_received && m.to == successor.id())
+                .await;
+        }
+        let tail = original.last_index();
+        assert_eq!(tail, applied + 1);
+        assert_eq!(original.commit_index(), applied);
+        assert_eq!(successor.last_index() == tail, successor_received);
+        drop(abandoned);
+
+        cluster.elect(1).await;
+        assert!(successor.term() > term);
+        // Both successors apply through the old index. Only the one which
+        // inherited the completion can return that receipt to a retry.
+        assert!(successor.applied_index() >= tail);
+        let expected = if successor_received {
+            &terminal
+        } else {
+            &pending
+        };
+        for member in &cluster.handles {
+            assert_eq!(
+                member
+                    .with_state_machine(|s| s.get_control_state(NS, ID))
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(expected)
+            );
+        }
+    }
+}
