@@ -163,6 +163,11 @@ impl Kernel {
             },
             &mount,
             entry,
+            |_| {
+                Err(KernelError::WouldBlock(
+                    "the recorded byte host must confirm the selected physical volume".into(),
+                ))
+            },
         )?;
         let read = finish_read_range(read, range)?;
         if read.data.as_ref().is_some_and(|b| b.len() > budget) {

@@ -532,7 +532,10 @@ impl Kernel {
                 "batch read does not support pipes/streams: {path}"
             )));
         }
-        let read = self.read_file_contents(path, ctx, cursor, mount, entry)?;
+        let read = self.read_file_contents(path, ctx, cursor, mount, entry, |row| {
+            let address = super::StreamAddress::from_route(path, &ctx.zone_id, Some(route));
+            self.try_remote_fetch(path, &address, row)
+        })?;
         finish_read_range(read, cursor.range).map(T::from)
     }
 
@@ -543,6 +546,7 @@ impl Kernel {
         cursor: ReadCursor,
         mount: &ReadMount,
         entry: Option<FileMetadata>,
+        read_origin: impl FnOnce(&FileMetadata) -> Result<SysReadResult, KernelError>,
     ) -> Result<SysReadResult, KernelError> {
         let timeout_ms = cursor.timeout_ms;
         let offset = cursor.range.offset;
@@ -649,8 +653,7 @@ impl Kernel {
         }
 
         if mount.view.is_none() && self.needs_recorded_byte_host(route, &entry) {
-            let address = super::StreamAddress::from_route(path, &ctx.zone_id, Some(route));
-            return self.try_remote_fetch(path, &address, &entry);
+            return read_origin(&entry);
         }
 
         // A metadata-only discovery has no locally addressable object.
@@ -736,11 +739,7 @@ impl Kernel {
                 entry_type: DT_REG,
                 stream_next_offset: None,
             }),
-            // Project the authorized route into the peer's zone namespace.
-            None => {
-                let address = super::StreamAddress::from_route(path, &ctx.zone_id, Some(route));
-                self.try_remote_fetch(path, &address, &entry)
-            }
+            None => read_origin(&entry),
         }
     }
 
