@@ -3,7 +3,7 @@ mod common;
 #[path = "common/raft_member.rs"]
 mod raft_member;
 
-use nexus_raft::transport::{generate_zone_ca, ClientConfig, RaftApiClient};
+use nexus_raft::transport::{generate_zone_ca, ClientConfig, RaftApiClient, TransportError};
 use nexus_raft::zone_op_journal::{BeginOutcome, JournalError, ZoneOpJournal};
 use raft_member::Member;
 use std::time::Duration;
@@ -86,15 +86,25 @@ fn the_original_learner_must_upgrade_before_journal_transitions_can_commit() {
     upgraded.shutdown();
     drop(upgraded);
     rt.block_on(async {
-        let mut old = rolling.spawn(&previous, ("NEXUS_CLUSTER_INIT", "personal"));
-        let logs = old
-            .wait_exit(budget)
+        // The released daemon can still serve independent volumes on this Node.
+        let mut old = rolling.start(&previous, "personal", budget).await;
+        let mut ordinary = RaftApiClient::connect(&rolling.endpoint(), client.clone())
             .await
-            .expect("the released reader must refuse the upgraded disk");
-        assert!(
-            logs.contains("unsupported Raft log-boundary format"),
-            "{logs}"
+            .unwrap()
+            .with_zone_id("personal".into());
+        assert_eq!(
+            ordinary.get_cluster_info().await.unwrap().node_id,
+            rolling.id
         );
+        let mut sealed = ordinary.with_zone_id(ZONE.into());
+        let error = sealed.get_cluster_info().await.unwrap_err();
+        assert!(
+            matches!(error, TransportError::Status(ref s) if s.code() == tonic::Code::Unavailable),
+            "{error}"
+        );
+        old.wait_for_log("unsupported Raft log-boundary format", budget)
+            .await
+            .unwrap();
     });
     let recovered = rolling.open_manager();
     let peer = recovered.get_zone(ZONE).unwrap();
