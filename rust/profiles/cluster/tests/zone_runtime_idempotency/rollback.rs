@@ -15,6 +15,51 @@ async fn committed_metadata(group: &mut RaftApiClient, zone: &str, path: &str) -
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn released_root_replays_a_fresh_receipt_without_creating_another_zone() {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let address = format!("127.0.0.1:{port}");
+    let env = env(data.to_str().unwrap(), identity.to_str().unwrap(), &address);
+    let args = ["--bind-addr", address.as_str(), "--no-tls"];
+    let mut saved = None;
+    for (stage, binary) in [released.as_str(), common::bin(), released.as_str()]
+        .into_iter()
+        .enumerate()
+    {
+        let mut daemon = Daemon::spawn_binary(binary, &args, &env);
+        daemon
+            .wait_for_log("ZoneRuntimeService live", BUDGET)
+            .await
+            .unwrap();
+        let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
+        if stage == 0 {
+            let created = operator
+                .zone_create("existing-zone", "original-create", "")
+                .await
+                .unwrap();
+            assert_eq!(created.outcome, "CREATED");
+            continue;
+        }
+        let mut receipt = operator
+            .zone_create("existing-zone", "fresh-on-upgrade", "")
+            .await
+            .unwrap();
+        assert_eq!(receipt.outcome, "ALREADY_PRESENT");
+        assert_eq!(receipt.replayed, stage == 2);
+        receipt.replayed = false;
+        if let Some(original) = &saved {
+            assert_eq!(&receipt, original);
+        } else {
+            saved = Some(receipt);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
 async fn unmounted_flat_zones_serve_acknowledged_writes_after_rollback() {
     let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
     let tmp = tempfile::tempdir().unwrap();

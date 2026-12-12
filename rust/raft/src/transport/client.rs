@@ -792,6 +792,7 @@ impl RaftApiClient {
             zone_id: self.zone_id.clone(),
             raw_command: Vec::new(),
             forwarded: false,
+            zone_operation: None,
         });
 
         let response = self.inner_mut()?.propose(request).await?;
