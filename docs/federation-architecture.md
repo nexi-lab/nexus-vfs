@@ -190,8 +190,9 @@ To qualify independent machines, use a disposable group with three full-storage 
 1. Query `GetClusterInfo` on each member for both the file zone and `__control__`. Wait for all three to report the same three voter IDs in each group.
 2. Write a file through its ordinary mounted path. Keep the acknowledged content ID and size, and compute a hash of the submitted bytes. Stop the test daemon that accepted the write.
 3. Read the file through each surviving daemon and compare the bytes and version. Overwrite it, retain the new acknowledgement, then stop both surviving daemons. Reopen those two members on their original disks with each other's addresses available for discovery. With the original writer still offline, read the new version on both.
+4. Stop one more voter. Submit one overwrite to the remaining member with a bounded deadline. It must not acknowledge success while alone. If the request times out, restore a second voter and read the bytes and content ID through both members before retrying. A proposal accepted before the timeout can still commit when a majority returns.
 
-A three-voter group needs two voters to commit a new version. A cloud-only installation can start as a separate single-voter group. Test recovery of an existing group's original data separately from provisioning a fresh file zone.
+For a cloud-only installation, initialize a fresh one-voter file zone, write a file, restart on the same disk, and verify the acknowledged bytes, content ID and generation. Repeat with an overwrite. Test recovery of an existing group's original data separately from provisioning a fresh file zone.
 
 Use the installed daemon executable and the local Node credentials to inspect a running data zone. Supply the same node home and bind address used by the service. The command follows one leader hint and requires a quorum read.
 

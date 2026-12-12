@@ -3,7 +3,7 @@
 //! before the same executable serves its zone and admits the other members.
 //! Set `NEXUS_BENCH_CLUSTER_BINARY` to exercise a separately built daemon.
 use super::{await_endpoints, common, BUDGET, ZONE};
-use kernel::kernel::vfs_proto::{ReadRequest, WriteRequest, WriteResponse};
+use kernel::kernel::vfs_proto::{ReadRequest, ReadResponse, WriteRequest, WriteResponse};
 use nexus_raft::transport::{generate_zone_ca, ClientConfig, RaftApiClient};
 
 #[path = "../common/raft_member.rs"]
@@ -69,16 +69,19 @@ async fn write(client: &mut common::Vfs, bytes: &[u8]) -> WriteResponse {
     ack
 }
 
-async fn verify(client: &mut common::Vfs, ack: &WriteResponse, bytes: &[u8]) {
-    let read = client
+async fn read(client: &mut common::Vfs) -> Result<ReadResponse, tonic::Status> {
+    client
         .rpc()
         .read(ReadRequest {
             path: FILE.into(),
             ..Default::default()
         })
         .await
-        .unwrap()
-        .into_inner();
+        .map(tonic::Response::into_inner)
+}
+
+async fn verify(client: &mut common::Vfs, ack: &WriteResponse, bytes: &[u8]) {
+    let read = read(client).await.unwrap();
     assert!(
         !read.is_error,
         "{}",
@@ -266,4 +269,53 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     assert_eq!(leader.get_cluster_info().await.unwrap().node_id, elected.id);
     let unavailable = elected.confirm_publication(&binary, ZONE, published);
     assert!(!unavailable.status.success() && unavailable.stdout.is_empty());
+
+    let candidate = b"submitted while only one voter is online";
+    let mut survivor = elected.connect_agent(&agent, BUDGET).await;
+    let mut request = tonic::Request::new(WriteRequest {
+        path: FILE.into(),
+        content: candidate.to_vec(),
+        ..Default::default()
+    });
+    request.set_timeout(std::time::Duration::from_secs(5));
+    match survivor.rpc().write(request).await {
+        Ok(reply) => assert!(reply.into_inner().is_error, "minority acknowledged a write"),
+        Err(error) => assert!(
+            matches!(
+                error.code(),
+                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+            ),
+            "{error}"
+        ),
+    }
+
+    // A timed-out proposal can still commit when the other voter returns.
+    // Read its outcome through both members without issuing a second write.
+    let _returned = follower.discover(&binary, elected, BUDGET).await;
+    assert_eq!(check_majority().await.members, original.members);
+    let mut returned = follower.connect_agent(&agent, BUDGET).await;
+    let observed = tokio::time::timeout(BUDGET, async {
+        loop {
+            if let (Ok(a), Ok(b)) = tokio::join!(read(&mut survivor), read(&mut returned)) {
+                if !a.is_error && !b.is_error && a.gen == b.gen && a.content_id == b.content_id {
+                    assert_eq!(a.content, b.content);
+                    break a;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the recovered majority must agree on the file version");
+    if observed.content == next {
+        assert_eq!(
+            (observed.gen, observed.content_id),
+            (next_ack.gen, next_ack.content_id)
+        );
+    } else {
+        assert_eq!(observed.content, candidate);
+        assert_eq!(observed.gen, next_ack.gen + 1);
+        assert!(!observed.content_id.is_empty());
+        assert_ne!(observed.content_id, next_ack.content_id);
+    }
 }
