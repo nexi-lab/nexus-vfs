@@ -176,7 +176,16 @@ fn two_legacy_sources(colliding_handles: bool) {
             })
             .collect();
         mounted.set_read_batch_max_aggregate_bytes(5);
-        assert!(mounted.sys_read(&reads, &ctx).iter().all(Result::is_err));
+        let limited = mounted.sys_read(&reads, &ctx);
+        assert_eq!(limited.len(), 2);
+        assert_eq!(
+            limited[0].as_ref().unwrap().data.as_deref(),
+            Some(&pages[0].bytes[10..13])
+        );
+        assert!(
+            matches!(&limited[1], Err(kernel::kernel::KernelError::IOError(message))
+            if message.contains("declared aggregate"))
+        );
         mounted.set_read_batch_max_aggregate_bytes(6);
         for (row, original) in mounted.sys_read(&reads, &ctx).into_iter().zip(&pages) {
             assert_eq!(
