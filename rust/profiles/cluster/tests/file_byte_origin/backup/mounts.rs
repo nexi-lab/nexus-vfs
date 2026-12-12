@@ -4,10 +4,10 @@ mod deficit;
 mod first;
 #[path = "mounts/majority.rs"]
 mod majority;
-#[path = "mounts/separate.rs"]
-mod separate;
 #[path = "mounts/recorded_writer.rs"]
 mod recorded_writer;
+#[path = "mounts/separate.rs"]
+mod separate;
 use super::{common, inspect, json_output, open_node, sha256};
 use nexus_raft::raft::{
     mount_backup::{MountBackup, MountEnrollment, VerifiedMountParent},
