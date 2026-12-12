@@ -1,5 +1,7 @@
 #[path = "mounts/deficit.rs"]
 mod deficit;
+#[path = "mounts/separate.rs"]
+mod separate;
 use super::{common, inspect, json_output, open_node, sha256};
 use nexus_raft::raft::{
     mount_backup::{MountBackup, MountEnrollment, VerifiedMountParent},

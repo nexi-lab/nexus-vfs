@@ -1,5 +1,6 @@
 //! Custodian-supplied digests identify both sides of an original mount.
 use super::*;
+use nexus_raft::raft::mount_backup::MountBackup;
 use nexus_raft::raft::mount_parent::{read_original_mount_backup, OriginalMountBackup};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fs::File, io::BufReader};
@@ -19,6 +20,14 @@ impl Replica {
         MountBackup {
             raft_sha256: self.raft_sha256,
             state_sha256: self.state_sha256,
+        }
+    }
+
+    pub fn is_present(&self, root: &Path) -> std::io::Result<bool> {
+        match std::fs::symlink_metadata(root.join(&self.zone)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
         }
     }
 

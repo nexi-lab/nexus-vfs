@@ -97,11 +97,11 @@ fn published_mounts(
 #[derive(Serialize)]
 pub struct OriginalMountBackup {
     parent: PublishedMounts,
-    target: OriginalTarget,
+    target: OriginalMountTarget,
 }
 
 #[derive(Serialize)]
-struct OriginalTarget {
+pub struct OriginalMountTarget {
     #[serde(flatten)]
     position: inspection::Position,
     physical_target: Option<String>,
@@ -127,44 +127,59 @@ pub fn read_original_mount_backup(
     target: &VerifiedMountReplica,
     paths: &std::collections::BTreeSet<String>,
 ) -> Result<OriginalMountBackup> {
-    let target = target.inspect(|position, view, rows| {
-        position.require_local_commit()?;
-        if position.local_commit_index == 0 {
+    let target = target.original_mount_target()?;
+    let parent = parent.original_mounts_to(&target.position.zone, paths)?;
+    Ok(OriginalMountBackup { parent, target })
+}
+
+impl VerifiedMountReplica {
+    /// Inspect the target at the committed position of this original image.
+    pub fn original_mount_target(&self) -> Result<OriginalMountTarget> {
+        self.inspect(|position, view, rows| {
+            position.require_local_commit()?;
+            if position.local_commit_index == 0 {
+                return Err(RaftError::InvalidState(
+                    "target has no committed history".into(),
+                ));
+            }
+            let physical = mount_references::target_state_in(rows)?;
+            if physical.is_some_and(|(_, open)| !open) {
+                return Err(RaftError::InvalidState("the target was retired".into()));
+            }
+            Ok(OriginalMountTarget {
+                position,
+                physical_target: physical.map(|(target, _)| id(target)),
+                reference_count: mount_references::link_count_in(view.transaction(), rows)?,
+            })
+        })
+    }
+
+    /// Verify each selected original route in this parent at its committed position.
+    pub fn original_mounts_to(
+        &self,
+        target_zone: &str,
+        paths: &std::collections::BTreeSet<String>,
+    ) -> Result<PublishedMounts> {
+        let mut parent = self.inspect(published_mounts)?;
+        parent
+            .published_mounts
+            .retain(|mount| paths.contains(&mount.path));
+        if paths.is_empty() || paths.len() != parent.published_mounts.len() {
             return Err(RaftError::InvalidState(
-                "target has no committed history".into(),
+                "original mount missing from the parent backup".into(),
             ));
         }
-        let physical = mount_references::target_state_in(rows)?;
-        if physical.is_some_and(|(_, open)| !open) {
-            return Err(RaftError::InvalidState("the target was retired".into()));
+        for mount in &parent.published_mounts {
+            if mount.driver_declaration || mount.grant.is_some() || mount.target_zone != target_zone
+            {
+                return Err(RaftError::InvalidState(format!(
+                    "mount '{}' is not an unenrolled route to '{}'",
+                    mount.path, target_zone
+                )));
+            }
         }
-        Ok(OriginalTarget {
-            position,
-            physical_target: physical.map(|(target, _)| id(target)),
-            reference_count: mount_references::link_count_in(view.transaction(), rows)?,
-        })
-    })?;
-    let mut parent = parent.inspect(published_mounts)?;
-    parent
-        .published_mounts
-        .retain(|mount| paths.contains(&mount.path));
-    if paths.is_empty() || paths.len() != parent.published_mounts.len() {
-        return Err(RaftError::InvalidState(
-            "original mount missing from the parent backup".into(),
-        ));
+        Ok(parent)
     }
-    for mount in &parent.published_mounts {
-        if mount.driver_declaration
-            || mount.grant.is_some()
-            || mount.target_zone != target.position.zone
-        {
-            return Err(RaftError::InvalidState(format!(
-                "mount '{}' is not an unenrolled route to '{}'",
-                mount.path, target.position.zone
-            )));
-        }
-    }
-    Ok(OriginalMountBackup { parent, target })
 }
 
 /// Verify the stopped target recorded enough references for these original routes.
