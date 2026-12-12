@@ -240,7 +240,10 @@ impl ZoneRuntimeBackend {
         // CREATED/ALREADY_PRESENT wording may differ from what a peer would
         // report — the cluster-facts read-back below is the physical truth.
         let existed = self.zm.get_zone(&req.zone_id).is_some();
-        if let Err(e) = self.zm.found_federation_zone(&req.zone_id) {
+        if let Err(e) = self
+            .zm
+            .create_zone_with(&req.zone_id, crate::raft::NewZone::MountTarget)
+        {
             return self.fail(
                 &header.operation_id,
                 map_raft_err(e),
