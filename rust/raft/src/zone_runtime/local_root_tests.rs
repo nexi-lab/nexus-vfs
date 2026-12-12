@@ -151,7 +151,7 @@ fn local_executor_retains_aged_pending_across_backend_instances() {
         contracts::CONTROL_NS_ZONE_OPS,
     );
     let original = serde_json::to_vec(&record).unwrap();
-    storage.put(operation, &original).unwrap();
+    assert!(storage.put_if_absent(operation, &original).unwrap());
     let executing = first.local_execution().unwrap();
     assert!(executing.is_some());
     let request = ZoneUnmountRequest {

@@ -122,6 +122,15 @@ impl ControlStateStore {
         self.read_linearizable(move |sm| sm.list_control_state(ns).map_err(|e| e.to_string()))?
     }
 
+    pub(crate) fn decide_zone_operation(
+        &self,
+        id: &str,
+        change: crate::zone_op_journal::JournalUpdate<'_>,
+    ) -> Result<CommandResult, String> {
+        bridge_block_on(&self.runtime, self.node.decide_zone_operation(id, change))
+            .map_err(|e| e.to_string())
+    }
+
     /// Upsert (rotation-friendly): replaces any existing value at `key`.
     #[inline]
     pub fn put(&self, key: &str, value: &[u8]) -> Result<(), String> {

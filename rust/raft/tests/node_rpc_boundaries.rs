@@ -28,6 +28,8 @@ mod revocation;
 mod storage_transport;
 #[path = "common/throttled_link.rs"]
 mod throttled_link;
+#[path = "node_rpc_boundaries/zone_journal.rs"]
+mod zone_journal;
 
 use lib::transport_primitives::{FederatedClientCertVerifier, ForeignCaAnchor};
 use nexus_raft::transport::proto::{
@@ -770,6 +772,7 @@ fn put(key: &str) -> ProposeRequest {
     ProposeRequest {
         zone_id: "root".into(),
         request_id: format!("isolated-{key}"),
+        zone_operation: None,
         command: None,
         forwarded: false,
         raw_command: bincode::serialize(&Command::PutControlState {

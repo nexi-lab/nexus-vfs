@@ -1280,9 +1280,64 @@ struct ZoneApiServiceImpl {
     local_node_renewer_slot: Option<LocalNodeRenewerSlot>,
 }
 
+fn proposal_response(
+    result: crate::raft::Result<CommandResult>,
+    node: &ZoneConsensus<FullStateMachine>,
+) -> std::result::Result<Response<ProposeResponse>, Status> {
+    // A success names the index this node had applied when the command
+    // resolved, which covers the command's own entry: a forwarding
+    // follower waits for its replica to apply through it before it tells
+    // its caller the write is visible.
+    let committed = match result {
+        Ok(result) => Ok((result, Some(node.applied_index()))),
+        // Relayed by this node for its caller: the commit is the answer;
+        // this node's own replica lag is not the caller's.
+        Err(RaftError::CommittedNotVisible { index, result, .. }) => Ok((*result, index)),
+        Err(error) => Err(error),
+    };
+    match committed {
+        Ok((result, applied_index)) => {
+            let proto_result = command_result_to_proto(&result);
+            Ok(Response::new(ProposeResponse {
+                rejected_before_submission: false,
+                success: true,
+                error: None,
+                leader_address: None,
+                result: Some(proto_result),
+                applied_index,
+            }))
+        }
+        Err(RaftError::NotLeader { leader_hint }) => {
+            // `leader_hint` is already the operator-form host:port
+            // string of the known leader (or None); no peer_map
+            // lookup needed.  See RaftError::NotLeader docstring.
+            Ok(Response::new(ProposeResponse {
+                rejected_before_submission: false,
+                success: false,
+                error: Some(super::NOT_LEADER_ERROR.to_string()),
+                leader_address: leader_hint,
+                result: None,
+                applied_index: None,
+            }))
+        }
+        Err(RaftError::ProposalRejected(reason)) => {
+            Ok(Response::new(super::proposal_refusal(reason)))
+        }
+        Err(e) => Ok(Response::new(ProposeResponse {
+            rejected_before_submission: false,
+            success: false,
+            error: Some(format!("Proposal failed: {}", e)),
+            leader_address: None,
+            result: None,
+            applied_index: None,
+        })),
+    }
+}
+
 #[path = "server/replica_join.rs"]
 mod replica_join;
 mod snapshot_assembly;
+mod zone_operation;
 
 impl ZoneApiServiceImpl {
     async fn blob_response(
@@ -1448,6 +1503,9 @@ impl ZoneApiService for ZoneApiServiceImpl {
 
         // Deserialize command: prefer raw_command (bincode, from internal forwarding)
         // over proto command (from external clients).
+        if let Some(intent) = &req.zone_operation {
+            return zone_operation::forward(&node, caller, &req, intent).await;
+        }
         let cmd = if !req.raw_command.is_empty() {
             match bincode::deserialize::<Command>(&req.raw_command) {
                 Ok(c) => c,
@@ -1504,6 +1562,19 @@ impl ZoneApiService for ZoneApiServiceImpl {
             node.is_replication_member(id)
         })
         .map_err(Status::permission_denied)?;
+        if req.forwarded {
+            if let Command::PutControlState {
+                namespace,
+                key,
+                value,
+                if_absent: false,
+            } = &cmd
+            {
+                if namespace == contracts::CONTROL_NS_ZONE_OPS {
+                    return zone_operation::forward_terminal_row(&node, caller, key, value).await;
+                }
+            }
+        }
         // An admitted original registration is the caller's own statement of
         // how to reach it: route to it now, so members that restarted without
         // records can elect the leader that will commit them.
@@ -1523,54 +1594,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
             node.propose(cmd).await
         };
 
-        // A success names the index this node had applied when the command
-        // resolved, which covers the command's own entry: a forwarding
-        // follower waits for its replica to apply through it before it tells
-        // its caller the write is visible.
-        let committed = match result {
-            Ok(result) => Ok((result, Some(node.applied_index()))),
-            // Relayed by this node for its caller: the commit is the answer;
-            // this node's own replica lag is not the caller's.
-            Err(RaftError::CommittedNotVisible { index, result, .. }) => Ok((*result, index)),
-            Err(error) => Err(error),
-        };
-        match committed {
-            Ok((result, applied_index)) => {
-                let proto_result = command_result_to_proto(&result);
-                Ok(Response::new(ProposeResponse {
-                    rejected_before_submission: false,
-                    success: true,
-                    error: None,
-                    leader_address: None,
-                    result: Some(proto_result),
-                    applied_index,
-                }))
-            }
-            Err(RaftError::NotLeader { leader_hint }) => {
-                // `leader_hint` is already the operator-form host:port
-                // string of the known leader (or None); no peer_map
-                // lookup needed.  See RaftError::NotLeader docstring.
-                Ok(Response::new(ProposeResponse {
-                    rejected_before_submission: false,
-                    success: false,
-                    error: Some(super::NOT_LEADER_ERROR.to_string()),
-                    leader_address: leader_hint,
-                    result: None,
-                    applied_index: None,
-                }))
-            }
-            Err(RaftError::ProposalRejected(reason)) => {
-                Ok(Response::new(super::proposal_refusal(reason)))
-            }
-            Err(e) => Ok(Response::new(ProposeResponse {
-                rejected_before_submission: false,
-                success: false,
-                error: Some(format!("Proposal failed: {}", e)),
-                leader_address: None,
-                result: None,
-                applied_index: None,
-            })),
-        }
+        proposal_response(result, &node)
     }
 
     /// Handle a client query (read operation).

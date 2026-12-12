@@ -565,6 +565,18 @@ message ProposeRequest {
   // Set by follower when forwarding. Prevents infinite forwarding loops
   // (if leader_hint is stale and target is also a follower).
   bool forwarded = 5;
+  // An original journal decision is routed to the leader independently of raw_command.
+  ZoneOperationDecision zone_operation = 6;
+}
+
+message ZoneOperationDecision {
+  string operation_id = 1;
+  oneof change {
+    bytes complete = 2;
+    string reject = 3;
+    int64 refresh_observed_ms = 4;
+    bytes claim = 5;
+  }
 }
 
 // ProposeResponse is the response to a Propose RPC.

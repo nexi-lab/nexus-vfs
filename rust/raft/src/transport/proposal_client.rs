@@ -41,6 +41,47 @@ pub(crate) async fn forward_propose(
     cache: &Mutex<Option<ForwardClient>>,
 ) -> Result<Committed> {
     let request = propose_request(command, zone_id, true, deadline)?;
+    forward_request(client_pool, leader_addr, request, cache).await
+}
+
+pub(crate) async fn forward_zone_operation(
+    pool: &RaftClientPool,
+    endpoint: &NodeAddress,
+    zone: &str,
+    id: &str,
+    change: crate::zone_op_journal::JournalUpdate<'_>,
+    deadline: Instant,
+    cache: &Mutex<Option<ForwardClient>>,
+) -> Result<Committed> {
+    use super::proto::nexus::raft::{
+        zone_operation_decision::Change, ProposeRequest, ZoneOperationDecision,
+    };
+    use crate::zone_op_journal::JournalUpdate;
+    let change = match change {
+        JournalUpdate::Claim(bytes) => Change::Claim(bytes.to_vec()),
+        JournalUpdate::Complete(value) => Change::Complete(value.to_vec()),
+        JournalUpdate::Reject(reason) => Change::Reject(reason.into()),
+        JournalUpdate::Refresh(stamp) => Change::RefreshObservedMs(stamp),
+    };
+    let mut request = tonic::Request::new(ProposeRequest {
+        zone_id: zone.into(),
+        forwarded: true,
+        zone_operation: Some(ZoneOperationDecision {
+            operation_id: id.into(),
+            change: Some(change),
+        }),
+        ..Default::default()
+    });
+    request.set_timeout(deadline.saturating_duration_since(Instant::now()));
+    forward_request(pool, endpoint, request, cache).await
+}
+
+async fn forward_request(
+    client_pool: &RaftClientPool,
+    leader_addr: &NodeAddress,
+    request: tonic::Request<super::proto::nexus::raft::ProposeRequest>,
+    cache: &Mutex<Option<ForwardClient>>,
+) -> Result<Committed> {
     let mut connection = {
         let mut cached = cache.lock().await;
         match cached.as_ref() {
