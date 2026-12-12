@@ -337,7 +337,7 @@ fn a_read_checks_directory_links_in_the_selected_volume_instance() {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let kernel = Kernel::new();
+    let kernel = Arc::new(Kernel::new());
     common::mount_mem_root(&kernel);
     let ctx = OperationContext::new("alice", "root", false, Some("alice"), false);
     let path = "/shelf/deep/nested/alias";
@@ -349,10 +349,17 @@ fn a_read_checks_directory_links_in_the_selected_volume_instance() {
         )
     })));
     link(&kernel, &ctx, "/alias", "/elsewhere");
-    KernelSyscall::sys_write(&kernel, "/elsewhere/shelf/page", &ctx, b"outer link", 0).unwrap();
+    KernelSyscall::sys_write(
+        kernel.as_ref(),
+        "/elsewhere/shelf/page",
+        &ctx,
+        b"outer link",
+        0,
+    )
+    .unwrap();
     let images = ["/first", "/second"].map(|target| {
         KernelSyscall::sys_write(
-            &kernel,
+            kernel.as_ref(),
             &format!("{target}/page"),
             &ctx,
             target.as_bytes(),
@@ -404,14 +411,28 @@ fn a_read_checks_directory_links_in_the_selected_volume_instance() {
         .mount_namespace
         .set(Arc::new(namespace))
         .is_ok());
-    let read = || KernelSyscall::sys_read(&kernel, &format!("{path}/page"), &ctx, 0, 0);
+    let read = || KernelSyscall::sys_read(kernel.as_ref(), &format!("{path}/page"), &ctx, 0, 0);
     assert_eq!(read().unwrap().data.as_deref(), Some(b"/first".as_slice()));
     assert_eq!(selections.load(Ordering::SeqCst), 1);
     assert_eq!(read().unwrap().data.as_deref(), Some(b"/second".as_slice()));
     assert_eq!(selections.load(Ordering::SeqCst), 2);
+    let requests = [0, 1].map(|offset| kernel::kernel::ReadRequest {
+        path: format!("{path}/page"),
+        offset,
+        len: Some(2),
+        timeout_ms: 0,
+    });
+    let batch = kernel.prepare_shared_batch_reads(&requests, &ctx);
+    for (read, expected) in batch.into_iter().zip([b"/s", b"se"]) {
+        let kernel::kernel::PreparedRead::Ready(row) = read.unwrap() else {
+            panic!("the link target is on the root volume")
+        };
+        assert_eq!(row.data.as_deref(), Some(expected.as_slice()));
+    }
+    assert_eq!(selections.load(Ordering::SeqCst), 4);
     kernel.set_permission_provider(Arc::new(Box::new(DenyPath("/second"))));
     assert!(matches!(read(), Err(KernelError::PermissionDenied(_))));
-    assert_eq!(selections.load(Ordering::SeqCst), 3);
-    let outer = KernelSyscall::sys_read(&kernel, "/alias/shelf/page", &ctx, 0, 0).unwrap();
+    assert_eq!(selections.load(Ordering::SeqCst), 5);
+    let outer = KernelSyscall::sys_read(kernel.as_ref(), "/alias/shelf/page", &ctx, 0, 0).unwrap();
     assert_eq!(outer.data.as_deref(), Some(b"outer link".as_slice()));
 }
