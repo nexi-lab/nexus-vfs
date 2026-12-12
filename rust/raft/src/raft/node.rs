@@ -55,7 +55,7 @@ use raft::eraftpb::{
 };
 use raft::{Config, RawNode, Storage};
 use slog::{o, Logger};
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock, RwLockReadGuard};
 
 use super::replication_log::ReplicationLog;
 use super::state_machine::StateMachine;
@@ -296,21 +296,42 @@ pub struct Membership {
     pub learner_matched: Vec<(u64, u64)>,
 }
 
-/// When this node last received a message from its current leader, measured
-/// in memory and never persisted: written by the driver on each step from the
-/// leader, read by the handle for status.
+/// In-memory observations of leader contact. The driver records incoming
+/// leader traffic. A forwarder holds demand until its operation returns.
 struct LeaderContact {
+    #[cfg(all(feature = "grpc", has_protos))]
+    forwarding: std::sync::atomic::AtomicUsize,
     started: Instant,
     /// Milliseconds after `started`, plus one; zero before the first contact.
     last: AtomicU64,
 }
 
+/// Keep contact demand live for the original proposal, including during a
+/// safe wait for an election. Cancellation releases it just like a reply.
+#[cfg(all(feature = "grpc", has_protos))]
+struct Forwarding<'a>(&'a std::sync::atomic::AtomicUsize);
+
+#[cfg(all(feature = "grpc", has_protos))]
+impl Drop for Forwarding<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl LeaderContact {
     fn new() -> Self {
         Self {
+            #[cfg(all(feature = "grpc", has_protos))]
+            forwarding: std::sync::atomic::AtomicUsize::new(0),
             started: Instant::now(),
             last: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    fn forwarding(&self) -> Forwarding<'_> {
+        self.forwarding.fetch_add(1, Ordering::Relaxed);
+        Forwarding(&self.forwarding)
     }
 
     fn touch(&self) {
@@ -1401,9 +1422,13 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     where
         F: FnOnce(&S) -> R,
     {
+        let state = self.linearizable_state().await?;
+        Ok(f(&state))
+    }
+
+    async fn linearizable_state(&self) -> Result<RwLockReadGuard<'_, S>> {
         self.applied_read_barrier().await?;
-        let sm = self.state_machine.read().await;
-        Ok(f(&*sm))
+        Ok(self.state_machine.read().await)
     }
 
     async fn applied_read_barrier(&self) -> Result<()> {
@@ -1416,7 +1441,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
 
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn confirmed_read<R>(&self, read: impl FnOnce(&S) -> Result<R>) -> Result<R> {
-        bounded_replica_read(self.read_linearizable(read)).await?
+        let state = bounded_replica_read(self.linearizable_state()).await?;
+        read(&state)
     }
 
     /// The leader's commit index, confirmed through ReadIndex — the first
@@ -1803,6 +1829,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             // Refused here rather than by the leader: a forward the bound
             // cannot carry would fail in transit, reading as an unknown outcome.
             super::message_bound::admit_entry(8 + bincode::serialized_size(&command)? as usize)?;
+            let _demand = self.leader_contact.forwarding();
             let election_deadline = deadline
                 .min(tokio::time::Instant::now() + super::proposal::LEADER_DISCOVERY_TIMEOUT);
             while self.leader_id().is_none() {
@@ -2268,6 +2295,18 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// write lock, and the driver's exclusive `RawNode` is never touched here.
     pub fn state_machine_arc(&self) -> Arc<RwLock<S>> {
         self.state_machine.clone()
+    }
+
+    /// A learner cannot campaign. Raft may retain its previous leader ID
+    /// beyond the election timeout. Both conditions can require remote
+    /// residency before a real read or proposal can make progress.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn needs_voter_contact(&self) -> bool {
+        let raft = &self.raw_node.raft;
+        (raft.leader_id == 0 || raft.election_elapsed >= raft.election_timeout())
+            && (!self.pending_reads_by_ctx.is_empty()
+                || self.leader_contact.forwarding.load(Ordering::Relaxed) != 0)
+            && raft.prs().conf().learners().contains(&self.config.id)
     }
 
     /// Snapshot of the current voter set (raft-rs SSOT).

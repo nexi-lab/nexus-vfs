@@ -4,7 +4,7 @@
 pub(crate) const PROPOSAL_TIMEOUT_SECS: u64 = 10;
 
 #[cfg(all(feature = "grpc", has_protos))]
-pub(super) const LEADER_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const LEADER_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A command the leader applied: its result, and the index the leader had
 /// applied when it answered, when it says so. Every entry through that index
