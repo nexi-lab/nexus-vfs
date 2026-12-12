@@ -354,6 +354,16 @@ impl Kernel {
             }
             remote => remote,
         });
+        let location = match (location, select) {
+            (Ok(PathLocation::Remote(mount)), Some(select)) => {
+                Self::validate_metadata_access(path, ctx)?;
+                return Ok(ReadLocation::Selected(select(
+                    path,
+                    ReadSource::Mounted(mount, cursor),
+                )));
+            }
+            (location, _) => location,
+        };
         let route = match &location {
             Ok(PathLocation::Local(route)) => route.as_ref(),
             _ => None,
@@ -365,25 +375,9 @@ impl Kernel {
             Ok(PathLocation::Local(route)) => Ok(ReadLocation::Local(
                 route.ok_or_else(|| KernelError::FileNotFound(path.into())),
             )),
-            Ok(PathLocation::Remote(mount)) => {
-                let select = select.ok_or_else(|| {
-                    KernelError::WouldBlock("read requires the published volume".into())
-                })?;
-                if let Some(link) = self.directory_link_target(&mount.surface, &ctx.zone_id)? {
-                    let target = if mount.relative.is_empty() {
-                        link
-                    } else {
-                        format!("{}/{}", link.trim_end_matches('/'), mount.relative)
-                    };
-                    return self
-                        .read_path(&target, ctx, cursor.follow(path)?, Some(select))
-                        .map(ReadLocation::Selected);
-                }
-                Ok(ReadLocation::Selected(select(
-                    path,
-                    ReadSource::Mounted(mount, cursor),
-                )))
-            }
+            Ok(PathLocation::Remote(_)) => Err(KernelError::WouldBlock(
+                "read requires the published volume".into(),
+            )),
         }
     }
 

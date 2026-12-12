@@ -30,7 +30,10 @@ impl VfsServiceImpl {
             results.push(match stat {
                 PreparedStat::Observed(stat) => stat_response(stat),
                 PreparedStat::Remote(selected) => {
-                    self.remote_mount_stat(selected, cert.as_deref()).await?
+                    self.authorize_published_member(&selected, cert.as_deref(), ctx)
+                        .await?
+                        .stat()
+                        .await?
                 }
                 PreparedStat::Native { zone, sources } => {
                     self.observe_native_file(path, &zone, sources, ctx, cert.as_deref())
@@ -227,10 +230,20 @@ impl VfsServiceImpl {
                     origin,
                 } => break (zone, sources, origin),
                 PreparedRead::Mounted { selected, origin } => {
-                    match self
-                        .remote_mount_read(selected, certificate, range, budget)
-                        .await?
-                    {
+                    let member = self
+                        .authorize_published_member(&selected, certificate, ctx)
+                        .await?;
+                    let (origin, redirect) = run_blocking(move || {
+                        let link = origin.admitted_link(&selected)?;
+                        Ok::<_, KernelError>((origin, link))
+                    })
+                    .await
+                    .map_err(unavailable)??;
+                    if let Some(link) = redirect {
+                        prepared = link;
+                        continue;
+                    }
+                    match member.read(range, budget).await? {
                         ReadReply::Link(target) => {
                             prepared = run_blocking(move || origin.follow(&target))
                                 .await

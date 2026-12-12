@@ -42,6 +42,30 @@ impl MountedReadOrigin {
         self.origin.post_hook_needed()
     }
 
+    /// Run ingress hooks and follow any directory link above the selected mount.
+    /// The transport has confirmed the terminal owner and checked the original spelling.
+    pub fn admitted_link(
+        &self,
+        selected: &RemoteMountPath,
+    ) -> Result<Option<PreparedRead>, KernelError> {
+        let origin = &self.origin;
+        origin
+            .kernel
+            .dispatch_read_hook(&origin.path, &origin.caller)?;
+        let Some(link) = origin
+            .kernel
+            .directory_link_target(&selected.surface, &origin.caller.zone_id)?
+        else {
+            return Ok(None);
+        };
+        let target = if selected.relative.is_empty() {
+            link
+        } else {
+            format!("{}/{}", link.trim_end_matches('/'), selected.relative)
+        };
+        self.follow(&target).map(Some)
+    }
+
     pub fn follow(&self, path: &str) -> Result<PreparedRead, KernelError> {
         let origin = &self.origin;
         if self.cursor.batch && origin.kernel.read_batch_max_aggregate_bytes() < usize::MAX {
@@ -84,15 +108,18 @@ impl From<SysReadResult> for PreparedRead {
 impl Kernel {
     pub fn read_mounted_file(
         self: &Arc<Self>,
-        selection: &RemoteMountPath,
-        subtree: &str,
-        identity: usize,
+        file: super::super::PublishedFileRoute,
         ctx: &OperationContext,
         range: contracts::FileRange,
         budget: usize,
     ) -> Result<MountedFileRead, KernelError> {
-        let path = selection.visible_path();
-        let route = self.published_file_route(selection, subtree, identity)?;
+        let path = file.visible_path();
+        let super::super::PublishedFileRoute {
+            route,
+            selection,
+            subtree,
+            identity,
+        } = file;
         self.check_metadata_permission_at(&path, Some(&route), Permission::Read, ctx)?;
         self.dispatch_read_hook(&path, ctx)?;
         let surface = selection.surface.trim_end_matches('/');
@@ -102,7 +129,7 @@ impl Kernel {
                 relative: relative.into(),
                 ..selection.clone()
             };
-            let route = self.published_file_route(&parent, subtree, identity)?;
+            let route = self.published_file_route(&parent, &subtree, identity)?;
             read_metadata(route.metastore.as_deref(), ancestor)
         })?;
         if let Some(target) = link {
