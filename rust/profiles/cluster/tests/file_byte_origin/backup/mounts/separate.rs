@@ -155,7 +155,7 @@ async fn exercise_recovery(expose_catalog: bool) {
         !wrong.status.success()
             && String::from_utf8_lossy(&wrong.stderr).contains("matching committed enrollment")
     );
-    let grant = json_output(recover(id));
+    let grant = json_output(run(&a, "recover-mounts", &manifest, &parent_custody, None));
     assert!(grant["grants"]["/archive"].as_u64().unwrap() > 0);
     // A known enrollment cannot authorize a mismatched target image supplied on this node.
     let wrong_cut = parent_custody.join("library");
@@ -178,16 +178,42 @@ async fn exercise_recovery(expose_catalog: bool) {
     let mut files = a.files(BUDGET).await;
     assert_eq!(file_version(&mut files, path).await, original_version);
     assert!(files.read_file(path, "").await.unwrap() == original_body);
-    let next = b"updated through the recovered nested route";
-    files.write_file(path, next, "").await.unwrap();
+    let mut operator = a.operator(BUDGET).await;
+    let alias = operator
+        .zone_mount("catalog", "/second", "library", "mount-second", "")
+        .await
+        .unwrap();
+    assert_eq!(alias.outcome, "MOUNTED");
+    let second = "/catalog/second/ledger";
+    assert_eq!(file_version(&mut files, second).await, original_version);
+    assert!(files.read_file(second, "").await.unwrap() == original_body);
+    let next = b"updated through the new alias";
+    files.write_file(second, next, "").await.unwrap();
     assert_eq!(files.read_file(path, "").await.unwrap(), next);
     let updated_version = file_version(&mut files, path).await;
     assert_ne!(updated_version, original_version);
-    drop((files, founder));
+    assert_eq!(file_version(&mut files, second).await, updated_version);
+    let removed = operator
+        .zone_unmount("catalog", "/second", "unmount-second", "")
+        .await
+        .unwrap();
+    assert_eq!(removed.outcome, "UNMOUNTED");
+    drop((operator, files, founder));
     let _founder = a.start(common::bin(), "discovery", BUDGET).await;
     let mut files = a.files(BUDGET).await;
     assert_eq!(files.read_file(path, "").await.unwrap(), next);
     assert_eq!(file_version(&mut files, path).await, updated_version);
+    let absent = files.stat(second, "").await.unwrap();
+    assert!(!absent.found && !absent.is_error, "{absent:?}");
+    let mut replay = a
+        .operator(BUDGET)
+        .await
+        .zone_mount("catalog", "/archive", "library", "mount-archive", "")
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    replay.replayed = false;
+    assert_eq!(replay, original);
 }
 
 pub(super) async fn file_version(files: &mut common::Vfs, path: &str) -> (String, u64, u32, i64) {
@@ -227,21 +253,21 @@ pub(super) fn run(
     command: &str,
     manifest: &Path,
     custody: &Path,
-    id: Uuid,
+    id: impl Into<Option<Uuid>>,
 ) -> Output {
     let endpoint = member.endpoint();
     let address = endpoint.strip_prefix("https://").unwrap();
-    Command::new(common::bin())
-        .arg("--data-dir")
+    let mut cli = Command::new(common::bin());
+    cli.arg("--data-dir")
         .arg(&member.data)
         .arg("--identity-dir")
         .arg(&member.identity)
         .args(["--bind-addr", address, "--advertise-addr", address, command])
         .arg(manifest)
         .arg("--backup-dir")
-        .arg(custody)
-        .arg("--target-id")
-        .arg(id.to_string())
-        .output()
-        .unwrap()
+        .arg(custody);
+    if let Some(id) = id.into() {
+        cli.arg("--target-id").arg(id.to_string());
+    }
+    cli.output().unwrap()
 }

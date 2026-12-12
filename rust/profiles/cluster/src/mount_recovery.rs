@@ -64,10 +64,6 @@ pub(super) fn run(common: CommonArgs, request: Args) -> Result<()> {
         !parent_target_id.is_some_and(|id| id.is_nil()),
         "original target IDs must be nonzero"
     );
-    ensure!(
-        !same_zone || parent_target_id.is_none_or(|id| id == request.target_id),
-        "same-zone recovery requires one original target ID"
-    );
     let images: Vec<_> = input.replicas().map(|image| image.zone.as_str()).collect();
     working::check(&common, &request.backup_dir, &images)?;
     let working = common.replicas();
@@ -81,6 +77,11 @@ pub(super) fn run(common: CommonArgs, request: Args) -> Result<()> {
             .transpose()?;
         Target::prepare(working, &input.target, request.target_id, archive.as_ref())?
     };
+    let target_id = target_image.id;
+    ensure!(
+        !same_zone || parent_target_id.is_none_or(|id| id == target_id),
+        "same-zone recovery requires one original target ID"
+    );
     let parent_proof = match parent_target_id {
         Some(id) => MountEnrollment::Target(id),
         None => MountEnrollment::Parent,
@@ -115,7 +116,7 @@ pub(super) fn run(common: CommonArgs, request: Args) -> Result<()> {
                     ParentOpening::Enrolled(
                         source,
                         if same_zone {
-                            MountEnrollment::Target(request.target_id)
+                            MountEnrollment::Target(target_id)
                         } else {
                             parent_proof
                         },
