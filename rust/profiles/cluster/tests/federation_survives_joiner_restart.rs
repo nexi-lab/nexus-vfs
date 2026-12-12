@@ -17,6 +17,10 @@
 //! client verifies the REAL read path (stat + read content), not just a log.
 
 mod common;
+#[path = "federation_survives_joiner_restart/quorum.rs"]
+mod quorum;
+#[path = "common/raft_member.rs"]
+mod raft_member;
 
 use std::time::Duration;
 
