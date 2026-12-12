@@ -444,7 +444,7 @@ impl ZoneRuntimeBackend {
             other => other?,
         };
         let mut receipt = self.complete(id, zone, receipt)?;
-        receipt.replayed = replayed;
+        receipt.replayed |= replayed;
         Ok(receipt)
     }
 }
