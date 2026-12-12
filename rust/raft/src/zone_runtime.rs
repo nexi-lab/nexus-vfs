@@ -30,7 +30,7 @@ use crate::zone_op_journal::{BeginOutcome, JournalError, JournalRecord, ZoneOpJo
 
 mod deprovision;
 mod mounts;
-pub(crate) use mounts::{mount_decision, select_mount_parent, ParentSlot};
+pub(crate) use mounts::{select_mount_parent, ParentSlot};
 
 #[cfg(test)]
 #[path = "zone_runtime/local_root_tests.rs"]

@@ -1,5 +1,4 @@
 //! Route journal-bound operations between independently placed physical Raft groups.
-use super::mount_authority::at_member;
 use super::proto::{raft_query::Query, raft_query_response::Result as Value};
 use super::MountAuthority;
 use crate::raft::ZoneRaftRegistry;
@@ -13,11 +12,8 @@ impl ZoneRaftRegistry {
         release_path: Option<&str>,
     ) -> std::result::Result<crate::zone_runtime::ParentSlot, crate::ZoneRuntimeError> {
         use crate::{zone_runtime::ParentSlot, ZoneRuntimeError::Unavailable};
-        let route = MountAuthority::Parent
+        let (_, mut client) = MountAuthority::Parent
             .locate(self, zone, expected, self.node_id(), true)
-            .await
-            .map_err(|e| Unavailable(e.to_string()))?;
-        let mut client = at_member(&route, self.shared_tls(), zone.into())
             .await
             .map_err(|e| Unavailable(e.to_string()))?;
         let result = client
@@ -50,9 +46,9 @@ impl ZoneRaftRegistry {
         &self,
         id: &str,
         binding: &crate::zone_op_journal::NamespaceMount,
-    ) -> crate::raft::Result<super::proto::queued_mount_confirmation::Decision> {
+    ) -> crate::raft::Result<crate::raft::mount_parent::RecordedMount> {
         use crate::raft::RaftError;
-        let route = MountAuthority::Parent
+        let (peer, _) = MountAuthority::Parent
             .locate(
                 self,
                 &binding.zone,
@@ -67,7 +63,7 @@ impl ZoneRaftRegistry {
             .map_err(|e| RaftError::Transport(e.to_string()))?
             .ok_or_else(|| RaftError::Transport("control group unavailable".into()))?;
         control
-            .advance_mount_at_leader(route.id, &binding.zone, binding.parent, id)
+            .advance_mount_at_leader(peer, &binding.zone, binding.parent, id)
             .await?
             .ok_or_else(|| {
                 RaftError::ProposalOutcomeUnknown(
@@ -105,7 +101,7 @@ impl ZoneRaftRegistry {
                     .await;
             }
         }
-        let route = MountAuthority::Target
+        let (peer, _) = MountAuthority::Target
             .locate(self, zone, Uuid::from_bytes(target), self.node_id(), true)
             .await
             .map_err(|e| RaftError::Transport(e.to_string()))?;
@@ -116,6 +112,6 @@ impl ZoneRaftRegistry {
         let mut work =
             super::proto::QueuedMountTransfer::from_change(parent_zone, zone, target, change);
         work.journal_operation_id = Some(id.into());
-        control.resolve_queued_on_peer(route.id, work).await
+        control.resolve_queued_on_peer(peer, work).await
     }
 }

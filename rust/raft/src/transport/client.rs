@@ -372,6 +372,7 @@ pub struct RaftClient {
     tls_snapshot: TlsSnapshot,
     inner: ZoneTransportServiceClient<Channel>,
     authenticated_peer: Option<(std::num::NonZeroU64, PeerRole)>,
+    node_channel: Option<Channel>,
 }
 
 fn require_current_credentials(config: &ClientConfig, snapshot: &TlsSnapshot) -> Result<()> {
@@ -442,6 +443,7 @@ impl RaftClient {
             }
             None => lib::transport_primitives::create_channel(endpoint, &channel_config).await?,
         };
+        let node_channel = matches!(expected, Some((_, PeerRole::Node))).then(|| channel.clone());
         let inner = bounded!(ZoneTransportServiceClient::new(channel));
         if !config.tls.is_current(&tls_snapshot) {
             return Err(TransportError::Connection(
@@ -455,11 +457,28 @@ impl RaftClient {
             tls_snapshot,
             inner,
             authenticated_peer: expected,
+            node_channel,
         })
     }
 
     fn is_node_channel(&self) -> bool {
         matches!(self.authenticated_peer, Some((_, PeerRole::Node)))
+    }
+
+    pub(super) fn into_mount_api(self, zone_id: String) -> Result<RaftApiClient> {
+        let channel = self.node_channel.ok_or_else(|| {
+            TransportError::Connection(
+                "mount discovery requires an exact cluster Node channel".into(),
+            )
+        })?;
+        require_current_credentials(&self.config, &self.tls_snapshot)?;
+        Ok(RaftApiClient {
+            endpoint: self.endpoint,
+            config: self.config,
+            tls_snapshot: self.tls_snapshot,
+            inner: zone_api_client(channel),
+            zone_id,
+        })
     }
 
     fn mount_channel(&mut self) -> Result<&mut ZoneTransportServiceClient<Channel>> {
@@ -885,14 +904,6 @@ pub struct RaftApiClient {
 impl RaftApiClient {
     /// Connect to a Raft cluster node.
     pub async fn connect(endpoint: &str, config: ClientConfig) -> Result<Self> {
-        Self::connect_node_or_endpoint(endpoint, config, None).await
-    }
-
-    pub(super) async fn connect_node_or_endpoint(
-        endpoint: &str,
-        config: ClientConfig,
-        expected: Option<std::num::NonZeroU64>,
-    ) -> Result<Self> {
         let tls_snapshot = config.tls.snapshot();
         tracing::info!(
             "Connecting to Raft API at {} (tls={})",
@@ -904,13 +915,9 @@ impl RaftApiClient {
             .config()
             .map_err(|e| TransportError::Connection(e.into()))?
             .cloned();
-        let settings = channel_config(&config, tls);
-        let channel = match expected {
-            Some(id) => {
-                lib::transport_primitives::create_node_channel(endpoint, &settings, id).await?
-            }
-            None => lib::transport_primitives::create_channel(endpoint, &settings).await?,
-        };
+        let channel =
+            lib::transport_primitives::create_channel(endpoint, &channel_config(&config, tls))
+                .await?;
         if !config.tls.is_current(&tls_snapshot) {
             return Err(TransportError::Connection(
                 "Raft API TLS configuration changed while connecting".into(),
@@ -2375,6 +2382,7 @@ mod tests {
             config,
             inner: bounded!(ZoneTransportServiceClient::new(channel)),
             authenticated_peer: None,
+            node_channel: None,
         }
     }
 }

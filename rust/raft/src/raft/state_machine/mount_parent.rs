@@ -166,6 +166,7 @@ pub(super) struct ReaderFeatures {
 }
 
 #[cfg(all(feature = "grpc", has_protos))]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct RecordedMount {
     pub status: Status,
     pub selection: Option<Selection>,

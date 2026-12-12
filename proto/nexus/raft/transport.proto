@@ -376,11 +376,8 @@ message MountTargetObservation {
 }
 message QueuedMountConfirmation {
   bool confirmed = 1;
-  // AdvanceJournaledMount returns the owning parent's committed outcome.
-  oneof decision {
-    bytes zone_receipt = 2;
-    string rejection = 3;
-  }
+  // The journaled parent returns its native committed mount decision.
+  optional bytes recorded_mount = 2;
 }
 
 // The membership leader is qualifying this specific candidate before proposing

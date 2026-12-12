@@ -270,7 +270,7 @@ impl ZoneConsensus<FullStateMachine> {
         zone: &str,
         parent: [u8; 16],
         id: &str,
-    ) -> Result<Option<crate::transport::proto::queued_mount_confirmation::Decision>> {
+    ) -> Result<Option<crate::raft::mount_parent::RecordedMount>> {
         tokio::time::timeout(
             std::time::Duration::from_secs(crate::raft::PROPOSAL_TIMEOUT_SECS),
             async {
@@ -289,7 +289,12 @@ impl ZoneConsensus<FullStateMachine> {
                         "parent operation is pending".into(),
                     ));
                 }
-                Ok(acknowledged.decision)
+                acknowledged
+                    .recorded_mount
+                    .as_deref()
+                    .map(bincode::deserialize)
+                    .transpose()
+                    .map_err(RaftError::from)
             },
         )
         .await

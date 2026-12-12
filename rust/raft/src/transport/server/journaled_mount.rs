@@ -6,11 +6,10 @@ use crate::raft::{
     mount_references::Operation,
     RaftError,
 };
-use crate::transport::proto::{queued_mount_confirmation::Decision, QueuedMountConfirmation};
+use crate::transport::proto::QueuedMountConfirmation;
 use crate::transport::proto::{JournaledMountRequest, MountTargetObservation, QueuedMountTransfer};
 use crate::zone_op_journal::{ZoneOpJournal, STATUS_PENDING};
 use contracts::{validate_zone_id_for, ZoneIdUse};
-use prost::Message;
 use tonic::Status;
 
 pub(super) async fn advance_journaled_mount(
@@ -69,30 +68,17 @@ pub(super) async fn advance_journaled_mount(
     );
     let id = request.operation_id.as_str();
     let result = handle
-        .advance_journaled_mount(id, binding, Some(&view), |zone, transfer| async move {
-            registry
-                .resolve_journaled_transfer(id, &binding.zone, &zone, transfer)
-                .await
-        })
+        .drive_journaled_mount(registry, id, binding, Some(&view))
         .await
         .map_err(unavailable)?;
     if result.status == MountStatus::Pending {
         return Ok(QueuedMountConfirmation::default());
     }
-    let decision = match crate::zone_runtime::mount_decision(
-        id,
-        &record.kind,
-        &record.zone_id,
-        binding,
-        result,
-    ) {
-        Ok(receipt) => Decision::ZoneReceipt(receipt.encode_to_vec()),
-        Err(crate::ZoneRuntimeError::Conflict(reason)) => Decision::Rejection(reason),
-        Err(error) => return Err(unavailable(error)),
-    };
     Ok(QueuedMountConfirmation {
         confirmed: true,
-        decision: Some(decision),
+        recorded_mount: Some(
+            bincode::serialize(&result).map_err(|e| Status::internal(e.to_string()))?,
+        ),
     })
 }
 
