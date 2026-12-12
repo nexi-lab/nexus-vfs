@@ -1,7 +1,7 @@
 use super::{local_daemon_target, CommonArgs, Result};
 use anyhow::Context;
 use lib::transport_primitives::SharedTlsConfig;
-use nexus_raft::transport::{ClientConfig, RaftApiClient};
+use nexus_raft::transport::{ClientConfig, MountAuthority, RaftApiClient};
 use std::io::Write;
 
 #[derive(Debug, clap::Args)]
@@ -39,8 +39,16 @@ impl Args {
                 .with_zone_id(self.zone.clone());
             match identity {
                 Identity::FilePublication => client.get_file_publication().await,
-                Identity::MountTarget => client.get_mount_target().await,
-                Identity::MountParent => client.get_mount_parent().await,
+                Identity::MountTarget => {
+                    client
+                        .mount_identity(MountAuthority::Target, self.expect)
+                        .await
+                }
+                Identity::MountParent => {
+                    client
+                        .mount_identity(MountAuthority::Parent, self.expect)
+                        .await
+                }
             }
         };
         let selected = tokio::time::timeout(std::time::Duration::from_secs(10), read)

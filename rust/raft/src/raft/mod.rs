@@ -106,7 +106,7 @@ pub use node::{
     ZoneConsensusDriver, PROGRESS_WINDOW, REPLICATION_STALL, RETAINED_LOG_THRESHOLDS,
 };
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) use node::{MemberRegistration, MembershipSnapshot};
+pub(crate) use node::{MemberRegistration, Membership, MembershipSnapshot};
 #[cfg(all(feature = "grpc", has_protos))]
 pub use node::{PreparedReplicaControl, ReplicaPreparationError};
 #[cfg(feature = "consensus")]

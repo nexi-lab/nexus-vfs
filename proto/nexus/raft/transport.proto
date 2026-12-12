@@ -351,6 +351,8 @@ message QueuedMountTransfer {
     bool release = 8;
     bool adopt = 9;
   }
+  // For a public operation, both quorums can verify its original control journal binding.
+  optional string journal_operation_id = 10;
 }
 message MountWithdrawalCall {
   string parent_zone = 1;
@@ -374,6 +376,11 @@ message MountTargetObservation {
 }
 message QueuedMountConfirmation {
   bool confirmed = 1;
+  // AdvanceJournaledMount returns the owning parent's committed outcome.
+  oneof decision {
+    bytes zone_receipt = 2;
+    string rejection = 3;
+  }
 }
 
 // The membership leader is qualifying this specific candidate before proposing

@@ -39,8 +39,24 @@ async fn check_default_query_on_follower(member: &Member) {
         let reply = client
             .query(QueryRequest {
                 zone_id: ZONE.into(),
-                query: Some(RaftQuery { query: Some(query) }),
+                query: Some(RaftQuery {
+                    query: Some(query.clone()),
+                }),
                 ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            reply.success && reply.result.unwrap().success,
+            "applied quorum read at the follower"
+        );
+        assert!(reply.leader_address.is_none());
+        let reply = client
+            .query(QueryRequest {
+                zone_id: ZONE.into(),
+                query: Some(RaftQuery { query: Some(query) }),
+                read_from_leader: true,
             })
             .await
             .unwrap()

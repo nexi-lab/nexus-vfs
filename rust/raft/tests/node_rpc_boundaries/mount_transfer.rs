@@ -18,6 +18,7 @@ async fn mount_transfer_checks_transport_role_membership_and_committed_parent_wo
         .unwrap();
     assert_eq!(founded.decision, Decision::Accepted);
     let work = QueuedMountTransfer {
+        journal_operation_id: None,
         parent_zone: "root".into(),
         target_zone: "root".into(),
         target_id: target.to_vec(),

@@ -112,7 +112,13 @@ mod client;
 mod server;
 pub(crate) use server::PreparedRaftListener;
 #[cfg(all(feature = "grpc", has_protos))]
+mod mount_authority;
+#[cfg(all(feature = "grpc", has_protos))]
+mod remote_mount;
+#[cfg(all(feature = "grpc", has_protos))]
 mod snapshot_transfer;
+#[cfg(all(feature = "grpc", has_protos))]
+pub use mount_authority::MountAuthority;
 #[cfg(all(feature = "grpc", has_protos))]
 mod transport_loop;
 

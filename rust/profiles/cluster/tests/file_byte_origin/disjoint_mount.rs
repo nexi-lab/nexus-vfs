@@ -17,6 +17,66 @@ use nexus_raft::transport::{
 use std::{num::NonZeroU64, time::Duration};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unrelated_ingress_locates_exact_mount_identities() {
+    let budget = Duration::from_secs(45);
+    let tmp = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [a, b, c] = [61, 62, 63].map(|id| Member::new(tmp.path(), id, &ca, &key));
+    let bin = common::bin();
+    let _a = a.start(bin, "sharedzone", budget).await;
+    for member in [&b, &c] {
+        std::fs::remove_file(member.data.join("tls/ca-key.pem")).unwrap();
+        common::declare_voter(&member.identity, "sharedzone");
+    }
+    let _b = b.discover(bin, &a, budget).await;
+    let _c = c.discover(bin, &a, budget).await;
+    let mut ids = Vec::new();
+    for (member, label) in [(&a, "a"), (&b, "b")] {
+        member
+            .operator(budget)
+            .await
+            .zone_create("library", &format!("new-{label}"), "")
+            .await
+            .unwrap();
+        let mut group = crate::elected_zone(&member.data, member.port(), "library").await;
+        ids.push((
+            group.get_mount_parent().await.unwrap().unwrap(),
+            group.get_mount_target().await.unwrap().unwrap(),
+        ));
+    }
+    assert_ne!(ids[0].0, ids[1].0);
+    assert_ne!(ids[0].1, ids[1].1);
+    for (parent, target) in &ids {
+        for (cmd, field, id) in [
+            ("mount-parent", "parent_id", parent),
+            ("mount-target", "target_id", target),
+        ] {
+            let result = c.inspect_zone(bin, cmd, "library", Some(*id));
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let data: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(data[field], id.to_string());
+        }
+    }
+    let absent = c.inspect_zone(bin, "mount-target", "library", Some(uuid::Uuid::new_v4()));
+    assert!(!absent.status.success() && absent.stdout.is_empty());
+    let unqualified = c.inspect_zone(bin, "mount-target", "library", None);
+    assert!(!unqualified.status.success() && unqualified.stdout.is_empty());
+    assert_eq!(
+        c.operator(budget)
+            .await
+            .zone_status("library", "")
+            .await
+            .unwrap()
+            .presence,
+        Presence::LocalNotFound as i32
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_parent_member_reads_a_published_file_without_hosting_its_volume() {
     let budget = Duration::from_secs(60);
     let tmp = tempfile::tempdir().unwrap();
@@ -84,6 +144,76 @@ async fn a_parent_member_reads_a_published_file_without_hosting_its_volume() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unrelated_ingress_mounts_two_original_disjoint_groups() {
+    mount_separate_groups(Ingress::Other).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parent_ingress_grants_and_releases_an_independent_target() {
+    mount_separate_groups(Ingress::Parent).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn target_ingress_grants_and_releases_its_volume_in_an_independent_parent() {
+    mount_separate_groups(Ingress::Target).await;
+}
+
+enum Ingress {
+    Parent,
+    Target,
+    Other,
+}
+
+async fn expect_no_pending_transfer(
+    parent: &Member,
+    target_member: &Member,
+    parent_id: uuid::Uuid,
+    target_id: uuid::Uuid,
+    operation: &str,
+) {
+    use nexus_raft::transport::proto::{
+        queued_mount_transfer, zone_transport_service_client::ZoneTransportServiceClient,
+        QueuedMountTransfer,
+    };
+    let work = QueuedMountTransfer {
+        parent_zone: "catalog".into(),
+        target_zone: "library".into(),
+        parent_id: parent_id.as_bytes().to_vec(),
+        target_id: target_id.as_bytes().to_vec(),
+        sequence: 1,
+        generation: 1,
+        effect: Some(queued_mount_transfer::Effect::Grant(Vec::new())),
+        journal_operation_id: Some(operation.into()),
+    };
+    for (caller, server, resolve) in [
+        (parent, target_member, true),
+        (target_member, parent, false),
+    ] {
+        let config = ChannelConfig {
+            tls: Some(caller.tls.clone()),
+            ..Default::default()
+        };
+        let channel = create_node_channel(
+            &server.endpoint(),
+            &config,
+            NonZeroU64::new(server.id).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut peer = ZoneTransportServiceClient::new(channel);
+        let error = if resolve {
+            peer.resolve_mount_target(work.clone()).await.unwrap_err()
+        } else {
+            peer.confirm_queued_mount(work.clone()).await.unwrap_err()
+        };
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+        assert!(
+            error.message().contains("pending namespace operation"),
+            "{error}"
+        );
+    }
+}
+
+async fn mount_separate_groups(placement: Ingress) {
     let budget = Duration::from_secs(60);
     let tmp = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
@@ -94,7 +224,7 @@ async fn unrelated_ingress_mounts_two_original_disjoint_groups() {
         std::fs::remove_file(m.data.join("tls/ca-key.pem")).unwrap();
         common::declare_voter(&m.identity, "sharedzone");
     }
-    let _b = b.discover(bin, &a, budget).await;
+    let target_daemon = b.discover(bin, &a, budget).await;
     let _c = c.discover(bin, &a, budget).await;
     for (member, zone) in [(&a, "catalog"), (&b, "library")] {
         let mut op = member.operator(budget).await;
@@ -184,7 +314,15 @@ async fn unrelated_ingress_mounts_two_original_disjoint_groups() {
     }
     let [parent, target]: [uuid::Uuid; 2] = selected.try_into().unwrap();
     eprintln!("Independent ingress confirmed catalog {parent} and library {target} through their separate quorums");
-    let mut api = c.operator(budget).await;
+    if matches!(placement, Ingress::Other) {
+        expect_no_pending_transfer(&a, &b, parent, target, "first-disjoint-mount").await;
+    }
+    let ingress = match placement {
+        Ingress::Parent => &a,
+        Ingress::Target => &b,
+        Ingress::Other => &c,
+    };
+    let mut api = ingress.operator(budget).await;
     let mount = api
         .zone_mount_target(
             zone_mount_request::Parent::ParentNamespace(PhysicalMountParent {
@@ -207,4 +345,49 @@ async fn unrelated_ingress_mounts_two_original_disjoint_groups() {
     let receipt = mount.unwrap();
     assert_eq!(receipt.outcome, "MOUNTED");
     assert_eq!(receipt.mount.unwrap().i_links_count, 1);
+    let owner = || {
+        kernel::kernel::vfs_proto::zone_unmount_request::Parent::ParentNamespace(
+            PhysicalMountParent {
+                zone_id: "catalog".into(),
+                parent_id: parent.to_string(),
+            },
+        )
+    };
+    // Lose the sole target voter after the grant. The third ingress can bind
+    // the original generation but cannot acknowledge release until B returns.
+    let _target = if !matches!(placement, Ingress::Other) {
+        target_daemon
+    } else {
+        drop(target_daemon);
+        let error = api
+            .zone_unmount(owner(), "/books", "release-disjoint-mount", "")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+        let pending = api
+            .get_zone_operation("release-disjoint-mount", "")
+            .await
+            .unwrap();
+        assert_eq!(pending.status, "PENDING");
+        let restarted = b.discover(bin, &a, budget).await;
+        crate::elected_zone(&b.data, b.port(), "library").await;
+        restarted
+    };
+    let release = api
+        .zone_unmount(owner(), "/books", "release-disjoint-mount", "")
+        .await
+        .unwrap();
+    assert_eq!(release.outcome, "UNMOUNTED");
+    assert_eq!(release.mount.unwrap().i_links_count, 0);
+    let replay = c
+        .operator(budget)
+        .await
+        .zone_unmount(owner(), "/books", "release-disjoint-mount", "")
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.mount.unwrap().i_links_count, 0);
+    if matches!(placement, Ingress::Other) {
+        expect_no_pending_transfer(&a, &b, parent, target, "first-disjoint-mount").await;
+    }
 }

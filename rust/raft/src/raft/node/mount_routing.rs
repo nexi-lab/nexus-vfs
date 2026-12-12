@@ -91,12 +91,8 @@ impl ZoneConsensus<FullStateMachine> {
 
         // The target can have committed even when its reply did not arrive.
         let observed = if report_count {
-            let view = self
-                .confirmed_read(FullStateMachine::mount_reference_view)
-                .await?;
-            tokio::task::spawn_blocking(move || view.receipt_with_links(target_operation))
-                .await
-                .map_err(|e| RaftError::ProposalOutcomeUnknown(e.to_string()))??
+            self.retained_mount_with_links(target_operation)
+                .await?
                 .map(|(receipt, count)| (receipt, Some(count)))
         } else {
             self.read_mount_reference_receipt(target_operation)
@@ -123,6 +119,19 @@ impl ZoneConsensus<FullStateMachine> {
             },
             count,
         ))
+    }
+
+    /// Read the applied decision and target link count from the same quorum-backed snapshot.
+    pub(crate) async fn retained_mount_with_links(
+        &self,
+        operation: Operation,
+    ) -> Result<Option<(Receipt, i64)>> {
+        let view = self
+            .confirmed_read(FullStateMachine::mount_reference_view)
+            .await?;
+        tokio::task::spawn_blocking(move || view.receipt_with_links(operation))
+            .await
+            .map_err(|e| RaftError::ProposalOutcomeUnknown(e.to_string()))?
     }
 
     /// Check the source grant at one applied, quorum-confirmed point on the target.
@@ -235,6 +244,14 @@ impl ZoneConsensus<FullStateMachine> {
             ));
         };
         let work = QueuedMountTransfer::from_change(parent, zone, target, change);
+        self.resolve_queued_on_peer(peer, work).await
+    }
+
+    pub(crate) async fn resolve_queued_on_peer(
+        &self,
+        peer: u64,
+        work: QueuedMountTransfer,
+    ) -> Result<(Receipt, i64)> {
         let observation = self
             .mount_peer(peer)
             .await?
@@ -253,7 +270,7 @@ impl ZoneConsensus<FullStateMachine> {
         zone: &str,
         parent: [u8; 16],
         id: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::transport::proto::queued_mount_confirmation::Decision>> {
         tokio::time::timeout(
             std::time::Duration::from_secs(crate::raft::PROPOSAL_TIMEOUT_SECS),
             async {
@@ -267,12 +284,12 @@ impl ZoneConsensus<FullStateMachine> {
                     })
                     .await
                     .map_err(|e| RaftError::Transport(e.to_string()))?;
-                if !acknowledged {
+                if !acknowledged.confirmed {
                     return Err(RaftError::ProposalOutcomeUnknown(
                         "parent operation is pending".into(),
                     ));
                 }
-                Ok(())
+                Ok(acknowledged.decision)
             },
         )
         .await
