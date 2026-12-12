@@ -3,7 +3,7 @@ use super::{
     separate::{file_version, run, stage},
 };
 use crate::{
-    backup::{inspect, sha256, BUDGET},
+    backup::{elected_zone, inspect, sha256, BUDGET},
     raft_member::Member,
     voting::{await_endpoints, Election},
 };
@@ -59,6 +59,10 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
     fs::create_dir(&older).unwrap();
     common::copy_stopped_data(&a.data.join("library"), &older.join("library"));
     let daemon = a.start(&released, "discovery", BUDGET).await;
+    // Both on-demand groups must elect in the new term before taking the second cut.
+    for zone in ["catalog", "library"] {
+        elected_zone(&a.data, a.port(), zone).await;
+    }
     let mut files = a.files(BUDGET).await;
     assert_eq!(file_version(&mut files, public).await, version);
     drop((files, daemon));
