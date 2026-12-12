@@ -42,7 +42,7 @@ fn boot_declaration_and_operator_keep_separate_grants_across_restarts() {
     let backend = open();
     backend
         .zone_mount(&ZoneMountRequest {
-            parent_zone_id: PARENT.into(),
+            parent: Some(PARENT.into()),
             mount_path: "/team".into(),
             target: Some(TargetZoneId(TARGET.into())),
             mutation: header("independent-team"),
@@ -133,7 +133,7 @@ fn boot_declaration_and_operator_keep_separate_grants_across_restarts() {
     );
     let release = backend
         .zone_unmount(&ZoneUnmountRequest {
-            parent_zone_id: PARENT.into(),
+            parent: Some(PARENT.into()),
             mount_path: PATH.into(),
             mutation: header("release-declared"),
             ..Default::default()

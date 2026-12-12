@@ -73,20 +73,27 @@ fn local_runtime_refuses_global_authority_before_recording_intent() {
         }),
         backend.zone_mount(&ZoneMountRequest {
             mutation: header("remote-parent"),
-            parent_zone_id: "data-zone".into(),
+            parent: Some("data-zone".into()),
             mount_path: "/nested".into(),
             target: Some(TargetZoneId("other-zone".into())),
             ..Default::default()
         }),
         backend.zone_unmount(&ZoneUnmountRequest {
             mutation: header("remote-unmount"),
-            parent_zone_id: "data-zone".into(),
+            parent: Some(
+                kernel::kernel::vfs_proto::zone_unmount_request::Parent::ParentNamespace(
+                    kernel::kernel::vfs_proto::PhysicalMountParent {
+                        zone_id: "data-zone".into(),
+                        parent_id: uuid::Uuid::new_v4().to_string(),
+                    },
+                ),
+            ),
             mount_path: "/nested".into(),
             ..Default::default()
         }),
         backend.zone_mount(&ZoneMountRequest {
             mutation: header("control-mount"),
-            parent_zone_id: contracts::ROOT_ZONE_ID.into(),
+            parent: Some(contracts::ROOT_ZONE_ID.into()),
             mount_path: "/control".into(),
             target: Some(TargetZoneId(contracts::CONTROL_ZONE_ID.into())),
             ..Default::default()
@@ -149,7 +156,7 @@ fn local_executor_retains_aged_pending_across_backend_instances() {
     assert!(executing.is_some());
     let request = ZoneUnmountRequest {
         mutation: header(operation),
-        parent_zone_id: contracts::ROOT_ZONE_ID.into(),
+        parent: Some(contracts::ROOT_ZONE_ID.into()),
         mount_path: "/absent".into(),
         ..Default::default()
     };

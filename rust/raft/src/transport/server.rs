@@ -1606,7 +1606,9 @@ impl ZoneApiService for ZoneApiServiceImpl {
             || matches!(
                 req.query.as_ref().and_then(|q| q.query.as_ref()),
                 Some(
-                    ProtoQueryVariant::GetFilePublication(_) | ProtoQueryVariant::GetMountTarget(_)
+                    ProtoQueryVariant::GetFilePublication(_)
+                        | ProtoQueryVariant::GetMountTarget(_)
+                        | ProtoQueryVariant::GetMountParent(_)
                 )
             );
         if leader_read && !node.is_leader() {
@@ -1643,6 +1645,14 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     )
                 })
             }
+            Some(ProtoQueryVariant::GetMountParent(_)) => zone_identity_result(
+                sm.mount_namespace(&req.zone_id).map(|ns| ns.id()),
+                |parent_id| {
+                    ProtoQueryResultVariant::MountParent(
+                        super::proto::nexus::raft::MountParentResult { parent_id },
+                    )
+                },
+            ),
             Some(ProtoQueryVariant::GetMountTarget(_)) => {
                 zone_identity_result(sm.mount_reference_target(), |target_id| {
                     ProtoQueryResultVariant::MountTarget(

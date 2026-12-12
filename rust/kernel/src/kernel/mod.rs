@@ -80,6 +80,31 @@ impl<T: ?Sized> RwLockExt<T> for RwLock<T> {
 /// generated module surface is shared.
 pub mod vfs_proto {
     tonic::include_proto!("nexus.grpc.vfs");
+
+    macro_rules! mount_parent_selector {
+        ($request:ident, $wire:ident) => {
+            impl From<&str> for $wire::Parent {
+                fn from(zone: &str) -> Self {
+                    Self::ParentZoneId(zone.to_owned())
+                }
+            }
+
+            impl $request {
+                /// Logical zone for path authorization and optional expected namespace.
+                pub fn mount_parent(&self) -> (&str, Option<&str>) {
+                    match &self.parent {
+                        Some($wire::Parent::ParentZoneId(zone)) => (zone, None),
+                        Some($wire::Parent::ParentNamespace(parent)) => {
+                            (&parent.zone_id, Some(&parent.parent_id))
+                        }
+                        None => ("", None),
+                    }
+                }
+            }
+        };
+    }
+    mount_parent_selector!(ZoneMountRequest, zone_mount_request);
+    mount_parent_selector!(ZoneUnmountRequest, zone_unmount_request);
 }
 
 // ── Per-syscall-family submodules ──────────────────────────────────

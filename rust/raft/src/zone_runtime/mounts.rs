@@ -1,6 +1,6 @@
 //! Resolve a public operation ID to the physical namespace that owns its outcome.
 use super::*;
-use crate::raft::mount_parent::{Id, Intent, RecordedMount, Selection, Status};
+use crate::raft::mount_parent::{Id, Intent, MountNamespace, RecordedMount, Selection, Status};
 use crate::zone_op_journal::{NamespaceMount, OperationClaim};
 use crate::ZoneHandle;
 use lib::rt::block_on_via;
@@ -9,40 +9,64 @@ fn unavailable(error: impl std::fmt::Display) -> ZoneRuntimeError {
     ZoneRuntimeError::Unavailable(error.to_string())
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct RequestedTarget<'a> {
-    pub zone: &'a str,
-    pub physical: Option<uuid::Uuid>,
+fn mount_uuid(value: &str, field: &str) -> Result<uuid::Uuid, ZoneRuntimeError> {
+    uuid::Uuid::parse_str(value)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| ZoneRuntimeError::Invalid(format!("{field} must be a non-nil UUID")))
 }
 
-impl<'a> RequestedTarget<'a> {
-    pub(super) fn parse(request: &'a ZoneMountRequest) -> Result<Self, ZoneRuntimeError> {
+#[derive(Clone, Copy)]
+pub(super) struct MountGroup<'a> {
+    pub zone: &'a str,
+    physical: Option<uuid::Uuid>,
+}
+
+impl<'a> MountGroup<'a> {
+    pub(super) fn parent((zone, id): (&'a str, Option<&str>)) -> Result<Self, ZoneRuntimeError> {
+        Ok(Self {
+            zone,
+            physical: id.map(|s| mount_uuid(s, "parent_id")).transpose()?,
+        })
+    }
+
+    pub(super) fn target(request: &'a ZoneMountRequest) -> Result<Self, ZoneRuntimeError> {
         use kernel::kernel::vfs_proto::zone_mount_request::Target;
         match request.target.as_ref() {
             Some(Target::TargetZoneId(zone)) => Ok(Self {
                 zone,
                 physical: None,
             }),
-            Some(Target::TargetVolume(volume)) => {
-                let physical = uuid::Uuid::parse_str(&volume.target_id)
-                    .ok()
-                    .filter(|id| !id.is_nil())
-                    .ok_or_else(|| {
-                        ZoneRuntimeError::Invalid("target_id must be a non-nil UUID".into())
-                    })?;
-                Ok(Self {
-                    zone: &volume.zone_id,
-                    physical: Some(physical),
-                })
-            }
+            Some(Target::TargetVolume(volume)) => Ok(Self {
+                zone: &volume.zone_id,
+                physical: Some(mount_uuid(&volume.target_id, "target_id")?),
+            }),
             None => Err(ZoneRuntimeError::Invalid("missing mount target".into())),
         }
     }
 
-    pub(super) fn request_hash(&self, parent: &str, path: &str) -> u64 {
-        match self.physical {
-            Some(id) => request_hash(b"mount-volume", &[parent, path, self.zone, &id.to_string()]),
-            None => request_hash(b"mount", &[parent, path, self.zone]),
+    pub(super) fn request_hash(self, path: &str, target: Option<Self>) -> u64 {
+        match (self.physical, target) {
+            (None, None) => request_hash(b"unmount", &[self.zone, path]),
+            (Some(id), None) => {
+                request_hash(b"unmount-namespace", &[self.zone, &id.to_string(), path])
+            }
+            (None, Some(t)) => match t.physical {
+                None => request_hash(b"mount", &[self.zone, path, t.zone]),
+                Some(id) => {
+                    request_hash(b"mount-volume", &[self.zone, path, t.zone, &id.to_string()])
+                }
+            },
+            (Some(parent), Some(t)) => {
+                let parent = parent.to_string();
+                match t.physical {
+                    None => request_hash(b"mount-namespace", &[self.zone, &parent, path, t.zone]),
+                    Some(id) => request_hash(
+                        b"mount-namespace-volume",
+                        &[self.zone, &parent, path, t.zone, &id.to_string()],
+                    ),
+                }
+            }
         }
     }
 }
@@ -57,34 +81,33 @@ pub(super) enum ParentSlot {
 pub(super) async fn select_mount_parent(
     source: &ZoneHandle,
     unmount_path: Option<&str>,
+    expected: Option<uuid::Uuid>,
 ) -> Result<ParentSlot, ZoneRuntimeError> {
     use std::ops::ControlFlow;
     let node = source.consensus_node();
     let observation = node
-        .confirmed_read(|sm| {
-            if let Some(parent) = sm.mount_parent_identity()? {
-                if parent.zone != source.zone_id() {
-                    return Err(RaftError::InvalidState("wrong parent zone".into()));
-                }
+        .confirmed_read(|sm| match sm.mount_namespace(source.zone_id())? {
+            MountNamespace::Established(parent) => {
                 let generation = unmount_path
                     .map(|path| sm.mount_generation_at(parent.id, path))
                     .transpose()?
                     .flatten();
-                return Ok(ControlFlow::Break(ParentSlot::Selected(
-                    parent.id, generation,
-                )));
+                Ok(ControlFlow::Break((parent.id, generation)))
             }
-            Ok(ControlFlow::Continue((
-                sm.mount_reference_target()?,
-                sm.mount_inventory()?,
-            )))
+            MountNamespace::Unfounded(physical) => {
+                Ok(ControlFlow::Continue((physical, sm.mount_inventory()?)))
+            }
         })
         .await
         .map_err(unavailable)?;
     let (physical, inventory) = match observation {
-        ControlFlow::Break(selected) => return Ok(selected),
+        ControlFlow::Break((id, generation)) => {
+            verify_parent(source.zone_id(), expected, Some(id))?;
+            return Ok(ParentSlot::Selected(id, generation));
+        }
         ControlFlow::Continue(unowned) => unowned,
     };
+    verify_parent(source.zone_id(), expected, physical)?;
     // Scan a stable read view outside the apply lock. Found checks the live
     // namespace again in its own transaction if another publisher races this read.
     let enrollment = |path: &str| {
@@ -113,6 +136,29 @@ pub(super) async fn select_mount_parent(
     Ok(ParentSlot::Selected(parent, None))
 }
 
+fn verify_parent(
+    zone: &str,
+    expected: Option<uuid::Uuid>,
+    observed: Option<Id>,
+) -> Result<(), ZoneRuntimeError> {
+    if let Some(expected) = expected {
+        match observed.map(uuid::Uuid::from_bytes) {
+            Some(actual) if actual == expected => {}
+            Some(actual) => {
+                return Err(ZoneRuntimeError::Conflict(format!(
+                    "zone '{zone}' selects parent {actual}, expected {expected}"
+                )))
+            }
+            None => {
+                return Err(ZoneRuntimeError::RecoveryRequired(format!(
+                    "zone '{zone}' has no physical mount namespace"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
 impl ZoneRuntimeBackend {
     fn mount_group(&self, zone: &str) -> Result<Arc<ZoneHandle>, ZoneRuntimeError> {
         self.zm
@@ -125,10 +171,11 @@ impl ZoneRuntimeBackend {
         &self,
         id: &str,
         hash: u64,
-        zone: &str,
+        requested_parent: MountGroup<'_>,
         path: &str,
-        target: Option<RequestedTarget<'_>>,
+        target: Option<MountGroup<'_>>,
     ) -> Result<ZoneReceipt, ZoneRuntimeError> {
+        let zone = requested_parent.zone;
         let (kind, receipt_zone) = target.map_or(("unmount", zone), |t| ("mount", t.zone));
         if let Some(record) = self.journal.lookup(id).map_err(unavailable)? {
             return self.resume_namespace_request(id, hash, kind, receipt_zone, record);
@@ -142,6 +189,17 @@ impl ZoneRuntimeBackend {
                     return Err(ZoneRuntimeError::NotFound(format!(
                         "mount target {expected} for '{target}' is not hosted here"
                     )));
+                }
+                if requested_parent.physical.is_some() {
+                    let parent = self.mount_group(zone)?;
+                    let selected = block_on_via(
+                        &rt,
+                        parent
+                            .consensus_node()
+                            .confirmed_read(|sm| Ok(sm.mount_namespace(zone)?.id())),
+                    )
+                    .map_err(unavailable)?;
+                    verify_parent(zone, requested_parent.physical, selected)?;
                 }
                 return self.refuse_namespace(
                     id,
@@ -184,7 +242,11 @@ impl ZoneRuntimeBackend {
         let source = self.mount_group(zone)?;
         let (parent, generation) = match block_on_via(
             &rt,
-            select_mount_parent(&source, target.is_none().then_some(path)),
+            select_mount_parent(
+                &source,
+                target.is_none().then_some(path),
+                requested_parent.physical,
+            ),
         )? {
             ParentSlot::Selected(parent, generation) => (parent, generation),
             ParentSlot::Missing => {

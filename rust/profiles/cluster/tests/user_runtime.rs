@@ -2336,7 +2336,7 @@ async fn owner_zone_runtime_preserves_scope_and_original_journal_across_restart(
             assert!(!data.join("global-data").exists());
 
             let request = ZoneUnmountRequest {
-                parent_zone_id: "root".into(),
+                parent: Some("root".into()),
                 mount_path: "/missing".into(),
                 mutation: Some(ZoneMutationHeader {
                     operation_id: "original-unmount".into(),

@@ -860,6 +860,14 @@ fn optional_uuid(bytes: Option<Vec<u8>>, name: &str) -> Result<Option<uuid::Uuid
         .transpose()
 }
 
+fn mount_uuid(bytes: Option<Vec<u8>>, name: &str) -> Result<Option<uuid::Uuid>> {
+    let id = optional_uuid(bytes, name)?;
+    if id.is_some_and(|id| id.is_nil()) {
+        return Err(TransportError::Rpc(format!("invalid nil {name}")));
+    }
+    Ok(id)
+}
+
 /// A client for the Raft cluster's client-facing API.
 ///
 /// This client is used by Python, CLI, and other external clients to
@@ -1100,14 +1108,20 @@ impl RaftApiClient {
             .confirmed_query(ProtoQueryVariant::GetMountTarget(Default::default()))
             .await?
         {
-            Value::MountTarget(reply) => {
-                let target = optional_uuid(reply.target_id, "mount target")?;
-                if target.is_some_and(|id| id.is_nil()) {
-                    return Err(TransportError::Rpc("invalid nil mount target".into()));
-                }
-                Ok(target)
-            }
+            Value::MountTarget(reply) => mount_uuid(reply.target_id, "mount target"),
             _ => Err(TransportError::Rpc("missing mount target result".into())),
+        }
+    }
+
+    /// Read the physical mount namespace through the addressed zone's quorum.
+    pub async fn get_mount_parent(&mut self) -> Result<Option<uuid::Uuid>> {
+        use super::proto::nexus::raft::raft_query_response::Result as Value;
+        match self
+            .confirmed_query(ProtoQueryVariant::GetMountParent(Default::default()))
+            .await?
+        {
+            Value::MountParent(reply) => mount_uuid(reply.parent_id, "mount parent"),
+            _ => Err(TransportError::Rpc("missing mount parent result".into())),
         }
     }
 

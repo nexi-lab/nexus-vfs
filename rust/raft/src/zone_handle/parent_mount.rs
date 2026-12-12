@@ -2,7 +2,8 @@
 use super::ZoneHandle;
 use crate::raft::{
     mount_parent::{
-        DeclaredSlot, Id, Intent, Operation, Outcome, Parent, SelectedMount, Selection, Status,
+        DeclaredSlot, Id, Intent, MountNamespace, Operation, Outcome, Parent, SelectedMount,
+        Selection, Status,
     },
     mount_references::{Decision, Operation as Transfer, Receipt},
     FullStateMachine, RaftError, Result, StorageActivationView,
@@ -21,31 +22,19 @@ impl ZoneHandle {
         authority: Option<&StorageActivationView>,
     ) -> Result<Parent> {
         let zone = self.zone_id();
-        let (existing, physical) = self
+        let namespace = self
             .node
-            .confirmed_read(|sm| {
-                let parent = sm.mount_parent_identity()?;
-                let target = if parent.is_none() {
-                    sm.mount_reference_target()?
-                } else {
-                    None
-                };
-                Ok((parent, target))
-            })
+            .confirmed_read(|sm| sm.mount_namespace(zone))
             .await?;
-        if let Some(parent) = existing {
-            if parent.zone == zone && expected.is_none_or(|id| id == parent.id) {
-                return Ok(parent);
-            }
+        if expected.is_some() && expected != namespace.id() {
             return Err(RaftError::InvalidState(
                 "original mount parent changed".into(),
             ));
         }
-        if expected.is_some() && expected != physical {
-            return Err(RaftError::InvalidState(
-                "original mount parent changed".into(),
-            ));
-        }
+        let physical = match namespace {
+            MountNamespace::Established(parent) => return Ok(parent),
+            MountNamespace::Unfounded(physical) => physical,
+        };
         let proposed = Parent {
             id: physical.unwrap_or_else(|| *uuid::Uuid::now_v7().as_bytes()),
             zone: zone.into(),

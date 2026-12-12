@@ -34,6 +34,7 @@ async fn check_default_query_on_follower(member: &Member) {
     for query in [
         raft_query::Query::GetFilePublication(Default::default()),
         raft_query::Query::GetMountTarget(Default::default()),
+        raft_query::Query::GetMountParent(Default::default()),
     ] {
         let reply = client
             .query(QueryRequest {
@@ -176,6 +177,12 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
         .await
         .unwrap()
         .expect("founder enrolled a physical mount target");
+    let original_parent = control(left_member, &config)
+        .await
+        .get_mount_parent()
+        .await
+        .unwrap()
+        .expect("the owning quorum selects a mount namespace");
     let published = control(writing, &config)
         .await
         .get_file_publication()
@@ -260,6 +267,10 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     assert_eq!(observed["publication"], published.to_string());
     let mut leader = control(elected, &config).await;
     assert_eq!(
+        leader.get_mount_parent().await.unwrap(),
+        Some(original_parent)
+    );
+    assert_eq!(
         leader.get_mount_target().await.unwrap(),
         Some(original_target)
     );
@@ -291,6 +302,10 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     assert!(
         leader.get_mount_target().await.is_err(),
         "minority certified a mount target"
+    );
+    assert!(
+        leader.get_mount_parent().await.is_err(),
+        "isolated voter certified a mount namespace"
     );
     assert_eq!(leader.get_cluster_info().await.unwrap().node_id, elected.id);
     let unavailable = elected.confirm_publication(&binary, ZONE, published);

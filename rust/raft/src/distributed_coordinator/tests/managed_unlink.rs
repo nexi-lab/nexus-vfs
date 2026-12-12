@@ -202,7 +202,7 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
     );
     let last = api
         .zone_unmount(&ZoneUnmountRequest {
-            parent_zone_id: "root".into(),
+            parent: Some("root".into()),
             mount_path: "/all".into(),
             mutation: header("release-survivor"),
             ..Default::default()
