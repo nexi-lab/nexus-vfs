@@ -9,6 +9,47 @@ use reqwest::{Client, Method};
 const PATH: &str = "/agents/books/editions/ledger";
 const BODY: &[u8] = b"owned by the published library";
 
+pub(super) struct FileGrants {
+    endpoint: String,
+    client: Client,
+    admin: String,
+}
+
+impl FileGrants {
+    pub(super) fn new(issuer: &Member, http: &str) -> Self {
+        let (ok, admin, err) = common::cli(
+            &[
+                ("NEXUS_DATA_DIR", issuer.data.to_str().unwrap()),
+                ("NEXUS_IDENTITY_DIR", issuer.identity.to_str().unwrap()),
+            ],
+            &[
+                "auth",
+                "mint",
+                "--subject-type",
+                "user",
+                "--subject-id",
+                "operator",
+                "--admin",
+            ],
+        );
+        assert!(ok, "mint administrator: {err}");
+        Self {
+            endpoint: format!("http://{http}/v2/rebac/tuples"),
+            client: Client::builder()
+                .no_proxy()
+                .timeout(BUDGET)
+                .build()
+                .unwrap(),
+            admin: admin.trim().to_owned(),
+        }
+    }
+    pub(super) async fn update(&self, method: Method, zone: &str, subject: &str, path: &str) {
+        self.client.request(method, &self.endpoint).bearer_auth(&self.admin)
+            .json(&serde_json::json!({"zone": zone, "object_type":"file","object_id":path,"relation":"viewer","subject_type":"agent","subject_id":subject}))
+            .send().await.unwrap().error_for_status().unwrap();
+    }
+}
+
 async fn observe(files: &mut common::Vfs, allowed: bool) {
     let stat = files.stat(PATH, "").await.unwrap();
     let read = files
@@ -94,22 +135,6 @@ async fn check_grants(measure_latency: bool) {
     drop(publisher.start(bin, "sharedzone", BUDGET).await);
     let alice = publisher.mint_agent("reader-alice");
     let bob = publisher.mint_agent("reader-bob");
-    let (ok, admin, err) = common::cli(
-        &[
-            ("NEXUS_DATA_DIR", publisher.data.to_str().unwrap()),
-            ("NEXUS_IDENTITY_DIR", publisher.identity.to_str().unwrap()),
-        ],
-        &[
-            "auth",
-            "mint",
-            "--subject-type",
-            "user",
-            "--subject-id",
-            "operator",
-            "--admin",
-        ],
-    );
-    assert!(ok, "mint administrator: {err}");
     let http = format!("127.0.0.1:{}", common::free_port());
     publisher.env = vec![
         ("NEXUS_REBAC_ENABLED", "true".into()),
@@ -141,29 +166,16 @@ async fn check_grants(measure_latency: bool) {
         .zone_mount("library", "/editions", "editions", "publish-editions", "")
         .await
         .unwrap();
-    let client = Client::builder()
-        .no_proxy()
-        .timeout(BUDGET)
-        .build()
-        .unwrap();
-    let tuple = |method, zone, subject| {
-        client.request(method, format!("http://{http}/v2/rebac/tuples")).bearer_auth(admin.trim())
-            .json(&serde_json::json!({"zone":zone,"object_type":"file","object_id":PATH,"relation":"viewer","subject_type":"agent","subject_id":subject}))
-    };
+    let grants = FileGrants::new(&publisher, &http);
     for (zone, subject) in [
         ("editions", "reader-alice"),
         ("sharedzone", "reader-bob"),
         ("library", "reader-bob"),
     ] {
-        tuple(Method::POST, zone, subject)
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
+        grants.update(Method::POST, zone, subject, PATH).await;
     }
     let mut local = publisher.connect_agent(&alice, BUDGET).await;
-    local.write_file(PATH, BODY, admin.trim()).await.unwrap();
+    local.write_file(PATH, BODY, &grants.admin).await.unwrap();
     observe(&mut local, true).await;
     let mut local_bob = publisher.connect_agent(&bob, BUDGET).await;
     observe(&mut local_bob, false).await;
@@ -182,12 +194,9 @@ async fn check_grants(measure_latency: bool) {
         return;
     }
 
-    tuple(Method::DELETE, "editions", "reader-alice")
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    grants
+        .update(Method::DELETE, "editions", "reader-alice", PATH)
+        .await;
     observe(&mut local, false).await;
     observe(&mut remote, false).await;
 
@@ -195,12 +204,9 @@ async fn check_grants(measure_latency: bool) {
     drop(reader_daemon);
     reader.env.clear();
     let reader_daemon = reader.discover(bin, &publisher, BUDGET).await;
-    tuple(Method::POST, "editions", "reader-alice")
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    grants
+        .update(Method::POST, "editions", "reader-alice", PATH)
+        .await;
     let mut remote = reader.connect_agent(&alice, BUDGET).await;
     let mut remote_bob = reader.connect_agent(&bob, BUDGET).await;
     observe(&mut remote, true).await;

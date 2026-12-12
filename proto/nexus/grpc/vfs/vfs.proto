@@ -473,6 +473,12 @@ message MountedPathRequest {
   string relative = 8;
   bytes agent_certificate_der = 9;
   string expected_owner_zone = 10;
+  repeated PublishedMountSlot visited = 11;
+}
+
+message PublishedMountSlot {
+  bytes parent_id = 1;
+  string slot = 2;
 }
 
 message MountedFileOwner {

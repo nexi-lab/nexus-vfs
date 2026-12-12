@@ -48,6 +48,14 @@ async fn a_reader_follows_two_consecutive_remote_mounts_to_the_original_file() {
     for (owner, parent, slot, target, parent_id, target_id) in [
         (&b, "library", "/series", "editions", zones[1].0, zones[2].1),
         (&a, "catalog", "/books", "library", zones[0].0, zones[1].1),
+        (
+            &b,
+            "library",
+            "/redirect/series",
+            "editions",
+            zones[1].0,
+            zones[2].1,
+        ),
     ] {
         let reply = owner
             .operator(BUDGET)
@@ -62,7 +70,10 @@ async fn a_reader_follows_two_consecutive_remote_mounts_to_the_original_file() {
                     zone_id: target.into(),
                     target_id: target_id.to_string(),
                 }),
-                &format!("{parent}-to-{target}"),
+                &format!(
+                    "{parent}-to-{target}-{}",
+                    slot.trim_matches('/').replace('/', "-")
+                ),
                 "",
             )
             .await
@@ -88,5 +99,102 @@ async fn a_reader_follows_two_consecutive_remote_mounts_to_the_original_file() {
             "{path}: {stat:?}; Read: {read:?}"
         );
         assert_eq!(read.unwrap(), bytes);
+    }
+    let mut ingress = a.connect_agent(&agent, BUDGET).await;
+    let mut middle = b.connect_agent(&agent, BUDGET).await;
+    ingress
+        .write_file(
+            "/agents/catalog/local/series/ledger",
+            b"original ingress",
+            "",
+        )
+        .await
+        .unwrap();
+    for (client, name, destination) in [
+        (
+            &mut writer,
+            "/agents/editions/index",
+            "/agents/catalog/local/series/ledger",
+        ),
+        (
+            &mut middle,
+            "/agents/library/redirect",
+            "/agents/catalog/local",
+        ),
+    ] {
+        let reply = client
+            .rpc()
+            .setattr(kernel::kernel::vfs_proto::SetattrRequest {
+                path: name.into(),
+                entry_type: i32::from(kernel::meta_store::DT_LINK),
+                link_target: Some(destination.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!reply.is_error, "{reply:?}");
+    }
+    for path in [
+        "/agents/catalog/books/series/index",
+        "/agents/catalog/books/redirect/series/ledger",
+    ] {
+        assert_eq!(
+            ingress.read_file(path, "").await.unwrap(),
+            b"original ingress"
+        );
+    }
+    let range = ingress
+        .rpc()
+        .batch_read(kernel::kernel::vfs_proto::BatchReadRequest {
+            items: (1..=2)
+                .map(|offset| kernel::kernel::vfs_proto::BatchReadItemRequest {
+                    path: "/agents/catalog/books/series/ledger".into(),
+                    offset,
+                    length: Some(3),
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .results;
+    assert_eq!(range.len(), 2);
+    for (item, offset) in range.iter().zip(1..=2) {
+        assert!(
+            !item.is_error && item.content == bytes[offset..offset + 3],
+            "{item:?}"
+        );
+    }
+
+    #[cfg(feature = "http-api")]
+    {
+        drop(_b);
+        let mut b = b;
+        let http = format!("127.0.0.1:{}", common::free_port());
+        let grants = super::grants::FileGrants::new(&a, &http);
+        b.env = vec![
+            ("NEXUS_REBAC_ENABLED", "true".into()),
+            ("NEXUS_HTTP_ADDR", http),
+        ];
+        let _middle = b.discover(bin, &a, BUDGET).await;
+        crate::elected_zone(&b.data, b.port(), "library").await;
+        let path = "/agents/catalog/books/series/ledger";
+        grants
+            .update(reqwest::Method::POST, "library", "reader", path)
+            .await;
+        let stat = ingress.stat(path, "").await.unwrap();
+        assert!(stat.is_error && !stat.found, "{stat:?}");
+        let error: serde_json::Value = serde_json::from_slice(&stat.error_payload).unwrap();
+        assert_eq!(
+            error["code"],
+            contracts::RpcErrorCode::PermissionError as i32
+        );
+        assert!(ingress.read_file(path, "").await.is_err());
+        grants
+            .update(reqwest::Method::POST, "editions", "reader", path)
+            .await;
+        assert_eq!(ingress.read_file(path, "").await.unwrap(), bytes);
     }
 }
