@@ -225,6 +225,33 @@ mod tests {
         early_singleton_read(false).await;
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
+    #[tokio::test]
+    async fn confirmed_read_deadline_covers_waiting_for_the_state_machine() {
+        let (handle, mut driver, _dir) = node(1, &[]);
+        campaign(&handle, &mut driver);
+        driver.advance().await.unwrap();
+        let mut read = Box::pin(handle.confirmed_read(|_| -> crate::raft::Result<()> {
+            panic!("a timed-out read must not evaluate its query")
+        }));
+        assert!(poll(&mut read).is_pending());
+        driver.process_messages();
+        driver.advance().await.unwrap();
+        assert!(driver.pending_reads_by_ctx.is_empty() && driver.applied_waiters.is_empty());
+
+        let state = handle.state_machine_arc();
+        let writer = state.write().await;
+        assert!(poll(&mut read).is_pending());
+        let result = tokio::time::timeout(3 * crate::raft::REPLICA_READ_BUDGET, read)
+            .await
+            .expect("the read budget must also bound lock acquisition");
+        assert!(matches!(
+            result,
+            Err(crate::raft::RaftError::ReadBarrierTimeout)
+        ));
+        drop(writer);
+    }
+
     #[tokio::test]
     async fn cancelled_read_is_removed_before_election() {
         let (handle, mut driver, _dir) = node(1, &[]);
