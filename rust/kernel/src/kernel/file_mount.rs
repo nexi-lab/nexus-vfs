@@ -92,6 +92,24 @@ impl BatchFileViews {
     }
 }
 
+/// The captured terminal route for a confirmed physical publication.
+pub struct PublishedFileRoute {
+    pub(super) selection: crate::vfs_router::RemoteMountPath,
+    pub(super) route: RouteResult,
+    pub(super) subtree: String,
+    pub(super) identity: usize,
+}
+
+impl PublishedFileRoute {
+    pub fn owner_zone(&self) -> &str {
+        &self.route.zone_id
+    }
+
+    pub fn visible_path(&self) -> String {
+        self.selection.visible_path()
+    }
+}
+
 impl super::Kernel {
     pub(super) fn locate_file_path(
         &self,
@@ -108,6 +126,21 @@ impl super::Kernel {
                 .map_err(|e| KernelError::InvalidPath(e.to_string()))?;
         }
         Ok(location)
+    }
+
+    pub fn open_published_file(
+        &self,
+        selection: crate::vfs_router::RemoteMountPath,
+        subtree: String,
+        identity: usize,
+    ) -> Result<PublishedFileRoute, KernelError> {
+        let route = self.published_file_route(&selection, &subtree, identity)?;
+        Ok(PublishedFileRoute {
+            selection,
+            subtree,
+            identity,
+            route,
+        })
     }
 
     pub(super) fn published_file_route(

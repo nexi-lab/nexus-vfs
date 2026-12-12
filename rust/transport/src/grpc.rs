@@ -48,8 +48,8 @@ use kernel::kernel::vfs_proto::{
     WriteRequest, WriteResponse,
 };
 use kernel::kernel::vfs_proto::{
-    MountedFileReadRequest, MountedFileReadResponse, MountedPathRequest, NativeFileReadRequest,
-    NativeFileReadResponse, NativeSourceRequest,
+    MountedFileOwner, MountedFileReadRequest, MountedFileReadResponse, MountedPathRequest,
+    NativeFileReadRequest, NativeFileReadResponse, NativeSourceRequest,
 };
 use kernel::kernel::{Kernel, KernelError, OperationContext};
 use kernel::Permission;
@@ -854,8 +854,10 @@ impl NexusVfsService for VfsServiceImpl {
         if !body.zone_id.is_empty() {
             ctx.zone_id.clone_from(&body.zone_id);
         }
-        if let Err(status) = self.authorize_path(&body.path, Permission::Read, &ctx) {
-            return Ok(Response::new(error_stat(status)));
+        if peer_probe || self.peer_mounts.get().is_none() {
+            if let Err(status) = self.authorize_path(&body.path, Permission::Read, &ctx) {
+                return Ok(Response::new(error_stat(status)));
+            }
         }
         let observation = if peer_probe {
             if ctx.subject_type != "node" && !ctx.is_system {
@@ -969,6 +971,13 @@ impl NexusVfsService for VfsServiceImpl {
             ));
         }
         Ok(Response::new(response))
+    }
+
+    async fn resolve_mounted_file_owner(
+        &self,
+        req: Request<MountedPathRequest>,
+    ) -> Result<Response<MountedFileOwner>, Status> {
+        self.published_file_owner(req).await.map(Response::new)
     }
 
     async fn read_mounted_file(
@@ -1698,14 +1707,14 @@ impl NexusVfsService for VfsServiceImpl {
         if !body.zone_id.is_empty() {
             ctx.zone_id.clone_from(&body.zone_id);
         }
-        for path in &body.paths {
-            self.authorize_path(path, Permission::Read, &ctx)?;
-        }
         let results = if self.peer_mounts.get().is_some() {
             self.shared_stats(&req, &body.paths, &ctx)
                 .await
                 .map_err(stat_status)?
         } else {
+            for path in &body.paths {
+                self.authorize_path(path, Permission::Read, &ctx)?;
+            }
             self.kernel
                 .try_stat_batch(&body.paths, &ctx.zone_id)
                 .map_err(stat_status)?
@@ -2486,6 +2495,13 @@ pub(crate) mod tests {
             _: Request<NativeFileReadRequest>,
         ) -> Result<Response<NativeFileReadResponse>, Status> {
             Err(Status::unimplemented("test hub has no native mounts"))
+        }
+
+        async fn resolve_mounted_file_owner(
+            &self,
+            _: Request<MountedPathRequest>,
+        ) -> Result<Response<MountedFileOwner>, Status> {
+            Err(Status::unimplemented("test hub has no mounted files"))
         }
 
         async fn read_mounted_file(

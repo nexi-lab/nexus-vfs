@@ -1,4 +1,8 @@
 //! Mount a target in a separately placed parent through an unrelated control member.
+#[cfg(feature = "http-api")]
+#[path = "mounted_file_grants.rs"]
+mod grants;
+
 use super::{common, published_mount, Member};
 use kernel::kernel::vfs_proto::{
     zone_mount_request, zone_status_response::Presence, PhysicalMountParent, PhysicalMountTarget,
@@ -695,6 +699,7 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
     assert!(!missing.is_error && !missing.found, "{missing:?}");
     let generation = published_mount::generation(&parent, parent_id, "catalog", "/books").await;
     let request = MountedPathRequest {
+        expected_owner_zone: "library".into(),
         parent_zone: "catalog".into(),
         parent_id: parent_id.into_bytes().into(),
         slot: "/books".into(),
@@ -728,6 +733,25 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
                 tonic::Code::PermissionDenied
             );
         } else {
+            let mut wrong_owner = request.clone();
+            wrong_owner.expected_owner_zone = "catalog".into();
+            assert_eq!(
+                relay
+                    .stat_mounted_file(wrong_owner.clone())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::FailedPrecondition
+            );
+            let read = kernel::kernel::vfs_proto::MountedFileReadRequest {
+                source: Some(wrong_owner),
+                response_budget: 1024,
+                ..Default::default()
+            };
+            assert_eq!(
+                relay.read_mounted_file(read).await.unwrap_err().code(),
+                tonic::Code::FailedPrecondition
+            );
             let mut stale = request.clone();
             stale.generation += 1;
             assert!(relay.stat_mounted_file(stale).await.is_err());

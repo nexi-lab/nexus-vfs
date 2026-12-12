@@ -14,6 +14,7 @@ pub struct Member {
     pub data: PathBuf,
     pub identity: PathBuf,
     address: String,
+    pub env: Vec<(&'static str, String)>,
     pub tls: TlsConfig,
 }
 
@@ -30,6 +31,7 @@ impl Member {
             id,
             data,
             identity: root.join(format!("identity-{id}")),
+            env: Vec::new(),
             address: format!("127.0.0.1:{}", free_port()),
             tls: TlsConfig {
                 cert_pem: std::fs::read(tls.join("node.pem")).unwrap(),
@@ -170,6 +172,13 @@ impl Member {
         } else {
             "--node-home"
         };
+        let mut env = vec![
+            ("NEXUS_IDENTITY_DIR", self.identity.to_str().unwrap()),
+            ("NEXUS_ADVERTISE_ADDR", &self.address),
+            topology,
+            ("RUST_LOG", LOG_FILTER),
+        ];
+        env.extend(self.env.iter().map(|(key, value)| (*key, value.as_str())));
         Daemon::spawn_binary(
             binary,
             &[
@@ -178,12 +187,7 @@ impl Member {
                 "--bind-addr",
                 &self.address,
             ],
-            &[
-                ("NEXUS_IDENTITY_DIR", self.identity.to_str().unwrap()),
-                ("NEXUS_ADVERTISE_ADDR", &self.address),
-                topology,
-                ("RUST_LOG", LOG_FILTER),
-            ],
+            &env,
         )
     }
 

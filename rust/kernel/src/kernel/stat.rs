@@ -66,18 +66,44 @@ impl Kernel {
         self.try_stat(path, zone).ok().flatten()
     }
 
-    fn stat_target(&self, path: &str, zone: &str) -> Result<StatTarget, KernelError> {
-        validate_path_fast(path)?;
+    fn stat_target(
+        &self,
+        path: &str,
+        zone: &str,
+        caller: Option<&super::OperationContext>,
+    ) -> Result<StatTarget, KernelError> {
+        if let Some(ctx) = caller {
+            Self::validate_metadata_access(path, ctx)?;
+        } else {
+            validate_path_fast(path)?;
+        }
+        let authorize = |route: Option<&RouteResult>| match caller {
+            Some(ctx) => {
+                self.check_permission_with_route(path, route, crate::Permission::Read, ctx)
+            }
+            None => Ok(()),
+        };
         if self.trie.lookup(path).is_some() {
+            authorize(None)?;
             return Ok(StatTarget::Observed(None));
         }
         if let Some(stat) = self.zones_view_stat(path) {
+            authorize(None)?;
             return Ok(StatTarget::Observed(Some(stat)));
         }
-        match self.locate_file_path(path, zone)? {
-            PathLocation::Remote(mount) => Ok(StatTarget::Remote(mount)),
-            PathLocation::Local(Some(route)) => Ok(self.mounted_stat_target(path, route)),
-            PathLocation::Local(None) => self.unmounted_stat(path).map(StatTarget::Observed),
+        match self.locate_file_path(path, zone) {
+            Ok(PathLocation::Remote(mount)) => Ok(StatTarget::Remote(mount)),
+            Ok(PathLocation::Local(route)) => {
+                authorize(route.as_ref())?;
+                match route {
+                    Some(r) => Ok(self.mounted_stat_target(path, r)),
+                    None => self.unmounted_stat(path).map(StatTarget::Observed),
+                }
+            }
+            Err(error) => {
+                authorize(None)?;
+                Err(error)
+            }
         }
     }
 
@@ -112,7 +138,7 @@ impl Kernel {
         self.observe_stat_target(
             path,
             zone,
-            self.stat_target(path, zone)?,
+            self.stat_target(path, zone, None)?,
             lookup_misses,
             finish,
         )
@@ -152,13 +178,11 @@ impl Kernel {
     /// Resume in the confirmed target instance and authorize the original spelling on its route.
     pub fn prepare_mounted_stat(
         &self,
-        selected: &RemoteMountPath,
-        subtree: &str,
-        identity: usize,
+        file: super::PublishedFileRoute,
         ctx: &super::OperationContext,
     ) -> Result<PreparedStat, KernelError> {
-        let route = self.published_file_route(selected, subtree, identity)?;
-        let path = selected.visible_path();
+        let path = file.visible_path();
+        let route = file.route;
         self.check_metadata_permission_at(&path, Some(&route), crate::Permission::Read, ctx)?;
         let target = self.mounted_stat_target(&path, route);
         self.observe_stat_target(
@@ -175,7 +199,7 @@ impl Kernel {
         paths: &[String],
         zone: &str,
     ) -> Result<Vec<Option<StatResult>>, KernelError> {
-        self.observe_stat_batch(paths, zone, namespace_stats, |p, route, lookup| {
+        self.observe_stat_batch(paths, zone, None, namespace_stats, |p, route, lookup| {
             self.finish_stat(p, zone, route, lookup, true)
         })
     }
@@ -190,10 +214,16 @@ impl Kernel {
         let finish = |p: &str, route, lookup| self.finish_shared_stat(p, route, lookup, ctx, true);
         if let [path] = paths {
             return self
-                .observe_stat(path, &ctx.zone_id, shared_stat_misses, finish)
+                .observe_stat_target(
+                    path,
+                    &ctx.zone_id,
+                    self.stat_target(path, &ctx.zone_id, Some(ctx))?,
+                    shared_stat_misses,
+                    finish,
+                )
                 .map(|s| vec![s]);
         }
-        self.observe_stat_batch(paths, &ctx.zone_id, shared_stat_misses, finish)
+        self.observe_stat_batch(paths, &ctx.zone_id, Some(ctx), shared_stat_misses, finish)
     }
 
     fn finish_shared_stat(
@@ -205,18 +235,10 @@ impl Kernel {
         fan_out: bool,
     ) -> Result<PreparedStat, KernelError> {
         match lookup {
-            SharedStatLookup::Native(sources) => {
-                self.check_metadata_permission_at(
-                    path,
-                    Some(&route),
-                    crate::Permission::Read,
-                    ctx,
-                )?;
-                Ok(PreparedStat::Native {
-                    zone: route.zone_id,
-                    sources,
-                })
-            }
+            SharedStatLookup::Native(sources) => Ok(PreparedStat::Native {
+                zone: route.zone_id,
+                sources,
+            }),
             SharedStatLookup::Namespace(lookup) => self
                 .finish_stat(path, &ctx.zone_id, route, lookup, fan_out)
                 .map(PreparedStat::Observed),
@@ -227,6 +249,7 @@ impl Kernel {
         &self,
         paths: &[String],
         zone: &str,
+        caller: Option<&super::OperationContext>,
         lookup_misses: impl Fn(&dyn MetaStore, &[&str]) -> Result<Vec<L>, MetaStoreError>,
         finish: impl Fn(&str, RouteResult, L) -> Result<T, KernelError>,
     ) -> Result<Vec<T>, KernelError> {
@@ -236,7 +259,7 @@ impl Kernel {
         let mut groups = BTreeMap::new();
         let mut views = BatchFileViews::default();
         for (index, path) in paths.iter().enumerate() {
-            match self.stat_target(path, zone)? {
+            match self.stat_target(path, zone, caller)? {
                 StatTarget::Remote(mount) => results[index] = T::remote(mount)?,
                 StatTarget::Observed(result) => results[index] = result.into(),
                 StatTarget::Mount(route) => {

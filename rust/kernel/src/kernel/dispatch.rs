@@ -224,6 +224,14 @@ impl Kernel {
         permission: Permission,
         ctx: &OperationContext,
     ) -> Result<(), KernelError> {
+        Self::validate_metadata_access(path, ctx)?;
+        self.check_permission_with_route(path, route, permission, ctx)
+    }
+
+    pub(super) fn validate_metadata_access(
+        path: &str,
+        ctx: &OperationContext,
+    ) -> Result<(), KernelError> {
         validate_path_fast(path)?;
         if !ctx.is_admin && !ctx.is_system && (path == "/__sys__" || path.starts_with("/__sys__/"))
         {
@@ -231,7 +239,21 @@ impl Kernel {
                 "system metadata requires an administrator".into(),
             ));
         }
-        self.check_permission_with_route(path, route, permission, ctx)
+        Ok(())
+    }
+
+    /// Check the visible path against the zone resolved by the authenticated storage member.
+    pub fn check_published_read(
+        &self,
+        path: &str,
+        owner_zone: &str,
+        ctx: &OperationContext,
+    ) -> Result<(), KernelError> {
+        Self::validate_metadata_access(path, ctx)?;
+        if let Some(provider) = self.permission_provider.load().as_ref() {
+            provider.check_published_read(path, owner_zone, ctx)?;
+        }
+        Ok(())
     }
 
     /// Variant of [`Self::check_permission`] that passes a

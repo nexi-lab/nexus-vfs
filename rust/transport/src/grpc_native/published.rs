@@ -5,10 +5,12 @@ use crate::grpc::{
 };
 use kernel::kernel::vfs_proto::{
     mounted_file_read_response::Result as ReadReply,
-    nexus_vfs_service_client::NexusVfsServiceClient, MountedFileReadRequest,
+    nexus_vfs_service_client::NexusVfsServiceClient, MountedFileOwner, MountedFileReadRequest,
     MountedFileReadResponse, MountedPathRequest, StatResponse,
 };
-use kernel::kernel::{KernelError, MountedFileRead, OperationContext, PreparedStat};
+use kernel::kernel::{
+    KernelError, MountedFileRead, OperationContext, PreparedStat, PublishedFileRoute,
+};
 use kernel::vfs_router::{MountBinding, RemoteMountPath};
 use std::{num::NonZeroU64, time::Duration};
 use tokio::time::{timeout_at, Instant};
@@ -50,16 +52,20 @@ fn decode_mount(body: MountedPathRequest) -> Result<RemoteMountPath, Status> {
     Ok(path)
 }
 
+pub(super) struct PublishedReader {
+    client: NexusVfsServiceClient<tonic::transport::Channel>,
+    request: MountedPathRequest,
+    visible: String,
+    deadline: Instant,
+}
+
 impl VfsServiceImpl {
-    async fn with_published_member<T, F: std::future::Future<Output = Result<T, KernelError>>>(
+    pub(super) async fn authorize_published_member(
         &self,
-        path: RemoteMountPath,
+        path: &RemoteMountPath,
         certificate: Option<&[u8]>,
-        observe: impl FnOnce(
-            NexusVfsServiceClient<tonic::transport::Channel>,
-            Request<MountedPathRequest>,
-        ) -> F,
-    ) -> Result<T, KernelError> {
+        ctx: &OperationContext,
+    ) -> Result<PublishedReader, KernelError> {
         let deadline = Instant::now() + Duration::from_secs(10);
         timeout_at(deadline, async {
             let agent = certificate.ok_or_else(|| {
@@ -85,42 +91,68 @@ impl VfsServiceImpl {
                 .channel_for_node(&address.endpoint, member)
                 .await
                 .map_err(unavailable)?;
-            let client = NexusVfsServiceClient::new(channel)
+            let mut client = NexusVfsServiceClient::new(channel)
                 .max_decoding_message_size(self.max_message_bytes)
                 .max_encoding_message_size(self.max_message_bytes);
-            let mut request = Request::new(MountedPathRequest {
-                parent_zone: path.parent_zone,
-                slot: path.slot,
+            let mut body = MountedPathRequest {
+                parent_zone: path.parent_zone.clone(),
+                slot: path.slot.clone(),
                 parent_id: path.binding.parent_id.into(),
                 generation: path.binding.generation,
-                target_zone: path.target_zone,
+                target_zone: path.target_zone.clone(),
                 target_id: path.binding.target_id.into(),
-                surface: path.surface,
-                relative: path.relative,
+                surface: path.surface.clone(),
+                relative: path.relative.clone(),
                 agent_certificate_der: agent.into(),
-            });
-            request.set_timeout(deadline.saturating_duration_since(Instant::now()));
-            observe(client, request).await
+                expected_owner_zone: String::new(),
+            };
+            let mut probe = Request::new(body.clone());
+            probe.set_timeout(deadline.saturating_duration_since(Instant::now()));
+            let zone = client
+                .resolve_mounted_file_owner(probe)
+                .await
+                .map_err(observation_error)?
+                .into_inner()
+                .zone;
+            contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, &zone)
+                .map_err(unavailable)?;
+            let visible = path.visible_path();
+            let caller = ctx.clone();
+            let kernel = self.kernel.clone();
+            let (visible, zone) = run_blocking(move || {
+                kernel.check_published_read(&visible, &zone, &caller)?;
+                Ok::<_, KernelError>((visible, zone))
+            })
+            .await
+            .map_err(unavailable)??;
+            body.expected_owner_zone = zone;
+            Ok(PublishedReader {
+                client,
+                request: body,
+                visible,
+                deadline,
+            })
         })
         .await
         .map_err(|_| unavailable("published mount observation deadline expired"))?
     }
+}
 
-    pub(super) async fn remote_mount_stat(
-        &self,
-        path: RemoteMountPath,
-        certificate: Option<&[u8]>,
-    ) -> Result<StatResponse, KernelError> {
-        let visible = path.visible_path();
-        self.with_published_member(path, certificate, |mut client, request| async move {
-            let stat = client
+impl PublishedReader {
+    pub(super) async fn stat(mut self) -> Result<StatResponse, KernelError> {
+        let expected = self.request.expected_owner_zone.clone();
+        let mut request = Request::new(self.request);
+        request.set_timeout(self.deadline.saturating_duration_since(Instant::now()));
+        timeout_at(self.deadline, async {
+            let stat = self
+                .client
                 .stat_mounted_file(request)
                 .await
                 .map_err(observation_error)?
                 .into_inner();
             if stat.is_error
                 || (stat.found
-                    && (stat.path != visible || stat.zone_id.is_empty() || stat.size < 0))
+                    && (stat.path != self.visible || stat.zone_id != expected || stat.size < 0))
             {
                 return Err(unavailable(
                     "published mount returned invalid file attributes",
@@ -129,28 +161,28 @@ impl VfsServiceImpl {
             Ok(stat)
         })
         .await
+        .map_err(|_| unavailable("published mount observation deadline expired"))?
     }
 
-    pub(super) async fn remote_mount_read(
-        &self,
-        path: RemoteMountPath,
-        certificate: Option<&[u8]>,
+    pub(super) async fn read(
+        mut self,
         range: contracts::FileRange,
         budget: usize,
     ) -> Result<ReadReply, KernelError> {
-        let visible = path.visible_path();
-        self.with_published_member(path, certificate, |mut client, request| async move {
-            let request = request.map(|source| MountedFileReadRequest {
-                source: Some(source),
-                offset: range.offset,
-                length: range.length,
-                response_budget: budget as u64,
-            });
-            let reply = client
+        let mut request = Request::new(MountedFileReadRequest {
+            source: Some(self.request),
+            offset: range.offset,
+            length: range.length,
+            response_budget: budget as u64,
+        });
+        request.set_timeout(self.deadline.saturating_duration_since(Instant::now()));
+        timeout_at(self.deadline, async {
+            let reply = self
+                .client
                 .read_mounted_file(request)
                 .await
                 .map_err(|e| match e.code() {
-                    tonic::Code::NotFound => KernelError::FileNotFound(visible),
+                    tonic::Code::NotFound => KernelError::FileNotFound(self.visible),
                     tonic::Code::InvalidArgument => KernelError::InvalidPath(e.message().into()),
                     _ => observation_error(e),
                 })?
@@ -175,14 +207,18 @@ impl VfsServiceImpl {
             }
         })
         .await
+        .map_err(|_| unavailable("published mount observation deadline expired"))?
     }
+}
 
+impl VfsServiceImpl {
     async fn published_source(
         &self,
         request: Request<MountedPathRequest>,
+        observing: bool,
     ) -> Result<
         (
-            RemoteMountPath,
+            PublishedFileRoute,
             nexus_raft::transport::PublishedMountSource,
             OperationContext,
             Vec<u8>,
@@ -194,6 +230,7 @@ impl VfsServiceImpl {
         let mut body = request.into_inner();
         let certificate = std::mem::take(&mut body.agent_certificate_der);
         let ctx = self.relayed_agent(&certificate)?;
+        let expected = std::mem::take(&mut body.expected_owner_zone);
         let path = decode_mount(body)?;
         let peers = self
             .peer_mounts
@@ -203,7 +240,26 @@ impl VfsServiceImpl {
             .registry()?
             .accept_published_mount(relay, &path)
             .await?;
-        Ok((path, source, ctx, certificate))
+        let kernel = self.kernel.clone();
+        let subtree = source.subtree().to_owned();
+        let identity = source.storage_identity();
+        let file = run_blocking(move || kernel.open_published_file(path, subtree, identity))
+            .await?
+            .map_err(stat_status)?;
+        if observing && file.owner_zone() != expected {
+            return Err(Status::failed_precondition("published file owner changed"));
+        }
+        Ok((file, source, ctx, certificate))
+    }
+
+    pub(crate) async fn published_file_owner(
+        &self,
+        req: Request<MountedPathRequest>,
+    ) -> Result<MountedFileOwner, Status> {
+        let (file, _, _, _) = self.published_source(req, false).await?;
+        Ok(MountedFileOwner {
+            zone: file.owner_zone().into(),
+        })
     }
 
     pub(crate) async fn read_published_mount(
@@ -218,18 +274,14 @@ impl VfsServiceImpl {
         let budget = self
             .max_message_bytes
             .min(usize::try_from(body.response_budget).unwrap_or(usize::MAX));
-        let (path, source, ctx, certificate) = self
-            .published_source(req.map(|r| r.source.unwrap_or_default()))
+        let (file, source, ctx, certificate) = self
+            .published_source(req.map(|r| r.source.unwrap_or_default()), true)
             .await?;
-        let visible = path.visible_path();
+        let visible = file.visible_path();
         let context = ctx.clone();
         let kernel = self.kernel.clone();
-        let subtree = source.subtree().to_owned();
-        let identity = source.storage_identity();
-        let read = run_blocking(move || {
-            kernel.read_mounted_file(&path, &subtree, identity, &context, range, budget)
-        })
-        .await?;
+        let read =
+            run_blocking(move || kernel.read_mounted_file(file, &context, range, budget)).await?;
         let result = match read {
             Ok(MountedFileRead::Link(path)) => Ok(ReadReply::Link(path)),
             Ok(MountedFileRead::File(read)) => Ok(ReadReply::File(read_response(read))),
@@ -253,16 +305,13 @@ impl VfsServiceImpl {
         &self,
         request: Request<MountedPathRequest>,
     ) -> Result<StatResponse, Status> {
-        let (path, source, ctx, certificate) = self.published_source(request).await?;
+        let (file, source, ctx, certificate) = self.published_source(request, true).await?;
         let kernel = self.kernel.clone();
-        let subtree = source.subtree().to_owned();
-        let identity = source.storage_identity();
-        let visible = path.visible_path();
+        let visible = file.visible_path();
         let context = ctx.clone();
-        let prepared =
-            run_blocking(move || kernel.prepare_mounted_stat(&path, &subtree, identity, &context))
-                .await?
-                .map_err(stat_status)?;
+        let prepared = run_blocking(move || kernel.prepare_mounted_stat(file, &context))
+            .await?
+            .map_err(stat_status)?;
         let result = match prepared {
             PreparedStat::Observed(stat) => stat_response(stat),
             PreparedStat::Native { zone, sources } => {
