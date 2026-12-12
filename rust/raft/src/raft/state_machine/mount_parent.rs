@@ -9,7 +9,7 @@ pub(super) use inspection::copy_database;
 #[cfg(all(feature = "grpc", has_protos))]
 pub use inspection::{
     inspect_original_mount_backup, inspect_published_mounts, read_original_mount_backup,
-    OriginalMountBackup, PublishedMounts, VerifiedMountReplica,
+    OriginalMountBackup, OriginalMountTarget, PublishedMounts, VerifiedMountReplica,
 };
 
 pub(super) const NAMESPACE: &str = "zone-mount-parent-v1";
