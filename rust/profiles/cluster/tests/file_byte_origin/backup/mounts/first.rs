@@ -192,18 +192,22 @@ async fn exercise_original_enrollment(identified: bool) {
     let no_route = run(&founder, "recover-mounts", &evidence, &custody, target_id);
     assert!(!no_route.status.success() && no_route.stdout.is_empty());
     assert!(String::from_utf8_lossy(&no_route.stderr).contains("original parent and paths"));
-    let enroll = || {
-        json_output(run(
-            &founder,
-            "enroll-mount-target",
-            &evidence,
-            &custody,
-            target_id,
-        ))
-    };
-    let enrollment = enroll();
+    let enroll = |id| run(&founder, "enroll-mount-target", &evidence, &custody, id);
+    if !identified {
+        let working = image(&founder.data, "library");
+        let missing = enroll(None);
+        assert!(!missing.status.success() && missing.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&missing.stderr).contains("supply --target-id"),
+            "{missing:?}"
+        );
+        assert_eq!(image(&founder.data, "library"), working);
+    }
+    let first_id = if identified { None } else { Some(target_id) };
+    let enrollment = json_output(enroll(first_id));
     assert_eq!(enrollment["target_id"], target_id.to_string());
-    assert_eq!(enroll(), enrollment);
+    assert_eq!(json_output(enroll(None)), enrollment);
+    assert_eq!(json_output(enroll(Some(target_id))), enrollment);
     assert_eq!(image(&custody, "library"), target);
 
     let daemon = founder.start(common::bin(), "discovery", BUDGET).await;

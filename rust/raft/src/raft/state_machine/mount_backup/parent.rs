@@ -215,6 +215,27 @@ impl MountBackup {
         )
     }
 
+    /// Return the UUID already enrolled for this exact stopped target cut.
+    pub fn enrolled_target_at(
+        &self,
+        working: &crate::raft::ZonePersistence,
+    ) -> Result<Option<Uuid>> {
+        use crate::raft::state_machine::{inspection, mount_references, FullStateMachine};
+        working.require_retained_backup()?;
+        inspection::with_namespace(working, |position, _, rows| {
+            let Some(target) = mount_references::target_in(rows)? else {
+                return Ok(None);
+            };
+            let op = TargetOp::EnrollOriginal {
+                target,
+                backup: self.commitment(&position.zone),
+            };
+            Ok(FullStateMachine::receipt_in(rows, op)?
+                .filter(|r| r.decision == Decision::Accepted)
+                .map(|_| Uuid::from_bytes(target)))
+        })
+    }
+
     /// Check the stopped replica before choosing the cold-open or committed-resume path.
     /// The running group confirms custody again through Raft before adopting a route.
     pub fn enrolled_at(
@@ -223,23 +244,13 @@ impl MountBackup {
         enrollment: MountEnrollment,
     ) -> Result<bool> {
         use crate::raft::state_machine::{inspection, FullStateMachine};
+        if let MountEnrollment::Target(id) = enrollment {
+            return Ok(self.enrolled_target_at(working)? == Some(id));
+        }
         working.require_retained_backup()?;
-        inspection::with_namespace(working, |position, _, rows| match enrollment {
-            MountEnrollment::Parent => {
-                let (parent, backup) = self.parent_identity(&position.zone);
-                Ok(
-                    FullStateMachine::original_parent_matches_in(rows, &parent, backup)?
-                        == Some(true),
-                )
-            }
-            MountEnrollment::Target(id) => {
-                let op = TargetOp::EnrollOriginal {
-                    target: *id.as_bytes(),
-                    backup: self.commitment(&position.zone),
-                };
-                Ok(FullStateMachine::receipt_in(rows, op)?
-                    .is_some_and(|r| r.decision == Decision::Accepted))
-            }
+        inspection::with_namespace(working, |position, _, rows| {
+            let (parent, backup) = self.parent_identity(&position.zone);
+            Ok(FullStateMachine::original_parent_matches_in(rows, &parent, backup)? == Some(true))
         })
     }
 }
