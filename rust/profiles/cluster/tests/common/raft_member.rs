@@ -75,6 +75,16 @@ impl Member {
         zone: &str,
         expected: uuid::Uuid,
     ) -> std::process::Output {
+        self.inspect_zone(binary, "file-publication", zone, Some(expected))
+    }
+
+    pub fn inspect_zone(
+        &self,
+        binary: &str,
+        command: &str,
+        zone: &str,
+        expected: Option<uuid::Uuid>,
+    ) -> std::process::Output {
         let mut cmd = std::process::Command::new(binary);
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("NEXUS_") {
@@ -85,16 +95,11 @@ impl Member {
             .arg(&self.data)
             .arg("--identity-dir")
             .arg(&self.identity)
-            .args([
-                "--bind-addr",
-                &self.address,
-                "file-publication",
-                zone,
-                "--expect",
-                &expected.to_string(),
-            ])
-            .output()
-            .unwrap()
+            .args(["--bind-addr", &self.address, command, zone]);
+        if let Some(id) = expected {
+            cmd.args(["--expect", &id.to_string()]);
+        }
+        cmd.output().unwrap()
     }
 
     /// Open this member's Raft service with its original disk, Node identity and listener.

@@ -44,6 +44,23 @@ use crate::ca_issuer::{AgentBundle, CaIssuerSlot, LocalNodeRenewerSlot, NOT_CA_H
 use crate::foreign_ca_registrar::ForeignCaRegistrarSlot;
 use crate::key_minter::{KeyMinterSlot, MintKeyParams};
 
+fn zone_identity_result(
+    identity: crate::raft::Result<Option<[u8; 16]>>,
+    encode: impl FnOnce(Option<Vec<u8>>) -> ProtoQueryResultVariant,
+) -> RaftQueryResponse {
+    match identity {
+        Ok(id) => RaftQueryResponse {
+            success: true,
+            result: Some(encode(id.map(Vec::from))),
+            ..Default::default()
+        },
+        Err(error) => RaftQueryResponse {
+            error: Some(error.to_string()),
+            ..Default::default()
+        },
+    }
+}
+
 fn session_credential_response(
     result: std::result::Result<AgentBundle, String>,
 ) -> Response<MintSessionAgentResponse> {
@@ -1588,7 +1605,9 @@ impl ZoneApiService for ZoneApiServiceImpl {
         let leader_read = req.read_from_leader
             || matches!(
                 req.query.as_ref().and_then(|q| q.query.as_ref()),
-                Some(ProtoQueryVariant::GetFilePublication(_))
+                Some(
+                    ProtoQueryVariant::GetFilePublication(_) | ProtoQueryVariant::GetMountTarget(_)
+                )
             );
         if leader_read && !node.is_leader() {
             let peers = self.registry.get_peers(&req.zone_id).unwrap_or_default();
@@ -1617,21 +1636,20 @@ impl ZoneApiService for ZoneApiServiceImpl {
         };
 
         let evaluate = |sm: &FullStateMachine| match proto_query.query {
-            Some(ProtoQueryVariant::GetFilePublication(_)) => match sm.file_publication_lineage() {
-                Ok(lineage) => RaftQueryResponse {
-                    success: true,
-                    result: Some(ProtoQueryResultVariant::FilePublication(
-                        super::proto::nexus::raft::FilePublicationResult {
-                            lineage: lineage.map(Vec::from),
-                        },
-                    )),
-                    ..Default::default()
-                },
-                Err(error) => RaftQueryResponse {
-                    error: Some(error.to_string()),
-                    ..Default::default()
-                },
-            },
+            Some(ProtoQueryVariant::GetFilePublication(_)) => {
+                zone_identity_result(sm.file_publication_lineage(), |lineage| {
+                    ProtoQueryResultVariant::FilePublication(
+                        super::proto::nexus::raft::FilePublicationResult { lineage },
+                    )
+                })
+            }
+            Some(ProtoQueryVariant::GetMountTarget(_)) => {
+                zone_identity_result(sm.mount_reference_target(), |target_id| {
+                    ProtoQueryResultVariant::MountTarget(
+                        super::proto::nexus::raft::MountTargetResult { target_id },
+                    )
+                })
+            }
             Some(ProtoQueryVariant::GetMetadata(gm)) => match sm.get_metadata(&gm.path) {
                 Ok(Some(data)) => {
                     let metadata =

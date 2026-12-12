@@ -5,6 +5,7 @@ use crate::raft::{
     NewZone,
 };
 use crate::zone_op_journal::{NamespaceMount, OperationClaim, STATUS_PENDING};
+use kernel::kernel::vfs_proto::zone_mount_request::Target::TargetZoneId;
 use kernel::kernel::vfs_proto::ZoneMutationHeader;
 
 fn open_mount_backend(dir: &std::path::Path, parent: &str, target: &str) -> ZoneRuntimeBackend {
@@ -126,7 +127,7 @@ fn losing_each_target_reply_recovers_the_original_mount_and_release_after_restar
             backend.zone_mount(&ZoneMountRequest {
                 parent_zone_id: PARENT.into(),
                 mount_path: PATH.into(),
-                target_zone_id: TARGET.into(),
+                target: Some(TargetZoneId(TARGET.into())),
                 mutation: header,
                 ..Default::default()
             })
@@ -181,7 +182,7 @@ fn two_physical_aliases_keep_independent_grants_across_a_cold_reopen() {
             .zone_mount(&ZoneMountRequest {
                 parent_zone_id: PARENT.into(),
                 mount_path: path.into(),
-                target_zone_id: TARGET.into(),
+                target: Some(TargetZoneId(TARGET.into())),
                 mutation: header(id),
                 ..Default::default()
             })
@@ -276,7 +277,7 @@ fn missing_mount_refusal_survives_restart_and_later_use_of_the_slot() {
         .zone_mount(&ZoneMountRequest {
             mutation: header("publish-after-refusal"),
             parent_zone_id: "library".into(),
-            target_zone_id: "teams".into(),
+            target: Some(TargetZoneId("teams".into())),
             mount_path: "/books".into(),
             ..Default::default()
         })

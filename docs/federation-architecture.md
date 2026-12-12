@@ -203,6 +203,15 @@ nexusd-cluster --node-home ./file-node file-publication library --expect "$ORIGI
 
 The first command prints the zone and its current publication UUID as JSON. A confirmed empty selection prints `null`. The second succeeds only when the UUID matches the one retained from provisioning. An unsupported daemon, an unavailable quorum and a missing result all exit with an error. The wire operation is the existing Node-authenticated `nexus.raft.ZoneApiService/Query` with `getFilePublication`.
 
+To mount a particular physical volume, query its enrolled identity on a member of that volume's group. Use the same Node credentials and bind address as above.
+
+```sh
+nexusd-cluster --node-home ./file-node mount-target library
+nexusd-cluster --node-home ./file-node mount-target library --expect "$ORIGINAL_TARGET"
+```
+
+The quorum-confirmed JSON field `target_id` identifies the physical volume across file publications. A confirmed `null` means the group has no enrolled target. An unsuccessful query exits with an error. In a `ZoneMount` request, supply `targetVolume` with `zoneId` and the observed UUID in `targetId`. The operator must address a node hosting both groups. A different enrolled ID fails before granting a reference or claiming the operation. Retries use the original operation ID and target. The existing `targetZoneId` form selects by local zone name. The two forms are mutually exclusive. Older daemons reject the physical-volume form.
+
 A successful comparison describes the volume at that read. A subsequent mount that accepts only a logical zone name can select a replacement if the zone is re-founded in between.
 
 The lineage identifies the publication selected in that zone. It cannot certify the contents of a disk behind a mount. In particular, an ordinary file created directly on an attached disk can be readable through the VFS while the data-zone import inventory is empty. A driver attached at a parent-owned alias can leave the target zone with no corresponding mount row either. Initial provisioning must establish that it owns a fresh zone before exposing its mount. Adopting an existing mount requires identifying the physical sources and verifying their contents.

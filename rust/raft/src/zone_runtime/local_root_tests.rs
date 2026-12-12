@@ -1,4 +1,5 @@
 use super::*;
+use kernel::kernel::vfs_proto::zone_mount_request::Target::TargetZoneId;
 use kernel::kernel::vfs_proto::ZoneMutationHeader;
 
 fn private_root() -> (Arc<ZoneManager>, tempfile::TempDir) {
@@ -74,7 +75,7 @@ fn local_runtime_refuses_global_authority_before_recording_intent() {
             mutation: header("remote-parent"),
             parent_zone_id: "data-zone".into(),
             mount_path: "/nested".into(),
-            target_zone_id: "other-zone".into(),
+            target: Some(TargetZoneId("other-zone".into())),
             ..Default::default()
         }),
         backend.zone_unmount(&ZoneUnmountRequest {
@@ -87,7 +88,7 @@ fn local_runtime_refuses_global_authority_before_recording_intent() {
             mutation: header("control-mount"),
             parent_zone_id: contracts::ROOT_ZONE_ID.into(),
             mount_path: "/control".into(),
-            target_zone_id: contracts::CONTROL_ZONE_ID.into(),
+            target: Some(TargetZoneId(contracts::CONTROL_ZONE_ID.into())),
             ..Default::default()
         }),
     ];

@@ -10,7 +10,40 @@ mod raft_member;
 mod voting;
 
 use kernel::kernel::vfs_proto::StatResponse;
-use std::{path::Path, time::Duration};
+use nexus_raft::transport::TlsConfig;
+use std::{fs, path::Path, time::Duration};
+
+const BUDGET: Duration = Duration::from_secs(60);
+
+fn node_tls(data: &Path) -> TlsConfig {
+    let tls = data.join("tls");
+    TlsConfig {
+        ca_pem: fs::read(tls.join("ca.pem")).unwrap(),
+        cert_pem: fs::read(tls.join("node.pem")).unwrap(),
+        key_pem: fs::read(tls.join("node-key.pem")).unwrap(),
+    }
+}
+
+async fn elected_zone(data: &Path, port: u16, zone: &str) -> nexus_raft::transport::RaftApiClient {
+    use lib::transport_primitives::SharedTlsConfig;
+    use nexus_raft::transport::{ClientConfig, RaftApiClient};
+    let config = ClientConfig {
+        tls: SharedTlsConfig::new(Some(node_tls(data))),
+        ..Default::default()
+    };
+    let mut client = RaftApiClient::connect(&format!("https://127.0.0.1:{port}"), config)
+        .await
+        .unwrap()
+        .with_zone_id(zone.into());
+    tokio::time::timeout(BUDGET, async {
+        while !client.get_cluster_info().await.unwrap().is_leader {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("zone elects its sole voter");
+    client
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_zone_backed_by_each_nodes_root_reads_from_the_last_writer() {

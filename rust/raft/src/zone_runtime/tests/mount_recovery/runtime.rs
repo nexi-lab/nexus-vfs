@@ -1,4 +1,5 @@
 use super::*;
+use kernel::kernel::vfs_proto::zone_mount_request::Target::TargetZoneId;
 
 #[test]
 fn runtime_mounts_share_grants_with_operator_release_across_restart() {
@@ -145,7 +146,7 @@ fn check_original_alias(layout: NewZone) {
         }),
         parent_zone_id: parent_zone.into(),
         mount_path: "/new".into(),
-        target_zone_id: NEW.into(),
+        target: Some(TargetZoneId(NEW.into())),
         ..Default::default()
     };
     let unmount = ZoneUnmountRequest {

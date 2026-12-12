@@ -851,6 +851,15 @@ impl RaftClient {
 // Client-Facing API Client (for Python/CLI)
 // =============================================================================
 
+fn optional_uuid(bytes: Option<Vec<u8>>, name: &str) -> Result<Option<uuid::Uuid>> {
+    bytes
+        .map(|bytes| {
+            uuid::Uuid::from_slice(&bytes)
+                .map_err(|error| TransportError::Rpc(format!("invalid {name}: {error}")))
+        })
+        .transpose()
+}
+
 /// A client for the Raft cluster's client-facing API.
 ///
 /// This client is used by Python, CLI, and other external clients to
@@ -1068,12 +1077,46 @@ impl RaftApiClient {
         self.query(query, read_from_leader).await
     }
 
-    /// Read the data zone's selection through its elected leader, following one
-    /// routing hint with the original zone and credentials. Only a supporting
-    /// leader's explicit response establishes absence.
+    /// Read the current file publication through the addressed zone's quorum.
     pub async fn get_file_publication(&mut self) -> Result<Option<uuid::Uuid>> {
+        use super::proto::nexus::raft::raft_query_response::Result as Value;
+        match self
+            .confirmed_query(ProtoQueryVariant::GetFilePublication(Default::default()))
+            .await?
+        {
+            Value::FilePublication(reply) => {
+                optional_uuid(reply.lineage, "file publication lineage")
+            }
+            _ => Err(TransportError::Rpc(
+                "missing file publication result".into(),
+            )),
+        }
+    }
+
+    /// Read the physical mount target through the addressed zone's quorum.
+    pub async fn get_mount_target(&mut self) -> Result<Option<uuid::Uuid>> {
+        use super::proto::nexus::raft::raft_query_response::Result as Value;
+        match self
+            .confirmed_query(ProtoQueryVariant::GetMountTarget(Default::default()))
+            .await?
+        {
+            Value::MountTarget(reply) => {
+                let target = optional_uuid(reply.target_id, "mount target")?;
+                if target.is_some_and(|id| id.is_nil()) {
+                    return Err(TransportError::Rpc("invalid nil mount target".into()));
+                }
+                Ok(target)
+            }
+            _ => Err(TransportError::Rpc("missing mount target result".into())),
+        }
+    }
+
+    async fn confirmed_query(
+        &mut self,
+        operation: ProtoQueryVariant,
+    ) -> Result<super::proto::nexus::raft::raft_query_response::Result> {
         let query = RaftQuery {
-            query: Some(ProtoQueryVariant::GetFilePublication(Default::default())),
+            query: Some(operation),
         };
         let reply = self.query(query.clone(), true).await?;
         let hint = reply
@@ -1090,24 +1133,23 @@ impl RaftApiClient {
             None => reply,
         };
         if !reply.success {
-            return Err(TransportError::Rpc(reply.error.unwrap_or_else(|| {
-                "data zone did not confirm file publication".into()
-            })));
+            return Err(TransportError::Rpc(
+                reply
+                    .error
+                    .unwrap_or_else(|| "zone quorum did not confirm the query".into()),
+            ));
         }
-        use super::proto::nexus::raft::raft_query_response::Result as QueryValue;
-        match reply.result.filter(|r| r.success).and_then(|r| r.result) {
-            Some(QueryValue::FilePublication(publication)) => publication
-                .lineage
-                .map(|bytes| {
-                    uuid::Uuid::from_slice(&bytes).map_err(|e| {
-                        TransportError::Rpc(format!("invalid file publication lineage: {e}"))
-                    })
-                })
-                .transpose(),
-            _ => Err(TransportError::Rpc(
-                "missing file publication result".into(),
-            )),
+        let result = reply
+            .result
+            .ok_or_else(|| TransportError::Rpc("missing confirmed query response".into()))?;
+        if !result.success {
+            return Err(TransportError::Rpc(
+                result.error.unwrap_or_else(|| "zone query failed".into()),
+            ));
         }
+        result
+            .result
+            .ok_or_else(|| TransportError::Rpc("missing confirmed query result".into()))
     }
 
     /// Get lock information.
