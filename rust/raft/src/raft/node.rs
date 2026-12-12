@@ -381,8 +381,8 @@ pub enum RaftMsg {
         proposal_id: u64,
         tx: oneshot::Sender<Result<CommandResult>>,
     },
-    /// Append a journal row only if its observed, applied prefix is still the
-    /// entire log on this leader. This admission request never enters the log.
+    /// Append a row only when its observation covers prior journal decisions
+    /// in the log inherited or extended by this leader.
     #[cfg(all(feature = "grpc", has_protos))]
     AppendZoneDecision {
         term: u64,
@@ -632,6 +632,9 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     /// Node configuration.
     config: RaftConfig,
     receipts: ProposalReceipts,
+    /// The inherited prefix or latest zone decision admitted in this leadership term.
+    #[cfg(all(feature = "grpc", has_protos))]
+    zone_decision_prefix: Option<(u64, u64)>,
     last_waiter_cleanup: Instant,
     /// Linearizable reads in admission order within this driver incarnation.
     pending_reads_by_ctx: BTreeMap<ReadContext, PendingRead>,
@@ -866,6 +869,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             state_machine,
             config,
             receipts: ProposalReceipts::default(),
+            #[cfg(all(feature = "grpc", has_protos))]
+            zone_decision_prefix: None,
             last_waiter_cleanup: Instant::now(),
             pending_reads_by_ctx: BTreeMap::new(),
             applied_waiters: Vec::new(),
@@ -1367,15 +1372,15 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         &self,
         command: &Command,
     ) -> Result<oneshot::Receiver<Result<CommandResult>>> {
-        // The metadata transaction is a foundation, not an activated zone
-        // protocol. Refuse before serialization/forwarding: mixed members may
-        // not even decode the new enum variant. A future activation gate must
-        // replace this refusal only after membership and storage are enforced.
         if command.unchecked_zone_decision() {
             return Err(RaftError::ProposalRejected(
                 "zone operation update requires a checked journal decision".into(),
             ));
         }
+        // The metadata transaction is a foundation, not an activated zone
+        // protocol. Refuse before serialization/forwarding: mixed members may
+        // not even decode the new enum variant. A future activation gate must
+        // replace this refusal only after membership and storage are enforced.
         if command.storage_protocol().is_some() {
             return Err(RaftError::Config(
                 "conditional metadata proposals are not activated".into(),

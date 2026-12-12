@@ -92,6 +92,23 @@ async fn a_quorum_read_can_precede_an_unanswered_zone_completion_in_the_leaders_
     assert_eq!(leader.applied_index(), prior);
     assert!(poll(&mut applied).is_pending());
 
+    // The first checked decision must cover a tail it did not admit itself.
+    let mut takeover = Box::pin(
+        leader.decide_zone_operation(ID, crate::zone_op_journal::JournalUpdate::Refresh(1)),
+    );
+    for _ in 0..16 {
+        assert!(poll(&mut takeover).is_pending());
+        cluster
+            .round(|msg| {
+                if msg.get_msg_type() == MessageType::MsgAppend && !msg.entries.is_empty() {
+                    withheld.push(msg.clone());
+                    return false;
+                }
+                true
+            })
+            .await;
+    }
+    assert_eq!(leader.last_index(), tail);
     for msg in withheld {
         cluster.handles[msg.to as usize - 1]
             .msg_tx
@@ -102,6 +119,18 @@ async fn a_quorum_read_can_precede_an_unanswered_zone_completion_in_the_leaders_
         cluster.round(|_| true).await;
     }
     assert!(matches!(poll(&mut applied), Poll::Ready(Ok(()))));
+    let mut retained = None;
+    for _ in 0..16 {
+        if let Poll::Ready(result) = poll(&mut takeover) {
+            let Ok(CommandResult::Value(bytes)) = result else {
+                panic!("expected the committed original, got {result:?}");
+            };
+            retained = Some(bytes);
+            break;
+        }
+        cluster.round(|_| true).await;
+    }
+    assert_eq!(retained.as_deref(), Some(terminal.as_slice()));
     for replica in &cluster.handles {
         assert!(replica.applied_index() >= tail);
         assert_eq!(
@@ -227,4 +256,37 @@ async fn the_original_row_survives_two_decisions_prepared_at_the_same_log_positi
             Some(&retained)
         );
     }
+}
+
+#[tokio::test]
+async fn unrelated_appends_do_not_starve_a_zone_decision() {
+    use crate::zone_op_journal::JournalUpdate;
+    let mut cluster = Cluster::new();
+    cluster.elect(0).await;
+    let leader = cluster.handles[0].clone();
+    let claim = leader
+        .submit_to_channel(&put(row("PENDING", 1), true))
+        .unwrap();
+    for _ in 0..8 {
+        cluster.round(|_| true).await;
+    }
+    assert!(matches!(claim.await, Ok(Ok(CommandResult::Success))));
+    let mut finish =
+        Box::pin(leader.decide_zone_operation(ID, JournalUpdate::Complete(b"receipt")));
+    // Keep an unrelated write in flight even as every network message is delivered.
+    // One hundred rounds are sufficient for many independent quorum reads and commits.
+    for generation in 0..100 {
+        let other = Command::SetMetadata {
+            key: "/unrelated".into(),
+            value: vec![generation],
+        };
+        drop(leader.submit_to_channel(&other).unwrap());
+        cluster.round(|_| true).await;
+        assert!(leader.last_index() > leader.applied_index());
+        if let Poll::Ready(outcome) = poll(&mut finish) {
+            assert!(matches!(outcome, Ok(CommandResult::Success)), "{outcome:?}");
+            return;
+        }
+    }
+    panic!("an unrelated Raft write in flight prevented the receipt from committing");
 }

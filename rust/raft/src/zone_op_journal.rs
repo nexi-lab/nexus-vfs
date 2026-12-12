@@ -10,8 +10,8 @@
 //! attempt (concurrent or a later retry) reads back the winner's record.
 //!
 //! The leader evaluates completion, refusal and takeover at a quorum read.
-//! It appends the resulting row only while the observed prefix is still its
-//! whole log. All replicas persist the ordinary control row and its applied index.
+//! Its observed applied prefix must cover the inherited log and every earlier
+//! admitted journal replacement. Each replica persists the row and its applied index.
 
 use contracts::CONTROL_NS_ZONE_OPS;
 use serde::{Deserialize, Serialize};
