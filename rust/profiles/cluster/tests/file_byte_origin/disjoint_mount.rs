@@ -3,6 +3,9 @@
 #[path = "mounted_file_grants.rs"]
 mod grants;
 
+#[path = "consecutive_mounts.rs"]
+mod consecutive;
+
 use super::{common, published_mount, Member};
 use kernel::kernel::vfs_proto::{
     zone_mount_request, zone_status_response::Presence, PhysicalMountParent, PhysicalMountTarget,
@@ -125,7 +128,7 @@ async fn a_parent_member_reads_the_original_volume_even_when_it_hosts_a_namesake
 
 // These tests pre-provision the Node certificates instead of running enrollment.
 // Give both isolated members the authentication posture a joiner inherits at enrollment.
-fn provision_agent_auth(members: [&Member; 2]) {
+fn provision_agent_auth<const N: usize>(members: [&Member; N]) {
     let secret = uuid::Uuid::new_v4().to_string();
     for member in members {
         lib::transport_primitives::write_secret(
