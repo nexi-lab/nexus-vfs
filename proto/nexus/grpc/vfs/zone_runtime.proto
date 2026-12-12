@@ -102,7 +102,16 @@ message ZoneMountRequest {
   ZoneMutationHeader mutation = 2;
   string parent_zone_id = 3;
   string mount_path = 4;
-  string target_zone_id = 5;
+  oneof target {
+    string target_zone_id = 5;
+    PhysicalMountTarget target_volume = 6;
+  }
+}
+
+// An enrolled physical volume observed through a quorum-confirmed mount-target query.
+message PhysicalMountTarget {
+  string zone_id = 1;
+  string target_id = 2; // UUID
 }
 
 message ZoneUnmountRequest {

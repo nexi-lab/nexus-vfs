@@ -30,22 +30,26 @@ async fn check_default_query_on_follower(member: &Member) {
     let channel = lib::transport_primitives::create_channel(&member.endpoint(), &config)
         .await
         .unwrap();
-    let reply = ZoneApiServiceClient::new(channel)
-        .query(QueryRequest {
-            zone_id: ZONE.into(),
-            query: Some(RaftQuery {
-                query: Some(raft_query::Query::GetFilePublication(Default::default())),
-            }),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(!reply.success && reply.result.is_none(), "{reply:?}");
-    assert!(
-        reply.leader_address.is_some(),
-        "follower must direct the query to the leader"
-    );
+    let mut client = ZoneApiServiceClient::new(channel);
+    for query in [
+        raft_query::Query::GetFilePublication(Default::default()),
+        raft_query::Query::GetMountTarget(Default::default()),
+    ] {
+        let reply = client
+            .query(QueryRequest {
+                zone_id: ZONE.into(),
+                query: Some(RaftQuery { query: Some(query) }),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!reply.success && reply.result.is_none(), "{reply:?}");
+        assert!(
+            reply.leader_address.is_some(),
+            "follower must direct the query to the leader"
+        );
+    }
 }
 
 async fn write(client: &mut common::Vfs, bytes: &[u8]) -> WriteResponse {
@@ -166,6 +170,12 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
             .unwrap(),
         Some(original_lineage)
     );
+    let original_target = control(left_member, &config)
+        .await
+        .get_mount_target()
+        .await
+        .unwrap()
+        .expect("founder enrolled a physical mount target");
     let published = control(writing, &config)
         .await
         .get_file_publication()
@@ -208,6 +218,14 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
         Some(published)
     );
 
+    assert_eq!(
+        control(elected, &config)
+            .await
+            .get_mount_target()
+            .await
+            .unwrap(),
+        Some(original_target)
+    );
     let mut reader = left_member.connect_agent(&agent, BUDGET).await;
     let mut peer = right_member.connect_agent(&agent, BUDGET).await;
     tokio::join!(
@@ -242,6 +260,10 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     assert_eq!(observed["publication"], published.to_string());
     let mut leader = control(elected, &config).await;
     assert_eq!(
+        leader.get_mount_target().await.unwrap(),
+        Some(original_target)
+    );
+    assert_eq!(
         leader.get_file_publication().await.unwrap(),
         Some(published)
     );
@@ -265,6 +287,10 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     assert!(
         leader.get_file_publication().await.is_err(),
         "isolated member certified its local selection"
+    );
+    assert!(
+        leader.get_mount_target().await.is_err(),
+        "minority certified a mount target"
     );
     assert_eq!(leader.get_cluster_info().await.unwrap().node_id, elected.id);
     let unavailable = elected.confirm_publication(&binary, ZONE, published);

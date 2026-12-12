@@ -100,6 +100,7 @@ message RaftQuery {
     GetLockInfo get_lock_info = 3;
     GetLockOccupancy get_lock_occupancy = 4;
     GetFilePublication get_file_publication = 5;
+    GetMountTarget get_mount_target = 6;
   }
 }
 
@@ -110,6 +111,14 @@ message GetFilePublication {}
 // A selected lineage is the 16-byte identifier recorded by the data zone.
 message FilePublicationResult {
   optional bytes lineage = 1;
+}
+
+// Read the physical target selected by this zone through its quorum.
+message GetMountTarget {}
+
+message MountTargetResult {
+  // Absent when the responding zone has not established a physical target.
+  optional bytes target_id = 1;
 }
 
 // GetMetadata queries metadata for a single file.
@@ -151,6 +160,7 @@ message RaftQueryResponse {
     LockInfoResult lock_info_result = 5;
     LockOccupancyResult lock_occupancy_result = 6;
     FilePublicationResult file_publication = 7;
+    MountTargetResult mount_target = 8;
   }
 }
 

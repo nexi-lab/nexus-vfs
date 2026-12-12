@@ -1,4 +1,4 @@
-use super::common;
+use super::{common, elected_zone, node_tls, BUDGET};
 #[path = "backup/disks.rs"]
 mod disks;
 #[path = "backup/mounts.rs"]
@@ -10,41 +10,8 @@ use nexus_raft::raft::{
     file_publication_trials::{ImportPage, Operation, PAGE},
     Command, CommandResult,
 };
-use nexus_raft::transport::TlsConfig;
 use serde_json::{json, Value};
-use std::{fs, path::Path, process::Command as Cli, time::Duration};
-
-const BUDGET: Duration = Duration::from_secs(60);
-
-fn node_tls(data: &Path) -> TlsConfig {
-    let tls = data.join("tls");
-    TlsConfig {
-        ca_pem: fs::read(tls.join("ca.pem")).unwrap(),
-        cert_pem: fs::read(tls.join("node.pem")).unwrap(),
-        key_pem: fs::read(tls.join("node-key.pem")).unwrap(),
-    }
-}
-
-async fn elected_zone(data: &Path, port: u16, zone: &str) -> nexus_raft::transport::RaftApiClient {
-    use lib::transport_primitives::SharedTlsConfig;
-    use nexus_raft::transport::{ClientConfig, RaftApiClient};
-    let config = ClientConfig {
-        tls: SharedTlsConfig::new(Some(node_tls(data))),
-        ..Default::default()
-    };
-    let mut client = RaftApiClient::connect(&format!("https://127.0.0.1:{port}"), config)
-        .await
-        .unwrap()
-        .with_zone_id(zone.into());
-    tokio::time::timeout(BUDGET, async {
-        while !client.get_cluster_info().await.unwrap().is_leader {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the released zone elects its original voter");
-    client
-}
+use std::{fs, path::Path, process::Command as Cli};
 
 async fn open_node(
     binary: &str,
