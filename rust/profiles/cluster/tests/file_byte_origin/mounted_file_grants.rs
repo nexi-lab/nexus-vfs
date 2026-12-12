@@ -194,6 +194,28 @@ async fn check_grants(measure_latency: bool) {
         return;
     }
 
+    // This file's terminal owner is the mounted volume itself.
+    let flat = "/agents/books/ledger";
+    local.write_file(flat, BODY, &grants.admin).await.unwrap();
+    grants
+        .update(Method::POST, "library", "reader-alice", flat)
+        .await;
+    let stat = remote.stat(flat, "").await.unwrap();
+    assert!(
+        stat.found && !stat.is_error && stat.zone_id == "library",
+        "{stat:?}"
+    );
+    grants
+        .update(Method::DELETE, "library", "reader-alice", flat)
+        .await;
+    let refused = remote.stat(flat, "").await.unwrap();
+    assert!(!refused.found && refused.is_error, "{refused:?}");
+    let error: serde_json::Value = serde_json::from_slice(&refused.error_payload).unwrap();
+    assert_eq!(
+        error["code"],
+        contracts::RpcErrorCode::PermissionError as i32
+    );
+
     grants
         .update(Method::DELETE, "editions", "reader-alice", PATH)
         .await;
