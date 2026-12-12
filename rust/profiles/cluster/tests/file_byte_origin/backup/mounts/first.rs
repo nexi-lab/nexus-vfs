@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
-async fn flat_zone_can_roll_back_before_its_first_enrolled_mount() {
+async fn enroll_an_unmounted_release_volume_before_its_first_public_mount() {
     let prior = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
     let home = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
@@ -43,7 +43,11 @@ async fn flat_zone_can_roll_back_before_its_first_enrolled_mount() {
     drop((operator, daemon));
 
     let mut previous = None;
-    for (binary, stage) in [(common::bin(), "created"), (&prior, "rollback")] {
+    for (binary, stage) in [
+        (prior.as_str(), "original"),
+        (common::bin(), "upgrade"),
+        (prior.as_str(), "rollback"),
+    ] {
         let daemon = founder.start(binary, "discovery", BUDGET).await;
         let mut operator = founder.operator(BUDGET).await;
         let receipt = operator
