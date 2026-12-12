@@ -164,6 +164,8 @@ Creates a **new independent zone**. VFS permissions govern access. Raft membersh
 
 **Joiner side.** `nexusd-cluster join <peer> <zone> <local-path> [--as voter|learner]` requests membership in that zone and mounts the whole zone at the requested path in the joiner’s parent zone. Keep this path distinct from published subtree mounts. Supply the intended role explicitly in deployment configuration.
 
+A founder can publish a specific subtree with `--cluster-init-subtree /shelf=library:/volumes/a`. The mount record carries both the zone and its source path. On restart, changing the source to `library:/volumes/b` selects B. Switching back exposes the zone files already stored under A. To adopt populated data, use its existing path relative to the zone root. The daemon reads this option from its command line so a binary that predates it rejects the configuration on startup. To roll back, use the earlier binary and its original mount arguments. Existing files retain their paths within the zone.
+
 ### 6.3 Peer Discovery: No Custom DNS
 
 Standard OS DNS + bootstrap + Raft membership exchange covers all scenarios.
