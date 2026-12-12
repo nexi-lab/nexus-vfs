@@ -3057,6 +3057,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                     zones,
                     JoinMounts::FromPeers,
                     as_learner_per_zone,
+                    None,
                 )
                 .await?;
             }
@@ -4158,15 +4159,8 @@ const JOINER_DISCOVERY_BUDGET: Duration = Duration::from_secs(60);
 /// / an etcd-style client — not a busy spin.
 const JOINER_DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
-/// How long a joiner waits for its PARENT zone to elect before proposing the
-/// declared mounts into it.
-///
-/// A raft election is campaign + votes + a term — tens to hundreds of
-/// milliseconds on a reachable quorum — so this is generous by two orders of
-/// magnitude and still finite. Flat on purpose: unlike log replay, an election
-/// does not take longer because the cluster has been busy, so a timeout here is
-/// evidence about reachability rather than about size.
-const PARENT_ZONE_ELECTION_BUDGET: Duration = Duration::from_secs(30);
+/// Wait for the local parent election and bound quorum-read retries for an explicit join command.
+const JOIN_QUORUM_WAIT: Duration = Duration::from_secs(30);
 
 /// Re-derive this joiner's federation topology from its peers and (re)wire it,
 /// idempotently.  Returns the number of zones reconciled (0 when no peer
@@ -4179,7 +4173,7 @@ const PARENT_ZONE_ELECTION_BUDGET: Duration = Duration::from_secs(30);
 /// So, exactly like `mount -a` re-reading `/etc/fstab` on every boot, it must
 /// be re-established every boot from the SSOT rather than trusted from disk.
 /// A joiner dropped mid-join — after "Zone registered" but before
-/// `join_zones_for_boot`'s `mount_async` persisted the DT_MOUNT — otherwise
+/// the joined mount was committed — otherwise
 /// resumes with the zone fully replicated yet the mount MISSING, leaving
 /// `/agents/*` permanently unroutable because `BootAction::Resume` treats the
 /// on-disk state as complete.  This is the shared re-derivation the fresh
@@ -4246,6 +4240,7 @@ async fn reconcile_federation_from_peers(
         discovered_zone_order,
         JoinMounts::Declared(publication.mounts),
         learners,
+        None,
     )
     .await?;
     Ok(reconciled)
@@ -4267,8 +4262,8 @@ enum JoinMounts {
 ///      Branch 1 resumes when ConfState is on disk.
 ///   2. `bootstrap_or_join_zone(zone, peers, bootstrap_new=false,
 ///      max_attempts=Some(BOUNDED_JOIN_ATTEMPTS), as_learner)` against the leader.
-///   3. If `mounts` maps a `local_path -> zone`, propose the DT_MOUNT
-///      entry via `zm.mount_async(parent_zone, local_path, zone, true)`.
+///   3. Install each declared subtree, reconciling its namespace slot and target grant
+///      before the daemon announces readiness or the join command returns success.
 ///
 /// `BOUNDED_JOIN_ATTEMPTS` is the bound every terminating join shares — ~30 s,
 /// long enough to absorb a leader election on the remote, short enough that a
@@ -4294,6 +4289,7 @@ async fn join_zones_for_boot(
     zone_ids: Vec<String>,
     mounts: JoinMounts,
     as_learner_per_zone: Vec<bool>,
+    mount_read_wait: Option<Duration>,
 ) -> Result<()> {
     assert_eq!(
         zone_ids.len(),
@@ -4375,30 +4371,14 @@ async fn join_zones_for_boot(
         }
     };
 
-    // Mounts are raft PROPOSALS into the parent zone, so they need a leader to
-    // propose to. On a fresh boot the parent is newly bootstrapped and is leader
-    // immediately, which is why this never showed up there; on a RESTART the
-    // parent resumes from its persisted ConfState and has to re-elect, and a
-    // proposal issued inside that window fails with `not leader, leader hint:
-    // None`.
-    //
-    // That failure used to be fatal here, one `?` per mount — so a restarting
-    // joiner hard-exited, and because the loop is sequential and mounting is
-    // idempotent, each restart got exactly one more mount in. A Mac joining a
-    // Windows founder took FIVE boots: died on /agents, then /conversations,
-    // then /sessions, then succeeded.
-    //
-    // Gating on leadership asks up front what the proposal was asking
-    // implicitly. The budget is flat because an election is bounded work, and a
-    // parent zone that cannot elect inside it is a real failure worth reporting
-    // as one.
+    // The parent must be able to accept namespace proposals after reopening.
     if !zm
         .registry()
-        .wait_for_zone_leader(&parent_zone, PARENT_ZONE_ELECTION_BUDGET)
+        .wait_for_zone_leader(&parent_zone, JOIN_QUORUM_WAIT)
     {
         anyhow::bail!(
             "parent zone '{parent_zone}' elected no leader within \
-             {PARENT_ZONE_ELECTION_BUDGET:?}, so the declared mounts ({}) have nothing to \
+             {JOIN_QUORUM_WAIT:?}, so the declared mounts ({}) have nothing to \
              propose to. The zone is resident but leaderless — check peer reachability and \
              quorum for it.",
             mounts.len(),
@@ -4406,7 +4386,7 @@ async fn join_zones_for_boot(
     }
 
     for (local_path, decl) in &mounts {
-        zm.mount_subtree_async(&parent_zone, local_path, &decl.zone, &decl.subtree, true)
+        zm.install_joined_mount(&parent_zone, local_path, decl, mount_read_wait)
             .await
             .map_err(|e| {
                 anyhow::anyhow!("mount({local_path} -> {}:{}): {e}", decl.zone, decl.subtree)
@@ -4506,6 +4486,7 @@ async fn run_join(
         vec![remote_zone_id.to_string()],
         JoinMounts::Declared(mounts),
         vec![as_learner],
+        Some(JOIN_QUORUM_WAIT),
     )
     .await?;
 
