@@ -118,7 +118,7 @@ async fn a_reader_follows_two_consecutive_remote_mounts_to_the_original_file() {
         ),
         (
             &mut middle,
-            "/agents/library/redirect",
+            "/agents/library/shortcut",
             "/agents/catalog/local",
         ),
     ] {
@@ -135,9 +135,31 @@ async fn a_reader_follows_two_consecutive_remote_mounts_to_the_original_file() {
             .into_inner();
         assert!(!reply.is_error, "{reply:?}");
     }
+    let protected = middle
+        .rpc()
+        .setattr(kernel::kernel::vfs_proto::SetattrRequest {
+            path: "/agents/library/redirect".into(),
+            entry_type: i32::from(kernel::meta_store::DT_LINK),
+            link_target: Some("/agents/catalog/local".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        protected.is_error,
+        "a link cannot replace a committed mount's ancestor"
+    );
+    assert_eq!(
+        ingress
+            .read_file("/agents/catalog/books/redirect/series/ledger", "")
+            .await
+            .unwrap(),
+        bytes
+    );
     for path in [
         "/agents/catalog/books/series/index",
-        "/agents/catalog/books/redirect/series/ledger",
+        "/agents/catalog/books/shortcut/series/ledger",
     ] {
         assert_eq!(
             ingress.read_file(path, "").await.unwrap(),

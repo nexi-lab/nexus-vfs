@@ -95,14 +95,7 @@ impl BatchFileViews {
 /// The local part of a published path ends at storage or at another physical mount.
 pub enum PublishedFileLocation {
     Local(PublishedFileRoute),
-    Remote(PublishedFileRelay),
-}
-
-pub struct PublishedFileRelay {
-    pub next: crate::vfs_router::RemoteMountPath,
-    pub(super) incoming: crate::vfs_router::RemoteMountPath,
-    pub(super) subtree: String,
-    pub(super) identity: usize,
+    Remote(crate::vfs_router::RemoteMountPath),
 }
 
 /// The captured terminal route for a confirmed physical publication.
@@ -164,12 +157,7 @@ impl super::Kernel {
     ) -> Result<PublishedFileLocation, KernelError> {
         match self.resume_published_path(&selection, &subtree, identity)? {
             crate::vfs_router::PathLocation::Remote(next) => {
-                Ok(PublishedFileLocation::Remote(PublishedFileRelay {
-                    next,
-                    incoming: selection,
-                    subtree,
-                    identity,
-                }))
+                Ok(PublishedFileLocation::Remote(next))
             }
             crate::vfs_router::PathLocation::Local(Some(route)) if route.metastore.is_some() => {
                 Ok(PublishedFileLocation::Local(PublishedFileRoute {
