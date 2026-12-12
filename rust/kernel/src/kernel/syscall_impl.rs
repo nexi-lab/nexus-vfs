@@ -347,10 +347,7 @@ impl Kernel {
         cursor: ReadCursor,
         select: Option<SelectSource<'_, T>>,
     ) -> Result<ReadLocation<T>, KernelError> {
-        let location = self
-            .vfs_router
-            .locate_path(path, &ctx.zone_id)
-            .map_err(|e| KernelError::from_metastore(&e, e.to_string()));
+        let location = self.locate_file_path(path, &ctx.zone_id);
         let location = location.map(|location| match location {
             PathLocation::Local(route) => {
                 PathLocation::Local(route.map(|r| self.capture_metastore_route(r)))

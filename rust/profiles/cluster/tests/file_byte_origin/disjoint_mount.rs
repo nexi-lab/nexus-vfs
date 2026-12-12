@@ -684,6 +684,10 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
         .read_file("/agents/catalog/books/loop", "")
         .await
         .is_err());
+    let ambiguous = "/agents/catalog//books/first edition";
+    let refused = files.stat(ambiguous, "").await.unwrap();
+    assert!(refused.is_error && !refused.found);
+    assert!(files.read_file(ambiguous, "").await.is_err());
     let missing = files
         .stat("/agents/catalog/books/missing", "")
         .await
