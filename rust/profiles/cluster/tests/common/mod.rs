@@ -44,6 +44,14 @@ mod ports;
 #[allow(unused_imports)] // Each integration test uses a different subset of the harness.
 pub use ports::{free_port, free_port_pair};
 
+/// Record the voting role required by a test topology before the daemon boots.
+pub fn declare_voter(dir: impl AsRef<std::path::Path>, zone: &str) {
+    use nexus_raft::identity::{load, persist_zone_intent, IdentityZoneRole};
+    let dir = dir.as_ref();
+    let identity = load(dir).unwrap();
+    persist_zone_intent(dir, &identity, zone, IdentityZoneRole::Voter).unwrap();
+}
+
 /// A spawned `nexusd-cluster`, killed on drop. Reader threads capture
 /// stdout+stderr into a shared buffer, so `drain()` can read a refusal's prose
 /// and `wait_for_log()` can gate on a readiness line — the only RELIABLE

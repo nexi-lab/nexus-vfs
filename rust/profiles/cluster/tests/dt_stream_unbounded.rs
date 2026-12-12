@@ -297,16 +297,7 @@ async fn joiner_installs_snapshot_after_compaction_then_cold_reads() {
     let jport = free_port();
     let jdata = tmp.path().join("pj-data");
     let jid = tmp.path().join("pj-id");
-    // This journey requires a second voter. Give the joining daemon its
-    // operator role before first boot, leaving its Raft data directory empty.
-    let identity = nexus_raft::identity::load(&jid).expect("read joiner identity");
-    nexus_raft::identity::persist_zone_intent(
-        &jid,
-        &identity,
-        ZONE,
-        nexus_raft::identity::IdentityZoneRole::Voter,
-    )
-    .expect("declare voter intent");
+    common::declare_voter(&jid, ZONE);
     let jadv = format!("127.0.0.1:{jport}");
     let peers = format!("127.0.0.1:{fport}");
     let jbind = format!("127.0.0.1:{jport}");

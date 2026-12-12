@@ -130,26 +130,9 @@ pub enum BootAction {
     /// as_learner=<per-zone>)` against `peers` for each zone in
     /// `zones`.  Reuses the same primitive `run_join` calls.
     ///
-    /// Phase A: `zones` is always empty in practice (matrix rows 3 + 4
-    /// have `NEXUS_FEDERATION_ZONES` UNSET).  The dispatcher in
-    /// `run_daemon` treats an empty `zones` list as a no-op (daemon
-    /// stays up, root bootstrapped, operator continues to use the
-    /// offline `join` CLI).  Phase B populates `zones` from
-    /// `identity.zones` for automatic re-connect.
-    ///
-    /// Phase H (2026-07-05): `as_learner_per_zone` mirrors `zones` by
-    /// index — position `i` says whether the rejoin should present as
-    /// a learner (true) or voter (false) for `zones[i]`.  For row 4
-    /// (returning joiner) it's derived from
-    /// `identity.zones[i].as_role` so a wiped-then-restored learner
-    /// stays a learner (preserves the 1-voter+N-learners topology
-    /// that S3 auto-recovery depends on — see
-    /// `docs/federation-architecture.md § 6.3.1`).  For row 3 (fresh
-    /// joiner via DiscoverZones) every entry is `false` (voter) —
-    /// matches the pre-Phase-H hardcoded default; operators who need
-    /// learner-first fresh joins still use the offline
-    /// `nexusd-cluster join --as learner` sidecar.  Length invariant:
-    /// `as_learner_per_zone.len() == zones.len()`.
+    /// An empty zone list requests first-time discovery. A returning node
+    /// rejoins the named zones in its identity with their corresponding roles.
+    /// Membership changes go through the leader's normal admission path.
     JoinFederationZones {
         peers: Vec<NodeAddress>,
         zones: Vec<String>,
@@ -321,13 +304,15 @@ pub fn plan_boot_action(cfg: &BootConfig) -> BootAction {
     }
 
     // Row 7: identity remembers zones, but nothing to rejoin them through.
-    let identity_has_zones = !cfg.identity_zones.is_empty();
+    // System zones have their own boot paths, including after data-directory loss.
+    let named: Vec<_> = cfg
+        .identity_zones
+        .iter()
+        .filter(|z| !contracts::RESERVED_ZONE_IDS.contains(&z.zone_id.as_str()))
+        .collect();
+    let identity_has_zones = !named.is_empty();
     if identity_has_zones && !identity_has_peers && !cli_has_peers {
-        let zones: Vec<&str> = cfg
-            .identity_zones
-            .iter()
-            .map(|z| z.zone_id.as_str())
-            .collect();
+        let zones: Vec<&str> = named.iter().map(|z| z.zone_id.as_str()).collect();
         return BootAction::FailLoud {
             reason: REASON_ZONES_WITHOUT_SEEDS,
             hint: format!(
@@ -344,11 +329,7 @@ pub fn plan_boot_action(cfg: &BootConfig) -> BootAction {
     // wipe — the S3 auto-reconnect.  When peers are empty, fall through
     // to row 2 (root-only founder).
     if identity_has_peers || cli_has_peers {
-        let zones_from_identity: Vec<String> = cfg
-            .identity_zones
-            .iter()
-            .map(|z| z.zone_id.clone())
-            .collect();
+        let zones_from_identity: Vec<String> = named.iter().map(|z| z.zone_id.clone()).collect();
         // Phase H: preserve the original join role on rejoin.  A
         // wiped-then-restored learner must present as learner again
         // so the leader's ConfChange is `AddLearnerNode` (which does
@@ -361,8 +342,7 @@ pub fn plan_boot_action(cfg: &BootConfig) -> BootAction {
         // eventually wedge on the next wipe (see
         // `docs/federation-architecture.md § 6.3.1` voter
         // wipe-rejoin trap).
-        let as_learner_per_zone: Vec<bool> = cfg
-            .identity_zones
+        let as_learner_per_zone: Vec<bool> = named
             .iter()
             .map(|z| matches!(z.as_role, crate::identity::IdentityZoneRole::Learner))
             .collect();
@@ -706,6 +686,34 @@ mod tests {
     // + non-empty CLI + zones set) is caught by row 6 as FailLoud.
 
     // ── Phase B: identity.zones seeds the joiner path ────────────────
+    #[test]
+    fn system_zones_have_no_data_membership_to_recover() {
+        let mut cfg = BootConfig {
+            identity_zones: contracts::RESERVED_ZONE_IDS
+                .iter()
+                .map(|id| identity_zone(id))
+                .collect(),
+            ..cfg_with(vec![], vec![], vec![], BTreeMap::new())
+        };
+        assert_eq!(
+            plan_boot_action(&cfg),
+            BootAction::StaticFounder {
+                zones: vec![],
+                mounts: BTreeMap::new()
+            }
+        );
+        cfg.identity_persisted_peers.push("127.0.0.1:2126".into());
+        let BootAction::JoinFederationZones {
+            zones,
+            as_learner_per_zone,
+            ..
+        } = plan_boot_action(&cfg)
+        else {
+            panic!("a seed without a named zone should start discovery");
+        };
+        assert!(zones.is_empty() && as_learner_per_zone.is_empty());
+    }
+
     #[test]
     fn row4_identity_zones_populate_join_targets() {
         // Returning joiner with identity.peers non-empty AND

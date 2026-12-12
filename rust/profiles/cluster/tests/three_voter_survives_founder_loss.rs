@@ -199,6 +199,9 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
         .await
         .expect("founder installs its VFS routes before client writes");
 
+    for dir in [&j1id, &j2id] {
+        common::declare_voter(dir, ZONE);
+    }
     let mut j1 = Daemon::spawn(
         &["--bind-addr", &j1bind],
         &joiner_env(&j1data, &j1id, &j1adv, &peers),
