@@ -27,8 +27,12 @@ fn directory(path: &str) -> FileMetadata {
     }
 }
 
-async fn read_directory(api: &mut RaftApiClient, path: &str) -> Option<FileMetadata> {
-    let result = api.get_metadata(path, ZONE, true).await.unwrap();
+async fn read_directory(
+    api: &mut RaftApiClient,
+    path: &str,
+    on_leader: bool,
+) -> Option<FileMetadata> {
+    let result = api.get_metadata(path, ZONE, on_leader).await.unwrap();
     assert!(result.success, "{result:?}");
     let Some(raft_query_response::Result::GetMetadataResult(row)) = result.result.unwrap().result
     else {
@@ -73,7 +77,7 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
                 ids.sort_unstable();
                 if ids == [41, 42, 43]
                     && info.learners.iter().any(|m| m.id == learner.id)
-                    && read_directory(&mut api, "/before").await == Some(initial.clone())
+                    && read_directory(&mut api, "/before", false).await == Some(initial.clone())
                 {
                     break;
                 }
@@ -118,18 +122,24 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
     assert!(reply.success && reply.applied_index.is_some(), "{reply:?}");
     for member in [second, third, learner] {
         let mut peer = client(member).await;
+        let on_leader = peer.get_cluster_info().await.unwrap().is_leader;
+        tokio::time::timeout(BUDGET, async {
+            while read_directory(&mut peer, "/after", on_leader).await != Some(accepted.clone()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("each surviving member applies the acknowledged write");
         assert_eq!(
-            read_directory(&mut peer, "/after").await,
-            Some(accepted.clone())
-        );
-        assert_eq!(
-            read_directory(&mut peer, "/before").await,
+            read_directory(&mut peer, "/before", on_leader).await,
             Some(initial.clone())
         );
         for n in 0..12 {
-            assert!(read_directory(&mut peer, &format!("/minority-{n}"))
-                .await
-                .is_none());
+            assert!(
+                read_directory(&mut peer, &format!("/minority-{n}"), on_leader)
+                    .await
+                    .is_none()
+            );
         }
     }
 }
