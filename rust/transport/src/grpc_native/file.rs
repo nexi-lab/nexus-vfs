@@ -30,10 +30,7 @@ impl VfsServiceImpl {
             results.push(match stat {
                 PreparedStat::Observed(stat) => stat_response(stat),
                 PreparedStat::Remote(selected) => {
-                    self.authorize_published_member(&selected, cert.as_deref(), ctx)
-                        .await?
-                        .stat()
-                        .await?
+                    self.published_stat(&selected, cert.as_deref(), ctx).await?
                 }
                 PreparedStat::Native { zone, sources } => {
                     self.observe_native_file(path, &zone, sources, ctx, cert.as_deref())

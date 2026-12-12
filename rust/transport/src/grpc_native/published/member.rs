@@ -159,28 +159,43 @@ impl VfsServiceImpl {
 
     pub(crate) async fn published_file_owner(
         &self,
-        req: Request<MountedPathRequest>,
+        mut req: Request<MountedPathRequest>,
     ) -> Result<MountedFileOwner, Status> {
+        let hint = std::mem::take(&mut req.get_mut().stat_if_owner_zone);
+        let hint = (!hint.is_empty()).then_some(hint.as_str());
+        if let Some(zone) = hint {
+            contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        }
         let observation = self.published_source(req, Observation::Owner).await?;
-        let zone = match observation.target {
+        let owner = match observation.target {
             MemberTarget::Local(file) => {
-                let kernel = self.kernel.clone();
-                run_blocking(move || {
-                    file.authorized_path(&kernel, &observation.ctx)
-                        .map(|_| file.owner_zone().to_owned())
-                })
-                .await?
-                .map_err(stat_status)?
-            }
-            MemberTarget::Remote(mut peer) => {
-                let zone = peer.owner().await.map_err(stat_status)?;
-                self.check_member_read(&peer.visible, &zone, &observation.ctx)
-                    .await
+                let zone = file.owner_zone().to_owned();
+                let stat = if hint == Some(zone.as_str()) {
+                    Some(
+                        self.local_published_stat(file, &observation.ctx, &observation.certificate)
+                            .await?,
+                    )
+                } else {
+                    let kernel = self.kernel.clone();
+                    run_blocking(move || {
+                        file.authorized_path(&kernel, &observation.ctx).map(|_| ())
+                    })
+                    .await?
                     .map_err(stat_status)?;
-                zone
+                    None
+                };
+                MountedFileOwner { zone, stat }
             }
+            MemberTarget::Remote(mut peer) => self
+                .resolve_member(&mut peer, &observation.ctx, hint)
+                .await
+                .map_err(stat_status)?,
         };
-        Ok(MountedFileOwner { zone })
+        if owner.stat.is_some() {
+            observation.source.confirm().await?;
+        }
+        Ok(owner)
     }
 
     pub(crate) async fn read_published_mount(
@@ -263,6 +278,17 @@ impl VfsServiceImpl {
                 return result.map_err(stat_status);
             }
         };
+        let stat = self.local_published_stat(file, &ctx, &certificate).await?;
+        source.confirm().await?;
+        Ok(stat)
+    }
+
+    async fn local_published_stat(
+        &self,
+        file: PublishedFileRoute,
+        ctx: &OperationContext,
+        certificate: &[u8],
+    ) -> Result<StatResponse, Status> {
         let kernel = self.kernel.clone();
         let visible = file.visible_path();
         let context = ctx.clone();
@@ -272,7 +298,7 @@ impl VfsServiceImpl {
         let result = match prepared {
             PreparedStat::Observed(stat) => stat_response(stat),
             PreparedStat::Native { zone, sources } => {
-                self.observe_native_file(&visible, &zone, sources, &ctx, Some(&certificate))
+                self.observe_native_file(&visible, &zone, sources, ctx, Some(certificate))
                     .await
                     .map_err(stat_status)?
                     .stat
@@ -283,7 +309,6 @@ impl VfsServiceImpl {
                 ))
             }
         };
-        source.confirm().await?;
         Ok(result)
     }
 }
