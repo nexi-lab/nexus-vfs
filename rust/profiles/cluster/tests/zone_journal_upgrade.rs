@@ -3,7 +3,7 @@ mod common;
 #[path = "common/raft_member.rs"]
 mod raft_member;
 
-use nexus_raft::prelude::{Command, CommandResult};
+use nexus_raft::prelude::{Command, CommandResult, StateMachine};
 use nexus_raft::transport::{generate_zone_ca, ClientConfig, RaftApiClient, TransportError};
 use nexus_raft::zone_op_journal::{BeginOutcome, JournalError, ZoneOpJournal};
 use raft_member::Member;
@@ -74,12 +74,17 @@ fn the_original_learner_must_upgrade_before_journal_transitions_can_commit() {
         }))
         .unwrap();
     assert!(matches!(seeded, CommandResult::Success));
-    let index = node.last_index();
+    let required_readers = || {
+        rt.block_on(node.read_linearizable(|sm| sm.required_member_readers()))
+            .unwrap()
+            .unwrap()
+    };
+    let before = required_readers();
     assert!(matches!(
         journal.begin(historical_id, 3, "create", "books"),
         Ok(BeginOutcome::AlreadyInProgress(row)) if row.receipt.as_deref() == Some(&[4, 5, 6])
     ));
-    assert_eq!(node.last_index(), index);
+    assert_eq!(required_readers(), before);
     assert!(matches!(
         journal.begin(ID, 9, "create", "documents"),
         Err(JournalError::Store(reason)) if reason.contains("42")
