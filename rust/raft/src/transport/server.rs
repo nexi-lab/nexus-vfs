@@ -911,6 +911,34 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
         Ok(Response::new(result))
     }
 
+    async fn establish_mount_parent(
+        &self,
+        request: Request<super::proto::EstablishMountParentRequest>,
+    ) -> std::result::Result<Response<super::proto::MountParentResult>, Status> {
+        let peer = super::node_authority::control_node_id(request.extensions())?;
+        let zone = request.into_inner().zone_id;
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, &zone)
+            .map_err(|_| Status::invalid_argument("invalid parent zone"))?;
+        let node = get_zone_node(&self.registry, &zone)?;
+        let view = node
+            .storage_activation_view()
+            .await
+            .map_err(mount_transfer::unavailable)?;
+        if !view.member_ids().contains(&peer) {
+            return Err(Status::permission_denied(
+                "establishing a parent requires parent membership",
+            ));
+        }
+        let handle = crate::ZoneHandle::new(node, tokio::runtime::Handle::current(), zone);
+        let parent = handle
+            .found_mount_parent(None, Some(&view))
+            .await
+            .map_err(mount_transfer::unavailable)?;
+        Ok(Response::new(super::proto::MountParentResult {
+            parent_id: Some(parent.id.to_vec()),
+        }))
+    }
+
     async fn advance_journaled_mount(
         &self,
         request: Request<super::proto::JournaledMountRequest>,
@@ -3575,6 +3603,16 @@ impl ZoneTransportService for WitnessServiceImpl {
         super::node_authority::require_authenticated_control_node(request.extensions())?;
         Err(Status::failed_precondition(
             "mount transfers require a full member",
+        ))
+    }
+
+    async fn establish_mount_parent(
+        &self,
+        request: Request<super::proto::EstablishMountParentRequest>,
+    ) -> std::result::Result<Response<super::proto::MountParentResult>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        Err(Status::failed_precondition(
+            "a witness cannot establish a mount parent",
         ))
     }
 

@@ -51,6 +51,9 @@ service ZoneTransportService {
   rpc ApplyQueuedMount(QueuedMountTransfer) returns (QueuedMountConfirmation);
   // A signed data learner requests only its own private root's grant or release.
   rpc ApplyPrivateRootMount(QueuedMountTransfer) returns (QueuedMountConfirmation);
+  // An admitted member asks its own elected parent to establish the namespace.
+  // The requester confirms the returned identity through its local quorum read.
+  rpc EstablishMountParent(EstablishMountParentRequest) returns (MountParentResult);
   // Only the owning parent leader reads the original operation from its control journal.
   rpc AdvanceJournaledMount(JournaledMountRequest) returns (QueuedMountConfirmation);
   // Drive a live kernel request at the elected parent. Its origin supplies the
@@ -362,6 +365,10 @@ message MountWithdrawalSelection {
   bytes parent_id = 1;
   string path = 2;
   uint64 generation = 3;
+}
+
+message EstablishMountParentRequest {
+  string zone_id = 1;
 }
 
 message JournaledMountRequest {

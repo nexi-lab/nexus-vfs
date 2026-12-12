@@ -823,6 +823,13 @@ impl wire::zone_transport_service_server::ZoneTransportService for Forgetful {
         Err(tonic::Status::unimplemented("snapshot test service"))
     }
 
+    async fn establish_mount_parent(
+        &self,
+        _request: tonic::Request<wire::EstablishMountParentRequest>,
+    ) -> std::result::Result<tonic::Response<wire::MountParentResult>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
     async fn advance_journaled_mount(
         &self,
         _request: tonic::Request<wire::JournaledMountRequest>,
