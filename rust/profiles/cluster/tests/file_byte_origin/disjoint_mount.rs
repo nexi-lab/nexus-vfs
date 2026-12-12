@@ -125,6 +125,8 @@ async fn read_published_library(local_namesake: bool) {
     let (ca, key) = generate_zone_ca("root").unwrap();
     let [publisher, reader] = [51, 52].map(|id| Member::new(tmp.path(), id, &ca, &key));
     let bin = common::bin();
+    drop(publisher.start(bin, "sharedzone", budget).await);
+    let agent = publisher.mint_agent("library-reader");
     let _publisher = publisher.start(bin, "sharedzone", budget).await;
     let mut operator = publisher.operator(budget).await;
     operator
@@ -141,7 +143,7 @@ async fn read_published_library(local_namesake: bool) {
     assert_eq!(mount.outcome, "MOUNTED");
     let path = "/agents/books/ledger";
     let body = b"original library on the publisher";
-    let mut source = publisher.files(budget).await;
+    let mut source = publisher.connect_agent(&agent, budget).await;
     source.write_file(path, body, "").await.unwrap();
     assert_eq!(source.stat(path, "").await.unwrap().zone_id, "library");
     assert_eq!(source.read_file(path, "").await.unwrap(), body);
@@ -174,7 +176,11 @@ async fn read_published_library(local_namesake: bool) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }).await.expect("reader applies the published mount row");
-    let mut files = reader.files(budget).await;
+    let mut files = reader.connect_agent(&agent, budget).await;
+    let control = "/agents/reader-control";
+    files.write_file(control, b"parent file", "").await.unwrap();
+    assert_eq!(files.stat(control, "").await.unwrap().zone_id, "sharedzone");
+    assert_eq!(files.read_file(control, "").await.unwrap(), b"parent file");
     if local_namesake {
         local
             .zone_create("library", "reader-library", "")
