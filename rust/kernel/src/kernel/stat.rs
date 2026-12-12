@@ -94,6 +94,7 @@ impl Kernel {
         match self.locate_file_path(path, zone) {
             Ok(PathLocation::Remote(mount)) => Ok(StatTarget::Remote(mount)),
             Ok(PathLocation::Local(route)) => {
+                let route = route.map(|r| self.capture_metastore_route(r));
                 authorize(route.as_ref())?;
                 match route {
                     Some(r) => Ok(self.mounted_stat_target(path, r)),
@@ -108,7 +109,6 @@ impl Kernel {
     }
 
     fn mounted_stat_target(&self, path: &str, route: RouteResult) -> StatTarget {
-        let route = self.capture_metastore_route(route);
         if route.is_mount_point(path) {
             return StatTarget::Observed(Some(directory(path, &route, DT_MOUNT)));
         }
