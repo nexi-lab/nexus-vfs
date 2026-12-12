@@ -3,7 +3,7 @@ use super::{
     separate::{file_version, run, stage},
 };
 use crate::{
-    backup::{inspect, publication_digest, sha256, submit_import, BUDGET},
+    backup::{inspect, sha256, BUDGET},
     raft_member::Member,
     voting::{await_endpoints, Election},
 };
@@ -20,7 +20,7 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
     let (ca, key) = generate_zone_ca("root").unwrap();
     let [a, b, c] = [41, 42, 43].map(|id| Member::new(home.path(), id, &ca, &key));
     let public = "/catalog/archive/ledger";
-    let original: Vec<_> = (0..72_037).map(|i| (i % 251) as u8).collect();
+    let original: Vec<_> = (0..530_037).map(|i| (i % 251) as u8).collect();
     let daemon = a.start(&released, "discovery", BUDGET).await;
     let mut operator = a.operator(BUDGET).await;
     for zone in ["catalog", "library"] {
@@ -54,6 +54,15 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
     assert!(files.read_file(public, "").await.unwrap() == original);
     drop((files, daemon));
 
+    // Two valid cuts with identical file heads but different Raft histories.
+    let older = home.path().join("older");
+    fs::create_dir(&older).unwrap();
+    common::copy_stopped_data(&a.data.join("library"), &older.join("library"));
+    let daemon = a.start(&released, "discovery", BUDGET).await;
+    let mut files = a.files(BUDGET).await;
+    assert_eq!(file_version(&mut files, public).await, version);
+    drop((files, daemon));
+
     let parent = image(&a.data, "catalog");
     let target = image(&a.data, "library");
     let manifest = home.path().join("mount.json");
@@ -83,7 +92,7 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
             > 0
     );
 
-    let inventory = json_output(inspect(&a.data, "library", &["--file-records"]));
+    let inventory = json_output(inspect(&target_custody, "library", &["--file-records"]));
     let rows = inventory["files"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["path"], "/ledger");
@@ -91,7 +100,7 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
     let bodies = home.path().join("files.json");
     let backup = json!({
         "zone": "library",
-        "physical_target": id,
+        "physical_target": null,
         "files": [{
             "path": "/ledger", "file": "saved-body",
             "metadata_blake3": rows[0]["metadata_blake3"], "body_sha256": sha256(&original)
@@ -99,14 +108,42 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
     });
     fs::write(&bodies, serde_json::to_vec(&backup).unwrap()).unwrap();
     let proof = json_output(inspect(
-        &a.data,
+        &target_custody,
         "library",
         &["--verify-file-backup", bodies.to_str().unwrap()],
     ));
-    let digest = publication_digest(&proof);
-    tokio::task::block_in_place(|| {
-        submit_import(&a.data, "library", &[("/ledger", &original, digest, true)])
-    });
+    let publish = |uuid| run(&a, "publish-file-backup", &bodies, &target_custody, uuid);
+    assert_ne!(image(&older, "library"), target);
+    let unrelated = run(&a, "publish-file-backup", &bodies, &older, id);
+    assert!(!unrelated.status.success() && unrelated.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unrelated.stderr).contains("no committed target enrollment"));
+    let wrong = publish(Uuid::now_v7());
+    assert!(!wrong.status.success() && wrong.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("different or retired physical target"));
+    fs::write(home.path().join("saved-body"), b"wrong body").unwrap();
+    let corrupt = publish(id);
+    assert!(!corrupt.status.success() && corrupt.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&corrupt.stderr).contains("SHA-256"));
+    fs::write(home.path().join("saved-body"), &original).unwrap();
+    let identified = home.path().join("identified");
+    fs::create_dir(&identified).unwrap();
+    common::copy_stopped_data(&a.data.join("library"), &identified.join("library"));
+    let receipt = json_output(publish(id));
+    assert_eq!(receipt["manifest_sha256"], proof["manifest_sha256"]);
+    assert_eq!(receipt["target_id"], id.to_string());
+    assert!(!Uuid::parse_str(receipt["publication"].as_str().unwrap())
+        .unwrap()
+        .is_nil());
+    assert_eq!(json_output(publish(id)), receipt);
+    assert_eq!(image(&target_custody, "library"), target);
+    let mut evidence_with_id = backup;
+    evidence_with_id["physical_target"] = id.to_string().into();
+    let named = home.path().join("identified.json");
+    fs::write(&named, serde_json::to_vec(&evidence_with_id).unwrap()).unwrap();
+    assert_eq!(
+        json_output(run(&a, "publish-file-backup", &named, &identified, id)),
+        receipt
+    );
     let serving = a.start(common::bin(), "discovery", BUDGET).await;
     let mut files = a.files(BUDGET).await;
     assert_eq!(file_version(&mut files, public).await, version);

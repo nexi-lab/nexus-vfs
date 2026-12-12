@@ -5,8 +5,6 @@ use serde::{Deserialize, Serialize};
 #[cfg(all(feature = "grpc", has_protos))]
 mod inspection;
 #[cfg(all(feature = "grpc", has_protos))]
-pub(super) use inspection::copy_database;
-#[cfg(all(feature = "grpc", has_protos))]
 pub use inspection::{
     inspect_original_mount_backup, inspect_published_mounts, read_original_mount_backup,
     OriginalMountBackup, OriginalMountTarget, PublishedMounts, VerifiedMountReplica,

@@ -21,6 +21,7 @@ pub(super) mod namespace;
 pub use activation::ImportManifest;
 mod import;
 mod native_export;
+pub(super) use native_export::has_attachment;
 #[cfg(feature = "file-publication-test-support")]
 pub use native_export::NativeExportState;
 
@@ -168,9 +169,18 @@ impl FullStateMachine {
 
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn file_publication_lineage(&self) -> Result<Option<[u8; 16]>> {
+        Ok(self
+            .file_publication_selection()?
+            .map(|selection| selection.lineage))
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(in crate::raft::state_machine) fn file_publication_selection(
+        &self,
+    ) -> Result<Option<super::file_format::FileActivation>> {
         self.file_versions
             .get(ZONE_PUBLICATION)?
-            .map(|row| super::file_format::FileActivation::decode(&row).map(|s| s.lineage))
+            .map(|row| super::file_format::FileActivation::decode(&row))
             .transpose()
     }
 

@@ -6,9 +6,7 @@ use crate::zone_manager::DT_MOUNT;
 use serde::Serialize;
 use uuid::Uuid;
 
-mod verified_replica;
-pub(in crate::raft::state_machine) use verified_replica::copy_database;
-pub use verified_replica::VerifiedMountReplica;
+pub use inspection::replica::ReplicaImage as VerifiedMountReplica;
 
 #[derive(Serialize)]
 pub struct PublishedMounts {
