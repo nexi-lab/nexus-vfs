@@ -1,4 +1,4 @@
-//! Custodian-supplied digests identify both sides of an original mount.
+//! Custodian evidence for a target volume or an original route between two volumes.
 use super::*;
 use nexus_raft::raft::mount_backup::MountBackup;
 use nexus_raft::raft::mount_parent::{read_original_mount_backup, OriginalMountBackup};
@@ -33,13 +33,60 @@ impl Replica {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Manifest {
     pub parent: Replica,
     pub target: Replica,
-    #[serde(deserialize_with = "unique_paths")]
     pub paths: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    target: Replica,
+    parent: Option<Replica>,
+    #[serde(default, deserialize_with = "unique_paths")]
+    paths: BTreeSet<String>,
+}
+
+pub(super) enum Backup {
+    Target(Replica),
+    Mounts(Manifest),
+}
+
+impl Backup {
+    pub fn load(path: &Path) -> Result<Self> {
+        let doc: Document = serde_json::from_reader(BufReader::new(File::open(path)?))
+            .with_context(|| format!("read {}", path.display()))?;
+        let validate = |r: &Replica| {
+            contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, &r.zone)
+        };
+        validate(&doc.target)?;
+        let Some(parent) = doc.parent else {
+            ensure!(
+                doc.paths.is_empty(),
+                "mount paths require an original parent"
+            );
+            return Ok(Self::Target(doc.target));
+        };
+        validate(&parent)?;
+        ensure!(!doc.paths.is_empty(), "specify the original mount paths");
+        ensure!(
+            parent.zone != doc.target.zone || parent == doc.target,
+            "a same-zone route must use one backup image"
+        );
+        Ok(Self::Mounts(Manifest {
+            parent,
+            target: doc.target,
+            paths: doc.paths,
+        }))
+    }
+
+    pub fn target(&self) -> &Replica {
+        match self {
+            Self::Target(target) => target,
+            Self::Mounts(mounts) => &mounts.target,
+        }
+    }
 }
 
 fn unique_paths<'de, D: serde::Deserializer<'de>>(
@@ -66,16 +113,12 @@ impl Manifest {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let input: Self = serde_json::from_reader(BufReader::new(File::open(path)?))
-            .with_context(|| format!("read {}", path.display()))?;
-        for image in [&input.parent, &input.target] {
-            contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, &image.zone)?;
+        match Backup::load(path)? {
+            Backup::Mounts(mounts) => Ok(mounts),
+            Backup::Target(_) => {
+                anyhow::bail!("recovering a mount requires its original parent and paths")
+            }
         }
-        ensure!(
-            input.parent.zone != input.target.zone || input.parent == input.target,
-            "a same-zone route must use one backup image"
-        );
-        Ok(input)
     }
 
     pub fn inspect(&self, root: &Path) -> Result<(VerifiedMountReplica, OriginalMountBackup)> {
