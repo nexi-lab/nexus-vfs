@@ -51,7 +51,7 @@ pub(super) fn run(common: CommonArgs, request: Args) -> Result<()> {
         target: request,
         parent_target_id,
     } = request;
-    let input = request.manifest()?;
+    let input = Manifest::load(request.manifest_path()?)?;
     let same_zone = input.parent.zone == input.target.zone;
     ensure!(
         !parent_target_id.is_some_and(|id| id.is_nil()),

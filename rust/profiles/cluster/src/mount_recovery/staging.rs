@@ -1,5 +1,5 @@
 //! Prepare the verified zone images held by one custodian.
-use super::manifest::{Manifest, Replica};
+use super::manifest::{Backup, Manifest, Replica};
 use super::write_report;
 use anyhow::{ensure, Result};
 use nexus_raft::raft::mount_backup::stage_original_mounts;
@@ -11,7 +11,7 @@ use std::{
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
-    /// Custodian manifests that describe the original mounts.
+    /// Custodian manifests describing target volumes or original mounts.
     #[arg(required = true, num_args = 1..)]
     manifests: Vec<PathBuf>,
     #[arg(long)]
@@ -35,12 +35,19 @@ pub(crate) fn run(args: Args) -> Result<()> {
     let manifests = args
         .manifests
         .iter()
-        .map(|path| Manifest::load(path))
+        .map(|path| Backup::load(path))
         .collect::<Result<Vec<_>>>()?;
     let selected: BTreeSet<_> = args.zones.iter().collect();
     let mut local = BTreeMap::new();
-    for manifest in &manifests {
-        for replica in manifest.replicas() {
+    for backup in &manifests {
+        let target = backup.target();
+        let parent = match backup {
+            Backup::Mounts(mounts) => Some(mounts),
+            Backup::Target(_) => None,
+        };
+        for (replica, route) in std::iter::once((target, None))
+            .chain(parent.map(|mounts| (&mounts.parent, Some(mounts))))
+        {
             let image = local.entry(&replica.zone).or_insert_with(|| LocalImage {
                 replica,
                 parents: Vec::new(),
@@ -51,10 +58,11 @@ pub(crate) fn run(args: Args) -> Result<()> {
                 "different original images for zone '{}'",
                 replica.zone
             );
-            if replica.zone == manifest.parent.zone {
-                image.parents.push(manifest);
+            if let Some(mounts) = route {
+                image.parents.push(mounts);
+            } else {
+                image.target = true;
             }
-            image.target |= replica.zone == manifest.target.zone;
         }
     }
     for zone in &selected {
