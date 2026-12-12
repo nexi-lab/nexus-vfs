@@ -74,11 +74,7 @@ impl Kernel {
         if let Some(stat) = self.zones_view_stat(path) {
             return Ok(StatTarget::Observed(Some(stat)));
         }
-        match self
-            .vfs_router
-            .locate_path(path, zone)
-            .map_err(store_error)?
-        {
+        match self.locate_file_path(path, zone)? {
             PathLocation::Remote(mount) => Ok(StatTarget::Remote(mount)),
             PathLocation::Local(Some(route)) => Ok(self.mounted_stat_target(path, route)),
             PathLocation::Local(None) => self.unmounted_stat(path).map(StatTarget::Observed),

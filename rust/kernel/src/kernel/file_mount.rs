@@ -93,6 +93,23 @@ impl BatchFileViews {
 }
 
 impl super::Kernel {
+    pub(super) fn locate_file_path(
+        &self,
+        path: &str,
+        zone: &str,
+    ) -> Result<crate::vfs_router::PathLocation, KernelError> {
+        let location = self
+            .vfs_router
+            .locate_path(path, zone)
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+        if matches!(location, crate::vfs_router::PathLocation::Remote(_)) {
+            // The forwarded spelling must be exactly the one the ingress admitted.
+            contracts::validate_zone_path(path)
+                .map_err(|e| KernelError::InvalidPath(e.to_string()))?;
+        }
+        Ok(location)
+    }
+
     pub(super) fn published_file_route(
         &self,
         selected: &crate::vfs_router::RemoteMountPath,
