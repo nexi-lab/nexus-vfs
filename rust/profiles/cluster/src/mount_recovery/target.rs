@@ -44,7 +44,7 @@ impl TargetArgs {
 
 pub(crate) fn enroll(common: CommonArgs, request: TargetArgs) -> Result<()> {
     let input = request.manifest()?;
-    let images = [&input.target];
+    let images = [input.target.zone.as_str()];
     working::check(&common, &request.backup_dir, &images)?;
     let source = input.target.read(&request.backup_dir)?;
     let target = Target::prepare(

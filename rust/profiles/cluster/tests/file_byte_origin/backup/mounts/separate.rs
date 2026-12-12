@@ -190,15 +190,15 @@ async fn exercise_recovery(expose_catalog: bool) {
     assert_eq!(file_version(&mut files, path).await, updated_version);
 }
 
-async fn file_version(files: &mut common::Vfs, path: &str) -> (String, u64, u32, i64) {
+pub(super) async fn file_version(files: &mut common::Vfs, path: &str) -> (String, u64, u32, i64) {
     let stat = files.stat(path, "").await.unwrap();
-    assert!(stat.found && !stat.is_error);
+    assert!(stat.found && !stat.is_error, "stat {path}: {stat:?}");
     assert_eq!(stat.zone_id, "library");
     assert!(!stat.content_id.is_empty());
     (stat.content_id, stat.gen, stat.version, stat.size)
 }
 
-fn stage(member: &Member, zone: &str, manifest: &Path, root: &Path) -> PathBuf {
+pub(super) fn stage(member: &Member, zone: &str, manifest: &Path, root: &Path) -> PathBuf {
     let custody = root.join(format!("custody-{zone}"));
     fs::create_dir(&custody).unwrap();
     let original = member.data.join(zone);
@@ -222,7 +222,13 @@ fn stage(member: &Member, zone: &str, manifest: &Path, root: &Path) -> PathBuf {
     custody
 }
 
-fn run(member: &Member, command: &str, manifest: &Path, custody: &Path, id: Uuid) -> Output {
+pub(super) fn run(
+    member: &Member,
+    command: &str,
+    manifest: &Path,
+    custody: &Path,
+    id: Uuid,
+) -> Output {
     let endpoint = member.endpoint();
     let address = endpoint.strip_prefix("https://").unwrap();
     Command::new(common::bin())

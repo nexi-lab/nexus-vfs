@@ -23,14 +23,6 @@ impl Replica {
         }
     }
 
-    pub fn is_present(&self, root: &Path) -> std::io::Result<bool> {
-        match std::fs::symlink_metadata(root.join(&self.zone)) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
     pub fn read(&self, root: &Path) -> Result<VerifiedMountReplica> {
         let replica = crate::doctor::stopped_replica(root, &self.zone)?;
         Ok(VerifiedMountReplica::read(

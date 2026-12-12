@@ -51,6 +51,8 @@ pub use storage_protocol::MemberReader;
 pub mod zone_persistence;
 
 #[cfg(all(feature = "grpc", has_protos))]
+mod file_backup;
+#[cfg(all(feature = "grpc", has_protos))]
 mod file_founder;
 mod membership_policy;
 #[cfg(feature = "consensus")]
@@ -110,7 +112,9 @@ pub use node::{PreparedReplicaControl, ReplicaPreparationError};
 #[cfg(feature = "consensus")]
 pub(crate) use proposal::PROPOSAL_TIMEOUT_SECS;
 #[cfg(all(feature = "grpc", has_protos))]
-pub use state_machine::inspection::file_backup::{verify_file_backup, VerifiedBackupFile};
+pub use state_machine::inspection::file_backup::{
+    verify_file_backup, FileBackupPublication, VerifiedBackupFile,
+};
 #[cfg(all(feature = "grpc", has_protos))]
 pub use state_machine::inspection::{visit_file_records, FileRecord, FileRecordSource};
 #[cfg(all(feature = "grpc", has_protos))]
