@@ -47,16 +47,26 @@ async fn mount_and_release_bind_the_original_parent_on_three_ingresses() {
     let [a, b, c] = [41, 42, 43].map(|id| Member::new(temp.path(), id, &ca, &key));
     let bin = common::bin();
     let daemon = a.start(bin, "sharedzone", BUDGET).await;
+    let original = prepare(&a, "first").await;
+    let mut first = a.operator(BUDGET).await;
+    first
+        .zone_mount(
+            "sharedzone",
+            "/agents/catalog",
+            ZONE,
+            "expose-first-catalog",
+            "",
+        )
+        .await
+        .unwrap();
     for other in [&b, &c] {
         std::fs::remove_file(other.data.join("tls/ca-key.pem")).unwrap();
         common::declare_voter(&other.identity, "sharedzone");
     }
     let _b = b.discover(bin, &a, BUDGET).await;
     let _c = c.discover(bin, &a, BUDGET).await;
-    let original = prepare(&a, "first").await;
     let namesake = prepare(&b, "second").await;
     assert_ne!(original, namesake);
-    let mut first = a.operator(BUDGET).await;
     let mut second = b.operator(BUDGET).await;
     let mut third = c.operator(BUDGET).await;
     let missed = third.zone_status(ZONE, "").await.unwrap();
@@ -96,16 +106,6 @@ async fn mount_and_release_bind_the_original_parent_on_three_ingresses() {
         );
     }
 
-    first
-        .zone_mount(
-            "sharedzone",
-            "/agents/catalog",
-            ZONE,
-            "expose-first-catalog",
-            "",
-        )
-        .await
-        .unwrap();
     let target_id = crate::elected_zone(&a.data, a.port(), "library")
         .await
         .get_mount_target()
