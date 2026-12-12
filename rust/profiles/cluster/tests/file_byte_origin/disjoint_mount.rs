@@ -1,5 +1,5 @@
 //! Mount a target in a separately placed parent through an unrelated control member.
-use super::{common, Member};
+use super::{common, published_mount, Member};
 use kernel::kernel::vfs_proto::{
     zone_mount_request, zone_status_response::Presence, PhysicalMountParent, PhysicalMountTarget,
 };
@@ -393,6 +393,13 @@ async fn mount_separate_groups(placement: Ingress) {
         Ingress::Target => &b,
         Ingress::Other => &c,
     };
+    let mut published = published_mount::connect(&b, &a, "catalog").await;
+    if matches!(placement, Ingress::Other) {
+        assert!(published
+            .published_mount(parent, "/books", 1, target)
+            .await
+            .is_err());
+    }
     let mut api = ingress.operator(budget).await;
     let mount = api
         .zone_mount_target(
@@ -416,6 +423,12 @@ async fn mount_separate_groups(placement: Ingress) {
     let receipt = mount.unwrap();
     assert_eq!(receipt.outcome, "MOUNTED");
     assert_eq!(receipt.mount.unwrap().i_links_count, 1);
+    let first = if matches!(placement, Ingress::Other) {
+        let outsider = Member::new(tmp.path(), 44, &ca, &key);
+        Some(published_mount::check_grant(&mut published, &a, &c, &outsider, parent, target).await)
+    } else {
+        None
+    };
     let owner = || {
         kernel::kernel::vfs_proto::zone_unmount_request::Parent::ParentNamespace(
             PhysicalMountParent {
@@ -458,7 +471,40 @@ async fn mount_separate_groups(placement: Ingress) {
         .unwrap();
     assert!(replay.replayed);
     assert_eq!(replay.mount.unwrap().i_links_count, 0);
-    if matches!(placement, Ingress::Other) {
+    if let Some(first) = first {
         expect_no_pending_transfer(&a, &b, parent, target, "first-disjoint-mount").await;
+        assert!(published
+            .published_mount(parent, "/books", first, target)
+            .await
+            .is_err());
+        api.zone_mount_target(
+            zone_mount_request::Parent::ParentNamespace(PhysicalMountParent {
+                zone_id: "catalog".into(),
+                parent_id: parent.to_string(),
+            }),
+            "/books",
+            zone_mount_request::Target::TargetVolume(PhysicalMountTarget {
+                zone_id: "library".into(),
+                target_id: target.to_string(),
+            }),
+            "republish-disjoint-mount",
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(published
+            .published_mount(parent, "/books", first, target)
+            .await
+            .is_err());
+        let next = published_mount::generation(&a, parent, "catalog", "/books").await;
+        assert_ne!(next, first);
+        assert_eq!(
+            published
+                .published_mount(parent, "/books", next, target)
+                .await
+                .unwrap()
+                .subtree,
+            "/"
+        );
     }
 }

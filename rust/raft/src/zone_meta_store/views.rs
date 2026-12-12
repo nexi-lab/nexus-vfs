@@ -76,7 +76,7 @@ impl ResidentMountDeclarations {
         }
         let confirmed = lib::rt::block_on_via(runtime, async {
             let select = |view: &crate::raft::NamespaceView| {
-                view.routed_slot(source.zone, source.path, zone, source.subtree)
+                view.routed_slot(source.zone, source.path, Some((zone, source.subtree)))
             };
             let slot = match previous.take() {
                 Some(read) if std::ptr::eq(read.image.as_ptr(), source.image) => {

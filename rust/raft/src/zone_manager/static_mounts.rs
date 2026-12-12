@@ -99,7 +99,8 @@ impl ZoneManager {
                 }
             }
             if !target.is_driver_in(&parent.zone) {
-                let slot = view.routed_slot(&parent.zone, &key, &target.zone, target.subtree())?;
+                let slot =
+                    view.routed_slot(&parent.zone, &key, Some((&target.zone, target.subtree())))?;
                 drop(view);
                 view = bridge_block_on(
                     rt,
