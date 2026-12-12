@@ -1,0 +1,66 @@
+//! Exercise journal activation and learner-originated writes across a rolling upgrade.
+mod common;
+#[path = "common/raft_member.rs"]
+mod raft_member;
+
+use nexus_raft::transport::generate_zone_ca;
+use nexus_raft::zone_op_journal::{BeginOutcome, JournalError, ZoneOpJournal};
+use raft_member::Member;
+use std::time::Duration;
+
+#[test]
+#[ignore = "requires a released daemon in NEXUS_ZONE_PRIOR_BINARY"]
+fn the_original_learner_must_upgrade_before_journal_transitions_can_commit() {
+    const ZONE: &str = "journal-upgrade";
+    const ID: &str = "original-operation";
+    let previous = std::env::var("NEXUS_ZONE_PRIOR_BINARY").expect("previous daemon");
+    let budget = Duration::from_secs(45);
+    let root = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let founder = Member::new(root.path(), 41, &ca, &key);
+    let rolling = Member::new(root.path(), 42, &ca, &key);
+    let manager = founder.open_manager();
+    let group = manager.create_zone(ZONE).unwrap();
+    assert!(group.wait_for_leader(budget));
+    let journal = ZoneOpJournal::new(group.consensus_node(), group.runtime_handle());
+    let rt = manager.runtime_handle();
+    let prior = rt.block_on(async {
+        let daemon = rolling.start(&previous, "personal", budget).await;
+        rolling.join(&founder.endpoint(), ZONE, true, budget).await;
+        daemon
+    });
+    assert!(matches!(
+        journal.begin(ID, 9, "create", "documents"),
+        Err(JournalError::Store(reason)) if reason.contains("42")
+    ));
+    assert!(journal.get(ID).unwrap().is_none());
+    drop(prior);
+
+    let upgraded = rolling.open_manager();
+    let peer = upgraded.get_zone(ZONE).expect("reopen original membership");
+    assert!(peer.wait_for_leader(budget));
+    assert_eq!(peer.leader_id(), Some(founder.id));
+    let follower = ZoneOpJournal::new(peer.consensus_node(), peer.runtime_handle());
+    assert!(matches!(
+        follower.begin(ID, 9, "create", "documents"),
+        Ok(BeginOutcome::Begin)
+    ));
+    follower.complete(ID, b"original receipt").unwrap();
+    let winner = journal.get(ID).unwrap().unwrap();
+    assert_eq!(
+        winner.receipt.as_deref(),
+        Some(b"original receipt".as_slice())
+    );
+    assert!(journal.reject(ID, "late refusal").is_err());
+    assert_eq!(follower.get(ID).unwrap().unwrap().receipt, winner.receipt);
+    drop(follower);
+    drop(peer);
+    upgraded.shutdown();
+    drop(upgraded);
+    let recovered = rolling.open_manager();
+    let peer = recovered.get_zone(ZONE).unwrap();
+    let replay = ZoneOpJournal::new(peer.consensus_node(), peer.runtime_handle());
+    assert_eq!(replay.get(ID).unwrap().unwrap().receipt, winner.receipt);
+    recovered.shutdown();
+    manager.shutdown();
+}

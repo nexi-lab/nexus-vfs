@@ -34,6 +34,7 @@ pub(crate) mod metadata_image;
 mod metadata_rename;
 #[cfg(feature = "grpc")]
 mod mount_projection;
+pub(crate) mod zone_operation;
 #[cfg(feature = "grpc")]
 pub(crate) use mount_projection::MountUpdate;
 #[cfg(all(feature = "grpc", has_protos))]
@@ -373,13 +374,43 @@ pub enum Command {
     ParentMount(Box<mount_parent::Operation>),
     /// Commit the minimum reader a member must offer for zone admission.
     RequireMemberReader(super::MemberReader),
+    UpdateZoneOperation {
+        id: String,
+        at_ms: i64,
+        change: ZoneOperationChange,
+    },
+}
+
+/// Decision proposed against an existing, immutable zone-operation claim.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum ZoneOperationChange {
+    Complete(Vec<u8>),
+    Reject(String),
+    Refresh { observed_ms: i64 },
 }
 
 impl Command {
+    pub(crate) fn is_zone_journal_command(&self) -> bool {
+        match self {
+            Self::UpdateZoneOperation { .. }
+            | Self::RequireMemberReader(super::MemberReader::ZoneOperations) => true,
+            Self::PutControlState { namespace, .. }
+            | Self::DeleteControlState { namespace, .. } => {
+                namespace == contracts::CONTROL_NS_ZONE_OPS
+            }
+            _ => false,
+        }
+    }
+
     /// Advisory ownership can only be reported from an applied Raft decision.
     #[cfg(feature = "consensus")]
     pub(super) fn validate_ec_submission(&self) -> Result<()> {
-        if matches!(self, Command::FileVersion(_)) {
+        if self.is_zone_journal_command() {
+            return Err(super::RaftError::UnsupportedOperation(
+                "zone operations require strong submission",
+            ));
+        }
+        if matches!(self, Self::FileVersion(_)) {
             return Err(super::RaftError::UnsupportedOperation(
                 "file operations require strong submission",
             ));
@@ -2168,7 +2199,7 @@ impl FullStateMachine {
     fn execute(&self, command: &Command) -> Result<CommandResult> {
         match command {
             Command::ParentMount(_) => Err(super::RaftError::InvalidState("parent mounts require consensus".into())),
-            Command::RequireMemberReader(_) | Command::MountReference(_) => Err(super::RaftError::InvalidState("member and mount formats require consensus".into())),
+            Command::UpdateZoneOperation { .. } | Command::RequireMemberReader(_) | Command::MountReference(_) => Err(super::RaftError::InvalidState("member and mount formats require consensus".into())),
             Command::FileVersion(_) | Command::EnableFileFormat => Err(super::RaftError::InvalidState("file publication requires consensus".into())),
             Command::SetMetadata { key, value } => self.apply_set_metadata(key, value),
             Command::CasSetMetadata {
@@ -2332,6 +2363,9 @@ impl FullStateMachine {
                 CommandResult::Error("original mount readers are selected by enrollment".into()),
             ),
             Command::RequireMemberReader(reader) => self.require_membership_reader(txn, *reader),
+            Command::UpdateZoneOperation { id, at_ms, change } => {
+                self.update_zone_operation(txn, id, *at_ms, change)
+            }
             Command::MountReference(operation) => self.apply_mount_reference(txn, operation),
             #[cfg(all(feature = "grpc", has_protos))]
             Command::EnableFileFormat => self.enable_file_format(txn),
@@ -2638,6 +2672,14 @@ impl FullStateMachine {
                     .open_table(def)
                     .map_err(|e| super::RaftError::Storage(format!("open control_state: {e}")))?;
                 let ckey = control_key(namespace, key);
+                if !*if_absent
+                    && namespace == contracts::CONTROL_NS_ZONE_OPS
+                    && Self::member_reader_selected_in(&table, super::MemberReader::ZoneOperations)?
+                {
+                    return Ok(CommandResult::Error(
+                        "zone operation updates require a journal transition".into(),
+                    ));
+                }
                 if *if_absent {
                     let exists = table
                         .get(ckey.as_slice())
@@ -2671,6 +2713,13 @@ impl FullStateMachine {
                 let mut table = txn
                     .open_table(def)
                     .map_err(|e| super::RaftError::Storage(format!("open control_state: {e}")))?;
+                if namespace == contracts::CONTROL_NS_ZONE_OPS
+                    && Self::member_reader_selected_in(&table, super::MemberReader::ZoneOperations)?
+                {
+                    return Ok(CommandResult::Error(
+                        "zone operation receipts are retained".into(),
+                    ));
+                }
                 table
                     .remove(control_key(namespace, key).as_slice())
                     .map_err(|e| super::RaftError::Storage(format!("remove control_state: {e}")))?;
@@ -2961,6 +3010,9 @@ impl StateMachine for FullStateMachine {
     }
 
     fn requires_strong_consistency(&self, command: &Command) -> Result<bool> {
+        if command.is_zone_journal_command() {
+            return Ok(true);
+        }
         #[cfg(all(feature = "grpc", has_protos))]
         if self.ec_requires_mount_parent(command)? {
             return Ok(true);
