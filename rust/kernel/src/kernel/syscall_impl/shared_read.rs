@@ -68,12 +68,7 @@ impl MountedReadOrigin {
 
     pub fn follow(&self, path: &str) -> Result<PreparedRead, KernelError> {
         let origin = &self.origin;
-        if self.cursor.batch && origin.kernel.read_batch_max_aggregate_bytes() < usize::MAX {
-            return Err(KernelError::IOError(
-                "sys_read cannot pre-bound a batch link target".into(),
-            ));
-        }
-        let cursor = self.cursor.follow(&origin.path)?;
+        let cursor = self.cursor.follow(&origin.path, &origin.kernel)?;
         origin.kernel.read_path(
             path,
             &origin.caller,
@@ -195,7 +190,6 @@ impl Kernel {
                 ))
             },
         )?;
-        let read = finish_read_range(read, range)?;
         if read.data.as_ref().is_some_and(|b| b.len() > budget) {
             return Err(KernelError::IOError(
                 "file range exceeds the response limit".into(),
@@ -380,22 +374,12 @@ impl Kernel {
         target: &str,
         select: SelectSource<'_, T>,
     ) -> Result<T, KernelError> {
-        if self.read_batch_max_aggregate_bytes() < usize::MAX {
-            return Err(KernelError::IOError(format!(
-                "sys_read cannot pre-bound DT_LINK target size (cap={} bytes)",
-                self.read_batch_max_aggregate_bytes()
-            )));
-        }
-        self.read_path(
-            target,
-            ctx,
-            ReadCursor {
-                hops: 0,
-                timeout_ms: req.timeout_ms,
-                range: req.range(),
-                batch: true,
-            },
-            Some(select),
-        )
+        let cursor = ReadCursor {
+            hops: 1,
+            timeout_ms: req.timeout_ms,
+            range: req.range(),
+            batch: true,
+        };
+        self.read_path(target, ctx, cursor.follow(&req.path, self)?, Some(select))
     }
 }

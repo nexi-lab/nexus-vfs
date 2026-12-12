@@ -268,7 +268,12 @@ fn a_logical_mount_follows_a_recreated_zone_while_its_open_view_keeps_the_origin
             let written = kernel.write(path, &ctx, second, 0).unwrap();
             assert!(written.hit && written.is_new);
             assert!(publisher.unlink(path).is_err());
-            assert_eq!(original.content(path, &old_id).unwrap(), b"first volume");
+            assert_eq!(
+                original
+                    .content(path, &old_id, contracts::FileRange::WHOLE)
+                    .unwrap(),
+                b"first volume"
+            );
             kernel
         } else {
             mount_kernel(&manager, address, None)

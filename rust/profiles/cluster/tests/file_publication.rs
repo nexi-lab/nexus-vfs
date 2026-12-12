@@ -156,6 +156,59 @@ fn ordinary_mounts_open_the_selected_file_publisher_and_share_batch_views() {
 }
 
 #[test]
+fn published_ranges_share_a_generation_and_bound_cross_page_reads() {
+    use kernel::kernel::ReadRequest;
+    use nexus_raft::raft::file_publication_trials::PAGE;
+
+    let data = tempfile::tempdir().unwrap();
+    let address = "127.0.0.1:0";
+    let manager = start(42, data.path(), address, None);
+    assert!(manager
+        .create_zone("library")
+        .unwrap()
+        .wait_for_leader(DEADLINE));
+    select_empty_zone(&manager, "library");
+    manager.mount("root", "/library", "library", false).unwrap();
+    let kernel = mount_kernel(&manager, address, None);
+    let ctx = OperationContext::new("reader", "root", true, None, true);
+    let path = "/library/book";
+    let bytes: Vec<u8> = (0..PAGE * 2 + 1).map(|i| (i % 251) as u8).collect();
+    let written = kernel.write(path, &ctx, &bytes, 0).unwrap();
+    assert!(written.hit);
+    let tail = kernel
+        .read(path, &ctx, 0, (bytes.len() - 2) as u64)
+        .unwrap();
+    assert_eq!(tail.data.as_deref(), Some(&bytes[bytes.len() - 2..]));
+    assert_eq!(tail.content_id, written.content_id);
+    let windows = [
+        (PAGE as u64 - 1, Some(2), &bytes[PAGE - 1..PAGE + 1]),
+        (PAGE as u64 - 1, Some(2), &bytes[PAGE - 1..PAGE + 1]),
+        (PAGE as u64 * 2, Some(u64::MAX), &bytes[PAGE * 2..]),
+        (1, Some(0), &bytes[0..0]),
+        (u64::MAX, None, &bytes[0..0]),
+    ];
+    let reads: Vec<_> = windows
+        .iter()
+        .map(|&(offset, len, _)| ReadRequest {
+            path: path.into(),
+            offset,
+            len,
+            timeout_ms: 0,
+        })
+        .collect();
+    kernel.set_read_batch_max_aggregate_bytes(3);
+    let results = kernel.sys_read(&reads, &ctx);
+    assert_eq!(results.len(), windows.len());
+    for (row, (_, _, expected)) in results.into_iter().zip(windows) {
+        let row = row.unwrap();
+        assert_eq!(row.data.as_deref(), Some(expected));
+        assert_eq!(row.content_id, written.content_id);
+        assert_eq!(row.gen, tail.gen);
+    }
+    manager.shutdown();
+}
+
+#[test]
 fn opened_file_view_keeps_its_subtree_and_generation_across_remount() {
     let data = tempfile::tempdir().unwrap();
     let address = "127.0.0.1:0";
@@ -211,8 +264,12 @@ fn opened_file_view_keeps_its_subtree_and_generation_across_remount() {
     assert_eq!(held.content_id, original.content_id);
     assert_eq!(held.gen, original.gen);
     assert_eq!(
-        view.content(public, held.content_id.as_deref().unwrap())
-            .unwrap(),
+        view.content(
+            public,
+            held.content_id.as_deref().unwrap(),
+            contracts::FileRange::WHOLE
+        )
+        .unwrap(),
         b"first"
     );
     drop(view);
