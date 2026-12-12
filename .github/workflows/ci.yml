@@ -54,6 +54,8 @@ jobs:
       - name: First public mount and remote file read on authenticated flat and managed nodes
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin first_mount:: -- --test-threads=1
+      - name: Recover a joined mount after losing its target quorum
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test federation_survives_joiner_restart quorum::
       - name: Recover membership without the gRPC transport
         if: runner.os == 'Linux'
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --no-default-features --features consensus --test test_membership_recovery

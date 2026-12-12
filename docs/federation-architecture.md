@@ -185,6 +185,8 @@ cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster -
 cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss acknowledged_regular_file
 ```
 
+A joining daemon completes its discovered mounts before opening the data plane. If a quorum read expires during installation, the joiner keeps the original parent and target groups and reconciles the same declaration when a quorum responds. The explicit `join` command gives those reads a 30-second retry window. The command reports success after the mount settles.
+
 To qualify independent machines, use a disposable group with three full-storage voters and addresses each pair can reach directly.
 
 1. Query `GetClusterInfo` on each member for both the file zone and `__control__`. Wait for all three to report the same three voter IDs in each group.

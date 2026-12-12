@@ -25,6 +25,7 @@ use lib::rt::block_on_via as bridge_block_on;
 use lib::rt::OwnedRuntime;
 use lib::transport_primitives::SharedTlsConfig;
 
+mod joined_mounts;
 mod mount_release_worker;
 mod mount_withdrawal;
 mod share;
@@ -1916,12 +1917,40 @@ impl ZoneManager {
         target_subtree: &str,
         increment_links: bool,
     ) -> Result<()> {
-        let parent = self.try_get_zone(parent_zone_id)?.ok_or_else(|| {
-            RaftError::InvalidState(format!("Parent zone '{}' not found", parent_zone_id))
-        })?;
-        let target = self.try_get_zone(target_zone_id)?.ok_or_else(|| {
-            RaftError::InvalidState(format!("Target zone '{}' not found", target_zone_id))
-        })?;
+        let (parent, target) = self.mount_groups(parent_zone_id, target_zone_id)?;
+        self.mount_on(
+            &parent,
+            mount_path,
+            &target,
+            target_subtree,
+            increment_links,
+        )
+    }
+
+    fn mount_groups(
+        &self,
+        parent: &str,
+        target: &str,
+    ) -> Result<(Arc<ZoneHandle>, Arc<ZoneHandle>)> {
+        let parent = self
+            .try_get_zone(parent)?
+            .ok_or_else(|| RaftError::InvalidState(format!("Parent zone '{parent}' not found")))?;
+        let target = self
+            .try_get_zone(target)?
+            .ok_or_else(|| RaftError::InvalidState(format!("Target zone '{target}' not found")))?;
+        Ok((parent, target))
+    }
+
+    fn mount_on(
+        &self,
+        parent: &ZoneHandle,
+        mount_path: &str,
+        target: &ZoneHandle,
+        target_subtree: &str,
+        increment_links: bool,
+    ) -> Result<()> {
+        let parent_zone_id = parent.zone_id();
+        let target_zone_id = target.zone_id();
         // R12: a deprovisioned target must not gain a mount. A RESIDENT
         // target bypasses the cold-boot materialize gate (that gate only
         // sees zones materializing from disk), so the deletion check is
@@ -1938,7 +1967,7 @@ impl ZoneManager {
 
         let handle = self.rt().handle().clone();
 
-        match bridge_block_on(&handle, parent.publish_mount(mount_path, &target, target_subtree))? {
+        match bridge_block_on(&handle, parent.publish_mount(mount_path, target, target_subtree))? {
             Some(crate::raft::mount_parent::Status::Mounted) => return Ok(()),
             Some(status) => return Err(RaftError::InvalidState(format!(
                 "mount {parent_zone_id}:{mount_path} could not publish {target_zone_id}:{target_subtree}: {status:?}"
@@ -1946,8 +1975,8 @@ impl ZoneManager {
             None => {}
         }
         self.mount_flat_subtree(
-            &parent,
-            &target,
+            parent,
+            target,
             mount_path,
             target_subtree,
             encode_mount_metadata(mount_path, parent_zone_id, target_zone_id, target_subtree),
