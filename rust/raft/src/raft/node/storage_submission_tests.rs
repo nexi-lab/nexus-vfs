@@ -15,6 +15,7 @@ mod managed_activation;
 mod member_preparation;
 mod reader_preparation;
 mod reader_transport;
+mod zone_journal;
 
 fn node(
     policy: MembershipPolicy,
