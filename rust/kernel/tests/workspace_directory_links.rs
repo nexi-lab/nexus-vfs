@@ -292,3 +292,38 @@ fn a_batch_write_cannot_materialize_an_alias_descendant_as_a_different_file() {
         Some(b"batch bytes".as_slice())
     );
 }
+
+#[test]
+fn a_batch_range_through_a_directory_link_uses_the_target_and_its_budget() {
+    use kernel::kernel::ReadRequest;
+    let (kernel, ctx) = boot();
+    for (path, contents) in [
+        ("/old/file", b"x".as_slice()),
+        ("/actual/file", b"target bytes".as_slice()),
+    ] {
+        assert!(
+            KernelSyscall::sys_write(&kernel, path, &ctx, contents, 0)
+                .unwrap()
+                .hit
+        );
+    }
+    link(&kernel, &ctx, "/old", "/actual");
+    let reads = ["/old/file", "/actual/file"].map(|path| ReadRequest {
+        path: path.into(),
+        offset: 1,
+        len: Some(2),
+        timeout_ms: 0,
+    });
+    for row in kernel.sys_read(&reads, &ctx) {
+        assert_eq!(row.unwrap().data.as_deref(), Some(b"ar".as_slice()));
+    }
+    kernel.set_read_batch_max_aggregate_bytes(64);
+    let rows = kernel.sys_read(&reads, &ctx);
+    assert!(
+        matches!(&rows[0], Err(KernelError::IOError(message)) if message.contains("pre-bound"))
+    );
+    assert_eq!(
+        rows[1].as_ref().unwrap().data.as_deref(),
+        Some(b"ar".as_slice())
+    );
+}
