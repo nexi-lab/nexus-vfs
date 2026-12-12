@@ -60,8 +60,19 @@ async fn exercise_recovery(expose_catalog: bool) {
     } else {
         (founder, None)
     };
+    if expose_catalog {
+        fs::remove_file(b.data.join("tls/ca-key.pem")).unwrap();
+        common::declare_voter(&b.identity, "catalog");
+    }
     let peer = b.discover(&released, &a, BUDGET).await;
     let mut peer_operator = b.operator(BUDGET).await;
+    if expose_catalog {
+        let history = peer_operator
+            .get_zone_operation("mount-archive", "")
+            .await
+            .expect("the joiner must see the released founder's journal before recovery");
+        assert_eq!(history.receipt.unwrap(), original);
+    }
     let joined = peer_operator
         .zone_join("library", true, "join-library", "")
         .await
