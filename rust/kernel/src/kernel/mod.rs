@@ -129,7 +129,7 @@ mod stream_address;
 pub use stream_address::IoTarget;
 pub(crate) use stream_address::StreamAddress;
 mod file_mount;
-pub use file_mount::PublishedFileRoute;
+pub use file_mount::{PublishedFileLocation, PublishedFileRelay, PublishedFileRoute};
 mod locks;
 mod mount;
 mod native_lookup;

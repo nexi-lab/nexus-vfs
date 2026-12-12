@@ -178,7 +178,7 @@ jobs:
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::a_remote_directory_requires_a_response_from_its_filesystem -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::a_configured_disk_has_a_committed_installation_before_and_after_restart -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test native_reference_metadata authorized_reader:: -- --ignored --test-threads=1
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test file_byte_origin first_mount::disjoint_mount::grants::
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test file_byte_origin -- first_mount::disjoint_mount::grants:: first_mount::disjoint_mount::consecutive:: --test-threads=1
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test founder_resume_founds_declared_topology volumes:: -- --ignored
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone alias::same_zone_redirect_writes_the_native_disk_at_its_declared_target -- --ignored --exact
       - name: Recover released file versions from overlapping disks and nested mounts

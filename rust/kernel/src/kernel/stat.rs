@@ -181,9 +181,8 @@ impl Kernel {
         file: super::PublishedFileRoute,
         ctx: &super::OperationContext,
     ) -> Result<PreparedStat, KernelError> {
-        let path = file.visible_path();
+        let path = file.authorized_path(self, ctx)?;
         let route = file.route;
-        self.check_metadata_permission_at(&path, Some(&route), crate::Permission::Read, ctx)?;
         let target = self.mounted_stat_target(&path, route);
         self.observe_stat_target(
             &path,

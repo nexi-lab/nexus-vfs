@@ -74,7 +74,9 @@ macro_rules! gateway_methods {
     };
 }
 
-fn request_timeout(metadata: &tonic::metadata::MetadataMap) -> Result<Option<Duration>, Status> {
+pub(crate) fn request_timeout(
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<Option<Duration>, Status> {
     let Some(value) = metadata.get("grpc-timeout") else {
         return Ok(None);
     };

@@ -703,6 +703,7 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
     let generation = published_mount::generation(&parent, parent_id, "catalog", "/books").await;
     let request = MountedPathRequest {
         expected_owner_zone: "library".into(),
+        visited: Vec::new(),
         parent_zone: "catalog".into(),
         parent_id: parent_id.into_bytes().into(),
         slot: "/books".into(),
@@ -736,6 +737,21 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
                 tonic::Code::PermissionDenied
             );
         } else {
+            let mut revisited = request.clone();
+            revisited
+                .visited
+                .push(kernel::kernel::vfs_proto::PublishedMountSlot {
+                    parent_id: request.parent_id.clone(),
+                    slot: request.slot.clone(),
+                });
+            assert_eq!(
+                relay
+                    .resolve_mounted_file_owner(revisited)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::FailedPrecondition
+            );
             let mut wrong_owner = request.clone();
             wrong_owner.expected_owner_zone = "catalog".into();
             assert_eq!(

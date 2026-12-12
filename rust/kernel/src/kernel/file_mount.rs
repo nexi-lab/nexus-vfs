@@ -92,6 +92,19 @@ impl BatchFileViews {
     }
 }
 
+/// The local part of a published path ends at storage or at another physical mount.
+pub enum PublishedFileLocation {
+    Local(PublishedFileRoute),
+    Remote(PublishedFileRelay),
+}
+
+pub struct PublishedFileRelay {
+    pub next: crate::vfs_router::RemoteMountPath,
+    pub(super) incoming: crate::vfs_router::RemoteMountPath,
+    pub(super) subtree: String,
+    pub(super) identity: usize,
+}
+
 /// The captured terminal route for a confirmed physical publication.
 pub struct PublishedFileRoute {
     pub(super) selection: crate::vfs_router::RemoteMountPath,
@@ -103,6 +116,21 @@ pub struct PublishedFileRoute {
 impl PublishedFileRoute {
     pub fn owner_zone(&self) -> &str {
         &self.route.zone_id
+    }
+
+    pub fn authorized_path(
+        &self,
+        kernel: &super::Kernel,
+        ctx: &super::OperationContext,
+    ) -> Result<String, KernelError> {
+        let path = self.visible_path();
+        kernel.check_metadata_permission_at(
+            &path,
+            Some(&self.route),
+            crate::Permission::Read,
+            ctx,
+        )?;
+        Ok(path)
     }
 
     pub fn visible_path(&self) -> String {
@@ -133,14 +161,39 @@ impl super::Kernel {
         selection: crate::vfs_router::RemoteMountPath,
         subtree: String,
         identity: usize,
-    ) -> Result<PublishedFileRoute, KernelError> {
-        let route = self.published_file_route(&selection, &subtree, identity)?;
-        Ok(PublishedFileRoute {
-            selection,
-            subtree,
-            identity,
-            route,
-        })
+    ) -> Result<PublishedFileLocation, KernelError> {
+        match self.resume_published_path(&selection, &subtree, identity)? {
+            crate::vfs_router::PathLocation::Remote(next) => {
+                Ok(PublishedFileLocation::Remote(PublishedFileRelay {
+                    next,
+                    incoming: selection,
+                    subtree,
+                    identity,
+                }))
+            }
+            crate::vfs_router::PathLocation::Local(Some(route)) if route.metastore.is_some() => {
+                Ok(PublishedFileLocation::Local(PublishedFileRoute {
+                    selection,
+                    subtree,
+                    identity,
+                    route,
+                }))
+            }
+            _ => Err(KernelError::WouldBlock(
+                "published storage route unavailable".into(),
+            )),
+        }
+    }
+
+    fn resume_published_path(
+        &self,
+        selected: &crate::vfs_router::RemoteMountPath,
+        subtree: &str,
+        identity: usize,
+    ) -> Result<crate::vfs_router::PathLocation, KernelError> {
+        self.vfs_router
+            .resume_mount_path(selected, subtree, identity)
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))
     }
 
     pub(super) fn published_file_route(
@@ -149,11 +202,7 @@ impl super::Kernel {
         subtree: &str,
         identity: usize,
     ) -> Result<RouteResult, KernelError> {
-        let location = self
-            .vfs_router
-            .resume_mount_path(selected, subtree, identity)
-            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
-        match location {
+        match self.resume_published_path(selected, subtree, identity)? {
             crate::vfs_router::PathLocation::Local(Some(route)) if route.metastore.is_some() => {
                 Ok(route)
             }
