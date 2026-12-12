@@ -94,12 +94,15 @@ async fn a_qualified_mount_rejects_an_independent_namesake_and_replays_after_res
     let [first, other] = [41, 42].map(|id| Member::new(temp.path(), id, &ca, &key));
     let bin = common::bin();
     let daemon = first.start(bin, "sharedzone", BUDGET).await;
-    let _other = other.start(bin, "sharedzone", BUDGET).await;
-    async fn create_library(member: &Member, bin: &str) -> uuid::Uuid {
+    // An enrolled member holds its own certificate and the public CA.
+    std::fs::remove_file(other.data.join("tls/ca-key.pem")).unwrap();
+    common::declare_voter(&other.identity, "sharedzone");
+    let _other = other.discover(bin, &first, BUDGET).await;
+    async fn create_library(member: &Member, bin: &str, operation: &str) -> uuid::Uuid {
         member
             .operator(BUDGET)
             .await
-            .zone_create("library", "create-library", "")
+            .zone_create("library", operation, "")
             .await
             .unwrap();
         crate::elected_zone(&member.data, member.port(), "library").await;
@@ -113,8 +116,16 @@ async fn a_qualified_mount_rejects_an_independent_namesake_and_replays_after_res
         assert_eq!(reply["zone"], "library");
         uuid::Uuid::parse_str(reply["target_id"].as_str().unwrap()).unwrap()
     }
-    let (original, namesake) =
-        tokio::join!(create_library(&first, bin), create_library(&other, bin));
+    let original = create_library(&first, bin, "create-first-library").await;
+    let shared_receipt = other
+        .operator(BUDGET)
+        .await
+        .get_zone_operation("create-first-library", "")
+        .await
+        .unwrap();
+    assert_eq!(shared_receipt.operation_id, "create-first-library");
+    let namesake = create_library(&other, bin, "create-other-library").await;
+
     assert_ne!(original, namesake);
     let mismatch = first.inspect_zone(bin, "mount-target", "library", Some(namesake));
     assert!(!mismatch.status.success() && mismatch.stdout.is_empty());
