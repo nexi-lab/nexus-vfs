@@ -52,16 +52,7 @@ async fn a_reader_follows_two_consecutive_remote_mounts_to_the_original_file() {
             group.get_mount_parent().await.unwrap().unwrap(),
             group.get_mount_target().await.unwrap().unwrap(),
         ));
-        operator
-            .zone_mount(
-                "sharedzone",
-                &format!("/agents/{name}"),
-                name,
-                &format!("root-{name}"),
-                "",
-            )
-            .await
-            .unwrap();
+        crate::expose_agent_zone(&mut operator, name).await;
     }
     for (owner, parent, slot, target, parent_id, target_id) in [
         (&b, "library", "/series", "editions", zones[1].0, zones[2].1),

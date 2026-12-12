@@ -553,16 +553,7 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
             .await
             .unwrap();
         crate::elected_zone(&member.data, member.port(), name).await;
-        operator
-            .zone_mount(
-                "sharedzone",
-                &format!("/agents/{name}"),
-                name,
-                &format!("publish-{name}"),
-                "",
-            )
-            .await
-            .unwrap();
+        crate::expose_agent_zone(&mut operator, name).await;
     }
     for (member, absent) in [(&parent, "library"), (&target, "catalog")] {
         assert_eq!(

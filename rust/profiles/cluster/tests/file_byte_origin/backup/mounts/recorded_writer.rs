@@ -90,16 +90,7 @@ async fn exercise_terminal_volume(replicated: bool) {
                 replicated
             );
         }
-        shelf_ops
-            .zone_mount(
-                "sharedzone",
-                &format!("/agents/{zone}"),
-                zone,
-                &format!("expose-{zone}"),
-                "",
-            )
-            .await
-            .unwrap();
+        crate::expose_agent_zone(&mut shelf_ops, zone).await;
     }
     shelf_ops
         .zone_mount("library", "/books", "editions", "shelve-editions", "")
