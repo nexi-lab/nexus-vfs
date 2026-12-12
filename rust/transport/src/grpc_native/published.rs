@@ -84,7 +84,7 @@ impl VfsServiceImpl {
         let approved = admission
             .as_ref()
             .and_then(|(zone, check)| check.is_ok().then_some(*zone));
-        let owner = reader.owner(approved).await?;
+        let owner = reader.owner(approved, self.max_message_bytes).await?;
         match admission {
             Some((zone, decision)) if zone == owner.zone => decision?,
             _ => {
@@ -157,6 +157,7 @@ impl VfsServiceImpl {
                 agent_certificate_der: agent.into(),
                 expected_owner_zone: String::new(),
                 stat_if_owner_zone: String::new(),
+                stat_reply_budget: 0,
             };
             Ok(PublishedReader {
                 client,
@@ -171,9 +172,21 @@ impl VfsServiceImpl {
 }
 
 impl PublishedReader {
-    async fn owner(&mut self, approved: Option<&str>) -> Result<MountedFileOwner, KernelError> {
+    async fn owner(
+        &mut self,
+        approved: Option<&str>,
+        budget: usize,
+    ) -> Result<MountedFileOwner, KernelError> {
         let mut probe = Request::new(self.request.clone());
-        probe.get_mut().stat_if_owner_zone = approved.unwrap_or_default().into();
+        if let Some(zone) = approved {
+            probe.get_mut().stat_if_owner_zone = zone.into();
+            probe.get_mut().stat_reply_budget = budget as u64;
+            if prost::Message::encoded_len(probe.get_ref()) > budget {
+                probe.get_mut().stat_if_owner_zone.clear();
+                probe.get_mut().stat_reply_budget = 0;
+            }
+        }
+        let requested_attributes = !probe.get_ref().stat_if_owner_zone.is_empty();
         probe.set_timeout(self.deadline.saturating_duration_since(Instant::now()));
         let owner = timeout_at(self.deadline, self.client.resolve_mounted_file_owner(probe))
             .await
@@ -183,7 +196,7 @@ impl PublishedReader {
         contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, &owner.zone)
             .map_err(unavailable)?;
         if let Some(stat) = &owner.stat {
-            if approved != Some(owner.zone.as_str()) {
+            if !requested_attributes || approved != Some(owner.zone.as_str()) {
                 return Err(unavailable("received attributes for an unapproved owner"));
             }
             validate_attributes(stat, &self.visible, &owner.zone)?;

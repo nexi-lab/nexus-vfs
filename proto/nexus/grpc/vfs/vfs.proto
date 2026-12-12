@@ -476,6 +476,8 @@ message MountedPathRequest {
   repeated PublishedMountSlot visited = 11;
   // ResolveMountedFileOwner may return attributes for this preauthorized owner.
   string stat_if_owner_zone = 12;
+  // Maximum encoded owner reply with attributes. A smaller budget permits an owner-only reply.
+  uint64 stat_reply_budget = 13;
 }
 
 message PublishedMountSlot {

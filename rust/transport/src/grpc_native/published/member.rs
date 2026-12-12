@@ -162,13 +162,16 @@ impl VfsServiceImpl {
         mut req: Request<MountedPathRequest>,
     ) -> Result<MountedFileOwner, Status> {
         let hint = std::mem::take(&mut req.get_mut().stat_if_owner_zone);
-        let hint = (!hint.is_empty()).then_some(hint.as_str());
+        let budget = self
+            .max_message_bytes
+            .min(usize::try_from(req.get_ref().stat_reply_budget).unwrap_or(usize::MAX));
+        let hint = (!hint.is_empty() && budget > 0).then_some(hint.as_str());
         if let Some(zone) = hint {
             contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
         }
         let observation = self.published_source(req, Observation::Owner).await?;
-        let owner = match observation.target {
+        let mut owner = match observation.target {
             MemberTarget::Local(file) => {
                 let zone = file.owner_zone().to_owned();
                 let stat = if hint == Some(zone.as_str()) {
@@ -193,7 +196,11 @@ impl VfsServiceImpl {
                 .map_err(stat_status)?,
         };
         if owner.stat.is_some() {
-            observation.source.confirm().await?;
+            if prost::Message::encoded_len(&owner) <= budget {
+                observation.source.confirm().await?;
+            } else {
+                owner.stat = None;
+            }
         }
         Ok(owner)
     }
