@@ -6,6 +6,8 @@ mod first;
 mod majority;
 #[path = "mounts/separate.rs"]
 mod separate;
+#[path = "mounts/recorded_writer.rs"]
+mod recorded_writer;
 use super::{common, inspect, json_output, open_node, sha256};
 use nexus_raft::raft::{
     mount_backup::{MountBackup, MountEnrollment, VerifiedMountParent},
