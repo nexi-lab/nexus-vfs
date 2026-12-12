@@ -697,6 +697,7 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
     let request = MountedPathRequest {
         expected_owner_zone: "library".into(),
         stat_if_owner_zone: String::new(),
+        stat_reply_budget: 0,
         visited: Vec::new(),
         parent_zone: "catalog".into(),
         parent_id: parent_id.into_bytes().into(),
@@ -778,16 +779,23 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
 
             // The owner lookup and the observation are separate RPCs. Replace the
             // grant between them, keeping the spelling, volume, owner and bytes.
-            for hint in ["", "catalog", "library"] {
+            for (hint, budget) in [
+                ("", 0),
+                ("catalog", 4096),
+                ("library", 0),
+                ("library", 1),
+                ("library", 4096),
+            ] {
                 let mut lookup = request.clone();
                 lookup.stat_if_owner_zone = hint.into();
+                lookup.stat_reply_budget = budget;
                 let owner = relay
                     .resolve_mounted_file_owner(lookup)
                     .await
                     .unwrap()
                     .into_inner();
                 assert_eq!(owner.zone, "library");
-                if hint == owner.zone {
+                if hint == owner.zone && budget == 4096 {
                     let stat = owner.stat.unwrap();
                     assert!(stat.found && !stat.is_error);
                     assert_eq!(stat.path, path);
@@ -822,6 +830,7 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
             assert_ne!(current, generation);
             let mut lookup = request.clone();
             lookup.stat_if_owner_zone = "library".into();
+            lookup.stat_reply_budget = 4096;
             assert!(relay.resolve_mounted_file_owner(lookup).await.is_err());
             assert!(relay.stat_mounted_file(request.clone()).await.is_err());
             assert!(relay
