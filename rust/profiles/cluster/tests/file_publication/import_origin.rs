@@ -165,6 +165,29 @@ fn two_legacy_sources(colliding_handles: bool) {
         )
         .unwrap();
     let alias = format!("/mirror{pas_path}");
+    for prefix in ["/archive", "/mirror"] {
+        let reads: Vec<_> = pages
+            .iter()
+            .map(|page| kernel::kernel::ReadRequest {
+                path: format!("{prefix}{}", page.key),
+                offset: 10,
+                len: Some(3),
+                timeout_ms: 0,
+            })
+            .collect();
+        mounted.set_read_batch_max_aggregate_bytes(5);
+        assert!(mounted.sys_read(&reads, &ctx).iter().all(Result::is_err));
+        mounted.set_read_batch_max_aggregate_bytes(6);
+        for (row, original) in mounted.sys_read(&reads, &ctx).into_iter().zip(&pages) {
+            assert_eq!(
+                row.unwrap().data.as_deref(),
+                Some(&original.bytes[10..13]),
+                "batch path {prefix}{}",
+                original.key,
+            );
+        }
+    }
+    mounted.set_read_batch_max_aggregate_bytes(usize::MAX);
     for present in [true, false] {
         if !present {
             std::fs::remove_file(&file).unwrap();
@@ -259,7 +282,9 @@ fn two_legacy_sources(colliding_handles: bool) {
         b"file from CAS"
     );
     assert_eq!(
-        pinned.head_body(&pas_path, &pas_id).unwrap(),
+        pinned
+            .head_body(&pas_path, &pas_id, contracts::FileRange::WHOLE)
+            .unwrap(),
         b"file from PAS"
     );
 
@@ -369,7 +394,8 @@ fn two_legacy_sources(colliding_handles: bool) {
     let current =
         FileMetadata::decode(cold.metadata(&pas_path).unwrap().unwrap().as_slice()).unwrap();
     assert_eq!(
-        cold.head_body(&pas_path, &current.content_id).unwrap(),
+        cold.head_body(&pas_path, &current.content_id, contracts::FileRange::WHOLE)
+            .unwrap(),
         b"nXw!"
     );
 }
@@ -464,7 +490,11 @@ fn interrupted_source_import_preserves_the_replacement_at_its_original_handle() 
         snapshot.len(),
         view.next_provisional_stage(None).unwrap()
     );
-    assert_eq!(view.head_body(key, &handle).unwrap(), replacement);
+    assert_eq!(
+        view.head_body(key, &handle, contracts::FileRange::WHOLE)
+            .unwrap(),
+        replacement
+    );
     let files = ReplicatedFiles(Arc::new(ZoneMetaStore::new(node, rt, "/".into())));
     assert_eq!(files.read_content(&handle, &ctx).unwrap(), replacement);
     assert_eq!(view.file_body(&handle, 0, None).unwrap(), replacement);

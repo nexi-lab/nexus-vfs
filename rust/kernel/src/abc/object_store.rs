@@ -135,7 +135,12 @@ pub trait FileReadView: Send + Sync {
         prefix: &str,
     ) -> Result<Vec<crate::meta_store::FileMetadata>, crate::meta_store::MetaStoreError>;
     fn is_implicit_directory(&self, path: &str) -> Result<bool, crate::meta_store::MetaStoreError>;
-    fn content(&self, path: &str, id: &str) -> Result<Vec<u8>, StorageError>;
+    fn content(
+        &self,
+        path: &str,
+        id: &str,
+        range: contracts::FileRange,
+    ) -> Result<Vec<u8>, StorageError>;
 }
 
 pub trait FilePublisher: Send + Sync {
