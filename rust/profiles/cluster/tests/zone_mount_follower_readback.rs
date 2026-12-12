@@ -24,13 +24,11 @@ const PARENT: &str = "parent-a";
 const TARGET: &str = "tenant-b";
 const BUDGET: Duration = Duration::from_secs(240);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mount_via_a_follower_of_the_parent_succeeds_with_real_facts() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let fdata = tmp.path().join("f-data").to_string_lossy().into_owned();
-    let fid = tmp.path().join("f-id").to_string_lossy().into_owned();
-    let jdata = tmp.path().join("j-data").to_string_lossy().into_owned();
-    let jid = tmp.path().join("j-id").to_string_lossy().into_owned();
+async fn start_nodes(tmp: &std::path::Path) -> (Daemon, Daemon, ZoneRuntime, ZoneRuntime) {
+    let fdata = tmp.join("f-data").to_string_lossy().into_owned();
+    let fid = tmp.join("f-id").to_string_lossy().into_owned();
+    let jdata = tmp.join("j-data").to_string_lossy().into_owned();
+    let jid = tmp.join("j-id").to_string_lossy().into_owned();
 
     let fport = free_port_pair();
     let jport = loop {
@@ -99,10 +97,8 @@ async fn mount_via_a_follower_of_the_parent_succeeds_with_real_facts() {
         .await
         .expect("joiner joins the target zone");
 
-    // Mount RPC to the JOINER — a follower of the parent. Before the
-    // value-visibility read-back this was the fake-failure path: the
-    // propose forwarded and committed at the leader, the one-shot local
-    // read still saw nothing, and the journal said REJECTED forever.
+    joiner.wait_ready(BUDGET).await.expect("joiner is ready");
+
     let ca = std::fs::read(std::path::Path::new(&jdata).join("tls/ca.pem"))
         .or_else(|_| std::fs::read(std::path::Path::new(&fdata).join("tls/ca.pem")))
         .expect("cluster CA pem");
@@ -110,7 +106,20 @@ async fn mount_via_a_follower_of_the_parent_succeeds_with_real_facts() {
         std::fs::read(std::path::Path::new(&jdata).join("tls/node.pem")).expect("j cert"),
         std::fs::read(std::path::Path::new(&jdata).join("tls/node-key.pem")).expect("j key"),
     );
-    let mut j_rt = ZoneRuntime::dial_tls(jport, &ca, &jcert, &jkey, BUDGET).await;
+    let j_rt = ZoneRuntime::dial_tls(jport, &ca, &jcert, &jkey, BUDGET).await;
+
+    let (fcert, fkey) = (
+        std::fs::read(std::path::Path::new(&fdata).join("tls/node.pem")).expect("f cert"),
+        std::fs::read(std::path::Path::new(&fdata).join("tls/node-key.pem")).expect("f key"),
+    );
+    let f_rt = ZoneRuntime::dial_tls(fport, &ca, &fcert, &fkey, BUDGET).await;
+    (founder, joiner, f_rt, j_rt)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mount_via_a_follower_of_the_parent_succeeds_with_real_facts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_founder, _joiner, mut f_rt, mut j_rt) = start_nodes(tmp.path()).await;
 
     const OP: &str = "op-follower-mount-0001";
     let receipt = j_rt
@@ -136,11 +145,6 @@ async fn mount_via_a_follower_of_the_parent_succeeds_with_real_facts() {
 
     // Physical visibility, the real assertion behind the receipt: the
     // DT_MOUNT is in the parent's replicated state (asked on the founder).
-    let (fcert, fkey) = (
-        std::fs::read(std::path::Path::new(&fdata).join("tls/node.pem")).expect("f cert"),
-        std::fs::read(std::path::Path::new(&fdata).join("tls/node-key.pem")).expect("f key"),
-    );
-    let mut f_rt = ZoneRuntime::dial_tls(fport, &ca, &fcert, &fkey, BUDGET).await;
     let target_status = f_rt.zone_status(TARGET, "").await.expect("target status");
     let _ = target_status; // presence of the target zone itself
 
@@ -171,4 +175,55 @@ async fn mount_via_a_follower_of_the_parent_succeeds_with_real_facts() {
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn equal_paths_in_independent_roots_own_separate_references() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_founder, _joiner, mut founder, mut joiner) = start_nodes(tmp.path()).await;
+    let baseline = target_references(&mut founder, "baseline").await;
+    for (node, op) in [
+        (&mut founder, "mount-founder"),
+        (&mut joiner, "mount-joiner"),
+    ] {
+        let receipt = node
+            .zone_mount("root", "/shelf", TARGET, op, "")
+            .await
+            .unwrap();
+        assert_eq!(receipt.outcome, "MOUNTED");
+    }
+    assert_eq!(
+        target_references(&mut founder, "both-mounted").await,
+        baseline + 2
+    );
+    let removed = founder
+        .zone_unmount("root", "/shelf", "unmount-founder", "")
+        .await
+        .unwrap();
+    assert_eq!(removed.mount.unwrap().target_zone_id, TARGET);
+    assert_eq!(
+        target_references(&mut founder, "joiner-remains").await,
+        baseline + 1
+    );
+    let remaining = joiner
+        .zone_unmount("root", "/shelf", "unmount-joiner", "")
+        .await
+        .unwrap();
+    assert_eq!(remaining.outcome, "UNMOUNTED");
+    assert_eq!(remaining.mount.unwrap().target_zone_id, TARGET);
+    assert_eq!(
+        target_references(&mut founder, "both-removed").await,
+        baseline
+    );
+}
+
+async fn target_references(founder: &mut ZoneRuntime, operation: &str) -> i64 {
+    // A fresh operation on the existing boot mount reads the target leader's count.
+    founder
+        .zone_mount("root", &format!("/{TARGET}"), TARGET, operation, "")
+        .await
+        .unwrap()
+        .mount
+        .unwrap()
+        .i_links_count
 }
