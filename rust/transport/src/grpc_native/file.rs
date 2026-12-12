@@ -208,22 +208,47 @@ impl VfsServiceImpl {
         Ok(result)
     }
 
-    async fn finish_file_read(
+    pub(super) async fn finish_file_read(
         &self,
-        prepared: PreparedRead,
+        mut prepared: PreparedRead,
         path: &str,
         ctx: &OperationContext,
         range: contracts::FileRange,
         budget: usize,
         certificate: Option<&[u8]>,
     ) -> Result<SysReadResult, KernelError> {
-        let (zone, sources, origin) = match prepared {
-            PreparedRead::Ready(read) => return Ok(read),
-            PreparedRead::Native {
-                zone,
-                sources,
-                origin,
-            } => (zone, sources, origin),
+        use kernel::kernel::vfs_proto::mounted_file_read_response::Result as ReadReply;
+        let (zone, sources, origin) = loop {
+            match prepared {
+                PreparedRead::Ready(read) => return Ok(read),
+                PreparedRead::Native {
+                    zone,
+                    sources,
+                    origin,
+                } => break (zone, sources, origin),
+                PreparedRead::Mounted { selected, origin } => {
+                    match self
+                        .remote_mount_read(selected, certificate, range, budget)
+                        .await?
+                    {
+                        ReadReply::Link(target) => {
+                            prepared = run_blocking(move || origin.follow(&target))
+                                .await
+                                .map_err(unavailable)??;
+                        }
+                        ReadReply::File(f) => {
+                            return Ok(SysReadResult {
+                                data: Some(f.content),
+                                entry_type: kernel::meta_store::DT_REG,
+                                post_hook_needed: origin.post_hook_needed() || f.post_hook_needed,
+                                content_id: (!f.content_id.is_empty()).then_some(f.content_id),
+                                gen: f.gen,
+                                stream_next_offset: None,
+                            })
+                        }
+                    }
+                }
+            }
         };
         let observed = self
             .observe_native_file(path, &zone, sources, ctx, certificate)

@@ -62,7 +62,7 @@ pub struct MountBinding {
 }
 
 /// Continue a path walk in the exported subtree of the selected volume.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteMountPath {
     pub binding: MountBinding,
     pub parent_zone: String,

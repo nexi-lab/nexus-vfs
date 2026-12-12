@@ -141,7 +141,7 @@ pub use readdir::{NativeDirectoryObservation, PeerDirectory, SelectedDirectory};
 mod rename_drain;
 mod stat;
 pub use stat::PreparedStat;
-pub use syscall_impl::PreparedRead;
+pub use syscall_impl::{MountedFileRead, PreparedRead};
 pub mod syscall;
 pub mod syscall_async;
 mod syscall_impl;
@@ -1383,9 +1383,8 @@ impl Kernel {
         path: &str,
         zone_id: &str,
     ) -> Result<Option<String>, KernelError> {
-        for (end, _) in path.match_indices('/').skip(1) {
-            let ancestor = &path[..end];
-            let entry = match self.vfs_router.route(ancestor, zone_id) {
+        Self::first_directory_link(path, 0, |ancestor| {
+            Ok(match self.vfs_router.route(ancestor, zone_id) {
                 Some(route) => self
                     .with_metastore_route(&route, |ms| ms.get(ancestor))
                     .transpose()
@@ -1394,7 +1393,21 @@ impl Kernel {
                     })?
                     .flatten(),
                 None => self.metastore_get(ancestor)?,
-            };
+            })
+        })
+    }
+
+    fn first_directory_link(
+        path: &str,
+        surface_len: usize,
+        mut read: impl FnMut(&str) -> Result<Option<crate::meta_store::FileMetadata>, KernelError>,
+    ) -> Result<Option<String>, KernelError> {
+        for (end, _) in path
+            .match_indices('/')
+            .filter(|(end, _)| *end > surface_len)
+        {
+            let ancestor = &path[..end];
+            let entry = read(ancestor)?;
             if let Some(entry) = entry {
                 if let Some(target) = Self::dt_link_target(ancestor, &entry)? {
                     let resolved = format!("{}{}", target.trim_end_matches('/'), &path[end..]);

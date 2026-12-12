@@ -626,6 +626,64 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
         (stat.path.as_str(), stat.zone_id.as_str(), stat.size),
         (path.as_str(), "library", data.len() as i64)
     );
+    assert_eq!(files.read_file(&path, "").await.unwrap(), data);
+    let ranges = files
+        .rpc()
+        .batch_read(kernel::kernel::vfs_proto::BatchReadRequest {
+            items: [(1, Some(4)), (3, Some(0)), (128, None)]
+                .into_iter()
+                .map(
+                    |(offset, length)| kernel::kernel::vfs_proto::BatchReadItemRequest {
+                        path: path.clone(),
+                        offset,
+                        length,
+                    },
+                )
+                .collect(),
+            auth_token: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .results;
+    assert_eq!(ranges.len(), 3);
+    for (item, expected) in ranges.iter().zip([&data[1..5], &data[..0], &data[..0]]) {
+        assert!(!item.is_error, "{item:?}");
+        assert_eq!(item.content, expected);
+    }
+    let catalog_file = "/agents/catalog/edition";
+    files
+        .write_file(catalog_file, b"parent edition", "")
+        .await
+        .unwrap();
+    for (link, destination) in [
+        ("index", catalog_file),
+        ("catalog", "/agents/catalog"),
+        ("loop", "/agents/catalog/books/loop"),
+    ] {
+        let reply = target_files
+            .rpc()
+            .setattr(kernel::kernel::vfs_proto::SetattrRequest {
+                path: format!("/agents/library/{link}"),
+                entry_type: i32::from(kernel::meta_store::DT_LINK),
+                link_target: Some(destination.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!reply.is_error, "{reply:?}");
+    }
+    for path in [
+        "/agents/catalog/books/index",
+        "/agents/catalog/books/catalog/edition",
+    ] {
+        assert_eq!(files.read_file(path, "").await.unwrap(), b"parent edition");
+    }
+    assert!(files
+        .read_file("/agents/catalog/books/loop", "")
+        .await
+        .is_err());
     let missing = files
         .stat("/agents/catalog/books/missing", "")
         .await

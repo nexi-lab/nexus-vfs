@@ -39,7 +39,7 @@ fn read_metadata(
 use super::file_mount::{file_publisher, open_read_view, BatchFileViews};
 use super::readdir::DirectoryScan;
 use crate::abc::object_store::FileReadView;
-use crate::core::vfs_router::RouteResult;
+use crate::core::vfs_router::{PathLocation, RemoteMountPath, RouteResult};
 
 struct ReadMount {
     route: RouteResult,
@@ -202,9 +202,18 @@ fn slice_read_result(
 }
 
 mod shared_read;
-pub use shared_read::PreparedRead;
+pub use shared_read::{MountedFileRead, PreparedRead};
 
-type SelectNative<'a, T> = &'a dyn Fn(&str, String, crate::abc::meta_store::NativeReadSources) -> T;
+enum ReadSource {
+    Native(String, crate::abc::meta_store::NativeReadSources),
+    Mounted(RemoteMountPath, ReadCursor),
+}
+type SelectSource<'a, T> = &'a dyn Fn(&str, ReadSource) -> T;
+
+enum ReadLocation<T> {
+    Local(Result<RouteResult, KernelError>),
+    Selected(T),
+}
 
 #[derive(Clone, Copy)]
 struct ReadCursor {
@@ -304,7 +313,7 @@ impl Kernel {
         path: &str,
         ctx: &OperationContext,
         cursor: ReadCursor,
-        native: Option<SelectNative<'_, T>>,
+        native: Option<SelectSource<'_, T>>,
     ) -> Result<T, KernelError> {
         let not_found = || KernelError::FileNotFound(path.to_string());
 
@@ -316,13 +325,10 @@ impl Kernel {
             return Err(not_found());
         }
 
-        let route = self.read_route(path, ctx);
-        self.check_permission_with_route(path, route.as_ref().ok(), Permission::Read, ctx)?;
-        self.dispatch_read_hook(path, ctx)?;
-
-        // Directory links are namespace aliases, including when the leaf does
-        // not exist yet. Re-enter the gated syscall with the SAME identity so
-        // both the caller's spelling and the target get permission/hooks.
+        let route = match self.admit_read_location(path, ctx, cursor, native)? {
+            ReadLocation::Local(route) => route,
+            ReadLocation::Selected(result) => return Ok(result),
+        };
         if let Some(target) = self.directory_link_target(path, &ctx.zone_id)? {
             return self.read_path(&target, ctx, cursor.follow(path)?, native);
         }
@@ -333,13 +339,55 @@ impl Kernel {
         self.sys_read_from_route(path, ctx, cursor, &ReadMount { route, view }, native)
     }
 
-    /// Capture the namespace and disk used for both the permission check and I/O.
-    fn read_route(&self, path: &str, ctx: &OperationContext) -> Result<RouteResult, KernelError> {
-        self.vfs_router
-            .try_route(path, &ctx.zone_id)
-            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
-            .map(|route| self.capture_metastore_route(route))
-            .ok_or_else(|| KernelError::FileNotFound(path.to_owned()))
+    /// Admit a visible spelling once and capture the selected mount or its remote continuation.
+    fn admit_read_location<T: From<SysReadResult>>(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        cursor: ReadCursor,
+        select: Option<SelectSource<'_, T>>,
+    ) -> Result<ReadLocation<T>, KernelError> {
+        let location = self
+            .vfs_router
+            .locate_path(path, &ctx.zone_id)
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()));
+        let location = location.map(|location| match location {
+            PathLocation::Local(route) => {
+                PathLocation::Local(route.map(|r| self.capture_metastore_route(r)))
+            }
+            remote => remote,
+        });
+        let route = match &location {
+            Ok(PathLocation::Local(route)) => route.as_ref(),
+            _ => None,
+        };
+        self.check_permission_with_route(path, route, Permission::Read, ctx)?;
+        self.dispatch_read_hook(path, ctx)?;
+        match location {
+            Err(error) => Ok(ReadLocation::Local(Err(error))),
+            Ok(PathLocation::Local(route)) => Ok(ReadLocation::Local(
+                route.ok_or_else(|| KernelError::FileNotFound(path.into())),
+            )),
+            Ok(PathLocation::Remote(mount)) => {
+                let select = select.ok_or_else(|| {
+                    KernelError::WouldBlock("read requires the published volume".into())
+                })?;
+                if let Some(link) = self.directory_link_target(&mount.surface, &ctx.zone_id)? {
+                    let target = if mount.relative.is_empty() {
+                        link
+                    } else {
+                        format!("{}/{}", link.trim_end_matches('/'), mount.relative)
+                    };
+                    return self
+                        .read_path(&target, ctx, cursor.follow(path)?, Some(select))
+                        .map(ReadLocation::Selected);
+                }
+                Ok(ReadLocation::Selected(select(
+                    path,
+                    ReadSource::Mounted(mount, cursor),
+                )))
+            }
+        }
     }
 
     /// Phase B fan-out read — routing + metastore + backend, no auth/hooks.
@@ -432,7 +480,7 @@ impl Kernel {
         ctx: &OperationContext,
         cursor: ReadCursor,
         mount: &ReadMount,
-        native: Option<SelectNative<'_, T>>,
+        native: Option<SelectSource<'_, T>>,
     ) -> Result<T, KernelError> {
         use crate::abc::meta_store::{SharedStatLookup, StatLookup};
 
@@ -452,7 +500,10 @@ impl Kernel {
                             Permission::Read,
                             ctx,
                         )?;
-                        return Ok(select(path, route.zone_id.clone(), sources));
+                        return Ok(select(
+                            path,
+                            ReadSource::Native(route.zone_id.clone(), sources),
+                        ));
                     }
                     SharedStatLookup::Namespace(StatLookup::Entry(row)) => entry = Some(*row),
                     SharedStatLookup::Namespace(StatLookup::Directory) => {
@@ -3452,7 +3503,7 @@ impl Kernel {
         &self,
         reqs: &[crate::kernel::ReadRequest],
         ctx: &OperationContext,
-        native: Option<SelectNative<'_, T>>,
+        native: Option<SelectSource<'_, T>>,
     ) -> Vec<Result<T, KernelError>> {
         let n = reqs.len();
         let mut results: Vec<Option<Result<T, KernelError>>> = (0..n).map(|_| None).collect();
@@ -3470,27 +3521,27 @@ impl Kernel {
                 results[i] = Some(Err(KernelError::FileNotFound(req.path.clone())));
                 continue;
             }
-            let lookup = self.read_route(&req.path, ctx);
-            if let Err(error) = self.check_permission_with_route(
-                &req.path,
-                lookup.as_ref().ok(),
-                Permission::Read,
-                ctx,
-            ) {
-                results[i] = Some(Err(error));
-                continue;
-            }
-            let route = match lookup {
-                Ok(route) => route,
+            let cursor = ReadCursor {
+                hops: 1,
+                timeout_ms: req.timeout_ms,
+                range: req.range(),
+                batch: true,
+            };
+            let route = match self.admit_read_location(&req.path, ctx, cursor, native) {
+                Ok(ReadLocation::Local(Ok(route))) => route,
+                Ok(ReadLocation::Local(Err(error))) => {
+                    results[i] = Some(Err(error));
+                    continue;
+                }
+                Ok(ReadLocation::Selected(read)) => {
+                    results[i] = Some(Ok(read));
+                    continue;
+                }
                 Err(error) => {
                     results[i] = Some(Err(error));
                     continue;
                 }
             };
-            if let Err(error) = self.dispatch_read_hook(&req.path, ctx) {
-                results[i] = Some(Err(error));
-                continue;
-            }
             if let Err(error) = self.check_unscoped_content_io(&req.path, &route) {
                 results[i] = Some(Err(error));
                 continue;

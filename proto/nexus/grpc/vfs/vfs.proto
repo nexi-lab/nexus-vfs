@@ -66,6 +66,7 @@ service NexusVFSService {
 
   // A parent member relays the original agent to the selected physical volume.
   rpc StatMountedFile(MountedPathRequest) returns (StatResponse);
+  rpc ReadMountedFile(MountedFileReadRequest) returns (MountedFileReadResponse);
   // Read one finite byte interval from the selected live disk in one operation.
   rpc ReadNativeFile(NativeFileReadRequest) returns (NativeFileReadResponse);
 
@@ -468,6 +469,20 @@ message MountedPathRequest {
   string surface = 7;
   string relative = 8;
   bytes agent_certificate_der = 9;
+}
+
+message MountedFileReadRequest {
+  MountedPathRequest source = 1;
+  uint64 offset = 2;
+  optional uint64 length = 3;
+  uint64 response_budget = 4;
+}
+
+message MountedFileReadResponse {
+  oneof result {
+    ReadResponse file = 1;
+    string link = 2;
+  }
 }
 
 message NativeFileReadRequest {

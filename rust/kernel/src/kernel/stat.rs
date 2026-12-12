@@ -161,15 +161,7 @@ impl Kernel {
         identity: usize,
         ctx: &super::OperationContext,
     ) -> Result<PreparedStat, KernelError> {
-        let location = self
-            .vfs_router
-            .resume_mount_path(selected, subtree, identity)
-            .map_err(store_error)?;
-        let PathLocation::Local(Some(route)) = location else {
-            return Err(KernelError::WouldBlock(
-                "published route requires another storage member".into(),
-            ));
-        };
+        let route = self.published_file_route(selected, subtree, identity)?;
         let path = selected.visible_path();
         self.check_metadata_permission_at(&path, Some(&route), crate::Permission::Read, ctx)?;
         let target = self.mounted_stat_target(&path, route);
