@@ -1,14 +1,12 @@
 use crate::{common, raft_member::Member};
 use nexus_raft::transport::generate_zone_ca;
-use std::{process::Command, time::Duration};
+use std::{path::Path, process::Command, time::Duration};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_managed_zone_serves_its_first_public_mount_to_a_joiner() {
-    const BUDGET: Duration = Duration::from_secs(60);
-    let bin = common::bin();
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("founder");
-    let init = Command::new(bin)
+    let init = Command::new(common::bin())
         .arg("--node-home")
         .arg(&home)
         .arg("--identity-dir")
@@ -22,7 +20,21 @@ async fn new_managed_zone_serves_its_first_public_mount_to_a_joiner() {
         .unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
     let founder = Member::with_data(temp.path(), home, id, &ca, &key);
-    let joiner = Member::new(temp.path(), 42, &ca, &key);
+    first_mount(temp.path(), founder, &ca, &key).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_authenticated_flat_zone_serves_its_first_public_mount_to_a_joiner() {
+    let temp = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let founder = Member::new(temp.path(), 41, &ca, &key);
+    first_mount(temp.path(), founder, &ca, &key).await;
+}
+
+async fn first_mount(root: &Path, founder: Member, ca: &[u8], key: &[u8]) {
+    const BUDGET: Duration = Duration::from_secs(60);
+    let bin = common::bin();
+    let joiner = Member::new(root, 42, ca, key);
     let _founder = founder.start(bin, "sharedzone", BUDGET).await;
     let mut operator = founder.operator(BUDGET).await;
     let created = operator
