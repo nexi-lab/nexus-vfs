@@ -211,9 +211,11 @@ fn validate_requirement(
 ) -> Result<()> {
     let domains = ReaderDomains::decode(bytes)?;
     if domains.selected_members != 0
-        && (policy != MembershipPolicy::Managed
-            || crate::raft::MemberReader::in_mask(domains.selected_members)
-                .any(|reader| !readers.supports(reader)))
+        && crate::raft::MemberReader::in_mask(domains.selected_members).any(|reader| {
+            !readers.supports(reader)
+                || (policy != MembershipPolicy::Managed
+                    && reader != crate::raft::MemberReader::ZoneOperations)
+        })
     {
         return Err(RaftError::Config(
             "membership selection requires a prepared member reader".into(),

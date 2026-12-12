@@ -800,6 +800,7 @@ pub mod proto {
                 MemberReader::OriginalMountTarget => Self::OriginalMountTarget,
                 MemberReader::OriginalMountAdoption => Self::OriginalMountAdoption,
                 MemberReader::OriginalMountReconciliation => Self::OriginalMountReconciliation,
+                MemberReader::ZoneOperations => Self::ZoneOperations,
             }
         }
     }

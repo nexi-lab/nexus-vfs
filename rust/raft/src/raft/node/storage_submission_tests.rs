@@ -244,3 +244,5 @@ async fn managed_membership_does_not_implicitly_enable_any_storage_protocol() {
         CommandResult::Success
     ));
 }
+
+mod zone_journal;

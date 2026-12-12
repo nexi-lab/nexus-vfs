@@ -93,7 +93,7 @@ pub(crate) use state_machine::{metadata_image, namespace_view::NamespaceView};
 pub use state_machine::{
     AppliedEntry, ApplyObserver, Command, CommandResult, FullStateMachine, GuardedRecordMutation,
     HolderInfo, LockAcquireResult, LockEntry, LockInfo, LockState, ReplicaControlActivation,
-    StateMachine, WitnessStateMachine, WitnessStateMachineInMemory,
+    StateMachine, WitnessStateMachine, WitnessStateMachineInMemory, ZoneOperationChange,
 };
 
 pub use membership_policy::{MembershipPolicy, StorageReaders};
@@ -119,6 +119,8 @@ pub use state_machine::inspection::file_backup::{
 pub use state_machine::inspection::{visit_file_records, FileRecord, FileRecordSource};
 #[cfg(all(feature = "grpc", has_protos))]
 pub use state_machine::mount_backup;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use state_machine::zone_operation;
 pub use state_machine::{mount_parent, mount_references};
 #[cfg(feature = "consensus")]
 pub use storage::RaftStorage;

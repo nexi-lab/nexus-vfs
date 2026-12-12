@@ -692,6 +692,7 @@ fn requested_storage_reader(
                         | crate::raft::MemberReader::OriginalMountTarget
                         | crate::raft::MemberReader::OriginalMountAdoption
                         | crate::raft::MemberReader::OriginalMountReconciliation
+                        | crate::raft::MemberReader::ZoneOperations
                 ))
                 && StorageReader::from(reader) as i32 == requested
         })
@@ -1493,6 +1494,12 @@ impl ZoneApiService for ZoneApiServiceImpl {
             if !req.forwarded || !caller.is_some_and(|id| node.is_replication_member(id)) {
                 return Err(Status::permission_denied(
                     "file proposals must be forwarded by a zone member",
+                ));
+            }
+        } else if cmd.is_zone_journal_command() {
+            if !req.forwarded || !caller.is_some_and(|id| node.is_replication_member(id)) {
+                return Err(Status::permission_denied(
+                    "zone journal proposals require an authenticated forwarding member",
                 ));
             }
         } else if cmd.storage_protocol().is_some() {

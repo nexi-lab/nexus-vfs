@@ -30,10 +30,11 @@ pub enum MemberReader {
     OriginalMountTarget = 512,
     OriginalMountAdoption = 1024,
     OriginalMountReconciliation = 2048,
+    ZoneOperations = 4096,
 }
 
 impl MemberReader {
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Files,
         Self::MountReferences,
         Self::ParentMounts,
@@ -44,6 +45,7 @@ impl MemberReader {
         Self::OriginalMountTarget,
         Self::OriginalMountAdoption,
         Self::OriginalMountReconciliation,
+        Self::ZoneOperations,
     ];
 
     pub(crate) fn in_mask(mask: u16) -> impl Iterator<Item = Self> {

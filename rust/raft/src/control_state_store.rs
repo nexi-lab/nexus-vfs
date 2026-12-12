@@ -145,6 +145,11 @@ impl ControlStateStore {
             .map_err(|e| format!("control proposal({}): {e}", self.namespace))
     }
 
+    pub(crate) fn ensure_zone_operation_reader(&self) -> Result<(), String> {
+        bridge_block_on(&self.runtime, self.node.ensure_zone_operation_reader())
+            .map_err(|error| format!("zone journal reader: {error}"))
+    }
+
     pub(crate) fn supports_replica_binding(&self) -> Result<bool, String> {
         bridge_block_on(&self.runtime, self.node.supports_replica_binding())
             .map_err(|error| format!("replica activation observation: {error}"))

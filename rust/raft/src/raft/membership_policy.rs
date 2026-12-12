@@ -33,12 +33,14 @@ pub struct StorageReaders {
     pub original_mount_target: bool,
     pub original_mount_adoption: bool,
     pub original_mount_reconciliation: bool,
+    pub zone_operations: bool,
 }
 
 impl StorageReaders {
     pub(super) fn supports(self, reader: super::MemberReader) -> bool {
         use super::MemberReader;
         match reader {
+            MemberReader::ZoneOperations => self.zone_operations,
             MemberReader::Files => self.files,
             MemberReader::MountReferences => self.mount_references,
             MemberReader::ParentMounts => self.parent_mounts,
@@ -56,6 +58,7 @@ impl StorageReaders {
     pub(crate) fn for_member(replica_control: bool, mask: u16) -> Self {
         Self {
             replica_control,
+            zone_operations: super::MemberReader::ZoneOperations.included(mask),
             files: super::MemberReader::Files.included(mask),
             mount_references: super::MemberReader::MountReferences.included(mask),
             parent_mounts: super::MemberReader::ParentMounts.included(mask),
@@ -91,12 +94,23 @@ impl MembershipPolicy {
             let (_, command) = Command::from_log_data(&entry.data)?;
             let protocol = command.storage_protocol();
             if let Command::RequireMemberReader(reader) = &command {
-                if self == Self::Managed && readers.supports(*reader) {
+                if (self == Self::Managed || *reader == super::MemberReader::ZoneOperations)
+                    && readers.supports(*reader)
+                {
                     return Ok(());
                 }
                 return Err(RaftError::Config(
                     "membership selection requires a prepared managed member".into(),
                 ));
+            }
+            if matches!(command, Command::UpdateZoneOperation { .. }) {
+                return if readers.zone_operations {
+                    Ok(())
+                } else {
+                    Err(RaftError::Config(
+                        "zone journal reader is unprepared".into(),
+                    ))
+                };
             }
             let qualified_replica = readers.replica_control
                 && protocol == Some(super::storage_protocol::StorageProtocol::ReplicaControl);

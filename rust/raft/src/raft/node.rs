@@ -1454,12 +1454,25 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         &self,
         command: &Command,
     ) -> Result<oneshot::Receiver<Result<CommandResult>>> {
+        self.check_zone_journal_command(command)?;
         if command.storage_protocol().is_some() && !matches!(command, Command::FileVersion(_)) {
             return Err(RaftError::Config(
                 "command requires its native storage authority".into(),
             ));
         }
         self.enqueue_proposal(command)
+    }
+
+    fn check_zone_journal_command(&self, command: &Command) -> Result<()> {
+        if matches!(command, Command::UpdateZoneOperation { .. })
+            && !MemberReader::ZoneOperations
+                .included(self.required_member_readers.load(Ordering::Acquire))
+        {
+            return Err(RaftError::ProposalRejected(
+                "zone journal reader is inactive".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn enqueue_proposal(
@@ -1703,6 +1716,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// # Timeout
     /// Commit and local visibility share one 10-second deadline.
     pub async fn propose(&self, command: Command) -> Result<CommandResult> {
+        self.check_zone_journal_command(&command)?;
         if let Command::FileVersion(op) = &command {
             if op
                 .native_exporter()
@@ -1727,6 +1741,23 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         command: &Command,
         deadline: tokio::time::Instant,
     ) -> Result<CommandResult> {
+        #[cfg(all(feature = "grpc", has_protos))]
+        if matches!(
+            command,
+            Command::RequireMemberReader(MemberReader::ZoneOperations)
+        ) {
+            if !self.is_leader() {
+                return Err(RaftError::NotLeader {
+                    leader_hint: self.leader_hint_addr(),
+                });
+            }
+            tokio::time::timeout_at(deadline, self.select_zone_operation_reader_here())
+                .await
+                .map_err(|_| {
+                    RaftError::ProposalOutcomeUnknown("zone journal preparation timed out".into())
+                })??;
+            return Ok(CommandResult::Success);
+        }
         loop {
             let receipt = self.submit_to_channel(command)?;
             match super::proposal::wait_for_commit(receipt, deadline).await {

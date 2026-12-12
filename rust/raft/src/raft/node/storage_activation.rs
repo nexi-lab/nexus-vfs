@@ -120,7 +120,15 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         reader: MemberReader,
         local_only: bool,
     ) -> Result<()> {
-        self.config.membership_policy.require_managed()?;
+        if reader == MemberReader::ZoneOperations {
+            if !local_only {
+                return Err(RaftError::UnsupportedOperation(
+                    "zone journal requires a qualified local reader",
+                ));
+            }
+        } else {
+            self.config.membership_policy.require_managed()?;
+        }
         if matches!(
             reader,
             MemberReader::ParentMounts
@@ -136,7 +144,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if reader == MemberReader::Files {
             crate::raft::state_machine::file_format::require_file_codec()?;
         }
-        if self.config.is_witness {
+        if self.config.is_witness && reader != MemberReader::ZoneOperations {
             return Err(RaftError::UnsupportedOperation(
                 "storage reader requires full members",
             ));
@@ -175,6 +183,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             || MemberReader::OriginalMountTarget.included(readers)
             || MemberReader::OriginalMountAdoption.included(readers)
             || MemberReader::OriginalMountReconciliation.included(readers)
+            || MemberReader::ZoneOperations.included(readers)
     }
 
     /// The outbound dialect follows the original durable reader floor.
@@ -271,8 +280,11 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         }
         if let Command::RequireMemberReader(reader) = submission.command {
             if !matches!(reader, MemberReader::OriginalMountTarget)
-                && self.config.membership_policy == MembershipPolicy::Managed
-                && submission.configuration.is_some()
+                && ((self.config.membership_policy == MembershipPolicy::Managed
+                    && submission.configuration.is_some())
+                    || (self.config.membership_policy == MembershipPolicy::FixedLocal
+                        && reader == MemberReader::ZoneOperations
+                        && submission.configuration.is_none()))
                 && reader.included(self.member_reader_mask.load(Ordering::Acquire))
             {
                 return Ok(());

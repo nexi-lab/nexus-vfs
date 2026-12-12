@@ -95,6 +95,49 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             .await
     }
 
+    pub(crate) async fn ensure_zone_operation_reader(&self) -> Result<()> {
+        let reader = crate::raft::MemberReader::ZoneOperations;
+        if reader.included(
+            self.required_member_readers
+                .load(std::sync::atomic::Ordering::Acquire),
+        ) {
+            return Ok(());
+        }
+        self.propose(super::Command::RequireMemberReader(reader))
+            .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn select_zone_operation_reader_here(&self) -> Result<()> {
+        let reader = crate::raft::MemberReader::ZoneOperations;
+        if reader.included(
+            self.required_member_readers
+                .load(std::sync::atomic::Ordering::Acquire),
+        ) {
+            return Ok(());
+        }
+        if self.config.membership_policy == crate::raft::MembershipPolicy::Managed {
+            self.select_member_reader(reader)
+                .await
+                .map_err(ReplicaPreparationError::before_storage_submission)?;
+        } else {
+            self.prepare_reader_store(reader, true).await?;
+            let result = self
+                .enqueue_storage(super::StorageSubmission {
+                    command: super::Command::RequireMemberReader(reader),
+                    protocol: super::StorageProtocol::MemberReaders,
+                    configuration: None,
+                })
+                .await?;
+            if !matches!(result, super::CommandResult::Success) {
+                return Err(RaftError::ProposalOutcomeUnknown(
+                    "zone journal reader selection failed".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn select_member_reader(
         &self,
         reader: crate::raft::MemberReader,
