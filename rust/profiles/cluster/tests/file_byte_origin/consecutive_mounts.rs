@@ -28,6 +28,18 @@ async fn a_reader_follows_two_consecutive_remote_mounts_to_the_original_file() {
     let _b = b.discover(bin, &a, BUDGET).await;
     let _c = c.discover(bin, &a, BUDGET).await;
 
+    let endpoints = [a.endpoint(), b.endpoint(), c.endpoint()];
+    crate::voting::await_endpoints(
+        "sharedzone",
+        BUDGET,
+        endpoints.iter().cloned().collect(),
+        endpoints.to_vec(),
+        nexus_raft::transport::ClientConfig {
+            tls: lib::transport_primitives::SharedTlsConfig::new(Some(a.tls.clone())),
+            ..Default::default()
+        },
+    )
+    .await;
     let mut zones = Vec::new();
     for (member, name) in [(&a, "catalog"), (&b, "library"), (&c, "editions")] {
         let mut operator = member.operator(BUDGET).await;
