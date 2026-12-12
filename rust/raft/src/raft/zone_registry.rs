@@ -202,6 +202,7 @@ struct ZoneEntry {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NewZone {
     Plain,
+    Identified,
     MountTarget,
 }
 
@@ -1210,16 +1211,25 @@ impl ZoneRaftRegistry {
             None
         };
 
-        if origin == Setup::Create(NewZone::MountTarget)
-            && is_fresh_zone
+        if is_fresh_zone
             && !config.skip_bootstrap
             && config.membership_policy == super::MembershipPolicy::Managed
         {
-            raft_storage
-                .bootstrap_empty_store(config.id, Some(*uuid::Uuid::now_v7().as_bytes()))
-                .map_err(|e| {
-                    TransportError::Connection(format!("cannot found mount target: {e}"))
-                })?;
+            use super::storage::FoundingVolume;
+            let volume = match origin {
+                Setup::Create(NewZone::Identified) => {
+                    Some(FoundingVolume::Identified(*uuid::Uuid::now_v7().as_bytes()))
+                }
+                Setup::Create(NewZone::MountTarget) => Some(FoundingVolume::MountTarget(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )),
+                _ => None,
+            };
+            if let Some(volume) = volume {
+                raft_storage
+                    .bootstrap_empty_store(config.id, Some(volume))
+                    .map_err(|e| TransportError::Connection(format!("cannot found volume: {e}")))?;
+            }
         }
 
         // Create ZoneConsensus handle + driver

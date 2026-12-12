@@ -15,6 +15,13 @@ use crate::storage::{RedbStore, RedbTree};
 
 use super::{RaftError, Result};
 
+/// The second entry in a new data group's original log.
+#[derive(Clone, Copy)]
+pub(crate) enum FoundingVolume {
+    Identified([u8; 16]),
+    MountTarget([u8; 16]),
+}
+
 // Storage tree names
 const RAFT_DB_FILE: &str = "raft.redb";
 const TREE_ENTRIES: &str = "raft_entries";
@@ -724,11 +731,15 @@ mod tests {
         use crate::raft::{mount_references::Operation, Command};
         let (store, directory) = create_test_storage();
         let original = [13; 16];
-        store.bootstrap_empty_store(41, Some(original)).unwrap();
+        store
+            .bootstrap_empty_store(41, Some(FoundingVolume::MountTarget(original)))
+            .unwrap();
         drop(store);
 
         let store = RaftStorage::open(directory.path()).unwrap();
-        store.bootstrap_empty_store(42, Some([27; 16])).unwrap();
+        store
+            .bootstrap_empty_store(42, Some(FoundingVolume::MountTarget([27; 16])))
+            .unwrap();
         let state = store.initial_state().unwrap();
         assert_eq!(state.hard_state.commit, 1);
         assert_eq!(state.conf_state.voters, vec![41]);
@@ -741,7 +752,9 @@ mod tests {
 
         let (legacy, _directory) = create_test_storage();
         legacy.bootstrap_empty_store(41, None).unwrap();
-        legacy.bootstrap_empty_store(41, Some(original)).unwrap();
+        legacy
+            .bootstrap_empty_store(41, Some(FoundingVolume::MountTarget(original)))
+            .unwrap();
         assert_eq!(legacy.last_index().unwrap(), 1);
         assert!(!legacy.mount_reference_reader_required().unwrap());
     }

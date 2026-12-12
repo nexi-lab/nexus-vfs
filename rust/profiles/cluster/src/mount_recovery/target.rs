@@ -76,7 +76,12 @@ impl<'a> Target<'a> {
         source: Option<&VerifiedMountReplica>,
     ) -> Result<Self> {
         if let Some(source) = source {
-            source.original_mount_target()?;
+            if let Some(physical) = source.original_mount_target()?.physical_target {
+                ensure!(
+                    physical == id,
+                    "original target backup identifies {physical}, requested {id}"
+                );
+            }
         }
         let prepared = if enrolled(working, image, MountEnrollment::Target(id))? {
             None
