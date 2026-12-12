@@ -48,7 +48,8 @@ use kernel::kernel::vfs_proto::{
     WriteRequest, WriteResponse,
 };
 use kernel::kernel::vfs_proto::{
-    MountedPathRequest, NativeFileReadRequest, NativeFileReadResponse, NativeSourceRequest,
+    MountedFileReadRequest, MountedFileReadResponse, MountedPathRequest, NativeFileReadRequest,
+    NativeFileReadResponse, NativeSourceRequest,
 };
 use kernel::kernel::{Kernel, KernelError, OperationContext};
 use kernel::Permission;
@@ -727,20 +728,7 @@ impl NexusVfsService for VfsServiceImpl {
                 .await?
         };
         match read_res {
-            Ok(result) => {
-                let bytes = result.data.unwrap_or_default();
-                Ok(Response::new(ReadResponse {
-                    size: bytes.len() as i64,
-                    content: bytes,
-                    content_id: result.content_id.unwrap_or_default(),
-                    gen: result.gen,
-                    is_error: false,
-                    error_payload: Vec::new(),
-                    entry_type: result.entry_type as i32,
-                    stream_next_offset: result.stream_next_offset.map(|v| v as u64),
-                    post_hook_needed: result.post_hook_needed,
-                }))
-            }
+            Ok(result) => Ok(Response::new(read_response(result))),
             Err(err) => Ok(Response::new(ReadResponse {
                 content: Vec::new(),
                 content_id: String::new(),
@@ -981,6 +969,13 @@ impl NexusVfsService for VfsServiceImpl {
             ));
         }
         Ok(Response::new(response))
+    }
+
+    async fn read_mounted_file(
+        &self,
+        req: Request<MountedFileReadRequest>,
+    ) -> Result<Response<MountedFileReadResponse>, Status> {
+        self.read_published_mount(req).await.map(Response::new)
     }
 
     async fn stat_mounted_file(
@@ -2009,6 +2004,21 @@ fn vfs_routes<T: NexusVfsService>(svc: T, max_message_bytes: usize) -> tonic::se
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
+pub(crate) fn read_response(result: kernel::kernel::SysReadResult) -> ReadResponse {
+    let bytes = result.data.unwrap_or_default();
+    ReadResponse {
+        size: bytes.len() as i64,
+        content: bytes,
+        content_id: result.content_id.unwrap_or_default(),
+        gen: result.gen,
+        is_error: false,
+        error_payload: Vec::new(),
+        entry_type: result.entry_type as i32,
+        stream_next_offset: result.stream_next_offset.map(|v| v as u64),
+        post_hook_needed: result.post_hook_needed,
+    }
+}
+
 pub(crate) fn stat_response(stat: Option<kernel::kernel::StatResult>) -> StatResponse {
     match stat {
         Some(s) => StatResponse {
@@ -2476,6 +2486,13 @@ pub(crate) mod tests {
             _: Request<NativeFileReadRequest>,
         ) -> Result<Response<NativeFileReadResponse>, Status> {
             Err(Status::unimplemented("test hub has no native mounts"))
+        }
+
+        async fn read_mounted_file(
+            &self,
+            _: Request<MountedFileReadRequest>,
+        ) -> Result<Response<MountedFileReadResponse>, Status> {
+            Err(Status::unimplemented("test hub has no mounted files"))
         }
 
         async fn stat_mounted_file(

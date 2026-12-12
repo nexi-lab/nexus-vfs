@@ -91,3 +91,25 @@ impl BatchFileViews {
         view.clone()
     }
 }
+
+impl super::Kernel {
+    pub(super) fn published_file_route(
+        &self,
+        selected: &crate::vfs_router::RemoteMountPath,
+        subtree: &str,
+        identity: usize,
+    ) -> Result<RouteResult, KernelError> {
+        let location = self
+            .vfs_router
+            .resume_mount_path(selected, subtree, identity)
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+        match location {
+            crate::vfs_router::PathLocation::Local(Some(route)) if route.metastore.is_some() => {
+                Ok(route)
+            }
+            _ => Err(KernelError::WouldBlock(
+                "published route requires another storage member".into(),
+            )),
+        }
+    }
+}
