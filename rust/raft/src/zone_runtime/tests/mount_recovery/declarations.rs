@@ -1,4 +1,5 @@
 use super::*;
+use kernel::kernel::vfs_proto::zone_mount_request::Target::TargetZoneId;
 
 #[test]
 fn boot_declaration_and_operator_keep_separate_grants_across_restarts() {
@@ -43,7 +44,7 @@ fn boot_declaration_and_operator_keep_separate_grants_across_restarts() {
         .zone_mount(&ZoneMountRequest {
             parent_zone_id: PARENT.into(),
             mount_path: "/team".into(),
-            target_zone_id: TARGET.into(),
+            target: Some(TargetZoneId(TARGET.into())),
             mutation: header("independent-team"),
             ..Default::default()
         })

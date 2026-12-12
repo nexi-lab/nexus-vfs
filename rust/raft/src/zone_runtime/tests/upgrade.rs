@@ -1,4 +1,5 @@
 use super::*;
+use kernel::kernel::vfs_proto::zone_mount_request::Target::TargetZoneId;
 
 #[test]
 fn upgraded_membership_replays_only_the_recorded_request() {
@@ -210,7 +211,7 @@ fn recovering_a_pending_unmount_preserves_a_reused_path() {
         mutation: header(id),
         parent_zone_id: parent_id.into(),
         mount_path: path.into(),
-        target_zone_id: target.into(),
+        target: Some(TargetZoneId(target.into())),
         ..Default::default()
     };
     let directory = tempfile::TempDir::new().unwrap();
@@ -513,7 +514,7 @@ fn restating_an_older_whole_zone_mount_keeps_its_exact_row_and_reference_count()
     let request = ZoneMountRequest {
         parent_zone_id: "parent".into(),
         mount_path: path.into(),
-        target_zone_id: "target".into(),
+        target: Some(TargetZoneId("target".into())),
         mutation: Some(ZoneMutationHeader {
             operation_id: "confirm-books".into(),
             ..Default::default()

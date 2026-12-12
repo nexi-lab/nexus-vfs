@@ -45,6 +45,7 @@ mod file_zone;
 mod founder_mounts;
 mod mount_recovery;
 mod replica_recovery;
+mod zone_inspection;
 use founder_mounts::{
     declared_mount_targets, parse_founder_subtree, refuse_aliased_subtrees,
     with_default_replicated_mounts,
@@ -703,12 +704,9 @@ enum Cmd {
         zone: String,
     },
     /// Read the running data zone's quorum-confirmed file publication using this Node's credentials.
-    FilePublication {
-        zone: String,
-        /// Require this previously recorded publication. A mismatch exits with an error.
-        #[arg(long)]
-        expect: Option<uuid::Uuid>,
-    },
+    FilePublication(zone_inspection::Args),
+    /// Read the running zone's quorum-confirmed physical mount target using this Node's credentials.
+    MountTarget(zone_inspection::Args),
     /// Detach a local subtree into a new federation zone.
     ///
     /// The subtree under `<path>` (in the parent zone) is copied into a
@@ -1283,8 +1281,15 @@ where
                 Some(Cmd::InitFileZone { zone }) => {
                     file_zone::initialize(&args.common, &zone).await
                 }
-                Some(Cmd::FilePublication { zone, expect }) => {
-                    file_zone::read_publication(&args.common, &zone, expect).await
+                Some(Cmd::FilePublication(command)) => {
+                    command
+                        .inspect(&args.common, zone_inspection::Identity::FilePublication)
+                        .await
+                }
+                Some(Cmd::MountTarget(command)) => {
+                    command
+                        .inspect(&args.common, zone_inspection::Identity::MountTarget)
+                        .await
                 }
                 Some(Cmd::ServeUser {
                     owner,

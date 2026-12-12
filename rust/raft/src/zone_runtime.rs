@@ -444,17 +444,16 @@ impl ZoneRuntimeBackend {
     pub fn zone_mount(&self, req: &ZoneMountRequest) -> Result<ZoneReceipt, ZoneRuntimeError> {
         let _execution = self.local_execution()?;
         self.check_mount_parent(&req.parent_zone_id)?;
-        if self.deletions.is_none()
-            && contracts::RESERVED_ZONE_IDS.contains(&req.target_zone_id.as_str())
-        {
+        let target = mounts::RequestedTarget::parse(req)?;
+        if self.deletions.is_none() && contracts::RESERVED_ZONE_IDS.contains(&target.zone) {
             return Err(ZoneRuntimeError::PermissionDenied(
                 "owner-local mounts require a data zone".into(),
             ));
         }
         let header = require_header(req.mutation.as_ref())?;
         for (label, id) in [
-            ("parent_zone_id", &req.parent_zone_id),
-            ("target_zone_id", &req.target_zone_id),
+            ("parent_zone_id", req.parent_zone_id.as_str()),
+            ("target_zone_id", target.zone),
         ] {
             validate_zone_id_for(ZoneIdUse::ExistingRef, id)
                 .map_err(|e| ZoneRuntimeError::Invalid(format!("{label}: {e}")))?;
@@ -465,17 +464,14 @@ impl ZoneRuntimeBackend {
         // refused before it can pin an operation id or reach a metastore.
         contracts::validate_zone_wire_path(&req.mount_path)
             .map_err(|e| ZoneRuntimeError::Invalid(format!("mount_path: {e}")))?;
-        let hash = request_hash(
-            b"mount",
-            &[&req.parent_zone_id, &req.mount_path, &req.target_zone_id],
-        );
+        let hash = target.request_hash(&req.parent_zone_id, &req.mount_path);
 
         self.namespace_request(
             &header.operation_id,
             hash,
             &req.parent_zone_id,
             &req.mount_path,
-            Some(&req.target_zone_id),
+            Some(target),
         )
     }
 

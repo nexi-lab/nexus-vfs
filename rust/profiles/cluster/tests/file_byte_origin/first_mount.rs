@@ -75,3 +75,158 @@ async fn first_mount(root: &Path, founder: Member, ca: &[u8], key: &[u8]) {
     assert_eq!(remote.stat(path, "").await.unwrap().zone_id, "library");
     assert_eq!(remote.read_file(path, "").await.unwrap(), body);
 }
+
+fn volume(id: &str) -> kernel::kernel::vfs_proto::zone_mount_request::Target {
+    use kernel::kernel::vfs_proto::{zone_mount_request::Target, PhysicalMountTarget};
+    Target::TargetVolume(PhysicalMountTarget {
+        zone_id: "library".into(),
+        target_id: id.into(),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_qualified_mount_rejects_an_independent_namesake_and_replays_after_restart() {
+    const BUDGET: Duration = Duration::from_secs(60);
+    const SLOT: &str = "/agents/archive";
+    const OP: &str = "select-library";
+    let temp = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [first, other] = [41, 42].map(|id| Member::new(temp.path(), id, &ca, &key));
+    let bin = common::bin();
+    let daemon = first.start(bin, "sharedzone", BUDGET).await;
+    // An enrolled member holds its own certificate and the public CA.
+    std::fs::remove_file(other.data.join("tls/ca-key.pem")).unwrap();
+    common::declare_voter(&other.identity, "sharedzone");
+    let _other = other.discover(bin, &first, BUDGET).await;
+    async fn create_library(member: &Member, bin: &str, operation: &str) -> uuid::Uuid {
+        member
+            .operator(BUDGET)
+            .await
+            .zone_create("library", operation, "")
+            .await
+            .unwrap();
+        crate::elected_zone(&member.data, member.port(), "library").await;
+        let query = member.inspect_zone(bin, "mount-target", "library", None);
+        assert!(
+            query.status.success(),
+            "{}",
+            String::from_utf8_lossy(&query.stderr)
+        );
+        let reply: serde_json::Value = serde_json::from_slice(&query.stdout).unwrap();
+        assert_eq!(reply["zone"], "library");
+        uuid::Uuid::parse_str(reply["target_id"].as_str().unwrap()).unwrap()
+    }
+    let original = create_library(&first, bin, "create-first-library").await;
+    let shared_receipt = other
+        .operator(BUDGET)
+        .await
+        .get_zone_operation("create-first-library", "")
+        .await
+        .unwrap();
+    assert_eq!(shared_receipt.operation_id, "create-first-library");
+    let namesake = create_library(&other, bin, "create-other-library").await;
+
+    assert_ne!(original, namesake);
+    let mismatch = first.inspect_zone(bin, "mount-target", "library", Some(namesake));
+    assert!(!mismatch.status.success() && mismatch.stdout.is_empty());
+    let mut api = first.operator(BUDGET).await;
+    for invalid in ["", "library", &uuid::Uuid::nil().to_string()] {
+        let error = api
+            .zone_mount_target("sharedzone", SLOT, volume(invalid), OP, "")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    }
+    let error = api
+        .zone_mount_target("sharedzone", SLOT, volume(&namesake.to_string()), OP, "")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert_eq!(
+        api.get_zone_operation(OP, "").await.unwrap_err().code(),
+        tonic::Code::NotFound
+    );
+    let mounted = api
+        .zone_mount_target("sharedzone", SLOT, volume(&original.to_string()), OP, "")
+        .await
+        .unwrap();
+    assert_eq!(mounted.outcome, "MOUNTED");
+    assert_eq!(mounted.mount.as_ref().unwrap().i_links_count, 1);
+    let path = "/agents/archive/ledger";
+    let mut files = first.files(BUDGET).await;
+    files
+        .write_file(path, b"selected library", "")
+        .await
+        .unwrap();
+    drop((files, api, daemon));
+    let _restarted = first.start(bin, "sharedzone", BUDGET).await;
+    crate::elected_zone(&first.data, first.port(), "library").await;
+    let found = first.inspect_zone(bin, "mount-target", "library", Some(original));
+    assert!(
+        found.status.success(),
+        "{}",
+        String::from_utf8_lossy(&found.stderr)
+    );
+    let mut api = first.operator(BUDGET).await;
+    let replay = api
+        .zone_mount_target("sharedzone", SLOT, volume(&original.to_string()), OP, "")
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.mount, mounted.mount);
+    assert!(api
+        .zone_mount_target("sharedzone", SLOT, volume(&namesake.to_string()), OP, "")
+        .await
+        .is_err());
+    assert!(api
+        .zone_mount("sharedzone", SLOT, "library", OP, "")
+        .await
+        .is_err());
+    let mut files = first.files(BUDGET).await;
+    assert_eq!(files.stat(path, "").await.unwrap().zone_id, "library");
+    assert_eq!(
+        files.read_file(path, "").await.unwrap(),
+        b"selected library"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
+async fn old_daemon_cannot_downgrade_a_qualified_mount_to_a_name() {
+    const BUDGET: Duration = Duration::from_secs(60);
+    let prior = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let member = Member::new(temp.path(), 81, &ca, &key);
+    let _daemon = member.start(&prior, "discovery", BUDGET).await;
+    let mut api = member.operator(BUDGET).await;
+    api.zone_create("library", "create-library", "")
+        .await
+        .unwrap();
+    crate::elected_zone(&member.data, member.port(), "library").await;
+    let observation = member.inspect_zone(common::bin(), "mount-target", "library", None);
+    assert!(!observation.status.success() && observation.stdout.is_empty());
+    let error = api
+        .zone_mount_target(
+            "root",
+            "/catalog",
+            volume(&uuid::Uuid::new_v4().to_string()),
+            "mount-library",
+            "",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert_eq!(
+        api.get_zone_operation("mount-library", "")
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+    let named = api
+        .zone_mount("root", "/catalog", "library", "mount-library", "")
+        .await
+        .unwrap();
+    assert_eq!(named.outcome, "MOUNTED");
+}

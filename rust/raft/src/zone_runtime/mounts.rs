@@ -9,6 +9,44 @@ fn unavailable(error: impl std::fmt::Display) -> ZoneRuntimeError {
     ZoneRuntimeError::Unavailable(error.to_string())
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct RequestedTarget<'a> {
+    pub zone: &'a str,
+    pub physical: Option<uuid::Uuid>,
+}
+
+impl<'a> RequestedTarget<'a> {
+    pub(super) fn parse(request: &'a ZoneMountRequest) -> Result<Self, ZoneRuntimeError> {
+        use kernel::kernel::vfs_proto::zone_mount_request::Target;
+        match request.target.as_ref() {
+            Some(Target::TargetZoneId(zone)) => Ok(Self {
+                zone,
+                physical: None,
+            }),
+            Some(Target::TargetVolume(volume)) => {
+                let physical = uuid::Uuid::parse_str(&volume.target_id)
+                    .ok()
+                    .filter(|id| !id.is_nil())
+                    .ok_or_else(|| {
+                        ZoneRuntimeError::Invalid("target_id must be a non-nil UUID".into())
+                    })?;
+                Ok(Self {
+                    zone: &volume.zone_id,
+                    physical: Some(physical),
+                })
+            }
+            None => Err(ZoneRuntimeError::Invalid("missing mount target".into())),
+        }
+    }
+
+    pub(super) fn request_hash(&self, parent: &str, path: &str) -> u64 {
+        match self.physical {
+            Some(id) => request_hash(b"mount-volume", &[parent, path, self.zone, &id.to_string()]),
+            None => request_hash(b"mount", &[parent, path, self.zone]),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ParentSlot {
     Missing,
@@ -89,15 +127,22 @@ impl ZoneRuntimeBackend {
         hash: u64,
         zone: &str,
         path: &str,
-        target: Option<&str>,
+        target: Option<RequestedTarget<'_>>,
     ) -> Result<ZoneReceipt, ZoneRuntimeError> {
-        let (kind, receipt_zone) = target.map_or(("unmount", zone), |t| ("mount", t));
+        let (kind, receipt_zone) = target.map_or(("unmount", zone), |t| ("mount", t.zone));
         if let Some(record) = self.journal.lookup(id).map_err(unavailable)? {
             return self.resume_namespace_request(id, hash, kind, receipt_zone, record);
         }
         let rt = self.zm.runtime_handle();
-        let selection = if let Some(target) = target {
+        let selection = if let Some(requested) = target {
+            let target = requested.zone;
             if self.zm.deleted_newer_than_disk(target) {
+                if let Some(expected) = requested.physical {
+                    // A tombstone indexed by zone name cannot decide an operation on this UUID.
+                    return Err(ZoneRuntimeError::NotFound(format!(
+                        "mount target {expected} for '{target}' is not hosted here"
+                    )));
+                }
                 return self.refuse_namespace(
                     id,
                     hash,
@@ -119,6 +164,14 @@ impl ZoneRuntimeBackend {
                     "zone '{target}' requires mount reference enrollment"
                 ))
             })?;
+            if let Some(expected) = requested.physical {
+                let observed = uuid::Uuid::from_bytes(physical);
+                if observed != expected {
+                    return Err(ZoneRuntimeError::Conflict(format!(
+                        "zone '{target}' selects mount target {observed}, expected {expected}"
+                    )));
+                }
+            }
             Some(Selection {
                 target: physical,
                 zone: target.into(),

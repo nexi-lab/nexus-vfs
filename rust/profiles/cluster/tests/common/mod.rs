@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kernel::kernel::vfs_proto::{
-    nexus_vfs_service_client::NexusVfsServiceClient,
+    nexus_vfs_service_client::NexusVfsServiceClient, zone_mount_request::Target as MountTarget,
     zone_runtime_service_client::ZoneRuntimeServiceClient, CallRequest, DeleteRequest,
     GetRuntimeCapabilitiesRequest, GetZoneOperationRequest, IpcPathRequest, MkdirRequest,
     PingRequest, ReadRequest, ReaddirRequest, SetattrRequest, SetattrResponse, StatRequest,
@@ -1273,6 +1273,24 @@ impl ZoneRuntime {
         operation_id: &str,
         token: &str,
     ) -> Result<kernel::kernel::vfs_proto::ZoneReceipt, tonic::Status> {
+        self.zone_mount_target(
+            parent_zone_id,
+            mount_path,
+            MountTarget::TargetZoneId(target_zone_id.to_owned()),
+            operation_id,
+            token,
+        )
+        .await
+    }
+
+    pub async fn zone_mount_target(
+        &mut self,
+        parent_zone_id: &str,
+        mount_path: &str,
+        target: MountTarget,
+        operation_id: &str,
+        token: &str,
+    ) -> Result<kernel::kernel::vfs_proto::ZoneReceipt, tonic::Status> {
         Ok(self
             .c
             .zone_mount(ZoneMountRequest {
@@ -1283,7 +1301,7 @@ impl ZoneRuntime {
                 }),
                 parent_zone_id: parent_zone_id.to_string(),
                 mount_path: mount_path.to_string(),
-                target_zone_id: target_zone_id.to_string(),
+                target: Some(target),
             })
             .await?
             .into_inner())
