@@ -361,7 +361,7 @@ impl Kernel {
         self.check_permission_with_route(path, route, Permission::Read, ctx)?;
         self.dispatch_read_hook(path, ctx)?;
         match location {
-            Err(error) => Ok(ReadLocation::Local(Err(error))),
+            Err(error) => Err(error),
             Ok(PathLocation::Local(route)) => Ok(ReadLocation::Local(
                 route.ok_or_else(|| KernelError::FileNotFound(path.into())),
             )),
