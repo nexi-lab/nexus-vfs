@@ -8,7 +8,7 @@ pub(super) mod staging;
 
 use crate::CommonArgs;
 use anyhow::{ensure, Context, Result};
-use manifest::{Manifest, Replica};
+use manifest::{Backup, Manifest, Replica};
 use nexus_raft::raft::{
     mount_backup::{MountEnrollment, PreparedMountReplica, VerifiedMountParent},
     mount_parent::{Status, VerifiedMountReplica},
@@ -29,13 +29,20 @@ pub(super) struct Args {
 }
 
 pub(super) fn verify_mount_backup(data: &Path, zone: &str, manifest: &Path) -> Result<()> {
-    let input = Manifest::load(manifest)?;
-    ensure!(input.parent.zone == zone, "expected parent zone '{zone}'");
-    let (_, observed) = input.inspect(data)?;
-    observed.require_recorded_references()?;
-    write_report(
-        &json!({"images":{"parent":input.parent,"target":input.target},"observed":observed}),
-    )
+    let report = match Backup::load(manifest)? {
+        Backup::Target(input) => {
+            ensure!(input.zone == zone, "expected target zone '{zone}'");
+            let observed = input.read(data)?.original_mount_target()?;
+            json!({"images":{"target":input},"observed":{"target":observed}})
+        }
+        Backup::Mounts(input) => {
+            ensure!(input.parent.zone == zone, "expected parent zone '{zone}'");
+            let (_, observed) = input.inspect(data)?;
+            observed.require_recorded_references()?;
+            json!({"images":{"parent":input.parent,"target":input.target},"observed":observed})
+        }
+    };
+    write_report(&report)
 }
 
 fn enrolled(working: &Path, image: &Replica, enrollment: MountEnrollment) -> Result<bool> {

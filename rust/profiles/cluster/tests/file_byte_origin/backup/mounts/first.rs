@@ -3,7 +3,7 @@ use super::{
     separate::{run, stage},
 };
 use crate::{
-    backup::{elected_zone, BUDGET},
+    backup::{elected_zone, inspect, BUDGET},
     raft_member::Member,
 };
 use nexus_raft::transport::{
@@ -16,6 +16,16 @@ use uuid::Uuid;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
 async fn enroll_an_unmounted_release_volume_before_its_first_public_mount() {
+    exercise_original_enrollment(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
+async fn enroll_the_founding_identity_after_a_released_rollback() {
+    exercise_original_enrollment(true).await;
+}
+
+async fn exercise_original_enrollment(identified: bool) {
     let prior = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
     let home = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
@@ -43,8 +53,14 @@ async fn enroll_an_unmounted_release_volume_before_its_first_public_mount() {
     drop((operator, daemon));
 
     let mut previous = None;
+    let first = if identified {
+        common::bin()
+    } else {
+        prior.as_str()
+    };
+    let mut founding = None;
     for (binary, stage) in [
-        (prior.as_str(), "original"),
+        (first, "original"),
         (common::bin(), "upgrade"),
         (prior.as_str(), "rollback"),
     ] {
@@ -82,6 +98,46 @@ async fn enroll_an_unmounted_release_volume_before_its_first_public_mount() {
         assert!(result.success, "{result:?}");
         previous = Some(stage);
         drop((library, operator, daemon));
+        if identified && stage == "upgrade" {
+            let working = image(&founder.data, "library");
+            let doc = home.path().join("before-rollback.json");
+            fs::write(
+                &doc,
+                serde_json::to_vec(&json!({"target":working})).unwrap(),
+            )
+            .unwrap();
+            let archive = home.path().join("before-rollback");
+            fs::create_dir(&archive).unwrap();
+            common::copy_stopped_data(&founder.data.join("library"), &archive.join("library"));
+            let inspected = json_output(inspect(
+                &archive,
+                "library",
+                &["--verify-mount-backup", doc.to_str().unwrap()],
+            ));
+            founding = Some(
+                Uuid::parse_str(
+                    inspected["observed"]["target"]["physical_target"]
+                        .as_str()
+                        .unwrap(),
+                )
+                .unwrap(),
+            );
+            let refused = run(
+                &founder,
+                "enroll-mount-target",
+                &doc,
+                &archive,
+                Uuid::now_v7(),
+            );
+            assert!(!refused.status.success() && refused.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&refused.stderr)
+                    .contains("original target backup identifies"),
+                "{refused:?}"
+            );
+            assert_eq!(image(&founder.data, "library"), working);
+            assert_eq!(image(&archive, "library"), working);
+        }
     }
 
     let target = image(&founder.data, "library");
@@ -92,7 +148,16 @@ async fn enroll_an_unmounted_release_volume_before_its_first_public_mount() {
     )
     .unwrap();
     let custody = stage(&founder, "library", &evidence, home.path());
-    let target_id = Uuid::now_v7();
+    let observed = json_output(inspect(
+        &custody,
+        "library",
+        &["--verify-mount-backup", evidence.to_str().unwrap()],
+    ));
+    let physical = observed["observed"]["target"]["physical_target"]
+        .as_str()
+        .map(|s| Uuid::parse_str(s).unwrap());
+    assert_eq!(physical, founding);
+    let target_id = physical.unwrap_or_else(Uuid::now_v7);
     let invalid = home.path().join("invalid.json");
     let mut wrong_cut = target.clone();
     wrong_cut["state_sha256"] = "00".repeat(32).into();
