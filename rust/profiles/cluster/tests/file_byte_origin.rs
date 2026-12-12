@@ -4,6 +4,8 @@ mod backup;
 mod common;
 #[path = "common/raft_member.rs"]
 mod raft_member;
+#[path = "common/voting.rs"]
+mod voting;
 
 use kernel::kernel::vfs_proto::StatResponse;
 use std::{path::Path, time::Duration};

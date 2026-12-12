@@ -1,5 +1,7 @@
 #[path = "mounts/deficit.rs"]
 mod deficit;
+#[path = "mounts/majority.rs"]
+mod majority;
 #[path = "mounts/separate.rs"]
 mod separate;
 use super::{common, inspect, json_output, open_node, sha256};
