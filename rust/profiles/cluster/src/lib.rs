@@ -820,7 +820,7 @@ enum Cmd {
         /// Verify the stopped zone's recorded regular files against trusted backup evidence.
         #[arg(long, value_name = "MANIFEST", requires = "zone", conflicts_with_all = ["live", "mounts", "file_records"])]
         verify_file_backup: Option<PathBuf>,
-        /// Check original mount paths against independently recorded parent and target backups.
+        /// Verify an original target or the parent and target backups for selected mount paths.
         #[arg(long, value_name = "MANIFEST", requires = "zone", conflicts_with_all = ["live", "mounts", "file_records", "verify_file_backup"])]
         verify_mount_backup: Option<PathBuf>,
         /// With `--live`: how long a peer may hold Snapshot/Probe, or an
