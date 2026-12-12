@@ -1,11 +1,9 @@
 //! Establish a mount namespace through the elected parent with the original member set.
 use super::{common, generate_zone_ca, volume, Duration, Member};
+use crate::voting;
 use nexus_raft::transport::proto::{
     zone_transport_service_client::ZoneTransportServiceClient, EstablishMountParentRequest,
 };
-
-#[path = "../common/voting.rs"]
-mod voting;
 
 const ZONE: &str = "sharedzone";
 const BUDGET: Duration = Duration::from_secs(60);
