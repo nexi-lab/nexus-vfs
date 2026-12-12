@@ -104,3 +104,75 @@ async fn a_member_can_forward_a_terminal_row_and_replay_only_its_original_decisi
     drop(member);
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_learner_returns_its_locally_applied_receipt_after_forwarding_to_the_voter() {
+    use super::replica_transport::RunningNode;
+    use nexus_raft::zone_op_journal::{BeginOutcome, JournalError};
+    use nexus_raft::ZoneOpJournal;
+
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let first = RunningNode::start(1, node_tls(&ca, &key, 1)).await;
+    let second = RunningNode::start(2, node_tls(&ca, &key, 2)).await;
+    let runtime = tokio::runtime::Handle::current();
+    let zone = "journal-group";
+    let leader = first.registry.create_zone(zone, &runtime).unwrap();
+    leader.campaign().await.unwrap();
+    leader
+        .propose_conf_change(raft::eraftpb::ConfChangeType::AddLearnerNode, 2, Vec::new())
+        .await
+        .unwrap();
+    assert!(first.registry.learn_peer_address(zone, 2, &second.address));
+    let admission = leader.applied_index();
+    let learner = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(node) = second.registry.get_node(zone) {
+                if node.leader_id() == Some(1) && node.applied_index() >= admission {
+                    break node;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the learner must apply its own admission");
+    let journal = ZoneOpJournal::new(learner, runtime);
+    let applied = tokio::task::spawn_blocking(move || {
+        let begin = || {
+            journal
+                .begin(ID, 321, "create", "library")
+                .unwrap_or_else(|error| match error {
+                    JournalError::Store(reason) | JournalError::Conflict(reason) => {
+                        panic!("claim: {reason}")
+                    }
+                })
+        };
+        assert!(matches!(begin(), BeginOutcome::Begin));
+        journal.complete(ID, b"receipt via learner").unwrap();
+        let here = journal.get(ID).unwrap().unwrap();
+        assert_eq!(
+            here.receipt.as_deref(),
+            Some(b"receipt via learner".as_slice())
+        );
+        let BeginOutcome::AlreadyInProgress(original) = begin() else {
+            panic!("repeated claim won twice");
+        };
+        assert_eq!(original.receipt, here.receipt);
+        assert!(journal.reject(ID, "late refusal").is_err());
+        serde_json::to_value(here).unwrap()
+    })
+    .await
+    .unwrap();
+    let bytes = leader
+        .with_state_machine(|sm| sm.get_control_state(contracts::CONTROL_NS_ZONE_OPS, ID))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        applied
+    );
+    drop(leader);
+    drop(first.stop().await);
+    drop(second.stop().await);
+}

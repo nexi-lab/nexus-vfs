@@ -31,8 +31,22 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         }
         let raft = &self.raw_node.raft;
         let tail = raft.raft_log.last_index();
-        if raft.term != term || tail != index {
+        if raft.term != term {
             let _ = tx.send(Ok(Admission::Recheck(tail)));
+            return;
+        }
+        // A new term can inherit undecided rows from a previous leader. Once
+        // its initial prefix is covered, only this admission path can replace
+        // an existing journal row. Unrelated proposals need not drain.
+        let required = match self.zone_decision_prefix {
+            Some((observed_term, required)) if observed_term == term => required,
+            _ => {
+                self.zone_decision_prefix = Some((term, tail));
+                tail
+            }
+        };
+        if index < required {
+            let _ = tx.send(Ok(Admission::Recheck(required)));
             return;
         }
         let command = Command::PutControlState {
@@ -43,6 +57,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         };
         let (reply, committed) = oneshot::channel();
         self.propose_command(&command, reply);
+        self.zone_decision_prefix = Some((term, self.raw_node.raft.raft_log.last_index()));
         let _ = tx.send(Ok(Admission::Submitted(committed)));
     }
 }
