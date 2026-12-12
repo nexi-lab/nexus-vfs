@@ -156,7 +156,6 @@ impl VfsServiceImpl {
                 relative: path.relative.clone(),
                 agent_certificate_der: agent.into(),
                 expected_owner_zone: String::new(),
-                stat_if_owner_zone: String::new(),
                 stat_reply_budget: 0,
             };
             Ok(PublishedReader {
@@ -179,14 +178,14 @@ impl PublishedReader {
     ) -> Result<MountedFileOwner, KernelError> {
         let mut probe = Request::new(self.request.clone());
         if let Some(zone) = approved {
-            probe.get_mut().stat_if_owner_zone = zone.into();
+            probe.get_mut().expected_owner_zone = zone.into();
             probe.get_mut().stat_reply_budget = budget as u64;
             if prost::Message::encoded_len(probe.get_ref()) > budget {
-                probe.get_mut().stat_if_owner_zone.clear();
+                probe.get_mut().expected_owner_zone.clear();
                 probe.get_mut().stat_reply_budget = 0;
             }
         }
-        let requested_attributes = !probe.get_ref().stat_if_owner_zone.is_empty();
+        let requested_attributes = probe.get_ref().stat_reply_budget > 0;
         probe.set_timeout(self.deadline.saturating_duration_since(Instant::now()));
         let owner = timeout_at(self.deadline, self.client.resolve_mounted_file_owner(probe))
             .await

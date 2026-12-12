@@ -161,7 +161,7 @@ impl VfsServiceImpl {
         &self,
         mut req: Request<MountedPathRequest>,
     ) -> Result<MountedFileOwner, Status> {
-        let hint = std::mem::take(&mut req.get_mut().stat_if_owner_zone);
+        let hint = std::mem::take(&mut req.get_mut().expected_owner_zone);
         let budget = self
             .max_message_bytes
             .min(usize::try_from(req.get_ref().stat_reply_budget).unwrap_or(usize::MAX));

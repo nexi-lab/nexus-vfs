@@ -696,7 +696,6 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
     let generation = published_mount::generation(&parent, parent_id, "catalog", "/books").await;
     let request = MountedPathRequest {
         expected_owner_zone: "library".into(),
-        stat_if_owner_zone: String::new(),
         stat_reply_budget: 0,
         visited: Vec::new(),
         parent_zone: "catalog".into(),
@@ -787,7 +786,7 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
                 ("library", 4096),
             ] {
                 let mut lookup = request.clone();
-                lookup.stat_if_owner_zone = hint.into();
+                lookup.expected_owner_zone = hint.into();
                 lookup.stat_reply_budget = budget;
                 let owner = relay
                     .resolve_mounted_file_owner(lookup)
@@ -829,7 +828,7 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
                 published_mount::generation(&parent, parent_id, "catalog", "/books").await;
             assert_ne!(current, generation);
             let mut lookup = request.clone();
-            lookup.stat_if_owner_zone = "library".into();
+            lookup.expected_owner_zone = "library".into();
             lookup.stat_reply_budget = 4096;
             assert!(relay.resolve_mounted_file_owner(lookup).await.is_err());
             assert!(relay.stat_mounted_file(request.clone()).await.is_err());
