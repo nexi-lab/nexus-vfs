@@ -76,6 +76,16 @@ async fn observe(files: &mut common::Vfs, allowed: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_endpoints_enforce_the_published_volumes_grants() {
+    check_grants(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measures same-host direct and published ReBAC file latency"]
+async fn measure_published_file_latency() {
+    check_grants(true).await;
+}
+
+async fn check_grants(measure_latency: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
     let [mut publisher, mut reader] = [51, 52].map(|id| Member::new(tmp.path(), id, &ca, &key));
@@ -167,6 +177,11 @@ async fn both_endpoints_enforce_the_published_volumes_grants() {
     observe(&mut remote_bob, false).await;
     observe(&mut remote, true).await;
 
+    if measure_latency {
+        measure(&mut local, &mut remote).await;
+        return;
+    }
+
     tuple(Method::DELETE, "editions", "reader-alice")
         .send()
         .await
@@ -205,4 +220,39 @@ async fn both_endpoints_enforce_the_published_volumes_grants() {
     let mut remote_bob = reader.connect_agent(&bob, BUDGET).await;
     observe(&mut remote, true).await;
     observe(&mut remote_bob, false).await;
+}
+
+async fn measure(local: &mut common::Vfs, remote: &mut common::Vfs) {
+    use std::time::Instant;
+
+    let mut samples = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
+    // Alternate endpoint order. The caller already exercised and validated both channels.
+    for round in 0..40 {
+        for index in [round % 2, (round + 1) % 2] {
+            let files = if index == 0 {
+                &mut *local
+            } else {
+                &mut *remote
+            };
+            let start = Instant::now();
+            let stat = files.stat(PATH, "").await.unwrap();
+            samples[index][0].push(start.elapsed().as_micros());
+            assert!(stat.found && !stat.is_error && stat.zone_id == "editions");
+            let start = Instant::now();
+            let bytes = files.read_file(PATH, "").await.unwrap();
+            samples[index][1].push(start.elapsed().as_micros());
+            assert_eq!(bytes, BODY);
+        }
+    }
+    for (endpoint, operations) in ["direct", "published"].into_iter().zip(samples) {
+        for (operation, mut times) in ["Stat", "Read"].into_iter().zip(operations) {
+            times.sort_unstable();
+            let n = times.len();
+            eprintln!(
+                "{endpoint} {operation} n={n} p50={}us p95={}us",
+                times[n.div_ceil(2) - 1],
+                times[(n * 95).div_ceil(100) - 1]
+            );
+        }
+    }
 }
