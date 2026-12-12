@@ -174,15 +174,26 @@ async fn first_parent_after_election_qualifies_the_configured_members() {
         .find(|m| m.id == ready.leader)
         .unwrap();
     let mut peers = members.into_iter().filter(|m| m.id != ready.leader);
-    let first_id = request_parent(peers.next().unwrap(), current, ZONE)
-        .await
-        .unwrap();
-    let second_id = request_parent(peers.next().unwrap(), current, ZONE)
-        .await
-        .unwrap();
-    assert_eq!(first_id, second_id);
-    assert_eq!(
-        first_id.as_slice(),
-        group.get_mount_parent().await.unwrap().unwrap().as_bytes()
+    let (one, two) = (peers.next().unwrap(), peers.next().unwrap());
+    let (first, second) = tokio::join!(
+        request_parent(one, current, ZONE),
+        request_parent(two, current, ZONE)
     );
+    assert!(first.is_ok() || second.is_ok(), "{first:?}, {second:?}");
+    let published = group.get_mount_parent().await.unwrap().unwrap();
+    for (caller, outcome) in [(one, first), (two, second)] {
+        let id = match outcome {
+            Ok(id) => id,
+            Err(reason) => {
+                // The driver refuses an overlapping reader selection before submission.
+                assert_eq!(reason.code(), tonic::Code::Unavailable, "{reason}");
+                assert!(
+                    reason.message().contains("pending reader selection"),
+                    "{reason}"
+                );
+                request_parent(caller, current, ZONE).await.unwrap()
+            }
+        };
+        assert_eq!(id, published.as_bytes());
+    }
 }
