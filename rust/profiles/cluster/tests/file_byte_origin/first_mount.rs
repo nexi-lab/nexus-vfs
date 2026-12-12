@@ -197,6 +197,67 @@ async fn a_qualified_mount_rejects_an_independent_namesake_and_replays_after_res
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_learner_can_request_the_first_mount() {
+    use nexus_raft::identity::{load, persist_zone_intent, IdentityZoneRole};
+    const BUDGET: Duration = Duration::from_secs(60);
+    let tmp = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [leader, learner] = [42, 41].map(|id| Member::new(tmp.path(), id, &ca, &key));
+    let binary = common::bin();
+    let _leader = leader.start(binary, "sharedzone", BUDGET).await;
+    std::fs::remove_file(learner.data.join("tls/ca-key.pem")).unwrap();
+    let identity = load(&learner.identity).unwrap();
+    persist_zone_intent(
+        &learner.identity,
+        &identity,
+        "sharedzone",
+        IdentityZoneRole::Learner,
+    )
+    .unwrap();
+    let _learner = learner.discover(binary, &leader, BUDGET).await;
+
+    let mut api = learner.operator(BUDGET).await;
+    api.zone_create("library", "create-library", "")
+        .await
+        .unwrap();
+    let mut data = crate::elected_zone(&learner.data, learner.port(), "library").await;
+    let target = data.get_mount_target().await.unwrap().unwrap().to_string();
+    let mut parent = crate::elected_zone(&leader.data, leader.port(), "sharedzone").await;
+    let membership = parent.get_cluster_info().await.unwrap().config.unwrap();
+    assert!(membership
+        .learners
+        .iter()
+        .any(|member| member.id == learner.id));
+    assert!(parent.get_mount_parent().await.unwrap().is_none());
+
+    let grant = api
+        .zone_mount_target(
+            "sharedzone",
+            "/agents/books",
+            volume(&target),
+            "first-grant",
+            "",
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant.outcome, "MOUNTED");
+    assert_eq!(grant.mount.as_ref().unwrap().i_links_count, 1);
+    assert!(parent.get_mount_parent().await.unwrap().is_some());
+    let replay = api
+        .zone_mount_target(
+            "sharedzone",
+            "/agents/books",
+            volume(&target),
+            "first-grant",
+            "",
+        )
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.mount, grant.mount);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
 async fn old_daemon_cannot_downgrade_a_qualified_mount_to_a_name() {
     const BUDGET: Duration = Duration::from_secs(60);
