@@ -6,6 +6,7 @@
 
 mod journaled_mount;
 mod journaled_transfer;
+mod mount_parent;
 mod mount_transfer;
 mod mount_withdrawal;
 
@@ -911,6 +912,16 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
         Ok(Response::new(result))
     }
 
+    async fn establish_mount_parent(
+        &self,
+        request: Request<super::proto::EstablishMountParentRequest>,
+    ) -> std::result::Result<Response<super::proto::MountParentResult>, Status> {
+        let peer = super::node_authority::control_node_id(request.extensions())?;
+        let result =
+            mount_parent::establish(&self.registry, peer, request.into_inner().zone_id).await?;
+        Ok(Response::new(result))
+    }
+
     async fn advance_journaled_mount(
         &self,
         request: Request<super::proto::JournaledMountRequest>,
@@ -1583,8 +1594,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
                 ));
             }
             let result =
-                journaled_mount::inspect_slot(&self.registry, peer, &submitted.zone_id, slot)
-                    .await?;
+                mount_parent::inspect_slot(&self.registry, peer, &submitted.zone_id, slot).await?;
             return Ok(Response::new(QueryResponse {
                 success: true,
                 result: Some(RaftQueryResponse {
@@ -3575,6 +3585,16 @@ impl ZoneTransportService for WitnessServiceImpl {
         super::node_authority::require_authenticated_control_node(request.extensions())?;
         Err(Status::failed_precondition(
             "mount transfers require a full member",
+        ))
+    }
+
+    async fn establish_mount_parent(
+        &self,
+        request: Request<super::proto::EstablishMountParentRequest>,
+    ) -> std::result::Result<Response<super::proto::MountParentResult>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        Err(Status::failed_precondition(
+            "a witness cannot establish a mount parent",
         ))
     }
 
