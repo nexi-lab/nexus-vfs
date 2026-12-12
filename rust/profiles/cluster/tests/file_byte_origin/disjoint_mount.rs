@@ -588,18 +588,22 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
         .await
         .unwrap()
         .unwrap();
+    let physical_parent = || PhysicalMountParent {
+        zone_id: "catalog".into(),
+        parent_id: parent_id.to_string(),
+    };
+    let volume = || {
+        zone_mount_request::Target::TargetVolume(PhysicalMountTarget {
+            zone_id: "library".into(),
+            target_id: target_id.to_string(),
+        })
+    };
     let mut operator = parent.operator(budget).await;
     operator
         .zone_mount_target(
-            zone_mount_request::Parent::ParentNamespace(PhysicalMountParent {
-                zone_id: "catalog".into(),
-                parent_id: parent_id.to_string(),
-            }),
+            zone_mount_request::Parent::ParentNamespace(physical_parent()),
             "/books",
-            zone_mount_request::Target::TargetVolume(PhysicalMountTarget {
-                zone_id: "library".into(),
-                target_id: target_id.to_string(),
-            }),
+            volume(),
             "shelve-books",
             "",
         )
@@ -770,6 +774,54 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
                 relay.stat_mounted_file(invalid).await.unwrap_err().code(),
                 tonic::Code::Unauthenticated
             );
+
+            // The owner lookup and the observation are separate RPCs. Replace the
+            // grant between them, keeping the spelling, volume, owner and bytes.
+            assert_eq!(
+                relay
+                    .resolve_mounted_file_owner(request.clone())
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .zone,
+                "library"
+            );
+            operator
+                .zone_unmount(
+                    kernel::kernel::vfs_proto::zone_unmount_request::Parent::ParentNamespace(
+                        physical_parent(),
+                    ),
+                    "/books",
+                    "unshelve-books",
+                    "",
+                )
+                .await
+                .unwrap();
+            operator
+                .zone_mount_target(
+                    zone_mount_request::Parent::ParentNamespace(physical_parent()),
+                    "/books",
+                    volume(),
+                    "reshelve-books",
+                    "",
+                )
+                .await
+                .unwrap();
+            let current =
+                published_mount::generation(&parent, parent_id, "catalog", "/books").await;
+            assert_ne!(current, generation);
+            assert!(relay.stat_mounted_file(request.clone()).await.is_err());
+            assert!(relay
+                .read_mounted_file(kernel::kernel::vfs_proto::MountedFileReadRequest {
+                    source: Some(request.clone()),
+                    response_budget: 1024,
+                    ..Default::default()
+                })
+                .await
+                .is_err());
+            assert_eq!(files.read_file(&path, "").await.unwrap(), data);
+            let stat = files.stat(&path, "").await.unwrap();
+            assert!(stat.found && !stat.is_error, "{stat:?}");
         }
     }
 }
