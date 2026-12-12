@@ -1,0 +1,135 @@
+use super::{common, ClientConfig, Member, RaftApiClient, BUDGET, ZONE};
+use kernel::{abc::meta_store::DT_DIR, kernel::vfs_proto::zone_status_response::Presence};
+use lib::transport_primitives::SharedTlsConfig;
+use nexus_raft::transport::{
+    generate_zone_ca,
+    proto::nexus::{core::FileMetadata, raft::raft_query_response},
+};
+use std::time::Duration;
+
+async fn client(member: &Member) -> RaftApiClient {
+    let config = ClientConfig {
+        tls: SharedTlsConfig::new(Some(member.tls.clone())),
+        ..Default::default()
+    };
+    RaftApiClient::connect(&member.endpoint(), config)
+        .await
+        .unwrap()
+        .with_zone_id(ZONE.into())
+}
+
+fn directory(path: &str) -> FileMetadata {
+    FileMetadata {
+        path: path.into(),
+        zone_id: ZONE.into(),
+        entry_type: DT_DIR.into(),
+        ..Default::default()
+    }
+}
+
+async fn read_directory(api: &mut RaftApiClient, path: &str) -> Option<FileMetadata> {
+    let result = api.get_metadata(path, ZONE, true).await.unwrap();
+    assert!(result.success, "{result:?}");
+    let Some(raft_query_response::Result::GetMetadataResult(row)) = result.result.unwrap().result
+    else {
+        panic!("expected a metadata reply");
+    };
+    row.metadata
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_majority() {
+    let root = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let members = [41, 42, 43, 44].map(|id| Member::new(root.path(), id, &ca, &key));
+    let [founder, second, third, learner] = &members;
+    let binary = common::bin();
+    let mut daemons = Vec::new();
+    for member in &members {
+        daemons.push(member.start(binary, "personal", BUDGET).await);
+        if member.id == founder.id {
+            founder
+                .operator(BUDGET)
+                .await
+                .zone_create(ZONE, "create-library", "")
+                .await
+                .unwrap();
+        } else {
+            member.join(&founder.endpoint(), ZONE, true, BUDGET).await;
+            if member.id != learner.id {
+                member.join(&founder.endpoint(), ZONE, false, BUDGET).await;
+            }
+        }
+    }
+    let initial = directory("/before");
+    let mut owner = client(founder).await;
+    assert!(owner.put_metadata(initial.clone()).await.unwrap().success);
+    for member in &members {
+        let mut api = client(member).await;
+        tokio::time::timeout(BUDGET, async {
+            loop {
+                let info = api.get_cluster_info().await.unwrap().config.unwrap();
+                let mut ids: Vec<_> = info.voters.iter().map(|v| v.id).collect();
+                ids.sort_unstable();
+                if ids == [41, 42, 43]
+                    && info.learners.iter().any(|m| m.id == learner.id)
+                    && read_directory(&mut api, "/before").await == Some(initial.clone())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("original configuration and entry applied");
+    }
+    drop((daemons, owner));
+    let _minority = second.start(binary, "personal", BUDGET).await;
+    let _ingress = learner.start(binary, "personal", BUDGET).await;
+    let mut monitor = second.operator(BUDGET).await;
+    assert_eq!(
+        monitor.zone_status(ZONE, "").await.unwrap().presence,
+        Presence::HostedNotResident as i32
+    );
+
+    let api = client(learner).await;
+    let mut attempts = tokio::task::JoinSet::new();
+    for n in 0..12 {
+        let mut api = api.clone();
+        attempts.spawn(async move {
+            api.put_metadata(directory(&format!("/minority-{n}")))
+                .await
+                .unwrap()
+        });
+    }
+    while let Some(attempt) = attempts.join_next().await {
+        let reply = attempt.unwrap();
+        assert!(!reply.success, "minority acknowledged a write: {reply:?}");
+    }
+    assert_eq!(
+        monitor.zone_status(ZONE, "").await.unwrap().presence,
+        Presence::Resident as i32
+    );
+
+    let _majority = third.start(binary, "personal", BUDGET).await;
+    let mut api = api;
+    let accepted = directory("/after");
+    let reply = api.put_metadata(accepted.clone()).await.unwrap();
+    assert!(reply.success && reply.applied_index.is_some(), "{reply:?}");
+    for member in [second, third, learner] {
+        let mut peer = client(member).await;
+        assert_eq!(
+            read_directory(&mut peer, "/after").await,
+            Some(accepted.clone())
+        );
+        assert_eq!(
+            read_directory(&mut peer, "/before").await,
+            Some(initial.clone())
+        );
+        for n in 0..12 {
+            assert!(read_directory(&mut peer, &format!("/minority-{n}"))
+                .await
+                .is_none());
+        }
+    }
+}
