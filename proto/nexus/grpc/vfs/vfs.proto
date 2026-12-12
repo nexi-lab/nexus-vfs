@@ -474,9 +474,8 @@ message MountedPathRequest {
   bytes agent_certificate_der = 9;
   string expected_owner_zone = 10;
   repeated PublishedMountSlot visited = 11;
-  // ResolveMountedFileOwner may return attributes for this preauthorized owner.
-  string stat_if_owner_zone = 12;
-  // Maximum encoded owner reply with attributes. A smaller budget permits an owner-only reply.
+  // ResolveMountedFileOwner may include Stat for expected_owner_zone within this
+  // encoded reply budget. Zero requests only the owner.
   uint64 stat_reply_budget = 13;
 }
 
