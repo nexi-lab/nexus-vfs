@@ -256,6 +256,17 @@ impl Kernel {
         Ok(())
     }
 
+    /// Admit the original spelling and run this member's read hooks before forwarding.
+    pub fn admit_published_read(
+        &self,
+        path: &str,
+        owner_zone: &str,
+        ctx: &OperationContext,
+    ) -> Result<(), KernelError> {
+        self.check_published_read(path, owner_zone, ctx)?;
+        self.dispatch_read_hook(path, ctx)
+    }
+
     /// Variant of [`Self::check_permission`] that passes a
     /// pre-computed `RouteResult` through to the provider.  Callers
     /// that route for I/O anyway should prefer this to avoid a

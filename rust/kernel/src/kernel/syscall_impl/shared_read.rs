@@ -106,46 +106,6 @@ impl From<SysReadResult> for PreparedRead {
 }
 
 impl Kernel {
-    /// Resolve directory links owned by this member before the next physical mount.
-    pub fn published_relay_link(
-        &self,
-        relay: &super::super::PublishedFileRelay,
-        ctx: &OperationContext,
-    ) -> Result<Option<String>, KernelError> {
-        let path = relay.incoming.visible_path();
-        self.dispatch_read_hook(&path, ctx)?;
-        self.published_directory_link(
-            &relay.incoming,
-            &relay.subtree,
-            relay.identity,
-            &path,
-            relay.next.surface.len(),
-        )
-    }
-
-    fn published_directory_link(
-        &self,
-        selection: &RemoteMountPath,
-        subtree: &str,
-        identity: usize,
-        path: &str,
-        end: usize,
-    ) -> Result<Option<String>, KernelError> {
-        let surface = selection.surface.trim_end_matches('/');
-        Self::first_directory_link(path, surface.len(), |ancestor| {
-            if ancestor.len() >= end {
-                return Ok(None);
-            }
-            let relative = &ancestor[surface.len() + 1..];
-            let parent = RemoteMountPath {
-                relative: relative.into(),
-                ..selection.clone()
-            };
-            let route = self.published_file_route(&parent, subtree, identity)?;
-            read_metadata(route.metastore.as_deref(), ancestor)
-        })
-    }
-
     pub fn read_mounted_file(
         self: &Arc<Self>,
         file: super::super::PublishedFileRoute,
@@ -161,8 +121,16 @@ impl Kernel {
             identity,
         } = file;
         self.dispatch_read_hook(&path, ctx)?;
-        let link =
-            self.published_directory_link(&selection, &subtree, identity, &path, path.len())?;
+        let surface = selection.surface.trim_end_matches('/');
+        let link = Self::first_directory_link(&path, surface.len(), |ancestor| {
+            let relative = &ancestor[surface.len() + 1..];
+            let parent = RemoteMountPath {
+                relative: relative.into(),
+                ..selection.clone()
+            };
+            let route = self.published_file_route(&parent, &subtree, identity)?;
+            read_metadata(route.metastore.as_deref(), ancestor)
+        })?;
         if let Some(target) = link {
             return Ok(MountedFileRead::Link(target));
         }

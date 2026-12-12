@@ -9,7 +9,7 @@ use kernel::kernel::{
         MountedFileReadResponse, MountedPathRequest, PublishedMountSlot, StatResponse,
     },
     KernelError, MountedFileRead, OperationContext, PreparedStat, PublishedFileLocation,
-    PublishedFileRelay, PublishedFileRoute,
+    PublishedFileRoute,
 };
 use kernel::vfs_router::{MountBinding, RemoteMountPath};
 use std::time::Duration;
@@ -18,7 +18,14 @@ use tonic::{Request, Status};
 
 enum MemberTarget {
     Local(PublishedFileRoute),
-    Remote(PublishedFileRelay, PublishedReader),
+    Remote(PublishedReader),
+}
+
+#[derive(Clone, Copy)]
+enum Observation {
+    Owner,
+    Stat,
+    Read,
 }
 
 struct MemberObservation {
@@ -68,7 +75,7 @@ impl VfsServiceImpl {
     async fn published_source(
         &self,
         request: Request<MountedPathRequest>,
-        observing: bool,
+        operation: Observation,
     ) -> Result<MemberObservation, Status> {
         let max = Duration::from_secs(10);
         let budget = crate::runtime_gateway::request_timeout(request.metadata())?
@@ -110,31 +117,36 @@ impl VfsServiceImpl {
             .map_err(stat_status)?;
         let target = match location {
             PublishedFileLocation::Local(file) => {
-                if observing && file.owner_zone() != expected {
+                if !matches!(operation, Observation::Owner) && file.owner_zone() != expected {
                     return Err(Status::failed_precondition("published file owner changed"));
                 }
                 MemberTarget::Local(file)
             }
             PublishedFileLocation::Remote(relay) => {
-                if relay.next.visible_path() != visible {
+                if relay.visible_path() != visible {
                     return Err(Status::failed_precondition(
                         "published path spelling changed",
                     ));
                 }
-                if observing {
+                if !matches!(operation, Observation::Owner) {
                     contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, &expected)
                         .map_err(|e| Status::invalid_argument(e.to_string()))?;
-                    self.check_member_read(&visible, &expected, &ctx)
-                        .await
-                        .map_err(stat_status)?;
+                    let kernel = self.kernel.clone();
+                    let (path, zone, caller) = (visible.clone(), expected.clone(), ctx.clone());
+                    run_blocking(move || match operation {
+                        Observation::Read => kernel.admit_published_read(&path, &zone, &caller),
+                        _ => kernel.check_published_read(&path, &zone, &caller),
+                    })
+                    .await?
+                    .map_err(stat_status)?;
                 }
                 visited.push(slot);
                 let mut reader = self
-                    .connect_published_member(&relay.next, &certificate, visited, deadline)
+                    .connect_published_member(&relay, &certificate, visited, deadline)
                     .await
                     .map_err(stat_status)?;
                 reader.request.expected_owner_zone = expected;
-                MemberTarget::Remote(relay, reader)
+                MemberTarget::Remote(reader)
             }
         };
         Ok(MemberObservation {
@@ -149,7 +161,7 @@ impl VfsServiceImpl {
         &self,
         req: Request<MountedPathRequest>,
     ) -> Result<MountedFileOwner, Status> {
-        let observation = self.published_source(req, false).await?;
+        let observation = self.published_source(req, Observation::Owner).await?;
         let zone = match observation.target {
             MemberTarget::Local(file) => {
                 let kernel = self.kernel.clone();
@@ -160,7 +172,7 @@ impl VfsServiceImpl {
                 .await?
                 .map_err(stat_status)?
             }
-            MemberTarget::Remote(_, mut peer) => {
+            MemberTarget::Remote(mut peer) => {
                 let zone = peer.owner().await.map_err(stat_status)?;
                 self.check_member_read(&peer.visible, &zone, &observation.ctx)
                     .await
@@ -189,33 +201,14 @@ impl VfsServiceImpl {
             ctx,
             certificate,
         } = self
-            .published_source(req.map(|r| r.source.unwrap_or_default()), true)
+            .published_source(req.map(|r| r.source.unwrap_or_default()), Observation::Read)
             .await?;
         let result = match target {
             MemberTarget::Local(file) => {
                 self.local_published_read(file, &ctx, &certificate, range, budget)
                     .await
             }
-            MemberTarget::Remote(relay, mut peer) => {
-                let context = ctx.clone();
-                let kernel = self.kernel.clone();
-                let redirect =
-                    run_blocking(move || kernel.published_relay_link(&relay, &context)).await?;
-                match redirect {
-                    Ok(Some(link)) => {
-                        if peer.owner().await.map_err(stat_status)?
-                            != peer.request.expected_owner_zone
-                        {
-                            return Err(Status::failed_precondition(
-                                "published file owner changed",
-                            ));
-                        }
-                        Ok(ReadReply::Link(link))
-                    }
-                    Ok(None) => peer.read(range, budget).await,
-                    Err(err) => Err(err),
-                }
-            }
+            MemberTarget::Remote(peer) => peer.read(range, budget).await,
         };
         source.confirm().await?;
         let result = result.map_err(|error| match error {
@@ -261,10 +254,10 @@ impl VfsServiceImpl {
             source,
             ctx,
             certificate,
-        } = self.published_source(request, true).await?;
+        } = self.published_source(request, Observation::Stat).await?;
         let file = match target {
             MemberTarget::Local(file) => file,
-            MemberTarget::Remote(_, peer) => {
+            MemberTarget::Remote(peer) => {
                 let result = peer.stat().await;
                 source.confirm().await?;
                 return result.map_err(stat_status);
