@@ -67,11 +67,11 @@ pub(super) fn has_local_content_origin(entry: &FileMetadata, local_address: Opti
 pub(super) fn reference_file_metadata(
     route: &crate::vfs_router::RouteResult,
     entry: &FileMetadata,
-    local_address: Option<&str>,
+    local_origin: bool,
 ) -> Option<std::io::Result<crate::abc::object_store::ReferenceMetadata>> {
     if entry.entry_type != DT_REG
         || entry.content_id.as_deref() != Some(route.backend_path.as_str())
-        || !has_local_content_origin(entry, local_address)
+        || !local_origin
     {
         return None;
     }
@@ -3680,8 +3680,7 @@ impl Kernel {
             let has_local_references = route
                 .backend
                 .as_ref()
-                .and_then(|backend| backend.resolve_physical_path(""))
-                .is_some();
+                .is_some_and(|backend| backend.supports_reference_metadata());
             // Directories that exist because something below them does — see
             // [`implied_relative_dirs`] for why a listing derives them instead of
             // reading rows that a write never planted.
@@ -3699,7 +3698,8 @@ impl Kernel {
                     .then(|| self.vfs_router.route(&meta.path, &route.zone_id))
                     .flatten();
                 let entry_type = if let Some(child_route) = child_route {
-                    match reference_file_metadata(&child_route, &meta, local_address.as_deref()) {
+                    let local_origin = has_local_content_origin(&meta, local_address.as_deref());
+                    match reference_file_metadata(&child_route, &meta, local_origin) {
                         Some(Ok(metadata)) => {
                             if metadata.is_dir {
                                 DT_DIR
