@@ -181,6 +181,7 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
         .unwrap();
         fs::rename(prepared.join(zone), working.join(zone)).unwrap();
     }
+    check_deletion_authority(&working, || recover(&working, &target, &["/runtime"], id));
     let interrupted = restored.path().join("interrupted");
     common::copy_stopped_data(&restored_root, &interrupted);
     let interrupted_data = interrupted.join("data");
@@ -267,6 +268,60 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
         .await
         .unwrap();
     assert!(!original.is_error && original.data == b"same target");
+}
+
+fn check_deletion_authority(working: &Path, recover: impl Fn() -> std::process::Output) {
+    let epoch = contracts::CONTROL_ZONE_ID;
+    let control = working.join(epoch);
+    let archive = tempfile::tempdir().unwrap();
+    let original = archive.path().join("original");
+    fs::rename(&control, &original).unwrap();
+    let voters = || [image(working, "root"), image(working, "library")];
+    let before = voters();
+    let refused = |expected: &str| {
+        let output = recover();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && output.stdout.is_empty() && error.contains(expected),
+            "expected {expected:?}; exit {}, stdout {}, stderr {error}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(before, voters());
+    };
+    refused(epoch);
+
+    // Each control image is a disposable copy. Parent and target stay at the same cut.
+    for (zone, bytes, expected) in [
+        (
+            "library",
+            b"{".as_slice(),
+            "deletion record decode for 'library'",
+        ),
+        (
+            "root",
+            br#"{"deletion_epoch":18446744073709551615,"deleted_at_ms":1,"initiated_by_node":1}"#
+                .as_slice(),
+            "zone 'root' has a published deletion",
+        ),
+    ] {
+        common::copy_stopped_data(&original, &control);
+        tokio::task::block_in_place(|| {
+            let manager = recovery_manager(working, &[epoch]);
+            let group = manager.get_zone(epoch).unwrap();
+            assert!(group.wait_for_leader(crate::backup::BUDGET));
+            let records = nexus_raft::control_state_store::ControlStateStore::new(
+                group.consensus_node(),
+                manager.runtime_handle(),
+                contracts::CONTROL_NS_ZONE_REGISTRY,
+            );
+            records.put(&format!("deleted/{zone}"), bytes).unwrap();
+            manager.shutdown();
+        });
+        refused(expected);
+        fs::rename(&control, archive.path().join(zone)).unwrap();
+    }
+    fs::rename(original, control).unwrap();
 }
 
 fn assert_reference_count(working: &Path, expected: i64) {

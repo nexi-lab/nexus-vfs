@@ -59,6 +59,11 @@ fn unique_paths<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Manifest {
+    pub fn replicas(&self) -> impl Iterator<Item = &Replica> {
+        std::iter::once(&self.parent)
+            .chain((self.target.zone != self.parent.zone).then_some(&self.target))
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let input: Self = serde_json::from_reader(BufReader::new(File::open(path)?))
             .with_context(|| format!("read {}", path.display()))?;
