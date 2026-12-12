@@ -6,8 +6,8 @@ use kernel::kernel::vfs_proto::{NativeFileReadRequest, StatResponse};
 use kernel::kernel::{KernelError, OperationContext, PreparedRead, PreparedStat, SysReadResult};
 use tonic::Request;
 
-struct ObservedFile {
-    stat: StatResponse,
+pub(super) struct ObservedFile {
+    pub(super) stat: StatResponse,
     member: Option<NativeMember>,
 }
 
@@ -29,6 +29,9 @@ impl VfsServiceImpl {
         for (path, stat) in paths.iter().zip(prepared) {
             results.push(match stat {
                 PreparedStat::Observed(stat) => stat_response(stat),
+                PreparedStat::Remote(selected) => {
+                    self.remote_mount_stat(selected, cert.as_deref()).await?
+                }
                 PreparedStat::Native { zone, sources } => {
                     self.observe_native_file(path, &zone, sources, ctx, cert.as_deref())
                         .await?
@@ -39,7 +42,7 @@ impl VfsServiceImpl {
         Ok(results)
     }
 
-    async fn observe_native_file(
+    pub(super) async fn observe_native_file(
         &self,
         path: &str,
         zone: &str,

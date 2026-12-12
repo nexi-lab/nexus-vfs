@@ -101,6 +101,8 @@ mod mount_references;
 #[cfg(all(feature = "grpc", has_protos))]
 mod mount_routing;
 #[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use mount_routing::MountSourceRead;
+#[cfg(all(feature = "grpc", has_protos))]
 mod parent_mount;
 #[cfg(all(feature = "grpc", has_protos))]
 mod replica_preparation;

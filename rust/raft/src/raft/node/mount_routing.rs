@@ -4,6 +4,12 @@ use crate::raft::mount_references::{Operation, Receipt};
 use crate::raft::FullStateMachine;
 use crate::transport::{proto::QueuedMountTransfer, RaftClient};
 
+pub(crate) enum MountSourceRead<T> {
+    Local(T),
+    DifferentVolume,
+    Unconfirmed,
+}
+
 impl ZoneConsensus<FullStateMachine> {
     pub(crate) async fn mount_peer(&self, peer: u64) -> Result<RaftClient> {
         self.mount_origin(peer, false).await
@@ -173,30 +179,70 @@ impl ZoneConsensus<FullStateMachine> {
         selected: Option<&crate::raft::mount_parent::SelectedMount>,
         read: impl FnOnce(&FullStateMachine) -> Result<T>,
     ) -> Result<Option<T>> {
-        let replica = if let Some(slot) = selected {
-            if slot.target.zone != target_zone {
-                return Ok(None);
+        Ok(
+            match self
+                .locate_mount_source(parent_zone, target_zone, selected, read)
+                .await?
+            {
+                MountSourceRead::Local(value) => Some(value),
+                MountSourceRead::DifferentVolume | MountSourceRead::Unconfirmed => None,
+            },
+        )
+    }
+
+    pub(crate) async fn locate_mount_source<T>(
+        &self,
+        parent_zone: &str,
+        target_zone: &str,
+        selected: Option<&crate::raft::mount_parent::SelectedMount>,
+        read: impl FnOnce(&FullStateMachine) -> Result<T>,
+    ) -> Result<MountSourceRead<T>> {
+        self.read_selected_source(
+            parent_zone,
+            target_zone,
+            selected.map(|slot| (slot.parent, slot.generation, &slot.target)),
+            read,
+        )
+        .await
+    }
+
+    pub(crate) async fn read_selected_source<T>(
+        &self,
+        parent_zone: &str,
+        target_zone: &str,
+        selected: Option<(
+            crate::raft::mount_parent::Id,
+            u64,
+            &crate::raft::mount_parent::Selection,
+        )>,
+        read: impl FnOnce(&FullStateMachine) -> Result<T>,
+    ) -> Result<MountSourceRead<T>> {
+        let replica = if let Some((_, _, selection)) = selected {
+            if selection.zone != target_zone {
+                return Ok(MountSourceRead::Unconfirmed);
             }
             self.private_mount_origin(parent_zone, target_zone)?
         } else {
             None
         };
         self.confirmed_read(|sm| {
-            if let Some(slot) = selected {
-                if sm.mount_target_for_declaration()? != Some((slot.target.target, true))
-                    || !sm.has_mount_grant(slot.parent, slot.generation, replica)?
-                {
-                    return Ok(None);
+            if let Some((parent, generation, selection)) = selected {
+                match sm.mount_target_for_declaration()? {
+                    Some((id, _)) if id != selection.target => {
+                        return Ok(MountSourceRead::DifferentVolume)
+                    }
+                    Some((_, true)) if sm.has_mount_grant(parent, generation, replica)? => {}
+                    _ => return Ok(MountSourceRead::Unconfirmed),
                 }
-                if let Some(lineage) = slot.target.publication {
+                if let Some(lineage) = selection.publication {
                     if sm.file_publication_lineage()? != Some(lineage) {
-                        return Ok(None);
+                        return Ok(MountSourceRead::Unconfirmed);
                     }
                 }
             } else if sm.mount_reference_target()?.is_some() {
-                return Ok(None);
+                return Ok(MountSourceRead::Unconfirmed);
             }
-            read(sm).map(Some)
+            read(sm).map(MountSourceRead::Local)
         })
         .await
     }

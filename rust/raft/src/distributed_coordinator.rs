@@ -266,22 +266,24 @@ impl RaftDistributedCoordinator {
                         })?;
                         rows = lookup(zone);
                     }
-                    Ok(match rows {
-                        Some(rows) => {
-                            if !matches!(request, ZoneLookup::Resident) {
-                                rows.ensure_image(&handle)?;
-                            }
-                            if let ZoneLookup::Through(source) = request {
-                                let parent = lookup(source.zone).ok_or_else(|| {
-                                    kernel::meta_store::MetaStoreError::Unavailable(
-                                        "mount parent has retired".into(),
-                                    )
-                                })?;
-                                rows.confirm_route(previous, &parent, &source, zone, &handle)?;
-                            }
-                            ZoneImage::Ready(rows.image.clone())
+                    if rows.is_none() && zone_registry.hosts(zone) {
+                        return Ok(ZoneImage::Cold);
+                    }
+                    if !matches!(request, ZoneLookup::Resident) {
+                        if let Some(rows) = rows.as_ref() {
+                            rows.ensure_image(&handle)?;
                         }
-                        None if zone_registry.hosts(zone) => ZoneImage::Cold,
+                    }
+                    if let ZoneLookup::Through(source) = request {
+                        let parent = lookup(source.zone).ok_or_else(|| {
+                            kernel::meta_store::MetaStoreError::Unavailable(
+                                "mount parent has retired".into(),
+                            )
+                        })?;
+                        return parent.through(previous, &source, zone, rows.as_deref(), &handle);
+                    }
+                    Ok(match rows {
+                        Some(rows) => ZoneImage::Ready(rows.image.clone()),
                         None => ZoneImage::Unhosted,
                     })
                 },
