@@ -239,8 +239,7 @@ mod tests {
         driver.advance().await.unwrap();
         assert!(driver.pending_reads_by_ctx.is_empty() && driver.applied_waiters.is_empty());
 
-        let state = handle.state_machine_arc();
-        let writer = state.write().await;
+        let writer = handle.state_machine.write().await;
         assert!(poll(&mut read).is_pending());
         let result = tokio::time::timeout(3 * crate::raft::REPLICA_READ_BUDGET, read)
             .await
