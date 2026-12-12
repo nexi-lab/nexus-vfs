@@ -185,6 +185,14 @@ cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster -
 cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss acknowledged_regular_file
 ```
 
+To qualify independent machines, use a disposable group with three full-storage voters and addresses each pair can reach directly.
+
+1. Query `GetClusterInfo` on each member for both the file zone and `__control__`. Wait for all three to report the same three voter IDs in each group.
+2. Write a file through its ordinary mounted path. Keep the acknowledged content ID and size, and compute a hash of the submitted bytes. Stop the test daemon that accepted the write.
+3. Read the file through each surviving daemon and compare the bytes and version. Overwrite it, retain the new acknowledgement, then stop both surviving daemons. Reopen those two members on their original disks with each other's addresses available for discovery. With the original writer still offline, read the new version on both.
+
+A three-voter group needs two voters to commit a new version. A cloud-only installation can start as a separate single-voter group. Test recovery of an existing group's original data separately from provisioning a fresh file zone.
+
 Use the installed daemon executable and the local Node credentials to inspect a running data zone. Supply the same node home and bind address used by the service. The command follows one leader hint and requires a quorum read.
 
 ```sh
