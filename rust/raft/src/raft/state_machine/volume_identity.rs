@@ -6,6 +6,7 @@ use redb::ReadableTable;
 const NAMESPACE: &str = "zone-volume";
 const ID: &str = "id";
 
+#[cfg(any(feature = "consensus", test))]
 pub(crate) fn found(id: [u8; 16]) -> Command {
     Command::PutControlState {
         namespace: NAMESPACE.into(),
