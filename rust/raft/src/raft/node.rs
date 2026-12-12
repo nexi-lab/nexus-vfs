@@ -55,7 +55,7 @@ use raft::eraftpb::{
 };
 use raft::{Config, RawNode, Storage};
 use slog::{o, Logger};
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock, RwLockReadGuard};
 
 use super::replication_log::ReplicationLog;
 use super::state_machine::StateMachine;
@@ -1401,9 +1401,13 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     where
         F: FnOnce(&S) -> R,
     {
+        let state = self.linearizable_state().await?;
+        Ok(f(&state))
+    }
+
+    async fn linearizable_state(&self) -> Result<RwLockReadGuard<'_, S>> {
         self.applied_read_barrier().await?;
-        let sm = self.state_machine.read().await;
-        Ok(f(&*sm))
+        Ok(self.state_machine.read().await)
     }
 
     async fn applied_read_barrier(&self) -> Result<()> {
@@ -1416,7 +1420,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
 
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn confirmed_read<R>(&self, read: impl FnOnce(&S) -> Result<R>) -> Result<R> {
-        bounded_replica_read(self.read_linearizable(read)).await?
+        let state = bounded_replica_read(self.linearizable_state()).await?;
+        read(&state)
     }
 
     /// The leader's commit index, confirmed through ReadIndex — the first
