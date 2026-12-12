@@ -28,7 +28,9 @@ use crate::zone_deletion_registry::ZoneDeletionRegistry;
 use crate::zone_manager::{
     decode_file_metadata, mount_points_to, ZoneManager, ZonePresence, DT_MOUNT,
 };
-use crate::zone_op_journal::{BeginOutcome, JournalError, JournalRecord, ZoneOpJournal};
+use crate::zone_op_journal::{
+    BeginOutcome, JournalError, JournalRecord, JournalUpdate, ZoneOpJournal,
+};
 
 #[cfg(test)]
 #[path = "zone_runtime/local_root_tests.rs"]
@@ -968,12 +970,12 @@ impl ZoneRuntimeBackend {
         );
         // Restart the grace window: this execution is protected
         // like any other.
-        if let Err(e) = self.journal.refresh(operation_id) {
-            return Err(ZoneRuntimeError::Internal(format!(
-                "journal refresh for takeover: {e}"
-            )));
-        }
-        Ok(None)
+        self.journal
+            .refresh(operation_id)
+            .map_err(|e| ZoneRuntimeError::Internal(format!("journal refresh for takeover: {e}")))?
+            .as_ref()
+            .map(replay_decision)
+            .transpose()
     }
 
     /// Persist a COMPLETED record and hand back the receipt.
@@ -987,10 +989,15 @@ impl ZoneRuntimeBackend {
         receipt
             .encode(&mut bytes)
             .map_err(|e| ZoneRuntimeError::Internal(format!("receipt encode: {e}")))?;
-        self.journal.complete(operation_id, &bytes).map_err(|e| {
-            ZoneRuntimeError::Internal(format!("journal complete for '{zone_id}': {e}"))
-        })?;
-        Ok(receipt)
+        match self
+            .journal
+            .transition(operation_id, JournalUpdate::Complete(&bytes))
+            .map_err(|e| {
+                ZoneRuntimeError::Internal(format!("journal complete for '{zone_id}': {e}"))
+            })? {
+            Some(record) => replay_decision(&record),
+            None => Ok(receipt),
+        }
     }
 
     /// Claim a PENDING operation whose execution on this node stopped without
@@ -1031,13 +1038,14 @@ impl ZoneRuntimeBackend {
             }
             return Err(err);
         }
-        if let Err(journal_err) = self.journal.reject(operation_id, &err.to_string()) {
-            // The refusal could not be recorded. Recovery uses the original intent.
-            tracing::warn!(
-                zone = %zone_id,
-                kind = %kind,
-                "journal reject failed ({journal_err}); the operation remains pending: {err}"
-            );
+        let retained = self
+            .journal
+            .transition(operation_id, JournalUpdate::Reject(&err.to_string()))
+            .map_err(|e| {
+                ZoneRuntimeError::Internal(format!("journal reject for '{zone_id}': {e}"))
+            })?;
+        if let Some(record) = retained {
+            return replay_decision(&record);
         }
         tracing::error!(zone = %zone_id, kind = %kind, "zone runtime mutation refused: {err}");
         Err(err)
@@ -1159,18 +1167,24 @@ fn journal_error(error: JournalError) -> ZoneRuntimeError {
 }
 
 fn terminal_receipt(record: &JournalRecord) -> Result<Option<ZoneReceipt>, ZoneRuntimeError> {
+    if record.status == crate::zone_op_journal::STATUS_PENDING {
+        return Ok(None);
+    }
+    replay_decision(record).map(Some)
+}
+
+fn replay_decision(record: &JournalRecord) -> Result<ZoneReceipt, ZoneRuntimeError> {
     match record.status.as_str() {
         crate::zone_op_journal::STATUS_COMPLETED => {
             let mut receipt = decode_receipt(record)?;
             receipt.replayed = true;
-            Ok(Some(receipt))
+            Ok(receipt)
         }
         crate::zone_op_journal::STATUS_REJECTED => Err(ZoneRuntimeError::Conflict(format!(
             "operation_id '{}' was previously REJECTED: {}",
             record.operation_id,
             record.error.as_deref().unwrap_or("<no reason recorded>")
         ))),
-        crate::zone_op_journal::STATUS_PENDING => Ok(None),
         status => Err(ZoneRuntimeError::Internal(format!(
             "unexpected journal status '{status}' for operation '{}'",
             record.operation_id
@@ -1539,6 +1553,74 @@ mod tests {
                 .unwrap()
                 .replayed
         );
+    }
+
+    #[test]
+    fn late_executors_return_the_retained_zone_receipt() {
+        let (backend, probe, _dir) = make_backend();
+        let (id, zone, kind) = ("op-completed", "library", "create");
+        let hash = request_hash(b"create", &[zone]);
+        assert!(backend
+            .begin_or_replay(id, hash, kind, zone)
+            .unwrap()
+            .is_none());
+        let mut pending = probe.get(id).unwrap().unwrap();
+        pending.updated_at_ms = 0;
+        let mut receipt = base_receipt(id, zone, kind, OUTCOME_CREATED);
+        receipt.completed_at_ms = 1;
+        assert_eq!(
+            backend.complete(id, zone, receipt.clone()).unwrap(),
+            receipt
+        );
+        probe.complete(id, &receipt.encode_to_vec()).unwrap();
+        assert!(probe.reject(id, "late refusal").is_err());
+
+        let mut second = receipt.clone();
+        second.completed_at_ms = 2;
+        assert!(probe.complete(id, &second.encode_to_vec()).is_err());
+        receipt.replayed = true;
+        assert_eq!(backend.complete(id, zone, second).unwrap(), receipt);
+        let refusal = ZoneRuntimeError::Conflict("late refusal".into());
+        assert_eq!(backend.fail(id, refusal, kind, zone).unwrap(), receipt);
+        assert_eq!(
+            backend.resume_operation(id, zone, pending).unwrap(),
+            Some(receipt)
+        );
+    }
+
+    #[test]
+    fn late_executors_return_the_retained_zone_refusal() {
+        let (backend, probe, _dir) = make_backend();
+        let (id, zone, kind) = ("op-rejected", "library", "create");
+        let hash = request_hash(b"create", &[zone]);
+        assert!(backend
+            .begin_or_replay(id, hash, kind, zone)
+            .unwrap()
+            .is_none());
+        let reason = ZoneRuntimeError::Conflict("original refusal".into());
+        let recorded = reason.to_string();
+        backend.fail(id, reason, kind, zone).unwrap_err();
+        probe.reject(id, &recorded).unwrap();
+        assert!(probe.reject(id, "late refusal").is_err());
+
+        let receipt = base_receipt(id, zone, kind, OUTCOME_CREATED);
+        let second = ZoneRuntimeError::Conflict("late refusal".into());
+        for result in [
+            backend.complete(id, zone, receipt),
+            backend.fail(id, second, kind, zone),
+        ] {
+            assert!(
+                matches!(result, Err(ZoneRuntimeError::Conflict(ref reason)) if reason.contains("original refusal"))
+            );
+        }
+    }
+
+    #[test]
+    fn an_unrecorded_refusal_does_not_claim_a_terminal_outcome() {
+        let (backend, _, _dir) = make_backend();
+        let err = ZoneRuntimeError::Conflict("late refusal".into());
+        let result = backend.fail("absent", err, "create", "library");
+        assert!(matches!(result, Err(ZoneRuntimeError::Internal(_))));
     }
 
     #[test]

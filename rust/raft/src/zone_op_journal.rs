@@ -21,12 +21,9 @@
 //!   be repeated. A published deletion decision can complete its original
 //!   receipt. Unbound namespace and replica removals require reconciliation.
 //!   A membership executor re-stamps the pending record on takeover.
-//! * Two writers can therefore overlap only in the crash-recovery corner
-//!   (the original executor alive but stuck past the grace). The
-//!   transition's read-judge-write re-reads before its unconditional
-//!   `put`, so a late writer abandons rather than overwriting a record
-//!   that went terminal mid-write; the residual window is the
-//!   microseconds between that re-read and the `put`.
+//! * A takeover may overlap an earlier executor. Each caller replays an
+//!   observed terminal record. When both observe PENDING, their unconditional
+//!   proposals can still race at apply.
 //!
 //! Storage rides the control zone via `Command::PutControlState` — opaque
 //! bytes the state machine never parses, zero new raft `Command` variants
@@ -72,6 +69,13 @@ impl JournalRecord {
             && self.zone_id == zone
             && self.request_hash == hash
     }
+}
+
+#[derive(Copy, Clone)]
+pub(crate) enum JournalUpdate<'a> {
+    Complete(&'a [u8]),
+    Reject(&'a str),
+    Refresh,
 }
 
 /// What `begin` found for an `operation_id`.
@@ -170,38 +174,41 @@ impl ZoneOpJournal {
         Ok(BeginOutcome::AlreadyInProgress(existing))
     }
 
-    /// Mark COMPLETED with the receipt (read-judge-write: only overwrites a
-    /// record still PENDING — a stale concurrent writer cannot regress a
-    /// finished record).
+    /// Submit a completion or confirm that the same receipt was already recorded.
     pub fn complete(&self, operation_id: &str, receipt: &[u8]) -> Result<(), String> {
-        self.transition(operation_id, "complete", |mut rec| {
-            rec.status = STATUS_COMPLETED.to_string();
-            rec.receipt = Some(receipt.to_vec());
-            rec.error = None;
-            rec.updated_at_ms = now_ms();
-            rec
-        })
+        self.record_terminal(operation_id, JournalUpdate::Complete(receipt))
     }
 
-    /// Mark REJECTED with the refusal reason (same one-way guard).
+    /// Submit a refusal or confirm that the same reason was already recorded.
     pub fn reject(&self, operation_id: &str, error: &str) -> Result<(), String> {
-        self.transition(operation_id, "reject", |mut rec| {
-            rec.status = STATUS_REJECTED.to_string();
-            rec.error = Some(error.to_string());
-            rec.updated_at_ms = now_ms();
-            rec
-        })
+        self.record_terminal(operation_id, JournalUpdate::Reject(error))
     }
 
-    /// Re-stamp a PENDING record's `updated_at_ms` (no other field changes).
-    /// Called by a takeover executor: the grace window restarts from the
-    /// takeover point, so a later retryer cannot immediately take over the
-    /// taker-over. No-op on a record that is terminal or absent.
-    pub(crate) fn refresh(&self, operation_id: &str) -> Result<(), String> {
-        self.transition(operation_id, "refresh", |mut rec| {
-            rec.updated_at_ms = now_ms();
-            rec
-        })
+    fn record_terminal(&self, operation_id: &str, update: JournalUpdate<'_>) -> Result<(), String> {
+        let Some(retained) = self.transition(operation_id, update)? else {
+            return Ok(());
+        };
+        match (retained.status.as_str(), update) {
+            (STATUS_COMPLETED, JournalUpdate::Complete(bytes))
+                if retained.receipt.as_deref() == Some(bytes) =>
+            {
+                Ok(())
+            }
+            (STATUS_REJECTED, JournalUpdate::Reject(reason))
+                if retained.error.as_deref() == Some(reason) =>
+            {
+                Ok(())
+            }
+            _ => Err(format!(
+                "operation '{operation_id}' already has a different recorded outcome ({})",
+                retained.status
+            )),
+        }
+    }
+
+    /// Renew the takeover window or return a terminal record for replay.
+    pub(crate) fn refresh(&self, operation_id: &str) -> Result<Option<JournalRecord>, String> {
+        self.transition(operation_id, JournalUpdate::Refresh)
     }
 
     /// Read local state after this node's own writes are visible.
@@ -228,55 +235,42 @@ impl ZoneOpJournal {
             .transpose()
     }
 
-    /// Shared read-judge-write for the PENDING → terminal transition. A
-    /// record already terminal (or absent) is left untouched. This is NOT
-    /// a cross-writer CAS — the store's `put` is an unconditional upsert,
-    /// so a writer that judged PENDING can still land after a concurrent
-    /// terminal write; the pre-put re-read below narrows that overwrite
-    /// window to the microseconds between the re-read and the `put` (the
-    /// single-executor design plus the takeover grace make a genuine
-    /// two-writer overlap a crash-recovery corner — see the module doc).
-    fn transition(
+    /// Returns the observed terminal record when the update is skipped.
+    /// The two reads do not order concurrent proposals at Raft apply.
+    pub(crate) fn transition(
         &self,
         operation_id: &str,
-        intent: &str,
-        f: impl FnOnce(JournalRecord) -> JournalRecord,
-    ) -> Result<(), String> {
-        let Some(current) = self.get(operation_id)? else {
-            return Err(format!(
-                "journal record '{operation_id}' vanished before transition"
-            ));
+        update: JournalUpdate<'_>,
+    ) -> Result<Option<JournalRecord>, String> {
+        let load = || {
+            self.get(operation_id)?.ok_or_else(|| {
+                format!("journal record '{operation_id}' vanished before transition")
+            })
         };
-        if current.status != STATUS_PENDING {
-            // Lost the race to a terminal state (or replayed an old call) —
-            // the durable record already says something at least as final.
-            tracing::warn!(
-                operation_id,
-                status = %current.status,
-                "journal transition '{intent}' skipped: record already terminal"
-            );
-            return Ok(());
+        let mut next = load()?;
+        if next.status != STATUS_PENDING {
+            return Ok(Some(next));
         }
-        let next = f(current);
-        // Pre-put re-read: write only while the record is STILL pending, so
-        // a writer that judged PENDING earlier cannot overwrite a terminal
-        // state that landed mid-write (nor can a takeover `refresh` revert
-        // one).
-        let Some(reread) = self.get(operation_id)? else {
-            return Err(format!(
-                "journal record '{operation_id}' vanished before transition"
-            ));
-        };
-        if reread.status != STATUS_PENDING {
-            tracing::warn!(
-                operation_id,
-                status = %reread.status,
-                "journal transition '{intent}' abandoned: record went terminal mid-write"
-            );
-            return Ok(());
+        match update {
+            JournalUpdate::Complete(bytes) => {
+                next.status = STATUS_COMPLETED.to_owned();
+                next.receipt = Some(bytes.to_owned());
+                next.error = None;
+            }
+            JournalUpdate::Reject(error) => {
+                next.status = STATUS_REJECTED.to_owned();
+                next.error = Some(error.to_owned());
+            }
+            JournalUpdate::Refresh => {}
         }
+        next.updated_at_ms = now_ms();
         let bytes = serde_json::to_vec(&next).map_err(|e| format!("journal encode: {e}"))?;
-        self.store.put(operation_id, &bytes)
+        let latest = load()?;
+        if latest.status != STATUS_PENDING {
+            return Ok(Some(latest));
+        }
+        self.store.put(operation_id, &bytes)?;
+        Ok(None)
     }
 }
 
