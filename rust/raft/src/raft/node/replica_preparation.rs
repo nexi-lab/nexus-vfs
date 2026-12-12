@@ -95,13 +95,6 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             .await
     }
 
-    pub(crate) fn zone_operation_reader_selected(&self) -> bool {
-        crate::raft::MemberReader::ZoneOperations.included(
-            self.required_member_readers
-                .load(std::sync::atomic::Ordering::Acquire),
-        )
-    }
-
     pub(crate) async fn ensure_zone_operation_reader(&self) -> Result<()> {
         if self.zone_operation_reader_selected() {
             return Ok(());

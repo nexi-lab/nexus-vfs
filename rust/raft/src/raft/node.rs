@@ -1470,10 +1470,13 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         self.enqueue_proposal(command)
     }
 
+    pub(crate) fn zone_operation_reader_selected(&self) -> bool {
+        MemberReader::ZoneOperations.included(self.required_member_readers.load(Ordering::Acquire))
+    }
+
     fn check_zone_journal_command(&self, command: &Command) -> Result<()> {
         if matches!(command, Command::UpdateZoneOperation { .. })
-            && !MemberReader::ZoneOperations
-                .included(self.required_member_readers.load(Ordering::Acquire))
+            && !self.zone_operation_reader_selected()
         {
             return Err(RaftError::ProposalRejected(
                 "zone journal reader is inactive".into(),
