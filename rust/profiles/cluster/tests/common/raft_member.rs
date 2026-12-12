@@ -18,6 +18,21 @@ pub struct Member {
     pub tls: TlsConfig,
 }
 
+// These tests pre-provision the Node certificates instead of running enrollment.
+// Give both isolated members the authentication posture a joiner inherits at enrollment.
+pub fn provision_agent_auth<const N: usize>(members: [&Member; N]) {
+    let secret = uuid::Uuid::new_v4().to_string();
+    for member in members {
+        lib::transport_primitives::write_secret(
+            &nexus_raft::node_storage::host_directory(&member.data)
+                .unwrap()
+                .join("tls/api-key-secret"),
+            secret.as_bytes(),
+        )
+        .unwrap();
+    }
+}
+
 impl Member {
     pub fn new(root: &Path, id: u64, ca: &[u8], ca_key: &[u8]) -> Self {
         Self::with_data(root, root.join(format!("member-{id}")), id, ca, ca_key)
