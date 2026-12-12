@@ -43,7 +43,7 @@ impl Member {
         format!("https://{}", self.address)
     }
 
-    fn port(&self) -> u16 {
+    pub fn port(&self) -> u16 {
         self.address.parse::<std::net::SocketAddr>().unwrap().port()
     }
 
