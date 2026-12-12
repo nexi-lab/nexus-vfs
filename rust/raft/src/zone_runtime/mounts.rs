@@ -411,6 +411,11 @@ impl ZoneRuntimeBackend {
                 let routed = node
                     .advance_mount_at_leader(leader, &binding.zone, binding.parent, id)
                     .await;
+                if let Ok(Some(decision)) = routed {
+                    return Ok(decision);
+                }
+                // An older leader can confirm without returning the applied decision.
+                // A lost reply can also leave a terminal result visible on this member.
                 if let Some(result) = source.journaled_mount_result(id, binding).await? {
                     if result.status != Status::Pending {
                         return Ok(result);

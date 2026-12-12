@@ -1181,7 +1181,8 @@ impl RaftApiClient {
         self.query(query, read_from_leader).await
     }
 
-    /// Generic query method.
+    /// Share the HTTP/2 request path across typed queries.
+    #[inline(never)]
     async fn query(&mut self, query: RaftQuery, read_from_leader: bool) -> Result<QueryResult> {
         let request = tonic::Request::new(QueryRequest {
             query: Some(query),
