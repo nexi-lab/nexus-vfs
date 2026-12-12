@@ -203,6 +203,10 @@ codegen-units = 1
 opt-level = 3
 strip = "symbols"
 
+# The CLI parser runs during command startup.
+[profile.release.package.clap_builder]
+opt-level = "z"
+
 # Cluster binary ships standalone for sudowork; size matters more than
 # raw throughput. opt-level="z" picks the cluster code path that
 # minimizes object size. Per-target budgets and measurements live in
