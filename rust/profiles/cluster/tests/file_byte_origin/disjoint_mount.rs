@@ -111,6 +111,15 @@ async fn an_unrelated_ingress_locates_exact_mount_identities() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_parent_member_reads_a_published_file_without_hosting_its_volume() {
+    read_published_library(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_member_reads_the_original_volume_even_when_it_hosts_a_namesake() {
+    read_published_library(true).await;
+}
+
+async fn read_published_library(local_namesake: bool) {
     let budget = Duration::from_secs(60);
     let tmp = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
@@ -166,10 +175,33 @@ async fn a_parent_member_reads_a_published_file_without_hosting_its_volume() {
         }
     }).await.expect("reader applies the published mount row");
     let mut files = reader.files(budget).await;
+    if local_namesake {
+        local
+            .zone_create("library", "reader-library", "")
+            .await
+            .expect("create a second independent library on the reader");
+        let mut other_volume = crate::elected_zone(&reader.data, reader.port(), "library").await;
+        let mut original = crate::elected_zone(&publisher.data, publisher.port(), "library").await;
+        let other_id = other_volume.get_mount_target().await.unwrap().unwrap();
+        assert_ne!(
+            original.get_mount_target().await.unwrap().unwrap(),
+            other_id
+        );
+        let alias = "/agents/local-books";
+        local
+            .zone_mount("sharedzone", alias, "library", "mount-reader-library", "")
+            .await
+            .expect("mount the reader's own volume under its separate alias");
+        let other_path = format!("{alias}/ledger");
+        let local_body = b"independent library on the reader";
+        files.write_file(&other_path, local_body, "").await.unwrap();
+        assert_eq!(files.read_file(&other_path, "").await.unwrap(), local_body);
+        assert_eq!(source.read_file(path, "").await.unwrap(), body);
+    }
     let stat = files.stat(path, "").await;
     let bytes = files.read_file(path, "").await;
     eprintln!(
-        "Published slot applied on a parent member without library. Stat {stat:?}. Read {bytes:?}."
+        "Published slot applied on a parent member. Local namesake: {local_namesake}. Stat {stat:?}. Read {bytes:?}."
     );
     assert_eq!(stat.unwrap().zone_id, "library");
     assert_eq!(bytes.unwrap(), body);
