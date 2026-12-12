@@ -47,22 +47,6 @@ pub const MAILBOX_STREAM_CAPACITY: usize = 65_536;
 /// (`--cluster-init-mount /agents=<zone>`) must agree on.
 pub const A2A_INBOX_BASE: &str = "/agents";
 
-/// Suffix of an agent's replicated attention-state stream — sibling to the
-/// agent's other entries under the same `{A2A_INBOX_BASE}/{name}` presence.
-pub const AGENT_STATE_SUFFIX: &str = "/state";
-
-/// Address of `agent_name`'s attention-state stream
-/// (`/agents/{agent_name}/state`). The host publishes `AwaitingInput`
-/// enter/exit here; because it routes into the same replicated
-/// `/agents/{name}` presence, any node reads "is this agent waiting?" with a
-/// plain `sys_read` (and, riding the same stream-wakeup primitive as a message
-/// log, is woken the instant it changes). NOT a message log, so it carries no
-/// `from`-stamping.
-#[must_use]
-pub fn agent_state_path(agent_name: &str) -> String {
-    format!("{A2A_INBOX_BASE}/{agent_name}{AGENT_STATE_SUFFIX}")
-}
-
 // ── Conversations ──────────────────────────────────────────────────────
 //
 // A conversation, not a pair of inboxes. `/agents/{name}/transcript` made
