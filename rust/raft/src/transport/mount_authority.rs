@@ -3,9 +3,9 @@ use super::proto::{
     raft_query::Query, raft_query_response::Result as Value, GetMountParent, GetMountTarget,
     MountParentResult, MountTargetResult,
 };
-use super::{ClientConfig, NodeAddress, RaftApiClient, Result, TransportError};
-use crate::raft::ZoneRaftRegistry;
-use std::{num::NonZeroU64, time::Duration};
+use super::{RaftApiClient, Result, TransportError};
+use crate::raft::{FullStateMachine, Membership, ZoneConsensus, ZoneRaftRegistry};
+use std::time::Duration;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -18,7 +18,7 @@ pub enum MountAuthority {
 pub(super) async fn control_members(
     registry: &ZoneRaftRegistry,
     requester: u64,
-) -> std::result::Result<crate::raft::Membership, tonic::Status> {
+) -> std::result::Result<(ZoneConsensus<FullStateMachine>, Membership), tonic::Status> {
     let control = registry
         .try_get_node(contracts::CONTROL_ZONE_ID)
         .map_err(|e| tonic::Status::unavailable(e.to_string()))?
@@ -34,26 +34,19 @@ pub(super) async fn control_members(
             "mount lookup requires a control member",
         ));
     }
-    Ok(members)
+    Ok((control, members))
 }
 
-pub(super) async fn at_member(
-    route: &NodeAddress,
-    tls: lib::transport_primitives::SharedTlsConfig,
+async fn at_member(
+    control: &ZoneConsensus<FullStateMachine>,
+    peer: u64,
     zone: String,
 ) -> Result<RaftApiClient> {
-    let id =
-        NonZeroU64::new(route.id).ok_or_else(|| TransportError::Rpc("missing Node ID".into()))?;
-    let config = ClientConfig {
-        tls,
-        connect_timeout: Duration::from_secs(2),
-        ..Default::default()
-    };
-    Ok(
-        RaftApiClient::connect_node_or_endpoint(&route.endpoint, config, Some(id))
-            .await?
-            .with_zone_id(zone),
-    )
+    tokio::time::timeout(Duration::from_secs(2), control.mount_peer(peer))
+        .await
+        .map_err(|_| TransportError::Connection("mount peer connection timed out".into()))?
+        .map_err(|e| TransportError::Connection(e.to_string()))?
+        .into_mount_api(zone)
 }
 
 impl MountAuthority {
@@ -89,11 +82,8 @@ impl MountAuthority {
         zone: &str,
         expected: Uuid,
     ) -> std::result::Result<(), tonic::Status> {
-        control_members(registry, peer).await?;
-        let route = registry
-            .peer_address(contracts::CONTROL_ZONE_ID, peer)
-            .ok_or_else(|| tonic::Status::unavailable("control member has no route"))?;
-        let mut remote = at_member(&route, registry.shared_tls(), zone.into())
+        let (control, _) = control_members(registry, peer).await?;
+        let mut remote = at_member(&control, peer, zone.into())
             .await
             .map_err(|e| tonic::Status::unavailable(e.to_string()))?;
         // Leader-only queries can never be routed to another machine.
@@ -113,29 +103,28 @@ impl MountAuthority {
         expected: Uuid,
         requester: u64,
         leader_only: bool,
-    ) -> std::result::Result<NodeAddress, tonic::Status> {
-        let members = control_members(registry, requester).await?;
-        let mut routes = members
+    ) -> std::result::Result<(u64, RaftApiClient), tonic::Status> {
+        let (control, members) = control_members(registry, requester).await?;
+        let mut peers = members
             .voters
             .into_iter()
             .chain(members.learners)
-            .filter(|&id| id != registry.node_id())
-            .filter_map(|id| registry.peer_address(contracts::CONTROL_ZONE_ID, id));
+            .filter(|&id| id != registry.node_id());
         let mut probes = JoinSet::new();
         loop {
             while probes.len() < 4 {
-                let Some(route) = routes.next() else { break };
+                let Some(peer) = peers.next() else { break };
                 let zone = zone.to_owned();
-                let tls = registry.shared_tls();
+                let control = control.clone();
                 probes.spawn(async move {
-                    let mut remote = at_member(&route, tls, zone).await.ok()?;
+                    let mut remote = at_member(&control, peer, zone).await.ok()?;
                     // Each probe terminates at its addressed group.
                     (remote
                         .query_mount_identity(self, None, leader_only)
                         .await
                         .ok()?
                         == Some(expected))
-                    .then_some(route)
+                    .then_some((peer, remote))
                 });
             }
             match probes.join_next().await {

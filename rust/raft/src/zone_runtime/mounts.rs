@@ -401,55 +401,12 @@ impl ZoneRuntimeBackend {
                 }
             }
         }
-        let Some(source) = source else {
-            use crate::transport::proto::queued_mount_confirmation::Decision;
-            let result = block_on_via(
-                &self.zm.runtime_handle(),
-                self.zm.registry().advance_remote_namespace(id, binding),
-            );
-            // A concurrent executor may have recorded the decision while the call was in flight.
-            if let Some(record) = self.journal.lookup(id).map_err(unavailable)? {
-                if let Some(receipt) = terminal_receipt(&record)? {
-                    return Ok(receipt);
-                }
-            }
-            let decision = match result.map_err(unavailable)? {
-                Decision::ZoneReceipt(bytes) => {
-                    let receipt = ZoneReceipt::decode(bytes.as_slice()).map_err(unavailable)?;
-                    let expected_outcome = if kind == "mount" {
-                        OUTCOME_MOUNTED
-                    } else {
-                        OUTCOME_UNMOUNTED
-                    };
-                    if receipt.operation_id != id
-                        || receipt.zone_id != zone
-                        || receipt.kind != kind
-                        || receipt.outcome != expected_outcome
-                        || !receipt.mount.as_ref().is_some_and(|m| {
-                            m.mount_path == binding.intent.path()
-                                && m.i_links_count >= 0
-                                && match &binding.intent {
-                                    Intent::Mount { selection, .. } => {
-                                        m.target_zone_id == selection.zone
-                                    }
-                                    _ => contracts::validate_zone_id_for(
-                                        contracts::ZoneIdUse::ExistingRef,
-                                        &m.target_zone_id,
-                                    )
-                                    .is_ok(),
-                                }
-                        })
-                    {
-                        return Err(unavailable("parent returned a different mount decision"));
-                    }
-                    Ok(receipt)
-                }
-                Decision::Rejection(reason) => Err(ZoneRuntimeError::Conflict(reason)),
-            };
-            return self.finish_mount_decision(id, kind, zone, decision, replayed);
-        };
-        let node = source.consensus_node();
+        let registry = self.zm.registry();
         let observed = block_on_via(&self.zm.runtime_handle(), async {
+            let Some(source) = source else {
+                return registry.advance_remote_namespace(id, binding).await;
+            };
+            let node = source.consensus_node();
             if let Some(leader) = node.leader_id().filter(|id| *id != node.id()) {
                 let routed = node
                     .advance_mount_at_leader(leader, &binding.zone, binding.parent, id)
@@ -465,27 +422,18 @@ impl ZoneRuntimeBackend {
                 ));
             }
             source
-                .advance_journaled_mount(id, binding, None, |zone, work| async move {
-                    self.zm
-                        .registry()
-                        .resolve_journaled_transfer(id, &binding.zone, &zone, work)
-                        .await
-                })
+                .drive_journaled_mount(&registry, id, binding, None)
                 .await
-        })
-        .map_err(unavailable)?;
-        let decision = mount_decision(id, kind, zone, binding, observed);
-        self.finish_mount_decision(id, kind, zone, decision, replayed)
-    }
-
-    fn finish_mount_decision(
-        &self,
-        id: &str,
-        kind: &str,
-        zone: &str,
-        decision: Result<ZoneReceipt, ZoneRuntimeError>,
-        replayed: bool,
-    ) -> Result<ZoneReceipt, ZoneRuntimeError> {
+        });
+        // A concurrent executor may have recorded the outcome while this member was routing.
+        if observed.is_err() {
+            if let Some(record) = self.journal.lookup(id).map_err(unavailable)? {
+                if let Some(receipt) = terminal_receipt(&record)? {
+                    return Ok(receipt);
+                }
+            }
+        }
+        let decision = mount_decision(id, kind, zone, binding, observed.map_err(unavailable)?);
         let receipt = match decision {
             Err(err @ ZoneRuntimeError::Conflict(_)) => return self.fail(id, err, kind, zone),
             other => other?,
@@ -496,7 +444,7 @@ impl ZoneRuntimeBackend {
     }
 }
 
-pub(crate) fn mount_decision(
+fn mount_decision(
     id: &str,
     kind: &str,
     zone: &str,
@@ -536,6 +484,19 @@ pub(crate) fn mount_decision(
     let target = selection.ok_or_else(|| {
         ZoneRuntimeError::RecoveryRequired(format!("operation '{id}' has no retained mount target"))
     })?;
+    let consistent = match &binding.intent {
+        Intent::Mount { selection, .. } => status == Status::Mounted && target == *selection,
+        Intent::Unmount { .. } | Intent::UnmountAt { .. } => {
+            status == Status::Unmounted
+                && contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, &target.zone)
+                    .is_ok()
+        }
+    };
+    if !consistent || count < 0 {
+        return Err(unavailable(
+            "original parent returned inconsistent mount facts",
+        ));
+    }
     let mut receipt = base_receipt(id, zone, kind, outcome);
     receipt.mount = Some(MountFacts {
         mount_path: binding.intent.path().into(),

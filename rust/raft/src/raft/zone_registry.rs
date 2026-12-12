@@ -1442,7 +1442,8 @@ impl ZoneRaftRegistry {
             .peers
             .read()
             .unwrap()
-            .member_address(member)
+            .route(member)
+            .cloned()
     }
 
     /// Record a peer's advertise address observed on an authenticated
