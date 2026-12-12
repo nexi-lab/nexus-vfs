@@ -78,7 +78,7 @@ impl VfsServiceImpl {
         operation: Observation,
     ) -> Result<MemberObservation, Status> {
         let max = Duration::from_secs(10);
-        let budget = crate::runtime_gateway::request_timeout(request.metadata())?
+        let budget = crate::grpc_deadline::request_timeout(request.metadata())?
             .unwrap_or(max)
             .min(max);
         let deadline = Instant::now() + budget;
