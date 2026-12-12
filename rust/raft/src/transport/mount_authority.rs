@@ -150,6 +150,38 @@ impl RaftApiClient {
         self.query_mount_identity(authority, expected, false).await
     }
 
+    /// Resolve the selected subtree and publication at the addressed parent quorum.
+    pub async fn published_mount(
+        &mut self,
+        parent: Uuid,
+        path: &str,
+        generation: u64,
+        target: Uuid,
+    ) -> Result<crate::raft::mount_parent::Selection> {
+        let query = Query::GetPublishedMount(super::proto::GetPublishedMount {
+            parent_id: parent.as_bytes().to_vec(),
+            path: path.into(),
+            generation,
+            target_id: target.as_bytes().to_vec(),
+        });
+        let Value::PublishedMount(selection) = self.confirmed_query(query, false).await? else {
+            return Err(TransportError::Rpc(
+                "missing published mount selection".into(),
+            ));
+        };
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, &selection.target_zone)
+            .map_err(|_| TransportError::Rpc("invalid published mount zone".into()))?;
+        contracts::validate_zone_wire_path(&selection.subtree)
+            .map_err(|_| TransportError::Rpc("invalid published mount subtree".into()))?;
+        let publication = super::client::mount_uuid(selection.publication_id, "file publication")?;
+        Ok(crate::raft::mount_parent::Selection {
+            target: target.into_bytes(),
+            zone: selection.target_zone,
+            subtree: selection.subtree,
+            publication: publication.map(Uuid::into_bytes),
+        })
+    }
+
     pub(super) async fn query_mount_identity(
         &mut self,
         authority: MountAuthority,
