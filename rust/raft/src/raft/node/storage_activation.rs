@@ -43,7 +43,7 @@ impl StorageActivationView {
         Ok(())
     }
 
-    pub(super) fn confirm(&self, observed: &Self) -> Result<()> {
+    pub(crate) fn confirm(&self, observed: &Self) -> Result<()> {
         if self.protocol != observed.protocol {
             return Err(RaftError::Config(
                 "member transport changed during reader preparation".into(),
