@@ -53,7 +53,7 @@ impl Replacement {
             &owner.zone,
             path,
             sm.metadata_in_txn(txn, path)?.as_deref(),
-            old.original_image,
+            old.origin.original_image(),
         )?;
         old.release = Release::Replaced;
         put_generation(rows, self.previous, &old)?;
@@ -112,11 +112,12 @@ impl Replacement {
         let visible: u64 = bincode::deserialize(snapshot_row(image, &slot_key(path))?)?;
         let old = decode_generation(snapshot_row(image, &generation_key(self.previous))?)?;
         let next = decode_generation(snapshot_row(image, &generation_key(self.successor))?)?;
-        if old.path != path
+        if old.origin != Origin::Founder
+            || old.path != path
             || next.path != path
             || !old.selection.different_subtree_of(&next.selection)
             || old.grant != Some(Decision::Accepted)
-            || next.original_image.is_some()
+            || next.origin != Origin::Founder
             || next.release != Release::Idle
         {
             return Err(failed(
@@ -140,7 +141,7 @@ impl Replacement {
             &parent.zone,
             path,
             image.metadata.get(path).copied(),
-            published.original_image,
+            published.origin.original_image(),
         )?;
         Ok((parent.id, queued))
     }
@@ -194,7 +195,7 @@ impl FullStateMachine {
                 }
             } else if !enabled
                 && k.starts_with(&generations)
-                && decode_generation(bytes)?.release == Release::Replaced
+                && bytes.starts_with(FOUNDER_GENERATION)
             {
                 return Err(failed("replaced mount generation has no qualified reader"));
             }
@@ -218,22 +219,22 @@ impl Selection {
 }
 
 impl FullStateMachine {
-    pub(super) fn replace_declaration(
+    pub(super) fn reconcile_declaration(
         &self,
         txn: &WriteTransaction,
         mut rows: Rows<'_>,
         index: u64,
         owner: &Parent,
-        request: &DeclaredReplacement,
+        request: &FounderDeclaration,
     ) -> Result<Outcome> {
-        let DeclaredReplacement {
+        let FounderDeclaration {
             path,
             previous,
             selection,
             ..
         } = request;
         let path = path.as_str();
-        let previous = *previous;
+
         if !Self::mount_readers_in(&rows)?.declarations
             || path == "/"
             || contracts::validate_zone_wire_path(path).is_err()
@@ -241,6 +242,29 @@ impl FullStateMachine {
         {
             return Ok(Outcome::new(Status::Invalid));
         }
+        let Some(previous) = *previous else {
+            if let Some(current) = read::<u64>(&rows, &slot_key(path))? {
+                let fact = generation(&rows, current)?;
+                if fact.origin == Origin::Founder
+                    && fact.path == path
+                    && fact.selection == *selection
+                    && fact.release == Release::Idle
+                {
+                    return Ok(fact.outcome(current, Action::Mount));
+                }
+                return Ok(Outcome::new(Status::Occupied));
+            }
+            let intent = Intent::Mount {
+                path: path.to_owned(),
+                selection: selection.clone(),
+            };
+            let out = self.accept_mount(txn, &mut rows, owner, index, Source::Founder, &intent)?;
+            drop(rows);
+            if out.status == Status::Pending {
+                self.require_mount_replacement(txn)?;
+            }
+            return Ok(out);
+        };
         if let Some(active) = Replacement::at(&rows, path)? {
             let same =
                 active.previous == previous && active.successor(&rows)?.selection == *selection;
@@ -257,7 +281,8 @@ impl FullStateMachine {
             return Ok(Outcome::new(Status::Occupied));
         }
         let old = generation(&rows, previous)?;
-        if old.path != path
+        if old.origin != Origin::Founder
+            || old.path != path
             || old.grant != Some(Decision::Accepted)
             || old.release != Release::Idle
             || !selection.different_subtree_of(&old.selection)
@@ -265,31 +290,18 @@ impl FullStateMachine {
             return Ok(Outcome::new(Status::Occupied));
         }
         let image = self.metadata_in_txn(txn, path)?;
-        old.selection
-            .require_image(&owner.zone, path, image.as_deref(), old.original_image)?;
-        // An adopted inode may carry user metadata or unknown protobuf fields.
-        // A declaration owns only an ordinary routing row, including the older
-        // empty encoding of a whole-zone cross-zone mount.
-        if old.original_image.is_some()
-            && image.as_deref() != Some(&old.selection.mount_image(&owner.zone, path))
-            && !(old.selection.subtree == "/"
-                && old.selection.zone != owner.zone
-                && image.as_deref()
-                    == Some(&crate::zone_manager::encode_mount_metadata(
-                        path,
-                        &owner.zone,
-                        &old.selection.zone,
-                        "",
-                    )))
-        {
-            return Ok(Outcome::new(Status::Occupied));
-        }
+        old.selection.require_image(
+            &owner.zone,
+            path,
+            image.as_deref(),
+            old.origin.original_image(),
+        )?;
         let next = Generation {
+            origin: Origin::Founder,
             path: path.to_owned(),
             selection: selection.clone(),
             grant: None,
             release: Release::Idle,
-            original_image: None,
         };
         enqueue(
             &mut rows,

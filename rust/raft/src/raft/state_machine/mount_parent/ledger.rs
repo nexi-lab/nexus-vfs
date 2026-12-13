@@ -55,7 +55,26 @@ impl Release {
 enum Source<'a> {
     Journal(&'a str),
     Declaration,
+    Founder,
     Withdrawal(Disposition),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Origin {
+    #[default]
+    Ordinary,
+    Founder,
+    Original([u8; 32]),
+}
+
+impl Origin {
+    fn original_image(self) -> Option<[u8; 32]> {
+        if let Self::Original(hash) = self {
+            Some(hash)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,7 +84,7 @@ struct Generation {
     grant: Option<Decision>,
     release: Release,
     #[serde(skip)]
-    original_image: Option<[u8; 32]>,
+    origin: Origin,
 }
 
 impl Selection {
@@ -99,7 +118,7 @@ impl Generation {
     fn matches_original(&self, path: &str, selection: &Selection, image: [u8; 32]) -> bool {
         self.path == path
             && &self.selection == selection
-            && self.original_image == Some(image)
+            && self.origin.original_image() == Some(image)
             && self.release == Release::Idle
     }
 
@@ -110,7 +129,7 @@ impl Generation {
             target: self.selection,
             pending: self.release.pending(),
             enabled: readers.withdrawals,
-            original_image: self.original_image,
+            original_image: self.origin.original_image(),
         }
     }
 
@@ -184,7 +203,11 @@ fn decode_generation(bytes: &[u8]) -> Result<Generation> {
             .split_first_chunk::<32>()
             .ok_or_else(|| failed("missing original mount row digest"))?;
         let mut fact: Generation = bincode::deserialize(fields)?;
-        fact.original_image = Some(*hash);
+        fact.origin = Origin::Original(*hash);
+        Ok(fact)
+    } else if let Some(fields) = bytes.strip_prefix(FOUNDER_GENERATION) {
+        let mut fact: Generation = bincode::deserialize(fields)?;
+        fact.origin = Origin::Founder;
         Ok(fact)
     } else {
         Ok(bincode::deserialize(bytes)?)
@@ -192,15 +215,20 @@ fn decode_generation(bytes: &[u8]) -> Result<Generation> {
 }
 
 // A generated record starts with the little-endian length of a validated path.
+const FOUNDER_GENERATION: &[u8; 8] = b"NXMFND01";
 const ORIGINAL_GENERATION: &[u8; 8] = b"NXMROW01";
 
 fn put_generation(rows: &mut Rows<'_>, id: u64, fact: &Generation) -> Result<()> {
     let key = generation_key(id);
-    let Some(hash) = fact.original_image else {
-        return put(rows, &key, fact);
+    let mut bytes = match fact.origin {
+        Origin::Ordinary => return put(rows, &key, fact),
+        Origin::Founder => FOUNDER_GENERATION.to_vec(),
+        Origin::Original(hash) => {
+            let mut bytes = ORIGINAL_GENERATION.to_vec();
+            bytes.extend_from_slice(&hash);
+            bytes
+        }
     };
-    let mut bytes = ORIGINAL_GENERATION.to_vec();
-    bytes.extend_from_slice(&hash);
     bincode::serialize_into(&mut bytes, fact)?;
     rows.insert(key.as_slice(), bytes.as_slice())
         .map_err(failed)?;
@@ -218,7 +246,7 @@ fn reserve_generation(
         parent,
         index,
         &fact.selection,
-        if fact.original_image.is_some() {
+        if fact.origin.original_image().is_some() {
             Effect::Adopt
         } else {
             Effect::Grant {
@@ -421,7 +449,8 @@ impl FullStateMachine {
             });
         }
         let fact = generation(&rows, id)?;
-        if fact.path == path
+        if fact.origin == Origin::Founder
+            && fact.path == path
             && fact.release == Release::Idle
             && fact.grant == Some(Decision::Accepted)
             && selection.different_subtree_of(&fact.selection)
@@ -448,7 +477,7 @@ impl FullStateMachine {
                 zone,
                 path,
                 row.as_ref().map(|value| value.value()),
-                fact.original_image,
+                fact.origin.original_image(),
             )?;
             return Ok(DeclaredSlot::Published(fact.selected(
                 owner.id,
@@ -596,11 +625,11 @@ impl FullStateMachine {
                 };
                 self.accept_mount(txn, &mut rows, &owner, index, Source::Declaration, &intent)
             }
-            Operation::ReplaceDeclaration(request) => {
+            Operation::ReconcileDeclaration(request) => {
                 let Some(owner) = existing.filter(|owner| owner.id == request.parent) else {
                     return Ok(Outcome::new(Status::WrongParent));
                 };
-                self.replace_declaration(txn, rows, index, &owner, request)
+                self.reconcile_declaration(txn, rows, index, &owner, request)
             }
             Operation::EnableDeclarations { parent } => {
                 let Some(owner) = existing.filter(|owner| owner.id == *parent) else {
@@ -787,11 +816,15 @@ impl FullStateMachine {
                     && !super::guard::overlaps_slot(rows, path)? =>
             {
                 let fact = Generation {
+                    origin: if matches!(source, Source::Founder) {
+                        Origin::Founder
+                    } else {
+                        Origin::Ordinary
+                    },
                     path: path.to_owned(),
                     selection: selection.clone(),
                     grant: None,
                     release: Release::Idle,
-                    original_image: None,
                 };
                 reserve_generation(rows, parent.id, index, &fact)?;
                 Ok((index, Action::Mount, fact, None))
@@ -826,7 +859,7 @@ impl FullStateMachine {
                                 &parent.zone,
                                 path,
                                 self.metadata_in_txn(txn, path)?.as_deref(),
-                                fact.original_image,
+                                fact.origin.original_image(),
                             )
                             .is_err()
                         {
@@ -929,12 +962,12 @@ impl FullStateMachine {
                 if links == Some(0) {
                     return Ok(Outcome::new(Status::Invalid));
                 }
-                if fact.original_image.is_some() {
+                if fact.origin.original_image().is_some() {
                     fact.selection.require_image(
                         &owner.zone,
                         &fact.path,
                         self.metadata_in_txn(txn, &fact.path)?.as_deref(),
-                        fact.original_image,
+                        fact.origin.original_image(),
                     )?;
                 } else {
                     if let Some(replacement) = replacement {

@@ -63,10 +63,10 @@ pub struct OriginalMount {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DeclaredReplacement {
+pub struct FounderDeclaration {
     pub(crate) parent: Id,
     pub(crate) path: String,
-    pub(crate) previous: u64,
+    pub(crate) previous: Option<u64>,
     pub(crate) selection: Selection,
 }
 
@@ -108,7 +108,7 @@ pub enum Operation {
         path: String,
         generation: u64,
     },
-    ReplaceDeclaration(DeclaredReplacement),
+    ReconcileDeclaration(FounderDeclaration),
 }
 
 #[cfg(feature = "consensus")]
@@ -118,7 +118,7 @@ impl Operation {
         match self {
             Self::AdoptOriginal(_) => MemberReader::OriginalMountAdoption,
             Self::Unlink { .. } => MemberReader::MountUnlink,
-            Self::ReplaceDeclaration(_) => MemberReader::MountReplacement,
+            Self::ReconcileDeclaration(_) => MemberReader::MountReplacement,
             Self::EnableWithdrawals { .. } | Self::Withdraw { .. } => {
                 MemberReader::MountWithdrawals
             }
@@ -141,7 +141,7 @@ impl Operation {
     ) -> crate::raft::Result<bool> {
         if matches!(
             self,
-            Self::AdoptOriginal(_) | Self::Unlink { .. } | Self::ReplaceDeclaration(_)
+            Self::AdoptOriginal(_) | Self::Unlink { .. } | Self::ReconcileDeclaration(_)
         ) {
             return Ok(!state.parent_reader_active(self.reader())?);
         }
@@ -154,7 +154,7 @@ impl Operation {
             Self::Found(_)
                 | Self::AdoptOriginal(_)
                 | Self::Unlink { .. }
-                | Self::ReplaceDeclaration(_)
+                | Self::ReconcileDeclaration(_)
                 | Self::EnableReceipts { .. }
                 | Self::EnableDeclarations { .. }
                 | Self::EnableWithdrawals { .. }

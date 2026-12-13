@@ -140,7 +140,7 @@ impl FullStateMachine {
         let fact = Generation {
             path: path.clone(),
             selection: selection.clone(),
-            original_image: Some(*image),
+            origin: Origin::Original(*image),
             grant: None,
             release: Release::Idle,
         };
@@ -191,7 +191,7 @@ impl FullStateMachine {
                         .metadata
                         .get(&fact.path)
                         .map(|raw| *blake3::hash(raw).as_bytes())
-                        != fact.original_image
+                        != fact.origin.original_image()
                 {
                     return Err(failed("snapshot changes a reserved original mount row"));
                 }
