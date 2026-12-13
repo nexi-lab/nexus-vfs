@@ -173,7 +173,7 @@ async fn exercise_terminal_volume(replicated: bool) {
         let original = group.get_mount_target().await.unwrap().unwrap();
         assert_ne!(original, other_id);
         drop((shelf_ops, local, shelf_daemon));
-        publish_archive(&shelf, original, root.path(), bytes, &head);
+        publish_archive(&shelf, original, other_id, root.path(), bytes, &head);
         shelf_daemon = shelf.discover(bin, &parent, BUDGET).await;
         assert_eq!(
             ingress.read_file("/agents/other/ledger", "").await.unwrap(),
@@ -209,6 +209,7 @@ async fn exercise_terminal_volume(replicated: bool) {
 fn publish_archive(
     member: &Member,
     target: uuid::Uuid,
+    namesake: uuid::Uuid,
     root: &std::path::Path,
     body: &[u8],
     head: &kernel::kernel::vfs_proto::StatResponse,
@@ -217,6 +218,7 @@ fn publish_archive(
     std::fs::create_dir(&archive).unwrap();
     common::copy_stopped_data(&member.data.join("editions"), &archive.join("editions"));
     let report = json_output(inspect(&archive, "editions", &["--file-records"]));
+    assert_eq!(report["source"]["physical_target"], target.to_string());
     let records = report["files"].as_array().unwrap();
     assert_eq!(records.len(), 1);
     let row = &records[0];
@@ -225,16 +227,24 @@ fn publish_archive(
     assert_eq!(row["version"], head.version);
     let manifest = root.join("original.json");
     std::fs::write(root.join("saved-ledger"), body).unwrap();
-    std::fs::write(
-        &manifest,
-        serde_json::to_vec(&serde_json::json!({
-            "zone": "editions", "physical_target": target,
-            "files": [{"path": "/ledger", "file": "saved-ledger",
-            "metadata_blake3": row["metadata_blake3"], "body_sha256": sha256(body)}]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    let mut evidence = serde_json::json!({
+        "zone": "editions", "physical_target": target,
+        "files": [{"path": "/ledger", "file": "saved-ledger",
+        "metadata_blake3": row["metadata_blake3"], "body_sha256": sha256(body)}]
+    });
+    std::fs::write(&manifest, serde_json::to_vec(&evidence).unwrap()).unwrap();
+    let wrong = root.join("wrong-volume.json");
+    for id in [serde_json::Value::Null, serde_json::json!(namesake)] {
+        evidence["physical_target"] = id;
+        std::fs::write(&wrong, serde_json::to_vec(&evidence).unwrap()).unwrap();
+        let rejected = inspect(
+            &archive,
+            "editions",
+            &["--verify-file-backup", wrong.to_str().unwrap()],
+        );
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("original external file volume"));
+    }
     let receipt = json_output(run(
         member,
         "publish-file-backup",

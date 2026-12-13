@@ -88,7 +88,8 @@ async fn a_parent_learner_can_request_the_first_mount() {
         .published_mount(uuid::Uuid::new_v4(), "/agents/books", 1, target_id)
         .await
         .is_err());
-    assert!(parent.get_mount_parent().await.unwrap().is_none());
+    assert_eq!(parent.get_mount_parent().await.unwrap(), Some(founding));
+    assert_eq!(parent_commit(&leader).await, before);
 
     let outsider = Member::new(tmp.path(), 43, &ca, &key);
     assert_eq!(
