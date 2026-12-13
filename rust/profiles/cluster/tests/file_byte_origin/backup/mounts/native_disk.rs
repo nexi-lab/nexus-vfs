@@ -131,6 +131,11 @@ async fn recovered_namespace_detaches_one_disk_alias_and_acquires_one_new_volume
             files.delete("/shelf", false, "").await.unwrap().0,
             Some(true)
         );
+        let removed = files.stat("/shelf", "").await.unwrap();
+        assert!(
+            !removed.is_error && !removed.found,
+            "deleted mount is visible: {removed:?}"
+        );
         assert_eq!(
             files
                 .read_file("/vault/volumes/a/ledger", "")
@@ -173,7 +178,7 @@ async fn recovered_namespace_detaches_one_disk_alias_and_acquires_one_new_volume
             .await
             .unwrap();
         let mut files = member.files(BUDGET).await;
-        let file = files.stat("/shelf/volumes/a/ledger", "").await.unwrap();
+        let file = files.stat("/shelf", "").await.unwrap();
         assert!(!file.is_error && !file.found, "{file:?}");
         assert_eq!(
             files
