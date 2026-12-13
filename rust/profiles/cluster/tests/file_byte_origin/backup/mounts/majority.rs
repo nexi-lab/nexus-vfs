@@ -158,7 +158,7 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
         common::declare_voter(&member.identity, "catalog");
     }
     let mut peers = Vec::new();
-    for member in [&b, &c] {
+    for (member, leader) in [(&b, &a), (&c, &b)] {
         let peer = member.discover(common::bin(), &a, BUDGET).await;
         let joined = member
             .operator(BUDGET)
@@ -167,7 +167,9 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
             .await
             .unwrap();
         assert_eq!(joined.outcome, "JOINED");
-        member.join(&a.endpoint(), "library", false, BUDGET).await;
+        member
+            .join(&leader.endpoint(), "library", false, BUDGET)
+            .await;
         if member.id == b.id {
             transfer_library_before_join(&a, &b).await;
         }

@@ -21,7 +21,7 @@ async fn exchange(
     assert!(poll(&mut request).is_pending());
     driver.process_messages();
     match poll(&mut request) {
-        Poll::Ready(result) => result,
+        Poll::Ready(result) => result.map(drop),
         Poll::Pending => panic!("driver did not acknowledge protocol admission"),
     }
 }
@@ -197,4 +197,93 @@ async fn versioned_ingress_preserves_fixed_local_and_storage_domain_refusal() {
             .await,
         Err(RaftError::ChannelClosed)
     ));
+}
+
+#[tokio::test]
+async fn replication_replies_preserve_read_context_and_follow_the_current_leader() {
+    use raft::eraftpb::MessageType;
+    let (_handle, mut driver, _directory) = node(MembershipPolicy::Managed);
+    let protocol = RaftMessageProtocol::Legacy;
+    let mut request = heartbeat(7);
+    request.context = b"read-barrier".to_vec().into();
+    assert!(driver
+        .step_with_replies(request.clone(), protocol)
+        .unwrap()
+        .is_empty());
+    let mut emitted = driver
+        .advance()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.get_msg_type() == MessageType::MsgHeartbeatResponse)
+        .unwrap();
+    assert_eq!(emitted.context, request.context);
+    let expected = emitted.clone();
+    assert!(driver.hold_replication_reply(&mut emitted));
+    let mut empty = expected.clone();
+    empty.clear_context();
+    assert!(driver.hold_replication_reply(&mut empty));
+    let mut other = expected.clone();
+    other.to = 3;
+    assert!(!driver.hold_replication_reply(&mut other));
+    let mut vote = expected.clone();
+    vote.set_msg_type(MessageType::MsgRequestVoteResponse);
+    assert!(!driver.hold_replication_reply(&mut vote));
+    assert_eq!(
+        driver.step_with_replies(heartbeat(7), protocol).unwrap(),
+        [expected.clone()]
+    );
+    assert!(driver
+        .step_with_replies(heartbeat(7), protocol)
+        .unwrap()
+        .is_empty());
+    let mut old = expected;
+    assert!(driver.hold_replication_reply(&mut old));
+    let mut successor = heartbeat(8);
+    successor.from = 3;
+    assert!(driver
+        .step_with_replies(successor, protocol)
+        .unwrap()
+        .is_empty());
+    assert!(driver
+        .step_with_replies(heartbeat(7), protocol)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn replication_replies_in_flight_at_peer_removal_cannot_prepare_or_step_the_leader() {
+    use crate::raft::node::test_cluster::Cluster;
+    use raft::eraftpb::MessageType::MsgHeartbeatResponse;
+    let mut cluster = Cluster::new();
+    cluster.elect(0).await;
+    let leader = cluster.handles[0].clone();
+    let term = leader.term();
+    let mut removal =
+        Box::pin(leader.propose_conf_change(ConfChangeType::RemoveNode, 3, Vec::new()));
+    assert!(poll(&mut removal).is_pending());
+    for _ in 0..16 {
+        cluster.round(|_| true).await;
+    }
+    assert_eq!(removal.await.unwrap().voters, [1, 2]);
+    let driver = &mut cluster.drivers[0];
+    let mut reply = Message {
+        from: 3,
+        to: 1,
+        term,
+        ..Default::default()
+    };
+    reply.set_msg_type(MsgHeartbeatResponse);
+    let protocol = RaftMessageProtocol::ReplicaControlV1;
+    driver.accept_replication_reply(reply.clone(), protocol);
+    reply.from = 2;
+    reply.term += 1;
+    driver.accept_replication_reply(reply, protocol);
+    assert_eq!(driver.raw_node.raft.term, term);
+    assert!(driver.is_leader());
+    assert!(!driver
+        .raw_node
+        .store()
+        .replica_control_reader_required()
+        .unwrap());
 }

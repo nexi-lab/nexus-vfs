@@ -116,6 +116,8 @@ mod mount_authority;
 #[cfg(all(feature = "grpc", has_protos))]
 mod remote_mount;
 #[cfg(all(feature = "grpc", has_protos))]
+mod replication_replies;
+#[cfg(all(feature = "grpc", has_protos))]
 mod snapshot_transfer;
 #[cfg(all(feature = "grpc", has_protos))]
 pub use mount_authority::{MountAuthority, PublishedMountSource};
