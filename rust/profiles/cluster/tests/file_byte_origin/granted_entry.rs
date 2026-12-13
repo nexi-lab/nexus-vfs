@@ -151,6 +151,43 @@ async fn mounted_entry_requires_the_original_parent_and_live_target_generation()
     let original = entry.metadata.unwrap();
     assert_eq!(original.size, bytes.len() as i64);
     assert!(!original.content_id.is_empty());
+    let tls = ClientConfig {
+        tls: Some(a.tls.clone()),
+        ..Default::default()
+    };
+    let channel = create_node_channel(&b.endpoint(), &tls, NonZeroU64::new(b.id).unwrap())
+        .await
+        .unwrap();
+    let mut scoped = ZoneApiServiceClient::new(channel);
+    let fetch = nexus_raft::transport::proto::ReadZoneBlobRequest {
+        zone_id: "library".into(),
+        content_id: "/ledger".into(),
+    };
+    let before = scoped
+        .read_zone_blob(fetch.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(before.error.is_empty(), "{before:?}");
+    assert_eq!(before.content, bytes);
+    let replacement = b"next original edition";
+    b.files(budget)
+        .await
+        .write_file("/agents/original/ledger", replacement, "")
+        .await
+        .unwrap();
+    let after = scoped.read_zone_blob(fetch).await.unwrap().into_inner();
+    assert!(after.error.is_empty(), "{after:?}");
+    assert_eq!(after.content, replacement);
+    let Value::MountedEntry(replaced) = observe(&a, &b, "library", read("/ledger")).await.unwrap()
+    else {
+        panic!("expected replaced entry")
+    };
+    let current = replaced.metadata.as_ref().unwrap();
+    assert!(current.gen > original.gen, "{original:?} -> {current:?}");
+    assert_eq!(current.size, replacement.len() as i64);
+    eprintln!("Mounted file advanced from generation {} to {}. The scoped body followed the overwrite. Backend content identifier unchanged: {}.",
+        original.gen, current.gen, original.content_id == current.content_id);
     let Value::MountedEntry(boundary) = observe(&a, &b, "library", read("/ledger/hidden"))
         .await
         .unwrap()
@@ -158,11 +195,16 @@ async fn mounted_entry_requires_the_original_parent_and_live_target_generation()
         panic!("expected regular-file boundary")
     };
     assert_eq!(boundary.relative_path, "/ledger");
-    assert_eq!(boundary.metadata.unwrap(), original);
+    assert_eq!(boundary.metadata, replaced.metadata);
     let Value::MountedEntry(root) = observe(&a, &b, "library", read("/")).await.unwrap() else {
         panic!("expected root")
     };
-    assert!(root.has_children || root.metadata.is_some_and(|row| row.entry_type == 1));
+    assert!(
+        root.has_children
+            || root
+                .metadata
+                .is_some_and(|row| row.entry_type == i32::from(kernel::meta_store::DT_DIR))
+    );
     let Value::MountedEntry(absent) = observe(&a, &b, "library", read("/absent")).await.unwrap()
     else {
         panic!("expected observed absence")
