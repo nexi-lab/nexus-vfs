@@ -172,7 +172,6 @@ async fn learner_joining_after_create_recovers_the_original_bytes_and_refuses_re
     let peer = follower.start(vec![founder.endpoint()]).await;
     join_as_learner(&peer, &follower, &founder, &follower.bind).await;
     eventually("the learner to apply the original", || async {
-        use nexus_raft::raft::StateMachine;
         consensus(&peer)
             .with_state_machine(|state| state.get_metadata("/original").unwrap() == Some(vec![42]))
             .await
