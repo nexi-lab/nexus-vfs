@@ -221,6 +221,7 @@ impl Service<http::Request<Body>> for LegacyTransport {
                     Ok(tonic::Response::new(Self::Response {
                         success: true,
                         error: None,
+                        ..Default::default()
                     }))
                 })
             }

@@ -231,7 +231,7 @@ async fn replication_replies_preserve_read_context_and_follow_the_current_leader
     assert!(!driver.hold_replication_reply(&mut vote));
     assert_eq!(
         driver.step_with_replies(heartbeat(7), protocol).unwrap(),
-        [expected.clone()]
+        std::slice::from_ref(&expected)
     );
     assert!(driver
         .step_with_replies(heartbeat(7), protocol)
