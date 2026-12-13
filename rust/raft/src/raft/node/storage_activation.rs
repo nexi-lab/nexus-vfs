@@ -128,6 +128,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 | MemberReader::MountDeclarations
                 | MemberReader::MountWithdrawals
                 | MemberReader::MountUnlink
+                | MemberReader::MountReplacement
         ) && !cfg!(all(feature = "grpc", has_protos))
         {
             return Err(RaftError::UnsupportedOperation(
@@ -173,6 +174,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             || MemberReader::MountDeclarations.included(readers)
             || MemberReader::MountWithdrawals.included(readers)
             || MemberReader::MountUnlink.included(readers)
+            || MemberReader::MountReplacement.included(readers)
             || MemberReader::PrivateMounts.included(readers)
             || MemberReader::OriginalMountTarget.included(readers)
             || MemberReader::OriginalMountAdoption.included(readers)
@@ -314,6 +316,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             let active = match op.as_ref() {
                 ParentOp::Found(_) | ParentOp::AdoptOriginal(_) => None,
                 ParentOp::Unlink { .. } => Some(MemberReader::MountWithdrawals),
+                ParentOp::ReplaceDeclaration(_) => Some(MemberReader::MountDeclarations),
                 ParentOp::EnableWithdrawals { .. }
                 | ParentOp::EnableDeclarations { .. }
                 | ParentOp::EnableReceipts { .. } => Some(MemberReader::ParentMounts),

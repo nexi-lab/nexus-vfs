@@ -1946,7 +1946,7 @@ impl ZoneManager {
 
         let handle = self.rt().handle().clone();
 
-        match bridge_block_on(&handle, parent.publish_mount(mount_path, &target, target_subtree))? {
+        match bridge_block_on(&handle, parent.publish_mount(mount_path, &target, target_subtree, crate::zone_handle::DeclarationMode::Create))? {
             Some(crate::raft::mount_parent::Status::Mounted) => return Ok(()),
             Some(status) => return Err(RaftError::InvalidState(format!(
                 "mount {parent_zone_id}:{mount_path} could not publish {target_zone_id}:{target_subtree}: {status:?}"
@@ -2709,6 +2709,8 @@ mod tests {
         };
         declare("/a");
         let parent = rt.block_on(root.ensure_mount_parent()).unwrap().id;
+        rt.block_on(root.qualify_mount_parent(parent, None))
+            .unwrap();
         let selected = rt
             .block_on(
                 root.consensus_node()

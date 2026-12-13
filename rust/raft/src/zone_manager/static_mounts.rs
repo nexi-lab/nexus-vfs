@@ -42,7 +42,12 @@ impl ZoneManager {
         };
         match bridge_block_on(
             self.rt().handle(),
-            parent.publish_mount(&key, &target, &decl.subtree),
+            parent.publish_mount(
+                &key,
+                &target,
+                &decl.subtree,
+                crate::zone_handle::DeclarationMode::Reconcile,
+            ),
         )? {
             Some(Status::Mounted) => {}
             Some(_) => return Ok(false),

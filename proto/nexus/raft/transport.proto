@@ -341,6 +341,7 @@ enum StorageReader {
   STORAGE_READER_ORIGINAL_MOUNT_RECONCILIATION = 11;
   STORAGE_READER_FOUNDING_MOUNT_GRANTS = 12;
   STORAGE_READER_MOUNT_UNLINK = 13;
+  STORAGE_READER_MOUNT_REPLACEMENT = 14;
 }
 // Identifies one committed parent queue head. Only a grant or release can be selected.
 message QueuedMountTransfer {

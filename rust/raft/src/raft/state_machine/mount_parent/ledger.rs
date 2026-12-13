@@ -1,4 +1,6 @@
 mod original;
+mod replacement;
+use replacement::Replacement;
 
 use super::super::{
     control_key,
@@ -29,6 +31,7 @@ enum Release {
     Accepted,
     UnlinkPending,
     Unlinked,
+    Replaced,
 }
 
 impl Release {
@@ -305,6 +308,7 @@ impl ReleaseQueue {
                 found.insert(selected.target, selected.zone);
             }
         }
+        Replacement::add_targets(&self.0, &mut found)?;
         Ok(found)
     }
 }
@@ -315,9 +319,8 @@ impl FullStateMachine {
         let rows = txn
             .open_table(TableDefinition::new(self.control_state.name()))
             .map_err(failed)?;
-        Ok(Self::mount_readers_in(&rows)?
-            .withdrawals
-            .then_some(ReleaseQueue(rows)))
+        let readers = Self::mount_readers_in(&rows)?;
+        Ok((readers.withdrawals || readers.replacements).then_some(ReleaseQueue(rows)))
     }
 
     pub(crate) fn mount_generation_at(&self, parent: Id, path: &str) -> Result<Option<u64>> {
@@ -407,7 +410,27 @@ impl FullStateMachine {
         let Some(id) = read(&rows, &slot_key(path))? else {
             return Ok(DeclaredSlot::Owned(owner.id, None));
         };
+        if let Some(switch) = Replacement::at(&rows, path)? {
+            return Ok(if switch.successor(&rows)?.selection == *selection {
+                DeclaredSlot::Replacing {
+                    parent: owner.id,
+                    successor: switch.successor,
+                }
+            } else {
+                DeclaredSlot::Owned(owner.id, Some(Status::Occupied))
+            });
+        }
         let fact = generation(&rows, id)?;
+        if fact.path == path
+            && fact.release == Release::Idle
+            && fact.grant == Some(Decision::Accepted)
+            && selection.different_subtree_of(&fact.selection)
+        {
+            return Ok(DeclaredSlot::DifferentSubtree {
+                parent: owner.id,
+                generation: id,
+            });
+        }
         let status =
             if fact.path == path && fact.selection == *selection && fact.release == Release::Idle {
                 fact.outcome(id, Action::Mount).status
@@ -572,6 +595,12 @@ impl FullStateMachine {
                     selection: selection.clone(),
                 };
                 self.accept_mount(txn, &mut rows, &owner, index, Source::Declaration, &intent)
+            }
+            Operation::ReplaceDeclaration(request) => {
+                let Some(owner) = existing.filter(|owner| owner.id == request.parent) else {
+                    return Ok(Outcome::new(Status::WrongParent));
+                };
+                self.replace_declaration(txn, rows, index, &owner, request)
             }
             Operation::EnableDeclarations { parent } => {
                 let Some(owner) = existing.filter(|owner| owner.id == *parent) else {
@@ -741,6 +770,7 @@ impl FullStateMachine {
         let occupied = read::<u64>(rows, &slot)?;
         let mut removed = None;
         let bound = match (intent, occupied) {
+            _ if Replacement::at(rows, path)?.is_some() => Err(Status::Occupied),
             (Intent::UnmountAt { generation, .. }, actual) if *generation != actual => {
                 Err(Status::Occupied)
             }
@@ -883,7 +913,12 @@ impl FullStateMachine {
         }
         let mut fact = generation(rows, change.generation)?;
         let slot = slot_key(&fact.path);
-        if read::<u64>(rows, &slot)? != Some(change.generation) || fact.selection.target != target {
+        let visible = read::<u64>(rows, &slot)?;
+        let replacement = Replacement::at(rows, &fact.path)?;
+        let expected = replacement.map_or(visible == Some(change.generation), |r| {
+            r.expects(visible, change)
+        });
+        if !expected || fact.selection.target != target {
             return Err(failed(
                 "mount queue head and namespace reservation disagree",
             ));
@@ -902,7 +937,9 @@ impl FullStateMachine {
                         fact.original_image,
                     )?;
                 } else {
-                    if !self.mount_slot_available(txn, &fact.path)? {
+                    if let Some(replacement) = replacement {
+                        replacement.publish(self, txn, rows, owner, &fact.path)?;
+                    } else if !self.mount_slot_available(txn, &fact.path)? {
                         return Ok(Outcome::new(Status::Occupied));
                     }
                     let bytes = fact.selection.mount_image(&owner.zone, &fact.path);
@@ -917,16 +954,27 @@ impl FullStateMachine {
                 d @ (Decision::Closed | Decision::PublicationMismatch | Decision::OriginMismatch),
             ) => {
                 fact.grant = Some(d);
-                rows.remove(slot.as_slice()).map_err(failed)?;
+                if replacement.is_some() {
+                    Replacement::finish(rows, &fact.path)?;
+                } else {
+                    rows.remove(slot.as_slice()).map_err(failed)?;
+                }
                 Action::Mount
             }
             (Effect::Release, Decision::Accepted) => {
-                fact.release = match fact.release {
-                    Release::Pending => Release::Accepted,
-                    Release::UnlinkPending => Release::Unlinked,
-                    _ => return Ok(Outcome::new(Status::UnmatchedReceipt)),
-                };
-                rows.remove(slot.as_slice()).map_err(failed)?;
+                if replacement.is_some() {
+                    if fact.release != Release::Replaced {
+                        return Err(failed("predecessor release does not match its replacement"));
+                    }
+                    Replacement::finish(rows, &fact.path)?;
+                } else {
+                    fact.release = match fact.release {
+                        Release::Pending => Release::Accepted,
+                        Release::UnlinkPending => Release::Unlinked,
+                        _ => return Ok(Outcome::new(Status::UnmatchedReceipt)),
+                    };
+                    rows.remove(slot.as_slice()).map_err(failed)?;
+                }
                 Action::Unmount
             }
             _ => return Ok(Outcome::new(Status::UnmatchedReceipt)),
@@ -939,6 +987,9 @@ impl FullStateMachine {
             .map_err(failed)?;
         let mut out = fact.outcome(change.generation, action);
         out.row = row;
+        if change.effect == Effect::Release {
+            out.status = Status::Unmounted;
+        }
         Ok(out)
     }
 

@@ -2,8 +2,8 @@
 use super::ZoneHandle;
 use crate::raft::{
     mount_parent::{
-        DeclaredSlot, Id, Intent, MountNamespace, Operation, Outcome, Parent, SelectedMount,
-        Selection, Status,
+        DeclaredReplacement, DeclaredSlot, Id, Intent, MountNamespace, Operation, Outcome, Parent,
+        SelectedMount, Selection, Status,
     },
     mount_references::{Decision, Operation as Transfer, Receipt},
     RaftError, Result, StorageActivationView,
@@ -14,6 +14,12 @@ enum TargetGrants {
     Unenrolled,
     Open,
     Closed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeclarationMode {
+    Create,
+    Reconcile,
 }
 
 impl ZoneHandle {
@@ -121,6 +127,7 @@ impl ZoneHandle {
         path: &str,
         target: &ZoneHandle,
         subtree: &str,
+        mode: DeclarationMode,
     ) -> Result<Option<Status>> {
         let Some((id, grants)) = target
             .node
@@ -141,7 +148,8 @@ impl ZoneHandle {
             subtree: subtree.into(),
             publication: None,
         };
-        self.declare_mount(path, target, &selection, grants).await
+        self.declare_mount(path, target, &selection, grants, mode)
+            .await
     }
 
     /// Retain the physical target and file publication named by the source grant.
@@ -165,8 +173,14 @@ impl ZoneHandle {
         let Some(slot) = selected else {
             return Ok(None);
         };
-        self.declare_mount(path, target, &slot.target, TargetGrants::Open)
-            .await
+        self.declare_mount(
+            path,
+            target,
+            &slot.target,
+            TargetGrants::Open,
+            DeclarationMode::Create,
+        )
+        .await
     }
 
     async fn confirm_declared_mount(
@@ -193,6 +207,7 @@ impl ZoneHandle {
         target: &ZoneHandle,
         selection: &Selection,
         grants: TargetGrants,
+        mode: DeclarationMode,
     ) -> Result<Option<Status>> {
         let observe = || {
             self.node
@@ -204,6 +219,38 @@ impl ZoneHandle {
                     .confirm_declared_mount(path, target, &slot)
                     .await
                     .map(Some)
+            }
+            DeclaredSlot::DifferentSubtree { parent, generation }
+                if mode == DeclarationMode::Reconcile =>
+            {
+                let out = self
+                    .node
+                    .commit_parent_mount(Operation::ReplaceDeclaration(DeclaredReplacement {
+                        parent,
+                        path: path.to_owned(),
+                        previous: generation,
+                        selection: selection.clone(),
+                    }))
+                    .await?;
+                if out.status != Status::Pending {
+                    return Ok(Some(out.status));
+                }
+                let successor = out.generation.ok_or_else(|| {
+                    RaftError::InvalidState("accepted mount replacement has no generation".into())
+                })?;
+                return self
+                    .finish_declared_replacement(path, target, selection, parent, successor)
+                    .await
+                    .map(Some);
+            }
+            DeclaredSlot::Replacing { parent, successor } if mode == DeclarationMode::Reconcile => {
+                return self
+                    .finish_declared_replacement(path, target, selection, parent, successor)
+                    .await
+                    .map(Some);
+            }
+            DeclaredSlot::DifferentSubtree { .. } | DeclaredSlot::Replacing { .. } => {
+                return Ok(Some(Status::Occupied))
             }
             DeclaredSlot::Owned(parent, slot) => (parent, slot),
             DeclaredSlot::Unenrolled(_) if grants == TargetGrants::Closed => {
@@ -270,6 +317,48 @@ impl ZoneHandle {
                 Ok(Some(status.unwrap_or(Status::Missing)))
             }
             _ => Ok(Some(Status::WrongParent)),
+        }
+    }
+
+    async fn finish_declared_replacement(
+        &self,
+        path: &str,
+        target: &ZoneHandle,
+        selection: &Selection,
+        parent: Id,
+        successor: u64,
+    ) -> Result<Status> {
+        let mut advanced = true;
+        loop {
+            match self
+                .node
+                .confirmed_read(|sm| sm.declared_slot(self.zone_id(), path, selection))
+                .await?
+            {
+                DeclaredSlot::Published(slot)
+                    if slot.parent == parent && slot.generation == successor =>
+                {
+                    return self.confirm_declared_mount(path, target, &slot).await;
+                }
+                DeclaredSlot::Replacing {
+                    parent: id,
+                    successor: active,
+                } if id == parent && active == successor => {
+                    if !advanced {
+                        return Ok(Status::Pending);
+                    }
+                    let settled = self.settle_next_mount(selection.target, target).await?;
+                    if let Some(out) = &settled {
+                        if out.generation == Some(successor)
+                            && matches!(out.status, Status::TargetRefused(_))
+                        {
+                            return Ok(out.status);
+                        }
+                    }
+                    advanced = settled.is_some_and(|out| out.status.settled_transfer());
+                }
+                _ => return Ok(Status::Occupied),
+            }
         }
     }
 

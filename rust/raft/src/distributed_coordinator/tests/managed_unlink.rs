@@ -248,7 +248,15 @@ fn a_cold_parent_finishes_an_interrupted_kernel_release_without_a_caller() {
         let selected = rt.block_on(async {
             for path in ["/all", "/east"] {
                 assert_eq!(
-                    parent.publish_mount(path, &target, "/").await.unwrap(),
+                    parent
+                        .publish_mount(
+                            path,
+                            &target,
+                            "/",
+                            crate::zone_handle::DeclarationMode::Create
+                        )
+                        .await
+                        .unwrap(),
                     Some(Status::Mounted)
                 );
             }

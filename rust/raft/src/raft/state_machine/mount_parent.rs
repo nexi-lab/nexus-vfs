@@ -63,6 +63,14 @@ pub struct OriginalMount {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeclaredReplacement {
+    pub(crate) parent: Id,
+    pub(crate) path: String,
+    pub(crate) previous: u64,
+    pub(crate) selection: Selection,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Operation {
     Found(Parent),
     Accept {
@@ -100,6 +108,7 @@ pub enum Operation {
         path: String,
         generation: u64,
     },
+    ReplaceDeclaration(DeclaredReplacement),
 }
 
 #[cfg(feature = "consensus")]
@@ -109,6 +118,7 @@ impl Operation {
         match self {
             Self::AdoptOriginal(_) => MemberReader::OriginalMountAdoption,
             Self::Unlink { .. } => MemberReader::MountUnlink,
+            Self::ReplaceDeclaration(_) => MemberReader::MountReplacement,
             Self::EnableWithdrawals { .. } | Self::Withdraw { .. } => {
                 MemberReader::MountWithdrawals
             }
@@ -129,7 +139,10 @@ impl Operation {
         &self,
         state: &impl crate::raft::StateMachine,
     ) -> crate::raft::Result<bool> {
-        if matches!(self, Self::AdoptOriginal(_) | Self::Unlink { .. }) {
+        if matches!(
+            self,
+            Self::AdoptOriginal(_) | Self::Unlink { .. } | Self::ReplaceDeclaration(_)
+        ) {
             return Ok(!state.parent_reader_active(self.reader())?);
         }
         Ok(self.activates_reader())
@@ -141,6 +154,7 @@ impl Operation {
             Self::Found(_)
                 | Self::AdoptOriginal(_)
                 | Self::Unlink { .. }
+                | Self::ReplaceDeclaration(_)
                 | Self::EnableReceipts { .. }
                 | Self::EnableDeclarations { .. }
                 | Self::EnableWithdrawals { .. }
@@ -168,6 +182,8 @@ pub(crate) struct SelectedMount {
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) enum DeclaredSlot {
     Published(SelectedMount),
+    DifferentSubtree { parent: Id, generation: u64 },
+    Replacing { parent: Id, successor: u64 },
     Owned(Id, Option<Status>),
     Unenrolled(guard::MountInventory),
 }
@@ -177,6 +193,7 @@ pub(super) struct ReaderFeatures {
     pub receipts: bool,
     pub declarations: bool,
     pub withdrawals: bool,
+    pub replacements: bool,
 }
 
 #[cfg(all(feature = "grpc", has_protos))]
