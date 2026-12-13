@@ -163,7 +163,7 @@ fn clone_read_result(
             let data = src
                 .data
                 .as_ref()
-                .map(|bytes| read_window(bytes, req).to_vec());
+                .map(|bytes| read_window(bytes, req.offset, req.len).to_vec());
             // Per-consumer metadata when available; fall back to lead's
             // values only when the consumer's metadata is missing (cold
             // PAS-mount path read).
@@ -191,11 +191,11 @@ fn clone_read_result(
     }
 }
 
-fn read_window<'a>(bytes: &'a [u8], req: &crate::kernel::ReadRequest) -> &'a [u8] {
-    let off = usize::try_from(req.offset)
+fn read_window(bytes: &[u8], offset: u64, len: Option<u64>) -> &[u8] {
+    let off = usize::try_from(offset)
         .unwrap_or(usize::MAX)
         .min(bytes.len());
-    let end = match req.len {
+    let end = match len {
         Some(len) => off
             .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
             .min(bytes.len()),
@@ -206,14 +206,15 @@ fn read_window<'a>(bytes: &'a [u8], req: &crate::kernel::ReadRequest) -> &'a [u8
 
 fn slice_read_result(
     r: Result<SysReadResult, KernelError>,
-    req: &crate::kernel::ReadRequest,
+    offset: u64,
+    len: Option<u64>,
 ) -> Result<SysReadResult, KernelError> {
     let mut r = r?;
-    if req.offset == 0 && req.len.is_none() {
+    if offset == 0 && len.is_none() {
         return Ok(r);
     }
     if let Some(bytes) = r.data.as_ref() {
-        r.data = Some(read_window(bytes, req).to_vec());
+        r.data = Some(read_window(bytes, offset, len).to_vec());
     }
     Ok(r)
 }
@@ -234,18 +235,26 @@ impl Kernel {
         }
         if reqs.len() == 1 {
             let req = &reqs[0];
-            let result = self
-                .sys_read_single(&req.path, ctx, 1, req.timeout_ms, req.offset)
-                .and_then(|result| {
-                    if matches!(result.entry_type, DT_PIPE | DT_STREAM) {
-                        Ok(result)
-                    } else {
-                        slice_read_result(Ok(result), req)
-                    }
-                });
-            return vec![result];
+            return vec![self.read_one(&req.path, ctx, req.timeout_ms, req.offset, req.len)];
         }
         self.sys_read_batch_impl(reqs, ctx)
+    }
+
+    /// Apply the regular-file range once, after resolving links. IPC consumes
+    /// the cursor inside the gated read.
+    pub(super) fn read_one(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        timeout_ms: u64,
+        offset: u64,
+        len: Option<u64>,
+    ) -> Result<SysReadResult, KernelError> {
+        let result = self.sys_read_single(path, ctx, 1, timeout_ms, offset)?;
+        if matches!(result.entry_type, DT_PIPE | DT_STREAM) {
+            return Ok(result);
+        }
+        slice_read_result(Ok(result), offset, len)
     }
 
     /// Full single-read with auth + hooks + DT_LINK follow.
@@ -3502,7 +3511,10 @@ impl Kernel {
                                         ctx,
                                         consumer_route,
                                     );
-                                    local.push((i, slice_read_result(r, &reqs[i])));
+                                    local.push((
+                                        i,
+                                        slice_read_result(r, reqs[i].offset, reqs[i].len),
+                                    ));
                                 }
                             }
                         }
@@ -3513,7 +3525,7 @@ impl Kernel {
                                 .expect("resolved set in Phase A")
                                 .route;
                             let r = self.sys_read_content_only(&req.path, ctx, route);
-                            local.push((*idx, slice_read_result(r, req)));
+                            local.push((*idx, slice_read_result(r, req.offset, req.len)));
                         }
                     }
                 }
