@@ -13,6 +13,8 @@
 //!      exactly once.
 
 mod common;
+#[path = "zone_runtime_idempotency/enrollment.rs"]
+mod enrollment;
 #[path = "zone_runtime_idempotency/rollback.rs"]
 mod rollback;
 
