@@ -160,6 +160,20 @@ async fn exercise_recovery(expose_catalog: bool) {
     peer.wait_for_log("ZoneRuntimeService live", BUDGET)
         .await
         .unwrap();
+    if expose_catalog {
+        let observed =
+            json_output(a.inspect_zone(common::bin(), "mount-target", "library", Some(id)));
+        assert_eq!(observed["target_id"], id.to_string());
+        let mut files = a.files(BUDGET).await;
+        // The target enrollment proves this volume. The catalog row still
+        // has no grant for it, even on a node serving both original groups.
+        let reason = "target 'library' cannot confirm the published mount 'catalog:/archive'";
+        let stat = files.stat(path, "").await.unwrap_err();
+        assert_eq!(stat.code(), tonic::Code::Unavailable, "{stat}");
+        assert!(stat.message().contains(reason), "{stat}");
+        let read = files.read_file(path, "").await.unwrap_err();
+        assert!(read.contains(reason), "{read}");
+    }
     drop(founder);
     let wrong = recover(Uuid::now_v7());
     assert!(
