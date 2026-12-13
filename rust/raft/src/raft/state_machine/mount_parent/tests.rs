@@ -673,8 +673,8 @@ fn unenrolled_inventory_keeps_its_read_point_across_namespace_apply() {
     );
 }
 
-#[test]
-fn unlink_owns_the_removed_generation_across_snapshot_and_reuse() {
+#[tokio::test]
+async fn unlink_owns_the_removed_generation_across_snapshot_and_reuse() {
     use crate::raft::{MembershipPolicy, StorageReaders};
     let store = RedbStore::open_temporary().unwrap();
     let mut sm = FullStateMachine::new(&store).unwrap();
@@ -698,6 +698,12 @@ fn unlink_owns_the_removed_generation_across_snapshot_and_reuse() {
     };
     let before = sm.snapshot().unwrap();
     let result = apply(&mut sm, unlink.clone());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        sm.mount_withdrawal_wakeup.notified(),
+    )
+    .await
+    .expect("a committed unlink wakes the release worker even if the caller exits");
     assert_eq!(result.applied_row(), Some((path, None)));
     assert_eq!(apply(&mut sm, unmount.clone()).status, Status::Occupied);
     assert!(sm.get_metadata(path).unwrap().is_none());
