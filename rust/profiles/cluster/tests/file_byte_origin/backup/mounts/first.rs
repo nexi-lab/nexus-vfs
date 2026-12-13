@@ -140,6 +140,42 @@ async fn exercise_original_enrollment(identified: bool) {
         }
     }
 
+    let daemon = founder.start(common::bin(), "discovery", BUDGET).await;
+    let mut operator = founder.operator(BUDGET).await;
+    let other = Uuid::now_v7();
+    for expected in [Some(other), founding].into_iter().flatten() {
+        let error = operator
+            .zone_mount_target(
+                "catalog",
+                "/archive",
+                crate::first_mount::volume(&expected.to_string()),
+                "first-mount",
+                "",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+        let disposition = if founding.is_some() && expected == other {
+            "refused"
+        } else {
+            "recovery-required"
+        };
+        assert_eq!(
+            error.metadata().get("nexus-zone-precondition").unwrap(),
+            disposition,
+            "{error}"
+        );
+    }
+    assert_eq!(
+        operator
+            .get_zone_operation("first-mount", "")
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+    drop((operator, daemon));
+
     let target = image(&founder.data, "library");
     let evidence = home.path().join("target.json");
     fs::write(
@@ -212,13 +248,18 @@ async fn exercise_original_enrollment(identified: bool) {
 
     let daemon = founder.start(common::bin(), "discovery", BUDGET).await;
     let mut operator = founder.operator(BUDGET).await;
+    let selection = if identified {
+        crate::first_mount::volume(&target_id.to_string())
+    } else {
+        kernel::kernel::vfs_proto::zone_mount_request::Target::TargetZoneId("library".into())
+    };
     let mount = operator
-        .zone_mount("catalog", "/archive", "library", "first-mount", "")
+        .zone_mount_target("catalog", "/archive", selection.clone(), "first-mount", "")
         .await
         .unwrap();
     assert_eq!(mount.outcome, "MOUNTED");
     let mut replay = operator
-        .zone_mount("catalog", "/archive", "library", "first-mount", "")
+        .zone_mount_target("catalog", "/archive", selection, "first-mount", "")
         .await
         .unwrap();
     assert!(replay.replayed);
@@ -241,11 +282,17 @@ async fn exercise_original_enrollment(identified: bool) {
     };
     assert_eq!(row.metadata.unwrap().content_id, "rollback");
 
+    fs::remove_file(peer.data.join("tls/ca-key.pem")).unwrap();
     common::declare_voter(&peer.identity, "catalog");
     let _peer = peer.discover(common::bin(), &founder, BUDGET).await;
+    let mut peer_operator = peer.operator(BUDGET).await;
+    let recorded = peer_operator
+        .get_zone_operation("first-mount", "")
+        .await
+        .unwrap();
+    assert_eq!(recorded.receipt.unwrap(), mount);
     assert_eq!(
-        peer.operator(BUDGET)
-            .await
+        peer_operator
             .zone_join("library", true, "join-library", "")
             .await
             .unwrap()

@@ -193,27 +193,27 @@ impl ZoneRuntimeBackend {
             .map_err(unavailable)?;
             return Ok(*expected.as_bytes());
         };
-        let physical = block_on_via(
+        let identity = block_on_via(
             &rt,
             group
                 .consensus_node()
-                .confirmed_read(|sm| sm.mount_reference_target()),
+                .confirmed_read(|sm| sm.volume_identity()),
         )
-        .map_err(unavailable)?
-        .ok_or_else(|| {
-            ZoneRuntimeError::RecoveryRequired(format!(
-                "zone '{target}' requires mount reference enrollment"
-            ))
-        })?;
-        if let Some(expected) = requested.physical {
-            let observed = uuid::Uuid::from_bytes(physical);
+        .map_err(unavailable)?;
+        if let (Some(expected), Some(identity)) = (requested.physical, identity) {
+            let observed = uuid::Uuid::from_bytes(identity.id());
             if observed != expected {
                 return Err(ZoneRuntimeError::Conflict(format!(
-                    "zone '{target}' selects mount target {observed}, expected {expected}"
+                    "zone '{target}' selects physical volume {observed}, expected {expected}"
                 )));
             }
         }
-        Ok(physical)
+        match identity {
+            Some(crate::raft::VolumeIdentity::MountTarget(id)) => Ok(id),
+            _ => Err(ZoneRuntimeError::RecoveryRequired(format!(
+                "zone '{target}' requires mount reference enrollment"
+            ))),
+        }
     }
 
     pub(super) fn namespace_request(

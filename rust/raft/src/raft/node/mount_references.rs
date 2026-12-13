@@ -186,7 +186,7 @@ impl ZoneConsensus<crate::raft::FullStateMachine> {
             .confirmed_read(|sm| {
                 if sm
                     .volume_identity()?
-                    .is_some_and(|physical| physical != target)
+                    .is_some_and(|physical| physical.id() != target)
                 {
                     return Err(RaftError::InvalidState(
                         "original target identity differs from the requested enrollment".into(),
