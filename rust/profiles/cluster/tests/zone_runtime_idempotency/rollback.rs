@@ -285,7 +285,8 @@ async fn original_file_and_operator_receipts_after_a_plaintext_founder_enables_t
     drop((fs, operator, daemon));
 
     // Check the custody of the original records without replaying a mutation.
-    let mut plain_again = Daemon::spawn(&["--bind-addr", &address, "--no-tls"], &plain);
+    let mut plain_again =
+        Daemon::spawn_binary(&released, &["--bind-addr", &address, "--no-tls"], &plain);
     plain_again
         .wait_for_log("ZoneRuntimeService live", BUDGET)
         .await
