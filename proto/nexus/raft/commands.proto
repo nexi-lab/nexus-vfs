@@ -103,6 +103,8 @@ message RaftQuery {
     GetMountTarget get_mount_target = 6;
     GetMountParent get_mount_parent = 7;
     InspectMountSlot inspect_mount_slot = 8;
+    PublishedMountSlot published_mount_slot = 9;
+    ReadMountedEntry read_mounted_entry = 10;
   }
 }
 
@@ -154,6 +156,38 @@ message MountSlotResult {
   optional uint64 generation = 3;
 }
 
+// Observe one published mount on the addressed physical parent. Serving it
+// requires current parent membership and ReadIndex on this replica.
+message PublishedMountSlot {
+  bytes parent_id = 1;
+  string path = 2;
+  uint64 generation = 3;
+}
+
+// The parent supplies the subtree and publication directly from its applied row.
+message PublishedMountTarget {
+  bytes target_id = 1;
+  string zone = 2;
+  string subtree = 3;
+  optional bytes publication = 4;
+}
+
+// Sent over Node mTLS by the serving parent replica. The target verifies the
+// published slot with that peer before serving data from its own quorum.
+message ReadMountedEntry {
+  string parent_zone = 1;
+  PublishedMountSlot slot = 2;
+  string relative_path = 3;
+}
+
+// First explicit boundary on the requested path, or the requested entry.
+// An absent row can still denote an implicit directory.
+message MountedEntryResult {
+  string relative_path = 1;
+  optional nexus.core.FileMetadata metadata = 2;
+  bool has_children = 3;
+}
+
 // ListMetadata queries metadata for files matching a prefix.
 message ListMetadata {
   string prefix = 1;
@@ -190,6 +224,8 @@ message RaftQueryResponse {
     MountTargetResult mount_target = 8;
     MountParentResult mount_parent = 9;
     MountSlotResult mount_slot = 10;
+    PublishedMountTarget published_mount_target = 11;
+    MountedEntryResult mounted_entry = 12;
   }
 }
 

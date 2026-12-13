@@ -236,6 +236,25 @@ impl FullStateMachine {
             .is_some())
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn confirms_published_grant(
+        &self,
+        parent: Id,
+        generation: u64,
+        selection: &super::mount_parent::Selection,
+        replica: Option<std::num::NonZeroU64>,
+    ) -> Result<bool> {
+        if self.grant_target_state()? != Some((selection.target, true))
+            || !self.has_mount_grant(parent, generation, replica)?
+        {
+            return Ok(false);
+        }
+        match selection.publication {
+            Some(lineage) => Ok(self.file_publication_lineage()? == Some(lineage)),
+            None => Ok(true),
+        }
+    }
+
     fn mount_lifecycle(&self) -> Result<Option<Lifecycle>> {
         self.control_state
             .get(&key("lifecycle"))?
