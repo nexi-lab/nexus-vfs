@@ -360,6 +360,59 @@ async fn an_alias_published_during_rollback_remains_readable_after_upgrade() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_receipts_identify_each_flat_namesake_at_either_member() {
+    use super::raft_member::Member;
+    use nexus_raft::transport::generate_zone_ca;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [a, b] = [41, 42].map(|id| Member::new(temp.path(), id, &ca, &key));
+    std::fs::remove_file(b.data.join("tls/ca-key.pem")).unwrap();
+    let founder = a.start(common::bin(), "discovery", BUDGET).await;
+    let first = a
+        .operator(BUDGET)
+        .await
+        .zone_create("library", "first-volume", "")
+        .await
+        .unwrap();
+    let peer = b.discover(common::bin(), &a, BUDGET).await;
+    let mut remote = b.operator(BUDGET).await;
+    assert_eq!(
+        remote
+            .get_zone_operation("first-volume", "")
+            .await
+            .unwrap()
+            .receipt
+            .as_ref(),
+        Some(&first)
+    );
+    let second = remote
+        .zone_create("library", "second-volume", "")
+        .await
+        .unwrap();
+    assert_eq!(
+        a.operator(BUDGET)
+            .await
+            .get_zone_operation("second-volume", "")
+            .await
+            .unwrap()
+            .receipt
+            .as_ref(),
+        Some(&second)
+    );
+    drop((remote, peer, founder));
+
+    let original = stopped_library_id(&a.data);
+    let namesake = stopped_library_id(&b.data);
+    assert_ne!(original, namesake);
+    for (receipt, expected) in [(first, original), (second, namesake)] {
+        assert!(receipt
+            .evidence
+            .contains(&format!("physical volume {expected}")));
+    }
+}
+
 fn stopped_library_id(data: &std::path::Path) -> uuid::Uuid {
     use nexus_raft::raft::{mount_parent::VerifiedMountReplica, RaftStorage, ZonePersistence};
     use ring::digest::{digest, SHA256};
