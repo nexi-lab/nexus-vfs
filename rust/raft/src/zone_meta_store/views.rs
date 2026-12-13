@@ -61,22 +61,24 @@ impl ResidentMountDeclarations {
         Ok(())
     }
 
-    pub(crate) fn confirm_route(
+    pub(crate) fn through(
         &self,
         previous: &mut Option<MountRouteRead>,
-        parent: &Self,
         source: &kernel::vfs_router::MountSource<'_>,
         zone: &str,
+        target: Option<&Self>,
         runtime: &Handle,
-    ) -> Result<(), MetaStoreError> {
-        if !std::ptr::eq(source.image, parent.image.as_ref()) {
+    ) -> Result<kernel::vfs_router::ZoneImage, MetaStoreError> {
+        use crate::raft::MountSourceRead;
+        use kernel::vfs_router::{MountBinding, ZoneImage};
+        if !std::ptr::eq(source.image, self.image.as_ref()) {
             return Err(MetaStoreError::Unavailable(
                 "mount parent was replaced".into(),
             ));
         }
-        let confirmed = lib::rt::block_on_via(runtime, async {
+        let observe = async {
             let select = |view: &crate::raft::NamespaceView| {
-                view.routed_slot(source.zone, source.path, zone, source.subtree)
+                view.routed_slot(source.zone, source.path, Some((zone, source.subtree)))
             };
             let slot = match previous.take() {
                 Some(read) if std::ptr::eq(read.image.as_ptr(), source.image) => {
@@ -88,36 +90,51 @@ impl ResidentMountDeclarations {
                     ))
                 }
                 None => {
-                    parent
-                        .views
+                    self.views
                         .node
                         .confirmed_read(|sm| select(&sm.namespace_view()?))
                         .await?
                 }
             };
-            self.views
-                .node
-                .read_mount_source(source.zone, zone, slot.as_ref(), |sm| sm.namespace_view())
-                .await
-        })
-        .map_err(|error| match error {
+            if let Some(target) = target {
+                match target
+                    .views
+                    .node
+                    .locate_mount_source(source.zone, zone, slot.as_ref(), |sm| sm.namespace_view())
+                    .await?
+                {
+                    MountSourceRead::Local(view) => {
+                        *previous = Some(MountRouteRead {
+                            image: Arc::downgrade(&target.image),
+                            view,
+                        });
+                        return Ok(ZoneImage::Ready(target.image.clone()));
+                    }
+                    MountSourceRead::Unconfirmed => {
+                        return Err(super::RaftError::InvalidState(format!(
+                            "target '{zone}' cannot confirm the published mount '{}:{}'",
+                            source.zone, source.path
+                        )))
+                    }
+                    MountSourceRead::DifferentVolume => {}
+                }
+            }
+            Ok(match slot {
+                Some(slot) => ZoneImage::Remote(MountBinding {
+                    parent_id: slot.parent,
+                    generation: slot.generation,
+                    target_id: slot.target.target,
+                }),
+                None => ZoneImage::Unhosted,
+            })
+        };
+        lib::rt::block_on_via(runtime, observe).map_err(|error| match error {
             super::RaftError::ReadBarrierTimeout => {
                 super::read_barrier_timeout("mount route read barrier timed out")
             }
             super::RaftError::Storage(_) => MetaStoreError::IOError(error.to_string()),
             _ => super::metadata_error(&error, error.to_string(), MetaStoreError::Unavailable),
-        })?;
-        let view = confirmed.ok_or_else(|| {
-            MetaStoreError::Unavailable(format!(
-                "target '{zone}' cannot confirm the published mount '{}:{}'",
-                source.zone, source.path
-            ))
-        })?;
-        *previous = Some(MountRouteRead {
-            image: Arc::downgrade(&self.image),
-            view,
-        });
-        Ok(())
+        })
     }
 }
 

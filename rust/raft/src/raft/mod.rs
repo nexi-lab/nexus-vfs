@@ -59,6 +59,8 @@ mod membership_policy;
 pub mod message_bound;
 #[cfg(feature = "consensus")]
 mod node;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use node::MountSourceRead;
 #[cfg(feature = "consensus")]
 pub(crate) mod proposal;
 #[cfg(all(feature = "grpc", has_protos))]

@@ -46,14 +46,14 @@ use crate::ca_issuer::{AgentBundle, CaIssuerSlot, LocalNodeRenewerSlot, NOT_CA_H
 use crate::foreign_ca_registrar::ForeignCaRegistrarSlot;
 use crate::key_minter::{KeyMinterSlot, MintKeyParams};
 
-fn zone_identity_result(
-    identity: crate::raft::Result<Option<[u8; 16]>>,
-    encode: impl FnOnce(Option<Vec<u8>>) -> ProtoQueryResultVariant,
+fn query_result<T>(
+    value: crate::raft::Result<T>,
+    encode: impl FnOnce(T) -> ProtoQueryResultVariant,
 ) -> RaftQueryResponse {
-    match identity {
-        Ok(id) => RaftQueryResponse {
+    match value {
+        Ok(value) => RaftQueryResponse {
             success: true,
-            result: Some(encode(id.map(Vec::from))),
+            result: Some(encode(value)),
             ..Default::default()
         },
         Err(error) => RaftQueryResponse {
@@ -1609,6 +1609,13 @@ impl ZoneApiService for ZoneApiServiceImpl {
             &request.get_ref().zone_id,
         )?;
         let submitted = request.get_ref();
+        if let Some(ProtoQueryVariant::GetPublishedMount(slot)) =
+            submitted.query.as_ref().and_then(|q| q.query.as_ref())
+        {
+            let peer = super::node_authority::control_node_id(request.extensions())?;
+            slot.authorize(&self.registry, peer, &submitted.zone_id)
+                .await?;
+        }
         if let Some(ProtoQueryVariant::InspectMountSlot(slot)) =
             submitted.query.as_ref().and_then(|q| q.query.as_ref())
         {
@@ -1695,6 +1702,10 @@ impl ZoneApiService for ZoneApiServiceImpl {
                 ));
             }
         }
+        let published = matches!(
+            submitted.query.as_ref().and_then(|q| q.query.as_ref()),
+            Some(ProtoQueryVariant::GetPublishedMount(_))
+        );
         let req = request.into_inner();
         let node = get_zone_node(&self.registry, &req.zone_id)?;
 
@@ -1714,6 +1725,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     ProtoQueryVariant::GetFilePublication(_)
                         | ProtoQueryVariant::GetMountTarget(_)
                         | ProtoQueryVariant::GetMountParent(_)
+                        | ProtoQueryVariant::GetPublishedMount(_)
                 )
             );
         if req.read_from_leader && !node.is_leader() {
@@ -1744,17 +1756,21 @@ impl ZoneApiService for ZoneApiServiceImpl {
 
         let evaluate = |sm: &FullStateMachine| match proto_query.query {
             Some(ProtoQueryVariant::GetFilePublication(_)) => {
-                zone_identity_result(sm.file_publication_lineage(), |lineage| {
+                query_result(sm.file_publication_lineage(), |lineage| {
                     ProtoQueryResultVariant::FilePublication(
-                        super::proto::nexus::raft::FilePublicationResult { lineage },
+                        super::proto::nexus::raft::FilePublicationResult {
+                            lineage: lineage.map(Vec::from),
+                        },
                     )
                 })
             }
-            Some(ProtoQueryVariant::GetMountParent(_)) => zone_identity_result(
+            Some(ProtoQueryVariant::GetMountParent(_)) => query_result(
                 sm.mount_namespace(&req.zone_id).map(|ns| ns.id()),
                 |parent_id| {
                     ProtoQueryResultVariant::MountParent(
-                        super::proto::nexus::raft::MountParentResult { parent_id },
+                        super::proto::nexus::raft::MountParentResult {
+                            parent_id: parent_id.map(Vec::from),
+                        },
                     )
                 },
             ),
@@ -1764,12 +1780,18 @@ impl ZoneApiService for ZoneApiServiceImpl {
                 } else {
                     sm.grant_target()
                 };
-                zone_identity_result(target, |target_id| {
+                query_result(target, |target_id| {
                     ProtoQueryResultVariant::MountTarget(
-                        super::proto::nexus::raft::MountTargetResult { target_id },
+                        super::proto::nexus::raft::MountTargetResult {
+                            target_id: target_id.map(Vec::from),
+                        },
                     )
                 })
             }
+            Some(ProtoQueryVariant::GetPublishedMount(slot)) => query_result(
+                slot.observe(sm, &req.zone_id),
+                ProtoQueryResultVariant::PublishedMount,
+            ),
             Some(ProtoQueryVariant::GetMetadata(gm)) => match sm.get_metadata(&gm.path) {
                 Ok(Some(data)) => {
                     let metadata =
@@ -1898,6 +1920,11 @@ impl ZoneApiService for ZoneApiServiceImpl {
             ));
         }
 
+        if published && !node.is_replication_member(node.id()) {
+            return Err(Status::failed_precondition(
+                "responding node is outside the mount parent",
+            ));
+        }
         if query_result.success && expected.is_some() && query_result.result != expected {
             return Err(Status::failed_precondition(
                 "zone has a different physical mount identity",

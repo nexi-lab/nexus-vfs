@@ -63,6 +63,13 @@ service NexusVFSService {
   // Point lookup on one specified disk. A successful reply confirms the requested
   // installation and revision. found=false requires a reachable source root.
   rpc StatNativeFile(NativeSourceRequest) returns (StatResponse);
+
+  // A parent member relays the original agent to the selected physical volume.
+  // Resolve a terminal policy zone without observing the file. The subsequent
+  // observation must use the same policy zone on its captured storage route.
+  rpc ResolveMountedFileOwner(MountedPathRequest) returns (MountedFileOwner);
+  rpc StatMountedFile(MountedPathRequest) returns (StatResponse);
+  rpc ReadMountedFile(MountedFileReadRequest) returns (MountedFileReadResponse);
   // Read one finite byte interval from the selected live disk in one operation.
   rpc ReadNativeFile(NativeFileReadRequest) returns (NativeFileReadResponse);
 
@@ -453,6 +460,47 @@ message NativeSourceRequest {
   uint64 revision = 4;
   string relative_path = 5;
   bytes agent_certificate_der = 6;
+}
+
+message MountedPathRequest {
+  string parent_zone = 1;
+  string slot = 2;
+  bytes parent_id = 3;
+  uint64 generation = 4;
+  string target_zone = 5;
+  bytes target_id = 6;
+  string surface = 7;
+  string relative = 8;
+  bytes agent_certificate_der = 9;
+  string expected_owner_zone = 10;
+  repeated PublishedMountSlot visited = 11;
+  // ResolveMountedFileOwner may include Stat for expected_owner_zone within this
+  // encoded reply budget. Zero requests only the owner.
+  uint64 stat_reply_budget = 13;
+}
+
+message PublishedMountSlot {
+  bytes parent_id = 1;
+  string slot = 2;
+}
+
+message MountedFileOwner {
+  string zone = 1;
+  optional StatResponse stat = 2;
+}
+
+message MountedFileReadRequest {
+  MountedPathRequest source = 1;
+  uint64 offset = 2;
+  optional uint64 length = 3;
+  uint64 response_budget = 4;
+}
+
+message MountedFileReadResponse {
+  oneof result {
+    ReadResponse file = 1;
+    string link = 2;
+  }
 }
 
 message NativeFileReadRequest {

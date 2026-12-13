@@ -50,7 +50,7 @@ async fn a_parent_learner_can_request_the_first_mount() {
     let (ca, key) = generate_zone_ca("root").unwrap();
     let [leader, learner] = [42, 41].map(|id| Member::new(tmp.path(), id, &ca, &key));
     let binary = common::bin();
-    let _leader = leader.start(binary, "sharedzone", BUDGET).await;
+    let serving = leader.start(binary, "sharedzone", BUDGET).await;
     std::fs::remove_file(learner.data.join("tls/ca-key.pem")).unwrap();
     let identity = load(&learner.identity).unwrap();
     persist_zone_intent(
@@ -81,6 +81,14 @@ async fn a_parent_learner_can_request_the_first_mount() {
         .any(|member| member.id == learner.id));
     let founding = parent.get_mount_parent().await.unwrap().unwrap();
     let before = parent_commit(&leader).await;
+
+    let mut reader = super::published_mount::connect(&leader, &learner, ZONE).await;
+    let target_id = uuid::Uuid::parse_str(&target).unwrap();
+    assert!(reader
+        .published_mount(uuid::Uuid::new_v4(), "/agents/books", 1, target_id)
+        .await
+        .is_err());
+    assert!(parent.get_mount_parent().await.unwrap().is_none());
 
     let outsider = Member::new(tmp.path(), 43, &ca, &key);
     assert_eq!(
@@ -132,6 +140,18 @@ async fn a_parent_learner_can_request_the_first_mount() {
         .unwrap();
     assert!(replay.replayed);
     assert_eq!(replay.mount, grant.mount);
+    let epoch = super::published_mount::generation(&leader, published, ZONE, "/agents/books").await;
+    let observed = reader
+        .published_mount(published, "/agents/books", epoch, target_id)
+        .await
+        .unwrap();
+    assert_eq!(observed.zone, "library");
+    assert_eq!(observed.subtree, "/");
+    drop(serving);
+    assert!(reader
+        .published_mount(published, "/agents/books", epoch, target_id)
+        .await
+        .is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

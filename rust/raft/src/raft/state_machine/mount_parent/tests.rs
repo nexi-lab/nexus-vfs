@@ -206,6 +206,12 @@ fn reservations_recover_in_order_and_show_only_settled_grants() {
         );
         assert!(source.get_metadata("/index").unwrap().is_none());
         let before_withdrawal = source.namespace_view().unwrap();
+        let exported = before_withdrawal
+            .routed_slot("root", "/shelf", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(exported.target.subtree, "/docs");
+        assert_eq!(exported.target.publication, Some([9; 16]));
         let unlink = Intent::Unmount {
             path: "/shelf".into(),
         };
@@ -237,7 +243,7 @@ fn reservations_recover_in_order_and_show_only_settled_grants() {
         );
         // Selecting the next hop uses the same applied view as the incoming grant.
         let read_shelf = |view: &crate::raft::NamespaceView| {
-            view.routed_slot("root", "/shelf", "library", "/docs")
+            view.routed_slot("root", "/shelf", Some(("library", "/docs")))
         };
         assert_eq!(
             read_shelf(&before_withdrawal).unwrap().unwrap().generation,
@@ -624,7 +630,7 @@ fn a_reopened_parent_requires_the_selected_row_before_reporting_a_mount_ready() 
     assert!(sm
         .namespace_view()
         .unwrap()
-        .routed_slot("root", &path, "library", "/docs")
+        .routed_slot("root", &path, Some(("library", "/docs")))
         .is_err());
     assert!(sm.declared_slot("root", &path, &selection).is_err());
     assert_eq!(sm.get_metadata(&path).unwrap().unwrap(), attributed);

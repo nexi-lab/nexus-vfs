@@ -10,22 +10,20 @@ use std::num::NonZeroU64;
 use tonic::{Request, Status};
 
 impl VfsServiceImpl {
-    pub(crate) async fn observe_agent_source<T, F>(
-        &self,
-        req: Request<NativeSourceRequest>,
-        observe: F,
-    ) -> Result<T, Status>
-    where
-        F: FnOnce(&Kernel, NativeSourcePath<'_>, &OperationContext) -> Result<T, KernelError>
-            + Send
-            + 'static,
-        T: Send + 'static,
-    {
-        wait_for_data_plane(&self.ready).await?;
-        let peers = self
-            .peer_mounts
-            .get()
-            .ok_or_else(|| Status::unavailable("native peer transport is unavailable"))?;
+    pub(super) fn mount_relay_id<T>(&self, req: &Request<T>) -> Result<u64, Status> {
+        if self.runtime_scope.is_some()
+            || req
+                .extensions()
+                .get::<crate::grpc::AuthenticatedRequestContext>()
+                .is_some()
+            || req
+                .metadata()
+                .contains_key(crate::runtime_scope::RUNTIME_DELEGATION_METADATA_KEY)
+        {
+            return Err(Status::permission_denied(
+                "mount observation requires a direct Node connection",
+            ));
+        }
         let verifier = self
             .foreign_ca_verifier
             .get()
@@ -51,32 +49,25 @@ impl VfsServiceImpl {
                 "native observation requires an authorized Node",
             ));
         }
-        let body = req.into_inner();
-        contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, &body.zone)
-            .map_err(|_| Status::invalid_argument("invalid data zone"))?;
-        let zone = peers
-            .registry()?
-            .get_node(&body.zone)
-            .ok_or_else(|| Status::permission_denied("unknown data zone"))?;
-        if !zone.is_replication_member(node.node_id)
-            || !zone.is_replication_member(zone.config().id)
-        {
-            return Err(Status::permission_denied(
-                "native observation requires data-zone membership",
-            ));
-        }
-        let agent = classify_current_peer_cert(
-            &body.agent_certificate_der,
-            verifier.cluster_ca_der(),
-            &verifier.foreign_anchors(),
-        )
-        .filter(|identity| {
-            identity.agent_name.is_some()
-                && identity.trust_domain.is_none()
-                && identity.node_id.is_none()
-                && identity.runtime_server_name.is_none()
-        })
-        .ok_or_else(|| Status::unauthenticated("a current local agent certificate is required"))?;
+        Ok(node.node_id)
+    }
+
+    pub(super) fn relayed_agent(&self, der: &[u8]) -> Result<OperationContext, Status> {
+        let verifier = self
+            .foreign_ca_verifier
+            .get()
+            .ok_or_else(|| Status::permission_denied("a local Node certificate is required"))?;
+        let agent =
+            classify_current_peer_cert(der, verifier.cluster_ca_der(), &verifier.foreign_anchors())
+                .filter(|identity| {
+                    identity.agent_name.is_some()
+                        && identity.trust_domain.is_none()
+                        && identity.node_id.is_none()
+                        && identity.runtime_server_name.is_none()
+                })
+                .ok_or_else(|| {
+                    Status::unauthenticated("a current local agent certificate is required")
+                })?;
         let ctx = self.auth.resolve(&AuthCredentials {
             token: "",
             peer: Some(&agent),
@@ -86,6 +77,39 @@ impl VfsServiceImpl {
                 "native observation requires an agent identity",
             ));
         }
+        Ok(ctx)
+    }
+
+    pub(crate) async fn observe_agent_source<T, F>(
+        &self,
+        req: Request<NativeSourceRequest>,
+        observe: F,
+    ) -> Result<T, Status>
+    where
+        F: FnOnce(&Kernel, NativeSourcePath<'_>, &OperationContext) -> Result<T, KernelError>
+            + Send
+            + 'static,
+        T: Send + 'static,
+    {
+        wait_for_data_plane(&self.ready).await?;
+        let peers = self
+            .peer_mounts
+            .get()
+            .ok_or_else(|| Status::unavailable("native peer transport is unavailable"))?;
+        let relay = self.mount_relay_id(&req)?;
+        let body = req.into_inner();
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, &body.zone)
+            .map_err(|_| Status::invalid_argument("invalid data zone"))?;
+        let zone = peers
+            .registry()?
+            .get_node(&body.zone)
+            .ok_or_else(|| Status::permission_denied("unknown data zone"))?;
+        if !zone.is_replication_member(relay) || !zone.is_replication_member(zone.config().id) {
+            return Err(Status::permission_denied(
+                "native observation requires data-zone membership",
+            ));
+        }
+        let ctx = self.relayed_agent(&body.agent_certificate_der)?;
         let receipt = NativeMountReceipt {
             installation: body
                 .installation
@@ -107,9 +131,7 @@ impl VfsServiceImpl {
         })
         .await?
         .map_err(stat_status)?;
-        if !zone.is_replication_member(node.node_id)
-            || !zone.is_replication_member(zone.config().id)
-        {
+        if !zone.is_replication_member(relay) || !zone.is_replication_member(zone.config().id) {
             return Err(Status::permission_denied("data-zone membership changed"));
         }
         Ok(result)
