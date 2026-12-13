@@ -722,18 +722,42 @@ mod tests {
     }
 
     #[test]
+    fn founding_namespace_metadata_is_staged_once_and_committed_by_election() {
+        use crate::raft::Command;
+        let (store, directory) = create_test_storage();
+        let root = |image: &[u8]| Some(("/".to_owned(), image.to_vec()));
+        let volume = VolumeIdentity::Identified([17; 16]);
+        store
+            .bootstrap_empty_store(41, Some(volume), root(b"original"))
+            .unwrap();
+        drop(store);
+        let store = RaftStorage::open(directory.path()).unwrap();
+        store
+            .bootstrap_empty_store(42, None, root(b"replacement"))
+            .unwrap();
+        let state = store.initial_state().unwrap();
+        assert_eq!(state.hard_state.commit, 1);
+        assert_eq!(state.conf_state.voters, [41]);
+        assert_eq!(store.last_index().unwrap(), 3);
+        let entry = store.get_entry(3).unwrap().unwrap();
+        assert!(matches!(Command::from_log_data(&entry.data).unwrap().1,
+            Command::SetMetadata { key, value } if key == "/" && value == b"original"));
+        assert_eq!(store.member_reader_mask().unwrap(), 0);
+    }
+
+    #[test]
     fn only_a_fresh_founder_can_stage_a_mount_identity_before_election() {
         use crate::raft::{mount_references::Operation, Command};
         let (store, directory) = create_test_storage();
         let original = [13; 16];
         store
-            .bootstrap_empty_store(41, Some(VolumeIdentity::MountTarget(original)))
+            .bootstrap_empty_store(41, Some(VolumeIdentity::MountTarget(original)), None)
             .unwrap();
         drop(store);
 
         let store = RaftStorage::open(directory.path()).unwrap();
         store
-            .bootstrap_empty_store(42, Some(VolumeIdentity::MountTarget([27; 16])))
+            .bootstrap_empty_store(42, Some(VolumeIdentity::MountTarget([27; 16])), None)
             .unwrap();
         let state = store.initial_state().unwrap();
         assert_eq!(state.hard_state.commit, 1);
@@ -746,9 +770,9 @@ mod tests {
             Command::MountReference(Operation::Found { target }) if target == original));
 
         let (legacy, _directory) = create_test_storage();
-        legacy.bootstrap_empty_store(41, None).unwrap();
+        legacy.bootstrap_empty_store(41, None, None).unwrap();
         legacy
-            .bootstrap_empty_store(41, Some(VolumeIdentity::MountTarget(original)))
+            .bootstrap_empty_store(41, Some(VolumeIdentity::MountTarget(original)), None)
             .unwrap();
         assert_eq!(legacy.last_index().unwrap(), 1);
         assert!(!legacy.mount_reference_reader_required().unwrap());

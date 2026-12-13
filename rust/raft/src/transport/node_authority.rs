@@ -370,6 +370,7 @@ const REPLICA_DATA_METHODS: &[&str] = &[
     "Propose",
     "Query",
     "GetClusterInfo",
+    "GetLogCodecs",
     "JoinZone",
     "GetSearchCapabilities",
     "ReadZoneBlob",

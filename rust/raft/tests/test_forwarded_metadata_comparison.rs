@@ -152,3 +152,44 @@ async fn concurrent_creators_commit_one_image_and_an_offline_learner_does_not_bl
     .unwrap();
     stop(leader).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn learner_joining_after_create_recovers_the_original_bytes_and_refuses_replacement() {
+    let founder = Node::new();
+    let leader = found(&founder, vec![]).await;
+    let primary = leader.get_zone(ZONE).unwrap();
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(
+            primary
+                .cas_set_metadata("/original", vec![42], 0, Consistency::Sc)
+                .unwrap(),
+            (true, 1)
+        );
+    })
+    .await
+    .unwrap();
+    let follower = Node::new();
+    let peer = follower.start(vec![founder.endpoint()]).await;
+    join_as_learner(&peer, &follower, &founder, &follower.bind).await;
+    eventually("the learner to apply the original", || async {
+        use nexus_raft::raft::StateMachine;
+        consensus(&peer)
+            .with_state_machine(|state| state.get_metadata("/original").unwrap() == Some(vec![42]))
+            .await
+    })
+    .await;
+    let learner = peer.get_zone(ZONE).unwrap();
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(
+            learner
+                .cas_set_metadata("/original", vec![99], 0, Consistency::Sc)
+                .unwrap(),
+            (false, 0)
+        );
+        assert_eq!(learner.get_metadata("/original").unwrap(), Some(vec![42]));
+    })
+    .await
+    .unwrap();
+    stop(peer).await;
+    stop(leader).await;
+}
