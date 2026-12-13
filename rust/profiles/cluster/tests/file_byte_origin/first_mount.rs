@@ -352,3 +352,6 @@ async fn first_grant_waits_for_the_released_target_learner_before_publication() 
     assert!(replay.replayed);
     assert_eq!(replay.mount, mounted.mount);
 }
+
+#[path = "offline_mount_parent.rs"]
+mod offline_mount_parent;
