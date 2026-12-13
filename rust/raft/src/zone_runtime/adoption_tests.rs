@@ -1,6 +1,8 @@
 use super::*;
 use crate::control_state_store::ControlStateStore;
+use crate::raft::Command;
 use contracts::{CONTROL_NS_ZONE_OPS, CONTROL_NS_ZONE_REGISTRY, CONTROL_ZONE_ID, ROOT_ZONE_ID};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const NODE: u64 = 7;
 
@@ -44,6 +46,28 @@ fn shared_runtime(manager: &Arc<ZoneManager>) -> ZoneRuntimeBackend {
     )
 }
 
+/// Counts the zone-runtime records the control zone commits from here on.
+/// The zone's log also carries entries of its own, such as its member
+/// address, so the log index cannot tell what a takeover wrote.
+fn control_writes(manager: &ZoneManager) -> Arc<AtomicUsize> {
+    let writes = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&writes);
+    manager
+        .get_zone(CONTROL_ZONE_ID)
+        .unwrap()
+        .consensus_node()
+        .register_apply_observer(Arc::new(move |entry| {
+            if let Command::PutControlState { namespace, .. }
+            | Command::DeleteControlState { namespace, .. } = entry.command
+            {
+                if [CONTROL_NS_ZONE_OPS, CONTROL_NS_ZONE_REGISTRY].contains(&namespace.as_str()) {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }));
+    writes
+}
+
 fn operation(id: &str, zone: &str, status: &str) -> Vec<u8> {
     serde_json::to_vec(&JournalRecord {
         operation_id: id.into(),
@@ -79,8 +103,10 @@ fn a_shared_runtime_takes_over_the_local_root_records_once() {
         .mark_deleted("retired")
         .unwrap();
 
+    let writes = control_writes(&manager);
     let runtime = shared_runtime(&manager);
     assert_eq!(runtime.adopt_local_root().unwrap(), 4);
+    assert_eq!(writes.load(Ordering::SeqCst), 4);
 
     let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_OPS);
     for (id, status) in statuses {
@@ -93,20 +119,17 @@ fn a_shared_runtime_takes_over_the_local_root_records_once() {
         Some(epoch)
     );
 
-    let control = manager.get_zone(CONTROL_ZONE_ID).unwrap();
-    let appended = control.last_log_index();
     assert_eq!(runtime.adopt_local_root().unwrap(), 0);
-    assert_eq!(control.last_log_index(), appended);
+    assert_eq!(writes.load(Ordering::SeqCst), 4);
     manager.shutdown();
 }
 
 #[test]
 fn a_founder_whose_root_holds_no_records_proposes_nothing() {
     let (manager, _directory) = founder();
-    let control = manager.get_zone(CONTROL_ZONE_ID).unwrap();
-    let appended = control.last_log_index();
+    let writes = control_writes(&manager);
     assert_eq!(shared_runtime(&manager).adopt_local_root().unwrap(), 0);
-    assert_eq!(control.last_log_index(), appended);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
     manager.shutdown();
 }
 
