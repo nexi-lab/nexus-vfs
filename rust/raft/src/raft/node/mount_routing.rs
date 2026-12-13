@@ -232,7 +232,10 @@ impl ZoneConsensus<FullStateMachine> {
                         return Ok(MountSourceRead::DifferentVolume)
                     }
                     Some((_, true)) if sm.has_mount_grant(parent, generation, replica)? => {}
-                    None if sm.physical_volume_id()?.is_some_and(|id| id != selection.target) => {
+                    None if sm
+                        .physical_volume_id()?
+                        .is_some_and(|id| id != selection.target) =>
+                    {
                         return Ok(MountSourceRead::DifferentVolume)
                     }
                     _ => return Ok(MountSourceRead::Unconfirmed),
