@@ -143,19 +143,7 @@ fn check_repaired_reference_count(format: crate::raft::NewZone) {
             ..Default::default()
         })
     };
-    let target = match format {
-        NewZone::Plain | NewZone::Identified => backend.zm.create_zone_with(zone, format).unwrap(),
-        NewZone::MountTarget => {
-            backend
-                .zone_create(&ZoneCreateRequest {
-                    mutation: header("found-volume"),
-                    zone_id: zone.into(),
-                    ..Default::default()
-                })
-                .unwrap();
-            backend.zm.get_zone(zone).unwrap()
-        }
-    };
+    let target = backend.zm.create_zone_with(zone, format).unwrap();
     assert!(target.wait_for_leader(Duration::from_secs(10)));
     assert_eq!(
         backend.zm.get_links_count_linearizable(zone).unwrap(),

@@ -192,11 +192,13 @@ impl ZoneHandle {
             .map_err(|e| RaftError::Storage(e.to_string()))?
             .map_err(|e| RaftError::Transport(e.to_string()))?;
         if let Some(local) = local {
-            return self
-                .settle_mount_with(target, zone, authority, |transfer, reported| {
-                    local.commit_queued_mount(self.zone_id(), zone, transfer, reported)
-                })
-                .await;
+            if local.hosts_mount_target(target).await? {
+                return self
+                    .settle_mount_with(target, zone, authority, |transfer, reported| {
+                        local.commit_queued_mount(self.zone_id(), zone, transfer, reported)
+                    })
+                    .await;
+            }
         }
 
         // An in-flight caller supplies its current membership view. After a restart

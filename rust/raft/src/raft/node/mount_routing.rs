@@ -34,6 +34,15 @@ impl ZoneConsensus<FullStateMachine> {
         client.map_err(|error| RaftError::Transport(error.to_string()))
     }
 
+    /// An applied identity is a routing hint. The transfer still requires the
+    /// target's committed decision for this physical volume and generation.
+    pub(crate) async fn hosts_mount_target(&self, target: [u8; 16]) -> Result<bool> {
+        Ok(self
+            .with_state_machine(FullStateMachine::physical_volume_id)
+            .await?
+            == Some(target))
+    }
+
     pub(crate) async fn resolve_public_mount(
         &self,
         parent: &str,

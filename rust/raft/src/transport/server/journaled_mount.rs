@@ -1,5 +1,5 @@
 //! Parent leaders resolve an original control-journal request against the target's retained receipt.
-use super::mount_transfer::{parent_queue_matches, unavailable};
+use super::mount_transfer::{parent_queue_matches, require_target, unavailable};
 use super::{get_zone_node, ZoneRaftRegistry};
 use crate::raft::{
     mount_parent::{Id, Status as MountStatus},
@@ -118,6 +118,7 @@ pub(super) async fn resolve_mount_target(
             "resolver is not a current target member",
         ));
     }
+    require_target(&group, target).await?;
     let (receipt, links) = group
         .resolve_public_mount(
             &work.parent_zone,

@@ -3,7 +3,9 @@ use crate::distributed_coordinator::RaftDistributedCoordinator;
 use crate::zone_manager::{decode_file_metadata, ZoneManager, DT_MOUNT};
 use crate::zone_meta_store::ZoneMetaStore;
 use crate::{ZoneDeletionRegistry, ZoneOpJournal, ZoneRuntimeBackend};
-use kernel::kernel::vfs_proto::{ZoneCreateRequest, ZoneMutationHeader, ZoneUnmountRequest};
+use kernel::kernel::vfs_proto::{
+    zone_mount_request, ZoneCreateRequest, ZoneMountRequest, ZoneMutationHeader, ZoneUnmountRequest,
+};
 use kernel::kernel::{Kernel, OperationContext, UnlinkRequest};
 use kernel::meta_store::{FileMetadata, MetaStore, DT_DIR, DT_REG};
 use std::{sync::Arc, time::Duration};
@@ -63,9 +65,20 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
             .unwrap();
     }
     let original_child = archive.get_metadata("/docs/keep").unwrap().unwrap();
-    for path in ["/east", "/all"] {
-        manager.mount("root", path, "archive", true).unwrap();
-    }
+    let public_mount = |path: &str, target: &str, operation: &str| {
+        let request = ZoneMountRequest {
+            parent: Some("root".into()),
+            mount_path: path.into(),
+            target: Some(zone_mount_request::Target::TargetZoneId(target.into())),
+            mutation: header(operation),
+            ..Default::default()
+        };
+        let receipt = api.zone_mount(&request).unwrap();
+        assert_eq!(receipt.outcome, "MOUNTED");
+        assert!(api.zone_mount(&request).unwrap().replayed);
+    };
+    public_mount("/east", "archive", "mount-east");
+    public_mount("/all", "archive", "mount-all");
 
     let kernel = Arc::new(Kernel::new());
     let router = kernel.vfs_router_arc();
@@ -168,10 +181,10 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
     manager
         .mount_subtree("root", "/desk", "archive", "/docs", true)
         .unwrap();
+    public_mount("/shelf", "library", "mount-shelf");
     manager
         .mount("archive", "/docs/shelf", "library", true)
         .unwrap();
-    manager.mount("root", "/shelf", "library", true).unwrap();
     let original_shelf = row("/shelf").unwrap();
     let result = kernel
         .sys_unlink(
