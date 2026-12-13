@@ -79,6 +79,7 @@ mod proposal_receipt;
 #[cfg(test)]
 mod proposal_receipt_tests;
 mod recovery;
+mod replication_replies;
 mod snapshot_install;
 #[cfg(all(feature = "grpc", has_protos))]
 mod zone_journal;
@@ -393,7 +394,7 @@ pub enum RaftMsg {
     StepTransport {
         msg: Message,
         protocol: RaftMessageProtocol,
-        tx: oneshot::Sender<Result<()>>,
+        tx: oneshot::Sender<Result<Vec<Message>>>,
     },
     /// Propose a client command for replication.
     Propose {
@@ -689,6 +690,7 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     /// All access must go through the channel ([`RaftMsg`]). Exposing this
     /// field will cause `"not leader but has new msg after advance"` panics.
     raw_node: RawNode<RaftStorage>,
+    pending_replication_replies: Vec<Message>,
     installing_snapshot: Option<snapshot_install::InstallingSnapshot>,
     /// Process-local identity and configuration generation for probe results.
     incarnation: Arc<()>,
@@ -946,6 +948,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         let replica_control_reader_prepared = raw_node.store().replica_control_reader_required()?;
         let read_request_ids = ReadRequestIds::new(config.id);
         let driver = ZoneConsensusDriver {
+            pending_replication_replies: Vec::new(),
             installing_snapshot: None,
             raw_node,
             incarnation: Arc::new(()),
@@ -2185,7 +2188,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         &self,
         msg: Message,
         protocol: RaftMessageProtocol,
-    ) -> Result<()> {
+    ) -> Result<Vec<Message>> {
         self.validate_step_message(&msg, protocol).await?;
         let (tx, rx) = oneshot::channel();
         self.msg_tx
@@ -2525,7 +2528,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 }
             }
             RaftMsg::StepTransport { msg, protocol, tx } => {
-                let _ = tx.send(self.step_message(msg, protocol));
+                let _ = tx.send(self.step_with_replies(msg, protocol));
             }
             RaftMsg::Propose {
                 data,

@@ -385,7 +385,13 @@ fn require_current_credentials(config: &ClientConfig, snapshot: &TlsSnapshot) ->
     }
 }
 
-fn decode_step_response(response: StepMessageResponse) -> Result<()> {
+pub(super) enum StepMethod {
+    Legacy,
+    StorageV1,
+    ReplicaControlV1,
+}
+
+fn decode_step_response(response: StepMessageResponse) -> Result<Vec<Vec<u8>>> {
     if !response.success {
         return Err(TransportError::Rpc(
             response
@@ -393,7 +399,7 @@ fn decode_step_response(response: StepMessageResponse) -> Result<()> {
                 .unwrap_or_else(|| "step_message failed".to_string()),
         ));
     }
-    Ok(())
+    Ok(response.replication_replies)
 }
 
 impl RaftClient {
@@ -756,14 +762,9 @@ impl RaftClient {
         zone_id: String,
         sender_address: String,
     ) -> Result<()> {
-        let request = tonic::Request::new(StepMessageRequest {
-            message: message_bytes,
-            zone_id,
-            sender_address,
-        });
-
-        let response = self.inner_mut()?.step_message(request).await?;
-        decode_step_response(response.into_inner())
+        self.exchange_step(StepMethod::Legacy, message_bytes, zone_id, sender_address)
+            .await
+            .map(drop)
     }
 
     /// Send through the storage-v1 reader boundary on every exchange.
@@ -775,13 +776,14 @@ impl RaftClient {
         zone_id: String,
         sender_address: String,
     ) -> Result<()> {
-        let request = tonic::Request::new(StepMessageRequest {
-            message: message_bytes,
+        self.exchange_step(
+            StepMethod::StorageV1,
+            message_bytes,
             zone_id,
             sender_address,
-        });
-        let response = self.inner_mut()?.step_storage_v1(request).await?;
-        decode_step_response(response.into_inner())
+        )
+        .await
+        .map(drop)
     }
 
     /// Send a required replica-control exchange on the exact Node channel.
@@ -792,19 +794,40 @@ impl RaftClient {
         zone_id: String,
         sender_address: String,
     ) -> Result<()> {
-        if !self.is_node_channel() {
-            return Err(TransportError::Connection(
-                "replica-control transport requires an exact cluster Node channel".into(),
-            ));
-        }
-        let response = self
-            .inner_mut()?
-            .step_replica_control_v1(StepMessageRequest {
-                message: message_bytes,
-                zone_id,
-                sender_address,
-            })
-            .await?;
+        self.exchange_step(
+            StepMethod::ReplicaControlV1,
+            message_bytes,
+            zone_id,
+            sender_address,
+        )
+        .await
+        .map(drop)
+    }
+
+    pub(super) async fn exchange_step(
+        &mut self,
+        method: StepMethod,
+        message: Vec<u8>,
+        zone_id: String,
+        sender_address: String,
+    ) -> Result<Vec<Vec<u8>>> {
+        let request = StepMessageRequest {
+            message,
+            zone_id,
+            sender_address,
+        };
+        let response = match method {
+            StepMethod::Legacy => self.inner_mut()?.step_message(request).await?,
+            StepMethod::StorageV1 => self.inner_mut()?.step_storage_v1(request).await?,
+            StepMethod::ReplicaControlV1 => {
+                if !self.is_node_channel() {
+                    return Err(TransportError::Connection(
+                        "replica-control transport requires an exact cluster Node channel".into(),
+                    ));
+                }
+                self.inner_mut()?.step_replica_control_v1(request).await?
+            }
+        };
         decode_step_response(response.into_inner())
     }
 

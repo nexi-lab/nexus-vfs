@@ -572,6 +572,7 @@ fn parse_raft_message(
     raft::eraftpb::Message::parse_from_bytes(bytes).map_err(|error| StepMessageResponse {
         success: false,
         error: Some(format!("Failed to deserialize raft message: {error}")),
+        ..Default::default()
     })
 }
 
@@ -645,17 +646,25 @@ async fn step_raft_message<S: crate::raft::StateMachine + Send + Sync + 'static>
         }
     }
 
-    if let Err(e) = node.step_transport(msg, protocol).await {
-        return Ok(Response::new(StepMessageResponse {
-            success: false,
-            error: Some(format!("Failed to step message: {}", e)),
-        }));
-    }
-
-    Ok(Response::new(StepMessageResponse {
-        success: true,
-        error: None,
-    }))
+    let response = match node.step_transport(msg, protocol).await {
+        Ok(replies) => StepMessageResponse {
+            success: true,
+            error: None,
+            replication_replies: replies
+                .into_iter()
+                .map(|reply| {
+                    reply
+                        .write_to_bytes()
+                        .map_err(|_| Status::internal("failed to encode replication reply"))
+                })
+                .collect::<std::result::Result<_, _>>()?,
+        },
+        Err(error) => StepMessageResponse {
+            error: Some(format!("Failed to step message: {error}")),
+            ..Default::default()
+        },
+    };
+    Ok(Response::new(response))
 }
 
 // =============================================================================

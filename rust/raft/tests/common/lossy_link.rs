@@ -124,6 +124,7 @@ impl LossyLink {
                     return Ok(Response::new(StepMessageResponse {
                         success: true,
                         error: None,
+                        ..Default::default()
                     }));
                 }
                 self.repeated_read_replies.fetch_add(1, Ordering::SeqCst);

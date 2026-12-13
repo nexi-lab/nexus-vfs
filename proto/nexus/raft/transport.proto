@@ -1091,6 +1091,9 @@ message StepMessageRequest {
 message StepMessageResponse {
   bool success = 1;
   optional string error = 2;
+  // Previously emitted raft-rs append/heartbeat responses for the requesting
+  // leader in this term, when the follower lacks a route back to it.
+  repeated bytes replication_replies = 3;
 }
 
 // === SnapshotChunk (Raft Snapshot Transfer) ===
