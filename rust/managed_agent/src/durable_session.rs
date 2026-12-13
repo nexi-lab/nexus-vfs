@@ -57,6 +57,16 @@ impl DurableSession {
         self.resolved.get().map(String::as_str)
     }
 
+    pub(crate) fn prepared_resume(&self) -> Option<&str> {
+        // Preparation only permits the original unsent load. The settled
+        // response, including a refusal, cannot reopen that admission.
+        if self.requests.lock().establishment.is_none() {
+            self.selected_resume.as_deref()
+        } else {
+            None
+        }
+    }
+
     /// Register before writing to child stdin so an immediate response cannot
     /// outrun correlation. A failed write leaves the operation uncertain; the
     /// supervisor closes this connection instead of clearing it for replay.
@@ -247,6 +257,7 @@ mod tests {
     #[test]
     fn load_requires_the_selected_id_and_accepts_empty_success() {
         let binding = DurableSession::new(Some("session-saved".into()));
+        assert_eq!(binding.prepared_resume(), Some("session-saved"));
         assert!(binding
             .before_request(&request(json!(1), "session/new", ""))
             .is_err());
@@ -256,6 +267,7 @@ mod tests {
         binding
             .before_request(&request(json!(1), "session/load", "session-saved"))
             .unwrap();
+        assert_eq!(binding.prepared_resume(), None);
         assert!(binding
             .observe_response(&success(json!(1), json!({})))
             .unwrap());

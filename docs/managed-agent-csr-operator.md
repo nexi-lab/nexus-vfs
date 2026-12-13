@@ -83,6 +83,14 @@ for the child's bounded ready reply. It then exposes the usual ACP session
 endpoint. Resume uses `resume_session_id` and the corresponding ACP
 `session/load` request. The daemon issues no credential during this handshake.
 
+The authorized `managed_agent.get_session_v1` projection returns
+`prepared_resume_session_id` while the original child's resume target is
+selected and its first load is still unsent. The host's ACP pipe accepts only
+that selected ID. A successful load is reported separately as
+`durable_session_id` and a ready session. Controllers must establish the
+original owner and channel binding and apply their ordinary admission checks
+before submitting that load.
+
 With this profile loaded, daemon-owned subprocesses use its fixed launch
 specification. Calls with a raw `spawn_spec` are refused on that node. An older
 `spawn_spec` deployment can keep its existing configuration.
