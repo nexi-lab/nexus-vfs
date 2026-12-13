@@ -282,6 +282,11 @@ pub(crate) struct GetSessionResponse {
     /// Raw subprocesses report it only after original ACP establishment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_session_id: Option<String>,
+    /// Selected resume target on a bootstrapped managed child. The host's
+    /// private pipe allows only this load. Existence, writer acquisition and
+    /// completed load are still proved by the child's ACP response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_resume_session_id: Option<String>,
     pub workspace_path: String,
     pub model: String,
     pub state: String,
@@ -374,6 +379,10 @@ pub trait SpawnHandle: Send + Sync {
 
     /// Durable transcript identity, independent of the registry pid.
     fn durable_session_id(&self) -> Option<String> {
+        None
+    }
+
+    fn prepared_resume_session_id(&self) -> Option<String> {
         None
     }
 }
@@ -1227,23 +1236,24 @@ impl<K: KernelSyscall> ManagedAgentService<K> {
         instance: &AgentInstance,
         desc: AgentDescriptor,
     ) -> Result<GetSessionResponse, ManagedAgentError> {
-        let (mut session_endpoint, durable_session_id, stop_outcome) = self
-            .spawn_handles
-            .get(&desc.pid)
-            .map(|host| {
-                if host.instance.incarnation() != instance.incarnation() {
-                    return Err(ManagedAgentError::UnknownSession(desc.pid.clone()));
-                }
-                Ok((
-                    host.handle.session_endpoint().cloned(),
-                    host.handle.durable_session_id(),
-                    host.cleanup
-                        .as_ref()
-                        .and_then(ManagedHostCleanup::stop_outcome),
-                ))
-            })
-            .transpose()?
-            .unwrap_or_default();
+        let (mut session_endpoint, durable_session_id, prepared_resume_session_id, stop_outcome) =
+            self.spawn_handles
+                .get(&desc.pid)
+                .map(|host| {
+                    if host.instance.incarnation() != instance.incarnation() {
+                        return Err(ManagedAgentError::UnknownSession(desc.pid.clone()));
+                    }
+                    Ok((
+                        host.handle.session_endpoint().cloned(),
+                        host.handle.durable_session_id(),
+                        host.handle.prepared_resume_session_id(),
+                        host.cleanup
+                            .as_ref()
+                            .and_then(ManagedHostCleanup::stop_outcome),
+                    ))
+                })
+                .transpose()?
+                .unwrap_or_default();
         // Never combine an authorized PCB with another incarnation's handle.
         let desc = self
             .agent_registry
@@ -1279,10 +1289,19 @@ impl<K: KernelSyscall> ManagedAgentService<K> {
         };
         let workspace_path = format!("/proc/{}/workspace/", desc.pid);
         let model = desc.labels.get(MODEL_LABEL).cloned().unwrap_or_default();
+        let prepared_resume_session_id = if session_endpoint.is_some()
+            && durable_session_id.is_none()
+            && desc.state == AgentState::WarmingUp
+        {
+            prepared_resume_session_id
+        } else {
+            None
+        };
         Ok(GetSessionResponse {
             session_id: desc.pid.clone(),
             session_endpoint,
             durable_session_id,
+            prepared_resume_session_id,
             agent_id: desc.name.clone(),
             owner_id: desc.owner_id.clone(),
             workspace_path,
