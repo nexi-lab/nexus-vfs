@@ -60,6 +60,72 @@ async fn released_root_replays_a_fresh_receipt_without_creating_another_zone() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn a_released_leader_refuses_the_new_create_only_proposal_and_keeps_the_inode() {
+    use nexus_raft::raft::Command;
+    use nexus_raft::transport::proto::{
+        zone_api_service_client::ZoneApiServiceClient, ProposeRequest,
+    };
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let address = format!("127.0.0.1:{port}");
+    let env = env(data.to_str().unwrap(), identity.to_str().unwrap(), &address);
+    let args = ["--bind-addr", address.as_str(), "--no-tls"];
+    let mut daemon = Daemon::spawn_binary(&released, &args, &env);
+    daemon
+        .wait_for_log("ZoneRuntimeService live", BUDGET)
+        .await
+        .unwrap();
+    let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
+    assert_eq!(
+        operator.zone_create(ZONE, OP, "").await.unwrap().outcome,
+        "CREATED"
+    );
+    let endpoint = format!("http://{address}");
+    let mut group = RaftApiClient::connect(&endpoint, ClientConfig::default())
+        .await
+        .unwrap()
+        .with_zone_id(ZONE.into());
+    tokio::time::timeout(BUDGET, async {
+        while !group.get_cluster_info().await.unwrap().is_leader {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let original = FileMetadata {
+        path: "/kept".into(),
+        zone_id: ZONE.into(),
+        content_id: "original".into(),
+        ..Default::default()
+    };
+    assert!(group.put_metadata(original.clone()).await.unwrap().success);
+    let mut rpc = ZoneApiServiceClient::connect(endpoint).await.unwrap();
+    let create = Command::CreateMetadata {
+        key: original.path.clone(),
+        value: b"replacement".to_vec(),
+    };
+    let response = rpc
+        .propose(ProposeRequest {
+            raw_command: bincode::serialize(&create).unwrap(),
+            zone_id: ZONE.into(),
+            forwarded: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!response.success);
+    assert_eq!(
+        committed_metadata(&mut group, ZONE, "/kept").await,
+        original
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
 async fn unmounted_flat_zones_serve_acknowledged_writes_after_rollback() {
     let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
     let tmp = tempfile::tempdir().unwrap();
