@@ -164,6 +164,18 @@ async fn exercise_original_enrollment(identified: bool) {
             "recovery-required"
         }
     );
+    if !identified {
+        let refused = operator
+            .zone_mount("catalog", "/archive", "library", "first-mount", "")
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            refused.metadata().get("nexus-zone-precondition").unwrap(),
+            "recovery-required"
+        );
+        assert!(refused.message().contains("library"), "{refused}");
+    }
     assert_eq!(
         operator
             .get_zone_operation("first-mount", "")

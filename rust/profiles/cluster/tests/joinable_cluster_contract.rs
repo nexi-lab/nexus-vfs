@@ -425,21 +425,17 @@ async fn stopped_mount_inventory_requires_the_committed_parent_namespace() {
     std::fs::copy(&earlier, &sm).unwrap();
     let files = [&sm, &log];
     let before = files.map(|file| std::fs::read(file).unwrap());
-    let (ok, out, err) = cli(
-        &env,
-        &[
-            "doctor",
-            "--data-dir",
-            data.to_str().unwrap(),
-            "--zone",
-            "parent",
-            "--mounts",
-        ],
-    );
-    assert!(
-        !ok && out.is_empty() && err.contains("committed entries awaiting application"),
-        "{out} {err}"
-    );
+    for selector in [&["--zone", "parent"][..], &[]] {
+        let mut args = vec!["doctor", "--data-dir", data.to_str().unwrap(), "--mounts"];
+        args.extend_from_slice(selector);
+        let (ok, out, err) = cli(&env, &args);
+        assert!(
+            !ok && out.is_empty()
+                && err.contains("parent")
+                && err.contains("committed entries awaiting application"),
+            "{out} {err}"
+        );
+    }
     for (file, original) in files.into_iter().zip(before) {
         assert!(
             std::fs::read(file).unwrap() == original,

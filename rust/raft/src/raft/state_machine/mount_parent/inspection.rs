@@ -13,7 +13,14 @@ pub struct PublishedMounts {
     #[serde(flatten)]
     position: inspection::Position,
     parent_id: Option<String>,
+    volume: Option<PhysicalVolume>,
     published_mounts: Vec<PublishedMount>,
+}
+
+#[derive(Serialize)]
+struct PhysicalVolume {
+    id: Uuid,
+    retired: bool,
 }
 
 #[derive(Serialize)]
@@ -100,6 +107,10 @@ fn published_mounts(
     Ok(PublishedMounts {
         position,
         parent_id: parent.map(|parent| id(parent.id)),
+        volume: volume_identity::physical_state_in(rows)?.map(|(id, open)| PhysicalVolume {
+            id: Uuid::from_bytes(id),
+            retired: !open,
+        }),
         published_mounts: mounts,
     })
 }

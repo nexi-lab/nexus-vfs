@@ -810,9 +810,10 @@ enum Cmd {
         /// lag) instead of the stopped daemon's on-disk state.
         #[arg(long)]
         live: bool,
-        /// Print the mounts at the local Raft commit of one stopped parent zone
-        /// as JSON. Pending committed entries require recovery first.
-        #[arg(long, requires = "zone", conflicts_with = "live")]
+        /// Print each stopped replica's physical volume and published mounts at its
+        /// local Raft commit. Select one zone for a single JSON object, or omit
+        /// the selector for an array covering the home.
+        #[arg(long, conflicts_with = "live")]
         mounts: bool,
         /// Print the regular-file records and local Raft position of a stopped zone as JSON.
         #[arg(long, requires = "zone", conflicts_with_all = ["live", "mounts"])]
@@ -1380,10 +1381,8 @@ where
                     &manifest,
                 ),
                 Some(Cmd::Doctor {
-                    zone: Some(zone),
-                    mounts: true,
-                    ..
-                }) => doctor::published_mounts(args.common.inspection_root()?, &zone),
+                    zone, mounts: true, ..
+                }) => doctor::published_mounts(args.common.inspection_root()?, zone.as_deref()),
                 Some(Cmd::Doctor {
                     zone: Some(zone),
                     file_records: true,
