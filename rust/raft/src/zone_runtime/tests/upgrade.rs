@@ -47,6 +47,7 @@ fn upgraded_membership_replays_only_the_recorded_request() {
             updated_at_ms: 1,
             mount_retirement: None,
             namespace_mount: None,
+            pending_membership: None,
         };
         store_put_record(&backend, operation, &record);
         receipt.replayed = true;
@@ -108,6 +109,57 @@ fn a_completed_record_requires_its_original_receipt_on_query_and_replay() {
             Err(ZoneRuntimeError::RecoveryRequired(_))
         ));
     }
+}
+
+#[test]
+fn the_control_leader_protects_a_pending_join_and_keeps_its_role() {
+    let (backend, journal, _dir) = make_backend();
+    let id = "join-scoped";
+    let zone = "tenant-a";
+    assert!(backend
+        .begin_membership(id, zone, Some(true), &[])
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        backend.begin_membership(id, zone, Some(false), &[]),
+        Err(ZoneRuntimeError::Conflict(_))
+    ));
+    let pending = journal.lookup(id).unwrap().unwrap();
+    let group = backend.zm.get_zone(contracts::CONTROL_ZONE_ID).unwrap();
+    let node = group.consensus_node();
+    let owner = backend.zm.node_id();
+    assert_eq!(pending.pending_membership.unwrap().member, owner);
+    let hash = request_hash(b"join", &[zone, "true"]);
+    assert_eq!(pending.payload_hash(), hash);
+    assert_ne!(pending.request_hash, hash);
+    group.runtime_handle().block_on(async {
+        for update in [
+            JournalUpdate::Refresh(pending.updated_at_ms),
+            JournalUpdate::Reject("different node"),
+            JournalUpdate::Complete(b"incorrect"),
+        ] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            assert!(matches!(
+                node.decide_zone_operation_here(id, update, deadline, Some(owner + 1), None)
+                    .await,
+                Err(RaftError::ProposalRejected(_))
+            ));
+        }
+    });
+    let retained = journal.lookup(id).unwrap().unwrap();
+    assert_eq!(retained.updated_at_ms, pending.updated_at_ms);
+    assert_eq!(retained.status, crate::zone_op_journal::STATUS_PENDING);
+    let rejection = backend.fail(
+        id,
+        ZoneRuntimeError::Conflict("invalid join".into()),
+        "join",
+        zone,
+    );
+    assert!(matches!(rejection, Err(ZoneRuntimeError::Conflict(_))));
+    let terminal = journal.lookup(id).unwrap().unwrap();
+    assert_eq!(terminal.status, crate::zone_op_journal::STATUS_REJECTED);
+    assert_eq!(terminal.request_hash, hash);
+    assert!(terminal.pending_membership.is_none());
 }
 
 #[test]

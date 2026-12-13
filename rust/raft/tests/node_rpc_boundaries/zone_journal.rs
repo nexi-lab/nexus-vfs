@@ -58,6 +58,7 @@ async fn a_member_can_forward_a_terminal_row_and_replay_only_its_original_decisi
         updated_at_ms: 1,
         mount_retirement: None,
         namespace_mount: None,
+        pending_membership: None,
     };
     let claim = checked(Change::Claim(serde_json::to_vec(&row).unwrap()));
     assert_eq!(
