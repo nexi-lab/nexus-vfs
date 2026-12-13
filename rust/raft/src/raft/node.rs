@@ -60,7 +60,6 @@ use tokio::sync::{mpsc, oneshot, RwLock, RwLockReadGuard};
 use super::replication_log::ReplicationLog;
 use super::state_machine::StateMachine;
 use super::storage::RaftStorage;
-#[cfg(all(feature = "grpc", has_protos))]
 use super::storage_protocol::StorageProtocol;
 use super::PROPOSAL_TIMEOUT_SECS;
 use super::{Command, CommandResult, RaftError, Result};
@@ -96,6 +95,7 @@ pub use replication::{
     REPLICATION_STALL,
 };
 mod member_admission;
+mod metadata_presence;
 pub use member_admission::MembershipSubmission;
 mod storage_activation;
 pub use storage_activation::{RaftMessageProtocol, StorageActivationView, StorageSubmission};
@@ -535,6 +535,7 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     state_machine: Arc<RwLock<S>>,
     /// Node configuration.
     config: RaftConfig,
+    metadata_reader_preparation: Arc<tokio::sync::Mutex<()>>,
     member_reader_mask: Arc<AtomicU16>,
     required_member_readers: Arc<AtomicU16>,
     file_format_active: Arc<AtomicBool>,
@@ -650,6 +651,7 @@ impl<S: StateMachine + 'static> Clone for ZoneConsensus<S> {
             msg_tx: self.msg_tx.clone(),
             state_machine: self.state_machine.clone(),
             config: self.config.clone(),
+            metadata_reader_preparation: self.metadata_reader_preparation.clone(),
             member_reader_mask: self.member_reader_mask.clone(),
             required_member_readers: self.required_member_readers.clone(),
             file_format_active: self.file_format_active.clone(),
@@ -915,6 +917,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         ));
         let member_reader_mask = Arc::new(AtomicU16::new(raw_node.store().member_reader_mask()?));
         let handle = ZoneConsensus {
+            metadata_reader_preparation: Arc::new(tokio::sync::Mutex::new(())),
             member_reader_mask: member_reader_mask.clone(),
             required_member_readers: required_member_readers.clone(),
             file_format_active: file_format_active.clone(),
@@ -1586,7 +1589,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             ));
         }
         let (supported, refusal) = match protocol {
-            StorageProtocol::MemberReaders => {
+            StorageProtocol::MetadataPresence | StorageProtocol::MemberReaders => {
                 return Err(RaftError::UnsupportedOperation(
                     "member format selection requires a qualified configuration",
                 ))
@@ -1635,11 +1638,18 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 leader_hint: self.leader_hint_addr(),
             });
         }
+        storage_activation::await_storage_commit(self.submit_storage(submission)?).await
+    }
+
+    fn submit_storage(
+        &self,
+        submission: StorageSubmission,
+    ) -> Result<oneshot::Receiver<Result<CommandResult>>> {
         let (tx, receiver) = oneshot::channel();
         self.msg_tx
             .try_send(RaftMsg::ProposeStorage { submission, tx })
             .map_err(channel_try_send_err)?;
-        storage_activation::await_storage_commit(receiver).await
+        Ok(receiver)
     }
 
     /// The record owner submits through its own admission domain and the
@@ -1735,6 +1745,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// # Timeout
     /// Commit and local visibility share one 10-second deadline.
     pub async fn propose(&self, command: Command) -> Result<CommandResult> {
+        let command = command.into_live_proposal();
         if let Command::FileVersion(op) = &command {
             if op
                 .native_exporter()
@@ -1760,7 +1771,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         deadline: tokio::time::Instant,
     ) -> Result<CommandResult> {
         loop {
-            let receipt = self.submit_to_channel(command)?;
+            let receipt = if matches!(command, Command::CreateMetadata { .. }) {
+                self.submit_metadata_create(command, deadline).await?
+            } else {
+                self.submit_to_channel(command)?
+            };
             match super::proposal::wait_for_commit(receipt, deadline).await {
                 Err(RaftError::ProposalSuperseded { .. })
                     if tokio::time::Instant::now() < deadline => {}
@@ -2145,7 +2160,6 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         self.prepare_reader_store(reader, false).await
     }
 
-    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn prepare_reader_store(
         &self,
         reader: MemberReader,
@@ -2208,6 +2222,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             protocol == RaftMessageProtocol::ReplicaControlV1,
             self.member_reader_mask.load(Ordering::Acquire),
         );
+        // This data-log codec installs its disk floor when Raft accepts the corresponding history.
+        let readers = super::StorageReaders {
+            metadata_presence: true,
+            ..readers
+        };
         // ReadIndex also carries entries, whose data is an opaque request
         // context. Only proposal/append entries contain serialized commands.
         if matches!(
@@ -2688,6 +2707,17 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     continue;
                 }
                 let (_, command) = Command::from_log_data(&entry.data)?;
+                if matches!(
+                    command,
+                    Command::CasSetMetadata {
+                        expected_version: 0,
+                        ..
+                    } | Command::CreateMetadata { .. }
+                ) {
+                    return Err(RaftError::ProposalRejected(
+                        "metadata creation requires admission by the zone leader".into(),
+                    ));
+                }
                 if super::state_machine::volume_identity::writes(&command) {
                     return Err(RaftError::ProposalRejected(
                         "volume identity is assigned at founding".into(),
@@ -2915,6 +2945,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
 
         // 2. Persist entries and hard state
         if !ready.entries().is_empty() {
+            self.prepare_metadata_log(ready.entries())?;
             self.raw_node
                 .mut_store()
                 .append(ready.entries())

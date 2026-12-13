@@ -14,6 +14,7 @@ pub(crate) enum StorageProtocol {
     MountReferences,
     ParentMounts,
     MemberReaders,
+    MetadataPresence,
 }
 
 /// Reader floors that must be prepared on every full member joining a managed group.
@@ -33,10 +34,11 @@ pub enum MemberReader {
     FoundingMountGrants = 4096,
     MountUnlink = 8192,
     MountReplacement = 16384,
+    MetadataPresence = 32768,
 }
 
 impl MemberReader {
-    pub(crate) const ALL: [Self; 13] = [
+    pub(crate) const ALL: [Self; 14] = [
         Self::Files,
         Self::MountReferences,
         Self::ParentMounts,
@@ -50,6 +52,7 @@ impl MemberReader {
         Self::FoundingMountGrants,
         Self::MountUnlink,
         Self::MountReplacement,
+        Self::MetadataPresence,
     ];
 
     pub(crate) fn in_mask(mask: u16) -> impl Iterator<Item = Self> {
@@ -92,6 +95,7 @@ impl Command {
             | Self::ReserveNodeIdentity(_)
             | Self::ApplyReplicaIssuance(_)
             | Self::ActivateReplicaControl { .. } => Some(StorageProtocol::ReplicaControl),
+            Self::CreateMetadata { .. } => Some(StorageProtocol::MetadataPresence),
             Self::RequireMemberReader(_) => Some(StorageProtocol::MemberReaders),
             Self::ParentMount(_) => Some(StorageProtocol::ParentMounts),
             Self::MountReference(_) => Some(StorageProtocol::MountReferences),

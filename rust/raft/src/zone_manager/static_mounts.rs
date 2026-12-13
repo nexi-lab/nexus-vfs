@@ -52,15 +52,16 @@ impl ZoneManager {
             Some(Status::Mounted) => {}
             Some(_) => return Ok(false),
             None => {
+                if decl.subtree != contracts::VFS_ROOT
+                    && !bridge_block_on(self.rt().handle(), target.ensure_directory(&decl.subtree))?
+                {
+                    return Ok(false);
+                }
                 self.write_mount_entry(&zone, &key, &decl.zone, &decl.subtree)?;
                 self.ensure_links_count(&decl.zone, expected)?;
             }
         }
-        if decl.subtree == contracts::VFS_ROOT {
-            Ok(true)
-        } else {
-            self.ensure_dir_entry(&decl.zone, &decl.subtree)
-        }
+        Ok(true)
     }
 
     fn static_mount_parent(&self, root: &str, path: &str) -> Result<(String, String)> {

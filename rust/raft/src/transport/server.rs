@@ -685,6 +685,13 @@ async fn prepare_replica_control_reader<S: crate::raft::StateMachine + Send + Sy
     }))
 }
 
+fn log_codecs(node_id: u64) -> Response<super::proto::GetLogCodecsResponse> {
+    Response::new(super::proto::GetLogCodecsResponse {
+        node_id,
+        readers: vec![super::proto::StorageReader::MetadataPresence as i32],
+    })
+}
+
 fn requested_storage_reader(
     requested: i32,
     local_only: bool,
@@ -702,6 +709,7 @@ fn requested_storage_reader(
                         | crate::raft::MemberReader::OriginalMountAdoption
                         | crate::raft::MemberReader::FoundingMountGrants
                         | crate::raft::MemberReader::OriginalMountReconciliation
+                        | crate::raft::MemberReader::MetadataPresence
                 ))
                 && StorageReader::from(reader) as i32 == requested
         })
@@ -898,6 +906,20 @@ impl ZoneTransportServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for ZoneTransportServiceImpl {
+    async fn get_log_codecs(
+        &self,
+        request: Request<super::proto::GetLogCodecsRequest>,
+    ) -> std::result::Result<Response<super::proto::GetLogCodecsResponse>, Status> {
+        super::node_authority::authorize_data_zone(
+            request.extensions(),
+            &self.registry,
+            &request.get_ref().zone_id,
+        )?;
+        Ok(log_codecs(
+            self.registry.node_id_for_zone(&request.get_ref().zone_id),
+        ))
+    }
+
     async fn withdraw_mount(
         &self,
         request: Request<super::proto::MountWithdrawalCall>,
@@ -1546,6 +1568,8 @@ impl ZoneApiService for ZoneApiServiceImpl {
             }
         };
 
+        let cmd = cmd.into_live_proposal();
+
         // raw_command is also reachable over the generic public Propose RPC.
         // A missing dedicated file RPC does not isolate an enum variant. Return
         // a definite refusal before either direct or forwarded submission.
@@ -1563,7 +1587,8 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     "file proposals must be forwarded by a zone member",
                 ));
             }
-        } else if cmd.storage_protocol().is_some() {
+        } else if cmd.storage_protocol().is_some() && !matches!(cmd, Command::CreateMetadata { .. })
+        {
             return Err(Status::unimplemented(
                 "conditional metadata proposals are not activated",
             ));
@@ -3634,6 +3659,14 @@ impl WitnessServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for WitnessServiceImpl {
+    async fn get_log_codecs(
+        &self,
+        request: Request<super::proto::GetLogCodecsRequest>,
+    ) -> std::result::Result<Response<super::proto::GetLogCodecsResponse>, Status> {
+        super::node_authority::authenticated_node_id(request.extensions())?;
+        Ok(log_codecs(self.registry.node_id))
+    }
+
     async fn withdraw_mount(
         &self,
         request: Request<super::proto::MountWithdrawalCall>,

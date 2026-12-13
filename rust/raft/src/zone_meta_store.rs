@@ -201,6 +201,7 @@ fn register_cache_invalidator(
                 None => return,
             },
             Command::SetMetadata { key, .. }
+            | Command::CreateMetadata { key, .. }
             | Command::CasSetMetadata { key, .. }
             | Command::DeleteMetadata { key }
             | Command::WriteVersionedMetadata { key, .. }

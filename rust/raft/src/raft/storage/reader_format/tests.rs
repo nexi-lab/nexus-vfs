@@ -335,7 +335,7 @@ fn private_mount_reader_keeps_the_previous_membership_floor_and_index_across_reo
         .is_err());
     assert_eq!(disk.state.get(KEY_FIRST_INDEX).unwrap().unwrap(), bytes);
     let mut invalid = bytes;
-    invalid[8] |= 0x80;
+    invalid[9] |= 0x80; // reserved low-byte format bit, including in the wide encoding
     assert!(LogBoundary::decode(Some(&invalid)).is_err());
     let unknown_old = [MEMBER_FORMAT.as_slice(), &[0x80, 0], &1u64.to_be_bytes()].concat();
     assert!(LogBoundary::decode(Some(&unknown_old)).is_err());

@@ -1534,78 +1534,14 @@ impl ZoneManager {
         }
     }
 
-    /// Ensure the root `/` DT_DIR exists in `root_zone_id`. Returns
-    /// `Ok(false)` if this node is not the leader yet (caller should
-    /// retry on the next tick); `Ok(true)` once present.
     fn ensure_root_entry(&self, root_zone_id: &str) -> Result<bool> {
-        self.ensure_dir_entry(root_zone_id, contracts::VFS_ROOT)
-    }
-
-    /// Ensure a DT_DIR exists at `key` in `zone_id`.
-    ///
-    /// `/` is the zone's own root ([`Self::ensure_root_entry`]); a non-root key
-    /// is the root of the SUBTREE a mount exposes. Both need the same guarantee
-    /// for the same reason: `readdir` of a directory that was never written
-    /// answers "not found" rather than "empty", so a mount with nothing under
-    /// it yet would make `agent_list` on a fresh cluster an error instead of an
-    /// empty list.
-    ///
-    /// One function rather than two: before subtrees, a mount's listing landed
-    /// on the zone root, which `ensure_root_entry` had already created — so the
-    /// guarantee existed by accident of the key translation. Now that a mount
-    /// keys under its own subtree, it has to be stated.
-    ///
-    /// Returns `Ok(false)` when this node cannot reach the leader yet; the
-    /// topology tick retries.
-    fn ensure_dir_entry(&self, zone_id: &str, key: &str) -> Result<bool> {
-        let Some(node) = self.try_get_node(zone_id)? else {
+        let Some(zone) = self.try_get_zone(root_zone_id)? else {
             return Ok(false);
         };
-        let handle = self.rt().handle().clone();
-
-        let (exists, parent) = bridge_block_on(
-            &handle,
-            node.confirmed_read(|sm| -> Result<_> {
-                let exists = sm.namespace_view()?.directory_exists(key)?;
-                let owner = if key == contracts::VFS_ROOT && !exists {
-                    sm.mount_parent_identity()?
-                } else {
-                    None
-                };
-                Ok((exists, owner))
-            }),
-        )?;
-        if exists {
-            return Ok(true);
-        }
-        if let Some(parent) = parent {
-            use crate::raft::mount_parent::{Operation, Status};
-            let result = bridge_block_on(
-                &handle,
-                node.commit_parent_mount(Operation::EnableDeclarations { parent: parent.id }),
-            );
-            return match result {
-                Ok(outcome) => Ok(outcome.status == Status::Founded),
-                Err(error) => {
-                    tracing::debug!(zone = %zone_id, %error, "boot namespace root deferred");
-                    Ok(false)
-                }
-            };
-        }
-
-        // Try to write — propose forwards to leader if we're a follower
-        // and reachable; errors mean leader unreachable / not elected.
-        let bytes = encode_file_metadata(key, DT_DIR, zone_id, "");
-        match propose_set_metadata(&handle, &node, key, bytes) {
-            Ok(()) => {
-                tracing::info!("'{key}' created in zone '{zone_id}'");
-                Ok(true)
-            }
-            Err(err) => {
-                tracing::debug!("'{key}' creation in zone '{zone_id}' deferred: {}", err);
-                Ok(false)
-            }
-        }
+        bridge_block_on(
+            self.rt().handle(),
+            zone.ensure_directory(contracts::VFS_ROOT),
+        )
     }
 
     /// Publish the declared target and subtree at `local_path` in `parent_zone`.

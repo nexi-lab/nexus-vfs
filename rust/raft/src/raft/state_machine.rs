@@ -53,6 +53,8 @@ mod snapshot_image;
 #[cfg(feature = "consensus")]
 pub(crate) use snapshot_image::file_snapshot_image;
 mod storage_admission;
+#[cfg(feature = "consensus")]
+pub(crate) use storage_admission::snapshot_selects_metadata_presence;
 pub(crate) mod volume_identity;
 pub use conditional_metadata::VersionedMetadata;
 pub use record_guard::GuardedRecordMutation;
@@ -374,9 +376,42 @@ pub enum Command {
     ParentMount(Box<mount_parent::Operation>),
     /// Commit the minimum reader a member must offer for zone admission.
     RequireMemberReader(super::MemberReader),
+    /// Insert only if the metadata row is absent at the applied Raft index.
+    CreateMetadata {
+        key: String,
+        value: Vec<u8>,
+    },
+}
+
+enum MetadataCondition {
+    Absent,
+    Version(u32),
+}
+
+impl MetadataCondition {
+    fn matches(self, observed: Option<u32>) -> bool {
+        match self {
+            Self::Absent => observed.is_none(),
+            Self::Version(version) => observed.unwrap_or(0) == version,
+        }
+    }
 }
 
 impl Command {
+    /// Translate the public create-only comparison before selecting a leader or wire encoding.
+    /// Log replay always uses the original command unchanged.
+    #[cfg(feature = "consensus")]
+    pub(crate) fn into_live_proposal(self) -> Self {
+        match self {
+            Self::CasSetMetadata {
+                key,
+                value,
+                expected_version: 0,
+            } => Self::CreateMetadata { key, value },
+            command => command,
+        }
+    }
+
     pub(crate) fn zone_journal_write(&self) -> bool {
         matches!(self, Self::PutControlState { namespace, .. } | Self::DeleteControlState { namespace, .. } if namespace == contracts::CONTROL_NS_ZONE_OPS)
     }
@@ -411,6 +446,18 @@ impl Command {
                 "zone operation journal requires a committed Raft decision",
             ));
         }
+        if matches!(
+            self,
+            Self::CreateMetadata { .. }
+                | Self::CasSetMetadata {
+                    expected_version: 0,
+                    ..
+                }
+        ) {
+            return Err(super::RaftError::UnsupportedOperation(
+                "create-only metadata requires strong submission",
+            ));
+        }
         if self.is_lock_command() {
             return Err(super::RaftError::UnsupportedOperation(
                 "advisory lock mutations require a committed Raft result",
@@ -435,6 +482,7 @@ impl Command {
             Self::FileVersion(operation) => operation.metadata_key(),
             Self::SetMetadata { key, .. }
             | Self::DeleteMetadata { key }
+            | Self::CreateMetadata { key, .. }
             | Self::CasSetMetadata { key, .. }
             | Self::AdjustCounter { key, .. } => Some(key),
             _ => None,
@@ -1574,59 +1622,58 @@ impl FullStateMachine {
         Ok(CommandResult::Value(new_val.to_be_bytes().to_vec()))
     }
 
-    /// Apply CasSetMetadata command — atomic compare-and-swap on version.
-    ///
-    /// Reads the current value and conditionally writes within a **single
-    /// redb WriteTransaction**. This prevents TOCTOU races: no concurrent
-    /// writer can observe the same version and succeed.
+    fn compare_metadata_in_txn(
+        &self,
+        txn: &redb::WriteTransaction,
+        key: &str,
+        value: &[u8],
+        condition: MetadataCondition,
+    ) -> Result<CommandResult> {
+        let failed = |error: redb::StorageError| {
+            super::RaftError::Storage(format!("compare metadata: {error}"))
+        };
+        let mut rows = txn
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                self.metadata.name(),
+            ))
+            .map_err(|e| super::RaftError::Storage(format!("open metadata: {e}")))?;
+        let observed = rows
+            .get(key.as_bytes())
+            .map_err(failed)?
+            .map(|bytes| Self::extract_version(bytes.value()));
+        let version = observed.unwrap_or(0);
+        if !condition.matches(observed) {
+            return Ok(CommandResult::CasResult {
+                success: false,
+                current_version: version,
+            });
+        }
+        self.refresh_tracked_version(txn, key)?;
+        rows.insert(key.as_bytes(), value).map_err(failed)?;
+        Ok(CommandResult::CasResult {
+            success: true,
+            current_version: version + 1,
+        })
+    }
+
     fn apply_cas_set_metadata(
         &self,
         key: &str,
         value: &[u8],
         expected_version: u32,
     ) -> Result<CommandResult> {
-        let db = self.metadata.raw_db();
-        let table_def = redb::TableDefinition::<&[u8], &[u8]>::new(self.metadata.name());
-        let write_txn = db
+        let txn = self
+            .metadata
+            .raw_db()
             .begin_write()
             .map_err(|e| super::RaftError::Storage(e.to_string()))?;
-
-        let result;
-        {
-            let mut table = write_txn
-                .open_table(table_def)
-                .map_err(|e| super::RaftError::Storage(e.to_string()))?;
-
-            let current_version = match table
-                .get(key.as_bytes())
-                .map_err(|e: redb::StorageError| super::RaftError::Storage(e.to_string()))?
-            {
-                Some(guard) => Self::extract_version(guard.value()),
-                None => 0,
-            };
-
-            if current_version != expected_version {
-                result = CommandResult::CasResult {
-                    success: false,
-                    current_version,
-                };
-            } else {
-                table
-                    .insert(key.as_bytes(), value)
-                    .map_err(|e| super::RaftError::Storage(e.to_string()))?;
-
-                // The new version is embedded in `value` (serialized by Python).
-                // Return expected_version + 1 as a hint, but the authoritative
-                // version is in the serialized bytes.
-                result = CommandResult::CasResult {
-                    success: true,
-                    current_version: expected_version + 1,
-                };
-            }
-        }
-
-        write_txn
-            .commit()
+        let result = self.compare_metadata_in_txn(
+            &txn,
+            key,
+            value,
+            MetadataCondition::Version(expected_version),
+        )?;
+        txn.commit()
             .map_err(|e| super::RaftError::Storage(e.to_string()))?;
         Ok(result)
     }
@@ -1634,7 +1681,7 @@ impl FullStateMachine {
     /// Extract the version field from serialized FileMetadata.
     ///
     /// Supports both protobuf (field 9, varint) and JSON formats.
-    /// Returns 0 if extraction fails (treat as "never written").
+    /// Returns 0 when the row has no recognizable version.
     fn extract_version(bytes: &[u8]) -> u32 {
         // Try protobuf first: field 9 = tag (9 << 3 | 0) = 72 = 0x48
         // Scan for tag byte 0x48 followed by a varint
@@ -2203,7 +2250,7 @@ impl FullStateMachine {
     fn execute(&self, command: &Command) -> Result<CommandResult> {
         match command {
             Command::ParentMount(_) => Err(super::RaftError::InvalidState("parent mounts require consensus".into())),
-            Command::RequireMemberReader(_) | Command::MountReference(_) => Err(super::RaftError::InvalidState("member and mount formats require consensus".into())),
+            Command::CreateMetadata { .. } | Command::RequireMemberReader(_) | Command::MountReference(_) => Err(super::RaftError::InvalidState("member and mount formats require consensus".into())),
             Command::FileVersion(_) | Command::EnableFileFormat => Err(super::RaftError::InvalidState("file publication requires consensus".into())),
             Command::SetMetadata { key, value } => self.apply_set_metadata(key, value),
             Command::CasSetMetadata {
@@ -2395,37 +2442,19 @@ impl FullStateMachine {
                 Ok(CommandResult::Success)
             }
 
+            Command::CreateMetadata { key, value } => {
+                self.compare_metadata_in_txn(txn, key, value, MetadataCondition::Absent)
+            }
             Command::CasSetMetadata {
                 key,
                 value,
                 expected_version,
-            } => {
-                let mut table = txn
-                    .open_table(meta_def)
-                    .map_err(|e| super::RaftError::Storage(format!("open metadata: {e}")))?;
-                let current = table
-                    .get(key.as_bytes())
-                    .map_err(|e| super::RaftError::Storage(format!("get metadata: {e}")))?
-                    .map(|v| v.value().to_vec());
-                let current_version = match &current {
-                    Some(bytes) => Self::extract_version(bytes),
-                    None => 0,
-                };
-                if current_version != *expected_version {
-                    return Ok(CommandResult::CasResult {
-                        success: false,
-                        current_version,
-                    });
-                }
-                self.refresh_tracked_version(txn, key)?;
-                table
-                    .insert(key.as_bytes(), value.as_slice())
-                    .map_err(|e| super::RaftError::Storage(format!("insert metadata: {e}")))?;
-                Ok(CommandResult::CasResult {
-                    success: true,
-                    current_version: expected_version + 1,
-                })
-            }
+            } => self.compare_metadata_in_txn(
+                txn,
+                key,
+                value,
+                MetadataCondition::Version(*expected_version),
+            ),
 
             Command::DeleteMetadata { key } => {
                 self.refresh_tracked_version(txn, key)?;
@@ -4704,6 +4733,74 @@ mod tests {
         let lock = sm2.get_lock("/rw/f").unwrap().unwrap();
         assert_eq!(lock.holders[0].lock_id, "r1");
         assert_eq!(lock.max_holders, 3);
+    }
+
+    #[test]
+    fn create_only_preserves_presence_and_replays_historical_zero_comparisons() {
+        // Released bincode encoding of CasSetMetadata("/x", b"old", 0).
+        let history = [
+            5, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, b'/', b'x', 3, 0, 0, 0, 0, 0, 0, 0, b'o', b'l',
+            b'd', 0, 0, 0, 0,
+        ];
+        let historical: Command = bincode::deserialize(&history).unwrap();
+        let store = RedbStore::open_temporary().unwrap();
+        let mut sm = FullStateMachine::new(&store).unwrap();
+        sm.apply(
+            1,
+            &Command::SetMetadata {
+                key: "/x".into(),
+                value: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            sm.apply(2, &historical).unwrap(),
+            CommandResult::CasResult {
+                success: true,
+                current_version: 1
+            }
+        ));
+        assert_eq!(
+            sm.get_metadata("/x").unwrap().as_deref(),
+            Some(b"old".as_slice())
+        );
+
+        for (index, value) in [
+            Vec::new(),
+            vec![0x48, 0],
+            br#"{"version":0}"#.to_vec(),
+            Vec::from("no version"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("/present-{index}");
+            sm.apply(3 + index as u64, &Command::SetMetadata { key, value })
+                .unwrap();
+        }
+        let snapshot = sm.snapshot().unwrap();
+        let restored_store = RedbStore::open_temporary().unwrap();
+        let mut restored = FullStateMachine::new(&restored_store).unwrap();
+        restored.restore_snapshot(&snapshot).unwrap();
+        for index in 0..4 {
+            let key = format!("/present-{index}");
+            let original = sm.get_metadata(&key).unwrap().unwrap();
+            let create = Command::CreateMetadata {
+                key: key.clone(),
+                value: b"new".to_vec(),
+            };
+            for state in [&mut sm, &mut restored] {
+                assert!(matches!(
+                    state.apply(7 + index, &create).unwrap(),
+                    CommandResult::CasResult {
+                        success: false,
+                        current_version: 0
+                    }
+                ));
+                assert_eq!(state.get_metadata(&key).unwrap().as_ref(), Some(&original));
+                assert!(state.apply_local(&create).is_err());
+            }
+        }
     }
 
     #[test]

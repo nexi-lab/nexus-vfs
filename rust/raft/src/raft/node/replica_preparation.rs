@@ -184,23 +184,17 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             for address in remote {
                 let data_learner = matches!(reader, ReaderPreparation::FullMember(_))
                     && observed.data_learner(&context.zone_id, address.id, None);
-                let mut client = context
-                    .client_pool
-                    .storage_recipient(&address, data_learner)
-                    .await
-                    .map_err(|error| ReplicaPreparationError::Member {
-                        member: address.id,
-                        error: Box::new(error),
-                    })?;
+                let pool = &context.client_pool;
+                let zone = &context.zone_id;
                 match reader {
                     ReaderPreparation::ReplicaControl => {
-                        client
-                            .prepare_replica_control_transport(&context.zone_id)
-                            .await
+                        match pool.storage_recipient(&address, false).await {
+                            Ok(mut client) => client.prepare_replica_control_transport(zone).await,
+                            Err(error) => Err(error),
+                        }
                     }
                     ReaderPreparation::FullMember(domain) => {
-                        client
-                            .prepare_local_reader_for(&context.zone_id, domain, None)
+                        pool.qualify_log_reader(&address, zone, domain, data_learner, None)
                             .await
                     }
                 }

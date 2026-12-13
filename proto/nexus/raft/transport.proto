@@ -21,6 +21,8 @@ service ZoneTransportService {
   // (raft-rs's native format). This is the standard pattern (etcd, tikv) for
   // routing all raft-rs internal message types (~15 types) through a single RPC.
   rpc StepMessage(StepMessageRequest) returns (StepMessageResponse);
+  // Read the installed process's data-log codecs without opening or changing a zone.
+  rpc GetLogCodecs(GetLogCodecsRequest) returns (GetLogCodecsResponse);
 
   // Versioned reader boundary for the storage command dialect through
   // replica-issuance-v1. Every required exchange uses this RPC, including
@@ -342,6 +344,7 @@ enum StorageReader {
   STORAGE_READER_FOUNDING_MOUNT_GRANTS = 12;
   STORAGE_READER_MOUNT_UNLINK = 13;
   STORAGE_READER_MOUNT_REPLACEMENT = 14;
+  STORAGE_READER_METADATA_PRESENCE = 15;
 }
 // Identifies one committed parent queue head. Only a grant or release can be selected.
 message QueuedMountTransfer {
@@ -619,6 +622,14 @@ message QueryResponse {
   optional string error = 2;
   optional string leader_address = 3;
   optional RaftQueryResponse result = 4;
+}
+
+message GetLogCodecsRequest {
+  string zone_id = 1;
+}
+message GetLogCodecsResponse {
+  uint64 node_id = 1;
+  repeated StorageReader readers = 2;
 }
 
 // GetClusterInfoRequest requests cluster information.

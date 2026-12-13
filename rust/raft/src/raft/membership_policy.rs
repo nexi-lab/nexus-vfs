@@ -31,6 +31,7 @@ pub struct StorageReaders {
     pub mount_withdrawals: bool,
     pub mount_unlink: bool,
     pub mount_replacement: bool,
+    pub metadata_presence: bool,
     pub private_mounts: bool,
     pub original_mount_target: bool,
     pub original_mount_adoption: bool,
@@ -51,6 +52,7 @@ impl StorageReaders {
             MemberReader::MountWithdrawals => self.mount_withdrawals,
             MemberReader::MountUnlink => self.mount_unlink,
             MemberReader::MountReplacement => self.mount_replacement,
+            MemberReader::MetadataPresence => self.metadata_presence,
             MemberReader::PrivateMounts => self.private_mounts,
             MemberReader::OriginalMountTarget => self.original_mount_target,
             MemberReader::OriginalMountAdoption => self.original_mount_adoption,
@@ -71,6 +73,7 @@ impl StorageReaders {
             mount_withdrawals: super::MemberReader::MountWithdrawals.included(mask),
             mount_unlink: super::MemberReader::MountUnlink.included(mask),
             mount_replacement: super::MemberReader::MountReplacement.included(mask),
+            metadata_presence: super::MemberReader::MetadataPresence.included(mask),
             private_mounts: super::MemberReader::PrivateMounts.included(mask),
             original_mount_target: super::MemberReader::OriginalMountTarget.included(mask),
             original_mount_adoption: super::MemberReader::OriginalMountAdoption.included(mask),
@@ -106,6 +109,15 @@ impl MembershipPolicy {
                 return Err(RaftError::Config(
                     "membership selection requires a prepared managed member".into(),
                 ));
+            }
+            if let Command::CreateMetadata { .. } = &command {
+                return if readers.metadata_presence {
+                    Ok(())
+                } else {
+                    Err(RaftError::Config(
+                        "metadata creation requires a prepared reader".into(),
+                    ))
+                };
             }
             let qualified_replica = readers.replica_control
                 && protocol == Some(super::storage_protocol::StorageProtocol::ReplicaControl);

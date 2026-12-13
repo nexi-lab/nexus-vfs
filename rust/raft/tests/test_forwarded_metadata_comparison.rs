@@ -102,3 +102,53 @@ async fn create_only_keeps_versionless_rows_on_the_leader_and_via_a_learner() {
     stop(leader).await;
     assert_eq!(observations, [((false, 0), true); 2]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_creators_commit_one_image_and_an_offline_learner_does_not_block_the_next_key() {
+    use std::sync::{Arc, Barrier};
+
+    let founder = Node::new();
+    let follower = Node::new();
+    let leader = found(&founder, vec![]).await;
+    let peer = follower.start(vec![founder.endpoint()]).await;
+    join_as_learner(&peer, &follower, &founder, &follower.bind).await;
+    eventually("a leader for the learner", || async {
+        consensus(&peer).leader_id() == Some(founder.id)
+    })
+    .await;
+    let primary = leader.get_zone(ZONE).unwrap();
+    let learner = peer.get_zone(ZONE).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let create = |zone: Arc<nexus_raft::zone_handle::ZoneHandle>, byte, barrier: Arc<Barrier>| {
+        tokio::task::spawn_blocking(move || {
+            barrier.wait();
+            zone.cas_set_metadata("/race", vec![byte], 0, Consistency::Sc)
+        })
+    };
+    let a = create(primary.clone(), 1, barrier.clone());
+    let b = create(learner.clone(), 2, barrier);
+    let a = a.await.unwrap().unwrap();
+    let b = b.await.unwrap().unwrap();
+    assert!(matches!(
+        (a, b),
+        ((true, 1), (false, 0)) | ((false, 0), (true, 1))
+    ));
+    let winner = vec![if a.0 { 1 } else { 2 }];
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(learner.get_metadata("/race").unwrap(), Some(winner))
+    })
+    .await
+    .unwrap();
+    stop(peer).await;
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(
+            primary
+                .cas_set_metadata("/next", vec![3], 0, Consistency::Sc)
+                .unwrap(),
+            (true, 1)
+        );
+    })
+    .await
+    .unwrap();
+    stop(leader).await;
+}

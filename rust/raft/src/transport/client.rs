@@ -245,6 +245,41 @@ impl RaftClientPool {
         self.get_for_role(address, role).await
     }
 
+    pub(crate) async fn qualify_log_reader(
+        &self,
+        address: &NodeAddress,
+        zone: &str,
+        reader: crate::raft::MemberReader,
+        data_learner: bool,
+        joining: Option<super::proto::JoiningStorageMember>,
+    ) -> Result<()> {
+        if reader == crate::raft::MemberReader::MetadataPresence {
+            let mut client = self.get(address).await?;
+            let codecs = client
+                .inner_mut()?
+                .get_log_codecs(super::proto::GetLogCodecsRequest {
+                    zone_id: zone.to_owned(),
+                })
+                .await?
+                .into_inner();
+            if codecs.node_id != address.id
+                || !codecs
+                    .readers
+                    .contains(&(super::proto::StorageReader::from(reader) as i32))
+            {
+                return Err(TransportError::Rpc(format!(
+                    "member {} did not confirm the {reader:?} log codec",
+                    address.id
+                )));
+            }
+            return Ok(());
+        }
+        self.storage_recipient(address, data_learner)
+            .await?
+            .prepare_local_reader_for(zone, reader, joining)
+            .await
+    }
+
     async fn get_for_role(&self, addr: &NodeAddress, role: PeerRole) -> Result<RaftClient> {
         let key = (addr.id, role);
         // Reuse a still-fresh cached client. Otherwise record whether we are

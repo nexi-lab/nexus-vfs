@@ -40,7 +40,7 @@ fn applied_row<'a>(
 
         (Command::SetMetadata { key, value }, CommandResult::Success)
         | (
-            Command::CasSetMetadata { key, value, .. },
+            Command::CasSetMetadata { key, value, .. } | Command::CreateMetadata { key, value },
             CommandResult::CasResult { success: true, .. },
         ) => Some((key, Some(value))),
         (Command::DeleteMetadata { key }, CommandResult::Success)

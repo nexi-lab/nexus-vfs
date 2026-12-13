@@ -218,16 +218,29 @@ impl ZoneHandle {
             self.node
                 .confirmed_read(|sm| sm.declared_slot(self.zone_id(), path, selection))
         };
+        let prepare_directory = || async {
+            if mode == DeclarationMode::Reconcile
+                && selection.subtree != contracts::VFS_ROOT
+                && !target.ensure_directory(&selection.subtree).await?
+            {
+                return Err(RaftError::ProposalRejected(
+                    "declared directory changed during creation".into(),
+                ));
+            }
+            Ok(())
+        };
         let (parent, slot) = match observe().await? {
             DeclaredSlot::Published(slot) => {
+                prepare_directory().await?;
                 return self
                     .confirm_declared_mount(path, target, &slot)
                     .await
-                    .map(Some)
+                    .map(Some);
             }
             DeclaredSlot::DifferentSubtree { parent, generation }
                 if mode == DeclarationMode::Reconcile =>
             {
+                prepare_directory().await?;
                 let out = self
                     .node
                     .commit_parent_mount(Operation::ReconcileDeclaration(FounderDeclaration {
@@ -249,6 +262,7 @@ impl ZoneHandle {
                     .map(Some);
             }
             DeclaredSlot::Replacing { parent, successor } if mode == DeclarationMode::Reconcile => {
+                prepare_directory().await?;
                 return self
                     .finish_declared_replacement(path, target, selection, parent, successor)
                     .await
@@ -277,6 +291,10 @@ impl ZoneHandle {
             }
         };
         let status = match slot {
+            Some(Status::Pending) => {
+                prepare_directory().await?;
+                Status::Pending
+            }
             Some(status) => status,
             None if grants == TargetGrants::Closed => {
                 return Ok(Some(Status::TargetRefused(Decision::Closed)))
@@ -295,6 +313,7 @@ impl ZoneHandle {
                         return Ok(Some(activation.status));
                     }
                 }
+                prepare_directory().await?;
                 let operation = match mode {
                     DeclarationMode::Reconcile => {
                         Operation::ReconcileDeclaration(FounderDeclaration {
