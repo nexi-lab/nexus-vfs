@@ -106,7 +106,22 @@ fn boot_declaration_and_operator_keep_separate_grants_across_restarts() {
         initial,
         "unchanged boot committed a parent write"
     );
-    assert!(!declare(&backend, "/west"));
+    // Discovery and ordinary mounts cannot revise the founder or the operator's grant.
+    assert!(backend
+        .zm
+        .mount_subtree(PARENT, PATH, TARGET, "/west", true)
+        .is_err());
+    backend
+        .zm
+        .bootstrap_static(
+            &[],
+            &std::collections::BTreeMap::from([(
+                "/team".into(),
+                MountDecl::subtree_of(TARGET, "/west"),
+            )]),
+        )
+        .unwrap();
+    assert!(!backend.zm.apply_topology(PARENT).unwrap());
     assert!(backend
         .zm
         .get_zone(TARGET)
@@ -131,6 +146,15 @@ fn boot_declaration_and_operator_keep_separate_grants_across_restarts() {
         (row.entry_type, row.target_subtree.as_str()),
         (DT_MOUNT, "/east")
     );
+    assert!(declare(&backend, "/west"));
+    let revised = view(&backend).2.unwrap();
+    assert_ne!(revised, boot);
+    assert_grants(&backend, boot, false);
+    assert_grants(&backend, revised, true);
+    assert_eq!(
+        backend.zm.get_links_count_linearizable(TARGET).unwrap(),
+        Some(2)
+    );
     let release = backend
         .zone_unmount(&ZoneUnmountRequest {
             parent: Some(PARENT.into()),
@@ -141,6 +165,7 @@ fn boot_declaration_and_operator_keep_separate_grants_across_restarts() {
         .unwrap();
     assert_eq!(release.mount.unwrap().i_links_count, 1);
     assert_grants(&backend, boot, false);
+    assert_grants(&backend, revised, false);
     assert!(declare(&backend, "/west"));
     let fresh = view(&backend).2.unwrap();
     assert_ne!(fresh, boot);

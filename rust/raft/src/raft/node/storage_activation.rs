@@ -316,7 +316,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             let active = match op.as_ref() {
                 ParentOp::Found(_) | ParentOp::AdoptOriginal(_) => None,
                 ParentOp::Unlink { .. } => Some(MemberReader::MountWithdrawals),
-                ParentOp::ReplaceDeclaration(_) => Some(MemberReader::MountDeclarations),
+                ParentOp::ReconcileDeclaration(_) => Some(MemberReader::MountDeclarations),
                 ParentOp::EnableWithdrawals { .. }
                 | ParentOp::EnableDeclarations { .. }
                 | ParentOp::EnableReceipts { .. } => Some(MemberReader::ParentMounts),

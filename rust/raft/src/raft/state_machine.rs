@@ -1525,7 +1525,7 @@ impl FullStateMachine {
         }
         #[cfg(all(feature = "grpc", has_protos))]
         if matches!(command, Command::ParentMount(op) if matches!(**op,
-            mount_parent::Operation::Withdraw { .. } | mount_parent::Operation::Unlink { .. } | mount_parent::Operation::ReplaceDeclaration(_)))
+            mount_parent::Operation::Withdraw { .. } | mount_parent::Operation::Unlink { .. } | mount_parent::Operation::ReconcileDeclaration(_)))
             && matches!(result, CommandResult::ParentMount(out) if out.status == mount_parent::Status::Pending)
         {
             self.mount_withdrawal_wakeup.notify_one();

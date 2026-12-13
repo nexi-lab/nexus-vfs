@@ -2,7 +2,7 @@
 use super::ZoneHandle;
 use crate::raft::{
     mount_parent::{
-        DeclaredReplacement, DeclaredSlot, Id, Intent, MountNamespace, Operation, Outcome, Parent,
+        DeclaredSlot, FounderDeclaration, Id, Intent, MountNamespace, Operation, Outcome, Parent,
         SelectedMount, Selection, Status,
     },
     mount_references::{Decision, Operation as Transfer, Receipt},
@@ -225,10 +225,10 @@ impl ZoneHandle {
             {
                 let out = self
                     .node
-                    .commit_parent_mount(Operation::ReplaceDeclaration(DeclaredReplacement {
+                    .commit_parent_mount(Operation::ReconcileDeclaration(FounderDeclaration {
                         parent,
                         path: path.to_owned(),
-                        previous: generation,
+                        previous: Some(generation),
                         selection: selection.clone(),
                     }))
                     .await?;
@@ -290,14 +290,22 @@ impl ZoneHandle {
                         return Ok(Some(activation.status));
                     }
                 }
-                self.node
-                    .commit_parent_mount(Operation::Declare {
+                let operation = match mode {
+                    DeclarationMode::Reconcile => {
+                        Operation::ReconcileDeclaration(FounderDeclaration {
+                            parent,
+                            path: path.to_owned(),
+                            previous: None,
+                            selection: selection.clone(),
+                        })
+                    }
+                    DeclarationMode::Create => Operation::Declare {
                         parent,
                         path: path.to_owned(),
                         selection: selection.clone(),
-                    })
-                    .await?
-                    .status
+                    },
+                };
+                self.node.commit_parent_mount(operation).await?.status
             }
         };
         match status {

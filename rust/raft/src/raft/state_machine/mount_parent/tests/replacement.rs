@@ -9,20 +9,21 @@ fn declaration() -> (Operation, Selection) {
         unreachable!()
     };
     (
-        Operation::Declare {
+        Operation::ReconcileDeclaration(FounderDeclaration {
             parent: P,
             path,
+            previous: None,
             selection: selection.clone(),
-        },
+        }),
         selection,
     )
 }
 
 fn switch(previous: u64, next: &Selection) -> Operation {
-    Operation::ReplaceDeclaration(DeclaredReplacement {
+    Operation::ReconcileDeclaration(FounderDeclaration {
         parent: P,
         path: PATH.into(),
-        previous,
+        previous: Some(previous),
         selection: next.clone(),
     })
 }
