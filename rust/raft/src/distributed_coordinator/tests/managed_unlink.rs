@@ -125,7 +125,7 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
         .unwrap();
     assert!(result.hit);
     assert_eq!(result.entry_type, kernel::meta_store::DT_MOUNT);
-    assert!(row("/east").is_none());
+    assert!(root.get_metadata("/east").unwrap().is_none());
     assert_eq!(row("/all"), Some(survivor));
     assert_eq!(
         manager.get_links_count_linearizable("archive").unwrap(),
@@ -156,7 +156,7 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
         .unwrap();
     assert!(unlink.hit);
     assert_eq!(unlink.entry_type, kernel::meta_store::DT_MOUNT);
-    assert!(row("/east").is_none());
+    assert!(root.get_metadata("/east").unwrap().is_none());
     assert!(row("/all").is_some());
     assert!(archive_store.exists("/docs").unwrap());
     assert_eq!(
@@ -198,12 +198,7 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
         .unwrap()
         .unwrap();
     assert!(result.hit);
-    assert_eq!(
-        decode_file_metadata(&archive.get_metadata("/docs/shelf").unwrap().unwrap())
-            .unwrap()
-            .entry_type,
-        i32::from(DT_DIR)
-    );
+    assert!(archive.get_metadata("/docs/shelf").unwrap().is_none());
     assert_eq!(row("/shelf"), Some(original_shelf));
     assert_eq!(
         manager.get_links_count_linearizable("library").unwrap(),
@@ -212,6 +207,11 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
     assert_eq!(
         manager.unmount("root", "/desk").unwrap().as_deref(),
         Some("archive")
+    );
+    let directory = root.get_metadata("/desk").unwrap().unwrap();
+    assert_eq!(
+        decode_file_metadata(&directory).unwrap().entry_type,
+        i32::from(DT_DIR)
     );
     let last = api
         .zone_unmount(&ZoneUnmountRequest {
@@ -284,7 +284,11 @@ fn a_cold_parent_finishes_an_interrupted_kernel_release_without_a_caller() {
                 .await
                 .unwrap();
             assert!(!source
-                .confirmed_read(|sm| sm.mount_release_settled(s.parent, s.generation))
+                .confirmed_read(|sm| sm.mount_release_settled(
+                    s.parent,
+                    s.generation,
+                    crate::raft::mount_parent::Disposition::RestoreDirectory
+                ))
                 .await
                 .unwrap());
             (s.parent, s.generation)
@@ -310,7 +314,13 @@ fn a_cold_parent_finishes_an_interrupted_kernel_release_without_a_caller() {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if source
-                    .confirmed_read(|sm| sm.mount_release_settled(parent_id, generation))
+                    .confirmed_read(|sm| {
+                        sm.mount_release_settled(
+                            parent_id,
+                            generation,
+                            crate::raft::mount_parent::Disposition::RestoreDirectory,
+                        )
+                    })
                     .await
                     .unwrap()
                 {

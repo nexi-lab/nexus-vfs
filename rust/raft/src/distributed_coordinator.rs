@@ -1578,7 +1578,12 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
             .filter(|p| p.consensus_node().coherence_id() == store_id)
             .ok_or_else(|| format!("mount parent {parent_zone} changed"))?;
         manager
-            .withdraw_mount(&parent, key, Some(target_zone))
+            .withdraw_mount(
+                &parent,
+                key,
+                Some(target_zone),
+                crate::raft::mount_parent::Disposition::Unlink,
+            )
             .map(|target| target.is_some())
             .map_err(|e| e.to_string())
     }

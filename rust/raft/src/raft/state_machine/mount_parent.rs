@@ -95,6 +95,11 @@ pub enum Operation {
         generation: u64,
     },
     AdoptOriginal(OriginalMount),
+    Unlink {
+        parent: Id,
+        path: String,
+        generation: u64,
+    },
 }
 
 #[cfg(feature = "consensus")]
@@ -103,6 +108,7 @@ impl Operation {
         use crate::raft::MemberReader;
         match self {
             Self::AdoptOriginal(_) => MemberReader::OriginalMountAdoption,
+            Self::Unlink { .. } => MemberReader::MountUnlink,
             Self::EnableWithdrawals { .. } | Self::Withdraw { .. } => {
                 MemberReader::MountWithdrawals
             }
@@ -123,7 +129,7 @@ impl Operation {
         &self,
         state: &impl crate::raft::StateMachine,
     ) -> crate::raft::Result<bool> {
-        if matches!(self, Self::AdoptOriginal(_)) {
+        if matches!(self, Self::AdoptOriginal(_) | Self::Unlink { .. }) {
             return Ok(!state.parent_reader_active(self.reader())?);
         }
         Ok(self.activates_reader())
@@ -134,6 +140,7 @@ impl Operation {
             self,
             Self::Found(_)
                 | Self::AdoptOriginal(_)
+                | Self::Unlink { .. }
                 | Self::EnableReceipts { .. }
                 | Self::EnableDeclarations { .. }
                 | Self::EnableWithdrawals { .. }
@@ -142,11 +149,18 @@ impl Operation {
 }
 
 #[cfg(all(feature = "grpc", has_protos))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Disposition {
+    RestoreDirectory,
+    Unlink,
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
 pub(crate) struct SelectedMount {
     pub parent: Id,
     pub generation: u64,
     pub target: Selection,
-    pub pending: bool,
+    pub pending: Option<Disposition>,
     pub enabled: bool,
     pub(super) original_image: Option<[u8; 32]>,
 }
@@ -203,14 +217,18 @@ pub struct Outcome {
     pub status: Status,
     pub generation: Option<u64>,
     row: Option<(String, Vec<u8>)>,
+    #[cfg(feature = "grpc")]
+    #[serde(skip)]
+    removed: Option<String>,
 }
 
 impl Outcome {
     #[cfg(feature = "grpc")]
-    pub(crate) fn applied_row(&self) -> Option<(&str, &[u8])> {
+    pub(crate) fn applied_row(&self) -> Option<(&str, Option<&[u8]>)> {
         self.row
             .as_ref()
-            .map(|(key, bytes)| (key.as_str(), bytes.as_slice()))
+            .map(|(key, bytes)| (key.as_str(), Some(bytes.as_slice())))
+            .or_else(|| self.removed.as_deref().map(|key| (key, None)))
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
@@ -219,6 +237,7 @@ impl Outcome {
             status,
             generation: None,
             row: None,
+            removed: None,
         }
     }
 }

@@ -19,7 +19,8 @@ const ALL_READERS: u16 = LEGACY_READERS
     | MemberReader::OriginalMountTarget as u16
     | MemberReader::OriginalMountAdoption as u16
     | MemberReader::OriginalMountReconciliation as u16
-    | MemberReader::FoundingMountGrants as u16;
+    | MemberReader::FoundingMountGrants as u16
+    | MemberReader::MountUnlink as u16;
 const BOTH: u16 = REPLICA_CONTROL | FILE_BODIES;
 const MEMBER_FORMAT: &[u8; 8] = b"NXRMEM01";
 const WIDE_MEMBER_FORMAT: &[u8; 8] = b"NXRMEM02";

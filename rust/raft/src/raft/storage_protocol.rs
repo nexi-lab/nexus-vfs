@@ -31,10 +31,11 @@ pub enum MemberReader {
     OriginalMountAdoption = 1024,
     OriginalMountReconciliation = 2048,
     FoundingMountGrants = 4096,
+    MountUnlink = 8192,
 }
 
 impl MemberReader {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Files,
         Self::MountReferences,
         Self::ParentMounts,
@@ -46,6 +47,7 @@ impl MemberReader {
         Self::OriginalMountAdoption,
         Self::OriginalMountReconciliation,
         Self::FoundingMountGrants,
+        Self::MountUnlink,
     ];
 
     pub(crate) fn in_mask(mask: u16) -> impl Iterator<Item = Self> {

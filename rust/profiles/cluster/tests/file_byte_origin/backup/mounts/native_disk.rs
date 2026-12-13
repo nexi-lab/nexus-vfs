@@ -155,6 +155,10 @@ async fn recovered_namespace_detaches_one_disk_alias_and_acquires_one_new_volume
         target_inventory(&member.data, "library")["reference_count"],
         before - 1
     );
+    let parent = nexus_raft::prelude::RedbStore::open(member.data.join("root/sm")).unwrap();
+    let state = nexus_raft::raft::FullStateMachine::new(&parent).unwrap();
+    assert!(state.get_metadata("/shelf").unwrap().is_none());
+    drop((state, parent));
     let after = json_output(super::inspect(&member.data, "root", &["--mounts"]));
     let remaining: Vec<_> = after["published_mounts"]
         .as_array()

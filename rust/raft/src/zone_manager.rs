@@ -2023,7 +2023,12 @@ impl ZoneManager {
         let parent = self.try_get_zone(parent_zone_id)?.ok_or_else(|| {
             RaftError::InvalidState(format!("Parent zone '{parent_zone_id}' not found"))
         })?;
-        if let Some(target) = self.withdraw_mount(&parent, mount_path, None)? {
+        if let Some(target) = self.withdraw_mount(
+            &parent,
+            mount_path,
+            None,
+            crate::raft::mount_parent::Disposition::RestoreDirectory,
+        )? {
             return Ok(Some(target));
         }
         let parent_node = parent.consensus_node();

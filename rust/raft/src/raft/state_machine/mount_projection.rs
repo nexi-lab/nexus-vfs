@@ -36,9 +36,7 @@ fn applied_row<'a>(
     result: &'a CommandResult,
 ) -> Option<(&'a str, Option<&'a [u8]>)> {
     match (command, result) {
-        (Command::ParentMount(_), CommandResult::ParentMount(outcome)) => {
-            outcome.applied_row().map(|(key, row)| (key, Some(row)))
-        }
+        (Command::ParentMount(_), CommandResult::ParentMount(outcome)) => outcome.applied_row(),
 
         (Command::SetMetadata { key, value }, CommandResult::Success)
         | (
