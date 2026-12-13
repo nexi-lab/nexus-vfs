@@ -249,49 +249,73 @@ impl ZoneRuntimeBackend {
         // CREATED/ALREADY_PRESENT wording may differ from what a peer would
         // report — the cluster-facts read-back below is the physical truth.
         let existed = self.zm.get_zone(&req.zone_id).is_some();
-        if let Err(e) = self.zm.found_federation_zone(&req.zone_id) {
-            return self.fail(
-                &header.operation_id,
-                map_raft_err(e),
-                "create",
-                &req.zone_id,
-            );
-        }
+        let group = match self.zm.found_federation_zone(&req.zone_id) {
+            Ok(group) => group,
+            Err(e) => {
+                return self.fail(
+                    &header.operation_id,
+                    map_raft_err(e),
+                    "create",
+                    &req.zone_id,
+                )
+            }
+        };
         let outcome = if existed {
             OUTCOME_ALREADY_PRESENT
         } else {
             OUTCOME_CREATED
         };
-        let mut facts = self.cluster_facts_caught_up(&req.zone_id);
-        facts.has_store = facts.has_store && self.zm.hosts_zone(&req.zone_id);
-        // A joiner opens its stores before the leader admits it. Only a
-        // formed group can substantiate a terminal create receipt.
-        if !facts.has_store
-            || facts.commit_index == 0
-            || (facts.voter_count == 0 && facts.witness_count == 0)
-        {
-            return self.fail(
-                &header.operation_id,
-                ZoneRuntimeError::Unavailable(format!(
-                    "committed Raft membership for zone '{}' is not yet visible here",
-                    req.zone_id
-                )),
-                "create",
-                &req.zone_id,
-            );
-        }
+        let (facts, volume) = match self.confirm_created_zone(&group) {
+            Ok(result) => result,
+            Err(error) => return self.fail(&header.operation_id, error, "create", &req.zone_id),
+        };
         let mut receipt = base_receipt(&header.operation_id, &req.zone_id, "create", outcome);
-        receipt.cluster = Some(facts);
         receipt.evidence = vec![
             "zone_id passed TenantZoneIdCreate admission".to_string(),
             format!(
                 "hosts_zone={} voters={} commit_index={}",
-                self.zm.hosts_zone(&req.zone_id),
-                receipt.cluster.as_ref().map_or(0, |c| c.voter_count),
-                receipt.cluster.as_ref().map_or(0, |c| c.commit_index),
+                facts.has_store, facts.voter_count, facts.commit_index,
             ),
         ];
+        if let Some(id) = volume {
+            receipt.evidence.push(format!("physical volume {id}"));
+        }
+        receipt.cluster = Some(facts);
         self.complete(&header.operation_id, &req.zone_id, receipt)
+    }
+
+    fn confirm_created_zone(
+        &self,
+        group: &crate::ZoneHandle,
+    ) -> Result<(ClusterFacts, Option<uuid::Uuid>), ZoneRuntimeError> {
+        let zone = group.zone_id();
+        let node = group.consensus_node();
+        // An unadmitted joiner can have local stores with no formed group.
+        if node.voters().is_empty() || !self.zm.hosts_zone(zone) {
+            return Err(ZoneRuntimeError::Unavailable(format!(
+                "committed Raft membership for zone '{zone}' is not yet visible here"
+            )));
+        }
+        // The first voter is committed at bootstrap. The next election commits
+        // the founding entry. Read both the identity and status from this group.
+        let volume = lib::rt::block_on_via(&group.runtime_handle(), async {
+            tokio::time::timeout(
+                CATCHUP_BUDGET,
+                node.read_linearizable(|sm| sm.volume_identity()),
+            )
+            .await
+            .map_err(|_| RaftError::ReadBarrierTimeout)??
+        })
+        .map_err(|e| {
+            ZoneRuntimeError::Unavailable(format!(
+                "cannot confirm creation of zone '{zone}' through its Raft quorum: {e}"
+            ))
+        })?;
+        let facts = Self::cluster_facts(self.zm.resident_cluster_status(zone, &node));
+        Ok((
+            facts,
+            volume.map(|physical| uuid::Uuid::from_bytes(physical.id())),
+        ))
     }
 
     /// Join an existing zone (R9/D2): host its replica and request membership
@@ -797,7 +821,10 @@ impl ZoneRuntimeBackend {
             let node = handle.consensus_node();
             wait_until_caught_up(&node, zone_id, CATCHUP_BUDGET);
         }
-        let status = self.zm.cluster_status(zone_id);
+        Self::cluster_facts(self.zm.cluster_status(zone_id))
+    }
+
+    fn cluster_facts(status: crate::zone_manager::ClusterStatus) -> ClusterFacts {
         let replication = status.replication;
         ClusterFacts {
             has_store: status.has_store,

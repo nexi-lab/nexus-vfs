@@ -260,6 +260,7 @@ async fn an_alias_published_during_rollback_remains_readable_after_upgrade() {
     let path = "/published/ledger";
     let mut original = None;
     let mut founding = None;
+    let mut create_receipt = None;
     for (stage, bin, data) in [
         ("found", common::bin(), &data),
         ("rollback", released.as_str(), &data),
@@ -276,12 +277,13 @@ async fn an_alias_published_during_rollback_remains_readable_after_upgrade() {
             .await
             .unwrap();
         let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
-        let create = operator
+        let mut create = operator
             .zone_create("library", "create-library", "")
             .await
             .unwrap();
         assert_eq!(create.outcome, "CREATED");
         assert_eq!(create.replayed, stage != "found");
+        create.replayed = false;
         if stage == "found" {
             let mut group =
                 RaftApiClient::connect(&format!("http://{address}"), ClientConfig::default())
@@ -297,9 +299,15 @@ async fn an_alias_published_during_rollback_remains_readable_after_upgrade() {
             .unwrap();
             assert!(group.get_mount_target().await.unwrap().is_none());
             drop((group, operator, daemon));
-            founding = Some(stopped_library_id(data));
+            let physical = stopped_library_id(data);
+            assert!(create
+                .evidence
+                .contains(&format!("physical volume {physical}")));
+            founding = Some(physical);
+            create_receipt = Some(create);
             continue;
         }
+        assert_eq!(Some(&create), create_receipt.as_ref());
         let mut grant = operator
             .zone_mount("root", "/published", "library", "published-on-rollback", "")
             .await

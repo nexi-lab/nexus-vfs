@@ -1819,6 +1819,14 @@ impl ZoneManager {
                 replication: Default::default(),
             };
         };
+        self.resident_cluster_status(zone_id, &node)
+    }
+
+    pub(crate) fn resident_cluster_status(
+        &self,
+        zone_id: &str,
+        node: &ZoneConsensus<FullStateMachine>,
+    ) -> ClusterStatus {
         // Membership SSOT is raft's ConfState (the authoritative voter set),
         // NOT the transport peer address book. Iterate `node.voters()` —
         // learners are already excluded (they never count toward quorum). The
