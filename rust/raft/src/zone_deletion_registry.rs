@@ -127,6 +127,24 @@ impl ZoneDeletionRegistry {
         Ok(record.info())
     }
 
+    /// Take over the deletions of the registry this node kept before this
+    /// one, returning how many were copied. A zone both registries record
+    /// keeps the later epoch.
+    pub fn adopt(&self, earlier: &ZoneDeletionRegistry) -> Result<usize, String> {
+        let adoption = self.store.adopt_missing(&earlier.store)?;
+        for record in &adoption.divergent {
+            let zone_id = record.key.trim_start_matches("deleted/");
+            let theirs = decode_record(zone_id, Some(record.source.clone()))?;
+            let ours = decode_record(zone_id, Some(record.kept.clone()))?;
+            if theirs.map(|r| r.deletion_epoch) > ours.map(|r| r.deletion_epoch) {
+                self.store
+                    .put(&record.key, &record.source)
+                    .map_err(|e| format!("adopt deletion of '{zone_id}': {e}"))?;
+            }
+        }
+        Ok(adoption.copied)
+    }
+
     /// Recover the committed decision for an exact operation at one quorum read point.
     pub(crate) fn deletion_for_operation(
         &self,

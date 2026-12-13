@@ -204,6 +204,35 @@ impl ZoneOpJournal {
         })
     }
 
+    /// Take over the records of the journal this node kept before this one,
+    /// returning how many were copied. An operation both journals hold keeps
+    /// this journal's record.
+    pub fn adopt(&self, earlier: &ZoneOpJournal) -> Result<usize, String> {
+        let adoption = self.store.adopt_missing(&earlier.store)?;
+        for record in &adoption.divergent {
+            let same_request = match (
+                serde_json::from_slice::<JournalRecord>(&record.source),
+                serde_json::from_slice::<JournalRecord>(&record.kept),
+            ) {
+                (Ok(theirs), Ok(ours)) => ours.matches(
+                    &theirs.operation_id,
+                    &theirs.kind,
+                    &theirs.zone_id,
+                    theirs.request_hash,
+                ),
+                _ => false,
+            };
+            if !same_request {
+                tracing::error!(
+                    operation_id = %record.key,
+                    "the earlier journal holds a different request under this operation ID; \
+                     this journal's record stands and a retry of the earlier request is refused"
+                );
+            }
+        }
+        Ok(adoption.copied)
+    }
+
     /// Read local state after this node's own writes are visible.
     pub fn get(&self, operation_id: &str) -> Result<Option<JournalRecord>, String> {
         Self::decode(operation_id, self.store.get(operation_id)?)

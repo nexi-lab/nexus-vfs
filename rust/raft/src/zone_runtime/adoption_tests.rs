@@ -1,0 +1,181 @@
+use super::*;
+use crate::control_state_store::ControlStateStore;
+use contracts::{CONTROL_NS_ZONE_OPS, CONTROL_NS_ZONE_REGISTRY, CONTROL_ZONE_ID, ROOT_ZONE_ID};
+
+const NODE: u64 = 7;
+
+/// One node hosting its private root and a control zone, as a founder does.
+fn founder() -> (Arc<ZoneManager>, tempfile::TempDir) {
+    let directory = tempfile::tempdir().unwrap();
+    let manager = ZoneManager::with_node_id(
+        "adoption",
+        NODE,
+        directory.path().to_str().unwrap(),
+        Vec::new(),
+        "127.0.0.1:0",
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    for zone in [ROOT_ZONE_ID, CONTROL_ZONE_ID] {
+        let zone = manager.create_zone(zone).unwrap();
+        assert!(zone.wait_for_leader(Duration::from_secs(10)));
+    }
+    (manager, directory)
+}
+
+fn store(manager: &ZoneManager, zone: &str, namespace: &'static str) -> ControlStateStore {
+    let zone = manager.get_zone(zone).unwrap();
+    ControlStateStore::new(zone.consensus_node(), zone.runtime_handle(), namespace)
+}
+
+fn registry(manager: &ZoneManager, zone: &str) -> ZoneDeletionRegistry {
+    let zone = manager.get_zone(zone).unwrap();
+    ZoneDeletionRegistry::new(zone.consensus_node(), zone.runtime_handle(), NODE)
+}
+
+fn shared_runtime(manager: &Arc<ZoneManager>) -> ZoneRuntimeBackend {
+    let control = manager.get_zone(CONTROL_ZONE_ID).unwrap();
+    ZoneRuntimeBackend::new(
+        Arc::clone(manager),
+        ZoneOpJournal::new(control.consensus_node(), control.runtime_handle()),
+        Arc::new(registry(manager, CONTROL_ZONE_ID)),
+    )
+}
+
+fn operation(id: &str, zone: &str, status: &str) -> Vec<u8> {
+    serde_json::to_vec(&JournalRecord {
+        operation_id: id.into(),
+        request_hash: request_hash(b"create", &[zone]),
+        kind: "create".into(),
+        zone_id: zone.into(),
+        status: status.into(),
+        receipt: (status == "COMPLETED").then(|| zone.as_bytes().to_vec()),
+        error: (status == "REJECTED").then(|| "refused".into()),
+        updated_at_ms: 1,
+    })
+    .unwrap()
+}
+
+fn deletion(epoch: u64) -> Vec<u8> {
+    format!(r#"{{"deletion_epoch":{epoch},"deleted_at_ms":{epoch},"initiated_by_node":{NODE}}}"#)
+        .into_bytes()
+}
+
+#[test]
+fn a_shared_runtime_takes_over_the_local_root_records_once() {
+    let (manager, _directory) = founder();
+    let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS);
+    let statuses = [
+        ("finished", "COMPLETED"),
+        ("waiting", "PENDING"),
+        ("refused", "REJECTED"),
+    ];
+    for (id, status) in statuses {
+        private.put(id, &operation(id, "library", status)).unwrap();
+    }
+    let epoch = registry(&manager, ROOT_ZONE_ID)
+        .mark_deleted("retired")
+        .unwrap();
+
+    let runtime = shared_runtime(&manager);
+    assert_eq!(runtime.adopt_local_root().unwrap(), 4);
+
+    let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_OPS);
+    for (id, status) in statuses {
+        assert_eq!(shared.get(id).unwrap(), private.get(id).unwrap());
+        assert_eq!(runtime.journal.get(id).unwrap().unwrap().status, status);
+    }
+    let deletions = registry(&manager, CONTROL_ZONE_ID);
+    assert_eq!(
+        deletions.deletion_epoch_checked("retired").unwrap(),
+        Some(epoch)
+    );
+
+    let before = shared.list().unwrap().len();
+    assert_eq!(runtime.adopt_local_root().unwrap(), 0);
+    assert_eq!(shared.list().unwrap().len(), before);
+    manager.shutdown();
+}
+
+#[test]
+fn a_takeover_stopped_between_two_records_finishes_on_the_next_attempt() {
+    let (manager, _directory) = founder();
+    let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS);
+    let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_OPS);
+    for id in ["first", "second", "third"] {
+        private
+            .put(id, &operation(id, "library", "COMPLETED"))
+            .unwrap();
+    }
+    shared
+        .put("first", &operation("first", "library", "COMPLETED"))
+        .unwrap();
+
+    assert_eq!(shared_runtime(&manager).adopt_local_root().unwrap(), 2);
+    for id in ["first", "second", "third"] {
+        assert_eq!(shared.get(id).unwrap(), private.get(id).unwrap());
+    }
+    manager.shutdown();
+}
+
+#[test]
+fn the_shared_journal_keeps_its_record_of_an_operation_both_hold() {
+    let (manager, _directory) = founder();
+    let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS);
+    let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_OPS);
+    private
+        .put(
+            "reused",
+            &operation("reused", "private-volume", "COMPLETED"),
+        )
+        .unwrap();
+    private
+        .put("resumed", &operation("resumed", "library", "PENDING"))
+        .unwrap();
+    let retained = [
+        ("reused", operation("reused", "shared-volume", "COMPLETED")),
+        ("resumed", operation("resumed", "library", "COMPLETED")),
+    ];
+    for (id, record) in &retained {
+        shared.put(id, record).unwrap();
+    }
+
+    let runtime = shared_runtime(&manager);
+    assert_eq!(runtime.adopt_local_root().unwrap(), 0);
+    for (id, record) in &retained {
+        assert_eq!(shared.get(id).unwrap().as_ref(), Some(record));
+    }
+    let private_request = request_hash(b"create", &["private-volume"]);
+    assert!(matches!(
+        runtime
+            .journal
+            .begin("reused", private_request, "create", "private-volume"),
+        Err(JournalError::Conflict(_))
+    ));
+    manager.shutdown();
+}
+
+#[test]
+fn the_later_deletion_of_a_zone_stands() {
+    let (manager, _directory) = founder();
+    let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_REGISTRY);
+    let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_REGISTRY);
+    private.put("deleted/later-here", &deletion(20)).unwrap();
+    shared.put("deleted/later-here", &deletion(10)).unwrap();
+    private.put("deleted/later-there", &deletion(5)).unwrap();
+    shared.put("deleted/later-there", &deletion(10)).unwrap();
+
+    assert_eq!(shared_runtime(&manager).adopt_local_root().unwrap(), 0);
+    let deletions = registry(&manager, CONTROL_ZONE_ID);
+    assert_eq!(
+        deletions.deletion_epoch_checked("later-here").unwrap(),
+        Some(20)
+    );
+    assert_eq!(
+        deletions.deletion_epoch_checked("later-there").unwrap(),
+        Some(10)
+    );
+    manager.shutdown();
+}
