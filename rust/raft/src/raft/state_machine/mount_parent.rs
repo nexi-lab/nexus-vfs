@@ -261,7 +261,9 @@ impl super::FullStateMachine {
             Some(_) => Err(crate::raft::RaftError::InvalidState(
                 "wrong parent zone".into(),
             )),
-            None => Ok(MountNamespace::Unfounded(self.mount_reference_target()?)),
+            None => Ok(MountNamespace::Unfounded(
+                self.volume_identity()?.map(|volume| volume.id()),
+            )),
         }
     }
 
