@@ -1,5 +1,7 @@
 #[path = "mounts/deficit.rs"]
 mod deficit;
+#[path = "mounts/existing_alias.rs"]
+mod existing_alias;
 #[path = "mounts/first.rs"]
 mod first;
 #[path = "mounts/legacy_route.rs"]
