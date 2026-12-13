@@ -6,6 +6,8 @@ mod first;
 mod legacy_route;
 #[path = "mounts/majority.rs"]
 mod majority;
+#[path = "mounts/native_disk.rs"]
+mod native_disk;
 #[path = "mounts/recorded_writer.rs"]
 mod recorded_writer;
 #[path = "mounts/separate.rs"]
