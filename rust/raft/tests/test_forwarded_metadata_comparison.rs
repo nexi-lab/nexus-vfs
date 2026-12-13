@@ -54,3 +54,51 @@ async fn a_follower_returns_the_applied_comparison_and_its_version() {
         ((true, 2), (false, 3), (false, 0))
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_only_keeps_versionless_rows_on_the_leader_and_via_a_learner() {
+    use nexus_raft::transport::proto::nexus::core::FileMetadata;
+    use prost::Message;
+
+    let founder = Node::new();
+    let follower = Node::new();
+    let leader = found(&founder, vec![]).await;
+    let peer = follower.start(vec![founder.endpoint()]).await;
+    join_as_learner(&peer, &follower, &founder, &follower.bind).await;
+    eventually("learner has a leader for forwarded CAS", || async {
+        consensus(&peer).leader_id() == Some(founder.id)
+    })
+    .await;
+    let primary = leader.get_zone(ZONE).unwrap();
+    let learner = peer.get_zone(ZONE).unwrap();
+    let observations = tokio::task::spawn_blocking(move || {
+        let mut observations = Vec::new();
+        for (path, writer) in [("/direct", &primary), ("/forwarded", &learner)] {
+            let file = FileMetadata {
+                path: path.into(),
+                zone_id: ZONE.into(),
+                ..Default::default()
+            };
+            let original = file.encode_to_vec();
+            primary
+                .set_metadata(path, original.clone(), Consistency::Sc)
+                .unwrap();
+            let directory = FileMetadata {
+                entry_type: 1,
+                ..file
+            }
+            .encode_to_vec();
+            let result = writer
+                .cas_set_metadata(path, directory, 0, Consistency::Sc)
+                .unwrap();
+            let preserved = primary.get_metadata(path).unwrap() == Some(original);
+            observations.push((result, preserved));
+        }
+        observations
+    })
+    .await
+    .unwrap();
+    stop(peer).await;
+    stop(leader).await;
+    assert_eq!(observations, [((false, 0), true); 2]);
+}
