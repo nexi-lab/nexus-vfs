@@ -479,3 +479,75 @@ fn stop_before_enrollment() {
     std::io::stdout().flush().unwrap();
     std::io::stdin().read_exact(&mut [0]).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
+async fn a_new_grant_cannot_certify_a_missing_historical_reference() {
+    let prior = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let data = root.join("data");
+    let port = common::free_port_pair();
+    {
+        let (_node, mut api, _) = open_node(common::bin(), root, port).await;
+        for zone in ["library", "catalog"] {
+            api.zone_create(zone, &format!("create-{zone}"), "")
+                .await
+                .unwrap();
+        }
+    }
+    {
+        let (_node, mut api, _) = open_node(&prior, root, port).await;
+        api.zone_mount("root", "/runtime", "library", "old-runtime", "")
+            .await
+            .unwrap();
+    }
+    {
+        let (_node, _, _) = open_node_with_topology(
+            &prior,
+            root,
+            port,
+            &[
+                "--cluster-init",
+                "base,library",
+                "--cluster-init-mount",
+                "/declared=library",
+            ],
+        )
+        .await;
+    }
+    {
+        let (_node, mut api, _) = open_node(common::bin(), root, port).await;
+        let receipt = api
+            .zone_mount("catalog", "/books", "library", "grant-books", "")
+            .await
+            .unwrap();
+        assert_eq!(receipt.mount.unwrap().i_links_count, 2);
+    }
+    let parent = image(&data, "root");
+    let target = image(&data, "library");
+    let manifest = root.join("mounts.json");
+    let verify = |paths: &[&str]| {
+        fs::write(
+            &manifest,
+            json!({"parent": parent, "target": target, "paths": paths}).to_string(),
+        )
+        .unwrap();
+        inspect(
+            &data,
+            "root",
+            &["--verify-mount-backup", manifest.to_str().unwrap()],
+        )
+    };
+    let single = json_output(verify(&["/runtime"]));
+    assert_eq!(single["observed"]["target"]["reference_count"], 2);
+    let both = verify(&["/runtime", "/declared"]);
+    let reason = String::from_utf8_lossy(&both.stderr);
+    assert!(
+        !both.status.success()
+            && both.stdout.is_empty()
+            && reason.contains("2 original routes")
+            && reason.contains("target records 1 mount reference"),
+        "{reason}"
+    );
+}

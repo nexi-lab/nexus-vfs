@@ -117,15 +117,18 @@ pub struct OriginalMountTarget {
     position: inspection::Position,
     pub physical_target: Option<Uuid>,
     reference_count: i64,
+    #[serde(skip)]
+    original_reference_count: i64,
 }
 
 impl OriginalMountBackup {
     pub fn require_recorded_references(&self) -> Result<()> {
         let routes = self.parent.published_mounts.len();
-        if i64::try_from(routes).map_or(true, |count| count > self.target.reference_count) {
+        if i64::try_from(routes).map_or(true, |count| count > self.target.original_reference_count)
+        {
             return Err(RaftError::InvalidState(format!(
                 "backup includes {routes} original routes from '{}' to '{}', but the target records {} mount references",
-                self.parent.position.zone, self.target.position.zone, self.target.reference_count
+                self.parent.position.zone, self.target.position.zone, self.target.original_reference_count
             )));
         }
         Ok(())
@@ -169,7 +172,10 @@ impl VerifiedMountReplica {
                     .map(|(target, _)| target)
                     .or(founding)
                     .map(Uuid::from_bytes),
-                reference_count: mount_references::original_link_count_in(view.transaction())?,
+                reference_count: mount_references::link_count_in(view.transaction(), rows)?,
+                original_reference_count: mount_references::original_link_count_in(
+                    view.transaction(),
+                )?,
             })
         })
     }
