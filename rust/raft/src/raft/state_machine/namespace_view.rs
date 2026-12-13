@@ -198,3 +198,42 @@ impl NamespaceView {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{storage::RedbStore, transport::proto::nexus::core::FileMetadata};
+    use kernel::meta_store::{DT_LINK, DT_REG};
+    use prost::Message;
+
+    #[test]
+    fn a_mounted_subtree_stops_at_a_link_and_uses_its_own_directory_prefix() {
+        let store = RedbStore::open_temporary().unwrap();
+        let sm = FullStateMachine::new(&store).unwrap();
+        for (path, kind) in [
+            ("/本/notes/今日", DT_REG),
+            ("/本/alias", DT_LINK),
+            ("/本/alias/hidden", DT_REG),
+            ("/本棚/other", DT_REG),
+        ] {
+            let row = FileMetadata {
+                path: path.into(),
+                entry_type: i32::from(kind),
+                ..Default::default()
+            };
+            sm.metadata
+                .set(path.as_bytes(), &row.encode_to_vec())
+                .unwrap();
+        }
+        let view = sm.namespace_view().unwrap();
+        let dir = view.mounted_entry("/本", "/notes").unwrap();
+        assert!(dir.metadata.is_none() && dir.has_children);
+        let file = view.mounted_entry("/本", "/notes/今日").unwrap();
+        assert_eq!(file.metadata.unwrap().path, "/本/notes/今日");
+        let covered = view.mounted_entry("/本", "/alias/hidden").unwrap();
+        assert_eq!(covered.relative_path, "/alias");
+        assert_eq!(covered.metadata.unwrap().entry_type, i32::from(DT_LINK));
+        let absent = view.mounted_entry("/本", "/other").unwrap();
+        assert!(absent.metadata.is_none() && !absent.has_children);
+    }
+}
