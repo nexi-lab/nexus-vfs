@@ -1,6 +1,6 @@
 use super::{
     common, image, json, json_output,
-    separate::{file_version, run, stage},
+    separate::{file_version, recovery_command, run, stage},
     transfer_leadership,
 };
 use crate::{
@@ -117,7 +117,13 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
         "library",
         &["--verify-file-backup", bodies.to_str().unwrap()],
     ));
-    let publish = |uuid| run(&a, "publish-file-backup", &bodies, &target_custody, uuid);
+    let digest = proof["manifest_sha256"].as_str().unwrap();
+    let publish = |uuid| {
+        recovery_command(&a, "publish-file-backup", &bodies, &target_custody, uuid)
+            .args(["--expect-manifest-sha256", digest])
+            .output()
+            .unwrap()
+    };
     assert_ne!(image(&older, "library"), target);
     let unrelated = run(&a, "publish-file-backup", &bodies, &older, id);
     assert!(!unrelated.status.success() && unrelated.stdout.is_empty());
@@ -129,7 +135,27 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
     let corrupt = publish(id);
     assert!(!corrupt.status.success() && corrupt.stdout.is_empty());
     assert!(String::from_utf8_lossy(&corrupt.stderr).contains("SHA-256"));
+    // A same-length replacement can have its own valid backup checksum.
+    // Only the independently retained receipt identifies the approved versions.
+    let before = image(&a.data, "library");
+    let mut replacement = original.clone();
+    replacement[0] ^= 1;
+    let mut other = backup.clone();
+    other["files"][0]["body_sha256"] = sha256(&replacement).into();
+    fs::write(home.path().join("saved-body"), replacement).unwrap();
+    fs::write(&bodies, serde_json::to_vec(&other).unwrap()).unwrap();
+    let other_proof = json_output(inspect(
+        &target_custody,
+        "library",
+        &["--verify-file-backup", bodies.to_str().unwrap()],
+    ));
+    assert_ne!(other_proof["manifest_sha256"], digest);
+    let refused = publish(id);
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("expected manifest SHA-256"));
+    assert_eq!(image(&a.data, "library"), before);
     fs::write(home.path().join("saved-body"), &original).unwrap();
+    fs::write(&bodies, serde_json::to_vec(&backup).unwrap()).unwrap();
     let identified = home.path().join("identified");
     fs::create_dir(&identified).unwrap();
     common::copy_stopped_data(&a.data.join("library"), &identified.join("library"));

@@ -280,6 +280,18 @@ pub(super) fn run(
     custody: &Path,
     id: impl Into<Option<Uuid>>,
 ) -> Output {
+    recovery_command(member, command, manifest, custody, id)
+        .output()
+        .unwrap()
+}
+
+pub(super) fn recovery_command(
+    member: &Member,
+    command: &str,
+    manifest: &Path,
+    custody: &Path,
+    id: impl Into<Option<Uuid>>,
+) -> Command {
     let endpoint = member.endpoint();
     let address = endpoint.strip_prefix("https://").unwrap();
     let mut cli = Command::new(common::bin());
@@ -294,5 +306,5 @@ pub(super) fn run(
     if let Some(id) = id.into() {
         cli.arg("--target-id").arg(id.to_string());
     }
-    cli.output().unwrap()
+    cli
 }
