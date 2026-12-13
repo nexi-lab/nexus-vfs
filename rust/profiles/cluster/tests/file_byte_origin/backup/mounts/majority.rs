@@ -8,7 +8,9 @@ use crate::{
     voting::{await_endpoints, Election},
 };
 use lib::transport_primitives::SharedTlsConfig;
-use nexus_raft::transport::{generate_zone_ca, ClientConfig};
+use nexus_raft::transport::{generate_zone_ca, ClientConfig, RaftApiClient, RaftClient};
+use protobuf::Message as _;
+use raft_proto::eraftpb::{Message, MessageType};
 use std::{collections::BTreeMap, fs};
 use uuid::Uuid;
 
@@ -166,6 +168,9 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
             .unwrap();
         assert_eq!(joined.outcome, "JOINED");
         member.join(&a.endpoint(), "library", false, BUDGET).await;
+        if member.id == b.id {
+            transfer_library_before_join(&a, &b).await;
+        }
         peers.push(peer);
     }
     let members = [&a, &b, &c];
@@ -215,6 +220,56 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
         assert_eq!(file_version(&mut files, public).await, updated);
         assert_eq!(files.read_file(public, "").await.unwrap(), next);
     }
+}
+
+async fn transfer_library_before_join(founder: &Member, successor: &Member) {
+    let config = ClientConfig {
+        tls: SharedTlsConfig::new(Some(successor.tls.clone())),
+        ..Default::default()
+    };
+    let endpoints = vec![founder.endpoint(), successor.endpoint()];
+    let before = await_endpoints(
+        "library",
+        BUDGET,
+        endpoints.clone(),
+        endpoints,
+        config.clone(),
+    )
+    .await;
+    if before.leader == successor.id {
+        return;
+    }
+    assert_eq!(before.leader, founder.id);
+    let mut transfer = Message::default();
+    transfer.set_msg_type(MessageType::MsgTransferLeader);
+    transfer.from = successor.id;
+    transfer.to = founder.id;
+    let mut leader = RaftClient::connect(&founder.endpoint(), config.clone())
+        .await
+        .unwrap();
+    leader
+        .step_storage_v1(
+            transfer.write_to_bytes().unwrap(),
+            "library".into(),
+            successor.endpoint(),
+        )
+        .await
+        .unwrap();
+    let mut elected = RaftApiClient::connect(&successor.endpoint(), config)
+        .await
+        .unwrap()
+        .with_zone_id("library".into());
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let info = elected.get_cluster_info().await.unwrap();
+            if info.is_leader && info.leader_id == successor.id {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the second voter leads before the third member joins");
 }
 
 async fn elections(members: [&Member; 3], online: &[&Member]) -> Vec<Election> {
