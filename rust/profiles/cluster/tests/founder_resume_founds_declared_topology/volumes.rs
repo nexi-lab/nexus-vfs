@@ -361,6 +361,7 @@ async fn a_cross_zone_disk_reopens_at_its_declared_subtree_after_daemon_restart(
     let mut env = base_env(data.to_str().unwrap(), identity.to_str().unwrap(), &addr);
     env.push(("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()));
     let content = b"written to the mounted disk through another alias";
+    let mut observations = Vec::new();
     for boot in 0..2 {
         let mut daemon = Daemon::spawn(
             &[
@@ -416,6 +417,8 @@ async fn a_cross_zone_disk_reopens_at_its_declared_subtree_after_daemon_restart(
                 .into_inner();
             assert!(!stat.is_error && !stat.found, "{stat:?}");
         }
+        drop((fs, daemon));
+        observations.push(stopped_library_references(&data));
     }
     use nexus_raft::prelude::{FullStateMachine, RedbStore};
     use nexus_raft::transport::proto::nexus::core::FileMetadata;
@@ -438,4 +441,38 @@ async fn a_cross_zone_disk_reopens_at_its_declared_subtree_after_daemon_restart(
         FileMetadata::decode(row.as_slice()).unwrap().size,
         content.len() as i64
     );
+    let [(mut before, before_count), (after, after_count)] = observations.try_into().unwrap();
+    assert!(before.remove("/shelf"));
+    assert_eq!(before, after);
+    assert_eq!(after_count, before_count - 1, "surviving aliases {after:?}");
+}
+
+fn stopped_library_references(data: &std::path::Path) -> (std::collections::BTreeSet<String>, i64) {
+    use nexus_raft::raft::mount_parent::inspect_published_mounts;
+    use nexus_raft::raft::{mount_parent::VerifiedMountReplica, ZonePersistence};
+    let library = ZonePersistence::open(data, "library").unwrap();
+    let sha256 = |path| {
+        let bytes = std::fs::read(path).unwrap();
+        ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .try_into()
+            .unwrap()
+    };
+    let original = VerifiedMountReplica::read(
+        &library,
+        sha256(library.raft_path().join("raft.redb")),
+        sha256(library.sm_path()),
+    )
+    .unwrap();
+    let target = serde_json::to_value(original.original_mount_target().unwrap()).unwrap();
+    let root = ZonePersistence::open(data, "root").unwrap();
+    let inventory = serde_json::to_value(inspect_published_mounts(&root).unwrap()).unwrap();
+    let paths = inventory["published_mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["target_zone"] == "library")
+        .map(|row| row["path"].as_str().unwrap().to_owned())
+        .collect();
+    (paths, target["reference_count"].as_i64().unwrap())
 }
