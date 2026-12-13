@@ -141,6 +141,53 @@ impl ZoneHandle {
         }
     }
 
+    /// Confirm the directory at a boot or mount root, creating it only on absence.
+    pub(crate) async fn ensure_directory(&self, path: &str) -> Result<bool> {
+        let (exists, parent) = self
+            .node
+            .confirmed_read(|sm| {
+                let exists = sm.namespace_view()?.directory_exists(path)?;
+                let parent = if !exists && path == contracts::VFS_ROOT {
+                    sm.mount_parent_identity()?
+                } else {
+                    None
+                };
+                Ok((exists, parent))
+            })
+            .await?;
+        if exists {
+            return Ok(true);
+        }
+        if let Some(parent) = parent {
+            use crate::raft::mount_parent::{Operation, Status};
+            let result = self
+                .node
+                .commit_parent_mount(Operation::EnableDeclarations { parent: parent.id })
+                .await?;
+            return Ok(result.status == Status::Founded);
+        }
+
+        let value = crate::zone_manager::encode_file_metadata(
+            path,
+            crate::zone_manager::DT_DIR,
+            self.zone_id(),
+            "",
+        );
+        let result = self
+            .node
+            .propose(Command::CreateMetadata {
+                key: path.into(),
+                value,
+            })
+            .await?;
+        if Self::comparison_result(result)?.0 {
+            return Ok(true);
+        }
+        self.node
+            .confirmed_read(|sm| sm.namespace_view()?.directory_exists(path))
+            .await
+    }
+
     pub fn cas_set_metadata(
         &self,
         path: &str,

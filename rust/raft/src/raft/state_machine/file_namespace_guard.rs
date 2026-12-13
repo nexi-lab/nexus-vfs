@@ -8,6 +8,7 @@ impl Command {
     pub(super) fn namespace_image_change(&self) -> Option<(&str, Option<&[u8]>)> {
         match self {
             Command::SetMetadata { key, value }
+            | Command::CreateMetadata { key, value }
             | Command::CasSetMetadata { key, value, .. }
             | Command::WriteVersionedMetadata { key, value, .. }
             | Command::RetireRecordGuard { key, value, .. }

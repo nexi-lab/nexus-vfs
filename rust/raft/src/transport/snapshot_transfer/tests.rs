@@ -809,6 +809,13 @@ impl Forgetful {
 
 #[tonic::async_trait]
 impl wire::zone_transport_service_server::ZoneTransportService for Forgetful {
+    async fn get_log_codecs(
+        &self,
+        _request: tonic::Request<wire::GetLogCodecsRequest>,
+    ) -> std::result::Result<tonic::Response<wire::GetLogCodecsResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
     async fn withdraw_mount(
         &self,
         _request: tonic::Request<wire::MountWithdrawalCall>,

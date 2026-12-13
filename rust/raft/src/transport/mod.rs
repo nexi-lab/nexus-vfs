@@ -806,6 +806,7 @@ pub mod proto {
                 MemberReader::FoundingMountGrants => Self::FoundingMountGrants,
                 MemberReader::MountUnlink => Self::MountUnlink,
                 MemberReader::MountReplacement => Self::MountReplacement,
+                MemberReader::MetadataPresence => Self::MetadataPresence,
             }
         }
     }

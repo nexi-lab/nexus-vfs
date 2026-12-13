@@ -67,28 +67,25 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         let context = self.forward_ctx.as_ref().ok_or_else(|| {
             RaftError::Config("storage member preparation requires the zone transport".into())
         })?;
+        let use_tls = context.client_pool.config().tls.snapshot().uses_tls();
         let target = std::str::from_utf8(address)
             .ok()
             .and_then(crate::raft::member_address::canonical)
-            .and_then(|address| crate::raft::member_address::endpoint(member, &address, true))
+            .and_then(|address| crate::raft::member_address::endpoint(member, &address, use_tls))
             .ok_or_else(|| {
                 RaftError::Config("member preparation requires its dial address".into())
             })?;
         let remote_error =
             |error| RaftError::Config(format!("prepare storage member {}: {error}", target.id));
-        let mut client = context
-            .client_pool
-            .storage_recipient(
-                &target,
-                configuration.data_learner(&context.zone_id, member, Some(learner)),
-            )
-            .await
-            .map_err(remote_error)?;
+        let data_learner = configuration.data_learner(&context.zone_id, member, Some(learner));
         for reader in MemberReader::in_mask(configuration.member_readers) {
-            client
-                .prepare_local_reader_for(
+            context
+                .client_pool
+                .qualify_log_reader(
+                    &target,
                     &context.zone_id,
                     reader,
+                    data_learner,
                     Some(crate::transport::proto::JoiningStorageMember {
                         member_id: member,
                         learner,

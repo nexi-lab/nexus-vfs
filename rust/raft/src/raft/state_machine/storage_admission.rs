@@ -695,6 +695,17 @@ fn snapshot_activation(
     )
 }
 
+#[cfg(feature = "consensus")]
+pub(crate) fn snapshot_selects_metadata_presence(data: &[u8]) -> Result<bool> {
+    if data.is_empty() {
+        return Ok(false);
+    }
+    let snapshot = SnapshotView::decode(data)?;
+    let key = String::from_utf8(requirement_key()).map_err(storage_error)?;
+    let domains = ReaderDomains::decode(snapshot.control_state.get(&key).copied())?;
+    Ok(crate::raft::MemberReader::MetadataPresence.included(domains.selected_members))
+}
+
 pub(super) fn validate_witness_image(
     data: &[u8],
     policy: MembershipPolicy,

@@ -177,6 +177,19 @@ impl LossyLink {
 
 #[tonic::async_trait]
 impl ZoneTransportService for LossyLink {
+    async fn get_log_codecs(
+        &self,
+        request: tonic::Request<nexus_raft::transport::proto::GetLogCodecsRequest>,
+    ) -> std::result::Result<
+        tonic::Response<nexus_raft::transport::proto::GetLogCodecsResponse>,
+        tonic::Status,
+    > {
+        self.target
+            .clone()
+            .get_log_codecs(request.into_inner())
+            .await
+    }
+
     async fn withdraw_mount(
         &self,
         request: tonic::Request<nexus_raft::transport::proto::MountWithdrawalCall>,

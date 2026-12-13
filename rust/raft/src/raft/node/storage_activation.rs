@@ -120,7 +120,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         reader: MemberReader,
         local_only: bool,
     ) -> Result<()> {
-        self.config.membership_policy.require_managed()?;
+        if !(local_only && reader == MemberReader::MetadataPresence) {
+            self.config.membership_policy.require_managed()?;
+        }
         if matches!(
             reader,
             MemberReader::ParentMounts
@@ -138,7 +140,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if reader == MemberReader::Files {
             crate::raft::state_machine::file_format::require_file_codec()?;
         }
-        if self.config.is_witness {
+        if self.config.is_witness && reader != MemberReader::MetadataPresence {
             return Err(RaftError::UnsupportedOperation(
                 "storage reader requires full members",
             ));
@@ -180,6 +182,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             || MemberReader::OriginalMountAdoption.included(readers)
             || MemberReader::FoundingMountGrants.included(readers)
             || MemberReader::OriginalMountReconciliation.included(readers)
+            || MemberReader::MetadataPresence.included(readers)
     }
 
     /// The outbound dialect follows the original durable reader floor.
@@ -286,6 +289,21 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             }
             return Err(RaftError::UnsupportedOperation(
                 "member format selection requires a qualified configuration",
+            ));
+        }
+        if submission.protocol == StorageProtocol::MetadataPresence {
+            if !self.is_leader() {
+                return Err(RaftError::NotLeader { leader_hint: None });
+            }
+            let reader = MemberReader::MetadataPresence;
+            if reader.included(self.member_reader_mask.load(Ordering::Acquire))
+                && (self.config.membership_policy == MembershipPolicy::FixedLocal
+                    || reader.included(self.required_member_readers.load(Ordering::Acquire)))
+            {
+                return Ok(());
+            }
+            return Err(RaftError::UnsupportedOperation(
+                "metadata presence reader has not been selected",
             ));
         }
         if submission.protocol == StorageProtocol::Files {
