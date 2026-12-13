@@ -131,12 +131,17 @@ impl ZoneHandle {
     ) -> Result<Option<Status>> {
         let Some((id, grants)) = target
             .node
-            .confirmed_read(|sm| match sm.grant_target_state()? {
-                Some((id, true)) => Ok(Some((id, TargetGrants::Open))),
-                Some((id, false)) => Ok(Some((id, TargetGrants::Closed))),
-                None => Ok(sm
-                    .physical_volume_id()?
-                    .map(|id| (id, TargetGrants::Unenrolled))),
+            .confirmed_read(|sm| {
+                if mode == DeclarationMode::Reconcile && subtree != contracts::VFS_ROOT {
+                    sm.namespace_view()?.directory_exists(subtree)?;
+                }
+                match sm.grant_target_state()? {
+                    Some((id, true)) => Ok(Some((id, TargetGrants::Open))),
+                    Some((id, false)) => Ok(Some((id, TargetGrants::Closed))),
+                    None => Ok(sm
+                        .physical_volume_id()?
+                        .map(|id| (id, TargetGrants::Unenrolled))),
+                }
             })
             .await?
         else {
