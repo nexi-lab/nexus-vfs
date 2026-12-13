@@ -255,11 +255,15 @@ mod tests {
         node.campaign().await.expect("campaign test zone");
 
         let rebac = RaftReBACTupleStore::new(node.clone(), runtime.clone());
+        node.read_linearizable(|_| ()).await.expect("confirm root");
+        let files = nexus_raft::zone_meta_store::ZoneMetaStore::new(node, runtime, "/".to_string());
+        let root = files.get("/").expect("read root").expect("founded root");
+        assert_eq!(root.entry_type, kernel::meta_store::DT_DIR);
+        assert_eq!(root.path, "/");
+
         rebac
             .put("root|doc:a|reader|user|alice", b"grant")
             .expect("put grant");
-
-        let files = nexus_raft::zone_meta_store::ZoneMetaStore::new(node, runtime, "/".to_string());
         for spelling in [
             "root|doc:a|reader|user|alice",
             "/root|doc:a|reader|user|alice",
@@ -271,8 +275,9 @@ mod tests {
                 "rebac tuple leaked into the file-metadata tree at {spelling}"
             );
         }
-        assert!(
-            files.list("/").expect("metastore list").is_empty(),
+        assert_eq!(
+            files.list("/").expect("metastore list"),
+            vec![root],
             "rebac tuple leaked into a file-metadata listing"
         );
 
