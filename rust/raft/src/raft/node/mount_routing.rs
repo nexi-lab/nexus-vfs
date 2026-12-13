@@ -183,15 +183,13 @@ impl ZoneConsensus<FullStateMachine> {
         };
         self.confirmed_read(|sm| {
             if let Some(slot) = selected {
-                if sm.grant_target_state()? != Some((slot.target.target, true))
-                    || !sm.has_mount_grant(slot.parent, slot.generation, replica)?
-                {
+                if !sm.confirms_published_grant(
+                    slot.parent,
+                    slot.generation,
+                    &slot.target,
+                    replica,
+                )? {
                     return Ok(None);
-                }
-                if let Some(lineage) = slot.target.publication {
-                    if sm.file_publication_lineage()? != Some(lineage) {
-                        return Ok(None);
-                    }
                 }
             } else if sm.mount_reference_target()?.is_some() {
                 return Ok(None);

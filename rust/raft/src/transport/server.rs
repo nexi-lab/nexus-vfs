@@ -9,6 +9,7 @@ mod journaled_transfer;
 mod mount_parent;
 mod mount_transfer;
 mod mount_withdrawal;
+mod mounted_entry;
 
 use super::proto::nexus::raft::{
     node_enrollment_service_server::{NodeEnrollmentService, NodeEnrollmentServiceServer},
@@ -1609,22 +1610,54 @@ impl ZoneApiService for ZoneApiServiceImpl {
             &request.get_ref().zone_id,
         )?;
         let submitted = request.get_ref();
-        if let Some(ProtoQueryVariant::InspectMountSlot(slot)) =
-            submitted.query.as_ref().and_then(|q| q.query.as_ref())
-        {
-            let peer = super::node_authority::control_node_id(request.extensions())?;
-            if !submitted.read_from_leader {
-                return Err(Status::invalid_argument(
-                    "mount slot inspection requires a leader read",
-                ));
+        let query = submitted.query.as_ref().and_then(|q| q.query.as_ref());
+        let mount_result = match query {
+            Some(ProtoQueryVariant::PublishedMountSlot(slot)) => {
+                let peer = super::node_authority::control_node_id(request.extensions())?;
+                Some(ProtoQueryResultVariant::PublishedMountTarget(
+                    mounted_entry::published_target(
+                        &self.registry,
+                        peer,
+                        &submitted.zone_id,
+                        slot,
+                        submitted.read_from_leader,
+                    )
+                    .await?,
+                ))
             }
-            let result =
-                mount_parent::inspect_slot(&self.registry, peer, &submitted.zone_id, slot).await?;
+            Some(ProtoQueryVariant::ReadMountedEntry(read)) => {
+                let peer = super::node_authority::control_node_id(request.extensions())?;
+                Some(ProtoQueryResultVariant::MountedEntry(
+                    mounted_entry::read(
+                        &self.registry,
+                        peer,
+                        &submitted.zone_id,
+                        read,
+                        submitted.read_from_leader,
+                    )
+                    .await?,
+                ))
+            }
+            Some(ProtoQueryVariant::InspectMountSlot(slot)) => {
+                let peer = super::node_authority::control_node_id(request.extensions())?;
+                if !submitted.read_from_leader {
+                    return Err(Status::invalid_argument(
+                        "mount slot inspection requires a leader read",
+                    ));
+                }
+                Some(ProtoQueryResultVariant::MountSlot(
+                    mount_parent::inspect_slot(&self.registry, peer, &submitted.zone_id, slot)
+                        .await?,
+                ))
+            }
+            _ => None,
+        };
+        if let Some(result) = mount_result {
             return Ok(Response::new(QueryResponse {
                 success: true,
                 result: Some(RaftQueryResponse {
                     success: true,
-                    result: Some(ProtoQueryResultVariant::MountSlot(result)),
+                    result: Some(result),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1873,7 +1906,12 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     result: None,
                 },
             },
-            None | Some(ProtoQueryVariant::InspectMountSlot(_)) => RaftQueryResponse {
+            None
+            | Some(
+                ProtoQueryVariant::InspectMountSlot(_)
+                | ProtoQueryVariant::PublishedMountSlot(_)
+                | ProtoQueryVariant::ReadMountedEntry(_),
+            ) => RaftQueryResponse {
                 success: false,
                 error: Some("Unknown query type".to_string()),
                 result: None,

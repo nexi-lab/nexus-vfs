@@ -88,6 +88,8 @@ pub(crate) fn volume(id: &str) -> kernel::kernel::vfs_proto::zone_mount_request:
 
 #[path = "disjoint_mount.rs"]
 mod disjoint_mount;
+#[path = "granted_entry.rs"]
+mod granted_entry;
 
 #[path = "qualified_parent.rs"]
 mod qualified_parent;
