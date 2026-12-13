@@ -40,8 +40,25 @@ pub struct NamespaceMount {
     pub intent: crate::raft::mount_parent::Intent,
 }
 
+/// The physical member chosen before a create or join can change local storage.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct PendingMembership {
+    pub member: u64,
+    request_hash: u64,
+}
+
+impl PendingMembership {
+    fn addressed_hash(self) -> u64 {
+        request_hash(
+            b"member-operation",
+            &[&self.member.to_string(), &self.request_hash.to_string()],
+        )
+    }
+}
+
 pub(crate) enum OperationClaim {
     Ordinary,
+    Membership(u64),
     Retirement(MountRetirement),
     Namespace(NamespaceMount),
     Rejected(String),
@@ -66,14 +83,40 @@ pub struct JournalRecord {
     pub mount_retirement: Option<MountRetirement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace_mount: Option<Box<NamespaceMount>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_membership: Option<PendingMembership>,
 }
 
 impl JournalRecord {
+    pub(crate) fn require_membership_executor(
+        &self,
+        caller: Option<u64>,
+    ) -> crate::raft::Result<()> {
+        if let Some(target) = self.pending_membership {
+            if self.status != STATUS_PENDING
+                || !matches!(self.kind.as_str(), "create" | "join")
+                || target.member == 0
+                || self.request_hash != target.addressed_hash()
+                || caller.is_some_and(|member| member != target.member)
+            {
+                return Err(crate::raft::RaftError::ProposalRejected(
+                    "invalid executor for the pending membership operation".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn payload_hash(&self) -> u64 {
+        self.pending_membership
+            .map_or(self.request_hash, |target| target.request_hash)
+    }
+
     pub(crate) fn matches(&self, id: &str, kind: &str, zone: &str, hash: u64) -> bool {
         self.operation_id == id
             && self.kind == kind
             && self.zone_id == zone
-            && self.request_hash == hash
+            && self.payload_hash() == hash
     }
 
     pub(crate) fn confirm_terminal(&self, update: JournalUpdate<'_>) -> Result<(), String> {
@@ -132,6 +175,11 @@ impl JournalRecord {
                         "zone operation timestamp exhausted".into(),
                     )
                 })?);
+            }
+        }
+        if self.status != STATUS_PENDING {
+            if let Some(target) = self.pending_membership.take() {
+                self.request_hash = target.request_hash;
             }
         }
         self.updated_at_ms = at;
@@ -219,15 +267,28 @@ impl ZoneOpJournal {
         zone_id: &str,
         claim: OperationClaim,
     ) -> Result<BeginOutcome, JournalError> {
-        let (retirement, namespace, refusal) = match claim {
-            OperationClaim::Ordinary => (None, None, None),
-            OperationClaim::Retirement(target) => (Some(target), None, None),
-            OperationClaim::Namespace(owner) => (None, Some(Box::new(owner)), None),
-            OperationClaim::Rejected(reason) => (None, None, Some(reason)),
+        let (retirement, namespace, pending_membership, refusal) = match claim {
+            OperationClaim::Ordinary => (None, None, None, None),
+            OperationClaim::Membership(member) => (
+                None,
+                None,
+                Some(PendingMembership {
+                    member,
+                    request_hash,
+                }),
+                None,
+            ),
+            OperationClaim::Retirement(target) => (Some(target), None, None, None),
+            OperationClaim::Namespace(owner) => (None, Some(Box::new(owner)), None, None),
+            OperationClaim::Rejected(reason) => (None, None, None, Some(reason)),
         };
         let record = JournalRecord {
             operation_id: operation_id.to_string(),
-            request_hash,
+            // Earlier executors compare this field before taking over an expired request.
+            // Keep the member in the fingerprint until the physical operation is settled.
+            request_hash: pending_membership
+                .map_or(request_hash, PendingMembership::addressed_hash),
+            pending_membership,
             kind: kind.to_string(),
             zone_id: zone_id.to_string(),
             status: if refusal.is_some() {
@@ -339,4 +400,22 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Canonical request hash (blake3, low 64 bits) over the business fields
+/// of a mutation — everything EXCEPT `auth_token` and the header itself.
+/// Recomputed server-side; a replayed operation id whose hash disagrees
+/// with the journal is refused.
+pub(crate) fn request_hash(kind: &[u8], fields: &[&str]) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(kind);
+    for f in fields {
+        hasher.update(&f.len().to_le_bytes());
+        hasher.update(f.as_bytes());
+    }
+    u64::from_le_bytes(
+        hasher.finalize().as_bytes()[..8]
+            .try_into()
+            .expect("8 bytes"),
+    )
 }

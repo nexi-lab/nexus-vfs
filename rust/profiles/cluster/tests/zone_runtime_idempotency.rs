@@ -13,6 +13,8 @@
 //!      exactly once.
 
 mod common;
+#[path = "zone_runtime_idempotency/membership.rs"]
+mod membership;
 #[path = "common/raft_member.rs"]
 mod raft_member;
 #[path = "zone_runtime_idempotency/rollback.rs"]

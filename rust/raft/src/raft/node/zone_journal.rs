@@ -71,7 +71,7 @@ impl ZoneConsensus<FullStateMachine> {
         let deadline =
             Instant::now() + std::time::Duration::from_secs(super::PROPOSAL_TIMEOUT_SECS);
         match self
-            .decide_zone_operation_here(id, update, deadline, None)
+            .decide_zone_operation_here(id, update, deadline, Some(self.id()), None)
             .await
         {
             Err(RaftError::NotLeader { .. }) => {}
@@ -89,7 +89,7 @@ impl ZoneConsensus<FullStateMachine> {
                 let leader = leader.ok_or(RaftError::NotLeader { leader_hint: None })?;
                 if leader == self.id() {
                     let result = self
-                        .decide_zone_operation_here(id, update, deadline, None)
+                        .decide_zone_operation_here(id, update, deadline, Some(self.id()), None)
                         .await?;
                     return Ok(crate::raft::proposal::Committed {
                         result,
@@ -124,6 +124,7 @@ impl ZoneConsensus<FullStateMachine> {
         id: &str,
         update: JournalUpdate<'_>,
         deadline: Instant,
+        caller: Option<u64>,
         expected: Option<&JournalRecord>,
     ) -> Result<CommandResult> {
         loop {
@@ -141,6 +142,7 @@ impl ZoneConsensus<FullStateMachine> {
                 let proposed: JournalRecord =
                     serde_json::from_slice(bytes).map_err(|e| RaftError::Config(e.to_string()))?;
                 use crate::zone_op_journal::{STATUS_PENDING, STATUS_REJECTED};
+                proposed.require_membership_executor(caller)?;
                 let initial = matches!(
                     (proposed.status.as_str(), &proposed.error),
                     (STATUS_PENDING, None) | (STATUS_REJECTED, Some(_))
@@ -185,9 +187,10 @@ impl ZoneConsensus<FullStateMachine> {
                 .ok_or_else(|| RaftError::InvalidState(format!("missing zone operation '{id}'")))?;
             let mut record: JournalRecord = serde_json::from_slice(&bytes)
                 .map_err(|e| RaftError::InvalidState(e.to_string()))?;
+            record.require_membership_executor(caller)?;
             if record.operation_id != id
                 || expected.is_some_and(|claim| {
-                    !claim.matches(id, &record.kind, &record.zone_id, record.request_hash)
+                    !claim.matches(id, &record.kind, &record.zone_id, record.payload_hash())
                 })
             {
                 return Err(RaftError::InvalidState(format!(

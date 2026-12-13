@@ -27,7 +27,7 @@ use crate::raft::{wait_until_caught_up, RaftError};
 use crate::zone_deletion_registry::ZoneDeletionRegistry;
 use crate::zone_manager::{ZoneManager, ZonePresence};
 use crate::zone_op_journal::{
-    BeginOutcome, JournalError, JournalRecord, JournalUpdate, ZoneOpJournal,
+    request_hash, BeginOutcome, JournalError, JournalRecord, JournalUpdate, ZoneOpJournal,
 };
 
 mod deprovision;
@@ -604,7 +604,11 @@ impl ZoneRuntimeBackend {
                     hash,
                     kind,
                     zone_id,
-                    crate::zone_op_journal::OperationClaim::Ordinary,
+                    if self.is_local_root() {
+                        crate::zone_op_journal::OperationClaim::Ordinary
+                    } else {
+                        crate::zone_op_journal::OperationClaim::Membership(self.zm.node_id())
+                    },
                 )
                 .map_err(journal_error)?
             {
@@ -700,6 +704,21 @@ impl ZoneRuntimeBackend {
                 )?;
                 receipt.replayed = true;
                 return Ok(Some(receipt));
+            }
+        }
+        if can_resume_execution(&rec.kind) {
+            match rec.pending_membership {
+                Some(target) if target.member != self.zm.node_id() => {
+                    return Err(ZoneRuntimeError::RecoveryRequired(format!(
+                        "operation '{operation_id}' belongs to member {}; retry there or query GetZoneOperation", target.member
+                    )));
+                }
+                None if !self.is_local_root() => {
+                    return Err(ZoneRuntimeError::RecoveryRequired(format!(
+                        "pending operation '{operation_id}' does not identify its original member"
+                    )));
+                }
+                _ => {}
             }
         }
         let now = wall_now_ms();
@@ -975,11 +994,12 @@ fn record_from_journal(rec: JournalRecord) -> Result<ZoneOperationRecord, ZoneRu
     } else {
         None
     };
+    let request_hash = rec.payload_hash();
     Ok(ZoneOperationRecord {
         operation_id: rec.operation_id,
         kind: rec.kind,
         zone_id: rec.zone_id,
-        request_hash: rec.request_hash,
+        request_hash,
         status: rec.status,
         receipt,
         error: rec.error.unwrap_or_default(),
@@ -991,24 +1011,6 @@ fn map_raft_err(e: RaftError) -> ZoneRuntimeError {
         RaftError::InvalidState(m) => ZoneRuntimeError::Conflict(m),
         other => ZoneRuntimeError::Internal(format!("{other:?}")),
     }
-}
-
-/// Canonical request hash (blake3, low 64 bits) over the business fields
-/// of a mutation — everything EXCEPT `auth_token` and the header itself.
-/// Recomputed server-side; a replayed operation id whose hash disagrees
-/// with the journal is refused.
-fn request_hash(kind: &[u8], fields: &[&str]) -> u64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(kind);
-    for f in fields {
-        hasher.update(&f.len().to_le_bytes());
-        hasher.update(f.as_bytes());
-    }
-    u64::from_le_bytes(
-        hasher.finalize().as_bytes()[..8]
-            .try_into()
-            .expect("8 bytes"),
-    )
 }
 
 fn wall_now_ms() -> i64 {
@@ -1045,6 +1047,7 @@ mod tests {
             updated_at_ms,
             mount_retirement: None,
             namespace_mount: None,
+            pending_membership: None,
         }
     }
 
@@ -1155,34 +1158,22 @@ mod tests {
     }
 
     #[test]
-    fn an_aged_pending_record_is_taken_over_and_restamped() {
+    fn an_aged_membership_request_resumes_only_on_its_recorded_member() {
         let (backend, probe, _dir) = make_backend();
-        let hash = request_hash(b"create", &["tenant-a"]);
+        let zone = "tenant-a";
+        let id = "op-takeover-aged";
         let old = wall_now_ms() - (PENDING_TAKEOVER_GRACE_MS + 5_000);
-        let rec = JournalRecord {
-            operation_id: "op-takeover-aged".to_string(),
-            request_hash: hash,
-            kind: "create".to_string(),
-            zone_id: "tenant-a".to_string(),
-            status: crate::zone_op_journal::STATUS_PENDING.to_string(),
-            receipt: None,
-            error: None,
-            updated_at_ms: old,
-            mount_retirement: None,
-            namespace_mount: None,
-        };
-        store_put_record(&backend, "op-takeover-aged", &rec);
-
-        let outcome = backend.begin_or_replay("op-takeover-aged", hash, "create", "tenant-a");
-        assert!(
-            outcome.is_ok(),
-            "an over-grace PENDING record with the same hash must be taken over: {:?}",
-            outcome.err()
-        );
-        assert!(
-            outcome.unwrap().is_none(),
-            "takeover means the caller becomes the executor (no replay receipt)"
-        );
+        backend
+            .begin_membership("template", zone, None, &[])
+            .unwrap();
+        let mut rec = probe.get("template").unwrap().unwrap();
+        rec.operation_id = id.into();
+        rec.updated_at_ms = old;
+        store_put_record(&backend, id, &rec);
+        assert!(backend
+            .begin_membership(id, zone, None, &[])
+            .unwrap()
+            .is_none());
         let after = probe
             .get("op-takeover-aged")
             .expect("record")
@@ -1195,6 +1186,32 @@ mod tests {
             after.updated_at_ms,
             old
         );
+    }
+
+    #[test]
+    fn a_pending_membership_without_a_recorded_member_preserves_the_original_intent() {
+        let (backend, journal, _dir) = make_backend();
+        for (kind, role) in [("create", None), ("join", Some(true))] {
+            let zone = "tenant-a";
+            let hash = match role {
+                Some(_) => request_hash(b"join", &[zone, "true"]),
+                None => request_hash(b"create", &[zone]),
+            };
+            let record = JournalRecord {
+                operation_id: kind.into(),
+                kind: kind.into(),
+                request_hash: hash,
+                ..record_stamped(1)
+            };
+            store_put_record(&backend, kind, &record);
+            assert!(matches!(
+                backend.begin_membership(kind, zone, role, &[]),
+                Err(ZoneRuntimeError::RecoveryRequired(_))
+            ));
+            let retained = journal.get(kind).unwrap().unwrap();
+            assert_eq!(retained.updated_at_ms, 1);
+            assert!(retained.pending_membership.is_none());
+        }
     }
 
     #[test]
@@ -1212,6 +1229,7 @@ mod tests {
             updated_at_ms: wall_now_ms(),
             mount_retirement: None,
             namespace_mount: None,
+            pending_membership: None,
         };
         store_put_record(&backend, "op-takeover-fresh", &rec);
 
@@ -1231,19 +1249,10 @@ mod tests {
         let (backend, probe, _dir) = make_backend();
         let operation_id = "op-internal-recovery";
         let hash = request_hash(b"create", &["tenant-a"]);
-        let pending = JournalRecord {
-            operation_id: operation_id.into(),
-            request_hash: hash,
-            kind: "create".into(),
-            zone_id: "tenant-a".into(),
-            status: crate::zone_op_journal::STATUS_PENDING.into(),
-            receipt: None,
-            error: None,
-            updated_at_ms: wall_now_ms() - PENDING_TAKEOVER_GRACE_MS - 1,
-            mount_retirement: None,
-            namespace_mount: None,
-        };
-        store_put_record(&backend, operation_id, &pending);
+        assert!(backend
+            .begin_membership(operation_id, "tenant-a", None, &[])
+            .unwrap()
+            .is_none());
         let before = probe.get(operation_id).unwrap().unwrap();
         let result = backend.fail(
             operation_id,
@@ -1260,7 +1269,7 @@ mod tests {
         assert_eq!(after.status, crate::zone_op_journal::STATUS_PENDING);
 
         assert!(backend
-            .begin_or_replay(operation_id, hash, "create", "tenant-a")
+            .begin_membership(operation_id, "tenant-a", None, &[])
             .unwrap()
             .is_none());
         let receipt = base_receipt(operation_id, "tenant-a", "create", OUTCOME_CREATED);
@@ -1270,7 +1279,7 @@ mod tests {
         assert_eq!(durable.request_hash, hash);
         assert!(
             backend
-                .begin_or_replay(operation_id, hash, "create", "tenant-a")
+                .begin_membership(operation_id, "tenant-a", None, &[])
                 .unwrap()
                 .unwrap()
                 .replayed
@@ -1281,9 +1290,8 @@ mod tests {
     fn late_executors_return_the_retained_zone_receipt() {
         let (backend, probe, _dir) = make_backend();
         let (id, zone, kind) = ("op-completed", "library", "create");
-        let hash = request_hash(b"create", &[zone]);
         assert!(backend
-            .begin_or_replay(id, hash, kind, zone)
+            .begin_membership(id, zone, None, &[])
             .unwrap()
             .is_none());
         let mut pending = probe.get(id).unwrap().unwrap();
@@ -1314,9 +1322,8 @@ mod tests {
     fn late_executors_return_the_retained_zone_refusal() {
         let (backend, probe, _dir) = make_backend();
         let (id, zone, kind) = ("op-rejected", "library", "create");
-        let hash = request_hash(b"create", &[zone]);
         assert!(backend
-            .begin_or_replay(id, hash, kind, zone)
+            .begin_membership(id, zone, None, &[])
             .unwrap()
             .is_none());
         let reason = ZoneRuntimeError::Conflict("original refusal".into());

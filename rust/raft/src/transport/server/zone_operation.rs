@@ -45,7 +45,7 @@ pub(super) async fn forward(
         Change::RefreshObservedMs(stamp) => JournalUpdate::Refresh(*stamp),
     };
     let result = node
-        .decide_zone_operation_here(&intent.operation_id, change, deadline(), None)
+        .decide_zone_operation_here(&intent.operation_id, change, deadline(), caller, None)
         .await;
     proposal_response(result, node)
 }
@@ -73,7 +73,7 @@ pub(super) async fn forward_terminal_row(
         }
     };
     let result = node
-        .decide_zone_operation_here(key, update, deadline(), Some(&requested))
+        .decide_zone_operation_here(key, update, deadline(), caller, Some(&requested))
         .await
         .and_then(|result| match result {
             CommandResult::Value(bytes) => {
