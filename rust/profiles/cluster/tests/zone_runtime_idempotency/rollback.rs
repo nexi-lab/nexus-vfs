@@ -198,7 +198,10 @@ async fn unmounted_flat_zones_serve_acknowledged_writes_after_rollback() {
             history.insert(zone, (receipt, stage));
         }
     }
-    let (ok, out, err) = common::cli(&env, &["doctor", "--mounts"]);
+    let (ok, out, err) = common::cli(
+        &env,
+        &["doctor", "--data-dir", data.to_str().unwrap(), "--mounts"],
+    );
     assert!(ok, "{out} {err}");
     let images: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
     let image = |zone| images.iter().find(|row| row["zone"] == zone).unwrap();
