@@ -343,15 +343,107 @@ fn a_refused_file_revision_cannot_be_published_as_a_successful_create() {
         if count == 2 {
             assert!(results[1].as_ref().unwrap().hit);
         }
-        if reads_before_refusal == 0 || offset != 0 {
-            // The type check or the partial write's base lookup failed before backend I/O.
-            assert_eq!(backend.read_content(&object, &ctx).unwrap(), b"saved");
-        }
+        assert_eq!(
+            backend.read_content(&object, &ctx).unwrap(),
+            b"saved",
+            "refused base lookup changed the body (items={count}, offset={offset})"
+        );
         assert_eq!(store.get(path).unwrap().unwrap().gen, 2);
     }
     assert_eq!(*writes.0.lock().unwrap(), ["/files/sibling"]);
     let next = kernel.write(path, &ctx, b"again", 0).unwrap();
     assert_eq!(next.gen, 3);
+}
+
+// Both writers reach the same namespace through independent kernel instances.
+// Let the second writer finish while the first is performing backend I/O.
+#[test]
+fn an_overwrite_observes_a_revision_committed_during_backend_io() {
+    struct InterleavedBackend {
+        disk: Arc<common::MemBackend>,
+        peer: Arc<Kernel>,
+        peer_generation: Mutex<Option<u64>>,
+    }
+
+    impl ObjectStore for InterleavedBackend {
+        fn name(&self) -> &str {
+            "interleaved"
+        }
+
+        fn write_content(
+            &self,
+            data: &[u8],
+            key: &str,
+            ctx: &OperationContext,
+            offset: u64,
+        ) -> Result<WriteResult, StorageError> {
+            if data == b"last" {
+                let other = self.peer.write("/files/item", ctx, b"peer", 0).unwrap();
+                *self.peer_generation.lock().unwrap() = Some(other.gen);
+            }
+            self.disk.write_content(data, key, ctx, offset)
+        }
+
+        fn read_content(&self, key: &str, ctx: &OperationContext) -> Result<Vec<u8>, StorageError> {
+            self.disk.read_content(key, ctx)
+        }
+    }
+
+    for batched in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalMetaStore::open(&dir.path().join("namespace.redb")).unwrap());
+        let ctx = common::admin_ctx();
+        let disk = Arc::new(common::MemBackend::default());
+        let peer = Arc::new(Kernel::new());
+        let writer = Kernel::new();
+        let backend = Arc::new(InterleavedBackend {
+            disk: disk.clone(),
+            peer: peer.clone(),
+            peer_generation: Mutex::new(None),
+        });
+        for (kernel, backend) in [
+            (&*peer, disk as Arc<dyn ObjectStore>),
+            (&writer, backend.clone()),
+        ] {
+            kernel.mount("/", MountOptions::new(&ctx, "mem")).unwrap();
+            kernel
+                .mount(
+                    "/files",
+                    MountOptions::new(&ctx, "mem")
+                        .with_backend(backend)
+                        .with_metastore(store.clone()),
+                )
+                .unwrap();
+        }
+        let path = "/files/item";
+        let original = peer.write(path, &ctx, b"base", 0).unwrap();
+        let mut requests = vec![WriteRequest {
+            path: path.into(),
+            content: b"last".to_vec(),
+            offset: 0,
+        }];
+        if batched {
+            requests.push(WriteRequest {
+                path: "/files/sibling".into(),
+                content: b"ok".to_vec(),
+                offset: 0,
+            });
+        }
+        let mut written = writer.sys_write(&requests, &ctx).into_iter();
+        let last = written.next().unwrap().unwrap();
+        for result in written {
+            assert!(result.unwrap().hit);
+        }
+        assert_eq!(
+            *backend.peer_generation.lock().unwrap(),
+            Some(original.gen + 1)
+        );
+        assert_eq!(last.gen, original.gen + 2, "batched={batched}");
+        assert_eq!(store.get(path).unwrap().unwrap().gen, last.gen);
+        let read = peer.read(path, &ctx, 0, 0).unwrap();
+        assert_eq!(read.gen, last.gen);
+        assert_eq!(read.data.as_deref(), Some(b"last".as_slice()));
+    }
 }
 
 #[test]
