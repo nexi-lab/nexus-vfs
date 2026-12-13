@@ -1,7 +1,6 @@
 use super::{
     common, image, json, json_output,
     separate::{run, stage},
-    VerifiedMountReplica, ZonePersistence,
 };
 use crate::{backup::BUDGET, raft_member::Member};
 use nexus_raft::transport::generate_zone_ca;
@@ -211,18 +210,13 @@ async fn recovered_namespace_detaches_one_disk_alias_and_acquires_one_new_volume
 }
 
 fn target_inventory(data: &Path, zone: &str) -> Value {
-    let original = image(data, zone);
-    let digest = |key: &str| {
-        hex::decode(original[key].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap()
-    };
-    let volume = VerifiedMountReplica::read(
-        &ZonePersistence::open(data, zone).unwrap(),
-        digest("raft_sha256"),
-        digest("state_sha256"),
-    )
-    .unwrap();
-    serde_json::to_value(volume.original_mount_target().unwrap()).unwrap()
+    let scratch = tempfile::tempdir().unwrap();
+    let manifest = scratch.path().join("target.json");
+    fs::write(&manifest, json!({"target": image(data, zone)}).to_string()).unwrap();
+    let report = json_output(super::inspect(
+        data,
+        zone,
+        &["--verify-mount-backup", manifest.to_str().unwrap()],
+    ));
+    report["observed"]["target"].clone()
 }
