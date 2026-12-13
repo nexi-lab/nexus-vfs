@@ -15,18 +15,6 @@ fn copy_stopped_directory(source: &Path, backup: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn tls_operator(port: u16, data: &Path) -> ZoneRuntime {
-    let tls = data.join("tls");
-    ZoneRuntime::dial_tls(
-        port,
-        &std::fs::read(tls.join("ca.pem")).unwrap(),
-        &std::fs::read(tls.join("node.pem")).unwrap(),
-        &std::fs::read(tls.join("node-key.pem")).unwrap(),
-        BUDGET,
-    )
-    .await
-}
-
 async fn assert_journal(operator: &mut ZoneRuntime, expected: &str) {
     let caps = operator.get_runtime_capabilities("").await.unwrap();
     assert_eq!(caps.zone_runtime.unwrap().journal_zone, expected);
