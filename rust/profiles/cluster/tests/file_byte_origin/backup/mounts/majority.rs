@@ -231,7 +231,7 @@ async fn transfer_library_before_join(founder: &Member, successor: &Member) {
     let before = await_endpoints(
         "library",
         BUDGET,
-        endpoints.clone(),
+        endpoints.iter().cloned().collect(),
         endpoints,
         config.clone(),
     )
