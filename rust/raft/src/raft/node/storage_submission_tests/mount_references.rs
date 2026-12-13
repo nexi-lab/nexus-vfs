@@ -215,7 +215,11 @@ async fn mount_genesis_append_requires_the_receiving_disk_to_be_prepared() {
     let founder = TempDir::new().unwrap();
     RaftStorage::open(founder.path())
         .unwrap()
-        .bootstrap_empty_store(1, Some(crate::raft::VolumeIdentity::MountTarget(target)))
+        .bootstrap_empty_store(
+            1,
+            Some(crate::raft::VolumeIdentity::MountTarget(target)),
+            None,
+        )
         .unwrap();
     let (leader, mut source) = open(
         &founder,

@@ -1211,23 +1211,32 @@ impl ZoneRaftRegistry {
             None
         };
 
-        if is_fresh_zone
-            && !config.skip_bootstrap
-            && config.membership_policy == super::MembershipPolicy::Managed
-        {
+        if is_fresh_zone && !config.skip_bootstrap {
             use super::VolumeIdentity;
-            let volume = match origin {
-                Setup::Create(NewZone::Identified) => {
+            let volume = match (config.membership_policy, origin) {
+                (super::MembershipPolicy::Managed, Setup::Create(NewZone::Identified)) => {
                     Some(VolumeIdentity::Identified(*uuid::Uuid::now_v7().as_bytes()))
                 }
-                Setup::Create(NewZone::MountTarget) => Some(VolumeIdentity::MountTarget(
-                    *uuid::Uuid::now_v7().as_bytes(),
-                )),
+                (super::MembershipPolicy::Managed, Setup::Create(NewZone::MountTarget)) => Some(
+                    VolumeIdentity::MountTarget(*uuid::Uuid::now_v7().as_bytes()),
+                ),
                 _ => None,
             };
-            if let Some(volume) = volume {
+            let namespace_root = (zone_id == contracts::ROOT_ZONE_ID).then(|| {
+                let path = contracts::VFS_ROOT;
+                (
+                    path.to_owned(),
+                    crate::zone_manager::encode_file_metadata(
+                        path,
+                        crate::zone_manager::DT_DIR,
+                        zone_id,
+                        "",
+                    ),
+                )
+            });
+            if volume.is_some() || namespace_root.is_some() {
                 raft_storage
-                    .bootstrap_empty_store(config.id, Some(volume))
+                    .bootstrap_empty_store(config.id, volume, namespace_root)
                     .map_err(|e| TransportError::Connection(format!("cannot found volume: {e}")))?;
             }
         }

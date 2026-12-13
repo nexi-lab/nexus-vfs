@@ -553,6 +553,29 @@ async fn local_root_replica_tls_boot_and_restart_preserve_root_and_control_autho
             .expect("replica mTLS must connect before control refusal");
         let mut replica_api = ZoneApiServiceClient::new(channel.clone());
         let mut replica_transport = ZoneTransportServiceClient::new(channel);
+        let probe = |zone: &str| nexus_raft::transport::proto::GetLogCodecsRequest {
+            zone_id: zone.into(),
+        };
+        let denied = replica_transport
+            .get_log_codecs(probe("root"))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        let denied = replica_transport
+            .get_log_codecs(probe(AGENT_ZONE))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        let supported = node_transport
+            .get_log_codecs(probe("root"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(supported.node_id, root_id);
+        assert!(supported
+            .readers
+            .contains(&(nexus_raft::transport::proto::StorageReader::MetadataPresence as i32)));
+
         let refusal = replica_api
             .get_cluster_info(GetClusterInfoRequest {
                 zone_id: "root".into(),

@@ -254,7 +254,11 @@ impl RaftClientPool {
         joining: Option<super::proto::JoiningStorageMember>,
     ) -> Result<()> {
         if reader == crate::raft::MemberReader::MetadataPresence {
-            let mut client = self.get(address).await?;
+            let mut client = if self.config.tls.snapshot().uses_tls() {
+                self.storage_recipient(address, data_learner).await?
+            } else {
+                self.get(address).await?
+            };
             let codecs = client
                 .inner_mut()?
                 .get_log_codecs(super::proto::GetLogCodecsRequest {

@@ -20,6 +20,7 @@ impl RaftStorage {
         &self,
         id: u64,
         volume: Option<VolumeIdentity>,
+        initial_metadata: Option<(String, Vec<u8>)>,
     ) -> Result<()> {
         use protobuf::Message as _;
         use raft::eraftpb::{ConfChange, ConfChangeType, EntryType};
@@ -75,19 +76,21 @@ impl RaftStorage {
                     entry.write_to_bytes().map_err(storage_error)?.as_slice(),
                 )
                 .map_err(storage_error)?;
-            if let Some(volume) = volume {
-                // Only the founding membership is committed at genesis. Election of the
-                // first leader commits the target identity through Raft's current-term entry.
-                let command = match volume {
-                    VolumeIdentity::Identified(id) => {
-                        crate::raft::state_machine::volume_identity::found(id)
-                    }
-                    VolumeIdentity::MountTarget(target) => crate::raft::Command::MountReference(
-                        crate::raft::mount_references::Operation::Found { target },
-                    ),
-                };
+            // The first elected leader commits these initial rows through its current-term entry.
+            // A physical volume identity, if any, occupies index two.
+            let identity = volume.map(|volume| match volume {
+                VolumeIdentity::Identified(id) => {
+                    crate::raft::state_machine::volume_identity::found(id)
+                }
+                VolumeIdentity::MountTarget(target) => crate::raft::Command::MountReference(
+                    crate::raft::mount_references::Operation::Found { target },
+                ),
+            });
+            let metadata = initial_metadata
+                .map(|(key, value)| crate::raft::Command::SetMetadata { key, value });
+            for (index, command) in (2u64..).zip(identity.into_iter().chain(metadata)) {
                 let proposal = Entry {
-                    index: 2,
+                    index,
                     term: 1,
                     data: crate::raft::Command::frame_log_data(0, &bincode::serialize(&command)?)
                         .into(),
@@ -95,23 +98,23 @@ impl RaftStorage {
                 };
                 entries
                     .insert(
-                        2u64.to_be_bytes().as_slice(),
+                        index.to_be_bytes().as_slice(),
                         proposal.write_to_bytes().map_err(storage_error)?.as_slice(),
                     )
                     .map_err(storage_error)?;
-                if matches!(volume, VolumeIdentity::MountTarget(_)) {
-                    let boundary = reader_format::LogBoundary::decode(
-                        state
-                            .get(KEY_FIRST_INDEX)
-                            .map_err(storage_error)?
-                            .as_ref()
-                            .map(|v| v.value()),
-                    )?
-                    .with_reader(crate::raft::MemberReader::MountReferences);
+            }
+            if matches!(volume, Some(VolumeIdentity::MountTarget(_))) {
+                let boundary = reader_format::LogBoundary::decode(
                     state
-                        .insert(KEY_FIRST_INDEX, boundary.as_slice())
-                        .map_err(storage_error)?;
-                }
+                        .get(KEY_FIRST_INDEX)
+                        .map_err(storage_error)?
+                        .as_ref()
+                        .map(|v| v.value()),
+                )?
+                .with_reader(crate::raft::MemberReader::MountReferences);
+                state
+                    .insert(KEY_FIRST_INDEX, boundary.as_slice())
+                    .map_err(storage_error)?;
             }
             state
                 .insert(

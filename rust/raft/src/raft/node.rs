@@ -841,7 +841,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             .membership_policy
             .validate_storage(&config, &storage, &state_machine)?;
         if !config.skip_bootstrap && state_machine.last_applied_index() == 0 {
-            storage.bootstrap_empty_store(config.id, None)?;
+            storage.bootstrap_empty_store(config.id, None, None)?;
         }
         let logger = Logger::root(slog::Discard, o!());
         raft_config.applied = recovery::recover(&config, &storage, &mut state_machine, &logger)?;
