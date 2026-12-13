@@ -206,11 +206,13 @@ impl ZoneHandle {
                     .map(Some)
             }
             DeclaredSlot::Owned(parent, slot) => (parent, slot),
-            DeclaredSlot::Unenrolled(_) if grants == TargetGrants::Unenrolled => return Ok(None),
             DeclaredSlot::Unenrolled(_) if grants == TargetGrants::Closed => {
                 return Ok(Some(Status::TargetRefused(Decision::Closed)))
             }
             DeclaredSlot::Unenrolled(inventory) => {
+                if grants == TargetGrants::Unenrolled && inventory.is_mount_at(path)? {
+                    return Ok(None);
+                }
                 let occupied = tokio::task::spawn_blocking(move || inventory.first_mount_path())
                     .await
                     .map_err(|error| RaftError::Storage(error.to_string()))??;
