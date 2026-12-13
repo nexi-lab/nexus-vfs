@@ -298,3 +298,57 @@ async fn old_daemon_cannot_downgrade_a_qualified_mount_to_a_name() {
         .unwrap();
     assert_eq!(release.outcome, "UNMOUNTED");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
+async fn first_grant_waits_for_the_released_target_learner_before_publication() {
+    use nexus_raft::transport::proto::raft_query_response::Result as QueryValue;
+    const BUDGET: Duration = Duration::from_secs(60);
+    const SLOT: &str = "/agents/qualified-library";
+    const OP: &str = "publish-library";
+    let previous = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [founder, rolling] = [41, 42].map(|id| Member::new(temp.path(), id, &ca, &key));
+    let bin = common::bin();
+    let _server = founder.start(bin, "sharedzone", BUDGET).await;
+    let mut api = founder.operator(BUDGET).await;
+    api.zone_create("library", "create-library", "")
+        .await
+        .unwrap();
+    let mut target = crate::elected_zone(&founder.data, founder.port(), "library").await;
+    let old = rolling.start(&previous, "discovery", BUDGET).await;
+    rolling
+        .join(&founder.endpoint(), "library", true, BUDGET)
+        .await;
+    let config = target.get_cluster_info().await.unwrap().config.unwrap();
+    assert!(config.learners.iter().any(|member| member.id == rolling.id));
+    assert!(api
+        .zone_mount("sharedzone", SLOT, "library", OP, "")
+        .await
+        .is_err());
+    assert!(target.get_mount_target().await.unwrap().is_none());
+    let mut parent = crate::elected_zone(&founder.data, founder.port(), "sharedzone").await;
+    let row = parent.get_metadata(SLOT, "sharedzone", true).await.unwrap();
+    assert!(matches!(row.result.and_then(|r| r.result),
+        Some(QueryValue::GetMetadataResult(row)) if row.metadata.is_none()));
+    let record = api.get_zone_operation(OP, "").await.unwrap();
+    assert_eq!(record.status, "PENDING");
+    assert!(record.receipt.is_none());
+
+    drop(old);
+    let _upgraded = rolling.start(bin, "discovery", BUDGET).await;
+    let mounted = api
+        .zone_mount("sharedzone", SLOT, "library", OP, "")
+        .await
+        .unwrap();
+    assert_eq!(mounted.outcome, "MOUNTED");
+    assert_eq!(mounted.mount.as_ref().unwrap().i_links_count, 1);
+    assert!(target.get_mount_target().await.unwrap().is_some());
+    let replay = api
+        .zone_mount("sharedzone", SLOT, "library", OP, "")
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.mount, mounted.mount);
+}
