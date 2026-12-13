@@ -3,7 +3,8 @@
 #![allow(dead_code)] // Each integration target uses a subset of the shared member fixture.
 
 use crate::common::{free_port, write_tls_bundle, Daemon, LOG_FILTER};
-use nexus_raft::transport::{call_join_zone_rpc, TlsConfig};
+use lib::transport_primitives::SharedTlsConfig;
+use nexus_raft::transport::{join_zone_round, JoinRound, TlsConfig};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -206,24 +207,28 @@ impl Member {
         )
     }
 
-    pub async fn join(&self, leader_url: &str, zone: &str, learner: bool, budget: Duration) {
+    pub async fn join(&self, seed: &str, zone: &str, learner: bool, budget: Duration) {
+        let credentials = SharedTlsConfig::new(Some(self.tls.clone()));
         tokio::time::timeout(budget, async {
             loop {
-                let reply = call_join_zone_rpc(
-                    leader_url,
+                match join_zone_round(
+                    [seed.to_owned()],
                     zone,
                     self.id,
                     &self.address,
                     learner,
-                    Some(self.tls.clone()),
+                    &credentials,
                     8,
                 )
                 .await
-                .unwrap();
-                if reply.success {
-                    return;
+                {
+                    JoinRound::Admitted { .. } => return,
+                    JoinRound::Refused {
+                        catching_up: Some(_),
+                        ..
+                    } if !learner => {}
+                    JoinRound::Refused { last_error, .. } => panic!("join {zone}: {last_error}"),
                 }
-                assert!(reply.catching_up && !learner, "{reply:?}");
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
