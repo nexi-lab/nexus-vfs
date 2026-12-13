@@ -644,78 +644,16 @@ impl<K: KernelSyscall> ManagedAgentService<K> {
         self.start_session_for(req, Some("test-controller"))
     }
 
-    fn state_observer(&self, desc: &AgentDescriptor, instance: AgentInstance) -> StateObserver {
-        // Construct the SSOT state observer. AgentRegistry is
-        // the single writer of AgentState in the runtime path
-        // (see kernel::core::agents::registry::update_state +
-        // can_transition_to FSM); the spawn body reports an
-        // AgentState on each transition (the running-state
-        // subset WarmingUp/Ready/Busy — Registered/Suspended/
-        // Terminated are service-set at plant/teardown) and this
-        // closure forwards it through update_state.
-        // InvalidTransition is logged rather than panicked so
-        // an FSM bug in the runtime body surfaces as a warning
-        // instead of taking down the worker thread.
+    fn state_observer(&self, instance: AgentInstance) -> StateObserver {
         let registry = Arc::clone(&self.agent_registry);
-        let pid_for_observer = desc.pid.clone();
-        let observer_instance = instance;
-        let kernel_for_observer = Arc::clone(&self.kernel);
-        let agent_name = desc.name.clone();
-        let observer: Arc<dyn Fn(AgentState, Option<String>) + Send + Sync> =
-            Arc::new(move |state: AgentState, reason: Option<String>| {
-                // Note the pre-update AwaitingInput status so we publish
-                // only the attention enter/exit edges (bounded), not
-                // every Ready↔Busy flip.
-                let was_awaiting = registry
-                    .get(&pid_for_observer)
-                    .map(|d| d.state == AgentState::AwaitingInput)
-                    .unwrap_or(false);
-                match registry.update_instance_state(&observer_instance, state, reason.clone()) {
-                    Ok(true) => {}
-                    Ok(false) => return,
-                    Err(e) => {
-                        tracing::warn!(
-                            pid = %pid_for_observer,
-                            state = ?state,
-                            error = %e,
-                            "AgentRegistry.update_state rejected runtime-side transition",
-                        );
-                        return;
-                    }
-                }
-                // Publish the AwaitingInput enter/exit edge to the
-                // agent's replicated state stream — best-effort, so a
-                // non-stream / std deployment (no reader) never disturbs
-                // the agent.
-                let is_awaiting = state == AgentState::AwaitingInput;
-                if was_awaiting != is_awaiting {
-                    let event = serde_json::json!({
-                        "state": state.as_str(),
-                        "reason": reason,
-                    })
-                    .to_string();
-                    let ctx = kernel::kernel::OperationContext::new(
-                        "managed_agent",
-                        "root",
-                        true,
-                        None,
-                        true,
-                    );
-                    if let Err(e) = kernel_for_observer.sys_write(
-                        &a2a::agent_state_path(&agent_name),
-                        &ctx,
-                        event.as_bytes(),
-                        0,
-                    ) {
-                        tracing::warn!(
-                            agent = %agent_name,
-                            error = ?e,
-                            "publish agent attention state failed (best-effort)",
-                        );
-                    }
-                }
-            });
-        observer
+        Arc::new(move |state, reason| {
+            if let Err(error) = registry.update_instance_state(&instance, state, reason) {
+                tracing::warn!(
+                    incarnation = %instance.incarnation(), ?state, %error,
+                    "agent registry rejected runtime state transition",
+                );
+            }
+        })
     }
 
     fn start_session_for(
@@ -886,21 +824,14 @@ impl<K: KernelSyscall> ManagedAgentService<K> {
             if let Err(e) = register_proc_entry(self.kernel.as_ref(), &desc) {
                 tracing::warn!(pid=%pid, error=%e, "register_proc_entry failed");
             }
-            // The agent's replicated attention-state stream, under its
-            // `/agents/{name}` presence. Creating it is also what brings that
-            // presence directory into being, which the conversation chat list
-            // (`/agents/{name}/conversations/{peer}`) hangs off. The observer below publishes
-            // `AwaitingInput` enter/exit here so any node can answer the
-            // cross-machine "which agents are waiting on me?" with a plain read. Best-effort: a std / non-stream
             let system_ctx =
                 kernel::kernel::OperationContext::new("managed_agent", "root", true, None, true);
-            // deployment simply has no reader and the agent runs unaffected.
-            if let Err(e) =
-                a2a::ensure_agent_state_stream(self.kernel.as_ref(), &system_ctx, &desc.name)
+            if let Err(error) =
+                a2a::ensure_agent_directories(self.kernel.as_ref(), &system_ctx, &[&desc.name])
             {
-                tracing::warn!(pid=%pid, error=%e, "ensure_agent_state_stream failed");
+                tracing::warn!(%pid, %error, "could not provision agent directory");
             }
-            let observer = self.state_observer(&desc, instance.clone());
+            let observer = self.state_observer(instance.clone());
             let session_transport = session_endpoint
                 .clone()
                 .map(|endpoint| session_transport::SessionTransport::new(endpoint, &desc));
@@ -1982,31 +1913,40 @@ mod tests {
     }
 
     #[test]
-    fn awaiting_input_publishes_to_agent_state_stream() {
+    fn starting_an_agent_preserves_existing_sibling_data() {
         let kernel = Arc::new(Kernel::new());
-        // Route `/agents/*` so the state stream provisions + the publish lands
-        // (a fresh Kernel mounts nothing; a real host has the `/agents` mount).
         kernel
             .vfs_router_arc()
             .add_mount("/agents", "root", None, false);
+        let ctx = OperationContext::new("system", "root", true, None, true);
+        let path = "/agents/state-probe/state";
+        a2a::ensure_mailbox_stream(kernel.as_ref(), &ctx, path).unwrap();
+        let previous = br#"{"state":"AWAITING_INPUT","reason":"previous session"}"#;
+        assert!(
+            KernelSyscall::sys_write(kernel.as_ref(), path, &ctx, previous, 0)
+                .unwrap()
+                .hit
+        );
         let registry = Arc::clone(kernel.agent_registry());
         let svc = ManagedAgentService::<Kernel>::with_spawn(
             Arc::clone(&kernel),
             Arc::clone(&registry),
             Arc::new(ScriptedSpawn),
         );
-        let resp = svc.start_session(req("state-probe")).unwrap();
-        let name = registry.get(&resp.session_id).unwrap().name;
-        // The scripted spawn entered AwaitingInput("permission"); the host
-        // published that enter-edge to the agent's replicated state stream.
-        let (data, _next) = kernel
-            .stream_read_at_blocking(&format!("/agents/{name}/state"), 0, 1_000)
-            .expect("agent state stream readable");
-        let text = String::from_utf8_lossy(&data);
+        let session = svc.start_session(req("state-probe")).unwrap();
+        let current = registry.get(&session.session_id).unwrap();
+        assert_eq!(current.name, "state-probe");
+        assert_eq!(current.reason.as_deref(), Some("permission"));
+        let entries = kernel.sys_readdir("/agents", "root", true, Default::default());
         assert!(
-            text.contains("AWAITING_INPUT") && text.contains("permission"),
-            "AwaitingInput enter-edge published with its reason: {text}"
+            entries
+                .iter()
+                .any(|(path, kind)| path == "/agents/state-probe"
+                    && *kind == kernel::meta_store::DT_DIR),
+            "{entries:?}"
         );
+        let (records, _) = kernel.stream_read_batch(path, 0, 10).unwrap();
+        assert_eq!(records, vec![previous.to_vec()]);
     }
 
     #[test]
