@@ -2667,6 +2667,92 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_unmount_cannot_remove_a_redeclared_subtree_even_after_switching_back() {
+        use crate::raft::mount_parent::{Intent, Status};
+        use crate::raft::mount_references::{Decision, Operation as Reference};
+
+        let (manager, _directory) = make_zm(1);
+        let root = manager.create_zone("root").unwrap();
+        let books = manager.create_zone("books").unwrap();
+        for group in [&root, &books] {
+            assert!(group.wait_for_leader(std::time::Duration::from_secs(5)));
+        }
+        let rt = manager.runtime_handle();
+        let issued = rt
+            .block_on(
+                books
+                    .consensus_node()
+                    .commit_mount_reference(Reference::Found { target: [19; 16] }),
+            )
+            .unwrap();
+        assert_eq!(issued.decision, Decision::Accepted);
+        let declare = |subtree: &str| {
+            let decl = MountDecl {
+                zone: "books".into(),
+                subtree: subtree.into(),
+            };
+            let mounts = BTreeMap::from([("/shelf".into(), decl)]);
+            manager
+                .bootstrap_static(&["books".into()], &mounts)
+                .unwrap();
+            assert!(
+                manager.apply_topology("root").unwrap(),
+                "publish /shelf at {subtree}"
+            );
+            let bytes = root.get_metadata("/shelf").unwrap().unwrap();
+            assert!(mount_points_to(
+                &decode_file_metadata(&bytes).unwrap(),
+                "root",
+                "books",
+                subtree
+            ));
+        };
+        declare("/a");
+        let parent = rt.block_on(root.ensure_mount_parent()).unwrap().id;
+        let selected = rt
+            .block_on(
+                root.consensus_node()
+                    .confirmed_read(|sm| sm.mount_generation_at(parent, "/shelf")),
+            )
+            .unwrap()
+            .unwrap();
+        let references = manager
+            .get_links_count_linearizable("books")
+            .unwrap()
+            .unwrap();
+        for subtree in ["/b", "/a"] {
+            declare(subtree);
+            assert_eq!(
+                manager.get_links_count_linearizable("books").unwrap(),
+                Some(references)
+            );
+        }
+        let delayed = rt
+            .block_on(root.accept_parent_mount(
+                parent,
+                "old-view".into(),
+                Intent::UnmountAt {
+                    path: "/shelf".into(),
+                    generation: Some(selected),
+                },
+            ))
+            .unwrap();
+        assert_eq!(delayed.status, Status::Occupied);
+        let bytes = root.get_metadata("/shelf").unwrap().unwrap();
+        assert!(mount_points_to(
+            &decode_file_metadata(&bytes).unwrap(),
+            "root",
+            "books",
+            "/a"
+        ));
+        assert_eq!(
+            manager.get_links_count_linearizable("books").unwrap(),
+            Some(references)
+        );
+        manager.shutdown();
+    }
+
+    #[test]
     fn new_mounts_publish_only_the_mount_image_in_the_parent() {
         let (manager, _directory) = make_zm(1);
         let root = contracts::ROOT_ZONE_ID;
