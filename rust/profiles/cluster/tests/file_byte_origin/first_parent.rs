@@ -55,7 +55,12 @@ async fn a_parent_learner_can_request_the_first_mount() {
         .await
         .unwrap();
     let mut data = crate::elected_zone(&learner.data, learner.port(), "library").await;
-    let target = data.get_mount_target().await.unwrap().unwrap().to_string();
+    let target = data
+        .mount_identity(nexus_raft::transport::MountAuthority::Target, None)
+        .await
+        .unwrap()
+        .unwrap()
+        .to_string();
     let mut parent = crate::elected_zone(&leader.data, leader.port(), "sharedzone").await;
     let membership = parent.get_cluster_info().await.unwrap().config.unwrap();
     assert!(membership

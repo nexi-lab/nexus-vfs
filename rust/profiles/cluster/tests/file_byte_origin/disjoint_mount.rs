@@ -41,7 +41,11 @@ async fn an_unrelated_ingress_locates_exact_mount_identities() {
         let mut group = crate::elected_zone(&member.data, member.port(), "library").await;
         ids.push((
             group.get_mount_parent().await.unwrap().unwrap(),
-            group.get_mount_target().await.unwrap().unwrap(),
+            group
+                .mount_identity(nexus_raft::transport::MountAuthority::Target, None)
+                .await
+                .unwrap()
+                .unwrap(),
         ));
     }
     assert_ne!(ids[0].0, ids[1].0);
@@ -316,7 +320,10 @@ async fn mount_separate_groups(placement: Ingress) {
         (
             b.id,
             "library",
-            raft_query::Query::GetMountTarget(Default::default()),
+            raft_query::Query::GetMountTarget(nexus_raft::transport::proto::GetMountTarget {
+                include_founding: true,
+                ..Default::default()
+            }),
         ),
     ] {
         let route = routes

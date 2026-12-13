@@ -117,7 +117,7 @@ impl ZoneHandle {
     ) -> Result<Option<Status>> {
         let Some((id, target_open)) = target
             .node
-            .confirmed_read(FullStateMachine::mount_target_for_declaration)
+            .confirmed_read(FullStateMachine::grant_target_state)
             .await?
         else {
             return Ok(None);

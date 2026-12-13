@@ -93,7 +93,7 @@ impl FullStateMachine {
         image: &SnapshotView<'_>,
         native: Option<[u8; 16]>,
         original_enrolled: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<[u8; 16]>> {
         let key = String::from_utf8(key()).map_err(|e| RaftError::InvalidState(e.to_string()))?;
         let staged = image
             .control_state
@@ -117,7 +117,12 @@ impl FullStateMachine {
                 ));
             }
         }
-        Ok(())
+        Ok(staged)
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn physical_volume_id(&self) -> Result<Option<[u8; 16]>> {
+        Ok(self.volume_identity()?.map(VolumeIdentity::id))
     }
 
     pub(crate) fn volume_identity(&self) -> Result<Option<VolumeIdentity>> {

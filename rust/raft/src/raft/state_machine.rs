@@ -2367,6 +2367,11 @@ impl FullStateMachine {
             Command::ParentMount(_) => Err(super::RaftError::UnsupportedOperation(
                 "parent mount codec unavailable",
             )),
+            Command::RequireMemberReader(super::MemberReader::FoundingMountGrants) => {
+                Ok(CommandResult::Error(
+                    "founding volume grants require the recorded volume ID".into(),
+                ))
+            }
             Command::RequireMemberReader(super::MemberReader::OriginalMountTarget) => Ok(
                 CommandResult::Error("original mount readers are selected by enrollment".into()),
             ),
@@ -2867,7 +2872,7 @@ impl StateMachine for FullStateMachine {
     }
 
     fn mount_target_initialized(&self) -> Result<bool> {
-        Ok(self.mount_reference_target()?.is_some())
+        Ok(self.grant_target()?.is_some())
     }
 
     #[cfg(feature = "consensus")]

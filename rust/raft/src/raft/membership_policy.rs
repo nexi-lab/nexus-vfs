@@ -33,12 +33,14 @@ pub struct StorageReaders {
     pub original_mount_target: bool,
     pub original_mount_adoption: bool,
     pub original_mount_reconciliation: bool,
+    pub founding_mount_grants: bool,
 }
 
 impl StorageReaders {
     pub(super) fn supports(self, reader: super::MemberReader) -> bool {
         use super::MemberReader;
         match reader {
+            MemberReader::FoundingMountGrants => self.founding_mount_grants,
             MemberReader::Files => self.files,
             MemberReader::MountReferences => self.mount_references,
             MemberReader::ParentMounts => self.parent_mounts,
@@ -56,6 +58,7 @@ impl StorageReaders {
     pub(crate) fn for_member(replica_control: bool, mask: u16) -> Self {
         Self {
             replica_control,
+            founding_mount_grants: super::MemberReader::FoundingMountGrants.included(mask),
             files: super::MemberReader::Files.included(mask),
             mount_references: super::MemberReader::MountReferences.included(mask),
             parent_mounts: super::MemberReader::ParentMounts.included(mask),
@@ -146,16 +149,15 @@ impl MembershipPolicy {
                         "private mounts require prepared target storage".into(),
                     ));
                 }
-                if matches!(
-                    operation,
-                    super::mount_references::Operation::EnrollOriginal { .. }
-                ) && (self != Self::Managed
-                    || !readers.original_mount_target
-                    || !readers.mount_references)
-                {
-                    return Err(RaftError::Config(
-                        "original mount enrollment requires prepared target storage".into(),
-                    ));
+                if let Some(reader) = operation.enrollment_reader() {
+                    if self != Self::Managed
+                        || !readers.supports(reader)
+                        || !readers.mount_references
+                    {
+                        return Err(RaftError::Config(
+                            "mount enrollment requires prepared target storage".into(),
+                        ));
+                    }
                 }
                 return if self == Self::FixedLocal || readers.mount_references {
                     Ok(())
@@ -219,6 +221,7 @@ impl MembershipPolicy {
             || super::MemberReader::PrivateMounts.included(prepared)
             || super::MemberReader::OriginalMountTarget.included(prepared)
             || super::MemberReader::OriginalMountAdoption.included(prepared)
+            || super::MemberReader::FoundingMountGrants.included(prepared)
             || super::MemberReader::OriginalMountReconciliation.included(prepared))
             && (config.is_witness || self != Self::Managed)
         {

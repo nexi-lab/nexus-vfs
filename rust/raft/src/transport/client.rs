@@ -1142,9 +1142,9 @@ impl RaftApiClient {
         }
     }
 
-    /// Read the physical mount target through the addressed zone's quorum.
+    /// Read the physical target that currently accepts grants through this zone's quorum.
     pub async fn get_mount_target(&mut self) -> Result<Option<uuid::Uuid>> {
-        self.mount_identity(super::MountAuthority::Target, None)
+        self.mount_identity(super::MountAuthority::GrantLedger, None)
             .await
     }
 
