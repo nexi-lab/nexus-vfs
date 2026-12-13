@@ -6,8 +6,15 @@ use crate::raft::{
         Selection, Status,
     },
     mount_references::{Decision, Operation as Transfer, Receipt},
-    FullStateMachine, RaftError, Result, StorageActivationView,
+    RaftError, Result, StorageActivationView,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetGrants {
+    Unenrolled,
+    Open,
+    Closed,
+}
 
 impl ZoneHandle {
     /// Bind a namespace to one physical history. Concurrent founders and cold
@@ -108,16 +115,22 @@ impl ZoneHandle {
     }
 
     /// Publish a desired physical slot using the target's committed identity.
-    /// A target without a grant ledger returns `None` for scalar accounting.
+    /// An established namespace can acquire the first grant on an identified volume.
     pub(crate) async fn publish_mount(
         &self,
         path: &str,
         target: &ZoneHandle,
         subtree: &str,
     ) -> Result<Option<Status>> {
-        let Some((id, target_open)) = target
+        let Some((id, grants)) = target
             .node
-            .confirmed_read(FullStateMachine::grant_target_state)
+            .confirmed_read(|sm| match sm.grant_target_state()? {
+                Some((id, true)) => Ok(Some((id, TargetGrants::Open))),
+                Some((id, false)) => Ok(Some((id, TargetGrants::Closed))),
+                None => Ok(sm
+                    .physical_volume_id()?
+                    .map(|id| (id, TargetGrants::Unenrolled))),
+            })
             .await?
         else {
             return Ok(None);
@@ -128,9 +141,7 @@ impl ZoneHandle {
             subtree: subtree.into(),
             publication: None,
         };
-        self.declare_mount(path, target, &selection, target_open)
-            .await
-            .map(Some)
+        self.declare_mount(path, target, &selection, grants).await
     }
 
     /// Retain the physical target and file publication named by the source grant.
@@ -154,9 +165,8 @@ impl ZoneHandle {
         let Some(slot) = selected else {
             return Ok(None);
         };
-        self.declare_mount(path, target, &slot.target, true)
+        self.declare_mount(path, target, &slot.target, TargetGrants::Open)
             .await
-            .map(Some)
     }
 
     async fn confirm_declared_mount(
@@ -182,19 +192,23 @@ impl ZoneHandle {
         path: &str,
         target: &ZoneHandle,
         selection: &Selection,
-        target_open: bool,
-    ) -> Result<Status> {
+        grants: TargetGrants,
+    ) -> Result<Option<Status>> {
         let observe = || {
             self.node
                 .confirmed_read(|sm| sm.declared_slot(self.zone_id(), path, selection))
         };
         let (parent, slot) = match observe().await? {
             DeclaredSlot::Published(slot) => {
-                return self.confirm_declared_mount(path, target, &slot).await
+                return self
+                    .confirm_declared_mount(path, target, &slot)
+                    .await
+                    .map(Some)
             }
             DeclaredSlot::Owned(parent, slot) => (parent, slot),
-            DeclaredSlot::Unenrolled(_) if !target_open => {
-                return Ok(Status::TargetRefused(Decision::Closed))
+            DeclaredSlot::Unenrolled(_) if grants == TargetGrants::Unenrolled => return Ok(None),
+            DeclaredSlot::Unenrolled(_) if grants == TargetGrants::Closed => {
+                return Ok(Some(Status::TargetRefused(Decision::Closed)))
             }
             DeclaredSlot::Unenrolled(inventory) => {
                 let occupied = tokio::task::spawn_blocking(move || inventory.first_mount_path())
@@ -210,7 +224,9 @@ impl ZoneHandle {
         };
         let status = match slot {
             Some(status) => status,
-            None if !target_open => return Ok(Status::TargetRefused(Decision::Closed)),
+            None if grants == TargetGrants::Closed => {
+                return Ok(Some(Status::TargetRefused(Decision::Closed)))
+            }
             None => {
                 if !self
                     .node
@@ -222,7 +238,7 @@ impl ZoneHandle {
                         .commit_parent_mount(Operation::EnableDeclarations { parent })
                         .await?;
                     if activation.status != Status::Founded {
-                        return Ok(activation.status);
+                        return Ok(Some(activation.status));
                     }
                 }
                 self.node
@@ -241,16 +257,17 @@ impl ZoneHandle {
             }
             // Another caller may have settled the same declaration before our proposal.
             Status::Mounted => {}
-            other => return Ok(other),
+            other => return Ok(Some(other)),
         }
         match observe().await? {
-            DeclaredSlot::Published(slot) if slot.parent == parent => {
-                self.confirm_declared_mount(path, target, &slot).await
-            }
+            DeclaredSlot::Published(slot) if slot.parent == parent => self
+                .confirm_declared_mount(path, target, &slot)
+                .await
+                .map(Some),
             DeclaredSlot::Owned(id, status) if id == parent => {
-                Ok(status.unwrap_or(Status::Missing))
+                Ok(Some(status.unwrap_or(Status::Missing)))
             }
-            _ => Ok(Status::WrongParent),
+            _ => Ok(Some(Status::WrongParent)),
         }
     }
 
