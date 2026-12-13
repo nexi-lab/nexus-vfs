@@ -1,6 +1,6 @@
 //! Published routes observed on one stopped parent replica.
 use super::{identity_key, Parent};
-use crate::raft::state_machine::{inspection, mount_references, mount_rows};
+use crate::raft::state_machine::{inspection, mount_references, mount_rows, volume_identity};
 use crate::raft::{RaftError, Result, ZonePersistence};
 use crate::zone_manager::DT_MOUNT;
 use serde::Serialize;
@@ -156,22 +156,13 @@ impl VerifiedMountReplica {
                     "target has no committed history".into(),
                 ));
             }
-            let physical = mount_references::target_state_in(rows)?;
+            let physical = volume_identity::physical_state_in(rows)?;
             if physical.is_some_and(|(_, open)| !open) {
                 return Err(RaftError::InvalidState("the target was retired".into()));
             }
-            let founding = crate::raft::state_machine::volume_identity::founding_id_in(rows)?;
-            if founding.is_some() && physical.is_some() {
-                return Err(RaftError::InvalidState(
-                    "two volume identities in the target backup".into(),
-                ));
-            }
             Ok(OriginalMountTarget {
                 position,
-                physical_target: physical
-                    .map(|(target, _)| target)
-                    .or(founding)
-                    .map(Uuid::from_bytes),
+                physical_target: physical.map(|(target, _)| target).map(Uuid::from_bytes),
                 reference_count: mount_references::link_count_in(view.transaction(), rows)?,
                 original_reference_count: mount_references::original_link_count_in(
                     view.transaction(),

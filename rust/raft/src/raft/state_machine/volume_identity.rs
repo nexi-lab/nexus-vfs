@@ -68,6 +68,23 @@ pub(super) fn founding_id_in(
         .transpose()
 }
 
+/// The physical target and its open state at one captured namespace revision.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(super) fn physical_state_in(
+    rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<Option<([u8; 16], bool)>> {
+    match (
+        super::mount_references::target_state_in(rows)?,
+        founding_id_in(rows)?,
+    ) {
+        (Some(_), Some(_)) => Err(RaftError::InvalidState(
+            "two volume identities in the target backup".into(),
+        )),
+        (Some(state), None) => Ok(Some(state)),
+        (None, founding) => Ok(founding.map(|id| (id, true))),
+    }
+}
+
 pub(super) fn consume(rows: &mut Rows<'_>, expected: [u8; 16]) -> Result<bool> {
     let id = founding_id_in(rows)?;
     if id.is_some_and(|id| id != expected) {
