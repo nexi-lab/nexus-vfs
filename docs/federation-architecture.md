@@ -174,6 +174,14 @@ A founder can publish a specific subtree with `--cluster-init-subtree /shelf=lib
 
 Restating an operator or adopted mount with the same source preserves its ownership. A different source at that path requires an explicit unmount first. The same rule applies to an enrolled grant whose creating authority was never recorded. A managed parent qualifies every configured member before recording founder ownership. When rolling back an enrolled store, use a binary that supports its committed storage format. Keep the original arguments and a verified pre-upgrade backup for recovery with an earlier reader.
 
+#### Create-only metadata during a rolling upgrade
+
+A metadata comparison with expected version zero creates the row only when the key is absent. An existing row with version zero, including a file whose metadata omits the version, returns `(false, 0)` and keeps its bytes. The leader decides the comparison in the Raft apply transaction. A learner forwards the same request. A founder uses this comparison when it needs to create a missing mount directory.
+
+Before a managed zone serves its first such request, the leader checks that every configured member can read the new log command and commits that reader requirement. An offline learner can delay this first use. Once the requirement is committed, a quorum can serve subsequent creates while the learner catches up. A new member must support the selected reader.
+
+An rc.23 leader refuses a new-format create forwarded by an upgraded member. A request handled entirely by rc.23 still uses its original version comparison. Upgrade the group before relying on create-only behavior. Founding an otherwise flat volume and creating its initial `/` directory preserves rc.23 rollback. Once a disk requires the new reader, reopening it requires a compatible binary. Keep a verified pre-upgrade backup for recovery with rc.23.
+
 #### Qualifying the replicated regular-file format
 
 The owning data zone records two decisions. Enabling the file format permits its Raft members to apply and recover file commands. Selecting publication for a verified manifest makes ordinary regular-file writes use that format. A mount names the data zone and subtree. Its aliases share the zone's selection.
