@@ -36,7 +36,11 @@ pub(super) fn write_legacy_file(
         .unwrap()
         .unwrap()
         .unwrap();
-    let page = ImportPage {
+    (native, single_page(key, attributes, source))
+}
+
+pub(super) fn single_page(key: &str, attributes: Vec<u8>, source: Vec<u8>) -> ImportPage {
+    ImportPage {
         key: key.into(),
         attributes,
         source_root: ImportPage::commitment(0, &[0; 32], &source),
@@ -45,8 +49,7 @@ pub(super) fn write_legacy_file(
         bytes: source,
         created_at_ms: None,
         modified_at_ms: None,
-    };
-    (native, page)
+    }
 }
 
 pub(super) fn import_manifest(pages: &[ImportPage]) -> [u8; 32] {
