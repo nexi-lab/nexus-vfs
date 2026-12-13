@@ -145,29 +145,25 @@ async fn exercise_original_enrollment(identified: bool) {
     let daemon = founder.start(common::bin(), "discovery", BUDGET).await;
     let mut operator = founder.operator(BUDGET).await;
     let other = Uuid::now_v7();
-    for expected in [Some(other), founding].into_iter().flatten() {
-        let error = operator
-            .zone_mount_target(
-                "catalog",
-                "/archive",
-                crate::first_mount::volume(&expected.to_string()),
-                "first-mount",
-                "",
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
-        let disposition = if founding.is_some() && expected == other {
+    let error = operator
+        .zone_mount_target(
+            "catalog",
+            "/archive",
+            crate::first_mount::volume(&other.to_string()),
+            "first-mount",
+            "",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert_eq!(
+        error.metadata().get("nexus-zone-precondition").unwrap(),
+        if identified {
             "refused"
         } else {
             "recovery-required"
-        };
-        assert_eq!(
-            error.metadata().get("nexus-zone-precondition").unwrap(),
-            disposition,
-            "{error}"
-        );
-    }
+        }
+    );
     assert_eq!(
         operator
             .get_zone_operation("first-mount", "")
@@ -176,6 +172,28 @@ async fn exercise_original_enrollment(identified: bool) {
             .code(),
         tonic::Code::NotFound
     );
+    let earlier = if let Some(id) = founding {
+        let receipt = operator
+            .zone_mount_target(
+                "catalog",
+                "/earlier",
+                crate::first_mount::volume(&id.to_string()),
+                "earlier-grant",
+                "",
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.mount.as_ref().unwrap().i_links_count, 1);
+        founder
+            .files(BUDGET)
+            .await
+            .write_file("/catalog/earlier/proof", b"before original enrollment", "")
+            .await
+            .unwrap();
+        Some(receipt)
+    } else {
+        None
+    };
     drop((operator, daemon));
 
     let target = image(&founder.data, "library");
@@ -292,6 +310,21 @@ async fn exercise_original_enrollment(identified: bool) {
     assert_eq!(replay, mount);
 
     let mut files = founder.files(BUDGET).await;
+    if let Some(earlier) = earlier {
+        assert_eq!(
+            operator
+                .get_zone_operation("earlier-grant", "")
+                .await
+                .unwrap()
+                .receipt,
+            Some(earlier)
+        );
+        assert_eq!(
+            files.read_file("/catalog/earlier/proof", "").await.unwrap(),
+            b"before original enrollment"
+        );
+        assert_eq!(mount.mount.as_ref().unwrap().i_links_count, 2);
+    }
     let path = "/catalog/archive/ledger";
     let body = b"first public mount after an ordinary zone rollback";
     files.write_file(path, body, "").await.unwrap();
