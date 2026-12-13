@@ -95,7 +95,7 @@ mod tests {
         };
         assert_eq!(
             decode_for(&request, 43, &reply).unwrap().unwrap().messages,
-            [reply.clone()]
+            std::slice::from_ref(&reply)
         );
         assert!(decode_for(&request, 41, &reply).is_err());
         assert!(decode_for(
