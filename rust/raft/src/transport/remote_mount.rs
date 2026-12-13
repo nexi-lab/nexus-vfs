@@ -92,10 +92,7 @@ impl ZoneRaftRegistry {
             .try_get_node(zone)
             .map_err(|e| RaftError::Transport(e.to_string()))?
         {
-            let observed = local
-                .with_state_machine(|sm| sm.physical_volume_id())
-                .await?;
-            if observed == Some(target) {
+            if local.hosts_mount_target(target).await? {
                 return local
                     .resolve_public_mount(parent_zone, zone, operation)
                     .await;

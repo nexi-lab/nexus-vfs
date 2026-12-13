@@ -20,6 +20,66 @@ use nexus_raft::raft::{
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 
+async fn transfer_leadership(
+    zone: &str,
+    founder: &crate::raft_member::Member,
+    successor: &crate::raft_member::Member,
+) {
+    use crate::{backup::BUDGET, voting::await_endpoints};
+    use lib::transport_primitives::SharedTlsConfig;
+    use nexus_raft::transport::{ClientConfig, RaftApiClient, RaftClient};
+    use protobuf::Message as _;
+    use raft_proto::eraftpb::{Message, MessageType};
+
+    let config = ClientConfig {
+        tls: SharedTlsConfig::new(Some(successor.tls.clone())),
+        ..Default::default()
+    };
+    let endpoints = vec![founder.endpoint(), successor.endpoint()];
+    let before = await_endpoints(
+        zone,
+        BUDGET,
+        endpoints.iter().cloned().collect(),
+        endpoints,
+        config.clone(),
+    )
+    .await;
+    if before.leader == successor.id {
+        return;
+    }
+    assert_eq!(before.leader, founder.id);
+    let mut transfer = Message::default();
+    transfer.set_msg_type(MessageType::MsgTransferLeader);
+    transfer.from = successor.id;
+    transfer.to = founder.id;
+    let mut leader = RaftClient::connect(&founder.endpoint(), config.clone())
+        .await
+        .unwrap();
+    leader
+        .step_storage_v1(
+            transfer.write_to_bytes().unwrap(),
+            zone.into(),
+            successor.endpoint(),
+        )
+        .await
+        .unwrap();
+    let mut elected = RaftApiClient::connect(&successor.endpoint(), config)
+        .await
+        .unwrap()
+        .with_zone_id(zone.into());
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let info = elected.get_cluster_info().await.unwrap();
+            if info.is_leader && info.leader_id == successor.id {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the requested voter becomes leader");
+}
+
 fn image(data: &Path, zone: &str) -> Value {
     let dir = data.join(zone);
     json!({

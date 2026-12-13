@@ -197,6 +197,29 @@ async fn paired_original_mount_excludes_the_second_members_independent_volume() 
             .unwrap(),
         OTHER
     );
+    super::transfer_leadership("sharedzone", &a, &b).await;
+    let removed = source.delete("/agents/books", false, "").await.unwrap();
+    assert_eq!(
+        removed,
+        (Some(true), u32::from(kernel::meta_store::DT_MOUNT))
+    );
+    let ledger = source.stat(PUBLIC_PATH, "").await.unwrap();
+    assert!(!ledger.is_error && !ledger.found, "{ledger:?}");
+    assert_eq!(
+        source
+            .read_file("/agents/other-books/ledger", "")
+            .await
+            .unwrap(),
+        last_body
+    );
+    assert_eq!(
+        b.files(BUDGET)
+            .await
+            .read_file(LOCAL_PATH, "")
+            .await
+            .unwrap(),
+        OTHER
+    );
 }
 
 async fn check_paired_writes(source: &mut common::Vfs, second: &mut common::Vfs) {
