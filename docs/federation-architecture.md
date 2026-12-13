@@ -278,6 +278,8 @@ A legacy disk overlay can leave a mount in the original parent after the disk mo
 
 When restoring a parent backup, inspect it before exposing its paths. For a legacy row with a null grant, two physical targets with the same zone name and subtree can produce the same metadata digest. Recover the original target identity from a record that links this alias to a particular physical target. For a copied alias, a backup of the source grant identifies its target when the copy history also establishes the source path and generation. If `ZoneMount` reports that the returned zone requires mount reference enrollment, preserve both stores for reconciliation. Existing managed routes can continue to serve their files.
 
+Two members of the same parent group can return different files through an original name-only mount if each hosts an independent target with that name. Both members can show the same completed mount receipt. Use the recorded parent and target backups to adopt the route before serving it from those members. After adopting a subset of paths, `doctor --mounts` on the stopped working parent lists the adopted grants and shows `grant: null` for original rows that still have no reservation. Retain the pre-adoption backup for the remaining paths.
+
 Stage the stopped parent and target zone directories under one backup root, retaining their zone names. Run `nexusd-cluster doctor --data-dir <backup> --zone catalog --verify-mount-backup <manifest.json>`. A backup custodian must already have recorded which parent and target images belonged together when these paths were mounted. The SHA-256 values in this example stand for the 64 hexadecimal digits recorded for each zone's `raft/raft.redb` and `sm` files.
 
 ```json

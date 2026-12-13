@@ -57,19 +57,32 @@ fn published_mounts(
             "stored parent identity differs from '{zone}'"
         )));
     }
+    let original = mount_rows::read::<[u8; 32]>(rows, &super::original_backup_key())?;
+    if original.is_some() && parent.is_none() {
+        return Err(RaftError::Storage(format!(
+            "original mount backup without a parent in '{zone}'"
+        )));
+    }
     let mut mounts = Vec::new();
     inspection::visit_entries(zone, view, |path, bytes, row| {
         if row.entry_type != DT_MOUNT {
             return Ok(());
         }
-        let grant = view
-            .published_slot(zone, path, &row.target_zone_id, bytes)?
-            .map(|slot| PublishedGrant {
-                generation: slot.generation,
-                target_id: id(slot.target.target),
-                publication_id: slot.target.publication.map(id),
-                release_pending: slot.pending,
-            });
+        // Adoption owns only the selected paths. A sibling from the same
+        // original parent can still have its routing row and no reservation.
+        let selected = if original.is_some()
+            && mount_rows::read::<u64>(rows, &super::slot_key(path))?.is_none()
+        {
+            None
+        } else {
+            view.published_slot(zone, path, &row.target_zone_id, bytes)?
+        };
+        let grant = selected.map(|slot| PublishedGrant {
+            generation: slot.generation,
+            target_id: id(slot.target.target),
+            publication_id: slot.target.publication.map(id),
+            release_pending: slot.pending,
+        });
         let route =
             kernel::vfs_router::AppliedMount::from_row(row.target_zone_id, row.target_subtree);
         let driver_declaration = route.is_driver_in(zone);
@@ -168,6 +181,11 @@ impl VerifiedMountReplica {
         paths: &std::collections::BTreeSet<String>,
     ) -> Result<PublishedMounts> {
         let mut parent = self.inspect(published_mounts)?;
+        if parent.parent_id.is_some() {
+            return Err(RaftError::InvalidState(
+                "parent namespace already established: use the original parent backup".into(),
+            ));
+        }
         parent
             .published_mounts
             .retain(|mount| paths.contains(&mount.path));
