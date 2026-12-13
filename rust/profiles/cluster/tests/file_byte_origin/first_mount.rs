@@ -104,6 +104,9 @@ async fn a_qualified_mount_rejects_an_independent_namesake_and_replays_after_res
     let (ca, key) = generate_zone_ca("root").unwrap();
     let [first, other] = [41, 42].map(|id| Member::new(temp.path(), id, &ca, &key));
     let bin = common::bin();
+    crate::raft_member::provision_agent_auth([&first, &other]);
+    drop(first.start(bin, "sharedzone", BUDGET).await);
+    let agent = first.mint_agent("archive-reader");
     let daemon = first.start(bin, "sharedzone", BUDGET).await;
     // An enrolled member holds its own certificate and the public CA.
     std::fs::remove_file(other.data.join("tls/ca-key.pem")).unwrap();
@@ -164,23 +167,22 @@ async fn a_qualified_mount_rejects_an_independent_namesake_and_replays_after_res
     assert_eq!(mounted.outcome, "MOUNTED");
     assert_eq!(mounted.mount.as_ref().unwrap().i_links_count, 1);
     let path = "/agents/archive/ledger";
-    let mut files = first.files(BUDGET).await;
+    let mut files = first.connect_agent(&agent, BUDGET).await;
     files
         .write_file(path, b"selected library", "")
         .await
         .unwrap();
-    // Both members have the same parent receipt and an independent target of this name.
-    // The second member must either reach the selected volume or refuse the hop.
-    let mut other_files = other.files(BUDGET).await;
-    match other_files.read_file(path, "").await {
-        Ok(body) => assert_eq!(body, b"selected library"),
-        Err(error) => assert!(
-            error
-                .to_string()
-                .contains("cannot confirm the published mount"),
-            "{error}"
-        ),
-    }
+    let mut other_files = other.connect_agent(&agent, BUDGET).await;
+    assert_eq!(
+        other_files.read_file(path, "").await.unwrap(),
+        b"selected library"
+    );
+    let mut node = other.files(BUDGET).await;
+    let error = node.read_file(path, "").await.unwrap_err();
+    assert!(
+        error.contains("original agent identity unavailable"),
+        "{error}"
+    );
     drop((files, api, daemon));
     let _restarted = first.start(bin, "sharedzone", BUDGET).await;
     crate::elected_zone(&first.data, first.port(), "library").await;
@@ -205,7 +207,7 @@ async fn a_qualified_mount_rejects_an_independent_namesake_and_replays_after_res
         .zone_mount("sharedzone", SLOT, "library", OP, "")
         .await
         .is_err());
-    let mut files = first.files(BUDGET).await;
+    let mut files = first.connect_agent(&agent, BUDGET).await;
     assert_eq!(files.stat(path, "").await.unwrap().zone_id, "library");
     assert_eq!(
         files.read_file(path, "").await.unwrap(),
