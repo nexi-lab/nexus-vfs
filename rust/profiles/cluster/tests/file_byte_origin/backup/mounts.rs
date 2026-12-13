@@ -2,6 +2,8 @@
 mod deficit;
 #[path = "mounts/first.rs"]
 mod first;
+#[path = "mounts/legacy_route.rs"]
+mod legacy_route;
 #[path = "mounts/majority.rs"]
 mod majority;
 #[path = "mounts/separate.rs"]
