@@ -149,6 +149,27 @@ async fn serve_fresh_zone(zone: &str) {
         String::from_utf8_lossy(&doctor.stdout),
         String::from_utf8_lossy(&doctor.stderr)
     );
+    let report = operator(root.path(), &data)
+        .args(["doctor", "--mounts"])
+        .output()
+        .unwrap();
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let zones: Vec<serde_json::Value> = serde_json::from_slice(&report.stdout).unwrap();
+    let target = zones.iter().find(|row| row["zone"] == zone).unwrap();
+    let volume = target["volume"]["id"].as_str().unwrap();
+    let root_zone = zones.iter().find(|row| row["zone"] == "root").unwrap();
+    let route = root_zone["published_mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["path"] == "/shared")
+        .unwrap();
+    assert_eq!(route["target_zone"], zone);
+    assert_eq!(route["grant"]["target_id"], volume);
     let records = file_records(root.path(), &data, zone);
     let receipt: serde_json::Value = serde_json::from_slice(&init.stdout).unwrap();
     assert_eq!(records["source"]["publication"], receipt["publication"]);
