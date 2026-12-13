@@ -86,6 +86,9 @@ pub(crate) fn volume(id: &str) -> kernel::kernel::vfs_proto::zone_mount_request:
     })
 }
 
+#[path = "published_mount.rs"]
+mod published_mount;
+
 #[path = "disjoint_mount.rs"]
 mod disjoint_mount;
 
@@ -226,6 +229,12 @@ async fn old_daemon_cannot_downgrade_a_qualified_mount_to_a_name() {
         .await
         .unwrap_err();
     assert_eq!(establish.code(), tonic::Code::Unimplemented);
+    let mut old_parent = crate::elected_zone(&member.data, member.port(), "discovery").await;
+    let error = old_parent
+        .published_mount(uuid::Uuid::new_v4(), "/catalog", 1, uuid::Uuid::new_v4())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Unknown query"), "{error}");
     let mut api = member.operator(BUDGET).await;
     api.zone_create("library", "create-library", "")
         .await

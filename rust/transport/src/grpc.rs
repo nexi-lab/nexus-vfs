@@ -48,6 +48,7 @@ use kernel::kernel::vfs_proto::{
     WriteRequest, WriteResponse,
 };
 use kernel::kernel::vfs_proto::{
+    MountedFileOwner, MountedFileReadRequest, MountedFileReadResponse, MountedPathRequest,
     NativeFileReadRequest, NativeFileReadResponse, NativeSourceRequest,
 };
 use kernel::kernel::{Kernel, KernelError, OperationContext};
@@ -727,20 +728,7 @@ impl NexusVfsService for VfsServiceImpl {
                 .await?
         };
         match read_res {
-            Ok(result) => {
-                let bytes = result.data.unwrap_or_default();
-                Ok(Response::new(ReadResponse {
-                    size: bytes.len() as i64,
-                    content: bytes,
-                    content_id: result.content_id.unwrap_or_default(),
-                    gen: result.gen,
-                    is_error: false,
-                    error_payload: Vec::new(),
-                    entry_type: result.entry_type as i32,
-                    stream_next_offset: result.stream_next_offset.map(|v| v as u64),
-                    post_hook_needed: result.post_hook_needed,
-                }))
-            }
+            Ok(result) => Ok(Response::new(read_response(result))),
             Err(err) => Ok(Response::new(ReadResponse {
                 content: Vec::new(),
                 content_id: String::new(),
@@ -866,8 +854,10 @@ impl NexusVfsService for VfsServiceImpl {
         if !body.zone_id.is_empty() {
             ctx.zone_id.clone_from(&body.zone_id);
         }
-        if let Err(status) = self.authorize_path(&body.path, Permission::Read, &ctx) {
-            return Ok(Response::new(error_stat(status)));
+        if peer_probe || self.peer_mounts.get().is_none() {
+            if let Err(status) = self.authorize_path(&body.path, Permission::Read, &ctx) {
+                return Ok(Response::new(error_stat(status)));
+            }
         }
         let observation = if peer_probe {
             if ctx.subject_type != "node" && !ctx.is_system {
@@ -981,6 +971,27 @@ impl NexusVfsService for VfsServiceImpl {
             ));
         }
         Ok(Response::new(response))
+    }
+
+    async fn resolve_mounted_file_owner(
+        &self,
+        req: Request<MountedPathRequest>,
+    ) -> Result<Response<MountedFileOwner>, Status> {
+        self.published_file_owner(req).await.map(Response::new)
+    }
+
+    async fn read_mounted_file(
+        &self,
+        req: Request<MountedFileReadRequest>,
+    ) -> Result<Response<MountedFileReadResponse>, Status> {
+        self.read_published_mount(req).await.map(Response::new)
+    }
+
+    async fn stat_mounted_file(
+        &self,
+        req: Request<MountedPathRequest>,
+    ) -> Result<Response<StatResponse>, Status> {
+        self.stat_published_mount(req).await.map(Response::new)
     }
 
     async fn stat_native_file(
@@ -1696,14 +1707,14 @@ impl NexusVfsService for VfsServiceImpl {
         if !body.zone_id.is_empty() {
             ctx.zone_id.clone_from(&body.zone_id);
         }
-        for path in &body.paths {
-            self.authorize_path(path, Permission::Read, &ctx)?;
-        }
         let results = if self.peer_mounts.get().is_some() {
             self.shared_stats(&req, &body.paths, &ctx)
                 .await
                 .map_err(stat_status)?
         } else {
+            for path in &body.paths {
+                self.authorize_path(path, Permission::Read, &ctx)?;
+            }
             self.kernel
                 .try_stat_batch(&body.paths, &ctx.zone_id)
                 .map_err(stat_status)?
@@ -2001,6 +2012,21 @@ fn vfs_routes<T: NexusVfsService>(svc: T, max_message_bytes: usize) -> tonic::se
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
+
+pub(crate) fn read_response(result: kernel::kernel::SysReadResult) -> ReadResponse {
+    let bytes = result.data.unwrap_or_default();
+    ReadResponse {
+        size: bytes.len() as i64,
+        content: bytes,
+        content_id: result.content_id.unwrap_or_default(),
+        gen: result.gen,
+        is_error: false,
+        error_payload: Vec::new(),
+        entry_type: result.entry_type as i32,
+        stream_next_offset: result.stream_next_offset.map(|v| v as u64),
+        post_hook_needed: result.post_hook_needed,
+    }
+}
 
 pub(crate) fn stat_response(stat: Option<kernel::kernel::StatResult>) -> StatResponse {
     match stat {
@@ -2469,6 +2495,27 @@ pub(crate) mod tests {
             _: Request<NativeFileReadRequest>,
         ) -> Result<Response<NativeFileReadResponse>, Status> {
             Err(Status::unimplemented("test hub has no native mounts"))
+        }
+
+        async fn resolve_mounted_file_owner(
+            &self,
+            _: Request<MountedPathRequest>,
+        ) -> Result<Response<MountedFileOwner>, Status> {
+            Err(Status::unimplemented("test hub has no mounted files"))
+        }
+
+        async fn read_mounted_file(
+            &self,
+            _: Request<MountedFileReadRequest>,
+        ) -> Result<Response<MountedFileReadResponse>, Status> {
+            Err(Status::unimplemented("test hub has no mounted files"))
+        }
+
+        async fn stat_mounted_file(
+            &self,
+            _: Request<MountedPathRequest>,
+        ) -> Result<Response<StatResponse>, Status> {
+            Err(Status::unimplemented("test hub has no mounted files"))
         }
 
         async fn stat_native_file(

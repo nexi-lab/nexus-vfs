@@ -87,8 +87,7 @@ impl NamespaceView {
         &self,
         zone: &str,
         path: &str,
-        target: &str,
-        subtree: &str,
+        expected: Option<(&str, &str)>,
     ) -> Result<Option<super::mount_parent::SelectedMount>> {
         let changed = || RaftError::InvalidState(format!("mount '{zone}:{path}' changed"));
         let bytes = self
@@ -99,10 +98,12 @@ impl NamespaceView {
         let current = super::mount_projection::decode(bytes.value())
             .map_err(failed)?
             .ok_or_else(changed)?;
-        if current.zone != target || current.subtree() != subtree {
+        if expected
+            .is_some_and(|(zone, subtree)| current.zone != zone || current.subtree() != subtree)
+        {
             return Err(changed());
         }
-        self.published_slot(zone, path, target, bytes.value())
+        self.published_slot(zone, path, &current.zone, bytes.value())
     }
 
     pub(crate) fn needs_copy(&self, path: &str, bytes: &[u8]) -> Result<bool> {

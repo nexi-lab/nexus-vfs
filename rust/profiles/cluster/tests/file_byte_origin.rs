@@ -24,6 +24,31 @@ fn node_tls(data: &Path) -> TlsConfig {
     }
 }
 
+/// Expose a test volume while the newly joined shared group elects its leader.
+async fn expose_agent_zone(operator: &mut common::ZoneRuntime, zone: &str) {
+    let path = format!("/agents/{zone}");
+    let operation = format!("expose-{zone}");
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            match operator
+                .zone_mount("sharedzone", &path, zone, &operation, "")
+                .await
+            {
+                Err(status) if status.code() == tonic::Code::Unavailable => {
+                    eprintln!("Waiting for {path} with operation {operation}: {status}");
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                response => {
+                    assert_eq!(response.unwrap().outcome, "MOUNTED");
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("shared mount did not settle within the setup deadline");
+}
+
 async fn elected_zone(data: &Path, port: u16, zone: &str) -> nexus_raft::transport::RaftApiClient {
     use lib::transport_primitives::SharedTlsConfig;
     use nexus_raft::transport::{ClientConfig, RaftApiClient};

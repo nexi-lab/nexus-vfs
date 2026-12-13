@@ -1,7 +1,17 @@
 //! Mount a target in a separately placed parent through an unrelated control member.
-use super::{common, Member};
+#[cfg(feature = "http-api")]
+#[path = "mounted_file_grants.rs"]
+mod grants;
+
+#[path = "consecutive_mounts.rs"]
+mod consecutive;
+
+use crate::raft_member::provision_agent_auth;
+
+use super::{common, published_mount, Member};
 use kernel::kernel::vfs_proto::{
     zone_mount_request, zone_status_response::Presence, PhysicalMountParent, PhysicalMountTarget,
+    ReadRequest,
 };
 use lib::transport_primitives::{
     create_node_channel, ClientConfig as ChannelConfig, SharedTlsConfig,
@@ -12,7 +22,7 @@ use nexus_raft::transport::{
         raft_query, raft_query_response, zone_api_service_client::ZoneApiServiceClient,
         QueryRequest, RaftQuery,
     },
-    ClientConfig, RaftApiClient,
+    ClientConfig, MountAuthority, RaftApiClient,
 };
 use std::{num::NonZeroU64, time::Duration};
 
@@ -115,11 +125,31 @@ async fn an_unrelated_ingress_locates_exact_mount_identities() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_parent_member_reads_a_published_file_without_hosting_its_volume() {
+    read_published_library(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_member_reads_the_original_volume_even_when_it_hosts_a_namesake() {
+    read_published_library(true).await;
+}
+
+async fn assert_ordinary_agent(files: &mut common::Vfs) {
+    let denied = files.stat("/__sys__/kernel", "").await.unwrap();
+    assert!(
+        denied.is_error,
+        "the fixture must authenticate the mTLS caller as an ordinary agent"
+    );
+}
+
+async fn read_published_library(local_namesake: bool) {
     let budget = Duration::from_secs(60);
     let tmp = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
     let [publisher, reader] = [51, 52].map(|id| Member::new(tmp.path(), id, &ca, &key));
     let bin = common::bin();
+    provision_agent_auth([&publisher, &reader]);
+    drop(publisher.start(bin, "sharedzone", budget).await);
+    let agent = publisher.mint_agent("library-reader");
     let _publisher = publisher.start(bin, "sharedzone", budget).await;
     let mut operator = publisher.operator(budget).await;
     operator
@@ -136,7 +166,8 @@ async fn a_parent_member_reads_a_published_file_without_hosting_its_volume() {
     assert_eq!(mount.outcome, "MOUNTED");
     let path = "/agents/books/ledger";
     let body = b"original library on the publisher";
-    let mut source = publisher.files(budget).await;
+    let mut source = publisher.connect_agent(&agent, budget).await;
+    assert_ordinary_agent(&mut source).await;
     source.write_file(path, body, "").await.unwrap();
     assert_eq!(source.stat(path, "").await.unwrap().zone_id, "library");
     assert_eq!(source.read_file(path, "").await.unwrap(), body);
@@ -169,14 +200,75 @@ async fn a_parent_member_reads_a_published_file_without_hosting_its_volume() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }).await.expect("reader applies the published mount row");
-    let mut files = reader.files(budget).await;
-    let stat = files.stat(path, "").await;
-    let bytes = files.read_file(path, "").await;
-    eprintln!(
-        "Published slot applied on a parent member without library. Stat {stat:?}. Read {bytes:?}."
-    );
-    assert_eq!(stat.unwrap().zone_id, "library");
-    assert_eq!(bytes.unwrap(), body);
+    let mut files = reader.connect_agent(&agent, budget).await;
+    assert_ordinary_agent(&mut files).await;
+    let control = "/agents/reader-control";
+    files.write_file(control, b"parent file", "").await.unwrap();
+    assert_eq!(files.stat(control, "").await.unwrap().zone_id, "sharedzone");
+    assert_eq!(files.read_file(control, "").await.unwrap(), b"parent file");
+    if local_namesake {
+        local
+            .zone_create("library", "reader-library", "")
+            .await
+            .expect("create a second independent library on the reader");
+        let mut other_volume = crate::elected_zone(&reader.data, reader.port(), "library").await;
+        let mut original = crate::elected_zone(&publisher.data, publisher.port(), "library").await;
+        assert!(other_volume.get_mount_target().await.unwrap().is_none());
+        let other_id = other_volume
+            .mount_identity(MountAuthority::Target, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let original_id = original
+            .mount_identity(MountAuthority::Target, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(original_id, other_id);
+        assert_eq!(files.read_file(path, "").await.unwrap(), body);
+        let alias = "/agents/local-books";
+        local
+            .zone_mount("sharedzone", alias, "library", "mount-reader-library", "")
+            .await
+            .expect("mount the reader's own volume under its separate alias");
+        let other_path = format!("{alias}/ledger");
+        let local_body = b"independent library on the reader";
+        files.write_file(&other_path, local_body, "").await.unwrap();
+        assert_eq!(files.read_file(&other_path, "").await.unwrap(), local_body);
+        assert_eq!(source.read_file(path, "").await.unwrap(), body);
+    }
+    let replacement = body.to_ascii_uppercase();
+    let mut first_generation = None;
+    for expected in [body.as_slice(), replacement.as_slice()] {
+        if first_generation.is_some() {
+            source.write_file(path, expected, "").await.unwrap();
+        }
+        let stat = files.stat(path, "").await.unwrap();
+        let read = files
+            .rpc()
+            .read(ReadRequest {
+                path: path.into(),
+                timeout_ms: 5000,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(stat.found && !stat.is_error, "{stat:?}");
+        assert!(!read.is_error, "{read:?}");
+        assert_eq!(stat.zone_id, "library");
+        assert_eq!(stat.size, expected.len() as i64);
+        assert_eq!(read.size, stat.size);
+        assert_eq!(read.content.as_slice(), expected);
+        assert_eq!(read.gen, stat.gen);
+        if let Some(previous) = first_generation {
+            assert!(
+                read.gen > previous,
+                "acknowledged overwrite must advance the generation"
+            );
+        }
+        first_generation = Some(read.gen);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -362,6 +454,13 @@ async fn mount_separate_groups(placement: Ingress) {
         Ingress::Target => &b,
         Ingress::Other => &c,
     };
+    let mut published = published_mount::connect(&b, &a, "catalog").await;
+    if matches!(placement, Ingress::Other) {
+        assert!(published
+            .published_mount(parent, "/books", 1, target)
+            .await
+            .is_err());
+    }
     let mut api = ingress.operator(budget).await;
     let mount = api
         .zone_mount_target(
@@ -385,6 +484,12 @@ async fn mount_separate_groups(placement: Ingress) {
     let receipt = mount.unwrap();
     assert_eq!(receipt.outcome, "MOUNTED");
     assert_eq!(receipt.mount.unwrap().i_links_count, 1);
+    let first = if matches!(placement, Ingress::Other) {
+        let outsider = Member::new(tmp.path(), 44, &ca, &key);
+        Some(published_mount::check_grant(&mut published, &a, &c, &outsider, parent, target).await)
+    } else {
+        None
+    };
     let owner = || {
         kernel::kernel::vfs_proto::zone_unmount_request::Parent::ParentNamespace(
             PhysicalMountParent {
@@ -427,7 +532,349 @@ async fn mount_separate_groups(placement: Ingress) {
         .unwrap();
     assert!(replay.replayed);
     assert_eq!(replay.mount.unwrap().i_links_count, 0);
-    if matches!(placement, Ingress::Other) {
+    if let Some(first) = first {
         expect_no_pending_transfer(&a, &b, parent, target, "first-disjoint-mount").await;
+        assert!(published
+            .published_mount(parent, "/books", first, target)
+            .await
+            .is_err());
+        api.zone_mount_target(
+            zone_mount_request::Parent::ParentNamespace(PhysicalMountParent {
+                zone_id: "catalog".into(),
+                parent_id: parent.to_string(),
+            }),
+            "/books",
+            zone_mount_request::Target::TargetVolume(PhysicalMountTarget {
+                zone_id: "library".into(),
+                target_id: target.to_string(),
+            }),
+            "republish-disjoint-mount",
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(published
+            .published_mount(parent, "/books", first, target)
+            .await
+            .is_err());
+        let next = published_mount::generation(&a, parent, "catalog", "/books").await;
+        assert_ne!(next, first);
+        assert_eq!(
+            published
+                .published_mount(parent, "/books", next, target)
+                .await
+                .unwrap()
+                .subtree,
+            "/"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
+    use kernel::kernel::vfs_proto::{
+        nexus_vfs_service_client::NexusVfsServiceClient, MountedPathRequest,
+    };
+    let budget = crate::BUDGET;
+    let tmp = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [parent, target, outsider] = [61, 62, 63].map(|id| Member::new(tmp.path(), id, &ca, &key));
+    let bin = common::bin();
+    provision_agent_auth([&parent, &target]);
+    drop(parent.start(bin, "sharedzone", budget).await);
+    let agent = parent.mint_agent("reader");
+    let _parent = parent.start(bin, "sharedzone", budget).await;
+    std::fs::remove_file(target.data.join("tls/ca-key.pem")).unwrap();
+    common::declare_voter(&target.identity, "sharedzone");
+    let _target = target.discover(bin, &parent, budget).await;
+    for (member, name) in [(&parent, "catalog"), (&target, "library")] {
+        let mut operator = member.operator(budget).await;
+        operator
+            .zone_create(name, &format!("create-{name}"), "")
+            .await
+            .unwrap();
+        crate::elected_zone(&member.data, member.port(), name).await;
+        crate::expose_agent_zone(&mut operator, name).await;
+    }
+    for (member, absent) in [(&parent, "library"), (&target, "catalog")] {
+        assert_eq!(
+            member
+                .operator(budget)
+                .await
+                .zone_status(absent, "")
+                .await
+                .unwrap()
+                .presence,
+            Presence::LocalNotFound as i32
+        );
+    }
+    let parent_id = crate::elected_zone(&parent.data, parent.port(), "catalog")
+        .await
+        .get_mount_parent()
+        .await
+        .unwrap()
+        .unwrap();
+    let target_id = crate::elected_zone(&target.data, target.port(), "library")
+        .await
+        .get_mount_target()
+        .await
+        .unwrap()
+        .unwrap();
+    let physical_parent = || PhysicalMountParent {
+        zone_id: "catalog".into(),
+        parent_id: parent_id.to_string(),
+    };
+    let volume = || {
+        zone_mount_request::Target::TargetVolume(PhysicalMountTarget {
+            zone_id: "library".into(),
+            target_id: target_id.to_string(),
+        })
+    };
+    let mut operator = parent.operator(budget).await;
+    operator
+        .zone_mount_target(
+            zone_mount_request::Parent::ParentNamespace(physical_parent()),
+            "/books",
+            volume(),
+            "shelve-books",
+            "",
+        )
+        .await
+        .unwrap();
+    let data = b"edition one";
+    let leaf = "first edition";
+    let mut target_files = target.connect_agent(&agent, budget).await;
+    assert_ordinary_agent(&mut target_files).await;
+    target_files
+        .write_file(&format!("/agents/library/{leaf}"), data, "")
+        .await
+        .unwrap();
+    let mut files = parent.connect_agent(&agent, budget).await;
+    assert_ordinary_agent(&mut files).await;
+    let path = format!("/agents/catalog/books/{leaf}");
+    let stat = files.stat(&path, "").await.unwrap();
+    assert!(stat.found && !stat.is_error, "{stat:?}");
+    assert_eq!(
+        (stat.path.as_str(), stat.zone_id.as_str(), stat.size),
+        (path.as_str(), "library", data.len() as i64)
+    );
+    assert_eq!(files.read_file(&path, "").await.unwrap(), data);
+    let ranges = files
+        .rpc()
+        .batch_read(kernel::kernel::vfs_proto::BatchReadRequest {
+            items: [(1, Some(4)), (3, Some(0)), (128, None)]
+                .into_iter()
+                .map(
+                    |(offset, length)| kernel::kernel::vfs_proto::BatchReadItemRequest {
+                        path: path.clone(),
+                        offset,
+                        length,
+                    },
+                )
+                .collect(),
+            auth_token: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .results;
+    assert_eq!(ranges.len(), 3);
+    for (item, expected) in ranges.iter().zip([&data[1..5], &data[..0], &data[..0]]) {
+        assert!(!item.is_error, "{item:?}");
+        assert_eq!(item.content, expected);
+    }
+    let catalog_file = "/agents/catalog/edition";
+    files
+        .write_file(catalog_file, b"parent edition", "")
+        .await
+        .unwrap();
+    for (link, destination) in [
+        ("index", catalog_file),
+        ("catalog", "/agents/catalog"),
+        ("loop", "/agents/catalog/books/loop"),
+    ] {
+        let reply = target_files
+            .rpc()
+            .setattr(kernel::kernel::vfs_proto::SetattrRequest {
+                path: format!("/agents/library/{link}"),
+                entry_type: i32::from(kernel::meta_store::DT_LINK),
+                link_target: Some(destination.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!reply.is_error, "{reply:?}");
+    }
+    for path in [
+        "/agents/catalog/books/index",
+        "/agents/catalog/books/catalog/edition",
+    ] {
+        assert_eq!(files.read_file(path, "").await.unwrap(), b"parent edition");
+    }
+    assert!(files
+        .read_file("/agents/catalog/books/loop", "")
+        .await
+        .is_err());
+    let ambiguous = "/agents/catalog//books/first edition";
+    let refused = files.stat(ambiguous, "").await.unwrap();
+    assert!(refused.is_error && !refused.found);
+    assert!(files.read_file(ambiguous, "").await.is_err());
+    let missing = files
+        .stat("/agents/catalog/books/missing", "")
+        .await
+        .unwrap();
+    assert!(!missing.is_error && !missing.found, "{missing:?}");
+    let generation = published_mount::generation(&parent, parent_id, "catalog", "/books").await;
+    let request = MountedPathRequest {
+        expected_owner_zone: "library".into(),
+        stat_reply_budget: 0,
+        visited: Vec::new(),
+        parent_zone: "catalog".into(),
+        parent_id: parent_id.into_bytes().into(),
+        slot: "/books".into(),
+        target_zone: "library".into(),
+        target_id: target_id.into_bytes().into(),
+        generation,
+        surface: "/agents/catalog/books".into(),
+        relative: leaf.into(),
+        agent_certificate_der: ::pem::parse(&agent.cert_pem).unwrap().into_contents(),
+    };
+    for caller in [&parent, &outsider] {
+        let config = ChannelConfig {
+            tls: Some(caller.tls.clone()),
+            ..Default::default()
+        };
+        let channel = create_node_channel(
+            &target.endpoint(),
+            &config,
+            NonZeroU64::new(target.id).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut relay = NexusVfsServiceClient::new(channel);
+        if caller.id == outsider.id {
+            assert_eq!(
+                relay
+                    .stat_mounted_file(request.clone())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+        } else {
+            let mut revisited = request.clone();
+            revisited
+                .visited
+                .push(kernel::kernel::vfs_proto::PublishedMountSlot {
+                    parent_id: request.parent_id.clone(),
+                    slot: request.slot.clone(),
+                });
+            assert_eq!(
+                relay
+                    .resolve_mounted_file_owner(revisited)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::FailedPrecondition
+            );
+            let mut wrong_owner = request.clone();
+            wrong_owner.expected_owner_zone = "catalog".into();
+            assert_eq!(
+                relay
+                    .stat_mounted_file(wrong_owner.clone())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::FailedPrecondition
+            );
+            let read = kernel::kernel::vfs_proto::MountedFileReadRequest {
+                source: Some(wrong_owner),
+                response_budget: 1024,
+                ..Default::default()
+            };
+            assert_eq!(
+                relay.read_mounted_file(read).await.unwrap_err().code(),
+                tonic::Code::FailedPrecondition
+            );
+            let mut stale = request.clone();
+            stale.generation += 1;
+            assert!(relay.stat_mounted_file(stale).await.is_err());
+            let mut invalid = request.clone();
+            invalid.agent_certificate_der =
+                ::pem::parse(&parent.tls.cert_pem).unwrap().into_contents();
+            assert_eq!(
+                relay.stat_mounted_file(invalid).await.unwrap_err().code(),
+                tonic::Code::Unauthenticated
+            );
+
+            // The owner lookup and the observation are separate RPCs. Replace the
+            // grant between them, keeping the spelling, volume, owner and bytes.
+            for (hint, budget) in [
+                ("", 0),
+                ("catalog", 4096),
+                ("library", 0),
+                ("library", 1),
+                ("library", 4096),
+            ] {
+                let mut lookup = request.clone();
+                lookup.expected_owner_zone = hint.into();
+                lookup.stat_reply_budget = budget;
+                let owner = relay
+                    .resolve_mounted_file_owner(lookup)
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(owner.zone, "library");
+                if hint == owner.zone && budget == 4096 {
+                    let stat = owner.stat.unwrap();
+                    assert!(stat.found && !stat.is_error);
+                    assert_eq!(stat.path, path);
+                    assert_eq!(stat.size as usize, data.len());
+                } else {
+                    assert!(owner.stat.is_none());
+                }
+            }
+            operator
+                .zone_unmount(
+                    kernel::kernel::vfs_proto::zone_unmount_request::Parent::ParentNamespace(
+                        physical_parent(),
+                    ),
+                    "/books",
+                    "unshelve-books",
+                    "",
+                )
+                .await
+                .unwrap();
+            operator
+                .zone_mount_target(
+                    zone_mount_request::Parent::ParentNamespace(physical_parent()),
+                    "/books",
+                    volume(),
+                    "reshelve-books",
+                    "",
+                )
+                .await
+                .unwrap();
+            let current =
+                published_mount::generation(&parent, parent_id, "catalog", "/books").await;
+            assert_ne!(current, generation);
+            let mut lookup = request.clone();
+            lookup.expected_owner_zone = "library".into();
+            lookup.stat_reply_budget = 4096;
+            assert!(relay.resolve_mounted_file_owner(lookup).await.is_err());
+            assert!(relay.stat_mounted_file(request.clone()).await.is_err());
+            assert!(relay
+                .read_mounted_file(kernel::kernel::vfs_proto::MountedFileReadRequest {
+                    source: Some(request.clone()),
+                    response_budget: 1024,
+                    ..Default::default()
+                })
+                .await
+                .is_err());
+            assert_eq!(files.read_file(&path, "").await.unwrap(), data);
+            let stat = files.stat(&path, "").await.unwrap();
+            assert!(stat.found && !stat.is_error, "{stat:?}");
+        }
     }
 }

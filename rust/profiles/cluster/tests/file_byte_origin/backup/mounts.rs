@@ -6,6 +6,8 @@ mod first;
 mod legacy_route;
 #[path = "mounts/majority.rs"]
 mod majority;
+#[path = "mounts/recorded_writer.rs"]
+mod recorded_writer;
 #[path = "mounts/separate.rs"]
 mod separate;
 use super::{common, inspect, json_output, open_node, sha256};

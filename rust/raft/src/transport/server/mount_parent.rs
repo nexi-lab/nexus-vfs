@@ -81,3 +81,58 @@ pub(super) async fn inspect_slot(
         generation,
     })
 }
+
+impl crate::transport::proto::GetPublishedMount {
+    pub(super) async fn authorize(
+        &self,
+        registry: &ZoneRaftRegistry,
+        peer: u64,
+        zone: &str,
+    ) -> Result<(), Status> {
+        validate_parent(zone)?;
+        contracts::validate_zone_wire_path(&self.path)
+            .map_err(|_| Status::invalid_argument("invalid mount path"))?;
+        for id in [&self.parent_id, &self.target_id] {
+            if !uuid::Uuid::from_slice(id).is_ok_and(|id| !id.is_nil()) {
+                return Err(Status::invalid_argument("expected a non-nil mount UUID"));
+            }
+        }
+        if self.generation == 0 {
+            return Err(Status::invalid_argument(
+                "expected a positive mount generation",
+            ));
+        }
+        super::super::mount_authority::control_members(registry, peer).await?;
+        if registry.deletion_outranks_disk(zone) {
+            return Err(Status::failed_precondition(
+                "local mount parent was retired",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe(
+        &self,
+        sm: &crate::raft::FullStateMachine,
+        zone: &str,
+    ) -> crate::raft::Result<crate::transport::proto::PublishedMountResult> {
+        let slot = sm
+            .namespace_view()?
+            .routed_slot(zone, &self.path, None)?
+            .filter(|slot| {
+                slot.parent.as_slice() == self.parent_id
+                    && slot.generation == self.generation
+                    && slot.target.target.as_slice() == self.target_id
+            })
+            .ok_or_else(|| {
+                crate::raft::RaftError::InvalidState(
+                    "parent does not publish this mount generation and target".into(),
+                )
+            })?;
+        Ok(crate::transport::proto::PublishedMountResult {
+            target_zone: slot.target.zone,
+            subtree: slot.target.subtree,
+            publication_id: slot.target.publication.map(Vec::from),
+        })
+    }
+}

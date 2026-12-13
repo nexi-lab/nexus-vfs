@@ -155,6 +155,105 @@ impl MountAuthority {
     }
 }
 
+/// A target-side handle to one grant observed at its originating parent.
+pub struct PublishedMountSource {
+    node: ZoneConsensus<FullStateMachine>,
+    parent_zone: String,
+    binding: kernel::vfs_router::MountBinding,
+    selection: crate::raft::mount_parent::Selection,
+}
+
+impl PublishedMountSource {
+    pub fn subtree(&self) -> &str {
+        &self.selection.subtree
+    }
+
+    pub fn storage_identity(&self) -> usize {
+        self.node.coherence_id()
+    }
+
+    /// A withdrawal or retirement during an observation invalidates its result.
+    pub async fn confirm(&self) -> std::result::Result<(), tonic::Status> {
+        let read = self
+            .node
+            .read_selected_source(
+                &self.parent_zone,
+                &self.selection.zone,
+                Some((
+                    self.binding.parent_id,
+                    self.binding.generation,
+                    &self.selection,
+                )),
+                |_| Ok(()),
+            )
+            .await
+            .map_err(|e| tonic::Status::unavailable(e.to_string()))?;
+        match read {
+            crate::raft::MountSourceRead::Local(())
+                if self.node.is_replication_member(self.node.id()) =>
+            {
+                Ok(())
+            }
+            _ => Err(tonic::Status::failed_precondition(
+                "target cannot confirm this published grant",
+            )),
+        }
+    }
+}
+
+impl ZoneRaftRegistry {
+    /// Address the Node that confirmed this physical volume.
+    pub async fn published_mount_member(
+        &self,
+        zone: &str,
+        target: [u8; 16],
+    ) -> std::result::Result<u64, tonic::Status> {
+        MountAuthority::Target
+            .locate(self, zone, Uuid::from_bytes(target), self.node_id(), false)
+            .await
+            .map(|(peer, _)| peer)
+    }
+
+    /// Consult the authenticated relay's own parent group and confirm the grant locally.
+    pub async fn accept_published_mount(
+        &self,
+        relay: u64,
+        path: &kernel::vfs_router::RemoteMountPath,
+    ) -> std::result::Result<PublishedMountSource, tonic::Status> {
+        let (control, _) = control_members(self, relay).await?;
+        let mut parent = at_member(&control, relay, path.parent_zone.clone())
+            .await
+            .map_err(|e| tonic::Status::unavailable(e.to_string()))?;
+        let binding = path.binding;
+        let selection = parent
+            .published_mount(
+                Uuid::from_bytes(binding.parent_id),
+                &path.slot,
+                binding.generation,
+                Uuid::from_bytes(binding.target_id),
+            )
+            .await
+            .map_err(|e| tonic::Status::unavailable(e.to_string()))?;
+        if selection.zone != path.target_zone || self.deletion_outranks_disk(&selection.zone) {
+            return Err(tonic::Status::failed_precondition(
+                "target is not the published zone",
+            ));
+        }
+        let node = self
+            .try_get_node(&selection.zone)
+            .map_err(|e| tonic::Status::unavailable(e.to_string()))?
+            .ok_or_else(|| tonic::Status::unavailable("published volume is not hosted here"))?;
+        let source = PublishedMountSource {
+            node,
+            binding,
+            selection,
+            parent_zone: path.parent_zone.clone(),
+        };
+        source.confirm().await?;
+        Ok(source)
+    }
+}
+
 impl RaftApiClient {
     /// With a recorded UUID, a control Node can resolve a zone it does not host.
     pub async fn mount_identity(
@@ -163,6 +262,38 @@ impl RaftApiClient {
         expected: Option<Uuid>,
     ) -> Result<Option<Uuid>> {
         self.query_mount_identity(authority, expected, false).await
+    }
+
+    /// Resolve the selected subtree and publication at the addressed parent quorum.
+    pub async fn published_mount(
+        &mut self,
+        parent: Uuid,
+        path: &str,
+        generation: u64,
+        target: Uuid,
+    ) -> Result<crate::raft::mount_parent::Selection> {
+        let query = Query::GetPublishedMount(super::proto::GetPublishedMount {
+            parent_id: parent.as_bytes().to_vec(),
+            path: path.into(),
+            generation,
+            target_id: target.as_bytes().to_vec(),
+        });
+        let Value::PublishedMount(selection) = self.confirmed_query(query, false).await? else {
+            return Err(TransportError::Rpc(
+                "missing published mount selection".into(),
+            ));
+        };
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, &selection.target_zone)
+            .map_err(|_| TransportError::Rpc("invalid published mount zone".into()))?;
+        contracts::validate_zone_wire_path(&selection.subtree)
+            .map_err(|_| TransportError::Rpc("invalid published mount subtree".into()))?;
+        let publication = super::client::mount_uuid(selection.publication_id, "file publication")?;
+        Ok(crate::raft::mount_parent::Selection {
+            target: target.into_bytes(),
+            zone: selection.target_zone,
+            subtree: selection.subtree,
+            publication: publication.map(Uuid::into_bytes),
+        })
     }
 
     pub(super) async fn query_mount_identity(
