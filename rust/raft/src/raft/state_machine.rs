@@ -412,6 +412,17 @@ impl Command {
         }
     }
 
+    pub(crate) fn is_create_only(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateMetadata { .. }
+                | Self::CasSetMetadata {
+                    expected_version: 0,
+                    ..
+                }
+        )
+    }
+
     pub(crate) fn zone_journal_write(&self) -> bool {
         matches!(self, Self::PutControlState { namespace, .. } | Self::DeleteControlState { namespace, .. } if namespace == contracts::CONTROL_NS_ZONE_OPS)
     }
@@ -446,14 +457,7 @@ impl Command {
                 "zone operation journal requires a committed Raft decision",
             ));
         }
-        if matches!(
-            self,
-            Self::CreateMetadata { .. }
-                | Self::CasSetMetadata {
-                    expected_version: 0,
-                    ..
-                }
-        ) {
+        if self.is_create_only() {
             return Err(super::RaftError::UnsupportedOperation(
                 "create-only metadata requires strong submission",
             ));

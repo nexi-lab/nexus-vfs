@@ -2707,13 +2707,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     continue;
                 }
                 let (_, command) = Command::from_log_data(&entry.data)?;
-                if matches!(
-                    command,
-                    Command::CasSetMetadata {
-                        expected_version: 0,
-                        ..
-                    } | Command::CreateMetadata { .. }
-                ) {
+                if command.is_create_only() {
                     return Err(RaftError::ProposalRejected(
                         "metadata creation requires admission by the zone leader".into(),
                     ));
