@@ -35,6 +35,7 @@ async fn first_mount(root: &Path, founder: Member, ca: &[u8], key: &[u8]) {
     const BUDGET: Duration = Duration::from_secs(60);
     let bin = common::bin();
     let joiner = Member::new(root, 42, ca, key);
+    std::fs::remove_file(joiner.data.join("tls/ca-key.pem")).unwrap();
     let _founder = founder.start(bin, "sharedzone", BUDGET).await;
     let mut operator = founder.operator(BUDGET).await;
     let created = operator
@@ -53,7 +54,7 @@ async fn first_mount(root: &Path, founder: Member, ca: &[u8], key: &[u8]) {
         .await
         .unwrap();
     assert_eq!(mount.outcome, "MOUNTED");
-    assert_eq!(mount.mount.unwrap().i_links_count, 1);
+    assert_eq!(mount.mount.as_ref().unwrap().i_links_count, 1);
 
     let mut local = founder.files(BUDGET).await;
     let body = b"read through the public mount";
@@ -64,9 +65,10 @@ async fn first_mount(root: &Path, founder: Member, ca: &[u8], key: &[u8]) {
 
     common::declare_voter(&joiner.identity, "sharedzone");
     let _joiner = joiner.discover(bin, &founder, BUDGET).await;
-    let joined = joiner
-        .operator(BUDGET)
-        .await
+    let mut peer = joiner.operator(BUDGET).await;
+    let recorded = peer.get_zone_operation("mount-library", "").await.unwrap();
+    assert_eq!(recorded.receipt.unwrap(), mount);
+    let joined = peer
         .zone_join("library", true, "join-library", "")
         .await
         .unwrap();
@@ -76,7 +78,7 @@ async fn first_mount(root: &Path, founder: Member, ca: &[u8], key: &[u8]) {
     assert_eq!(remote.read_file(path, "").await.unwrap(), body);
 }
 
-fn volume(id: &str) -> kernel::kernel::vfs_proto::zone_mount_request::Target {
+pub(crate) fn volume(id: &str) -> kernel::kernel::vfs_proto::zone_mount_request::Target {
     use kernel::kernel::vfs_proto::{zone_mount_request::Target, PhysicalMountTarget};
     Target::TargetVolume(PhysicalMountTarget {
         zone_id: "library".into(),

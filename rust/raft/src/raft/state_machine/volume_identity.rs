@@ -3,6 +3,22 @@ use super::{control_key, mount_rows::Rows, Command, FullStateMachine, Result, Sn
 use crate::raft::RaftError;
 use redb::ReadableTable;
 
+/// A physical volume can acquire a grant ledger while retaining its original ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VolumeIdentity {
+    Identified([u8; 16]),
+    MountTarget([u8; 16]),
+}
+
+impl VolumeIdentity {
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn id(self) -> [u8; 16] {
+        match self {
+            Self::Identified(id) | Self::MountTarget(id) => id,
+        }
+    }
+}
+
 const NAMESPACE: &str = "zone-volume";
 const ID: &str = "id";
 
@@ -104,11 +120,11 @@ impl FullStateMachine {
         Ok(())
     }
 
-    pub(crate) fn volume_identity(&self) -> Result<Option<[u8; 16]>> {
+    pub(crate) fn volume_identity(&self) -> Result<Option<VolumeIdentity>> {
         if let Some(id) = self.mount_reference_target()? {
-            return Ok(Some(id));
+            return Ok(Some(VolumeIdentity::MountTarget(id)));
         }
-        self.founding_volume()
+        Ok(self.founding_volume()?.map(VolumeIdentity::Identified))
     }
 }
 
@@ -125,7 +141,10 @@ mod tests {
         let mut sm = FullStateMachine::new(&source).unwrap();
         let original = [1; 16];
         sm.apply(2, &found(original)).unwrap();
-        assert_eq!(sm.volume_identity().unwrap(), Some(original));
+        assert_eq!(
+            sm.volume_identity().unwrap(),
+            Some(VolumeIdentity::Identified(original))
+        );
         let cut = sm.snapshot().unwrap();
         let dst = RedbStore::open_temporary().unwrap();
         let mut restored = FullStateMachine::new(&dst).unwrap();
@@ -155,6 +174,9 @@ mod tests {
             restored.apply(3, &delete).unwrap(),
             CommandResult::Error(_)
         ));
-        assert_eq!(restored.volume_identity().unwrap(), Some(original));
+        assert_eq!(
+            restored.volume_identity().unwrap(),
+            Some(VolumeIdentity::Identified(original))
+        );
     }
 }

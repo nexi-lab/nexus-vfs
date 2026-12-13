@@ -1215,12 +1215,12 @@ impl ZoneRaftRegistry {
             && !config.skip_bootstrap
             && config.membership_policy == super::MembershipPolicy::Managed
         {
-            use super::storage::FoundingVolume;
+            use super::VolumeIdentity;
             let volume = match origin {
                 Setup::Create(NewZone::Identified) => {
-                    Some(FoundingVolume::Identified(*uuid::Uuid::now_v7().as_bytes()))
+                    Some(VolumeIdentity::Identified(*uuid::Uuid::now_v7().as_bytes()))
                 }
-                Setup::Create(NewZone::MountTarget) => Some(FoundingVolume::MountTarget(
+                Setup::Create(NewZone::MountTarget) => Some(VolumeIdentity::MountTarget(
                     *uuid::Uuid::now_v7().as_bytes(),
                 )),
                 _ => None,

@@ -19,7 +19,7 @@ impl RaftStorage {
     pub(in crate::raft) fn bootstrap_empty_store(
         &self,
         id: u64,
-        volume: Option<FoundingVolume>,
+        volume: Option<VolumeIdentity>,
     ) -> Result<()> {
         use protobuf::Message as _;
         use raft::eraftpb::{ConfChange, ConfChangeType, EntryType};
@@ -79,10 +79,10 @@ impl RaftStorage {
                 // Only the founding membership is committed at genesis. Election of the
                 // first leader commits the target identity through Raft's current-term entry.
                 let command = match volume {
-                    FoundingVolume::Identified(id) => {
+                    VolumeIdentity::Identified(id) => {
                         crate::raft::state_machine::volume_identity::found(id)
                     }
-                    FoundingVolume::MountTarget(target) => crate::raft::Command::MountReference(
+                    VolumeIdentity::MountTarget(target) => crate::raft::Command::MountReference(
                         crate::raft::mount_references::Operation::Found { target },
                     ),
                 };
@@ -99,7 +99,7 @@ impl RaftStorage {
                         proposal.write_to_bytes().map_err(storage_error)?.as_slice(),
                     )
                     .map_err(storage_error)?;
-                if matches!(volume, FoundingVolume::MountTarget(_)) {
+                if matches!(volume, VolumeIdentity::MountTarget(_)) {
                     let boundary = reader_format::LogBoundary::decode(
                         state
                             .get(KEY_FIRST_INDEX)
