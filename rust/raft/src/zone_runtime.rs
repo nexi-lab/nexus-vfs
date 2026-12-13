@@ -808,26 +808,28 @@ impl ZoneRuntimeBackend {
         )
     }
 
-    /// Take over the operation journal and deletion registry this node kept
+    /// Take over the deletion registry and operation journal this node kept
     /// in its private root before it had these stores, returning how many
-    /// records were copied.
+    /// records changed here. Deletions go first, so the journal never reports
+    /// a zone deprovisioned ahead of the record that keeps it deleted.
     pub fn adopt_local_root(&self) -> Result<usize, String> {
         let root = self
             .zm
             .get_zone(contracts::ROOT_ZONE_ID)
             .ok_or("local root is not open")?;
-        let mut copied = self.journal.adopt(&ZoneOpJournal::new(
-            root.consensus_node(),
-            root.runtime_handle(),
-        ))?;
+        let mut adopted = 0;
         if let Some(deletions) = &self.deletions {
-            copied += deletions.adopt(&ZoneDeletionRegistry::new(
+            adopted += deletions.adopt(&ZoneDeletionRegistry::new(
                 root.consensus_node(),
                 root.runtime_handle(),
                 self.zm.node_id(),
             ))?;
         }
-        Ok(copied)
+        adopted += self.journal.adopt(&ZoneOpJournal::new(
+            root.consensus_node(),
+            root.runtime_handle(),
+        ))?;
+        Ok(adopted)
     }
 
     /// Journal lookup for a lost response (R8).

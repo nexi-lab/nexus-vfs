@@ -16,7 +16,8 @@ struct Home {
 impl Home {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let port = free_port();
+        // A founder also listens for enrollments on the next port.
+        let port = common::free_port_pair();
         Self {
             data: directory.path().join("data"),
             identity: directory.path().join("identity"),
@@ -131,6 +132,11 @@ async fn a_founder_that_enables_tls_keeps_its_zone_operations_and_deletions() {
             .await
             .unwrap_err();
         assert_eq!(reused.code(), Code::FailedPrecondition, "{reused}");
+        let recreated = operator
+            .zone_create("retired", "create-retired-again", "")
+            .await
+            .unwrap_err();
+        assert!(recreated.message().contains("deprovisioned"), "{recreated}");
     }
 }
 
@@ -168,6 +174,11 @@ async fn operations_recorded_after_returning_to_plaintext_join_the_next_tls_star
                 .unwrap(),
             first
         );
+        let unseen = operator
+            .get_zone_operation("create-second", "")
+            .await
+            .unwrap_err();
+        assert_eq!(unseen.code(), Code::NotFound, "{unseen}");
         operator
             .zone_create("third", "create-third", "")
             .await
@@ -191,7 +202,7 @@ async fn operations_recorded_after_returning_to_plaintext_join_the_next_tls_star
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_joiner_reads_the_operations_its_founder_adopted() {
+async fn a_joiner_reads_its_founders_operations_and_keeps_its_own_private() {
     let home = Home::new();
     let original = {
         let (_daemon, mut operator) = home.plaintext(&[]).await;
@@ -204,28 +215,41 @@ async fn a_joiner_reads_the_operations_its_founder_adopted() {
             .await
             .unwrap()
     };
+    let joiner = Home::new();
+    {
+        let (_daemon, mut operator) = joiner.plaintext(&[]).await;
+        for (zone, id) in [("attic", "create-library"), ("cellar", "create-cellar")] {
+            operator.zone_create(zone, id, "").await.unwrap();
+        }
+    }
     let accepting = [("NEXUS_ACCEPT_ENROLLMENTS", "true")];
     let mut issuer_settings = home.secure_settings();
     issuer_settings.extend_from_slice(&accepting);
     let (issued, token, _) = common::cli(&issuer_settings, &["enroll-token"]);
     assert!(issued, "the founder could not issue an enrollment token");
-    let (_founder, _operator) = home.secure(&accepting).await;
+    let (_founder, mut issuer) = home.secure(&accepting).await;
 
-    let joiner = Home::new();
+    let peers = [("NEXUS_PEERS", home.address.as_str())];
     let mut joiner_settings = joiner.secure_settings();
-    joiner_settings.push(("NEXUS_PEERS", home.address.as_str()));
+    joiner_settings.extend_from_slice(&peers);
     let (enrolled, _, _) = common::cli(&joiner_settings, &["enroll", &home.address, token.trim()]);
     assert!(enrolled, "enrollment of the joiner failed");
-    let (_member, mut member) = joiner
-        .secure(&[("NEXUS_PEERS", home.address.as_str())])
-        .await;
-    assert_eq!(
-        member
-            .get_zone_operation("create-library", "")
+    let (member_daemon, mut member) = joiner.secure(&peers).await;
+    assert!(!member_daemon.log_contains(ADOPTED));
+    for operator in [&mut member, &mut issuer] {
+        assert_eq!(
+            operator
+                .get_zone_operation("create-library", "")
+                .await
+                .unwrap(),
+            original
+        );
+        let private = operator
+            .get_zone_operation("create-cellar", "")
             .await
-            .unwrap(),
-        original
-    );
+            .unwrap_err();
+        assert_eq!(private.code(), Code::NotFound, "{private}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
