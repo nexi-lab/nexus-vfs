@@ -229,10 +229,22 @@ pub(super) fn run(
     custody: &Path,
     id: Uuid,
 ) -> Output {
+    recovery_command(member, command, manifest, custody, id)
+        .output()
+        .unwrap()
+}
+
+pub(super) fn recovery_command(
+    member: &Member,
+    command: &str,
+    manifest: &Path,
+    custody: &Path,
+    id: Uuid,
+) -> Command {
     let endpoint = member.endpoint();
     let address = endpoint.strip_prefix("https://").unwrap();
-    Command::new(common::bin())
-        .arg("--data-dir")
+    let mut cli = Command::new(common::bin());
+    cli.arg("--data-dir")
         .arg(&member.data)
         .arg("--identity-dir")
         .arg(&member.identity)
@@ -241,7 +253,6 @@ pub(super) fn run(
         .arg("--backup-dir")
         .arg(custody)
         .arg("--target-id")
-        .arg(id.to_string())
-        .output()
-        .unwrap()
+        .arg(id.to_string());
+    cli
 }
