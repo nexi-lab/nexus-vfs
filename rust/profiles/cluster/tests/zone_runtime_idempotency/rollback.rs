@@ -254,16 +254,22 @@ async fn an_alias_published_during_rollback_remains_readable_after_upgrade() {
     let identity = tmp.path().join("identity");
     let port = free_port();
     let address = format!("127.0.0.1:{port}");
-    let env = env(data.to_str().unwrap(), identity.to_str().unwrap(), &address);
+    let restored = tmp.path().join("restored");
     let args = ["--bind-addr", address.as_str(), "--no-tls"];
     let contents = b"file written through the released mount";
     let path = "/published/ledger";
     let mut original = None;
     let mut founding = None;
-    for (stage, bin) in [common::bin(), released.as_str(), common::bin()]
-        .into_iter()
-        .enumerate()
-    {
+    for (stage, bin, data) in [
+        ("found", common::bin(), &data),
+        ("rollback", released.as_str(), &data),
+        ("upgrade", common::bin(), &data),
+        ("restore", common::bin(), &restored),
+    ] {
+        let mut env = env(data.to_str().unwrap(), identity.to_str().unwrap(), &address);
+        if stage == "rollback" {
+            env.push(("NEXUS_SC_SNAPSHOT_THRESHOLD", "3"));
+        }
         let mut daemon = Daemon::spawn_binary(bin, &args, &env);
         daemon
             .wait_for_log("ZoneRuntimeService live", BUDGET)
@@ -275,8 +281,8 @@ async fn an_alias_published_during_rollback_remains_readable_after_upgrade() {
             .await
             .unwrap();
         assert_eq!(create.outcome, "CREATED");
-        assert_eq!(create.replayed, stage != 0);
-        if stage == 0 {
+        assert_eq!(create.replayed, stage != "found");
+        if stage == "found" {
             let mut group =
                 RaftApiClient::connect(&format!("http://{address}"), ClientConfig::default())
                     .await
@@ -291,7 +297,7 @@ async fn an_alias_published_during_rollback_remains_readable_after_upgrade() {
             .unwrap();
             assert!(group.get_mount_target().await.unwrap().is_none());
             drop((group, operator, daemon));
-            founding = Some(stopped_library_id(&data));
+            founding = Some(stopped_library_id(data));
             continue;
         }
         let mut grant = operator
@@ -299,7 +305,7 @@ async fn an_alias_published_during_rollback_remains_readable_after_upgrade() {
             .await
             .unwrap();
         assert_eq!(grant.outcome, "MOUNTED");
-        assert_eq!(grant.replayed, stage == 2);
+        assert_eq!(grant.replayed, stage != "rollback");
         grant.replayed = false;
         let mut files = common::Vfs::dial_ready(port, BUDGET).await;
         if let Some(previous) = &original {
@@ -310,8 +316,39 @@ async fn an_alias_published_during_rollback_remains_readable_after_upgrade() {
         }
         assert_eq!(files.stat(path, "").await.unwrap().zone_id, "library");
         assert_eq!(files.read_file(path, "").await.unwrap(), contents);
-        drop((files, operator, daemon));
-        assert_eq!(Some(stopped_library_id(&data)), founding);
+        if stage == "rollback" {
+            let cut = operator
+                .zone_status("library", "")
+                .await
+                .unwrap()
+                .cluster
+                .unwrap()
+                .commit_index;
+            for revision in 0u8..8 {
+                files
+                    .write_file("/published/revision", &[revision], "")
+                    .await
+                    .unwrap();
+            }
+            drop((files, operator, daemon));
+            let group = nexus_raft::raft::ZonePersistence::open(data, "library").unwrap();
+            let log = nexus_raft::raft::RaftStorage::open(group.raft_path()).unwrap();
+            assert!(
+                cut > 2 && log.first_index_impl().unwrap() > cut,
+                "the released snapshot must cover the acknowledged file and founding entry"
+            );
+            drop(log);
+            common::copy_stopped_data(data, &restored);
+            let copy = nexus_raft::raft::ZonePersistence::open(&restored, "library").unwrap();
+            std::fs::rename(copy.sm_path(), tmp.path().join("withheld-state")).unwrap();
+        } else {
+            assert_eq!(
+                files.read_file("/published/revision", "").await.unwrap(),
+                [7]
+            );
+            drop((files, operator, daemon));
+        }
+        assert_eq!(Some(stopped_library_id(data)), founding);
     }
 }
 
