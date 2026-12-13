@@ -148,8 +148,11 @@ impl ControlStateStore {
     /// therefore needs no quorum.
     pub(crate) fn adopt_missing(&self, source: &ControlStateStore) -> Result<Adoption, String> {
         debug_assert_eq!(self.namespace, source.namespace);
+        let ns = self.namespace;
         let mut adoption = Adoption::default();
-        let records = source.list_linearizable()?;
+        let records = source
+            .list_linearizable()
+            .map_err(|e| format!("adopt({ns}): the earlier store: {e}"))?;
         if records.is_empty() {
             return Ok(adoption);
         }
@@ -161,9 +164,9 @@ impl ControlStateStore {
                     adoption.copied += 1;
                     continue;
                 }
-                None => self
-                    .get(&key)?
-                    .ok_or_else(|| format!("adopt({}/{key}): record vanished", self.namespace))?,
+                None => self.get(&key)?.ok_or_else(|| {
+                    format!("adopt({ns}/{key}): the insert was refused and the key is absent")
+                })?,
             };
             if kept != value {
                 adoption.divergent.push(Divergent {

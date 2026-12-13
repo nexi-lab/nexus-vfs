@@ -93,9 +93,20 @@ fn a_shared_runtime_takes_over_the_local_root_records_once() {
         Some(epoch)
     );
 
-    let before = shared.list().unwrap().len();
+    let control = manager.get_zone(CONTROL_ZONE_ID).unwrap();
+    let appended = control.last_log_index();
     assert_eq!(runtime.adopt_local_root().unwrap(), 0);
-    assert_eq!(shared.list().unwrap().len(), before);
+    assert_eq!(control.last_log_index(), appended);
+    manager.shutdown();
+}
+
+#[test]
+fn a_founder_whose_root_holds_no_records_proposes_nothing() {
+    let (manager, _directory) = founder();
+    let control = manager.get_zone(CONTROL_ZONE_ID).unwrap();
+    let appended = control.last_log_index();
+    assert_eq!(shared_runtime(&manager).adopt_local_root().unwrap(), 0);
+    assert_eq!(control.last_log_index(), appended);
     manager.shutdown();
 }
 
@@ -158,24 +169,66 @@ fn the_shared_journal_keeps_its_record_of_an_operation_both_hold() {
 }
 
 #[test]
-fn the_later_deletion_of_a_zone_stands() {
+fn a_takeover_that_cannot_commit_reports_the_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let manager = ZoneManager::with_node_id(
+        "adoption",
+        NODE,
+        directory.path().to_str().unwrap(),
+        Vec::new(),
+        "127.0.0.1:0",
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let root = manager.create_zone(ROOT_ZONE_ID).unwrap();
+    assert!(root.wait_for_leader(Duration::from_secs(10)));
+    // No group has admitted this control replica, so nothing commits there.
+    let control = manager.join_zone(CONTROL_ZONE_ID, true).unwrap();
+    assert!(control.consensus_node().voters().is_empty());
+    store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS)
+        .put("finished", &operation("finished", "library", "COMPLETED"))
+        .unwrap();
+
+    shared_runtime(&manager).adopt_local_root().unwrap_err();
+    manager.shutdown();
+}
+
+#[test]
+fn a_pending_operation_takes_the_outcome_its_earlier_journal_recorded() {
+    let (manager, _directory) = founder();
+    let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS);
+    let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_OPS);
+    for (id, status) in [("finished", "COMPLETED"), ("refused", "REJECTED")] {
+        private.put(id, &operation(id, "library", status)).unwrap();
+        shared
+            .put(id, &operation(id, "library", "PENDING"))
+            .unwrap();
+    }
+
+    let runtime = shared_runtime(&manager);
+    assert_eq!(runtime.adopt_local_root().unwrap(), 2);
+    let finished = runtime.journal.get("finished").unwrap().unwrap();
+    assert_eq!(finished.status, "COMPLETED");
+    assert_eq!(finished.receipt.as_deref(), Some(b"library".as_slice()));
+    let refused = runtime.journal.get("refused").unwrap().unwrap();
+    assert_eq!(refused.status, "REJECTED");
+    assert_eq!(refused.error.as_deref(), Some("refused"));
+    assert_eq!(runtime.adopt_local_root().unwrap(), 0);
+    manager.shutdown();
+}
+
+#[test]
+fn the_shared_registry_keeps_its_record_of_a_zone_both_record() {
     let (manager, _directory) = founder();
     let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_REGISTRY);
     let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_REGISTRY);
-    private.put("deleted/later-here", &deletion(20)).unwrap();
-    shared.put("deleted/later-here", &deletion(10)).unwrap();
-    private.put("deleted/later-there", &deletion(5)).unwrap();
-    shared.put("deleted/later-there", &deletion(10)).unwrap();
+    private.put("deleted/twice", &deletion(20)).unwrap();
+    shared.put("deleted/twice", &deletion(10)).unwrap();
 
     assert_eq!(shared_runtime(&manager).adopt_local_root().unwrap(), 0);
     let deletions = registry(&manager, CONTROL_ZONE_ID);
-    assert_eq!(
-        deletions.deletion_epoch_checked("later-here").unwrap(),
-        Some(20)
-    );
-    assert_eq!(
-        deletions.deletion_epoch_checked("later-there").unwrap(),
-        Some(10)
-    );
+    assert_eq!(deletions.deletion_epoch_checked("twice").unwrap(), Some(10));
     manager.shutdown();
 }

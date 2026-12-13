@@ -205,32 +205,41 @@ impl ZoneOpJournal {
     }
 
     /// Take over the records of the journal this node kept before this one,
-    /// returning how many were copied. An operation both journals hold keeps
-    /// this journal's record.
-    pub fn adopt(&self, earlier: &ZoneOpJournal) -> Result<usize, String> {
+    /// returning how many records changed here. An operation both journals
+    /// hold keeps this journal's record, except that a pending record takes
+    /// the outcome the earlier journal recorded for the same request.
+    pub(crate) fn adopt(&self, earlier: &ZoneOpJournal) -> Result<usize, String> {
         let adoption = self.store.adopt_missing(&earlier.store)?;
-        for record in &adoption.divergent {
-            let same_request = match (
+        let mut adopted = adoption.copied;
+        for record in adoption.divergent {
+            let (Ok(theirs), Ok(ours)) = (
                 serde_json::from_slice::<JournalRecord>(&record.source),
                 serde_json::from_slice::<JournalRecord>(&record.kept),
-            ) {
-                (Ok(theirs), Ok(ours)) => ours.matches(
-                    &theirs.operation_id,
-                    &theirs.kind,
-                    &theirs.zone_id,
-                    theirs.request_hash,
-                ),
-                _ => false,
+            ) else {
+                tracing::error!(
+                    operation_id = %record.key,
+                    "a journal record of this operation cannot be decoded; this journal's \
+                     record stands"
+                );
+                continue;
             };
-            if !same_request {
+            if !ours.matches(
+                &theirs.operation_id,
+                &theirs.kind,
+                &theirs.zone_id,
+                theirs.request_hash,
+            ) {
                 tracing::error!(
                     operation_id = %record.key,
                     "the earlier journal holds a different request under this operation ID; \
                      this journal's record stands and a retry of the earlier request is refused"
                 );
+            } else if ours.status == STATUS_PENDING && theirs.status != STATUS_PENDING {
+                self.transition(&record.key, "adopt", |_| theirs)?;
+                adopted += 1;
             }
         }
-        Ok(adoption.copied)
+        Ok(adopted)
     }
 
     /// Read local state after this node's own writes are visible.
