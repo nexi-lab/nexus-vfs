@@ -579,7 +579,7 @@ The federation control plane has two layers; they are NOT shortcuts for each oth
 |-----------|--------------------------|----------------------------------------|-------|
 | **Create zone (mount-tied)** | `sys_setattr(path, DT_MOUNT, zone_id, source=None)` | `federation_create_zone(zone_id)` + `federation_mount(parent, path, zone)` | Syscall is the architectural target — service tier should always go through syscall. The two-step RPC pattern remains for legacy callers. |
 | **Join zone (mount-tied)** | `sys_setattr(path, DT_MOUNT, zone_id, source="http://leader:2126")` | `federation_join(peer_addr, remote_path, local_path)` (share-registry-based) | Syscall covers raw cluster join via leader address; the RPC covers subtree share/join via the raft-replicated share registry — two distinct workflows. |
-| **Unmount zone** | `sys_unlink(mount_path)` | `federation_unmount(parent_zone, path)` | Equivalent surfaces. |
+| **Release a mount** | `sys_unlink(mount_path)` | `ZoneUnmount` | Unlink removes the name from the parent. ZoneUnmount leaves a directory at the path. Both release the selected mount and preserve the target files. |
 | **Remove zone (standalone)** | (no syscall — zone removal without a path has no filesystem analog) | — | Cluster-control plane only; the Python `federation_remove_zone` shortcut that occupied this cell has been deleted. |
 | **Read replicated state** | `sys_read(path)` / `sys_stat(path)` / `sys_readdir(path)` | — | Filesystem syscalls reach federated zones via the mount table; no special federation API needed. |
 

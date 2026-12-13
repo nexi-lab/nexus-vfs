@@ -674,6 +674,91 @@ fn unenrolled_inventory_keeps_its_read_point_across_namespace_apply() {
 }
 
 #[test]
+fn unlink_owns_the_removed_generation_across_snapshot_and_reuse() {
+    use crate::raft::{MembershipPolicy, StorageReaders};
+    let store = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&store).unwrap();
+    apply(&mut sm, Operation::Found(owner()));
+    apply(&mut sm, Operation::EnableWithdrawals { parent: P });
+    let path = "/shelf";
+    let id = apply(&mut sm, accept("install", mount(path)))
+        .generation
+        .unwrap();
+    let grant = sm.pending_mount_transfer(T, "library").unwrap().unwrap();
+    settle(&mut sm, grant, Decision::Accepted);
+    let unlink = Operation::Unlink {
+        parent: P,
+        path: path.into(),
+        generation: id,
+    };
+    let unmount = Operation::Withdraw {
+        parent: P,
+        path: path.into(),
+        generation: id,
+    };
+    let before = sm.snapshot().unwrap();
+    let result = apply(&mut sm, unlink.clone());
+    assert_eq!(result.applied_row(), Some((path, None)));
+    assert_eq!(apply(&mut sm, unmount.clone()).status, Status::Occupied);
+    assert!(sm.get_metadata(path).unwrap().is_none());
+    let pending = sm.pending_mount_transfer(T, "library").unwrap().unwrap();
+    let image = sm.snapshot().unwrap();
+    let previous = StorageReaders {
+        parent_mounts: true,
+        mount_withdrawals: true,
+        ..Default::default()
+    };
+    assert!(sm
+        .validate_snapshot_reader(&image, MembershipPolicy::Managed, previous)
+        .is_err());
+    sm.validate_snapshot_reader(
+        &image,
+        MembershipPolicy::Managed,
+        StorageReaders {
+            mount_unlink: true,
+            ..previous
+        },
+    )
+    .unwrap();
+    let mut downgraded = super::super::Snapshot::<Vec<u8>>::decode(&before).unwrap();
+    downgraded.last_applied = sm.last_applied_index() + 1;
+    assert!(sm.restore_snapshot(&downgraded.encode().unwrap()).is_err());
+    assert!(sm.get_metadata(path).unwrap().is_none());
+    let restored = RedbStore::open_temporary().unwrap();
+    let mut cold = FullStateMachine::new(&restored).unwrap();
+    cold.restore_snapshot(&image).unwrap();
+    assert_eq!(apply(&mut cold, unlink.clone()).status, Status::Pending);
+    assert_eq!(
+        cold.pending_mount_transfer(T, "library").unwrap(),
+        Some(pending)
+    );
+    assert_eq!(
+        settle(&mut cold, pending, Decision::Accepted).status,
+        Status::Unmounted
+    );
+    let replacement = apply(&mut cold, accept("replacement", mount(path)))
+        .generation
+        .unwrap();
+    let grant = cold.pending_mount_transfer(T, "library").unwrap().unwrap();
+    settle(&mut cold, grant, Decision::Accepted);
+    assert_eq!(apply(&mut cold, unlink).status, Status::Occupied);
+    assert_eq!(apply(&mut cold, unmount).status, Status::Occupied);
+    assert!(cold
+        .mount_release_settled(P, id, Disposition::Unlink)
+        .unwrap());
+    assert!(!cold
+        .mount_release_settled(P, id, Disposition::RestoreDirectory)
+        .unwrap());
+    assert_eq!(
+        cold.select_withdrawal("root", path, None)
+            .unwrap()
+            .unwrap()
+            .generation,
+        replacement
+    );
+}
+
+#[test]
 fn withdrawal_survives_snapshot_and_cannot_release_a_replacement() {
     use crate::raft::{MembershipPolicy, StorageReaders};
     let db = RedbStore::open_temporary().unwrap();
@@ -722,12 +807,12 @@ fn withdrawal_survives_snapshot_and_cannot_release_a_replacement() {
     let cold = RedbStore::open_temporary().unwrap();
     let mut sm = FullStateMachine::new(&cold).unwrap();
     sm.restore_snapshot(&image).unwrap();
-    assert!(
-        sm.select_withdrawal("root", path, None)
-            .unwrap()
-            .unwrap()
-            .pending
-    );
+    assert!(sm
+        .select_withdrawal("root", path, None)
+        .unwrap()
+        .unwrap()
+        .pending
+        .is_some());
     assert_eq!(apply(&mut sm, withdraw.clone()).generation, Some(id));
     assert_eq!(
         sm.pending_mount_transfer(T, "library").unwrap(),
@@ -744,8 +829,12 @@ fn withdrawal_survives_snapshot_and_cannot_release_a_replacement() {
     let grant = sm.pending_mount_transfer(T, "library").unwrap().unwrap();
     settle(&mut sm, grant, Decision::Accepted);
     assert_eq!(apply(&mut sm, withdraw).status, Status::Occupied);
-    assert!(sm.mount_release_settled(P, id).unwrap());
-    assert!(!sm.mount_release_settled(P, replacement).unwrap());
+    assert!(sm
+        .mount_release_settled(P, id, Disposition::RestoreDirectory)
+        .unwrap());
+    assert!(!sm
+        .mount_release_settled(P, replacement, Disposition::RestoreDirectory)
+        .unwrap());
     assert_eq!(
         sm.select_withdrawal("root", path, None)
             .unwrap()

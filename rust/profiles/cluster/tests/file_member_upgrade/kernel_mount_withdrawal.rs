@@ -129,11 +129,9 @@ fn kernel_unlink_from_learner(split: bool) {
     assert!(unlink.hit);
     assert_eq!(unlink.entry_type, kernel::meta_store::DT_MOUNT);
     assert!(!retained);
-    assert_eq!(visible, Some(kernel::meta_store::DT_DIR));
-    assert_eq!(
-        parent.get_metadata(ALIAS).unwrap(),
-        root.get_metadata(ALIAS).unwrap()
-    );
+    assert_eq!(visible, None);
+    assert!(parent.get_metadata(ALIAS).unwrap().is_none());
+    assert!(root.get_metadata(ALIAS).unwrap().is_none());
     assert_eq!(count, Some(1));
     let kernel_lifetime = Arc::downgrade(&kernel);
     drop((kernel, parent, archive));

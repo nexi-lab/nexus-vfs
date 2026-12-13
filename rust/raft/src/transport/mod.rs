@@ -804,6 +804,7 @@ pub mod proto {
                 MemberReader::OriginalMountAdoption => Self::OriginalMountAdoption,
                 MemberReader::OriginalMountReconciliation => Self::OriginalMountReconciliation,
                 MemberReader::FoundingMountGrants => Self::FoundingMountGrants,
+                MemberReader::MountUnlink => Self::MountUnlink,
             }
         }
     }

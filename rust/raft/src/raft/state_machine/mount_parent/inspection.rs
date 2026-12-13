@@ -81,7 +81,7 @@ fn published_mounts(
             generation: slot.generation,
             target_id: id(slot.target.target),
             publication_id: slot.target.publication.map(id),
-            release_pending: slot.pending,
+            release_pending: slot.pending.is_some(),
         });
         let route =
             kernel::vfs_router::AppliedMount::from_row(row.target_zone_id, row.target_subtree);

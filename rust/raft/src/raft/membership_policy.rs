@@ -29,6 +29,7 @@ pub struct StorageReaders {
     pub mount_receipts: bool,
     pub mount_declarations: bool,
     pub mount_withdrawals: bool,
+    pub mount_unlink: bool,
     pub private_mounts: bool,
     pub original_mount_target: bool,
     pub original_mount_adoption: bool,
@@ -47,6 +48,7 @@ impl StorageReaders {
             MemberReader::MountReceipts => self.mount_receipts,
             MemberReader::MountDeclarations => self.mount_declarations,
             MemberReader::MountWithdrawals => self.mount_withdrawals,
+            MemberReader::MountUnlink => self.mount_unlink,
             MemberReader::PrivateMounts => self.private_mounts,
             MemberReader::OriginalMountTarget => self.original_mount_target,
             MemberReader::OriginalMountAdoption => self.original_mount_adoption,
@@ -65,6 +67,7 @@ impl StorageReaders {
             mount_receipts: super::MemberReader::MountReceipts.included(mask),
             mount_declarations: super::MemberReader::MountDeclarations.included(mask),
             mount_withdrawals: super::MemberReader::MountWithdrawals.included(mask),
+            mount_unlink: super::MemberReader::MountUnlink.included(mask),
             private_mounts: super::MemberReader::PrivateMounts.included(mask),
             original_mount_target: super::MemberReader::OriginalMountTarget.included(mask),
             original_mount_adoption: super::MemberReader::OriginalMountAdoption.included(mask),
@@ -208,7 +211,8 @@ impl MembershipPolicy {
         if (super::MemberReader::ParentMounts.included(prepared)
             || super::MemberReader::MountReceipts.included(prepared)
             || super::MemberReader::MountDeclarations.included(prepared)
-            || super::MemberReader::MountWithdrawals.included(prepared))
+            || super::MemberReader::MountWithdrawals.included(prepared)
+            || super::MemberReader::MountUnlink.included(prepared))
             && (config.is_witness
                 || self != Self::Managed
                 || !cfg!(all(feature = "grpc", has_protos)))
