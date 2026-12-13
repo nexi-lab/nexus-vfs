@@ -198,6 +198,21 @@ async fn unmounted_flat_zones_serve_acknowledged_writes_after_rollback() {
             history.insert(zone, (receipt, stage));
         }
     }
+    let (ok, out, err) = common::cli(&env, &["doctor", "--mounts"]);
+    assert!(ok, "{out} {err}");
+    let images: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    let image = |zone| images.iter().find(|row| row["zone"] == zone).unwrap();
+    assert_eq!(
+        image("prior-zone").get("volume"),
+        Some(&serde_json::Value::Null)
+    );
+    let new = &image("new-zone")["volume"];
+    let id = uuid::Uuid::parse_str(new["id"].as_str().unwrap()).unwrap();
+    assert_eq!(new["retired"], false);
+    assert!(history["new-zone"]
+        .0
+        .evidence
+        .contains(&format!("physical volume {id}")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
