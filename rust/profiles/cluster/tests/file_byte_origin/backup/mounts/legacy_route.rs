@@ -3,6 +3,7 @@ use super::{
     separate::{file_version, run, stage},
 };
 use crate::{backup::BUDGET, raft_member::Member};
+use kernel::kernel::vfs_proto::{BatchWriteItemRequest, BatchWriteRequest};
 use nexus_raft::transport::generate_zone_ca;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -153,6 +154,36 @@ async fn paired_original_mount_excludes_the_second_members_independent_volume() 
             assert_eq!(source.read_file(public_path, "").await.unwrap(), original);
         }
     }
+    let independent = "/local-library/new-file";
+    let batch = second
+        .rpc()
+        .batch_write(BatchWriteRequest {
+            auth_token: String::new(),
+            items: [public_path, independent]
+                .map(|path| BatchWriteItemRequest {
+                    path: path.into(),
+                    content: revision.to_vec(),
+                })
+                .into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let [shared, local] = batch.results.as_slice() else {
+        panic!("unexpected batch response: {batch:?}")
+    };
+    if shared.is_error {
+        let error = String::from_utf8_lossy(&shared.error_payload);
+        assert!(error.contains(mismatch), "{error}");
+    } else {
+        assert_eq!(source.read_file(public_path, "").await.unwrap(), revision);
+    }
+    assert!(
+        !local.is_error && local.size == revision.len() as i64,
+        "{local:?}"
+    );
+    assert_eq!(second.read_file(independent, "").await.unwrap(), revision);
+    assert_eq!(second.read_file(local_path, "").await.unwrap(), other);
     drop((source, second, peer, founder));
     let inventory = json_output(crate::backup::inspect(&a.data, "sharedzone", &["--mounts"]));
     let rows = inventory["published_mounts"].as_array().unwrap();

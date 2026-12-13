@@ -335,11 +335,19 @@ impl Kernel {
 
     /// Capture the namespace and disk used for both the permission check and I/O.
     fn read_route(&self, path: &str, ctx: &OperationContext) -> Result<RouteResult, KernelError> {
-        self.vfs_router
-            .try_route(path, &ctx.zone_id)
-            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
+        self.file_route(path, ctx)?
             .map(|route| self.capture_metastore_route(route))
             .ok_or_else(|| KernelError::FileNotFound(path.to_owned()))
+    }
+
+    fn file_route(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+    ) -> Result<Option<RouteResult>, KernelError> {
+        self.vfs_router
+            .try_route(path, &ctx.zone_id)
+            .map_err(|error| KernelError::from_metastore(&error, error.to_string()))
     }
 
     /// Phase B fan-out read — routing + metastore + backend, no auth/hooks.
@@ -881,7 +889,7 @@ impl Kernel {
         }
 
         // 2. Route (check write access)
-        let route = match self.vfs_router.route(path, &ctx.zone_id) {
+        let route = match self.file_route(path, ctx)? {
             Some(r) => r,
             None => return miss(),
         };
@@ -3242,13 +3250,12 @@ impl Kernel {
             }
         }
 
-        // 2. Route all paths (single lock acquisition on mount table via read lock)
+        // Keep a failed route with its request so other items can still commit.
         let global_store = self.boot_metastore();
-        let mut routes = Vec::with_capacity(n);
-        for req in reqs {
-            let route = self.vfs_router.route(&req.path, &ctx.zone_id);
-            routes.push(route);
-        }
+        let routes: Vec<_> = reqs
+            .iter()
+            .map(|req| self.file_route(&req.path, ctx))
+            .collect();
 
         // 3. Sorted VFS lock acquisition for all paths
         let mut lock_handles: Vec<u64> = vec![0; n];
@@ -3258,7 +3265,7 @@ impl Kernel {
             indices.sort_by(|a, b| reqs[*a].path.cmp(&reqs[*b].path));
 
             for idx in indices {
-                if routes[idx].is_some() && pre_errors[idx].is_none() {
+                if matches!(routes[idx], Ok(Some(_))) && pre_errors[idx].is_none() {
                     lock_handles[idx] = self.lock_manager.blocking_acquire(
                         &reqs[idx].path,
                         LockMode::Write,
@@ -3279,9 +3286,13 @@ impl Kernel {
             }
 
             let route = match route_opt {
-                Some(r) => r,
-                None => {
+                Ok(Some(r)) => r,
+                Ok(None) => {
                     results.push(Ok(write_miss()));
+                    continue;
+                }
+                Err(error) => {
+                    results.push(Err(error.clone()));
                     continue;
                 }
             };
