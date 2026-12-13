@@ -230,8 +230,28 @@ fn managed_mount_target_survives_leader_loss_and_cold_majority() {
         ),
         "{refused}"
     );
-    for (_, manager) in cold {
+    drop(node);
+    for (member, manager) in cold {
         manager.shutdown();
+        drop(manager);
+        let (ok, out, err) = common::cli(
+            &[],
+            &[
+                "doctor",
+                "--data-dir",
+                member.data.to_str().unwrap(),
+                "--zone",
+                ZONE,
+                "--mounts",
+            ],
+        );
+        assert!(ok, "{out} {err}");
+        let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            report["volume"]["id"],
+            uuid::Uuid::from_bytes(TARGET).to_string()
+        );
+        assert_eq!(report["volume"]["retired"], true);
     }
 }
 
