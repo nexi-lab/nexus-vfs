@@ -1235,11 +1235,13 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
                         if self.unrouted.insert(msg.to) {
                             tracing::warn!(
                                 zone = %self.zone_id,
+                                local_node_id = self.node_id,
                                 peer_node_id = msg.to,
                                 msg_type = ?msg.get_msg_type(),
-                                "member has no registered or observed address — its \
-                                 messages are dropped until it registers its address \
-                                 or reaches this node",
+                                registered_address = peers.registered.contains_key(&msg.to),
+                                observed_address = peers.observed.contains_key(&msg.to),
+                                membership_permits_route = peers.membership.as_ref().is_none_or(|view| view.read().permits_route(msg.to)),
+                                "no eligible route for outgoing Raft message",
                             );
                         }
                         unsent.push(SendReport {
