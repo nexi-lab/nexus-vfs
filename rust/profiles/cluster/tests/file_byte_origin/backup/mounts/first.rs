@@ -32,16 +32,23 @@ async fn exercise_original_enrollment(identified: bool) {
     let founder = Member::new(home.path(), 41, &ca, &key);
     let peer = Member::new(home.path(), 42, &ca, &key);
 
+    let first = if identified {
+        common::bin()
+    } else {
+        prior.as_str()
+    };
+    let daemon = founder.start(first, "discovery", BUDGET).await;
+    let mut operator = founder.operator(BUDGET).await;
+    let catalog = operator
+        .zone_create("catalog", "create-catalog", "")
+        .await
+        .unwrap();
+    assert_eq!(catalog.outcome, "CREATED");
+    drop((operator, daemon));
+
+    // The released writer exposes the catalog as an incoming legacy mount.
     let daemon = founder.start(&prior, "discovery", BUDGET).await;
     let mut operator = founder.operator(BUDGET).await;
-    assert_eq!(
-        operator
-            .zone_create("catalog", "create-catalog", "")
-            .await
-            .unwrap()
-            .outcome,
-        "CREATED"
-    );
     assert_eq!(
         operator
             .zone_mount("root", "/catalog", "catalog", "expose-catalog", "")
@@ -53,11 +60,6 @@ async fn exercise_original_enrollment(identified: bool) {
     drop((operator, daemon));
 
     let mut previous = None;
-    let first = if identified {
-        common::bin()
-    } else {
-        prior.as_str()
-    };
     let mut founding = None;
     for (binary, stage) in [
         (first, "original"),
@@ -253,13 +255,36 @@ async fn exercise_original_enrollment(identified: bool) {
     } else {
         kernel::kernel::vfs_proto::zone_mount_request::Target::TargetZoneId("library".into())
     };
+    let parent = if identified {
+        use kernel::kernel::vfs_proto::{zone_mount_request::Parent, PhysicalMountParent};
+        let mut group = elected_zone(&founder.data, founder.port(), "catalog").await;
+        let id = group
+            .get_mount_parent()
+            .await
+            .unwrap()
+            .expect("founding parent ID");
+        assert!(catalog.evidence.contains(&format!("physical volume {id}")));
+        assert_eq!(group.get_mount_target().await.unwrap(), None);
+        Parent::ParentNamespace(PhysicalMountParent {
+            zone_id: "catalog".into(),
+            parent_id: id.to_string(),
+        })
+    } else {
+        "catalog".into()
+    };
     let mount = operator
-        .zone_mount_target("catalog", "/archive", selection.clone(), "first-mount", "")
+        .zone_mount_target(
+            parent.clone(),
+            "/archive",
+            selection.clone(),
+            "first-mount",
+            "",
+        )
         .await
         .unwrap();
     assert_eq!(mount.outcome, "MOUNTED");
     let mut replay = operator
-        .zone_mount_target("catalog", "/archive", selection, "first-mount", "")
+        .zone_mount_target(parent, "/archive", selection, "first-mount", "")
         .await
         .unwrap();
     assert!(replay.replayed);
@@ -302,4 +327,13 @@ async fn exercise_original_enrollment(identified: bool) {
     let mut remote = peer.files(BUDGET).await;
     assert_eq!(remote.read_file(path, "").await.unwrap(), body);
     drop(daemon);
+    if identified {
+        let _reopened = founder.start(common::bin(), "discovery", BUDGET).await;
+        let mut group = elected_zone(&founder.data, founder.port(), "catalog").await;
+        let id = group.get_mount_parent().await.unwrap().unwrap();
+        assert!(catalog.evidence.contains(&format!("physical volume {id}")));
+        assert_eq!(group.get_mount_target().await.unwrap(), None);
+        let mut local = founder.files(BUDGET).await;
+        assert_eq!(local.read_file(path, "").await.unwrap(), body);
+    }
 }
