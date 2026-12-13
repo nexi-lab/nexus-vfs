@@ -773,7 +773,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
 
 #[test]
 fn running_native_mount_switches_only_after_its_manifest_commits() {
-    use nexus_raft::raft::file_publication_trials::ImportPage;
+    use import_origin::{import_manifest, single_page};
     use nexus_raft::raft::StateMachine;
 
     let raft = tempfile::tempdir().unwrap();
@@ -814,17 +814,8 @@ fn running_native_mount_switches_only_after_its_manifest_commits() {
         .unwrap()
         .unwrap()
         .unwrap();
-    let source_root = ImportPage::commitment(0, &[0; 32], original);
-    let source = ImportPage {
-        key: key.into(),
-        attributes: raw.clone(),
-        created_at_ms: None,
-        modified_at_ms: None,
-        source_root,
-        next_page_hash: [0; 32],
-        offset: 0,
-        bytes: original.to_vec(),
-    };
+    let source = single_page(key, raw, original.to_vec());
+    let manifest = import_manifest(std::slice::from_ref(&source));
     let propose = |op| {
         runtime
             .block_on(node.propose(Command::FileVersion(op)))
@@ -838,10 +829,8 @@ fn running_native_mount_switches_only_after_its_manifest_commits() {
         host.read(public, &ctx, 0, 0).unwrap().data.as_deref(),
         Some(original.as_slice())
     );
-    let mut manifest = ImportManifest::default();
-    manifest.add(key.as_bytes(), &raw, &source_root);
     assert!(matches!(
-        propose(Operation::activate_publication(manifest.digest())),
+        propose(Operation::activate_publication(manifest)),
         CommandResult::Success
     ));
     std::fs::write(&physical, retired).unwrap();
