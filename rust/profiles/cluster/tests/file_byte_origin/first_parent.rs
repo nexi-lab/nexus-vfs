@@ -8,6 +8,18 @@ use nexus_raft::transport::proto::{
 const ZONE: &str = "sharedzone";
 const BUDGET: Duration = Duration::from_secs(60);
 
+async fn parent_commit(member: &Member) -> u64 {
+    member
+        .operator(BUDGET)
+        .await
+        .zone_status(ZONE, "")
+        .await
+        .unwrap()
+        .cluster
+        .unwrap()
+        .commit_index
+}
+
 pub(super) async fn request_parent(
     from: &Member,
     to: &Member,
@@ -67,7 +79,8 @@ async fn a_parent_learner_can_request_the_first_mount() {
         .learners
         .iter()
         .any(|member| member.id == learner.id));
-    assert!(parent.get_mount_parent().await.unwrap().is_none());
+    let founding = parent.get_mount_parent().await.unwrap().unwrap();
+    let before = parent_commit(&leader).await;
 
     let outsider = Member::new(tmp.path(), 43, &ca, &key);
     assert_eq!(
@@ -77,7 +90,8 @@ async fn a_parent_learner_can_request_the_first_mount() {
             .code(),
         tonic::Code::PermissionDenied
     );
-    assert!(parent.get_mount_parent().await.unwrap().is_none());
+    assert_eq!(parent.get_mount_parent().await.unwrap(), Some(founding));
+    assert_eq!(parent_commit(&leader).await, before);
 
     let grant = api
         .zone_mount_target(
@@ -92,6 +106,7 @@ async fn a_parent_learner_can_request_the_first_mount() {
     assert_eq!(grant.outcome, "MOUNTED");
     assert_eq!(grant.mount.as_ref().unwrap().i_links_count, 1);
     let published = parent.get_mount_parent().await.unwrap().unwrap();
+    assert_eq!(published, founding);
     assert_eq!(
         request_parent(&learner, &leader, "sharedzone")
             .await
@@ -163,10 +178,13 @@ async fn first_parent_after_election_qualifies_the_configured_members() {
     } else {
         (right, left)
     };
+    let mut group = crate::elected_zone(&leader.data, leader.port(), ZONE).await;
+    let founding = group.get_mount_parent().await.unwrap().unwrap();
+    let before = parent_commit(leader).await;
     let err = request_parent(follower, leader, ZONE).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
-    let mut group = crate::elected_zone(&leader.data, leader.port(), ZONE).await;
-    assert!(group.get_mount_parent().await.unwrap().is_none());
+    assert_eq!(group.get_mount_parent().await.unwrap(), Some(founding));
+    assert_eq!(parent_commit(leader).await, before);
 
     let _returned = retired.discover(bin, leader, BUDGET).await;
     let ready = election(all.to_vec()).await;
@@ -184,6 +202,7 @@ async fn first_parent_after_election_qualifies_the_configured_members() {
     );
     assert!(first.is_ok() || second.is_ok(), "{first:?}, {second:?}");
     let published = group.get_mount_parent().await.unwrap().unwrap();
+    assert_eq!(published, founding);
     for (caller, outcome) in [(one, first), (two, second)] {
         let id = match outcome {
             Ok(id) => id,
