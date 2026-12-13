@@ -1563,19 +1563,19 @@ impl ZoneManager {
         };
         let handle = self.rt().handle().clone();
 
-        let (existing, parent) = bridge_block_on(
+        let (exists, parent) = bridge_block_on(
             &handle,
-            node.with_state_machine(|sm| -> Result<_> {
-                let row = sm.get_metadata(key)?;
-                let owner = if key == contracts::VFS_ROOT && row.is_none() {
+            node.confirmed_read(|sm| -> Result<_> {
+                let exists = sm.namespace_view()?.directory_exists(key)?;
+                let owner = if key == contracts::VFS_ROOT && !exists {
                     sm.mount_parent_identity()?
                 } else {
                     None
                 };
-                Ok((row, owner))
+                Ok((exists, owner))
             }),
         )?;
-        if existing.is_some() {
+        if exists {
             return Ok(true);
         }
         if let Some(parent) = parent {
@@ -2750,6 +2750,50 @@ mod tests {
         assert_eq!(
             manager.get_links_count_linearizable("books").unwrap(),
             Some(references)
+        );
+        manager.shutdown();
+    }
+
+    #[test]
+    fn a_regular_file_cannot_become_a_declared_subtree() {
+        use crate::raft::mount_references::Operation;
+        let (manager, _directory) = make_zm(1);
+        let root = manager.create_zone("root").unwrap();
+        let books = manager.create_zone("books").unwrap();
+        for group in [&root, &books] {
+            assert!(group.wait_for_leader(std::time::Duration::from_secs(5)));
+        }
+        let rt = manager.runtime_handle();
+        rt.block_on(
+            books
+                .consensus_node()
+                .commit_mount_reference(Operation::Found { target: [19; 16] }),
+        )
+        .unwrap();
+        let declare = |subtree| {
+            let mounts =
+                BTreeMap::from([("/shelf".into(), MountDecl::subtree_of("books", subtree))]);
+            manager
+                .bootstrap_static(&["books".into()], &mounts)
+                .unwrap();
+            manager.apply_topology("root").unwrap()
+        };
+        assert!(declare("/first"));
+        let original = root.get_metadata("/shelf").unwrap().unwrap();
+        let links = manager.get_links_count_linearizable("books").unwrap();
+        let file = encode_file_metadata("/ledger", DT_REG, "books", "");
+        books
+            .set_metadata("/ledger", file.clone(), crate::Consistency::Sc)
+            .unwrap();
+        assert!(
+            !declare("/ledger"),
+            "a regular file cannot serve directory operations"
+        );
+        assert_eq!(books.get_metadata("/ledger").unwrap(), Some(file));
+        assert_eq!(root.get_metadata("/shelf").unwrap(), Some(original));
+        assert_eq!(
+            manager.get_links_count_linearizable("books").unwrap(),
+            links
         );
         manager.shutdown();
     }

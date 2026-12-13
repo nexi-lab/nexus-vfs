@@ -1,7 +1,7 @@
 //! A single applied image of namespace rows and their physical mount selections.
 use super::{FullStateMachine, TREE_METADATA};
 use crate::raft::{RaftError, Result};
-use crate::zone_manager::{decode_file_metadata, DT_MOUNT};
+use crate::zone_manager::{decode_file_metadata, DT_DIR, DT_MOUNT};
 use redb::{ReadOnlyTable, ReadTransaction, ReadableDatabase, TableDefinition};
 
 fn failed(error: impl std::fmt::Display) -> RaftError {
@@ -30,6 +30,19 @@ impl NamespaceView {
 
     pub(super) fn transaction(&self) -> &ReadTransaction {
         &self.txn
+    }
+
+    pub(crate) fn directory_exists(&self, path: &str) -> Result<bool> {
+        let Some(bytes) = self.metadata.get(path.as_bytes()).map_err(failed)? else {
+            return Ok(false);
+        };
+        let row = decode_file_metadata(bytes.value()).map_err(failed)?;
+        if !matches!(row.entry_type, DT_DIR | DT_MOUNT) {
+            return Err(RaftError::InvalidState(format!(
+                "namespace path '{path}' is not a directory"
+            )));
+        }
+        Ok(true)
     }
 
     pub(super) fn applied_index(&self) -> Result<u64> {
