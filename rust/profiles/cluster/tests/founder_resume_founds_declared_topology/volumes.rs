@@ -418,7 +418,9 @@ async fn a_cross_zone_disk_reopens_at_its_declared_subtree_after_daemon_restart(
             assert!(!stat.is_error && !stat.found, "{stat:?}");
         }
         drop((fs, daemon));
-        observations.push(stopped_library_references(&data));
+        observations.push(tokio::task::block_in_place(|| {
+            stopped_library_references(&data)
+        }));
     }
     use nexus_raft::prelude::{FullStateMachine, RedbStore};
     use nexus_raft::transport::proto::nexus::core::FileMetadata;
@@ -450,6 +452,38 @@ async fn a_cross_zone_disk_reopens_at_its_declared_subtree_after_daemon_restart(
 fn stopped_library_references(data: &std::path::Path) -> (std::collections::BTreeSet<String>, i64) {
     use nexus_raft::raft::mount_parent::inspect_published_mounts;
     use nexus_raft::raft::{mount_parent::VerifiedMountReplica, ZonePersistence};
+    // A killed process can have committed entries it never applied. Replay
+    // a copy through the original voter before inspecting its stopped stores.
+    let scratch = tempfile::tempdir().unwrap();
+    let recovered = scratch.path().join("node");
+    common::copy_stopped_data(data, &recovered);
+    let data = recovered.as_path();
+    let node_id = nexus_raft::node_storage::read_node_id(data)
+        .unwrap()
+        .unwrap();
+    {
+        let manager = nexus_raft::ZoneManager::with_node_id_opts(
+            "disk-inspection",
+            node_id,
+            data.to_str().unwrap(),
+            vec![],
+            "127.0.0.1:0",
+            None,
+            None,
+            None,
+            nexus_raft::ZoneLoadPolicy::Only(vec!["root".into(), "library".into()]),
+        )
+        .unwrap();
+        for zone in ["root", "library"] {
+            let group = manager.get_zone(zone).unwrap();
+            assert!(group.wait_for_leader(BUDGET));
+            manager
+                .runtime_handle()
+                .block_on(group.consensus_node().read_linearizable(|_| ()))
+                .unwrap();
+        }
+        manager.shutdown();
+    }
     let library = ZonePersistence::open(data, "library").unwrap();
     let sha256 = |path| {
         let bytes = std::fs::read(path).unwrap();
