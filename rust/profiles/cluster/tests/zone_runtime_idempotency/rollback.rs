@@ -403,14 +403,27 @@ async fn create_receipts_identify_each_flat_namesake_at_either_member() {
     );
     drop((remote, peer, founder));
 
-    let original = stopped_library_id(&a.data);
-    let namesake = stopped_library_id(&b.data);
+    // A hard stop can leave an unrelated committed tail awaiting apply. The
+    // founding row is immutable and belongs to the already applied prefix.
+    let [original, namesake] = [(&a, first), (&b, second)].map(|(member, receipt)| {
+        use nexus_raft::prelude::{FullStateMachine, RedbStore, StateMachine};
+        use nexus_raft::raft::{RaftStorage, ZonePersistence};
+        let disk = ZonePersistence::open(&member.data, "library").unwrap();
+        let log = RaftStorage::inspect(&disk.raft_path()).unwrap();
+        let db = RedbStore::open(disk.sm_path()).unwrap();
+        let state = FullStateMachine::new(&db).unwrap();
+        let applied = state.last_applied_index();
+        let confirmed = receipt.cluster.as_ref().unwrap().applied_index;
+        assert!(confirmed >= 2 && (confirmed..=log.state.hard_state.commit).contains(&applied));
+        let row = state
+            .get_control_state("zone-volume", "id")
+            .unwrap()
+            .unwrap();
+        let id = uuid::Uuid::from_slice(&row).unwrap();
+        assert!(receipt.evidence.contains(&format!("physical volume {id}")));
+        id
+    });
     assert_ne!(original, namesake);
-    for (receipt, expected) in [(first, original), (second, namesake)] {
-        assert!(receipt
-            .evidence
-            .contains(&format!("physical volume {expected}")));
-    }
 }
 
 fn stopped_library_id(data: &std::path::Path) -> uuid::Uuid {
