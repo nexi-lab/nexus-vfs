@@ -30,10 +30,11 @@ pub enum MemberReader {
     OriginalMountTarget = 512,
     OriginalMountAdoption = 1024,
     OriginalMountReconciliation = 2048,
+    FoundingMountGrants = 4096,
 }
 
 impl MemberReader {
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Files,
         Self::MountReferences,
         Self::ParentMounts,
@@ -44,6 +45,7 @@ impl MemberReader {
         Self::OriginalMountTarget,
         Self::OriginalMountAdoption,
         Self::OriginalMountReconciliation,
+        Self::FoundingMountGrants,
     ];
 
     pub(crate) fn in_mask(mask: u16) -> impl Iterator<Item = Self> {
@@ -61,12 +63,8 @@ impl Command {
     #[cfg(feature = "consensus")]
     pub(crate) fn selects_member_reader(&self) -> bool {
         match self {
-            Self::RequireMemberReader(_)
-            | Self::EnableFileFormat
-            | Self::MountReference(
-                super::mount_references::Operation::Found { .. }
-                | super::mount_references::Operation::EnrollOriginal { .. },
-            ) => true,
+            Self::RequireMemberReader(_) | Self::EnableFileFormat => true,
+            Self::MountReference(op) => op.initializes_ledger(),
             Self::ParentMount(op) => op.activates_reader(),
             _ => false,
         }

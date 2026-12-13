@@ -174,6 +174,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             || MemberReader::PrivateMounts.included(readers)
             || MemberReader::OriginalMountTarget.included(readers)
             || MemberReader::OriginalMountAdoption.included(readers)
+            || MemberReader::FoundingMountGrants.included(readers)
             || MemberReader::OriginalMountReconciliation.included(readers)
     }
 
@@ -270,8 +271,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             self.storage_activation_view()?.confirm(observed)?;
         }
         if let Command::RequireMemberReader(reader) = submission.command {
-            if !matches!(reader, MemberReader::OriginalMountTarget)
-                && self.config.membership_policy == MembershipPolicy::Managed
+            if !matches!(
+                reader,
+                MemberReader::OriginalMountTarget | MemberReader::FoundingMountGrants
+            ) && self.config.membership_policy == MembershipPolicy::Managed
                 && submission.configuration.is_some()
                 && reader.included(self.member_reader_mask.load(Ordering::Acquire))
             {
@@ -376,32 +379,23 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 ));
             }
         }
-        if matches!(
-            submission.command,
-            Command::MountReference(
-                crate::raft::mount_references::Operation::EnrollOriginal { .. }
-            )
-        ) {
-            self.config.membership_policy.require_managed()?;
-            if submission.configuration.is_none()
-                || !MemberReader::OriginalMountTarget
-                    .included(self.member_reader_mask.load(Ordering::Acquire))
-            {
-                return Err(RaftError::UnsupportedOperation(
-                    "original target requires qualified membership",
-                ));
+        if let Command::MountReference(op) = &submission.command {
+            if let Some(reader) = op.enrollment_reader() {
+                self.config.membership_policy.require_managed()?;
+                if submission.configuration.is_none()
+                    || !reader.included(self.member_reader_mask.load(Ordering::Acquire))
+                {
+                    return Err(RaftError::UnsupportedOperation(
+                        "mount enrollment requires qualified membership",
+                    ));
+                }
             }
         }
         if self.config.membership_policy == MembershipPolicy::Managed
             && submission.protocol == StorageProtocol::MountReferences
         {
-            let founding = matches!(
-                submission.command,
-                Command::MountReference(
-                    crate::raft::mount_references::Operation::Found { .. }
-                        | crate::raft::mount_references::Operation::EnrollOriginal { .. }
-                )
-            ) && submission.configuration.is_some();
+            let founding = matches!(&submission.command, Command::MountReference(op) if op.initializes_ledger())
+                && submission.configuration.is_some();
             if !self.mount_reader_prepared() || !(self.mount_target_active || founding) {
                 return Err(RaftError::UnsupportedOperation(
                     "mount target requires qualified founding",

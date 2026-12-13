@@ -12,7 +12,10 @@ use uuid::Uuid;
 #[derive(Clone, Copy)]
 pub enum MountAuthority {
     Parent,
+    /// The physical volume that can be selected by a new mount.
     Target,
+    /// A target with a committed grant ledger.
+    GrantLedger,
 }
 
 pub(super) async fn control_members(
@@ -54,14 +57,24 @@ impl MountAuthority {
         let expected_id = expected.map(|id| id.as_bytes().to_vec());
         match self {
             Self::Parent => Query::GetMountParent(GetMountParent { expected_id }),
-            Self::Target => Query::GetMountTarget(GetMountTarget { expected_id }),
+            Self::Target | Self::GrantLedger => Query::GetMountTarget(GetMountTarget {
+                expected_id,
+                include_founding: matches!(self, Self::Target),
+            }),
         }
     }
 
     pub(super) fn requested(query: Option<&Query>) -> Option<(Self, &[u8])> {
         match query? {
             Query::GetMountParent(q) => Some((Self::Parent, q.expected_id.as_deref()?)),
-            Query::GetMountTarget(q) => Some((Self::Target, q.expected_id.as_deref()?)),
+            Query::GetMountTarget(q) => Some((
+                if q.include_founding {
+                    Self::Target
+                } else {
+                    Self::GrantLedger
+                },
+                q.expected_id.as_deref()?,
+            )),
             _ => None,
         }
     }
@@ -70,7 +83,9 @@ impl MountAuthority {
         let bytes = Some(id.as_bytes().to_vec());
         match self {
             Self::Parent => Value::MountParent(MountParentResult { parent_id: bytes }),
-            Self::Target => Value::MountTarget(MountTargetResult { target_id: bytes }),
+            Self::Target | Self::GrantLedger => {
+                Value::MountTarget(MountTargetResult { target_id: bytes })
+            }
         }
     }
 
@@ -163,7 +178,7 @@ impl RaftApiClient {
             (MountAuthority::Parent, Value::MountParent(reply)) => {
                 super::client::mount_uuid(reply.parent_id, "mount parent")
             }
-            (MountAuthority::Target, Value::MountTarget(reply)) => {
+            (MountAuthority::Target | MountAuthority::GrantLedger, Value::MountTarget(reply)) => {
                 super::client::mount_uuid(reply.target_id, "mount target")
             }
             _ => Err(TransportError::Rpc(

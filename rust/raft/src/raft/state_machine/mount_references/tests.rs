@@ -842,3 +842,83 @@ fn a_compatible_volume_cannot_acquire_a_clean_ledger_via_apply_or_snapshot() {
         Decision::OriginalReferencesUnresolved
     );
 }
+
+#[test]
+fn founding_grants_survive_a_snapshot_and_original_enrollment_without_authorizing_retirement() {
+    let db = RedbStore::open_temporary().unwrap();
+    let mut state = FullStateMachine::new(&db).unwrap();
+    let enable = Operation::EnableFoundingGrants { target: TARGET };
+    let grant = transfer(PARENT, 1, GRANT);
+    assert_eq!(apply(&mut state, enable), Decision::Uninitialized);
+    state
+        .apply(2, &super::super::volume_identity::found(TARGET))
+        .unwrap();
+    assert_eq!(
+        apply(
+            &mut state,
+            Operation::EnableFoundingGrants { target: OTHER }
+        ),
+        Decision::WrongTarget
+    );
+    assert_eq!(apply(&mut state, grant), Decision::Uninitialized);
+    assert_eq!(apply(&mut state, enable), Decision::Accepted);
+    assert_eq!(apply(&mut state, grant), Decision::Accepted);
+    assert_eq!(state.founding_volume().unwrap(), Some(TARGET));
+    assert!(state.mount_reference_target().unwrap().is_none());
+    let cut = state.snapshot().unwrap();
+    let db = RedbStore::open_temporary().unwrap();
+    let mut restored = FullStateMachine::new(&db).unwrap();
+    let readers = crate::raft::StorageReaders {
+        mount_references: true,
+        ..Default::default()
+    };
+    assert!(restored
+        .restore_snapshot_for_reader(&cut, MembershipPolicy::Managed, readers)
+        .is_err());
+    restored
+        .restore_snapshot_for_reader(
+            &cut,
+            MembershipPolicy::Managed,
+            crate::raft::StorageReaders {
+                founding_mount_grants: true,
+                ..readers
+            },
+        )
+        .unwrap();
+    for live in [&mut state, &mut restored] {
+        assert_eq!(live.grant_target().unwrap(), Some(TARGET));
+        assert_eq!(
+            live.retained_mount_receipt(grant)
+                .unwrap()
+                .unwrap()
+                .decision,
+            Decision::Accepted
+        );
+        assert_eq!(
+            apply(live, transfer(PARENT, 2, Effect::Release)),
+            Decision::Accepted
+        );
+        assert_eq!(apply(live, close()), Decision::OriginalReferencesUnresolved);
+        let grant = transfer(OTHER, 1, GRANT);
+        assert_eq!(apply(live, grant), Decision::Accepted);
+        assert_eq!(
+            apply(
+                live,
+                Operation::EnrollOriginal {
+                    target: TARGET,
+                    backup: [6; 32]
+                }
+            ),
+            Decision::Accepted
+        );
+        assert_eq!(live.mount_reference_target().unwrap(), Some(TARGET));
+        assert_eq!(live.founding_volume().unwrap(), None);
+        for op in [enable, grant] {
+            assert_eq!(
+                live.retained_mount_receipt(op).unwrap().unwrap().decision,
+                Decision::Accepted
+            );
+        }
+        assert_eq!(apply(live, close()), Decision::OriginalReferencesUnresolved);
+    }
+}

@@ -166,6 +166,18 @@ async fn a_qualified_mount_rejects_an_independent_namesake_and_replays_after_res
         .write_file(path, b"selected library", "")
         .await
         .unwrap();
+    // Both members have the same parent receipt and an independent target of this name.
+    // The second member must either reach the selected volume or refuse the hop.
+    let mut other_files = other.files(BUDGET).await;
+    match other_files.read_file(path, "").await {
+        Ok(body) => assert_eq!(body, b"selected library"),
+        Err(error) => assert!(
+            error
+                .to_string()
+                .contains("cannot confirm the published mount"),
+            "{error}"
+        ),
+    }
     drop((files, api, daemon));
     let _restarted = first.start(bin, "sharedzone", BUDGET).await;
     crate::elected_zone(&first.data, first.port(), "library").await;

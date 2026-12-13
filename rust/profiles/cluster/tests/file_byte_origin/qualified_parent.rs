@@ -108,7 +108,7 @@ async fn mount_and_release_bind_the_original_parent_on_three_ingresses() {
 
     let target_id = crate::elected_zone(&a.data, a.port(), "library")
         .await
-        .get_mount_target()
+        .mount_identity(nexus_raft::transport::MountAuthority::Target, None)
         .await
         .unwrap()
         .unwrap()

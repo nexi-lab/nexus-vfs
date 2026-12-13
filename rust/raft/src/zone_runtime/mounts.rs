@@ -209,7 +209,7 @@ impl ZoneRuntimeBackend {
             }
         }
         match identity {
-            Some(crate::raft::VolumeIdentity::MountTarget(id)) => Ok(id),
+            Some(physical) => Ok(physical.id()),
             _ => Err(ZoneRuntimeError::RecoveryRequired(format!(
                 "zone '{target}' requires mount reference enrollment"
             ))),

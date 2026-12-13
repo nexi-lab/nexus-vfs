@@ -354,6 +354,28 @@ async fn an_alias_published_during_rollback_remains_readable_after_upgrade() {
                 files.read_file("/published/revision", "").await.unwrap(),
                 [7]
             );
+            // Publish a new grant from an independent parent after old code mounted this volume.
+            operator
+                .zone_create("catalog", "create-catalog", "")
+                .await
+                .unwrap();
+            let next = operator
+                .zone_mount("catalog", "/books", "library", "new-grant", "")
+                .await
+                .unwrap();
+            assert_eq!(next.outcome, "MOUNTED");
+            assert_eq!(
+                next.mount.unwrap().i_links_count,
+                original
+                    .as_ref()
+                    .unwrap()
+                    .mount
+                    .as_ref()
+                    .unwrap()
+                    .i_links_count
+                    + 1
+            );
+            assert_eq!(files.read_file(path, "").await.unwrap(), contents);
             drop((files, operator, daemon));
         }
         assert_eq!(Some(stopped_library_id(data)), founding);

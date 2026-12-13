@@ -183,7 +183,7 @@ impl ZoneConsensus<FullStateMachine> {
         };
         self.confirmed_read(|sm| {
             if let Some(slot) = selected {
-                if sm.mount_target_for_declaration()? != Some((slot.target.target, true))
+                if sm.grant_target_state()? != Some((slot.target.target, true))
                     || !sm.has_mount_grant(slot.parent, slot.generation, replica)?
                 {
                     return Ok(None);

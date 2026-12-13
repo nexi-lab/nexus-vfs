@@ -86,7 +86,7 @@ pub(super) async fn require_target(
     id: Id,
 ) -> Result<(), Status> {
     if node
-        .confirmed_read(|sm| sm.mount_reference_target())
+        .confirmed_read(|sm| sm.physical_volume_id())
         .await
         .map_err(unavailable)?
         != Some(id)

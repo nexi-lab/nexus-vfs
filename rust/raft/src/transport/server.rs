@@ -691,6 +691,7 @@ fn requested_storage_reader(
                         | crate::raft::MemberReader::PrivateMounts
                         | crate::raft::MemberReader::OriginalMountTarget
                         | crate::raft::MemberReader::OriginalMountAdoption
+                        | crate::raft::MemberReader::FoundingMountGrants
                         | crate::raft::MemberReader::OriginalMountReconciliation
                 ))
                 && StorageReader::from(reader) as i32 == requested
@@ -1757,8 +1758,13 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     )
                 },
             ),
-            Some(ProtoQueryVariant::GetMountTarget(_)) => {
-                zone_identity_result(sm.mount_reference_target(), |target_id| {
+            Some(ProtoQueryVariant::GetMountTarget(query)) => {
+                let target = if query.include_founding {
+                    sm.physical_volume_id()
+                } else {
+                    sm.grant_target()
+                };
+                zone_identity_result(target, |target_id| {
                     ProtoQueryResultVariant::MountTarget(
                         super::proto::nexus::raft::MountTargetResult { target_id },
                     )

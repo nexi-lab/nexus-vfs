@@ -93,7 +93,7 @@ impl ZoneRaftRegistry {
             .map_err(|e| RaftError::Transport(e.to_string()))?
         {
             let observed = local
-                .with_state_machine(|sm| sm.mount_reference_target())
+                .with_state_machine(|sm| sm.physical_volume_id())
                 .await?;
             if observed == Some(target) {
                 return local

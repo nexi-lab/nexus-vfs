@@ -22,7 +22,7 @@ impl ZoneRuntimeBackend {
             })?;
         let (links, target) = block_on_via(
             &self.zm.runtime_handle(),
-            node.confirmed_read(|sm| Ok((read_links_count(sm)?, sm.mount_reference_target()?))),
+            node.confirmed_read(|sm| Ok((read_links_count(sm)?, sm.grant_target()?))),
         )
         .map_err(|error| match error {
             RaftError::ReadBarrierTimeout

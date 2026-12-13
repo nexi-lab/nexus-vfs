@@ -169,7 +169,7 @@ impl VerifiedMountReplica {
                     .map(|(target, _)| target)
                     .or(founding)
                     .map(Uuid::from_bytes),
-                reference_count: mount_references::link_count_in(view.transaction(), rows)?,
+                reference_count: mount_references::original_link_count_in(view.transaction())?,
             })
         })
     }

@@ -3187,13 +3187,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 EntryType::EntryNormal => {
                     let (_, command) = Command::from_log_data(&entry.data)?;
                     let result = sm.apply(entry.index, &command)?;
-                    if matches!(
-                        command,
-                        Command::MountReference(
-                            super::mount_references::Operation::Found { .. }
-                                | super::mount_references::Operation::EnrollOriginal { .. }
-                        )
-                    ) {
+                    if matches!(&command, Command::MountReference(op) if op.initializes_ledger()) {
                         self.mount_target_active = sm.mount_target_initialized()?;
                     }
                     if command.selects_member_reader() {

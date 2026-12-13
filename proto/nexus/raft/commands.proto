@@ -119,6 +119,8 @@ message FilePublicationResult {
 message GetMountTarget {
   // Allow a control Node to locate this exact identity when the zone is not hosted here.
   optional bytes expected_id = 1;
+  // Include a founding volume before it has accepted its first grant.
+  bool include_founding = 2;
 }
 
 // Namespace identity selected by a quorum of the addressed parent.

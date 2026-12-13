@@ -9,7 +9,7 @@ use uuid::Uuid;
 #[cfg(all(feature = "grpc", has_protos))]
 mod view;
 #[cfg(all(feature = "grpc", has_protos))]
-pub(super) use view::link_count_in;
+pub(super) use view::original_link_count_in;
 
 pub(super) const NAMESPACE: &str = "zone-mount-references-v1";
 /// Raft counter key for a zone's POSIX i_links_count.
@@ -69,6 +69,9 @@ pub enum Operation {
     EnrollOriginal {
         target: Id,
         backup: [u8; 32],
+    },
+    EnableFoundingGrants {
+        target: Id,
     },
 }
 
@@ -137,6 +140,22 @@ impl Origin {
 }
 
 impl Operation {
+    #[cfg(feature = "consensus")]
+    pub(crate) fn enrollment_reader(&self) -> Option<crate::raft::MemberReader> {
+        match self {
+            Self::EnableFoundingGrants { .. } => {
+                Some(crate::raft::MemberReader::FoundingMountGrants)
+            }
+            Self::EnrollOriginal { .. } => Some(crate::raft::MemberReader::OriginalMountTarget),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "consensus")]
+    pub(crate) fn initializes_ledger(&self) -> bool {
+        matches!(self, Self::Found { .. }) || self.enrollment_reader().is_some()
+    }
+
     pub(crate) fn adopts_original(&self) -> bool {
         matches!(self, Self::Transfer { change, .. } | Self::PrivateTransfer { change, .. } if change.effect == Effect::Adopt)
     }
@@ -228,9 +247,28 @@ impl FullStateMachine {
         Ok(self.mount_lifecycle()?.map(|life| life.target))
     }
 
-    #[cfg(all(feature = "grpc", has_protos))]
-    pub(crate) fn mount_target_for_declaration(&self) -> Result<Option<(Id, bool)>> {
-        Ok(self.mount_lifecycle()?.map(Lifecycle::target_state))
+    fn grant_volume_in(
+        rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    ) -> Result<Option<Id>> {
+        if Self::member_reader_selected_in(rows, crate::raft::MemberReader::FoundingMountGrants)? {
+            return super::volume_identity::founding_id_in(rows);
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn grant_target(&self) -> Result<Option<Id>> {
+        Ok(self.grant_target_state()?.map(|(id, _)| id))
+    }
+
+    pub(crate) fn grant_target_state(&self) -> Result<Option<(Id, bool)>> {
+        let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
+        let rows = txn
+            .open_table(TableDefinition::new(self.control_state.name()))
+            .map_err(failed)?;
+        if let Some(life) = read::<Lifecycle>(&rows, &key("lifecycle"))? {
+            return Ok(Some((life.target, life.closed_by.is_none())));
+        }
+        Ok(Self::grant_volume_in(&rows)?.map(|id| (id, true)))
     }
 
     /// A retained decision must belong to both the physical target and the exact request.
@@ -248,12 +286,28 @@ impl FullStateMachine {
         rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
         operation: Operation,
     ) -> Result<Option<Receipt>> {
-        let Some(life): Option<Lifecycle> = read(rows, &key("lifecycle"))? else {
+        let life: Option<Lifecycle> = read(rows, &key("lifecycle"))?;
+        let founding = if life.is_none() {
+            Self::grant_volume_in(rows)?
+        } else {
+            None
+        };
+        let Some(physical) = life.as_ref().map(|life| life.target).or(founding) else {
             return Ok(None);
         };
         let decision = match operation {
+            Operation::EnableFoundingGrants { target }
+                if target == physical
+                    && Self::member_reader_selected_in(
+                        rows,
+                        crate::raft::MemberReader::FoundingMountGrants,
+                    )? =>
+            {
+                Decision::Accepted
+            }
             Operation::Found { target }
-                if target == life.target
+                if life.is_some()
+                    && target == physical
                     && rows
                         .get(key(ORIGINAL_BACKUP).as_slice())
                         .map_err(failed)?
@@ -262,7 +316,7 @@ impl FullStateMachine {
                 Decision::Accepted
             }
             Operation::EnrollOriginal { target, backup }
-                if target == life.target
+                if target == physical
                     && read::<[u8; 32]>(rows, &key(ORIGINAL_BACKUP))? == Some(backup) =>
             {
                 Decision::Accepted
@@ -270,10 +324,12 @@ impl FullStateMachine {
             Operation::Retire {
                 target,
                 operation: id,
-            } if target == life.target && life.closed_by == Some(id) => Decision::Accepted,
+            } if target == physical && life.is_some_and(|life| life.closed_by == Some(id)) => {
+                Decision::Accepted
+            }
             Operation::Transfer { target, change }
             | Operation::PrivateTransfer { target, change, .. }
-                if target == life.target =>
+                if target == physical =>
             {
                 let cursor: Option<Cursor> =
                     read(rows, &operation.origin(change.parent).cursor_key())?;
@@ -292,12 +348,19 @@ impl FullStateMachine {
 
     pub(super) fn validate_mount_storage(&self, required: bool, members: u16) -> Result<()> {
         let life = self.mount_lifecycle()?;
-        if self.founding_volume()?.is_some() && life.is_some() {
+        let founding = self.founding_volume()?;
+        if founding.is_some() && life.is_some() {
             return Err(failed("two volume identities in one state machine"));
         }
         let backup = self.control_state.get(&key(ORIGINAL_BACKUP))?;
         validate_original(backup.as_deref(), life.as_ref(), members)?;
-        if life.is_some() != required {
+        let grants = crate::raft::MemberReader::FoundingMountGrants.included(members);
+        if grants && founding.is_none() && backup.is_none() {
+            return Err(failed(
+                "founding grants require a founding volume or its enrolled original",
+            ));
+        }
+        if (life.is_some() || grants) != required {
             return Err(failed("target incarnation and reader requirement disagree"));
         }
         Ok(())
@@ -318,12 +381,18 @@ impl FullStateMachine {
         let backup_key = String::from_utf8(key(ORIGINAL_BACKUP)).map_err(failed)?;
         let backup = image.control_state.get(&backup_key).copied();
         validate_original(backup, incoming.as_ref(), members)?;
-        self.validate_volume_snapshot(
+        let founding = self.validate_volume_snapshot(
             image,
             incoming.as_ref().map(|life| life.target),
             backup.is_some(),
         )?;
-        if required != incoming.is_some() {
+        let grants = crate::raft::MemberReader::FoundingMountGrants.included(members);
+        if grants && founding.is_none() && backup.is_none() {
+            return Err(failed(
+                "snapshot lacks the volume that owns its founding grants",
+            ));
+        }
+        if required != (incoming.is_some() || grants) {
             return Err(failed(
                 "snapshot incarnation and reader requirement disagree",
             ));
@@ -378,6 +447,41 @@ impl FullStateMachine {
         let life_key = key("lifecycle");
         let life: Option<Lifecycle> = read(&rows, &life_key)?;
         let decision = match (life, op) {
+            (None, Operation::EnableFoundingGrants { target }) => {
+                match super::volume_identity::founding_id_in(&rows)? {
+                    Some(id) if id == *target => {
+                        drop(rows);
+                        self.require_mount_reader(txn)?;
+                        self.require_membership_reader(
+                            txn,
+                            crate::raft::MemberReader::FoundingMountGrants,
+                        )?;
+                        Decision::Accepted
+                    }
+                    Some(_) => Decision::WrongTarget,
+                    None => Decision::Uninitialized,
+                }
+            }
+            (
+                None,
+                Operation::Transfer { target, change }
+                | Operation::PrivateTransfer { target, change, .. },
+            ) => match Self::grant_volume_in(&rows)? {
+                Some(id) if id == *target => self.apply_mount_transfer(
+                    txn,
+                    &mut rows,
+                    false,
+                    op.origin(change.parent),
+                    *change,
+                )?,
+                Some(_) => Decision::WrongTarget,
+                None => Decision::Uninitialized,
+            },
+            (None, Operation::Retire { target, .. }) => match Self::grant_volume_in(&rows)? {
+                Some(id) if id == *target => Decision::OriginalReferencesUnresolved,
+                Some(_) => Decision::WrongTarget,
+                None => Decision::Uninitialized,
+            },
             (None, Operation::EnrollOriginal { target, .. }) if *target == [0; 16] => {
                 Decision::OriginMismatch
             }
@@ -413,11 +517,12 @@ impl FullStateMachine {
                 }
                 Decision::Accepted
             }
-            (None, _) => Decision::Uninitialized,
+
             (
                 Some(life),
                 Operation::Found { target }
                 | Operation::EnrollOriginal { target, .. }
+                | Operation::EnableFoundingGrants { target }
                 | Operation::Transfer { target, .. }
                 | Operation::PrivateTransfer { target, .. }
                 | Operation::Retire { target, .. },
@@ -429,6 +534,16 @@ impl FullStateMachine {
                     .is_some() =>
             {
                 Decision::OriginMismatch
+            }
+            (Some(_), Operation::EnableFoundingGrants { .. }) => {
+                if Self::member_reader_selected_in(
+                    &rows,
+                    crate::raft::MemberReader::FoundingMountGrants,
+                )? {
+                    Decision::Accepted
+                } else {
+                    Decision::OriginMismatch
+                }
             }
             (Some(_), Operation::Found { .. }) => Decision::Accepted,
             (Some(_), Operation::EnrollOriginal { backup, .. }) => {
@@ -481,9 +596,13 @@ impl FullStateMachine {
             (
                 Some(life),
                 Operation::Transfer { change, .. } | Operation::PrivateTransfer { change, .. },
-            ) => {
-                self.apply_mount_transfer(txn, &mut rows, &life, op.origin(change.parent), *change)?
-            }
+            ) => self.apply_mount_transfer(
+                txn,
+                &mut rows,
+                life.closed_by.is_some(),
+                op.origin(change.parent),
+                *change,
+            )?,
         };
         Ok(CommandResult::Value(bincode::serialize(&Receipt {
             operation: *op,
@@ -495,7 +614,7 @@ impl FullStateMachine {
         &self,
         txn: &WriteTransaction,
         rows: &mut Rows<'_>,
-        life: &Lifecycle,
+        closed: bool,
         origin: Origin,
         change: Change,
     ) -> Result<Decision> {
@@ -519,7 +638,7 @@ impl FullStateMachine {
         }
         let grant = origin.grant_key(change.generation);
         let decision = match change.effect {
-            Effect::Grant { .. } | Effect::Adopt if life.closed_by.is_some() => Decision::Closed,
+            Effect::Grant { .. } | Effect::Adopt if closed => Decision::Closed,
             Effect::Grant {
                 publication: Some(id),
             } if self.mount_publication(txn)? != Some(id) => Decision::PublicationMismatch,
