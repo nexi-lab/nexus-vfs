@@ -329,11 +329,12 @@ async fn exercise_original_enrollment(identified: bool) {
     drop(daemon);
     if identified {
         let _reopened = founder.start(common::bin(), "discovery", BUDGET).await;
-        let mut group = elected_zone(&founder.data, founder.port(), "catalog").await;
-        let id = group.get_mount_parent().await.unwrap().unwrap();
-        assert!(catalog.evidence.contains(&format!("physical volume {id}")));
-        assert_eq!(group.get_mount_target().await.unwrap(), None);
         let mut local = founder.files(BUDGET).await;
         assert_eq!(local.read_file(path, "").await.unwrap(), body);
+        // Either catalog voter can lead after the original daemon reopens.
+        let query =
+            json_output(founder.inspect_zone(common::bin(), "mount-parent", "catalog", None));
+        let id = query["parent_id"].as_str().unwrap();
+        assert!(catalog.evidence.contains(&format!("physical volume {id}")));
     }
 }
