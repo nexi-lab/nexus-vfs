@@ -39,6 +39,7 @@ pub use authorization::CurrentResourceGrants;
 mod csr_cli;
 mod doctor;
 mod enrollment_handoff;
+mod federation_mounts;
 #[cfg(feature = "experimental-managed-agent-csr")]
 mod managed_csr;
 #[cfg(feature = "experimental-managed-agent-csr")]
@@ -417,7 +418,7 @@ fn default_replicated_prefixes() -> impl Iterator<Item = &'static str> {
 ///   `federation_mounts` non-empty, which flips `zones_set` in
 ///   `plan_boot_action`, which trips its row-6 split-brain arm ("both `--peers`
 ///   AND founder intent") — every joiner would refuse to boot. A joiner must
-///   not need this anyway: it re-derives the whole mount topology from its
+///   not need this anyway: it re-derives the mounts for its chosen zones from its
 ///   peers' `DiscoverZones` on every boot (`reconcile_federation_from_peers`),
 ///   so a prefix the founder declares arrives on its own.
 /// * **Exactly one declared zone ⇒ mount the missing prefixes there.** The
@@ -2981,22 +2982,17 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
             peers,
             zones,
             as_learner_per_zone,
-            mounts,
+            ..
         } => {
-            // Founder declarations and peer seeds are mutually exclusive in the boot matrix.
-            debug_assert!(mounts.is_empty());
-            // Matrix rows 3 + 4 — see `plan_boot_action` docstring.  Joiner
-            // path, two sub-cases:
-            //   (A) `zones` empty (no identity.zones snapshot yet) →
-            //       re-derive the topology from `--peers` via
-            //       `reconcile_federation_from_peers` (DiscoverZones).  The
-            //       empty/empty case (no zones, no peers) falls out as a
-            //       reconciled=0 log-only no-op: the daemon comes up
-            //       rootless-with-peers and zone joining continues via the
-            //       offline `nexusd-cluster join` sidecar or a later
-            //       ConfChange apply that populates identity.zones.
-            //   (B) `zones` came from identity.zones (Phase B reconnect) →
-            //       join those directly.
+            let peers = if peers.is_empty() {
+                NodeAddress::parse_peer_list_operator(
+                    &identity_persisted_peers.join(","),
+                    !common.no_tls,
+                )
+                .map_err(|e| anyhow::anyhow!("identity peers reparse: {e}"))?
+            } else {
+                peers
+            };
             if zones.is_empty() {
                 // Order-independent retry-join (the etcd / k3s / consul model a
                 // first-timer expects): a joiner started BEFORE its founder must
@@ -3051,28 +3047,13 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                     );
                 }
             } else {
-                // Phase B row 4: `zones` came from identity.zones.  JoinZone
-                // targets: CLI --peers (operator override), else
-                // identity.peers (union widened at prior boot's persist).
-                let peers_for_join = if !peers.is_empty() {
-                    peers
-                } else {
-                    NodeAddress::parse_peer_list_operator(
-                        &identity_persisted_peers.join(","),
-                        !common.no_tls,
-                    )
-                    .map_err(|e| anyhow::anyhow!("identity peers reparse: {}", e))?
-                };
-                assert_eq!(
-                    as_learner_per_zone.len(),
-                    zones.len(),
-                    "Phase H parallel-vec invariant broken by BootAction dispatch",
-                );
+                // Identity remembers membership intent. The peer's root publishes
+                // the paths and subtrees that reach those zones.
                 join_zones_for_boot(
                     zm.clone(),
                     node_id,
                     self_address.clone(),
-                    peers_for_join,
+                    peers,
                     contracts::ROOT_ZONE_ID.to_string(),
                     common.data_dir.clone(),
                     zones,
@@ -3083,22 +3064,10 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
             }
         }
         nexus_raft::bootstrap::BootAction::Resume => {
-            // Row 0 (Phase G) — see `plan_boot_action` docstring.
-            // `data_dir_has_root=true` dominates: root was resumed above via
-            // `bootstrap_or_join_zone` Branch 1, and every zone with persisted
-            // redb state rehydrates on its own.  raft ConfState on disk is
-            // authoritative for zone MEMBERSHIP.
-            //
-            // But a federation MOUNT (`/agents -> sharedzone`) is NOT raft
-            // state — it is LOCAL DERIVED state cached from a peer's
-            // `DiscoverZones` topology (the SSOT).  A joiner dropped mid-join
-            // (after "Zone registered" but before `mount_async` persisted the
-            // DT_MOUNT into its solo root) resumes with the zone fully
-            // replicated yet the mount MISSING → `/agents/*` unroutable.  So
-            // re-derive federation mounts from peers on every boot — the
-            // `mount -a` model — idempotently (see
-            // `reconcile_federation_from_peers`).  Peer precedence mirrors the
-            // Join branch: CLI --peers → identity.peers.
+            // Raft resumes each hosted zone from its ConfState. Federation paths
+            // are materialized in this node's solo root and may be missing
+            // after a crash between membership admission and mount installation.
+            // Refresh the chosen zones' path and subtree from the seed nodes.
             let use_tls = !common.no_tls;
             let seed: Vec<String> = if !cli_peer_addrs.is_empty() {
                 cli_peer_addrs
@@ -4290,75 +4259,6 @@ enum JoinMounts {
     FromPeers,
 }
 
-#[derive(Default)]
-struct PeerPublications {
-    // Preserve first-response order for the initial per-zone admission.
-    zones: Vec<String>,
-    mounts: FederationMounts,
-}
-
-async fn peer_publications(
-    zm: &ZoneManager,
-    peers: &[NodeAddress],
-) -> Result<Option<PeerPublications>> {
-    let mut reports = None;
-    let mut seen_zones = std::collections::BTreeSet::new();
-    for peer in peers {
-        match nexus_raft::transport::call_discover_zones_rpc(
-            &peer.endpoint,
-            zm.registry().tls_config().map_err(anyhow::Error::msg)?,
-            /* timeout */ 10,
-        )
-        .await
-        {
-            Ok(entries) if entries.is_empty() => {
-                reports.get_or_insert_with(PeerPublications::default);
-                // A reachable peer can have an empty publication set at this instant.
-                tracing::info!(
-                    peer = %peer.endpoint,
-                    "DiscoverZones: peer is reachable but publishes NO federation \
-                     zone — nothing for this node to join, and no joiner-side setting \
-                     changes that. The peer becomes joinable when a path in its root \
-                     zone is MOUNTED at a zone (on THAT node: \
-                     {HOW_TO_PUBLISH_A_ZONE}); a founder's own root zone is never \
-                     discoverable.",
-                );
-            }
-            Ok(entries) => {
-                tracing::info!(
-                    peer = %peer.endpoint,
-                    discovered = entries.len(),
-                    "DiscoverZones: peer reported federation zones",
-                );
-                let published = reports.get_or_insert_with(PeerPublications::default);
-                for entry in entries {
-                    if seen_zones.insert(entry.zone_id.clone()) {
-                        published.zones.push(entry.zone_id.clone());
-                    }
-                    published.mounts.insert(
-                        entry.mount_path,
-                        nexus_raft::zone_manager::MountDecl::subtree_of(
-                            &entry.zone_id,
-                            &entry.target_subtree,
-                        ),
-                    );
-                }
-            }
-            // Per-peer reachability detail (debug). A boot-time joiner whose
-            // founder isn't up yet retries at the STAGE level (see the
-            // `JOINER_DISCOVERY_BUDGET` loop at the fresh-`Join` call site),
-            // which emits the single user-facing "waiting for a founder…"
-            // guidance — so a transient miss here is expected, not a warning.
-            Err(e) => tracing::debug!(
-                peer = %peer.endpoint,
-                error = %e,
-                "DiscoverZones: peer not reachable this attempt",
-            ),
-        }
-    }
-    Ok(reports)
-}
-
 /// Re-derive this joiner's federation topology from its peers and (re)wire it,
 /// idempotently.  Returns the number of zones reconciled (0 when no peer
 /// reported any topology — e.g. all peers unreachable at boot, or `peers`
@@ -4389,39 +4289,36 @@ async fn reconcile_federation_from_peers(
     peers: Vec<NodeAddress>,
     roles: &std::collections::BTreeMap<String, nexus_raft::identity::IdentityZoneRole>,
 ) -> Result<usize> {
-    if peers.is_empty() {
-        return Ok(0);
-    }
-    let Some(PeerPublications {
-        zones: mut discovered_zone_order,
-        mounts: mut discovered_mounts,
-    }) = peer_publications(&zm, &peers).await?
-    else {
+    let selected: Vec<_> = roles.keys().cloned().collect();
+    let scope = (!selected.is_empty()).then_some(selected.as_slice());
+    let Some(publication) = federation_mounts::discover(&zm, &peers, scope).await? else {
         return Ok(0);
     };
-    if !roles.is_empty() {
-        discovered_mounts.retain(|_, mount| roles.contains_key(&mount.zone));
-    }
-    // Multiple seeds may report the same path. Admit only targets that still
-    // have a route after the per-path merge and membership filter.
-    let targets: std::collections::BTreeSet<_> = discovered_mounts
-        .values()
-        .map(|mount| &mount.zone)
-        .collect();
-    discovered_zone_order.retain(|zone| targets.contains(zone));
+    let discovered_zone_order = publication.zones;
     if discovered_zone_order.is_empty() {
         return Ok(0);
     }
-    // An original discovery without federation membership keeps its default
-    // admission policy. A resumed zone uses its saved role.
+    let saved_roles;
+    let roles = if roles.is_empty() {
+        let dir = zm
+            .registry()
+            .identity_dir()
+            .context("missing boot identity directory")?;
+        let identity =
+            nexus_raft::identity::remember_discovered_zones(&dir, &discovered_zone_order)
+                .map_err(anyhow::Error::msg)?;
+        saved_roles = identity
+            .zones
+            .into_iter()
+            .map(|z| (z.zone_id, z.as_role))
+            .collect();
+        &saved_roles
+    } else {
+        roles
+    };
     let learners = discovered_zone_order
         .iter()
-        .map(|zone| {
-            matches!(
-                roles.get(zone),
-                Some(nexus_raft::identity::IdentityZoneRole::Learner)
-            )
-        })
+        .map(|id| roles[id] == nexus_raft::identity::IdentityZoneRole::Learner)
         .collect();
     let reconciled = discovered_zone_order.len();
     join_zones_for_boot(
@@ -4432,7 +4329,7 @@ async fn reconcile_federation_from_peers(
         contracts::ROOT_ZONE_ID.to_string(),
         data_dir,
         discovered_zone_order,
-        JoinMounts::Resolved(discovered_mounts),
+        JoinMounts::Resolved(publication.mounts),
         learners,
     )
     .await?;
@@ -4551,22 +4448,13 @@ async fn join_zones_for_boot(
     let mounts = match mounts {
         JoinMounts::Resolved(mounts) => mounts,
         JoinMounts::FromPeers => {
-            // Membership admission above uses the saved role. A peer can publish
-            // mount paths for additional zones which this node did not join.
-            let mut mounts = peer_publications(&zm, &peers)
+            federation_mounts::discover(&zm, &peers, Some(&zone_ids))
                 .await?
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "No peer answered federation mount discovery for the joined zones"
-                    )
-                })?
-                .mounts;
-
-            let joined: std::collections::BTreeSet<_> = zone_ids.iter().collect();
-            mounts.retain(|_, mount| joined.contains(&mount.zone));
-            mounts
+                .context("could not recover federation mounts: no seed answered DiscoverZones")?
+                .mounts
         }
     };
+
     // Mounts are raft PROPOSALS into the parent zone, so they need a leader to
     // propose to. On a fresh boot the parent is newly bootstrapped and is leader
     // immediately, which is why this never showed up there; on a RESTART the

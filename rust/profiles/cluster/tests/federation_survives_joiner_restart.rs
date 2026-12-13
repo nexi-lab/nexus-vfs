@@ -48,8 +48,8 @@ async fn declared_learner_projects_only_its_zones_across_restart() {
             fdata.to_str().unwrap(),
             fid.to_str().unwrap(),
             &fadv,
-            "/agents=sharedzone,/shared=sharedzone,/elsewhere=other",
             "sharedzone,other",
+            "/agents=sharedzone,/shared=sharedzone,/elsewhere=other",
         ),
     );
     founder
@@ -134,8 +134,8 @@ fn founder_env<'a>(
     data: &'a str,
     id: &'a str,
     adv: &'a str,
-    mounts: &'a str,
     zones: &'a str,
+    mounts: &'a str,
 ) -> Vec<(&'a str, &'a str)> {
     vec![
         ("NEXUS_DATA_DIR", data),
@@ -185,11 +185,12 @@ async fn replication_survives_restart(
     let fadv = format!("127.0.0.1:{fport}");
     let jadv = format!("127.0.0.1:{jport}");
     let mounts = format!("{MOUNT}={ZONE}");
+    common::declare_voter(&jid, ZONE);
     let peers = fadv.clone();
 
     let mut founder = Daemon::spawn(
         &["--bind-addr", &fadv],
-        &founder_env(&fdata, &fid, &fadv, &mounts, ZONE),
+        &founder_env(&fdata, &fid, &fadv, ZONE, &mounts),
     );
     founder
         .wait_for_log("Static topology applied", BUDGET)
@@ -352,4 +353,275 @@ async fn replication_survives_a_joiner_dropped_before_the_mount_is_durable() {
          back unable to READ `/agents/after.txt` — sharedzone is raft-replicated, but the mount \
          was not re-established on Resume so the path is unroutable.\n{evidence}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn boot_and_restart_restore_only_the_remembered_learners_exports() {
+    use nexus_raft::transport::proto::{
+        zone_api_service_client::ZoneApiServiceClient, DiscoverZonesRequest, GetClusterInfoRequest,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fdata = tmp.path().join("founder-data").display().to_string();
+    let fid = tmp.path().join("founder-id").display().to_string();
+    let jdata = tmp.path().join("joiner-data").display().to_string();
+    let jid = tmp.path().join("joiner-id");
+    let fport = free_port();
+    let jport = free_port();
+    let fadv = format!("127.0.0.1:{fport}");
+    let jadv = format!("127.0.0.1:{jport}");
+    let env = founder_env(
+        &fdata,
+        &fid,
+        &fadv,
+        "sharedzone,extra",
+        "/agents=sharedzone,/sessions=sharedzone,/extra=extra",
+    );
+    let mut founder = Daemon::spawn(&["--bind-addr", &fadv], &env);
+    founder
+        .wait_for_log("VFS data plane ready", BUDGET)
+        .await
+        .unwrap();
+    let mut fv = Vfs::dial_ready(fport, BUDGET).await;
+    let files = [
+        ("/agents/probe", b"agent".as_slice()),
+        ("/sessions/probe", b"session".as_slice()),
+    ];
+    for (path, body) in files {
+        fv.write_file(path, body, "").await.unwrap();
+    }
+
+    std::fs::create_dir_all(&jid).unwrap();
+    std::fs::write(
+        jid.join("identity.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version":1,
+            "peers":[fadv],
+            "zones":[{"zone_id":"root","as_role":"voter"},
+                     {"zone_id":ZONE,"as_role":"learner"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut env = joiner_env(&jdata, jid.to_str().unwrap(), &jadv, "");
+    env.retain(|(key, _)| *key != "NEXUS_PEERS");
+    for _ in 0..2 {
+        let mut joiner = Daemon::spawn(&["--bind-addr", &jadv], &env);
+        joiner
+            .wait_for_log("VFS data plane ready", BUDGET)
+            .await
+            .unwrap();
+        let mut directory = ZoneApiServiceClient::connect(format!("http://{jadv}"))
+            .await
+            .unwrap();
+        let mut mounts: Vec<_> = directory
+            .discover_zones(DiscoverZonesRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .zones
+            .into_iter()
+            .map(|entry| (entry.mount_path, entry.zone_id, entry.target_subtree))
+            .collect();
+        mounts.sort();
+        assert_eq!(
+            mounts,
+            vec![
+                ("/agents".into(), ZONE.into(), "/agents".into()),
+                ("/sessions".into(), ZONE.into(), "/sessions".into())
+            ]
+        );
+        let mut jv = Vfs::dial(jport).await.expect("data plane ready");
+        for (path, body) in files {
+            assert_eq!(jv.stat_zone(path, "").await.as_deref(), Some(ZONE));
+            assert_eq!(jv.read_file(path, "").await.unwrap(), body);
+        }
+        let joiner_id = directory
+            .get_cluster_info(GetClusterInfoRequest {
+                zone_id: ZONE.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .node_id;
+        let mut authority = ZoneApiServiceClient::connect(format!("http://{fadv}"))
+            .await
+            .unwrap();
+        for (zone, learners) in [(ZONE, vec![joiner_id]), ("extra", vec![]), ("root", vec![])] {
+            let info = authority
+                .get_cluster_info(GetClusterInfoRequest {
+                    zone_id: zone.into(),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            let config = info.config.unwrap();
+            assert_eq!(
+                config.voters.iter().map(|n| n.id).collect::<Vec<_>>(),
+                vec![info.node_id]
+            );
+            assert_eq!(
+                config.learners.iter().map(|n| n.id).collect::<Vec<_>>(),
+                learners
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_discovery_remembers_all_selected_zones_before_joining() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = |name: &str| tmp.path().join(name).display().to_string();
+    let (fdata, fid, jdata, jid) = (path("fd"), path("fi"), path("jd"), path("ji"));
+    let fport = free_port();
+    let jport = free_port();
+    let fadv = format!("127.0.0.1:{fport}");
+    let jadv = format!("127.0.0.1:{jport}");
+    let mut founder = Daemon::spawn(
+        &["--bind-addr", &fadv],
+        &founder_env(&fdata, &fid, &fadv, "alpha,beta", "/alpha=alpha,/beta=beta"),
+    );
+    founder
+        .wait_for_log("VFS data plane ready", BUDGET)
+        .await
+        .unwrap();
+    let mut fv = Vfs::dial_ready(fport, BUDGET).await;
+    for zone in ["alpha", "beta"] {
+        fv.write_file(&format!("/{zone}/probe"), zone.as_bytes(), "")
+            .await
+            .unwrap();
+    }
+    let env = joiner_env(&jdata, &jid, &jadv, &fadv);
+    let mut joiner = Daemon::spawn(&["--bind-addr", &jadv], &env);
+    joiner
+        .wait_for_log(
+            "dispatching bootstrap_or_join_zone with per-zone role",
+            BUDGET,
+        )
+        .await
+        .unwrap();
+    let intent = nexus_raft::identity::load(std::path::Path::new(&jid)).unwrap();
+    drop(joiner);
+    for name in ["alpha", "beta"] {
+        assert!(intent
+            .zones
+            .iter()
+            .any(|z| z.zone_id == name
+                && z.as_role == nexus_raft::identity::IdentityZoneRole::Learner));
+    }
+    let mut resumed = Daemon::spawn(&["--bind-addr", &jadv], &env);
+    resumed
+        .wait_for_log("VFS data plane ready", BUDGET)
+        .await
+        .unwrap();
+    let mut jv = Vfs::dial(jport).await.unwrap();
+    for zone in ["alpha", "beta"] {
+        let file = format!("/{zone}/probe");
+        assert_eq!(jv.stat_zone(&file, "").await.as_deref(), Some(zone));
+        assert_eq!(
+            fv.read_file(&file, "").await.unwrap(),
+            zone.as_bytes(),
+            "founder contents at {file} after writing both zones"
+        );
+        assert_eq!(
+            jv.read_file(&file, "").await.unwrap(),
+            zone.as_bytes(),
+            "restarted learner contents at {file}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_keeps_the_voting_quorum_and_respects_a_recorded_voter() {
+    use nexus_raft::transport::proto::{
+        zone_api_service_client::ZoneApiServiceClient, GetClusterInfoRequest,
+    };
+
+    for explicit_voter in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name).display().to_string();
+        let (fdata, fid, jdata, jid) = (path("fd"), path("fi"), path("jd"), path("ji"));
+        let fport = free_port();
+        let jport = free_port();
+        let fadv = format!("127.0.0.1:{fport}");
+        let jadv = format!("127.0.0.1:{jport}");
+        let mut founder = Daemon::spawn(
+            &["--bind-addr", &fadv],
+            &founder_env(&fdata, &fid, &fadv, ZONE, "/agents=sharedzone"),
+        );
+        founder
+            .wait_for_log("VFS data plane ready", BUDGET)
+            .await
+            .unwrap();
+        if explicit_voter {
+            // A pre-role identity with a named zone denotes a voter.
+            std::fs::create_dir_all(&jid).unwrap();
+            std::fs::write(
+                std::path::Path::new(&jid).join("identity.json"),
+                serde_json::to_vec(&serde_json::json!({"schema_version":1, "peers":[fadv],
+                    "zones":[{"zone_id":ZONE}]}))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let env = joiner_env(&jdata, &jid, &jadv, &fadv);
+        let mut authority = ZoneApiServiceClient::connect(format!("http://{fadv}"))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let mut member = Daemon::spawn(&["--bind-addr", &jadv], &env);
+            member
+                .wait_for_log("VFS data plane ready", BUDGET)
+                .await
+                .unwrap();
+            let request = GetClusterInfoRequest {
+                zone_id: ZONE.into(),
+            };
+            let local = ZoneApiServiceClient::connect(format!("http://{jadv}"))
+                .await
+                .unwrap()
+                .get_cluster_info(request.clone())
+                .await
+                .unwrap()
+                .into_inner();
+            let current = authority
+                .get_cluster_info(request)
+                .await
+                .unwrap()
+                .into_inner();
+            for config in [local.config.unwrap(), current.config.unwrap()] {
+                let mut voters = config.voters.into_iter().map(|m| m.id).collect::<Vec<_>>();
+                voters.sort_unstable();
+                let mut expected = vec![current.node_id];
+                if explicit_voter {
+                    expected.push(local.node_id);
+                }
+                expected.sort_unstable();
+                assert_eq!(voters, expected);
+                let learners = config
+                    .learners
+                    .into_iter()
+                    .map(|m| m.id)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    learners,
+                    if explicit_voter {
+                        vec![]
+                    } else {
+                        vec![local.node_id]
+                    }
+                );
+            }
+        }
+        if !explicit_voter {
+            let mut fs = Vfs::dial_ready(fport, BUDGET).await;
+            fs.write_file("/agents/after", b"confirmed", "")
+                .await
+                .unwrap();
+            assert_eq!(
+                fs.read_file("/agents/after", "").await.unwrap(),
+                b"confirmed"
+            );
+        }
+    }
 }

@@ -148,6 +148,25 @@ async fn discover_zones_returns_empty_on_pure_joiner() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closed_registry_cannot_publish_an_empty_topology() {
+    use nexus_raft::transport::proto::{
+        zone_api_service_client::ZoneApiServiceClient, DiscoverZonesRequest,
+    };
+    let dir = TempDir::new().unwrap();
+    let (zm, bind) = make_node(mint_random_id(), dir.path()).await;
+    let endpoint = format!("http://{bind}");
+    call_discover_zones_rpc(&endpoint, None, 5).await.unwrap();
+    zm.registry().shutdown().released().await;
+    let error = ZoneApiServiceClient::connect(endpoint)
+        .await
+        .unwrap()
+        .discover_zones(DiscoverZonesRequest {})
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn discover_zones_reports_a_locked_hosted_root_and_recovers_on_retry() {
     use nexus_raft::transport::TransportError;
 
