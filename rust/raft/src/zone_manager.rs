@@ -1491,6 +1491,7 @@ impl ZoneManager {
         }
 
         let mut remaining: BTreeMap<String, MountDecl> = BTreeMap::new();
+        let mut first_error = None;
 
         for (global_path, decl) in &sorted {
             let target_zone = decl.zone.as_str();
@@ -1507,6 +1508,9 @@ impl ZoneManager {
                 result => {
                     if let Err(error) = result {
                         tracing::debug!(path = %global_path, target = %target_zone, %error, "static mount deferred");
+                        first_error.get_or_insert_with(|| {
+                            format!("{global_path} -> {target_zone}: {error}")
+                        });
                     }
                     remaining.insert(global_path.clone(), decl.clone());
                 }
@@ -1525,6 +1529,7 @@ impl ZoneManager {
             Ok(true)
         } else {
             tracing::info!(
+                first_mount_error = first_error.as_deref(),
                 "Topology progress: {}/{} mounts applied, {} pending",
                 total - pending_after,
                 total,
