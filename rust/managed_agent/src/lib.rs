@@ -1441,11 +1441,17 @@ impl ManagedAgentService<kernel::kernel::Kernel> {
             Arc::new(move |pid: &str| {
                 if let Some((instance, desc)) = registry_for_cb.get_instance(pid) {
                     if let Some((_, host)) = spawn_handles_for_cb.remove_if(pid, |_, host| {
-                        host.instance.incarnation() == instance.incarnation()
-                    }) {
+                        if host.instance.incarnation() != instance.incarnation() {
+                            return false;
+                        }
+                        // Publish the final delivery while readers are still fenced by
+                        // this slot. They must find either the host or its retired receipt.
                         if let Some(transport) = &host.transport {
                             retired_for_cb.retire(transport);
                         }
+                        true
+                    }) {
+                        // Abort may reenter the registry; the slot guard is gone.
                         host.handle.abort();
                     }
                     unregister_proc_entry(kernel_for_cb.as_ref(), &desc);
@@ -1788,7 +1794,7 @@ mod tests {
         (kernel, registry, svc)
     }
 
-    fn req(agent_id: &str) -> StartSessionRequest {
+    pub(super) fn req(agent_id: &str) -> StartSessionRequest {
         StartSessionRequest {
             agent_id: agent_id.to_string(),
             repos: Vec::new(),
@@ -1808,7 +1814,7 @@ mod tests {
     /// `state_observer_drives_agent_registry_through_loop_states`
     /// test to verify the service-constructed observer closure is the
     /// SSOT writer of AgentState.
-    struct ScriptedSpawn;
+    pub(super) struct ScriptedSpawn;
     struct NoopHandle(Option<a2a::session::SessionEndpoint>);
     impl SpawnHandle for NoopHandle {
         fn abort(&self) {}
