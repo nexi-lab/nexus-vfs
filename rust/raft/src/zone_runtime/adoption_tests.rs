@@ -219,7 +219,7 @@ fn a_takeover_that_cannot_commit_reports_the_failure() {
 }
 
 #[test]
-fn a_pending_operation_takes_the_outcome_its_earlier_journal_recorded() {
+fn a_pending_operation_takes_a_completion_and_not_a_refusal_from_its_earlier_journal() {
     let (manager, _directory) = founder();
     let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS);
     let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_OPS);
@@ -230,15 +230,20 @@ fn a_pending_operation_takes_the_outcome_its_earlier_journal_recorded() {
             .unwrap();
     }
 
+    let writes = control_writes(&manager);
     let runtime = shared_runtime(&manager);
-    assert_eq!(runtime.adopt_local_root().unwrap(), 2);
-    let finished = runtime.journal.get("finished").unwrap().unwrap();
-    assert_eq!(finished.status, "COMPLETED");
-    assert_eq!(finished.receipt.as_deref(), Some(b"library".as_slice()));
-    let refused = runtime.journal.get("refused").unwrap().unwrap();
-    assert_eq!(refused.status, "REJECTED");
-    assert_eq!(refused.error.as_deref(), Some("refused"));
+    assert_eq!(runtime.adopt_local_root().unwrap(), 1);
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        shared.get("finished").unwrap(),
+        private.get("finished").unwrap()
+    );
+    assert_eq!(
+        shared.get("refused").unwrap(),
+        Some(operation("refused", "library", "PENDING"))
+    );
     assert_eq!(runtime.adopt_local_root().unwrap(), 0);
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
     manager.shutdown();
 }
 
