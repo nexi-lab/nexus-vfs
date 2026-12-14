@@ -207,7 +207,12 @@ impl ZoneOpJournal {
     /// Take over the records of the journal this node kept before this one,
     /// returning how many records changed here. An operation both journals
     /// hold keeps this journal's record, except that a pending record takes
-    /// the outcome the earlier journal recorded for the same request.
+    /// a completion the earlier journal recorded for the same request.
+    ///
+    /// A refusal is not taken. The earlier journal may have recorded it for
+    /// an attempt that could not see this journal's pending operation, whose
+    /// effect may already be in place; this journal settles that operation
+    /// from its own evidence.
     pub(crate) fn adopt(&self, earlier: &ZoneOpJournal) -> Result<usize, String> {
         let adoption = self.store.adopt_missing(&earlier.store)?;
         let mut adopted = adoption.copied;
@@ -234,9 +239,18 @@ impl ZoneOpJournal {
                     "the earlier journal holds a different request under this operation ID; \
                      this journal's record stands and a retry of the earlier request is refused"
                 );
-            } else if ours.status == STATUS_PENDING && theirs.status != STATUS_PENDING {
-                self.transition(&record.key, "adopt", |_| theirs)?;
-                adopted += 1;
+            } else if ours.status == STATUS_PENDING && theirs.status == STATUS_COMPLETED {
+                // Pending is a safe state and every start tries again, so a
+                // completion that cannot be recorded now does not stop the node.
+                match self.transition(&record.key, "adopt", |_| theirs) {
+                    Ok(()) => adopted += 1,
+                    Err(error) => tracing::warn!(
+                        operation_id = %record.key,
+                        %error,
+                        "the earlier journal's completion was not recorded; the operation \
+                         stays pending"
+                    ),
+                }
             }
         }
         Ok(adopted)
