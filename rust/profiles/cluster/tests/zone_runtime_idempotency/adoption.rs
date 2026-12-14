@@ -206,6 +206,69 @@ async fn operations_recorded_after_returning_to_plaintext_join_the_next_tls_star
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operation_pending_under_tls_takes_its_plaintext_completion() {
+    const CREATE: &str = "create-library";
+    const JOIN: &str = "join-library";
+    let home = Home::new();
+    // The home exists before the start that names a seed, so that start
+    // resumes it. It is the home's only TLS start before the return to
+    // plaintext: a founder's second one begins requiring API keys.
+    drop(home.plaintext(&[]).await);
+    let unreachable = format!("127.0.0.1:{}", free_port());
+    let pending = {
+        let (_daemon, mut operator) = home.secure(&[("NEXUS_PEERS", unreachable.as_str())]).await;
+        let mut joining = tls_operator(home.port, &home.data).await;
+        let join = tokio::spawn(async move { joining.zone_join("library", false, JOIN, "").await });
+        // While the join holds an unadmitted replica, a create of the same
+        // zone has no group to confirm and stays pending.
+        tokio::time::timeout(BUDGET, async {
+            loop {
+                let status = operator.zone_status("library", "").await.unwrap();
+                if status.cluster.is_some_and(|facts| {
+                    facts.has_store && facts.commit_index == 0 && facts.voter_count == 0
+                }) {
+                    break;
+                }
+                assert!(
+                    !join.is_finished(),
+                    "the join ended before it staged a replica"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let create = operator
+            .zone_create("library", CREATE, "")
+            .await
+            .unwrap_err();
+        assert_eq!(create.code(), Code::Unavailable, "{create}");
+        let join = join.await.unwrap().unwrap_err();
+        assert_eq!(join.code(), Code::Unavailable, "{join}");
+        let pending = records(&mut operator, &[CREATE, JOIN]).await;
+        assert!(pending.iter().all(|record| record.status == "PENDING"));
+        pending
+    };
+    let completed = {
+        let (_daemon, mut operator) = home.plaintext(&[]).await;
+        operator.zone_create("library", CREATE, "").await.unwrap();
+        let completed = operator.get_zone_operation(CREATE, "").await.unwrap();
+        assert_eq!(completed.status, "COMPLETED");
+        completed
+    };
+
+    let (daemon, mut operator) = home.secure(&[]).await;
+    assert!(daemon.log_contains(ADOPTED));
+    assert_eq!(
+        records(&mut operator, &[CREATE, JOIN]).await,
+        [completed, pending[1].clone()]
+    );
+    let replay = operator.zone_create("library", CREATE, "").await.unwrap();
+    assert!(replay.replayed, "{replay:?}");
+    assert_eq!(replay.outcome, "CREATED");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_joiner_reads_its_founders_operations_and_keeps_its_own_private() {
     let home = Home::new();

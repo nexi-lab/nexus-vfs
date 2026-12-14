@@ -233,64 +233,67 @@ fn a_takeover_that_cannot_commit_reports_the_failure() {
     manager.shutdown();
 }
 
+/// A create of `library` pending under the member chosen to run it, as the
+/// control journal records it.
+fn pending_at(id: &str, member: u64) -> Vec<u8> {
+    let payload = request_hash(b"create", &["library"]);
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&operation(id, "library", "PENDING")).unwrap();
+    record["request_hash"] = request_hash(
+        b"member-operation",
+        &[&member.to_string(), &payload.to_string()],
+    )
+    .into();
+    record["pending_membership"] = serde_json::json!({ "member": member, "request_hash": payload });
+    serde_json::to_vec(&record).unwrap()
+}
+
 #[test]
-fn a_pending_operation_takes_the_outcome_its_earlier_journal_recorded() {
+fn a_pending_operation_takes_a_completion_and_not_a_refusal_from_its_earlier_journal() {
     let (manager, _directory) = founder();
     let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS);
     let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_OPS);
     for (id, status) in [("finished", "COMPLETED"), ("refused", "REJECTED")] {
         seed(&private, id, &operation(id, "library", status));
-        seed(&shared, id, &operation(id, "library", "PENDING"));
-    }
-
-    let runtime = shared_runtime(&manager);
-    assert_eq!(runtime.adopt_local_root().unwrap(), 2);
-    let finished = runtime.journal.get("finished").unwrap().unwrap();
-    assert_eq!(finished.status, "COMPLETED");
-    assert_eq!(finished.receipt.as_deref(), Some(b"library".as_slice()));
-    let refused = runtime.journal.get("refused").unwrap().unwrap();
-    assert_eq!(refused.status, "REJECTED");
-    assert_eq!(refused.error.as_deref(), Some("refused"));
-    assert_eq!(runtime.adopt_local_root().unwrap(), 0);
-    manager.shutdown();
-}
-
-#[test]
-fn a_pending_membership_operation_is_settled_only_by_its_member() {
-    let (manager, _directory) = founder();
-    let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS);
-    let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_OPS);
-    let payload = request_hash(b"create", &["library"]);
-    // A pending create or join is recorded under the member chosen to run it.
-    let addressed_to = |id: &str, member: u64| {
-        let mut record: serde_json::Value =
-            serde_json::from_slice(&operation(id, "library", "PENDING")).unwrap();
-        record["request_hash"] = request_hash(
-            b"member-operation",
-            &[&member.to_string(), &payload.to_string()],
-        )
-        .into();
-        record["pending_membership"] =
-            serde_json::json!({ "member": member, "request_hash": payload });
-        serde_json::to_vec(&record).unwrap()
-    };
-    let elsewhere = addressed_to("elsewhere", NODE + 1);
-    for (id, pending) in [
-        ("here", &addressed_to("here", NODE)),
-        ("elsewhere", &elsewhere),
-    ] {
-        seed(&private, id, &operation(id, "library", "COMPLETED"));
-        seed(&shared, id, pending);
+        seed(&shared, id, &pending_at(id, NODE));
     }
 
     let writes = control_writes(&manager);
     let runtime = shared_runtime(&manager);
     assert_eq!(runtime.adopt_local_root().unwrap(), 1);
     assert_eq!(writes.load(Ordering::SeqCst), 1);
-    let here = runtime.journal.get("here").unwrap().unwrap();
-    assert_eq!(here.status, "COMPLETED");
-    assert_eq!(here.receipt.as_deref(), Some(b"library".as_slice()));
-    assert_eq!(shared.get("elsewhere").unwrap(), Some(elsewhere));
+    let finished = runtime.journal.get("finished").unwrap().unwrap();
+    assert_eq!(finished.status, "COMPLETED");
+    assert_eq!(finished.receipt.as_deref(), Some(b"library".as_slice()));
+    assert_eq!(
+        shared.get("refused").unwrap(),
+        Some(pending_at("refused", NODE))
+    );
+    assert_eq!(runtime.adopt_local_root().unwrap(), 0);
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    manager.shutdown();
+}
+
+#[test]
+fn a_pending_create_is_settled_only_by_the_member_it_names() {
+    let (manager, _directory) = founder();
+    let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS);
+    let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_OPS);
+    let left = [
+        ("elsewhere", pending_at("elsewhere", NODE + 1)),
+        ("unnamed", operation("unnamed", "library", "PENDING")),
+    ];
+    for (id, pending) in &left {
+        seed(&private, id, &operation(id, "library", "COMPLETED"));
+        seed(&shared, id, pending);
+    }
+
+    let writes = control_writes(&manager);
+    assert_eq!(shared_runtime(&manager).adopt_local_root().unwrap(), 0);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    for (id, pending) in &left {
+        assert_eq!(shared.get(id).unwrap().as_ref(), Some(pending));
+    }
     manager.shutdown();
 }
 
