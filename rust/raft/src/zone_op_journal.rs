@@ -352,8 +352,13 @@ impl ZoneOpJournal {
     /// Take over the records of the journal this node kept before this one,
     /// returning how many records changed here. An operation both journals
     /// hold keeps this journal's record, except that a pending record this
-    /// node may settle takes the outcome the earlier journal recorded for the
-    /// same request.
+    /// node may settle takes a completion the earlier journal recorded for
+    /// the same request.
+    ///
+    /// A refusal is not taken. The earlier journal may have recorded it for
+    /// an attempt that could not see this journal's pending operation, whose
+    /// effect may already be in place; this journal settles that operation
+    /// from its own evidence.
     pub(crate) fn adopt(&self, earlier: &ZoneOpJournal) -> Result<usize, String> {
         let adoption = self.store.adopt_missing(&earlier.store)?;
         let mut adopted = adoption.copied;
@@ -382,21 +387,32 @@ impl ZoneOpJournal {
                 );
                 continue;
             }
-            // An operation addressed to another member is that member's to settle.
-            if ours.status != STATUS_PENDING
-                || ours
-                    .require_membership_executor(Some(self.store.member()))
-                    .is_err()
+            let (STATUS_PENDING, STATUS_COMPLETED, Some(receipt)) = (
+                ours.status.as_str(),
+                theirs.status.as_str(),
+                &theirs.receipt,
+            ) else {
+                continue;
+            };
+            // A pending create or join is settled by the member it names. One
+            // that names another member, or none, stays for that member.
+            let membership = matches!(ours.kind.as_str(), "create" | "join");
+            if membership
+                && ours.pending_membership.map(|target| target.member) != Some(self.store.member())
             {
                 continue;
             }
-            let outcome = match (theirs.status.as_str(), &theirs.receipt, &theirs.error) {
-                (STATUS_COMPLETED, Some(receipt), _) => JournalUpdate::Complete(receipt),
-                (STATUS_REJECTED, _, Some(reason)) => JournalUpdate::Reject(reason),
-                _ => continue,
-            };
-            if self.transition(&record.key, outcome)?.is_none() {
-                adopted += 1;
+            // Pending is a safe state and every start tries again, so a
+            // completion that cannot be recorded now does not stop the node.
+            match self.transition(&record.key, JournalUpdate::Complete(receipt)) {
+                Ok(None) => adopted += 1,
+                Ok(Some(_)) => {}
+                Err(error) => tracing::warn!(
+                    operation_id = %record.key,
+                    %error,
+                    "the earlier journal's completion was not recorded; the operation \
+                     stays pending"
+                ),
             }
         }
         Ok(adopted)
