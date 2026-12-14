@@ -12,7 +12,11 @@
 //!      same operation_id, retried once the leader is reachable, joins —
 //!      exactly once.
 
+#[path = "zone_runtime_idempotency/adoption.rs"]
+mod adoption;
 mod common;
+#[path = "zone_runtime_idempotency/enrollment.rs"]
+mod enrollment;
 #[path = "zone_runtime_idempotency/rollback.rs"]
 mod rollback;
 
@@ -36,6 +40,18 @@ fn env<'a>(data: &'a str, id: &'a str, adv: &'a str) -> Vec<(&'a str, &'a str)> 
         ("NEXUS_INSECURE_NO_AUTH", "true"),
         ("RUST_LOG", LOG_FILTER),
     ]
+}
+
+async fn tls_operator(port: u16, data: &std::path::Path) -> ZoneRuntime {
+    let tls = data.join("tls");
+    ZoneRuntime::dial_tls(
+        port,
+        &std::fs::read(tls.join("ca.pem")).unwrap(),
+        &std::fs::read(tls.join("node.pem")).unwrap(),
+        &std::fs::read(tls.join("node-key.pem")).unwrap(),
+        BUDGET,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

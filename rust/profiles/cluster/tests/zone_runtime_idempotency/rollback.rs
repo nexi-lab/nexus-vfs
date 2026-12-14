@@ -199,3 +199,110 @@ async fn a_new_mount_preserves_an_existing_flat_alias_to_the_same_file() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn original_file_and_operator_receipts_after_a_plaintext_founder_enables_tls() {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join("data");
+    let identity = home.path().join("identity");
+    let port = free_port();
+    let address = format!("127.0.0.1:{port}");
+    let plain = env(data.to_str().unwrap(), identity.to_str().unwrap(), &address);
+    let path = "/original/ledger";
+    let body = b"acknowledged before TLS enrollment";
+    let (created, mounted) = {
+        let mut daemon =
+            Daemon::spawn_binary(&released, &["--bind-addr", &address, "--no-tls"], &plain);
+        daemon
+            .wait_for_log("ZoneRuntimeService live", BUDGET)
+            .await
+            .unwrap();
+        let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
+        let created = operator
+            .zone_create("library", "create-library", "")
+            .await
+            .unwrap();
+        let mounted = operator
+            .zone_mount("root", "/original", "library", "mount-library", "")
+            .await
+            .unwrap();
+        let mut fs = common::Vfs::dial_ready(port, BUDGET).await;
+        fs.write_file(path, body, "").await.unwrap();
+        assert_eq!(fs.read_file(path, "").await.unwrap(), body);
+        for receipt in [&created, &mounted] {
+            assert_eq!(
+                operator
+                    .get_zone_operation(&receipt.operation_id, "")
+                    .await
+                    .unwrap()
+                    .receipt
+                    .as_ref(),
+                Some(receipt)
+            );
+        }
+        (created, mounted)
+    };
+    let original_id = nexus_raft::distributed_coordinator::read_node_id(&data)
+        .unwrap()
+        .unwrap();
+    assert!(!data.join("tls/node.pem").exists());
+    let secure = [
+        ("NEXUS_DATA_DIR", data.to_str().unwrap()),
+        ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
+        ("NEXUS_ADVERTISE_ADDR", address.as_str()),
+        ("RUST_LOG", LOG_FILTER),
+    ];
+    let mut daemon = Daemon::spawn(&["--bind-addr", &address], &secure);
+    daemon
+        .wait_for_log("ZoneRuntimeService live", BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(
+        nexus_raft::distributed_coordinator::read_node_id(&data).unwrap(),
+        Some(original_id)
+    );
+    let tls = data.join("tls");
+    let ca = std::fs::read(tls.join("ca.pem")).unwrap();
+    let cert = std::fs::read(tls.join("node.pem")).unwrap();
+    let key = std::fs::read(tls.join("node-key.pem")).unwrap();
+    let mut fs = common::Vfs::connect_mtls(port, &ca, &cert, &key, BUDGET).await;
+    assert_eq!(fs.read_file(path, "").await.unwrap(), body);
+    let mut operator = ZoneRuntime::dial_tls(port, &ca, &cert, &key, BUDGET).await;
+    let original_receipts = [&created, &mounted];
+    let mut missing = Vec::new();
+    for receipt in original_receipts {
+        match operator.get_zone_operation(&receipt.operation_id, "").await {
+            Ok(stored) => assert_eq!(stored.receipt.as_ref(), Some(receipt)),
+            Err(err) => missing.push((
+                receipt.operation_id.clone(),
+                err.code(),
+                err.message().to_owned(),
+            )),
+        }
+    }
+    drop((fs, operator, daemon));
+
+    // Check the custody of the original records without replaying a mutation.
+    let mut plain_again =
+        Daemon::spawn_binary(&released, &["--bind-addr", &address, "--no-tls"], &plain);
+    plain_again
+        .wait_for_log("ZoneRuntimeService live", BUDGET)
+        .await
+        .unwrap();
+    let mut prior_operator = ZoneRuntime::dial_ready(port, BUDGET).await;
+    for receipt in original_receipts {
+        let stored = prior_operator
+            .get_zone_operation(&receipt.operation_id, "")
+            .await
+            .unwrap();
+        assert_eq!(stored.receipt.as_ref(), Some(receipt));
+    }
+    let mut files = common::Vfs::dial_ready(port, BUDGET).await;
+    assert_eq!(files.read_file(path, "").await.unwrap(), body);
+    assert!(
+        missing.is_empty(),
+        "receipts from the original founder: {missing:?}"
+    );
+}
