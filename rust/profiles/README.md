@@ -151,6 +151,11 @@ the same bytes. Every new revision still builds and measures all four native
 artifacts in source CI. Caps are fixed at 103% of these observations, rounded up
 to 64 KiB. The workflow limits above remain the SSOT.
 
+The shared release builder removes private Mach-O and ELF symbols before the
+workflow measures and packages each macOS or Linux binary. It compares external
+symbol names and types, plus the dynamic symbol table on ELF, before replacing
+the build output.
+
 ## Adding a new dependency
 
 Add it to **`profiles/cluster/Cargo.toml`** only. It flows to every binary
