@@ -53,17 +53,28 @@ impl ObjectStore for BenchPathLocal {
         content: &[u8],
         content_id: &str,
         _ctx: &kernel::kernel::OperationContext,
-        _offset: u64,
+        offset: u64,
     ) -> Result<WriteResult, StorageError> {
         let p = self.resolve(content_id);
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).map_err(StorageError::IOError)?;
         }
-        std::fs::write(&p, content).map_err(StorageError::IOError)?;
+        if offset == 0 {
+            std::fs::write(&p, content).map_err(StorageError::IOError)?;
+        } else {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .map_err(StorageError::IOError)?;
+            file.seek(SeekFrom::Start(offset))
+                .map_err(StorageError::IOError)?;
+            file.write_all(content).map_err(StorageError::IOError)?;
+        }
         Ok(WriteResult {
             content_id: content_id.to_string(),
             version: content_id.to_string(),
-            size: content.len() as u64,
+            size: offset + content.len() as u64,
         })
     }
     fn read_content(
@@ -325,6 +336,67 @@ fn bench_sys_write(c: &mut Criterion) {
                     .expect("sys_write overwrite"),
             );
         })
+    });
+
+    // An overwrite replaces bytes a reader can see. The kernel holds them
+    // until the metastore has answered.
+    let write = |path: &str, content: &[u8], offset: u64| {
+        let results = kernel.sys_write(
+            black_box(&[WriteRequest {
+                path: path.into(),
+                content: content.to_vec(),
+                offset,
+            }]),
+            &ctx,
+        );
+        black_box(results.into_iter().next().unwrap().expect("sys_write"));
+    };
+    for (label, size) in [("64KB", 64 << 10), ("1MB", 1 << 20), ("64MB", 64 << 20)] {
+        let path = format!("/overwrite_{label}.bin");
+        let content = vec![b'o'; size];
+        write(&path, &content, 0);
+        group.sample_size(if size > 1 << 20 { 10 } else { 100 });
+        group.bench_function(format!("nexus_overwrite_{label}"), |b| {
+            b.iter(|| write(&path, &content, 0))
+        });
+    }
+
+    // A small write that replaces a large file. What it replaces is more
+    // than the write itself holds, so it is copied to a temporary file.
+    let large = tmp.path().join("data/overwrite_64MB.bin");
+    let old = vec![b'o'; 64 << 20];
+    group.bench_function("nexus_overwrite_64MB_with_1KB", |b| {
+        b.iter_batched(
+            || std::fs::write(&large, &old).unwrap(),
+            |()| write("/overwrite_64MB.bin", PAYLOAD_1KB, 0),
+            criterion::BatchSize::PerIteration,
+        )
+    });
+    group.sample_size(100);
+
+    // The same overwrite of a file that has been read since it was written,
+    // as a file written to be read usually has. Where the host scans a
+    // changed file when it is next opened, that read has paid for the scan.
+    let read_since = tmp.path().join("data/overwrite_64KB.bin");
+    let content = vec![b'o'; 64 << 10];
+    group.bench_function("nexus_overwrite_64KB_after_a_read", |b| {
+        b.iter_batched(
+            || std::fs::read(&read_since).unwrap(),
+            |_| write("/overwrite_64KB.bin", &content, 0),
+            criterion::BatchSize::PerIteration,
+        )
+    });
+
+    // An append replaces nothing. Each one starts from a file of one chunk.
+    let chunk = vec![b'a'; 256 << 10];
+    write("/append.bin", &chunk, 0);
+    let appended = tmp.path().join("data/append.bin");
+    group.bench_function("nexus_append_256KB", |b| {
+        b.iter_batched(
+            || std::fs::write(&appended, &chunk).unwrap(),
+            |()| write("/append.bin", &chunk, chunk.len() as u64),
+            criterion::BatchSize::PerIteration,
+        )
     });
 
     // OS baseline: write new
