@@ -336,3 +336,75 @@ impl RetiredSessions {
             .map(|(_, live)| Arc::clone(live))
     }
 }
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    use crate::tests::{req, ScriptedSpawn};
+    use crate::{ManagedAgentService, RustService};
+    use dashmap::try_result::TryResult;
+    use kernel::kernel::Kernel;
+
+    #[test]
+    fn final_delivery_remains_addressable_during_host_retirement() {
+        let kernel = Arc::new(Kernel::new());
+        let svc =
+            ManagedAgentService::install_returning(&kernel, Some(Arc::new(ScriptedSpawn))).unwrap();
+        let mut request = req("receipt-handoff");
+        request.session_protocol = Some(LIVE_SESSION_PROTOCOL.into());
+        let started = svc.start_session_for(request, Some("operator")).unwrap();
+        let channel = started.session_endpoint.unwrap().channel_id;
+        let pid = started.session_id;
+        let ctx = OperationContext::new("ethan", "root", false, Some("operator"), false);
+        let live = svc.live_session(&pid, &channel, &ctx, false).unwrap();
+        live.publish(SessionPayload::Closed {
+            reason: "finished".into(),
+        })
+        .unwrap();
+
+        // Hold publication where another final reader or simultaneous retirement
+        // can contend. Observing the live retired flag pins this exact interval.
+        let publication = svc.retired_sessions.0.lock();
+        let visible = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| kernel.agent_registry().kill(&pid, 0));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut retired = live.state.lock();
+            while !retired.retired {
+                if live
+                    .output_ready
+                    .wait_until(&mut retired, deadline)
+                    .timed_out()
+                {
+                    break;
+                }
+            }
+            let retiring = retired.retired;
+            drop(retired);
+            let missing = matches!(svc.spawn_handles.try_get(&pid), TryResult::Absent);
+            drop(publication);
+            worker.join().unwrap().unwrap();
+            assert!(
+                retiring,
+                "the registered termination observer must reach receipt publication"
+            );
+            !missing
+        });
+        assert!(
+            visible,
+            "attachment absent from the active registry before retired publication"
+        );
+        let request = serde_json::json!({"session_id":pid,"channel_id":channel,"after_sequence":0,"timeout_ms":0});
+        let response = svc
+            .dispatch("session_read_v1", request.to_string().as_bytes(), &ctx)
+            .unwrap();
+        let delivery: ReadSessionResponse = serde_json::from_slice(&response).unwrap();
+        assert!(delivery.retired && delivery.closed);
+        assert!(matches!(
+            delivery.frames.as_slice(),
+            [DeliveryFrame {
+                payload: SessionPayload::Closed { .. },
+                ..
+            }]
+        ));
+    }
+}
