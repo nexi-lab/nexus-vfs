@@ -111,6 +111,13 @@ impl ZoneDeletionRegistry {
         Ok(record.info())
     }
 
+    /// Take over the deletions of the registry this node kept before this
+    /// one, returning how many were copied. A zone both registries record
+    /// keeps this registry's record.
+    pub(crate) fn adopt(&self, earlier: &ZoneDeletionRegistry) -> Result<usize, String> {
+        Ok(self.store.adopt_missing(&earlier.store)?.copied)
+    }
+
     /// Recover the committed decision for an exact operation at one quorum read point.
     pub(crate) fn deletion_for_operation(
         &self,

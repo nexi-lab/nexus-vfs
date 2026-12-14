@@ -349,6 +349,59 @@ impl ZoneOpJournal {
         )
     }
 
+    /// Take over the records of the journal this node kept before this one,
+    /// returning how many records changed here. An operation both journals
+    /// hold keeps this journal's record, except that a pending record this
+    /// node may settle takes the outcome the earlier journal recorded for the
+    /// same request.
+    pub(crate) fn adopt(&self, earlier: &ZoneOpJournal) -> Result<usize, String> {
+        let adoption = self.store.adopt_missing(&earlier.store)?;
+        let mut adopted = adoption.copied;
+        for record in adoption.divergent {
+            let (Ok(theirs), Ok(ours)) = (
+                serde_json::from_slice::<JournalRecord>(&record.source),
+                serde_json::from_slice::<JournalRecord>(&record.kept),
+            ) else {
+                tracing::error!(
+                    operation_id = %record.key,
+                    "a journal record of this operation cannot be decoded; this journal's \
+                     record stands"
+                );
+                continue;
+            };
+            if !ours.matches(
+                &theirs.operation_id,
+                &theirs.kind,
+                &theirs.zone_id,
+                theirs.payload_hash(),
+            ) {
+                tracing::error!(
+                    operation_id = %record.key,
+                    "the earlier journal holds a different request under this operation ID; \
+                     this journal's record stands and a retry of the earlier request is refused"
+                );
+                continue;
+            }
+            // An operation addressed to another member is that member's to settle.
+            if ours.status != STATUS_PENDING
+                || ours
+                    .require_membership_executor(Some(self.store.member()))
+                    .is_err()
+            {
+                continue;
+            }
+            let outcome = match (theirs.status.as_str(), &theirs.receipt, &theirs.error) {
+                (STATUS_COMPLETED, Some(receipt), _) => JournalUpdate::Complete(receipt),
+                (STATUS_REJECTED, _, Some(reason)) => JournalUpdate::Reject(reason),
+                _ => continue,
+            };
+            if self.transition(&record.key, outcome)?.is_none() {
+                adopted += 1;
+            }
+        }
+        Ok(adopted)
+    }
+
     /// Read local state after this node's own writes are visible.
     pub fn get(&self, operation_id: &str) -> Result<Option<JournalRecord>, String> {
         Self::decode(operation_id, self.store.get(operation_id)?)
