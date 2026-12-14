@@ -140,6 +140,25 @@ pub enum MetaStoreError {
     OutcomeUnknown(String),
 }
 
+impl MetaStoreError {
+    /// Whether this answer to [`MetaStore::put`] says that the store holds
+    /// none of the write.
+    ///
+    /// A caller that changed other state ahead of the write may put that
+    /// state back only when this is true. [`Self::OutcomeUnknown`] and
+    /// [`Self::Visibility`] both leave open that the write is stored. It
+    /// holds for the stores a path-addressed file commits through, as `put`
+    /// requires of them. It does not hold for an operation a store carries
+    /// out in several steps, such as the default [`MetaStore::rename_path`],
+    /// nor for `RemoteMetaStore`, which reports a lost answer as `IOError`.
+    pub fn nothing_stored(&self) -> bool {
+        matches!(
+            self,
+            Self::IOError(_) | Self::Unavailable(_) | Self::NotFound(_)
+        )
+    }
+}
+
 /// An error that carries its own message.
 ///
 /// It had only `Debug`, so every site that wanted to report one either printed
@@ -239,6 +258,12 @@ pub trait MetaStore: Send + Sync {
     fn get(&self, path: &str) -> Result<Option<FileMetadata>, MetaStoreError>;
 
     /// Put metadata at a path (insert or update).
+    ///
+    /// The kernel changes a path-addressed file ahead of this call and puts
+    /// it back when [`MetaStoreError::nothing_stored`] holds for the error.
+    /// A store behind such files returns one of those errors only when it
+    /// knows the row was not stored, and [`MetaStoreError::OutcomeUnknown`]
+    /// when it cannot tell.
     fn put(&self, path: &str, metadata: FileMetadata) -> Result<(), MetaStoreError>;
 
     /// Delete metadata at a path. Returns true if it existed.
@@ -252,6 +277,8 @@ pub trait MetaStore: Send + Sync {
 
     /// Batch put: store multiple metadata records.
     /// Default impl loops single puts. Override for single-transaction batch.
+    /// An error says nothing about the rows ahead of the one that failed:
+    /// this default has stored them.
     fn put_batch(&self, items: &[(String, FileMetadata)]) -> Result<(), MetaStoreError> {
         for (path, meta) in items {
             self.put(path, meta.clone())?;
