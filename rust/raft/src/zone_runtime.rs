@@ -31,6 +31,9 @@ use crate::zone_manager::{
 use crate::zone_op_journal::{BeginOutcome, JournalError, JournalRecord, ZoneOpJournal};
 
 #[cfg(test)]
+#[path = "zone_runtime/adoption_tests.rs"]
+mod adoption_tests;
+#[cfg(test)]
 #[path = "zone_runtime/local_root_tests.rs"]
 mod local_root_tests;
 
@@ -803,6 +806,30 @@ impl ZoneRuntimeBackend {
             &req.zone_id,
             deprovision_receipt(&header.operation_id, &req.zone_id, &decision),
         )
+    }
+
+    /// Take over the deletion registry and operation journal this node kept
+    /// in its private root before it had these stores, returning how many
+    /// records changed here. Deletions go first, so the journal never reports
+    /// a zone deprovisioned ahead of the record that keeps it deleted.
+    pub fn adopt_local_root(&self) -> Result<usize, String> {
+        let root = self
+            .zm
+            .get_zone(contracts::ROOT_ZONE_ID)
+            .ok_or("local root is not open")?;
+        let mut adopted = 0;
+        if let Some(deletions) = &self.deletions {
+            adopted += deletions.adopt(&ZoneDeletionRegistry::new(
+                root.consensus_node(),
+                root.runtime_handle(),
+                self.zm.node_id(),
+            ))?;
+        }
+        adopted += self.journal.adopt(&ZoneOpJournal::new(
+            root.consensus_node(),
+            root.runtime_handle(),
+        ))?;
+        Ok(adopted)
     }
 
     /// Journal lookup for a lost response (R8).

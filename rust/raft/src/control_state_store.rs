@@ -29,6 +29,21 @@ pub struct ControlStateStore {
     namespace: &'static str,
 }
 
+/// What [`ControlStateStore::adopt_missing`] did.
+#[derive(Default)]
+pub(crate) struct Adoption {
+    /// Records the store lacked and now holds.
+    pub copied: usize,
+    /// Keys both stores hold with different values.
+    pub divergent: Vec<Divergent>,
+}
+
+pub(crate) struct Divergent {
+    pub key: String,
+    pub source: Vec<u8>,
+    pub kept: Vec<u8>,
+}
+
 impl ControlStateStore {
     /// Construct against a running `ZoneConsensus` (the control zone) + its
     /// runtime, scoped to `namespace` (a `contracts::CONTROL_NS_*`).
@@ -120,6 +135,48 @@ impl ControlStateStore {
     pub fn list_linearizable(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
         let ns = self.namespace;
         self.read_linearizable(move |sm| sm.list_control_state(ns).map_err(|e| e.to_string()))?
+    }
+
+    /// Copy the records `source` holds in this namespace that this store
+    /// lacks, byte for byte. A key both hold keeps this store's value.
+    ///
+    /// For namespaces whose records are never deleted. `source` is read at a
+    /// ReadIndex, so a replica that has just restarted reports all it
+    /// committed. This store is read from its applied state: a record seen
+    /// there stays, and one not yet applied is settled by the put-if-absent,
+    /// which the log orders. A store that already holds every source record
+    /// therefore needs no quorum.
+    pub(crate) fn adopt_missing(&self, source: &ControlStateStore) -> Result<Adoption, String> {
+        debug_assert_eq!(self.namespace, source.namespace);
+        let ns = self.namespace;
+        let mut adoption = Adoption::default();
+        let records = source
+            .list_linearizable()
+            .map_err(|e| format!("adopt({ns}): the earlier store: {e}"))?;
+        if records.is_empty() {
+            return Ok(adoption);
+        }
+        let mut held: std::collections::HashMap<_, _> = self.list()?.into_iter().collect();
+        for (key, value) in records {
+            let kept = match held.remove(&key) {
+                Some(kept) => kept,
+                None if self.put_if_absent(&key, &value)? => {
+                    adoption.copied += 1;
+                    continue;
+                }
+                None => self.get(&key)?.ok_or_else(|| {
+                    format!("adopt({ns}/{key}): the insert was refused and the key is absent")
+                })?,
+            };
+            if kept != value {
+                adoption.divergent.push(Divergent {
+                    key,
+                    source: value,
+                    kept,
+                });
+            }
+        }
+        Ok(adoption)
     }
 
     /// Upsert (rotation-friendly): replaces any existing value at `key`.
