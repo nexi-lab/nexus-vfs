@@ -21,7 +21,8 @@ mod common;
 
 use std::time::Duration;
 
-use common::{await_replicated, free_port, Daemon, Vfs, LOG_FILTER};
+use common::{await_replicated, free_port, Daemon, Vfs, ZoneRuntime, LOG_FILTER};
+use nexus_raft::transport::{ClientConfig, RaftApiClient};
 
 const ZONE: &str = "sharedzone";
 const MOUNT: &str = "/agents";
@@ -281,4 +282,146 @@ async fn mailbox_write_wakes_a_peers_parked_sys_watch_both_directions() {
         leaderless.is_err(),
         "a wal-stream write with no leader MUST fail loud, not silently accept undeliverable bytes"
     );
+}
+
+/// Every file under `dir` named `name`.
+fn named(dir: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(named(&path, name));
+        } else if path.file_name().is_some_and(|file| file == name) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// Whether the node at `port` says it leads the shared zone. A node that
+/// cannot answer does not.
+async fn leads(port: u16) -> bool {
+    let Ok(client) =
+        RaftApiClient::connect(&format!("http://127.0.0.1:{port}"), ClientConfig::default()).await
+    else {
+        return false;
+    };
+    client
+        .with_zone_id(ZONE.into())
+        .get_cluster_info()
+        .await
+        .is_ok_and(|info| info.is_leader)
+}
+
+/// A regular file overwritten while its zone has no leader to commit through.
+/// The write fails, and the file reads as it did before: on the writer's disk
+/// at once, and through the mount once the zone has a leader again.
+///
+/// The node that stays up is a voting follower. It learns that it has no
+/// leader and refuses the write. A leader that had lost its quorum, or a
+/// learner, would report a write whose outcome it cannot know, and such a
+/// write keeps its bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_overwrite_with_no_leader_fails_and_leaves_the_file_as_it_was() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (founder, joiner, mut fc, mut jc, fport, jport) = boot_federation(tmp.path()).await;
+    for port in [fport, jport] {
+        let mut zones = ZoneRuntime::dial_ready(port, BUDGET).await;
+        tokio::time::timeout(BUDGET, async {
+            loop {
+                let status = zones.zone_status(ZONE, "").await.ok();
+                let facts = status.and_then(|status| status.cluster);
+                if facts.is_some_and(|facts| facts.voter_count == 2) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("both nodes vote in the shared zone");
+    }
+
+    // Each node writes a file of its own, so whichever stays up holds one.
+    let (fpath, jpath) = (
+        format!("{MOUNT}/ledger-founder.txt"),
+        format!("{MOUNT}/ledger-joiner.txt"),
+    );
+    fc.write_file(&fpath, b"original", "")
+        .await
+        .expect("founder write");
+    jc.write_file(&jpath, b"original", "")
+        .await
+        .expect("joiner write");
+    let fgen = fc.stat(&fpath, "").await.expect("stat").gen;
+    let jgen = jc.stat(&jpath, "").await.expect("stat").gen;
+
+    let home = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+    let (fdata, fid, jdata, jid) = (home("f-data"), home("f-id"), home("j-data"), home("j-id"));
+    let (faddr, jaddr) = (format!("127.0.0.1:{fport}"), format!("127.0.0.1:{jport}"));
+    let mounts = format!("{MOUNT}={ZONE}");
+
+    // The leader is found and stopped at once, so the lead has no time to move.
+    let founder_leads = tokio::time::timeout(BUDGET, async {
+        loop {
+            match (leads(fport).await, leads(jport).await) {
+                (true, false) => break true,
+                (false, true) => break false,
+                _ => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    })
+    .await
+    .expect("the shared zone has one leader");
+    let (leader, _follower, mut client, port, data, path, acknowledged) = if founder_leads {
+        (founder, joiner, jc, jport, &jdata, &jpath, jgen)
+    } else {
+        (joiner, founder, fc, fport, &fdata, &fpath, fgen)
+    };
+    drop(leader);
+    tokio::time::sleep(Duration::from_secs(2)).await; // let the survivor observe the loss
+    assert!(!leads(port).await, "the node that stayed up took the lead");
+
+    assert!(
+        client.write_file(path, b"modified", "").await.is_err(),
+        "an overwrite with no leader was acknowledged"
+    );
+    let name = path.rsplit('/').next().unwrap();
+    let copies = named(std::path::Path::new(data), name);
+    assert!(!copies.is_empty(), "the writer holds no file for its write");
+    for copy in &copies {
+        let bytes = std::fs::read(copy).expect("read the writer's file");
+        assert_eq!(bytes, b"original", "{}", copy.display());
+    }
+
+    let _returned = if founder_leads {
+        Daemon::spawn(
+            &["--bind-addr", &faddr],
+            &founder_env(&fdata, &fid, &faddr, &mounts),
+        )
+    } else {
+        Daemon::spawn(
+            &["--bind-addr", &jaddr],
+            &joiner_env(&jdata, &jid, &jaddr, &faddr),
+        )
+    };
+    let read = tokio::time::timeout(BUDGET, async {
+        loop {
+            if let Ok(bytes) = client.read_file(path, "").await {
+                break bytes;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    })
+    .await
+    .expect("the file is readable once the zone has a leader");
+    assert_eq!(read, b"original");
+    assert_eq!(client.stat(path, "").await.expect("stat").gen, acknowledged);
+    tokio::time::timeout(BUDGET, async {
+        while client.write_file(path, b"rewritten", "").await.is_err() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    })
+    .await
+    .expect("the file is writable once the zone has a leader");
+    assert_eq!(client.read_file(path, "").await.unwrap(), b"rewritten");
 }
