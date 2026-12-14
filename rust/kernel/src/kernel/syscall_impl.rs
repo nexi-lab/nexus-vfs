@@ -20,8 +20,9 @@ use crate::lock_manager::{LockManager, LockMode};
 use crate::meta_store::{FileMetadata, DT_DIR, DT_MOUNT, DT_PIPE, DT_REG, DT_STREAM};
 
 use super::{
-    validate_path_fast, Kernel, KernelError, OperationContext, SysCopyResult, SysMkdirResult,
-    SysReadResult, SysRenameResult, SysRmdirResult, SysUnlinkResult, SysWriteResult,
+    pre_image, validate_path_fast, Kernel, KernelError, OperationContext, SysCopyResult,
+    SysMkdirResult, SysReadResult, SysRenameResult, SysRmdirResult, SysUnlinkResult,
+    SysWriteResult,
 };
 
 fn read_metadata(
@@ -1395,24 +1396,40 @@ impl Kernel {
         } else {
             effective_content_id
         };
+        // A path-addressed file changes here, ahead of the generation that
+        // names its new bytes. What the write replaces is kept until the
+        // metastore has answered, and goes back if nothing was stored.
+        let mut replaced = None;
         let write_result = match resolved_backend {
             Some(backend) => {
                 let store =
                     store.ok_or_else(|| KernelError::IOError("no metastore wired".into()))?;
+                replaced = pre_image::capture(
+                    backend.as_ref(),
+                    &effective_content_id,
+                    input.offset,
+                    input.content.len(),
+                )?;
                 match backend.write_content(
                     input.content,
                     &effective_content_id,
                     input.ctx,
                     input.offset,
                 ) {
-                    Ok(wr) => Some((store, wr)),
+                    Ok(wr) => {
+                        if let Some(replaced) = replaced.as_mut() {
+                            replaced.written();
+                        }
+                        Some((store, wr))
+                    }
                     Err(storage_err) => {
                         // Storage/backend-level failure (connector wrapper raised a
                         // BackendError, disk full, permission denied, etc.). Surface
                         // the error to Python so callers can react (F2 C4 / Issue
                         // #3765 Cat-7 regression — previous code silently swallowed
                         // this via ``.ok()``).
-                        return Err(KernelError::BackendError(format!("{storage_err:?}")));
+                        let error = KernelError::BackendError(format!("{storage_err:?}"));
+                        return Err(pre_image::undo(replaced, error));
                     }
                 }
             }
@@ -1431,7 +1448,10 @@ impl Kernel {
                 // DCache → metastore fallback ensures accuracy even on cold
                 // dcache (matches the authority that Python metadata.get()
                 // had before this crossing elimination).
-                let old_entry = read_metadata(Some(store), input.path)?;
+                let old_entry = match read_metadata(Some(store), input.path) {
+                    Ok(entry) => entry,
+                    Err(error) => return Err(pre_image::undo(replaced, error)),
+                };
                 let meta = self.replacement_file_metadata(
                     input.path,
                     &input.route.zone_id,
@@ -1442,12 +1462,17 @@ impl Kernel {
                 // Atomic commit — metastore (raft) write. Hot path: bypass
                 // the routing wrapper and dispatch through the trait via
                 // route.metastore (already resolved above).
-                store.put(input.path, meta).map_err(|error| {
-                    KernelError::from_metastore(
-                        &error,
-                        format!("metastore_put({}): {error}", input.path),
-                    )
-                })?;
+                if let Err(refusal) = store.put(input.path, meta) {
+                    let error = KernelError::from_metastore(
+                        &refusal,
+                        format!("metastore_put({}): {refusal}", input.path),
+                    );
+                    return Err(if refusal.nothing_stored() {
+                        pre_image::undo(replaced, error)
+                    } else {
+                        error
+                    });
+                }
 
                 if let Some(physical_path) = result
                     .content_id
@@ -2750,8 +2775,9 @@ impl Kernel {
         if let Err(e) = put_result {
             // Metastore failed after bytes were written to the destination backend.
             // Restore tracked PAS destinations. Only delete the destination if this
-            // operation created previously untracked bytes.
-            let rollback_err = if wrote_dst_bytes {
+            // operation created previously untracked bytes. An answer that leaves
+            // the row possibly stored keeps the copied bytes.
+            let rollback_err = if wrote_dst_bytes && e.nothing_stored() {
                 if let Some(old_bytes) = old_dst_content.as_ref() {
                     dst_route.backend.as_ref().map(|b| {
                         b.write_content(old_bytes, &dst_route.backend_path, ctx, 0)
@@ -3364,6 +3390,9 @@ impl Kernel {
         // 4. Write each item — collect metadata for batch put
         // Keep the original request index and its resolved route through commit.
         let mut batch_meta = Vec::new();
+        // What each item's write replaced, until its row is stored.
+        let mut replaced: Vec<Option<pre_image::PreImage>> = Vec::new();
+        replaced.resize_with(n, || None);
 
         for (i, (req, route_opt)) in reqs.iter().zip(routes.iter()).enumerate() {
             if let Some(e) = pre_errors[i].take() {
@@ -3418,6 +3447,15 @@ impl Kernel {
                 results.push(Err(KernelError::IOError("no metastore wired".into())));
                 continue;
             }
+            if let Some(backend) = route.backend.as_deref() {
+                match pre_image::capture(backend, &route.backend_path, 0, effective_content.len()) {
+                    Ok(before) => replaced[i] = before,
+                    Err(error) => {
+                        results.push(Err(error));
+                        continue;
+                    }
+                }
+            }
             let write_result = match route
                 .backend
                 .as_ref()
@@ -3428,17 +3466,21 @@ impl Kernel {
             {
                 Ok(written) => written,
                 Err(error) => {
-                    results.push(Err(KernelError::BackendError(format!("{error:?}"))));
+                    let error = KernelError::BackendError(format!("{error:?}"));
+                    results.push(Err(pre_image::undo(replaced[i].take(), error)));
                     continue;
                 }
             };
 
             match write_result {
                 Some(wr) => {
+                    if let Some(replaced) = replaced[i].as_mut() {
+                        replaced.written();
+                    }
                     let batch_old_entry = match read_metadata(store, &req.path) {
                         Ok(entry) => entry,
                         Err(error) => {
-                            results.push(Err(error));
+                            results.push(Err(pre_image::undo(replaced[i].take(), error)));
                             continue;
                         }
                     };
@@ -3488,33 +3530,40 @@ impl Kernel {
             for (idx, route, meta) in batch_meta {
                 let path = &reqs[idx].path;
                 if let Some(store) = route.metastore.as_deref() {
-                    let put_res = store
-                        .put(path, meta)
-                        .map_err(|e| KernelError::from_metastore(&e, e.to_string()));
-                    if let Err(error) = put_res {
-                        results[idx] = Err(error);
+                    if let Err(refusal) = store.put(path, meta) {
+                        let error = KernelError::from_metastore(&refusal, refusal.to_string());
+                        results[idx] = Err(if refusal.nothing_stored() {
+                            pre_image::undo(replaced[idx].take(), error)
+                        } else {
+                            error
+                        });
                     }
+                    replaced[idx] = None;
                 } else {
                     global_items.push((path.clone(), meta));
                     global_idx.push(idx);
                 }
             }
-            if !global_items.is_empty() {
-                let put_result = global_store
-                    .as_ref()
-                    .ok_or_else(|| KernelError::IOError("no metastore wired".into()))
-                    .and_then(|ms| {
-                        ms.put_batch(&global_items).map_err(|error| {
-                            KernelError::from_metastore(
-                                &error,
-                                format!("metastore_put_batch: {error:?}"),
-                            )
-                        })
+            // An item is in this list only if its write found a metastore.
+            let shared = global_store.as_ref().filter(|_| !global_items.is_empty());
+            if let Some(Err(refusal)) = shared.map(|ms| ms.put_batch(&global_items)) {
+                let error = KernelError::from_metastore(
+                    &refusal,
+                    format!("metastore_put_batch: {refusal:?}"),
+                );
+                for (idx, (path, proposed)) in global_idx.into_iter().zip(&global_items) {
+                    // A batch can fail part-way, with earlier rows stored. A
+                    // file goes back only when its row was read and is still
+                    // older than the one proposed.
+                    let unstored = refusal.nothing_stored()
+                        && shared.is_some_and(|ms| {
+                            matches!(ms.get(path), Ok(row) if row.as_ref().is_none_or(|row| row.gen < proposed.gen))
+                        });
+                    results[idx] = Err(if unstored {
+                        pre_image::undo(replaced[idx].take(), error.clone())
+                    } else {
+                        error.clone()
                     });
-                if let Err(error) = put_result {
-                    for idx in global_idx {
-                        results[idx] = Err(error.clone());
-                    }
                 }
             }
         }

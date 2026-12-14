@@ -91,7 +91,8 @@ fn require_metadata_success(
         CommandResult::Error(error) => Err(MetaStoreError::IOError(format!(
             "{operation} rejected: {error}"
         ))),
-        _ => Err(MetaStoreError::IOError(format!(
+        // The entry committed, and this answer does not say what it did.
+        _ => Err(MetaStoreError::OutcomeUnknown(format!(
             "{operation}: unexpected apply result"
         ))),
     }
