@@ -108,6 +108,7 @@ mod mount;
 mod observability;
 mod peer_content;
 mod plugins;
+mod pre_image;
 mod rename_drain;
 mod stat;
 pub mod syscall;
