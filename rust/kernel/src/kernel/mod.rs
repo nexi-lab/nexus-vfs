@@ -137,6 +137,7 @@ pub use native_lookup::NativeSourcePath;
 mod observability;
 mod peer_content;
 mod plugins;
+mod pre_image;
 mod readdir;
 pub use readdir::{NativeDirectoryObservation, PeerDirectory, SelectedDirectory};
 mod rename_drain;
