@@ -46,6 +46,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
+    // The daemon's --allow-storage-upgrade. The step cannot be taken back, so
+    // a value that is neither a yes nor a no stops the witness.
+    let allow_storage_upgrade = match env::var("NEXUS_ALLOW_STORAGE_UPGRADE") {
+        Err(_) => false,
+        Ok(value) => match value.to_ascii_lowercase().as_str() {
+            "1" | "y" | "yes" | "t" | "true" | "on" => true,
+            "" | "0" | "n" | "no" | "f" | "false" | "off" => false,
+            _ => {
+                return Err(
+                    format!("NEXUS_ALLOW_STORAGE_UPGRADE is neither yes nor no: {value:?}").into(),
+                )
+            }
+        },
+    };
+
     let hostname = env::var("NEXUS_HOSTNAME")
         .unwrap_or_else(|_| gethostname::gethostname().to_string_lossy().into_owned());
     let node_id = nexus_raft::transport::hostname_to_node_id(&hostname);
@@ -122,15 +137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // outbound StepMessage.sender_address and registered as this
         // witness's member address in every zone it joins.
         let mut registry = WitnessZoneRegistry::new(data_path.clone(), node_id, tls_config.clone());
-        // The daemon's --allow-storage-upgrade, read as the daemon reads its
-        // variable: set, and not a word for "no".
-        let allowed = env::var("NEXUS_ALLOW_STORAGE_UPGRADE").is_ok_and(|value| {
-            !matches!(
-                value.to_ascii_lowercase().as_str(),
-                "" | "0" | "n" | "no" | "f" | "false" | "off"
-            )
-        });
-        if allowed {
+        if allow_storage_upgrade {
             registry.allow_storage_upgrade();
         }
         registry.set_peers(peers.clone());

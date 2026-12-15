@@ -221,6 +221,30 @@ async fn a_mount_stays_flat_while_a_member_of_its_parent_may_not_upgrade() {
     stop(leader).await;
 }
 
+/// Selecting a reader changes every member's disk. The members are all asked
+/// first, so a refusal leaves each store as it was, and names the member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_reader_is_selected_while_a_member_may_not_upgrade() {
+    let founder = Node::new();
+    let member = Node::new();
+    let [leader, peer] = mixed_zone(&founder, &member).await;
+
+    let refused = consensus(&leader)
+        .prepare_mount_reference_members()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains(&format!("member {} keeps its store", member.id)),
+        "{refused}"
+    );
+    for node in [&founder, &member] {
+        assert_eq!(readers_of(node, ZONE).await, Vec::<i32>::new());
+    }
+    stop(peer).await;
+    stop(leader).await;
+}
+
 /// A parent that owns its namespace mounts only enrolled targets. A target
 /// whose member may not upgrade cannot enroll, so the mount is refused before
 /// the parent records anything, and it says what it waits for.

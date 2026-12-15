@@ -22,6 +22,15 @@ pub(crate) enum DeclarationMode {
     Reconcile,
 }
 
+/// Why a mount of `target` in `parent` is refused while a member of `group`
+/// keeps that zone in the released format.
+pub(crate) fn mount_waits_for(parent: &str, target: &str, group: &str) -> String {
+    format!(
+        "mounting '{target}' in '{parent}' waits for every member of '{group}' to run this \
+         release with --allow-storage-upgrade"
+    )
+}
+
 impl ZoneHandle {
     /// Bind a namespace to one physical history. Concurrent founders and cold
     /// retries use the committed identity of that history.
@@ -291,7 +300,11 @@ impl ZoneHandle {
                 }
                 // An enrolled target grants only to an owned namespace.
                 if !ownable {
-                    return Err(RaftError::StorageUpgradeNotAllowed);
+                    return Err(RaftError::ProposalRejected(mount_waits_for(
+                        self.zone_id(),
+                        target.zone_id(),
+                        self.zone_id(),
+                    )));
                 }
                 let occupied = tokio::task::spawn_blocking(move || inventory.first_mount_path())
                     .await
@@ -318,7 +331,11 @@ impl ZoneHandle {
                 if grants == TargetGrants::Unenrolled
                     && !target.node.group_storage_upgradable().await?
                 {
-                    return Err(RaftError::StorageUpgradeNotAllowed);
+                    return Err(RaftError::ProposalRejected(mount_waits_for(
+                        self.zone_id(),
+                        target.zone_id(),
+                        target.zone_id(),
+                    )));
                 }
                 if !self
                     .node

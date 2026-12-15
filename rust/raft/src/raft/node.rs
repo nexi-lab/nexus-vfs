@@ -1777,9 +1777,10 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     ///
     /// A comparison against an absent row is the create-only command once
     /// every member's store may leave the format the previous release reads.
-    /// Until then it stays the comparison that release makes. The leader
-    /// decides, so a member forwards the comparison as its caller wrote it.
-    /// Log replay uses the stored command.
+    /// Until then it stays the comparison that release makes, also when the
+    /// group refuses the create-only command after all. The leader decides,
+    /// so a member forwards the comparison as its caller wrote it. Log replay
+    /// uses the stored command.
     pub(crate) async fn propose_as_leader(
         &self,
         command: &Command,
@@ -1796,7 +1797,13 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                     key: key.clone(),
                     value: value.clone(),
                 };
-                return self.submit_as_leader(&create, deadline).await;
+                match self.submit_as_leader(&create, deadline).await {
+                    // Nothing entered the log, and there is time left to submit.
+                    Err(RaftError::ProposalRejected(_))
+                        if tokio::time::Instant::now() < deadline
+                            && self.keeps_released_creates() => {}
+                    result => return result,
+                }
             }
         }
         self.submit_as_leader(command, deadline).await

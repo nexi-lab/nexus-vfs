@@ -242,9 +242,16 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 reader != crate::raft::MemberReader::MetadataPresence,
             ) {
                 for address in &remote {
+                    // A member that may not leave the released format offers
+                    // no newer codec at all.
                     let may = context
                         .client_pool
-                        .may_leave_released_format(address, &context.zone_id)
+                        .recipient_offers_log_codec(
+                            address,
+                            &context.zone_id,
+                            crate::raft::MemberReader::MetadataPresence,
+                            observed.data_learner(&context.zone_id, address.id, None),
+                        )
                         .await
                         .map_err(|error| ReplicaPreparationError::Member {
                             member: address.id,
@@ -252,8 +259,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                         })?;
                     if !may {
                         return Err(RaftError::ProposalRejected(format!(
-                            "member {} keeps its store of '{}' in the released format; every \
-                             member has to be started with --allow-storage-upgrade",
+                            "member {} keeps its store of '{}' in the released format; the \
+                             zone leaves it once every member runs this release with \
+                             --allow-storage-upgrade",
                             address.id, context.zone_id,
                         ))
                         .into());
