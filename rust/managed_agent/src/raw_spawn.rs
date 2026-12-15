@@ -30,6 +30,7 @@ use super::{
 struct SubprocessHandle {
     transport: SessionTransport,
     durable: Arc<SessionBinding>,
+    managed_child: bool,
     cancel: parking_lot::Mutex<Option<oneshot::Sender<()>>>,
 }
 
@@ -44,6 +45,15 @@ impl SpawnHandle for SubprocessHandle {
     }
     fn durable_session_id(&self) -> Option<String> {
         self.durable.id()
+    }
+
+    fn prepared_resume_session_id(&self) -> Option<String> {
+        match self.durable.as_ref() {
+            SessionBinding::Acp(binding) if self.managed_child => {
+                binding.prepared_resume().map(str::to_owned)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -454,6 +464,7 @@ impl KernelRawSpawn {
             Box::new(SubprocessHandle {
                 transport: transport.clone(),
                 durable: Arc::clone(&durable),
+                managed_child,
                 cancel: parking_lot::Mutex::new(Some(cancel_tx)),
             }),
             None,
