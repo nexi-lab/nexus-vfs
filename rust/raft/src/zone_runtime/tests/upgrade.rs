@@ -670,8 +670,9 @@ fn restating_an_older_whole_zone_mount_keeps_its_exact_row_and_reference_count()
 }
 
 /// A mount needs both zones in one form. With one side already in the newer
-/// form and the other held in the released one, the request is refused before
-/// anything is recorded, and it names the zone it waits for.
+/// form and the other held in the released one, a node that may not upgrade
+/// refuses the request before anything is recorded, and names the store it
+/// would have to take out of the released format.
 #[test]
 fn a_mount_between_a_released_zone_and_a_newer_one_waits_for_the_released_zone() {
     use crate::raft::NewZone;
@@ -733,7 +734,7 @@ fn a_mount_between_a_released_zone_and_a_newer_one_waits_for_the_released_zone()
         let refused = mount(&backend, parent, path, target, id).unwrap_err();
         assert!(
             matches!(&refused, ZoneRuntimeError::RecoveryRequired(reason)
-                if reason.contains("every member of 'plain'")
+                if reason.contains("this node's store of 'plain'")
                     && reason.contains("--allow-storage-upgrade")),
             "{refused:?}"
         );

@@ -190,11 +190,12 @@ async fn a_zone_keeps_the_released_format_while_its_witness_may_not_upgrade() {
     stop(leader).await;
 }
 
-/// An owned mount takes the stores of the parent's group and of the target's
-/// out of the released format. While a member of the parent may not leave it,
-/// the mount is the flat mount of the previous release and no store changes.
+/// A node that may upgrade asks for an owned mount, as this release always
+/// has. The mount's parent cannot own a namespace while one of its members
+/// may not upgrade, so the request is refused: nothing is published and no
+/// store changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_mount_stays_flat_while_a_member_of_its_parent_may_not_upgrade() {
+async fn a_mount_through_an_allowed_node_waits_for_a_member_that_may_not_upgrade() {
     let founder = Node::new();
     let member = Node::new();
     let [leader, peer] = mixed_zone(&founder, &member).await;
@@ -202,17 +203,18 @@ async fn a_mount_stays_flat_while_a_member_of_its_parent_may_not_upgrade() {
         .found_federation_zone("library")
         .expect("found target");
 
-    mount(&leader, ZONE, "/shelf", "library").await.unwrap();
-
-    assert_eq!(
-        mounted_at(&leader, ZONE, "/shelf").await.as_deref(),
-        Some("library")
-    );
-    eventually("the member to hold the mount row", || async {
-        mounted_at(&peer, ZONE, "/shelf").await.is_some()
-    })
-    .await;
-    assert_eq!(links(&leader, "library").await, Some(1));
+    for _ in 0..2 {
+        let refused = mount(&leader, ZONE, "/shelf", "library")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains(&format!("member {} keeps its store", member.id)),
+            "{refused}"
+        );
+        assert_eq!(mounted_at(&leader, ZONE, "/shelf").await, None);
+    }
+    assert_eq!(links(&leader, "library").await, Some(0));
     for node in [&founder, &member] {
         assert_eq!(readers_of(node, ZONE).await, Vec::<i32>::new());
     }
@@ -246,8 +248,8 @@ async fn no_reader_is_selected_while_a_member_may_not_upgrade() {
 }
 
 /// A parent that owns its namespace mounts only enrolled targets. A target
-/// whose member may not upgrade cannot enroll, so the mount is refused before
-/// the parent records anything, and it says what it waits for.
+/// whose member may not upgrade cannot enroll, so the mount is not published,
+/// the target's stores stay as they were, and the refusal names the member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_owned_namespace_refuses_a_target_whose_member_may_not_upgrade() {
     let founder = Node::new();
