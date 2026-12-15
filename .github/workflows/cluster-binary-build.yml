@@ -76,8 +76,8 @@ jobs:
             binary: nexusd-cluster.exe
             operator_binary: nexus-agent-enroll.exe
             operator_artifact_name: nexus-agent-enroll-windows-x86_64-operator-agent-enrollment
-            max_size_bytes: 21561344  # 20.5625 MiB; ~3% over the measured
-                                      # managed-agent cleanup candidate. See rust/profiles/README.md.
+            max_size_bytes: 22216704  # 21.1875 MiB; ~3% over the measured
+                                      # managed-child startup candidate. See rust/profiles/README.md.
 
 
     steps:
