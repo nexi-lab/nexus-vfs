@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{backup::BUDGET, raft_member::Member};
 use nexus_raft::transport::generate_zone_ca;
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{collections::BTreeMap, fs, path::Path};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
@@ -144,7 +144,7 @@ async fn recover_original_routes(node: &Member, home: &Path) {
         manifests.insert(*target, doc);
     }
     let staged = json_output(
-        Command::new(common::bin())
+        common::nexusd()
             .arg("stage-mount-backup")
             .args(manifests.values())
             .arg("--backup-dir")

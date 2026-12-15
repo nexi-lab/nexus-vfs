@@ -4,9 +4,6 @@ mod common;
 #[path = "common/raft_member.rs"]
 mod raft_member;
 
-/// These tests exercise storage formats the previous release cannot read.
-const MEMBERS_UPGRADE_STORAGE: bool = true;
-
 use std::{sync::Arc, time::Duration};
 
 use common::Daemon;

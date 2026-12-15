@@ -36,6 +36,29 @@ pub const DT_STREAM: i32 = 4;
 /// spawn default). A caller can still override with `NEXUS_E2E_INHERIT_LOGS`.
 pub const LOG_FILTER: &str = "info,h2=warn,hyper=warn,tower=warn,tonic=warn";
 
+/// The daemon's `--allow-storage-upgrade`.
+pub const STORAGE_UPGRADE: &str = "NEXUS_ALLOW_STORAGE_UPGRADE";
+
+/// Suites that exercise storage formats the previous release cannot read from
+/// start to end. Every process they start may take its stores out of the
+/// released format. Every other suite runs as an operator who has not allowed
+/// the upgrade runs a node, and names the exceptions where it starts them.
+const UPGRADING_SUITES: [&str; 2] = ["file_byte_origin", "file_member_upgrade"];
+
+/// Whether this test binary is one of the [`UPGRADING_SUITES`].
+pub fn suite_upgrades_storage() -> bool {
+    UPGRADING_SUITES.contains(&env!("CARGO_CRATE_NAME"))
+}
+
+/// This build's command line, with the suite's storage permission.
+pub fn nexusd() -> Command {
+    let mut command = Command::new(bin());
+    if suite_upgrades_storage() {
+        command.env(STORAGE_UPGRADE, "true");
+    }
+    command
+}
+
 /// Path to the built binary — Cargo sets this for the crate's integration tests.
 pub fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_nexusd-cluster")
@@ -229,6 +252,9 @@ impl Daemon {
             cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
         } else {
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        if suite_upgrades_storage() {
+            cmd.env(STORAGE_UPGRADE, "true");
         }
         for (k, v) in env {
             cmd.env(k, v);
@@ -540,6 +566,9 @@ pub fn cli_with_binary(
 ) -> (bool, String, String) {
     let mut cmd = Command::new(binary);
     cmd.args(args);
+    if suite_upgrades_storage() {
+        cmd.env(STORAGE_UPGRADE, "true");
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }

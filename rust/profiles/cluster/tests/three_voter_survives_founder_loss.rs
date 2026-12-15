@@ -5,10 +5,6 @@ mod common;
 #[path = "three_voter_survives_founder_loss/regular_files.rs"]
 mod regular_files;
 
-/// The members of `regular_files` exercise storage formats the previous
-/// release cannot read. The other tests here start their own daemons.
-const MEMBERS_UPGRADE_STORAGE: bool = true;
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,

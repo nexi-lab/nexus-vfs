@@ -8,9 +8,6 @@ mod common;
 #[path = "common/raft_member.rs"]
 mod raft_member;
 
-/// Members run as an operator who has not allowed a storage upgrade runs them.
-const MEMBERS_UPGRADE_STORAGE: bool = false;
-
 use lib::transport_primitives::SharedTlsConfig;
 use nexus_raft::transport::{
     generate_zone_ca,

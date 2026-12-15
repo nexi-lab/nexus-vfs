@@ -1,12 +1,12 @@
 use crate::{common, raft_member::Member};
 use nexus_raft::transport::generate_zone_ca;
-use std::{path::Path, process::Command, time::Duration};
+use std::{path::Path, time::Duration};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_managed_zone_serves_its_first_public_mount_to_a_joiner() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("founder");
-    let init = Command::new(common::bin())
+    let init = common::nexusd()
         .arg("--node-home")
         .arg(&home)
         .arg("--identity-dir")
