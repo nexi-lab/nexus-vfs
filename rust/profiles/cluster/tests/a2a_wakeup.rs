@@ -325,6 +325,12 @@ async fn leads(port: u16) -> bool {
 async fn a_file_overwrite_with_no_leader_fails_and_leaves_the_file_as_it_was() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (founder, joiner, mut fc, mut jc, fport, jport) = boot_federation(tmp.path()).await;
+    // A node that discovered the zone at boot replicates it without a vote.
+    ZoneRuntime::dial_ready(jport, BUDGET)
+        .await
+        .zone_join(ZONE, false, "vote-in-the-shared-zone", "")
+        .await
+        .expect("the second node becomes a voter");
     for port in [fport, jport] {
         let mut zones = ZoneRuntime::dial_ready(port, BUDGET).await;
         tokio::time::timeout(BUDGET, async {

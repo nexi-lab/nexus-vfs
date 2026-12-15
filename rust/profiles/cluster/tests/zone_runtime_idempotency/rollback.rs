@@ -661,3 +661,229 @@ async fn original_file_and_operator_receipts_after_a_plaintext_founder_enables_t
         "receipts from the original founder: {missing:?}"
     );
 }
+
+/// Read `path`, retrying until the daemon behind `fs` serves it.
+async fn served(fs: &mut common::Vfs, path: &str) -> Vec<u8> {
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            if let Ok(bytes) = fs.read_file(path, "").await {
+                break bytes;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{path} is not served"))
+}
+
+/// Wait until the daemon at `address` leads `zone`.
+async fn leads(address: &str, zone: &str) {
+    let mut group = RaftApiClient::connect(&format!("http://{address}"), ClientConfig::default())
+        .await
+        .unwrap()
+        .with_zone_id(zone.into());
+    tokio::time::timeout(BUDGET, async {
+        while !group
+            .get_cluster_info()
+            .await
+            .is_ok_and(|info| info.is_leader)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{zone} has no leader"));
+}
+
+/// Ordinary work on this build, by an operator who has not allowed a storage
+/// upgrade, leaves a home that the released daemon opens and serves.
+///
+/// The released daemon keeps the files of every zone mounted at run time in
+/// one directory, under their path inside the zone, and so does this build
+/// until the upgrade is allowed. Each zone here therefore uses its own names.
+async fn ordinary_use_reopens_under_the_released_daemon(installed_by_released: bool) {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let address = format!("127.0.0.1:{port}");
+    let env = env(data.to_str().unwrap(), identity.to_str().unwrap(), &address);
+    let args = ["--bind-addr", address.as_str(), "--no-tls"];
+    let mut files: Vec<(&str, &[u8])> = Vec::new();
+    let mut zones = vec!["root"];
+
+    if installed_by_released {
+        let mut daemon = Daemon::spawn_binary(&released, &args, &env);
+        daemon
+            .wait_for_log("ZoneRuntimeService live", BUDGET)
+            .await
+            .unwrap();
+        let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
+        operator
+            .zone_create("prior-zone", "create-prior", "")
+            .await
+            .unwrap();
+        let mounted = operator
+            .zone_mount("root", "/prior", "prior-zone", "mount-prior", "")
+            .await
+            .unwrap();
+        assert_eq!(mounted.outcome, "MOUNTED");
+        let mut fs = common::Vfs::dial_ready(port, BUDGET).await;
+        for (path, content) in [
+            (
+                "/installed",
+                b"a root file from the released daemon".as_slice(),
+            ),
+            (
+                "/prior/prior-ledger",
+                b"a zone file from the released daemon".as_slice(),
+            ),
+        ] {
+            fs.write_file(path, content, "").await.unwrap();
+            files.push((path, content));
+        }
+        for (path, content) in &files {
+            assert_eq!(&served(&mut fs, path).await, content, "{path} at install");
+        }
+        zones.push("prior-zone");
+    }
+
+    {
+        let mut daemon = Daemon::spawn_binary(common::bin(), &args, &env);
+        daemon
+            .wait_for_log("ZoneRuntimeService live", BUDGET)
+            .await
+            .unwrap();
+        let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
+        let mut fs = common::Vfs::dial_ready(port, BUDGET).await;
+        for (path, content) in &files {
+            assert_eq!(&served(&mut fs, path).await, content, "{path}");
+        }
+        fs.mkdir("/work", "").await.unwrap();
+        for (zone, path) in [("new-zone", "/shared"), ("brief-zone", "/brief")] {
+            let created = operator
+                .zone_create(zone, &format!("create-{zone}"), "")
+                .await
+                .unwrap();
+            assert_eq!(created.outcome, "CREATED");
+            let mounted = operator
+                .zone_mount("root", path, zone, &format!("mount-{zone}"), "")
+                .await
+                .unwrap();
+            assert_eq!(mounted.outcome, "MOUNTED");
+            zones.push(zone);
+        }
+        let mut written = vec![
+            ("/work/ledger", b"a root file from this build".as_slice()),
+            (
+                "/shared/shared-ledger",
+                b"a zone file from this build".as_slice(),
+            ),
+        ];
+        if installed_by_released {
+            written.push(("/prior/second", b"added to the released zone".as_slice()));
+        }
+        for (path, content) in written {
+            fs.write_file(path, content, "").await.unwrap();
+            files.push((path, content));
+        }
+        fs.write_file("/brief/brief-ledger", b"unmounted below", "")
+            .await
+            .unwrap();
+        for (path, content) in &files {
+            assert_eq!(
+                &served(&mut fs, path).await,
+                content,
+                "{path} on this build"
+            );
+        }
+        let unmounted = operator
+            .zone_unmount("root", "/brief", "unmount-brief-zone", "")
+            .await
+            .unwrap();
+        assert_eq!(unmounted.outcome, "UNMOUNTED");
+    }
+
+    let mut daemon = Daemon::spawn_binary(&released, &args, &env);
+    daemon
+        .wait_for_log("ZoneRuntimeService live", BUDGET)
+        .await
+        .expect("the released daemon opens a home this build worked on");
+    for zone in zones {
+        leads(&address, zone).await;
+    }
+    let mut fs = common::Vfs::dial_ready(port, BUDGET).await;
+    for (path, content) in &files {
+        assert_eq!(&served(&mut fs, path).await, content, "{path}");
+    }
+    fs.write_file("/work/after", b"written after the rollback", "")
+        .await
+        .unwrap();
+    assert_eq!(
+        fs.read_file("/work/after", "").await.unwrap(),
+        b"written after the rollback"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn ordinary_use_of_a_released_home_reopens_under_the_released_daemon() {
+    ordinary_use_reopens_under_the_released_daemon(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn ordinary_use_of_a_new_home_reopens_under_the_released_daemon() {
+    ordinary_use_reopens_under_the_released_daemon(false).await;
+}
+
+/// Two nodes without TLS form a zone with a declared mount on this build. The
+/// second is admitted, and both homes reopen under the released daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn a_plaintext_zone_formed_on_this_build_reopens_under_the_released_daemon() {
+    const SHARED: &str = "sharedzone";
+    const FILE: &str = "/agents/ledger";
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+    let (fdata, fid, jdata, jid) = (home("f-data"), home("f-id"), home("j-data"), home("j-id"));
+    let (fport, jport) = (free_port(), free_port());
+    let (faddr, jaddr) = (format!("127.0.0.1:{fport}"), format!("127.0.0.1:{jport}"));
+    let mut founder = env(&fdata, &fid, &faddr);
+    founder.extend([
+        ("NEXUS_CLUSTER_INIT", SHARED),
+        ("NEXUS_CLUSTER_INIT_MOUNTS", "/agents=sharedzone"),
+    ]);
+    let mut joiner = env(&jdata, &jid, &jaddr);
+    joiner.push(("NEXUS_PEERS", faddr.as_str()));
+    let registered = format!("Zone '{SHARED}' registered");
+
+    {
+        let mut first = Daemon::spawn_binary(common::bin(), &["--bind-addr", &faddr], &founder);
+        first.wait_for_log(&registered, BUDGET).await.unwrap();
+        first
+            .wait_for_log("Static topology applied", BUDGET)
+            .await
+            .unwrap();
+        let mut second = Daemon::spawn_binary(common::bin(), &["--bind-addr", &jaddr], &joiner);
+        second
+            .wait_for_log(&registered, BUDGET)
+            .await
+            .expect("a node without TLS joins the zone");
+        let mut fs = common::Vfs::dial_ready(fport, BUDGET).await;
+        fs.write_file(FILE, b"written by the founder", "")
+            .await
+            .unwrap();
+        let mut peer = common::Vfs::dial_ready(jport, BUDGET).await;
+        assert_eq!(served(&mut peer, FILE).await, b"written by the founder");
+    }
+
+    let _first = Daemon::spawn_binary(&released, &["--bind-addr", &faddr], &founder);
+    let _second = Daemon::spawn_binary(&released, &["--bind-addr", &jaddr], &joiner);
+    for port in [fport, jport] {
+        let mut fs = common::Vfs::dial_ready(port, BUDGET).await;
+        assert_eq!(served(&mut fs, FILE).await, b"written by the founder");
+    }
+}
