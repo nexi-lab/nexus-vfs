@@ -34,7 +34,25 @@ pub fn provision_agent_auth<const N: usize>(members: [&Member; N]) {
     }
 }
 
+/// The daemon's `--allow-storage-upgrade`. A binary that includes this module
+/// says in `MEMBERS_UPGRADE_STORAGE` whether the members it starts may take
+/// their stores out of the format the previous release reads.
+const UPGRADE: &str = "NEXUS_ALLOW_STORAGE_UPGRADE";
+
 impl Member {
+    /// Let this member take its stores out of the released format.
+    pub fn allow_storage_upgrade(&mut self) {
+        if !self.upgrades_storage() {
+            self.env.push((UPGRADE, "true".into()));
+        }
+    }
+
+    fn upgrades_storage(&self) -> bool {
+        self.env
+            .iter()
+            .any(|(key, value)| *key == UPGRADE && value == "true")
+    }
+
     pub fn new(root: &Path, id: u64, ca: &[u8], ca_key: &[u8]) -> Self {
         Self::with_data(root, root.join(format!("member-{id}")), id, ca, ca_key)
     }
@@ -47,7 +65,11 @@ impl Member {
             id,
             data,
             identity: root.join(format!("identity-{id}")),
-            env: Vec::new(),
+            env: if crate::MEMBERS_UPGRADE_STORAGE {
+                vec![(UPGRADE, "true".into())]
+            } else {
+                Vec::new()
+            },
             address: format!("127.0.0.1:{}", free_port()),
             tls: TlsConfig {
                 cert_pem: std::fs::read(tls.join("node.pem")).unwrap(),
@@ -113,7 +135,11 @@ impl Member {
             .arg(&self.data)
             .arg("--identity-dir")
             .arg(&self.identity)
-            .args(["--bind-addr", &self.address, command, zone]);
+            .args(["--bind-addr", &self.address]);
+        if self.upgrades_storage() {
+            cmd.arg("--allow-storage-upgrade");
+        }
+        cmd.args([command, zone]);
         if let Some(id) = expected {
             cmd.args(["--expect", &id.to_string()]);
         }
@@ -125,7 +151,7 @@ impl Member {
         let tls = nexus_raft::node_storage::host_directory(&self.data)
             .unwrap()
             .join("tls");
-        nexus_raft::ZoneManager::with_node_id(
+        let manager = nexus_raft::ZoneManager::with_node_id(
             "test-member",
             self.id,
             self.data.to_str().unwrap(),
@@ -141,7 +167,11 @@ impl Member {
             Some(self.endpoint()),
             None,
         )
-        .unwrap()
+        .unwrap();
+        if self.upgrades_storage() {
+            manager.allow_storage_upgrade();
+        }
+        manager
     }
 
     pub async fn start(&self, binary: &str, zone: &str, budget: Duration) -> Daemon {

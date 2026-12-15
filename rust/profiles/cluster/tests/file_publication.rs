@@ -40,6 +40,8 @@ fn start_at(
         None,
     )
     .unwrap();
+    // These tests exercise storage formats the previous release cannot read.
+    manager.allow_storage_upgrade();
     manager.create_zone("root").unwrap();
     manager
         .runtime_handle()

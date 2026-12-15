@@ -1129,6 +1129,8 @@ mod tests {
             None,
         )
         .expect("ZoneManager");
+        // These tests exercise owned mount namespaces and target grants.
+        zm.allow_storage_upgrade();
         let zone = zm
             .create_zone(contracts::CONTROL_ZONE_ID)
             .expect("control zone");

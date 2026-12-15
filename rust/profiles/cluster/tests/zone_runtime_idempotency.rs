@@ -21,6 +21,9 @@ mod enrollment;
 mod membership;
 #[path = "common/raft_member.rs"]
 mod raft_member;
+
+/// Members run as an operator who has not allowed a storage upgrade runs them.
+const MEMBERS_UPGRADE_STORAGE: bool = false;
 #[path = "zone_runtime_idempotency/rollback.rs"]
 mod rollback;
 
