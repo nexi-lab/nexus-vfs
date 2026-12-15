@@ -6,6 +6,9 @@ mod common;
 mod first_mount;
 #[path = "common/raft_member.rs"]
 mod raft_member;
+
+/// These tests exercise storage formats the previous release cannot read.
+const MEMBERS_UPGRADE_STORAGE: bool = true;
 #[path = "common/voting.rs"]
 mod voting;
 

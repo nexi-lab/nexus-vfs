@@ -130,6 +130,7 @@ impl PeerServer {
             7,
             Some(tls.clone()),
         ));
+        registry.allow_storage_upgrade();
         let root = registry
             .create_zone("root", &tokio::runtime::Handle::current())
             .unwrap();
@@ -438,6 +439,7 @@ async fn raft_pool_rejects_an_in_flight_dial_after_credentials_change() {
 async fn fixed_local_root_refuses_incremental_ec_and_state_snapshots() {
     let directory = tempfile::tempdir().unwrap();
     let manager = nexus_raft::ZoneManager::isolated(directory.path().to_str().unwrap()).unwrap();
+    manager.allow_storage_upgrade();
     let root = manager.create_zone_async("root").await.unwrap();
     assert!(root.wait_for_leader(Duration::from_secs(5)));
     let node = root.consensus_node();
@@ -939,6 +941,7 @@ async fn agents_and_foreign_nodes_cannot_propose_or_step_but_local_nodes_can() {
         .unwrap();
     let private = tempfile::tempdir().unwrap();
     let registry = Arc::new(ZoneRaftRegistry::new(private.path().to_path_buf(), 1));
+    registry.allow_storage_upgrade();
     let node = registry
         .create_zone("root", &tokio::runtime::Handle::current())
         .unwrap();
@@ -1250,6 +1253,7 @@ async fn witness_checks_the_authenticated_sender_before_auto_join() {
         1,
         Some(tls.clone()),
     ));
+    registry.allow_storage_upgrade();
     let address = common::node_bind_addr();
     let server = RaftWitnessServer::new(
         registry.clone(),

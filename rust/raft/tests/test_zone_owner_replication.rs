@@ -55,6 +55,7 @@ fn prepared_local_root_reserves_and_releases_its_original_socket() {
             Some(address.clone()),
         )
         .unwrap()
+        .allowing_storage_upgrade(true)
     };
     let prepared = prepare();
     assert!(!data.exists());
@@ -105,6 +106,7 @@ async fn local_root_uses_the_owners_shared_credentials_on_retained_connections()
         None,
     )
     .unwrap();
+    manager.allow_storage_upgrade();
     found(&manager, "root").await;
     let root_id = manager.cluster_status("root").node_id;
 
@@ -299,6 +301,7 @@ async fn expired_replica_boot_keeps_local_data_and_waits_for_shared_renewal() {
         None,
     )
     .expect("expired signed replica must prepare while awaiting renewal");
+    manager.allow_storage_upgrade();
     found(&manager, "root").await;
     let root_id = manager.cluster_status("root").node_id;
     let retained = Arc::clone(&manager);
@@ -482,6 +485,7 @@ async fn local_root_replica_tls_boot_and_restart_preserve_root_and_control_autho
             None,
         )
         .expect("current matching replica must boot the local-root profile");
+        manager.allow_storage_upgrade();
         drop(stopped_manager.take());
         found(&manager, "root").await;
         let root_id = manager.cluster_status("root").node_id;
@@ -743,6 +747,7 @@ fn node_with_peers(
         Some(format!("http://{addr}")),
         None,
     )
+    .inspect(|manager| manager.allow_storage_upgrade())
 }
 
 async fn found(manager: &Arc<ZoneManager>, zone: &str) {
@@ -991,6 +996,7 @@ async fn restart_node(
 async fn replica_adoption_preserves_local_root_identity_and_writes_across_restart() {
     let directory = tempfile::tempdir().unwrap();
     let initial = ZoneManager::isolated(directory.path().to_str().unwrap()).unwrap();
+    initial.allow_storage_upgrade();
     let local_id = initial.node_id();
     let replica_id = if local_id == 41 { 42 } else { 41 };
     found(&initial, "root").await;

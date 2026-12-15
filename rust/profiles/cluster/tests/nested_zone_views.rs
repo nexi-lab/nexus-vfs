@@ -795,7 +795,7 @@ fn orderly_federation_shutdown_releases_kernel_and_reopens_the_root() {
 }
 
 fn node(id: u64, dir: &Path, addr: &str) -> Arc<ZoneManager> {
-    ZoneManager::with_node_id(
+    let manager = ZoneManager::with_node_id(
         "nested-zone-views",
         id,
         dir.to_str().unwrap(),
@@ -805,7 +805,10 @@ fn node(id: u64, dir: &Path, addr: &str) -> Arc<ZoneManager> {
         Some(format!("http://{addr}")),
         None,
     )
-    .unwrap_or_else(|error| panic!("open node: {error}"))
+    .unwrap_or_else(|error| panic!("open node: {error}"));
+    // These tests exercise storage formats the previous release cannot read.
+    manager.allow_storage_upgrade();
+    manager
 }
 
 fn store(manager: &ZoneManager, zone: &str) -> ZoneMetaStore {

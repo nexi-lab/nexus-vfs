@@ -472,6 +472,7 @@ fn stopped_library_references(data: &std::path::Path) -> (std::collections::BTre
             None,
             None,
             nexus_raft::ZoneLoadPolicy::Only(vec!["root".into(), "library".into()]),
+            false,
         )
         .unwrap();
         for zone in ["root", "library"] {

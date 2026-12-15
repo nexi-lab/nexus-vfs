@@ -38,6 +38,7 @@ fn start_with_peers(
         Some(format!("https://{address}")),
         None,
     )
+    .inspect(|manager| manager.allow_storage_upgrade())
 }
 
 async fn api(

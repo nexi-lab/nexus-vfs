@@ -625,7 +625,10 @@ async fn ordinary_reads_check_a_restored_parents_current_grant() {
     let id = tmp.path().join("identity");
     let port = free_port();
     let addr = format!("127.0.0.1:{port}");
-    let e = env(data.to_str().unwrap(), id.to_str().unwrap(), &addr);
+    let mut e = env(data.to_str().unwrap(), id.to_str().unwrap(), &addr);
+    // Grants belong to an owned mount namespace, which the previous release
+    // cannot read.
+    e.push(("NEXUS_ALLOW_STORAGE_UPGRADE", "true"));
     let bind = ["--bind-addr", &addr];
     let catalog = data.join("catalog");
     let old = tmp.path().join("old-catalog");
