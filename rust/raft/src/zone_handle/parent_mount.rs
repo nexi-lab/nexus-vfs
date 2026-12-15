@@ -22,12 +22,12 @@ pub(crate) enum DeclarationMode {
     Reconcile,
 }
 
-/// Why a mount of `target` in `parent` is refused while a member of `group`
-/// keeps that zone in the released format.
-pub(crate) fn mount_waits_for(parent: &str, target: &str, group: &str) -> String {
+/// Why a mount of `target` in `parent` is refused on a node that keeps its
+/// store of `zone` in the released format.
+pub(crate) fn mount_waits_for(parent: &str, target: &str, zone: &str) -> String {
     format!(
-        "mounting '{target}' in '{parent}' waits for every member of '{group}' to run this \
-         release with --allow-storage-upgrade"
+        "mounting '{target}' in '{parent}' needs this node's store of '{zone}' out of the \
+         released format; pass --allow-storage-upgrade to permit it"
     )
 }
 
@@ -288,13 +288,15 @@ impl ZoneHandle {
                 if grants == TargetGrants::Unenrolled && inventory.is_mount_at(path)? {
                     return Ok(None);
                 }
-                // An owned mount takes the stores of both groups out of the
-                // format the previous release reads. Until every member of
-                // both may do that, a mount of an unenrolled target is the
-                // flat mount of that release.
-                let ownable = self.node.group_storage_upgradable().await?;
+                // An owned mount takes this node's stores of both zones out of
+                // the format the previous release reads. A node that may not
+                // do that mounts an unenrolled target as that release does.
+                // A node that may asks for the owned mount, and its groups
+                // decide: the mount waits while one of their members cannot
+                // follow.
+                let ownable = self.node.storage_upgradable();
                 if grants == TargetGrants::Unenrolled
-                    && !(ownable && target.node.group_storage_upgradable().await?)
+                    && !(ownable && target.node.storage_upgradable())
                 {
                     return Ok(None);
                 }
@@ -327,10 +329,9 @@ impl ZoneHandle {
                 return Ok(Some(Status::TargetRefused(Decision::Closed)))
             }
             None => {
-                // Refuse before the declaration commits: it could never settle.
-                if grants == TargetGrants::Unenrolled
-                    && !target.node.group_storage_upgradable().await?
-                {
+                // This node may not enroll the target, so the declaration
+                // could not settle here. Refuse before it commits.
+                if grants == TargetGrants::Unenrolled && !target.node.storage_upgradable() {
                     return Err(RaftError::ProposalRejected(mount_waits_for(
                         self.zone_id(),
                         target.zone_id(),

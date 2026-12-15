@@ -162,16 +162,19 @@ fn verify_parent(
 
 impl ZoneRuntimeBackend {
     /// Whether a request against `parent` is served as the previous release
-    /// serves it. An owned mount takes the stores of the parent's group and
-    /// of the target's out of the format that release reads, so the request
-    /// keeps to the released form until every member of both may leave it.
-    /// So does the unmount of a flat mount, for as long as its target cannot
-    /// enroll. Once it can, the mount is enrolled before it is unmounted.
+    /// serves it. An owned mount takes this node's stores of the parent and of
+    /// the target out of the format that release reads, so a node that may
+    /// not do that keeps to the released form. So does its unmount of a flat
+    /// mount whose target it may not enroll.
     ///
-    /// One side in the newer form cannot take the other in its released form,
-    /// and a caller that names a physical volume asks for the newer form.
-    /// Such a request is refused before anything is recorded, and says which
-    /// zone it waits for.
+    /// A node that may leave the released format asks for the owned mount, as
+    /// this release always has. Its groups decide then: the request waits
+    /// while a member of either cannot follow.
+    ///
+    /// One zone in the newer form cannot take the other in its released form,
+    /// and a caller that names a physical volume asks for the newer form. On a
+    /// node that may not provide it, such a request is refused before anything
+    /// is recorded, and says which zone it waits for.
     ///
     /// Whether a zone already is in the newer form is read from this
     /// replica's own store. A reader is on every member's store before the
@@ -187,12 +190,8 @@ impl ZoneRuntimeBackend {
         let Some(source) = self.zm.try_get_zone(parent.zone).map_err(unavailable)? else {
             return Ok(false);
         };
-        let rt = self.zm.runtime_handle();
-        let upgradable = |group: &ZoneHandle| {
-            block_on_via(&rt, group.consensus_node().group_storage_upgradable())
-                .map_err(unavailable)
-        };
-        let parent_upgradable = upgradable(source.as_ref())?;
+        let upgradable = |group: &ZoneHandle| group.consensus_node().storage_upgradable();
+        let parent_upgradable = upgradable(source.as_ref());
         let owns_namespace = source.consensus_node().parent_mount_reader_prepared();
         let Some(requested) = target else {
             if names_volume || owns_namespace {
@@ -201,7 +200,7 @@ impl ZoneRuntimeBackend {
             if !parent_upgradable {
                 return Ok(true);
             }
-            // A flat mount made while its target could not enroll.
+            // A flat mount made while this node could not enroll its target.
             let mounted = source
                 .get_metadata(path)
                 .map_err(unavailable)?
@@ -215,7 +214,7 @@ impl ZoneRuntimeBackend {
                 .try_get_zone(&mounted.target_zone_id)
                 .map_err(unavailable)?
             {
-                Some(target) => Ok(!upgradable(target.as_ref())?),
+                Some(target) => Ok(!upgradable(target.as_ref())),
                 None => Ok(false),
             };
         };
@@ -240,11 +239,11 @@ impl ZoneRuntimeBackend {
             }
             return Ok(true);
         }
-        if upgradable(target.as_ref())? {
+        if upgradable(target.as_ref()) {
             return Ok(false);
         }
         // Neither a parent that owns its namespace nor a caller that names a
-        // volume takes a target that cannot enroll.
+        // volume takes a target this node may not enroll.
         if names_volume || owns_namespace {
             return Err(waits_for(requested.zone));
         }
