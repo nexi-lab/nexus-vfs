@@ -253,9 +253,32 @@ impl RaftClientPool {
         address: &NodeAddress,
         zone: &str,
     ) -> Result<bool> {
-        self.get(address)
+        let offer = self
+            .get(address)
             .await?
-            .offers_log_codec(
+            .log_codec_offer(
+                address.id,
+                zone,
+                crate::raft::MemberReader::MetadataPresence,
+            )
+            .await?;
+        Ok(offer == Some(true))
+    }
+
+    /// Ask the member, over the channel its storage is prepared on, whether
+    /// it may take its store for `zone` out of the released format: `None`
+    /// when it runs the previous release and has no answer. A leader that is
+    /// about to prepare the member asks this way, so it dials each member
+    /// once.
+    pub(crate) async fn recipient_may_leave_released_format(
+        &self,
+        address: &NodeAddress,
+        zone: &str,
+        data_learner: bool,
+    ) -> Result<Option<bool>> {
+        self.log_reader_recipient(address, data_learner)
+            .await?
+            .log_codec_offer(
                 address.id,
                 zone,
                 crate::raft::MemberReader::MetadataPresence,
@@ -263,22 +286,17 @@ impl RaftClientPool {
             .await
     }
 
-    /// Ask the member, over the channel its storage is prepared on, whether
-    /// it offers `reader`'s log codec for `zone`. A leader that is about to
-    /// prepare the member asks this way, so it dials each member once.
-    pub(crate) async fn recipient_offers_log_codec(
+    /// The channel a member's log codecs are asked on.
+    async fn log_reader_recipient(
         &self,
         address: &NodeAddress,
-        zone: &str,
-        reader: crate::raft::MemberReader,
         data_learner: bool,
-    ) -> Result<bool> {
-        let mut client = if self.config.tls.snapshot().uses_tls() {
-            self.storage_recipient(address, data_learner).await?
+    ) -> Result<RaftClient> {
+        if self.config.tls.snapshot().uses_tls() {
+            self.storage_recipient(address, data_learner).await
         } else {
-            self.get(address).await?
-        };
-        client.offers_log_codec(address.id, zone, reader).await
+            self.get(address).await
+        }
     }
 
     pub(crate) async fn qualify_log_reader(
@@ -290,10 +308,14 @@ impl RaftClientPool {
         joining: Option<super::proto::JoiningStorageMember>,
     ) -> Result<()> {
         if reader == crate::raft::MemberReader::MetadataPresence {
-            if !self
-                .recipient_offers_log_codec(address, zone, reader, data_learner)
+            // A member on the previous release answers with its own refusal,
+            // which the caller reports as it always has.
+            let offered = self
+                .log_reader_recipient(address, data_learner)
                 .await?
-            {
+                .log_codec_reply(address.id, zone, reader)
+                .await??;
+            if !offered {
                 return Err(TransportError::Rpc(format!(
                     "member {} did not confirm the {reader:?} log codec",
                     address.id
@@ -470,26 +492,41 @@ impl RaftClient {
         Ok(&mut self.inner)
     }
 
-    /// Ask member `id` whether it offers `reader`'s log codec for `zone`.
-    async fn offers_log_codec(
+    /// Ask member `id` whether it offers `reader`'s log codec for `zone`. A
+    /// member on the previous release has no such query, and its status is
+    /// the answer.
+    async fn log_codec_reply(
         &mut self,
         id: u64,
         zone: &str,
         reader: crate::raft::MemberReader,
-    ) -> Result<bool> {
+    ) -> Result<std::result::Result<bool, tonic::Status>> {
         let request = super::proto::GetLogCodecsRequest {
             zone_id: zone.to_owned(),
         };
-        let codecs = match self.inner_mut()?.get_log_codecs(request).await {
-            Ok(codecs) => codecs.into_inner(),
-            // The previous release has no log codecs to offer.
-            Err(status) if status.code() == tonic::Code::Unimplemented => return Ok(false),
-            Err(status) => return Err(status.into()),
-        };
-        Ok(codecs.node_id == id
-            && codecs
-                .readers
-                .contains(&(super::proto::StorageReader::from(reader) as i32)))
+        let reply = self.inner_mut()?.get_log_codecs(request).await;
+        Ok(reply.map(|codecs| {
+            let codecs = codecs.into_inner();
+            codecs.node_id == id
+                && codecs
+                    .readers
+                    .contains(&(super::proto::StorageReader::from(reader) as i32))
+        }))
+    }
+
+    /// Whether member `id` offers the codec: `None` when it runs the previous
+    /// release and so has no answer.
+    async fn log_codec_offer(
+        &mut self,
+        id: u64,
+        zone: &str,
+        reader: crate::raft::MemberReader,
+    ) -> Result<Option<bool>> {
+        match self.log_codec_reply(id, zone, reader).await? {
+            Ok(offered) => Ok(Some(offered)),
+            Err(status) if status.code() == tonic::Code::Unimplemented => Ok(None),
+            Err(status) => Err(status.into()),
+        }
     }
 
     /// Connect to a Raft node.

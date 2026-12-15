@@ -232,8 +232,10 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             remote.push(address);
         }
         if let ReaderPreparation::FullMember(reader) = reader {
-            // Ask before any disk changes: a member that has to keep the
-            // released format would refuse after others had left it.
+            // Ask before any disk changes: a member of this release that has
+            // to keep the released format would refuse after others had left
+            // it. A member on the previous release has no answer here; its
+            // own refusal follows below, as it always has.
             if !self.storage_upgradable() {
                 return Err(RaftError::StorageUpgradeNotAllowed.into());
             }
@@ -246,10 +248,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                     // no newer codec at all.
                     let may = context
                         .client_pool
-                        .recipient_offers_log_codec(
+                        .recipient_may_leave_released_format(
                             address,
                             &context.zone_id,
-                            crate::raft::MemberReader::MetadataPresence,
                             observed.data_learner(&context.zone_id, address.id, None),
                         )
                         .await
@@ -257,7 +258,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                             member: address.id,
                             error: Box::new(error),
                         })?;
-                    if !may {
+                    if may == Some(false) {
                         return Err(RaftError::ProposalRejected(format!(
                             "member {} keeps its store of '{}' in the released format; the \
                              zone leaves it once every member runs this release with \
