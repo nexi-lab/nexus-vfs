@@ -38,11 +38,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         if !self.storage_upgradable() {
             return false;
         }
-        let selected = match self.config.membership_policy {
-            crate::raft::MembershipPolicy::FixedLocal => &self.member_reader_mask,
-            crate::raft::MembershipPolicy::Managed => &self.required_member_readers,
-        };
-        if MemberReader::MetadataPresence.included(selected.load(Ordering::Acquire)) {
+        if self.create_only_selected() {
             return true;
         }
         let declined = *self.upgrade_declined.lock();
@@ -60,6 +56,30 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     #[cfg(not(all(feature = "grpc", has_protos)))]
     pub(crate) async fn takes_up_create_only(&self) -> bool {
         self.storage_upgradable()
+    }
+
+    /// Whether the group has committed to the create-only command.
+    fn create_only_selected(&self) -> bool {
+        let selected = match self.config.membership_policy {
+            crate::raft::MembershipPolicy::FixedLocal => &self.member_reader_mask,
+            crate::raft::MembershipPolicy::Managed => &self.required_member_readers,
+        };
+        crate::raft::MemberReader::MetadataPresence.included(selected.load(Ordering::Acquire))
+    }
+
+    /// The group refused a create-only command before it entered the log.
+    /// Whether the released command is still the group's: it is until the
+    /// group commits to the create-only one. The refusal is remembered, so the
+    /// next creates do not try again at once.
+    pub(crate) fn keeps_released_creates(&self) -> bool {
+        if self.create_only_selected() {
+            return false;
+        }
+        #[cfg(all(feature = "grpc", has_protos))]
+        {
+            *self.upgrade_declined.lock() = Some(std::time::Instant::now());
+        }
+        true
     }
 
     /// Whether this replica's store holds the records of an owned mount

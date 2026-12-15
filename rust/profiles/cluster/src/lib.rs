@@ -309,10 +309,14 @@ struct CommonArgs {
     /// without the flag. A zone with several members leaves the released
     /// format only when every member allows it. A node installed with
     /// `--node-home` needs no flag: the previous release cannot open it.
+    ///
+    /// The variable takes a word for yes or no. Any other value is an error:
+    /// the step cannot be taken back, so a mistyped "false" must not allow it.
     #[arg(
         long,
         env = "NEXUS_ALLOW_STORAGE_UPGRADE",
         default_value_t = false,
+        value_parser = clap::builder::BoolishValueParser::new(),
         global = true
     )]
     allow_storage_upgrade: bool,

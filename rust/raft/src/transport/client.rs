@@ -263,6 +263,24 @@ impl RaftClientPool {
             .await
     }
 
+    /// Ask the member, over the channel its storage is prepared on, whether
+    /// it offers `reader`'s log codec for `zone`. A leader that is about to
+    /// prepare the member asks this way, so it dials each member once.
+    pub(crate) async fn recipient_offers_log_codec(
+        &self,
+        address: &NodeAddress,
+        zone: &str,
+        reader: crate::raft::MemberReader,
+        data_learner: bool,
+    ) -> Result<bool> {
+        let mut client = if self.config.tls.snapshot().uses_tls() {
+            self.storage_recipient(address, data_learner).await?
+        } else {
+            self.get(address).await?
+        };
+        client.offers_log_codec(address.id, zone, reader).await
+    }
+
     pub(crate) async fn qualify_log_reader(
         &self,
         address: &NodeAddress,
@@ -272,12 +290,10 @@ impl RaftClientPool {
         joining: Option<super::proto::JoiningStorageMember>,
     ) -> Result<()> {
         if reader == crate::raft::MemberReader::MetadataPresence {
-            let mut client = if self.config.tls.snapshot().uses_tls() {
-                self.storage_recipient(address, data_learner).await?
-            } else {
-                self.get(address).await?
-            };
-            if !client.offers_log_codec(address.id, zone, reader).await? {
+            if !self
+                .recipient_offers_log_codec(address, zone, reader, data_learner)
+                .await?
+            {
                 return Err(TransportError::Rpc(format!(
                     "member {} did not confirm the {reader:?} log codec",
                     address.id

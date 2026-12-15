@@ -165,7 +165,8 @@ impl ZoneRuntimeBackend {
     /// serves it. An owned mount takes the stores of the parent's group and
     /// of the target's out of the format that release reads, so the request
     /// keeps to the released form until every member of both may leave it.
-    /// An unmount leaves in the form its mount was made in.
+    /// So does the unmount of a flat mount, for as long as its target cannot
+    /// enroll. Once it can, the mount is enrolled before it is unmounted.
     ///
     /// One side in the newer form cannot take the other in its released form,
     /// and a caller that names a physical volume asks for the newer form.
@@ -222,10 +223,10 @@ impl ZoneRuntimeBackend {
             return Ok(!names_volume && !parent_upgradable);
         };
         let waits_for = |group: &str| {
-            ZoneRuntimeError::RecoveryRequired(format!(
-                "mounting '{}' in '{}' waits for every member of '{group}' to be started \
-                 with --allow-storage-upgrade",
-                requested.zone, parent.zone,
+            ZoneRuntimeError::RecoveryRequired(crate::zone_handle::mount_waits_for(
+                parent.zone,
+                requested.zone,
+                group,
             ))
         };
         if !parent_upgradable {
