@@ -2,7 +2,9 @@
 
 #![allow(dead_code)] // Each integration target uses a subset of the shared member fixture.
 
-use crate::common::{free_port, write_tls_bundle, Daemon, LOG_FILTER};
+use crate::common::{
+    free_port, suite_upgrades_storage, write_tls_bundle, Daemon, LOG_FILTER, STORAGE_UPGRADE,
+};
 use lib::transport_primitives::SharedTlsConfig;
 use nexus_raft::transport::{join_zone_round, JoinRound, TlsConfig};
 use std::{
@@ -34,16 +36,21 @@ pub fn provision_agent_auth<const N: usize>(members: [&Member; N]) {
     }
 }
 
-/// The daemon's `--allow-storage-upgrade`. A binary that includes this module
-/// says in `MEMBERS_UPGRADE_STORAGE` whether the members it starts may take
-/// their stores out of the format the previous release reads.
-const UPGRADE: &str = "NEXUS_ALLOW_STORAGE_UPGRADE";
-
 impl Member {
+    /// Let this member take its stores out of the format the previous release
+    /// reads, in a suite that does not allow it for every process.
+    pub fn allow_storage_upgrade(&mut self) {
+        if !self.upgrades_storage() {
+            self.env.push((STORAGE_UPGRADE, "true".into()));
+        }
+    }
+
     fn upgrades_storage(&self) -> bool {
-        self.env
-            .iter()
-            .any(|(key, value)| *key == UPGRADE && value == "true")
+        suite_upgrades_storage()
+            || self
+                .env
+                .iter()
+                .any(|(key, value)| *key == STORAGE_UPGRADE && value == "true")
     }
 
     pub fn new(root: &Path, id: u64, ca: &[u8], ca_key: &[u8]) -> Self {
@@ -58,11 +65,7 @@ impl Member {
             id,
             data,
             identity: root.join(format!("identity-{id}")),
-            env: if crate::MEMBERS_UPGRADE_STORAGE {
-                vec![(UPGRADE, "true".into())]
-            } else {
-                Vec::new()
-            },
+            env: Vec::new(),
             address: format!("127.0.0.1:{}", free_port()),
             tls: TlsConfig {
                 cert_pem: std::fs::read(tls.join("node.pem")).unwrap(),

@@ -61,7 +61,8 @@ impl DiskHost {
             .unwrap()
             .expect("started founder has a Node ID");
         tokio::task::spawn_blocking(move || {
-            let manager = nexus_raft::ZoneManager::with_node_id(
+            // The file format is one the previous release cannot read.
+            let manager = nexus_raft::ZoneManager::with_node_id_opts(
                 "export-test",
                 member,
                 data.to_str().unwrap(),
@@ -70,6 +71,8 @@ impl DiskHost {
                 tls,
                 None,
                 None,
+                nexus_raft::ZoneLoadPolicy::OnDemand,
+                true,
             )
             .unwrap();
             let group = manager.get_zone("library").unwrap();
@@ -175,6 +178,12 @@ fn start_host(
         env.extend_from_slice(settings);
         if let Some(peer) = founder {
             env.push(("NEXUS_PEERS", peer));
+        }
+        // The authenticated hosts enroll members into zones that use newer
+        // storage formats. A host without TLS keeps the released format: an
+        // upgraded zone admits no member there.
+        if !settings.contains(&("NEXUS_NO_TLS", "true")) {
+            env.push((common::STORAGE_UPGRADE, "true"));
         }
         Daemon::spawn_binary(&binary, &args, &env)
     })

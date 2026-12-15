@@ -88,7 +88,7 @@ pub enum RaftError {
     /// was not allowed to take it out of that format.
     #[error(
         "storage upgrade not allowed: the previous release could no longer open this store \
-         (start the node with --allow-storage-upgrade to permit it)"
+         (pass --allow-storage-upgrade to permit it)"
     )]
     StorageUpgradeNotAllowed,
 

@@ -155,7 +155,12 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     assert_eq!(receipt["node_id"], node_id.to_string());
     let original_lineage = uuid::Uuid::parse_str(receipt["publication"].as_str().unwrap()).unwrap();
     let a = Member::with_data(tmp.path(), data, node_id, &ca, &key);
-    let [b, c] = [2, 3].map(|id| Member::new(tmp.path(), id, &ca, &key));
+    // The regular-file format is one the previous release cannot read.
+    let [b, c] = [2, 3].map(|id| {
+        let mut member = Member::new(tmp.path(), id, &ca, &key);
+        member.allow_storage_upgrade();
+        member
+    });
     for member in [&b, &c] {
         common::declare_voter(&member.identity, ZONE);
     }

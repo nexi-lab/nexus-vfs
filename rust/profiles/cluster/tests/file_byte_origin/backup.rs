@@ -56,7 +56,7 @@ async fn open_node_with_topology(
 }
 
 fn inspect(data: &Path, zone: &str, mode: &[&str]) -> std::process::Output {
-    Cli::new(common::bin())
+    common::nexusd()
         .arg("--data-dir")
         .arg(data)
         .args(["doctor", "--zone", zone])

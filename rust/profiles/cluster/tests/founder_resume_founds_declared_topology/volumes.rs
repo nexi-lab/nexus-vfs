@@ -360,6 +360,10 @@ async fn a_cross_zone_disk_reopens_at_its_declared_subtree_after_daemon_restart(
     );
     let mut env = base_env(data.to_str().unwrap(), identity.to_str().unwrap(), &addr);
     env.push(("NEXUS_LOCAL_TRUSTED_KEYS_DIR", trust.to_str().unwrap()));
+    // Removing a mounted name through the filesystem gives its reference back
+    // only for an owned mount. The previous release, and a node that keeps
+    // its format, delete the name and leave the target's count.
+    env.push((common::STORAGE_UPGRADE, "true"));
     let content = b"written to the mounted disk through another alias";
     let mut observations = Vec::new();
     for boot in 0..2 {
