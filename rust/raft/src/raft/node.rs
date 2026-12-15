@@ -538,6 +538,7 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     metadata_reader_preparation: Arc<tokio::sync::Mutex<()>>,
     member_reader_mask: Arc<AtomicU16>,
     required_member_readers: Arc<AtomicU16>,
+    storage_upgrade: super::StorageUpgrade,
     file_format_active: Arc<AtomicBool>,
     /// Cached leader ID, updated by driver after each advance().  SSOT
     /// for [`Self::is_leader`] — `is_leader() = leader_id() == Some(self.id)`.
@@ -654,6 +655,7 @@ impl<S: StateMachine + 'static> Clone for ZoneConsensus<S> {
             metadata_reader_preparation: self.metadata_reader_preparation.clone(),
             member_reader_mask: self.member_reader_mask.clone(),
             required_member_readers: self.required_member_readers.clone(),
+            storage_upgrade: self.storage_upgrade.clone(),
             file_format_active: self.file_format_active.clone(),
             cached_leader_id: self.cached_leader_id.clone(),
             cached_term: self.cached_term.clone(),
@@ -920,6 +922,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             metadata_reader_preparation: Arc::new(tokio::sync::Mutex::new(())),
             member_reader_mask: member_reader_mask.clone(),
             required_member_readers: required_member_readers.clone(),
+            storage_upgrade: raw_node.store().upgrade_policy(),
             file_format_active: file_format_active.clone(),
             msg_tx,
             state_machine: state_machine.clone(),
@@ -2581,7 +2584,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 self.propose_command(&command, tx);
             }
             RaftMsg::ProposeStorage { submission, tx } => {
-                if let Err(error) = self.validate_storage_submission(&submission) {
+                let admitted = self
+                    .fence_fixed_root(&submission)
+                    .and_then(|()| self.validate_storage_submission(&submission));
+                if let Err(error) = admitted {
                     let _ = tx.send(Err(error.before_storage_submission()));
                     return;
                 }

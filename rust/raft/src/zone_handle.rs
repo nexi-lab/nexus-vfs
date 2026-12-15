@@ -173,6 +173,17 @@ impl ZoneHandle {
             self.zone_id(),
             "",
         );
+        if !self.node.storage_upgradable() {
+            // The previous release has no create-only command. It writes the
+            // directory it just found absent, and so does this.
+            self.node
+                .propose(Command::SetMetadata {
+                    key: path.into(),
+                    value,
+                })
+                .await?;
+            return Ok(true);
+        }
         let result = self
             .node
             .propose(Command::CreateMetadata {

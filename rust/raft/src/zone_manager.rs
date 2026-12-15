@@ -543,11 +543,10 @@ impl PreparedZoneManager {
         // installation, upgrading a default mount here would also upgrade root
         // and prevent the prior daemon from serving any of its other zones.
         let root = std::path::Path::new(base_path);
-        let federation_origin = if tls_config.is_some()
-            && crate::node_storage::host_directory(root)
-                .map_err(|e| RaftError::Storage(format!("resolve node home: {e}")))?
-                != root
-        {
+        let managed_home = crate::node_storage::host_directory(root)
+            .map_err(|e| RaftError::Storage(format!("resolve node home: {e}")))?
+            != root;
+        let federation_origin = if tls_config.is_some() && managed_home {
             crate::raft::NewZone::MountTarget
         } else {
             crate::raft::NewZone::Identified
@@ -596,6 +595,12 @@ impl PreparedZoneManager {
                 ZoneRaftRegistry::isolated_root(PathBuf::from(base_path), node_id)
             }
         });
+        // The previous release cannot open a managed home, so its stores have
+        // no way back to keep. A flat installation keeps its stores in the
+        // released format until its operator allows the upgrade.
+        if managed_home {
+            registry.allow_storage_upgrade();
+        }
         if let Some(ref addr) = self_address {
             registry.set_self_address(addr.clone());
         }
@@ -1167,6 +1172,12 @@ impl ZoneManager {
 
     /// The internal zone registry — kernel uses this for apply-cb
     /// installation (per v20.10 `install_federation_mount_coherence`).
+    /// Let this node's stores leave the format the previous release reads.
+    /// See [`ZoneRaftRegistry::allow_storage_upgrade`].
+    pub fn allow_storage_upgrade(&self) {
+        self.registry.allow_storage_upgrade();
+    }
+
     pub fn registry(&self) -> Arc<ZoneRaftRegistry> {
         self.registry.clone()
     }

@@ -1,6 +1,7 @@
 //! Resolve a public operation ID to the physical namespace that owns its outcome.
 use super::*;
 use crate::raft::mount_parent::{Id, Intent, MountNamespace, RecordedMount, Selection, Status};
+use crate::zone_manager::{decode_file_metadata, mount_points_to, DT_MOUNT};
 use crate::zone_op_journal::{NamespaceMount, OperationClaim};
 use crate::ZoneHandle;
 use lib::rt::block_on_via;
@@ -160,6 +161,136 @@ fn verify_parent(
 }
 
 impl ZoneRuntimeBackend {
+    /// Whether a request against `parent` is served as the previous release
+    /// serves it. That holds while the parent's store is in the released
+    /// format and may not leave it: owning a namespace would take it out. A
+    /// caller that names a physical volume asks for the owned namespace.
+    fn keeps_released_mounts(
+        &self,
+        parent: MountGroup<'_>,
+        target: Option<MountGroup<'_>>,
+    ) -> Result<bool, ZoneRuntimeError> {
+        if parent.physical.is_some() || target.is_some_and(|target| target.physical.is_some()) {
+            return Ok(false);
+        }
+        Ok(self
+            .zm
+            .try_get_zone(parent.zone)
+            .map_err(unavailable)?
+            .is_some_and(|zone| !zone.consensus_node().storage_upgradable()))
+    }
+
+    /// Mount as the previous release does: a mount row in the parent and one
+    /// more link on the target, read back before the receipt.
+    fn released_mount(
+        &self,
+        id: &str,
+        hash: u64,
+        parent_zone: &str,
+        path: &str,
+        target_zone: &str,
+    ) -> Result<ZoneReceipt, ZoneRuntimeError> {
+        if let Some(replay) = self.begin_or_replay(id, hash, "mount", target_zone)? {
+            return Ok(replay);
+        }
+        // Replay first, then the time-varying deletion check: a mount onto a
+        // deprovisioned target would outlive it and leave a dangling row.
+        if self.zm.deleted_newer_than_disk(target_zone) {
+            let refusal = ZoneRuntimeError::Conflict(format!(
+                "zone '{target_zone}' was deprovisioned (the recorded deletion outranks its \
+                 replica); mounting it is refused — re-founding requires the \
+                 operator-supervised recovery (founder boot with --force)"
+            ));
+            return self.fail(id, refusal, "mount", target_zone);
+        }
+        if let Err(error) = self.zm.mount(parent_zone, path, target_zone, true) {
+            return self.fail(id, map_raft_err(error), "mount", target_zone);
+        }
+        let parent = self
+            .zm
+            .get_zone(parent_zone)
+            .ok_or_else(|| ZoneRuntimeError::Internal("parent zone vanished after mount".into()))?;
+        let mounted = parent
+            .get_metadata(path)
+            .ok()
+            .flatten()
+            .and_then(|bytes| decode_file_metadata(&bytes).ok())
+            .is_some_and(|row| {
+                mount_points_to(&row, parent_zone, target_zone, contracts::VFS_ROOT)
+            });
+        if !mounted {
+            // A concurrent unmount may have replaced the committed row. The
+            // operation stays pending for reconciliation.
+            return Err(ZoneRuntimeError::Internal(format!(
+                "mount read-back: no DT_MOUNT → {target_zone} at '{path}' in '{parent_zone}' \
+                 after the mount committed; query GetZoneOperation and inspect the current \
+                 declaration"
+            )));
+        }
+        let links = self.zm.get_links_count(target_zone).unwrap_or(None);
+        let mut receipt = base_receipt(id, target_zone, "mount", OUTCOME_MOUNTED);
+        receipt.mount = Some(MountFacts {
+            mount_path: path.into(),
+            target_zone_id: target_zone.into(),
+            i_links_count: links.unwrap_or(0),
+        });
+        receipt.evidence = vec![format!(
+            "DT_MOUNT entry re-read from parent '{parent_zone}' at '{path}' → '{target_zone}'"
+        )];
+        self.complete(id, target_zone, receipt)
+    }
+
+    /// Unmount as the previous release does: the mount row becomes a
+    /// directory again and the former target loses a link.
+    fn released_unmount(
+        &self,
+        id: &str,
+        hash: u64,
+        parent_zone: &str,
+        path: &str,
+    ) -> Result<ZoneReceipt, ZoneRuntimeError> {
+        if let Some(replay) = self.begin_or_replay(id, hash, "unmount", parent_zone)? {
+            return Ok(replay);
+        }
+        let former = match self.zm.unmount(parent_zone, path) {
+            Ok(former) => former,
+            Err(error) => return self.fail(id, map_raft_err(error), "unmount", parent_zone),
+        };
+        if former.is_some() {
+            let still_mounted = self.zm.get_zone(parent_zone).is_none_or(|parent| {
+                parent
+                    .get_metadata(path)
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| decode_file_metadata(&bytes).ok())
+                    .is_some_and(|row| row.entry_type == DT_MOUNT)
+            });
+            if still_mounted {
+                // A concurrent mount may have replaced the row after this
+                // unmount committed. The operation stays pending.
+                return Err(ZoneRuntimeError::Internal(format!(
+                    "unmount read-back: '{path}' in '{parent_zone}' is a DT_MOUNT again after \
+                     the unmount committed; query GetZoneOperation and inspect the current \
+                     declaration"
+                )));
+            }
+        }
+        let links = former
+            .as_deref()
+            .and_then(|target| self.zm.get_links_count(target).unwrap_or(None));
+        let mut receipt = base_receipt(id, parent_zone, "unmount", OUTCOME_UNMOUNTED);
+        receipt.mount = Some(MountFacts {
+            mount_path: path.into(),
+            target_zone_id: former.clone().unwrap_or_default(),
+            i_links_count: links.unwrap_or(0),
+        });
+        receipt.evidence = vec![format!(
+            "mount point '{path}' in '{parent_zone}' restored to DT_DIR (former target: '{}')",
+            former.as_deref().unwrap_or("<none>")
+        )];
+        self.complete(id, parent_zone, receipt)
+    }
+
     fn mount_group(&self, zone: &str) -> Result<Arc<ZoneHandle>, ZoneRuntimeError> {
         self.zm
             .try_get_zone(zone)
@@ -225,6 +356,12 @@ impl ZoneRuntimeBackend {
         target: Option<MountGroup<'_>>,
     ) -> Result<ZoneReceipt, ZoneRuntimeError> {
         let zone = requested_parent.zone;
+        if self.keeps_released_mounts(requested_parent, target)? {
+            return match target {
+                Some(target) => self.released_mount(id, hash, zone, path, target.zone),
+                None => self.released_unmount(id, hash, zone, path),
+            };
+        }
         let (kind, receipt_zone) = target.map_or(("unmount", zone), |t| ("mount", t.zone));
         if let Some(record) = self.journal.lookup(id).map_err(unavailable)? {
             return self.resume_namespace_request(id, hash, kind, receipt_zone, record);

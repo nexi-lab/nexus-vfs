@@ -685,10 +685,16 @@ async fn prepare_replica_control_reader<S: crate::raft::StateMachine + Send + Sy
     }))
 }
 
-fn log_codecs(node_id: u64) -> Response<super::proto::GetLogCodecsResponse> {
+/// The readers this member prepares for itself when the log first needs them.
+/// A member whose store has to stay in the released format offers none, so a
+/// leader that asks cannot select one for the group.
+fn log_codecs(node_id: u64, upgradable: bool) -> Response<super::proto::GetLogCodecsResponse> {
     Response::new(super::proto::GetLogCodecsResponse {
         node_id,
-        readers: vec![super::proto::StorageReader::MetadataPresence as i32],
+        readers: upgradable
+            .then_some(super::proto::StorageReader::MetadataPresence as i32)
+            .into_iter()
+            .collect(),
     })
 }
 
@@ -915,8 +921,10 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
             &self.registry,
             &request.get_ref().zone_id,
         )?;
+        let zone = &request.get_ref().zone_id;
         Ok(log_codecs(
-            self.registry.node_id_for_zone(&request.get_ref().zone_id),
+            self.registry.node_id_for_zone(zone),
+            self.registry.storage_upgradable(zone),
         ))
     }
 
@@ -3664,7 +3672,7 @@ impl ZoneTransportService for WitnessServiceImpl {
         request: Request<super::proto::GetLogCodecsRequest>,
     ) -> std::result::Result<Response<super::proto::GetLogCodecsResponse>, Status> {
         super::node_authority::authenticated_node_id(request.extensions())?;
-        Ok(log_codecs(self.registry.node_id))
+        Ok(log_codecs(self.registry.node_id, true))
     }
 
     async fn withdraw_mount(

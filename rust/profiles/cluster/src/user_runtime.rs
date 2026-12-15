@@ -225,6 +225,7 @@ pub(super) async fn serve(
 ) -> Result<()> {
     super::refuse_retired_env_vars()?;
     validate_options(&common)?;
+    let allow_storage_upgrade = common.allow_storage_upgrade;
     let backends = super::runtime_backends::RuntimeBackends::load(backend_config.as_deref())?;
     let scope = RuntimeScope::new(owner.clone(), [])?;
     let initial = AgentCredential::load(&credential_path).map_err(anyhow::Error::msg)?;
@@ -333,6 +334,9 @@ pub(super) async fn serve(
     .await
     .context("open user runtime zone task")?
     .context("open user runtime zone")?;
+    if allow_storage_upgrade {
+        zones.allow_storage_upgrade();
+    }
     let root = zones
         .create_zone_async(contracts::ROOT_ZONE_ID)
         .await

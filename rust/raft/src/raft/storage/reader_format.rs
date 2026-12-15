@@ -113,6 +113,12 @@ impl LogBoundary {
         self.encode()
     }
 
+    /// Whether the previous release reads this record: it knows the plain
+    /// index and the replica-control reader, and refuses every other floor.
+    pub(super) fn released(self) -> bool {
+        self.legacy_membership.is_none() && self.requirements & !REPLICA_CONTROL == 0
+    }
+
     fn encode(self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(18);
         if let Some(legacy) = self.legacy_membership {
@@ -252,6 +258,7 @@ impl RaftStorage {
             let current = table.get(KEY_FIRST_INDEX).map_err(to_storage_error)?;
             let mut boundary = LogBoundary::decode(current.as_ref().map(|value| value.value()))?;
             drop(current);
+            let released = boundary.released();
             boundary.index = index.unwrap_or(boundary.index);
             if local_only {
                 boundary
@@ -261,6 +268,10 @@ impl RaftStorage {
                 *legacy |= upgrade & !REPLICA_CONTROL;
             }
             boundary.requirements |= upgrade;
+            // Every raise of the floor is written here.
+            if released && !boundary.released() && !self.upgrade.is_allowed() {
+                return Err(RaftError::StorageUpgradeNotAllowed);
+            }
             table
                 .insert(KEY_FIRST_INDEX, boundary.encode().as_slice())
                 .map_err(to_storage_error)?;

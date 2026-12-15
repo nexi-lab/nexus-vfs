@@ -263,6 +263,8 @@ pub struct ZoneRaftRegistry {
     /// Base path for sled databases. Each zone gets `{base_path}/{zone_id}/`.
     base_path: PathBuf,
     storage_policy: ZoneStoragePolicy,
+    /// Refused until the node's operator allows it; shared with every store.
+    storage_upgrade: super::StorageUpgrade,
     /// Network replica ID. A fixed local root retains its own durable ID.
     node_id: u64,
     /// Shared TLS config — can be updated at runtime for plaintext→mTLS upgrade.
@@ -377,6 +379,23 @@ impl ZoneRaftRegistry {
         Self::with_tls(base_path, node_id, None)
     }
 
+    /// Let this node's stores leave the format the previous release reads.
+    /// Until then every zone here keeps to that format, so the previous
+    /// release can still open the node's data.
+    pub fn allow_storage_upgrade(&self) {
+        self.storage_upgrade.allow();
+    }
+
+    /// Whether this node's replica of `zone_id` may hold what the previous
+    /// release cannot read. A replica not yet open here follows the node.
+    pub(crate) fn storage_upgradable(&self, zone_id: &str) -> bool {
+        self.storage_upgrade.is_allowed()
+            || self
+                .zones
+                .get(zone_id)
+                .is_some_and(|entry| entry.node.storage_upgradable())
+    }
+
     pub(crate) fn isolated_root(base_path: PathBuf, node_id: u64) -> Self {
         let mut registry = Self::new(base_path, node_id);
         registry.storage_policy = ZoneStoragePolicy::RootOnly;
@@ -417,6 +436,7 @@ impl ZoneRaftRegistry {
             hosted: dashmap::DashSet::new(),
             base_path,
             storage_policy: ZoneStoragePolicy::Managed,
+            storage_upgrade: super::StorageUpgrade::refused(),
             node_id,
             tls,
             self_address: Arc::new(RwLock::new(String::new())),
@@ -1183,6 +1203,7 @@ impl ZoneRaftRegistry {
                 .map_err(|e| TransportError::Connection(e.to_string()))?,
             _ => crate::transport::open_zone_stores(persistence.zone_path(), mode)?,
         };
+        let raft_storage = raft_storage.governed_by(self.storage_upgrade.clone());
         // R12: stamp the fresh replica's creation wall-clock — the boot
         // resurrection check compares the replicated deletion epoch against
         // it. Best-effort: a missing marker reads as epoch 0, which only

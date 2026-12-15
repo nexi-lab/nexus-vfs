@@ -276,7 +276,12 @@ impl ZoneHandle {
                 return Ok(Some(Status::TargetRefused(Decision::Closed)))
             }
             DeclaredSlot::Unenrolled(inventory) => {
-                if grants == TargetGrants::Unenrolled && inventory.is_mount_at(path)? {
+                // Enrolling this parent would take its store out of the format
+                // the previous release reads. Until that is allowed, a mount of
+                // an unenrolled target is the flat mount of that release.
+                if grants == TargetGrants::Unenrolled
+                    && (!self.node.storage_upgradable() || inventory.is_mount_at(path)?)
+                {
                     return Ok(None);
                 }
                 let occupied = tokio::task::spawn_blocking(move || inventory.first_mount_path())

@@ -125,7 +125,7 @@ pub use state_machine::mount_backup;
 pub(crate) use state_machine::volume_identity::VolumeIdentity;
 pub use state_machine::{mount_parent, mount_references};
 #[cfg(feature = "consensus")]
-pub use storage::RaftStorage;
+pub use storage::{RaftStorage, StorageUpgrade};
 #[cfg(all(feature = "grpc", has_protos))]
 pub use zone_persistence::{DeletionRecord, ZonePersistence};
 #[cfg(all(feature = "grpc", has_protos))]
