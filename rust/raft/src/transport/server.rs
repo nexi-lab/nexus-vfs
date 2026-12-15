@@ -3243,6 +3243,16 @@ impl WitnessZoneRegistry {
         self.storage_upgrade.allow();
     }
 
+    /// Whether this witness's replica of `zone_id` may hold what the previous
+    /// release cannot read. A replica not yet open here follows the witness.
+    fn storage_upgradable(&self, zone_id: &str) -> bool {
+        self.storage_upgrade.is_allowed()
+            || self
+                .zones
+                .get(zone_id)
+                .is_some_and(|entry| entry.node.storage_upgradable())
+    }
+
     /// Set the cluster peer addresses (called after parsing NEXUS_PEERS).
     pub fn set_peers(&mut self, peers: Vec<NodeAddress>) {
         self.peers = peers;
@@ -3439,9 +3449,11 @@ impl WitnessZoneRegistry {
         runtime_handle: &tokio::runtime::Handle,
     ) -> Result<ZoneConsensus<WitnessStateMachine>> {
         let zone_path = self.base_path.join(zone_id);
-        let (raft_storage, store) =
-            super::open_zone_stores(&zone_path, super::ReplicaOpen::CreateIfVacant)?;
-        let raft_storage = raft_storage.governed_by(self.storage_upgrade.clone());
+        let (raft_storage, store) = super::open_zone_stores(
+            &zone_path,
+            super::ReplicaOpen::CreateIfVacant,
+            self.storage_upgrade.clone(),
+        )?;
         let state_machine = WitnessStateMachine::new(&store).map_err(|e| {
             TransportError::Connection(format!("Failed to create witness state machine: {}", e))
         })?;
@@ -3679,13 +3691,7 @@ impl ZoneTransportService for WitnessServiceImpl {
         request: Request<super::proto::GetLogCodecsRequest>,
     ) -> std::result::Result<Response<super::proto::GetLogCodecsResponse>, Status> {
         super::node_authority::authenticated_node_id(request.extensions())?;
-        let zone = &request.get_ref().zone_id;
-        let upgradable = self.registry.storage_upgrade.is_allowed()
-            || self
-                .registry
-                .zones
-                .get(zone)
-                .is_some_and(|entry| entry.node.storage_upgradable());
+        let upgradable = self.registry.storage_upgradable(&request.get_ref().zone_id);
         Ok(log_codecs(self.registry.node_id, upgradable))
     }
 

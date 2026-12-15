@@ -983,6 +983,121 @@ async fn a_member_that_has_not_allowed_the_upgrade_keeps_its_way_back() {
         assert_eq!(served(&mut peer, path).await, bytes, "{path}");
     }
     assert_eq!(readers(&faddr).await, Vec::<i32>::new());
+    applies_what_its_leader_committed(fport, jport, SHARED).await;
+}
+
+/// Wait until the replica of `zone` behind `member` has applied everything
+/// the daemon behind `leader` has committed: it met no entry it could not
+/// read.
+async fn applies_what_its_leader_committed(leader: u16, member: u16, zone: &str) {
+    let group = |port| async move {
+        ZoneRuntime::dial_ready(port, BUDGET)
+            .await
+            .zone_status(zone, "")
+            .await
+            .unwrap()
+            .cluster
+            .expect("a resident zone reports its group")
+    };
+    let committed = group(leader).await.commit_index;
+    assert!(committed > 0);
+    tokio::time::timeout(BUDGET, async {
+        while group(member).await.applied_index < committed {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the member of {zone} stays behind index {committed}"));
+}
+
+/// A cluster's upgrade starts with one member on this build under a leader on
+/// the released daemon. The member forwards its writes in the form that
+/// leader understands, and keeps its replica in the form that leader writes.
+async fn a_member_on_this_build_follows_a_released_leader(allowed: bool) {
+    const SHARED: &str = "sharedzone";
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+    let (fdata, fid, jdata, jid) = (home("f-data"), home("f-id"), home("j-data"), home("j-id"));
+    let (fport, jport) = (free_port(), free_port());
+    let (faddr, jaddr) = (format!("127.0.0.1:{fport}"), format!("127.0.0.1:{jport}"));
+    let mut founder = env(&fdata, &fid, &faddr);
+    founder.extend([
+        ("NEXUS_CLUSTER_INIT", SHARED),
+        ("NEXUS_CLUSTER_INIT_MOUNTS", "/agents=sharedzone"),
+    ]);
+    let mut joiner = env(&jdata, &jid, &jaddr);
+    joiner.push(("NEXUS_PEERS", faddr.as_str()));
+
+    let _first = Daemon::spawn_binary(&released, &["--bind-addr", &faddr], &founder);
+    let mut fs = common::Vfs::dial_ready(fport, BUDGET).await;
+    leads(&faddr, SHARED).await;
+    if allowed {
+        joiner.push(("NEXUS_ALLOW_STORAGE_UPGRADE", "true"));
+    }
+    let mut second = Daemon::spawn_binary(common::bin(), &["--bind-addr", &jaddr], &joiner);
+    second
+        .wait_for_log(&format!("Zone '{SHARED}' registered"), BUDGET)
+        .await
+        .expect("this build joins a zone led by the released daemon");
+    let mut peer = common::Vfs::dial_ready(jport, BUDGET).await;
+
+    // A new directory and a new file through each daemon, read through the other.
+    peer.write_file("/agents/here/made", b"through this build", "")
+        .await
+        .expect("the released leader takes a write forwarded by this build");
+    assert_eq!(
+        served(&mut fs, "/agents/here/made").await,
+        b"through this build"
+    );
+    fs.write_file("/agents/there/made", b"through the released daemon", "")
+        .await
+        .unwrap();
+    assert_eq!(
+        served(&mut peer, "/agents/there/made").await,
+        b"through the released daemon"
+    );
+    applies_what_its_leader_committed(fport, jport, SHARED).await;
+
+    // This build's replica of the shared zone is still what the leader writes.
+    let prepared = RaftApiClient::connect(&format!("http://{jaddr}"), ClientConfig::default())
+        .await
+        .unwrap()
+        .with_zone_id(SHARED.into())
+        .get_cluster_info()
+        .await
+        .unwrap()
+        .storage_readers
+        .expect("this build reports its durable readers")
+        .prepared;
+    assert_eq!(prepared, Vec::<i32>::new());
+    if allowed {
+        // Its own single-member stores were free to upgrade.
+        return;
+    }
+
+    // Not allowed to upgrade, the member can go back to the released daemon.
+    drop(second);
+    let _second = Daemon::spawn_binary(&released, &["--bind-addr", &jaddr], &joiner);
+    let mut peer = common::Vfs::dial_ready(jport, BUDGET).await;
+    for (path, bytes) in [
+        ("/agents/here/made", &b"through this build"[..]),
+        ("/agents/there/made", &b"through the released daemon"[..]),
+    ] {
+        assert_eq!(served(&mut peer, path).await, bytes, "{path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn a_member_on_this_build_follows_a_released_leader_and_can_go_back() {
+    a_member_on_this_build_follows_a_released_leader(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn a_member_that_may_upgrade_still_follows_a_released_leader() {
+    a_member_on_this_build_follows_a_released_leader(true).await;
 }
 
 /// An operator who allows the storage upgrade gives up the way back: once a

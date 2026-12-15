@@ -74,18 +74,24 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// choice and qualifies nothing: selecting a reader still prepares and
     /// confirms every member.
     pub(crate) async fn group_storage_upgradable(&self) -> Result<bool> {
-        use std::sync::atomic::Ordering;
         if !self.storage_upgradable() {
             return Ok(false);
         }
-        // A reader the group requires is already on every member's store.
-        if self.required_member_readers.load(Ordering::Acquire) != 0 {
+        // A reader the group has committed to is on every member's store.
+        if self.state_machine.read().await.required_member_readers()? != 0 {
             return Ok(true);
         }
         let Some(context) = &self.forward_ctx else {
             return Ok(true);
         };
-        let members = self.cached_membership.read().members.clone();
+        let members = {
+            let membership = self.cached_membership.read();
+            // A replica that has not seen its group's membership cannot speak for it.
+            if !membership.initialized {
+                return Ok(false);
+            }
+            membership.members.clone()
+        };
         for member in members.into_iter().filter(|member| *member != self.id()) {
             let address = context
                 .peers
@@ -224,6 +230,36 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                     RaftError::Config(format!("configured member {member} has no route"))
                 })?;
             remote.push(address);
+        }
+        if let ReaderPreparation::FullMember(reader) = reader {
+            // Ask before any disk changes: a member that has to keep the
+            // released format would refuse after others had left it.
+            if !self.storage_upgradable() {
+                return Err(RaftError::StorageUpgradeNotAllowed.into());
+            }
+            if let (Some(context), true) = (
+                &self.forward_ctx,
+                reader != crate::raft::MemberReader::MetadataPresence,
+            ) {
+                for address in &remote {
+                    let may = context
+                        .client_pool
+                        .may_leave_released_format(address, &context.zone_id)
+                        .await
+                        .map_err(|error| ReplicaPreparationError::Member {
+                            member: address.id,
+                            error: Box::new(error),
+                        })?;
+                    if !may {
+                        return Err(RaftError::ProposalRejected(format!(
+                            "member {} keeps its store of '{}' in the released format; every \
+                             member has to be started with --allow-storage-upgrade",
+                            address.id, context.zone_id,
+                        ))
+                        .into());
+                    }
+                }
+            }
         }
         if let Some(context) = &self.forward_ctx {
             for address in remote {

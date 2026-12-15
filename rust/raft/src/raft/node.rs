@@ -580,6 +580,10 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     /// None in embedded/single-node mode.
     #[cfg(all(feature = "grpc", has_protos))]
     forward_ctx: Option<ForwardContext>,
+    /// When this group last could not take up a newer format. Creates use the
+    /// released command for a while after that without asking again.
+    #[cfg(all(feature = "grpc", has_protos))]
+    upgrade_declined: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
     /// Unified apply-side observer list — cached at construction so sync
     /// callers (kernel federation-mount install, ``ZoneMetaStore::new``
     /// DCache coherence) can register observers without holding the
@@ -669,6 +673,8 @@ impl<S: StateMachine + 'static> Clone for ZoneConsensus<S> {
             replication_log: self.replication_log.clone(),
             #[cfg(all(feature = "grpc", has_protos))]
             forward_ctx: self.forward_ctx.clone(),
+            #[cfg(all(feature = "grpc", has_protos))]
+            upgrade_declined: self.upgrade_declined.clone(),
             apply_observers_slot: self.apply_observers_slot.clone(),
             advisory_handle: self.advisory_handle.clone(),
         }
@@ -939,6 +945,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             replication_log,
             #[cfg(all(feature = "grpc", has_protos))]
             forward_ctx: None,
+            #[cfg(all(feature = "grpc", has_protos))]
+            upgrade_declined: Arc::default(),
             apply_observers_slot,
             advisory_handle,
         };
@@ -1767,10 +1775,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
 
     /// Submit on this node only, in the form its group can take.
     ///
-    /// A comparison against an absent row is the create-only command wherever
-    /// the group can take that command up. Where it cannot, because a member's
-    /// store has to stay in the format the previous release reads, it is the
-    /// comparison that release makes. Log replay uses the stored command.
+    /// A comparison against an absent row is the create-only command once
+    /// every member's store may leave the format the previous release reads.
+    /// Until then it stays the comparison that release makes. The leader
+    /// decides, so a member forwards the comparison as its caller wrote it.
+    /// Log replay uses the stored command.
     pub(crate) async fn propose_as_leader(
         &self,
         command: &Command,
@@ -1782,15 +1791,12 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             expected_version: 0,
         } = command
         {
-            if self.storage_upgradable() {
+            if self.is_leader() && self.takes_up_create_only().await {
                 let create = Command::CreateMetadata {
                     key: key.clone(),
                     value: value.clone(),
                 };
-                match self.submit_as_leader(&create, deadline).await {
-                    Err(RaftError::ProposalRejected(_)) if !self.creates_metadata() => {}
-                    result => return result,
-                }
+                return self.submit_as_leader(&create, deadline).await;
             }
         }
         self.submit_as_leader(command, deadline).await

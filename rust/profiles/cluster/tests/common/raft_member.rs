@@ -40,13 +40,6 @@ pub fn provision_agent_auth<const N: usize>(members: [&Member; N]) {
 const UPGRADE: &str = "NEXUS_ALLOW_STORAGE_UPGRADE";
 
 impl Member {
-    /// Let this member take its stores out of the released format.
-    pub fn allow_storage_upgrade(&mut self) {
-        if !self.upgrades_storage() {
-            self.env.push((UPGRADE, "true".into()));
-        }
-    }
-
     fn upgrades_storage(&self) -> bool {
         self.env
             .iter()
@@ -151,7 +144,7 @@ impl Member {
         let tls = nexus_raft::node_storage::host_directory(&self.data)
             .unwrap()
             .join("tls");
-        let manager = nexus_raft::ZoneManager::with_node_id(
+        nexus_raft::ZoneManager::with_node_id_opts(
             "test-member",
             self.id,
             self.data.to_str().unwrap(),
@@ -166,12 +159,10 @@ impl Member {
             }),
             Some(self.endpoint()),
             None,
+            nexus_raft::ZoneLoadPolicy::OnDemand,
+            self.upgrades_storage(),
         )
-        .unwrap();
-        if self.upgrades_storage() {
-            manager.allow_storage_upgrade();
-        }
-        manager
+        .unwrap()
     }
 
     pub async fn start(&self, binary: &str, zone: &str, budget: Duration) -> Daemon {

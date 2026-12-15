@@ -164,19 +164,25 @@ impl ZoneRuntimeBackend {
     /// Whether a request against `parent` is served as the previous release
     /// serves it. An owned mount takes the stores of the parent's group and
     /// of the target's out of the format that release reads, so the request
-    /// keeps to the released form until every member of both may leave it. A
-    /// caller that names a physical volume asks for the owned namespace.
+    /// keeps to the released form until every member of both may leave it.
+    /// An unmount leaves in the form its mount was made in.
     ///
-    /// One side already in the newer form cannot take the other in its
-    /// released form; that request is refused and says what it waits for.
+    /// One side in the newer form cannot take the other in its released form,
+    /// and a caller that names a physical volume asks for the newer form.
+    /// Such a request is refused before anything is recorded, and says which
+    /// zone it waits for.
+    ///
+    /// Whether a zone already is in the newer form is read from this
+    /// replica's own store. A reader is on every member's store before the
+    /// group commits anything that needs it, so the store never lags that.
     fn keeps_released_mounts(
         &self,
         parent: MountGroup<'_>,
+        path: &str,
         target: Option<MountGroup<'_>>,
     ) -> Result<bool, ZoneRuntimeError> {
-        if parent.physical.is_some() || target.is_some_and(|target| target.physical.is_some()) {
-            return Ok(false);
-        }
+        let names_volume =
+            parent.physical.is_some() || target.is_some_and(|target| target.physical.is_some());
         let Some(source) = self.zm.try_get_zone(parent.zone).map_err(unavailable)? else {
             return Ok(false);
         };
@@ -186,11 +192,34 @@ impl ZoneRuntimeBackend {
                 .map_err(unavailable)
         };
         let parent_upgradable = upgradable(source.as_ref())?;
+        let owns_namespace = source.consensus_node().parent_mount_reader_prepared();
         let Some(requested) = target else {
-            return Ok(!parent_upgradable);
+            if names_volume || owns_namespace {
+                return Ok(false);
+            }
+            if !parent_upgradable {
+                return Ok(true);
+            }
+            // A flat mount made while its target could not enroll.
+            let mounted = source
+                .get_metadata(path)
+                .map_err(unavailable)?
+                .and_then(|row| decode_file_metadata(&row).ok())
+                .filter(|row| row.entry_type == DT_MOUNT);
+            let Some(mounted) = mounted else {
+                return Ok(false);
+            };
+            return match self
+                .zm
+                .try_get_zone(&mounted.target_zone_id)
+                .map_err(unavailable)?
+            {
+                Some(target) => Ok(!upgradable(target.as_ref())?),
+                None => Ok(false),
+            };
         };
         let Some(target) = self.zm.try_get_zone(requested.zone).map_err(unavailable)? else {
-            return Ok(!parent_upgradable);
+            return Ok(!names_volume && !parent_upgradable);
         };
         let waits_for = |group: &str| {
             ZoneRuntimeError::RecoveryRequired(format!(
@@ -200,6 +229,10 @@ impl ZoneRuntimeBackend {
             ))
         };
         if !parent_upgradable {
+            if names_volume {
+                // The owned path refuses this before it records anything.
+                return Ok(false);
+            }
             // An enrolled target grants only to a parent that owns its namespace.
             if target.consensus_node().mount_reference_reader_prepared() {
                 return Err(waits_for(parent.zone));
@@ -209,8 +242,9 @@ impl ZoneRuntimeBackend {
         if upgradable(target.as_ref())? {
             return Ok(false);
         }
-        // A parent that owns its namespace mounts only enrolled targets.
-        if source.consensus_node().parent_mount_reader_prepared() {
+        // Neither a parent that owns its namespace nor a caller that names a
+        // volume takes a target that cannot enroll.
+        if names_volume || owns_namespace {
             return Err(waits_for(requested.zone));
         }
         Ok(true)
@@ -392,14 +426,21 @@ impl ZoneRuntimeBackend {
         target: Option<MountGroup<'_>>,
     ) -> Result<ZoneReceipt, ZoneRuntimeError> {
         let zone = requested_parent.zone;
-        if self.keeps_released_mounts(requested_parent, target)? {
+        // A request seen before continues in the form it was recorded in,
+        // whatever its groups may do by now.
+        let recorded = self.journal.lookup(id).map_err(unavailable)?;
+        let released = match &recorded {
+            Some(record) => record.namespace_mount.is_none(),
+            None => self.keeps_released_mounts(requested_parent, path, target)?,
+        };
+        if released {
             return match target {
                 Some(target) => self.released_mount(id, hash, zone, path, target.zone),
                 None => self.released_unmount(id, hash, zone, path),
             };
         }
         let (kind, receipt_zone) = target.map_or(("unmount", zone), |t| ("mount", t.zone));
-        if let Some(record) = self.journal.lookup(id).map_err(unavailable)? {
+        if let Some(record) = recorded {
             return self.resume_namespace_request(id, hash, kind, receipt_zone, record);
         }
         let rt = self.zm.runtime_handle();
