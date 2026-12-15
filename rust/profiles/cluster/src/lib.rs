@@ -1177,10 +1177,19 @@ type BoxedServiceDeclsBuilder =
 /// Ordered: `bring_up_services` installs in list order.
 #[must_use]
 pub fn default_service_decls(ctx: &ServiceBootCtx) -> Vec<kernel::kernel::ServiceDecl> {
-    let services = vec![
-        a2a::service_decl(ctx.auth_armed),
-        managed_agent::service_decl(),
-    ];
+    let managed_agent = match std::env::var_os("NEXUS_MANAGED_CHILD_PROFILE") {
+        Some(path) if ctx.auth_armed && ctx.credential_plane.is_some() => {
+            managed_agent::service_decl_with_child_profile(path.into())
+        }
+        Some(_) => kernel::kernel::ServiceDecl {
+            name: managed_agent::SERVICE_NAME.to_string(),
+            install: Box::new(|_| {
+                Err("managed child profiles require an authenticated cluster".into())
+            }),
+        },
+        None => managed_agent::service_decl(),
+    };
+    let services = vec![a2a::service_decl(ctx.auth_armed), managed_agent];
     // Present only in a `driver-ai` build. Without it an LLM mount can be
     // created and will store a request, but nothing turns that write into
     // a completion — so the driver ships with the connectors it drives,
