@@ -14,6 +14,14 @@ pub struct MembershipSubmission {
 }
 
 impl<S: StateMachine + 'static> ZoneConsensus<S> {
+    /// Whether this replica's store may hold what the previous release cannot
+    /// read: it has left the released format already, or its node was allowed
+    /// to take it out. While this is false, every operation keeps to the
+    /// commands and records of that release.
+    pub(crate) fn storage_upgradable(&self) -> bool {
+        self.storage_upgrade.is_allowed() || self.member_reader_mask.load(Ordering::Acquire) != 0
+    }
+
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn file_reader_prepared(&self) -> bool {
         MemberReader::Files.included(self.member_reader_mask.load(Ordering::Acquire))
@@ -68,6 +76,17 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             RaftError::Config("storage member preparation requires the zone transport".into())
         })?;
         let use_tls = context.client_pool.config().tls.snapshot().uses_tls();
+        // Only an authenticated leader may prepare a member's store, and a
+        // member prepares nothing but metadata presence for itself.
+        let unprepared = MemberReader::in_mask(configuration.member_readers)
+            .find(|reader| *reader != MemberReader::MetadataPresence);
+        if let Some(reader) = unprepared.filter(|_| !use_tls) {
+            return Err(RaftError::Config(format!(
+                "zone '{}' uses the {reader:?} storage reader, and a member can be prepared \
+                 for it only over TLS; this cluster runs without TLS",
+                context.zone_id
+            )));
+        }
         let target = std::str::from_utf8(address)
             .ok()
             .and_then(crate::raft::member_address::canonical)

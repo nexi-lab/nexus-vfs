@@ -84,6 +84,14 @@ pub enum RaftError {
     #[error("unsupported operation: {0}")]
     UnsupportedOperation(&'static str),
 
+    /// The store is in the format the previous release reads, and its node
+    /// was not allowed to take it out of that format.
+    #[error(
+        "storage upgrade not allowed: the previous release could no longer open this store \
+         (start the node with --allow-storage-upgrade to permit it)"
+    )]
+    StorageUpgradeNotAllowed,
+
     /// The actor channel was closed (driver dropped).
     #[error("raft actor channel closed")]
     ChannelClosed,

@@ -348,3 +348,105 @@ fn private_mount_reader_keeps_the_previous_membership_floor_and_index_across_reo
     );
     assert_eq!(disk.first_index_impl().unwrap(), 1);
 }
+
+/// The released reader accepts a plain eight-byte index and the versioned
+/// index of the replica-control reader. It refuses every other record.
+fn released_reader_accepts(storage: &RaftStorage) -> bool {
+    let record = storage.state.get(KEY_FIRST_INDEX).unwrap().unwrap();
+    record.len() == 8 || (record.len() == 16 && record.starts_with(VERSIONED_INDEX))
+}
+
+#[test]
+fn a_governed_store_keeps_the_released_format_until_its_node_allows_the_upgrade() {
+    let directory = tempfile::tempdir().unwrap();
+    let upgrade = crate::raft::StorageUpgrade::refused();
+    let storage = RaftStorage::open(directory.path())
+        .unwrap()
+        .governed_by(upgrade.clone());
+    storage.append(&entries(1, 4)).unwrap();
+
+    // The released reader knows replica control, so that is no upgrade.
+    storage.prepare_replica_control_reader().unwrap();
+    for reader in MemberReader::ALL {
+        for raise in [
+            RaftStorage::prepare_local_reader as fn(&RaftStorage, MemberReader) -> Result<()>,
+            RaftStorage::prepare_member_reader,
+        ] {
+            match raise(&storage, reader) {
+                Err(RaftError::StorageUpgradeNotAllowed) => {}
+                // A wide reader has no per-disk form whatever the policy.
+                Err(RaftError::UnsupportedOperation(_)) => {}
+                other => panic!("{reader:?} was raised without permission: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(storage.member_reader_mask().unwrap(), 0);
+    assert!(released_reader_accepts(&storage));
+    // Compaction rewrites the record and keeps it readable.
+    storage.compact(3).unwrap();
+    assert!(released_reader_accepts(&storage));
+
+    upgrade.allow();
+    storage
+        .prepare_member_reader(MemberReader::MountReferences)
+        .unwrap();
+    assert!(!released_reader_accepts(&storage));
+}
+
+#[test]
+fn a_store_that_left_the_released_format_rises_further_without_permission() {
+    let directory = tempfile::tempdir().unwrap();
+    RaftStorage::open(directory.path())
+        .unwrap()
+        .prepare_member_reader(MemberReader::MountReferences)
+        .unwrap();
+
+    let storage = RaftStorage::open(directory.path())
+        .unwrap()
+        .governed_by(crate::raft::StorageUpgrade::refused());
+    storage
+        .prepare_member_reader(MemberReader::ParentMounts)
+        .unwrap();
+    storage
+        .prepare_local_reader(MemberReader::MetadataPresence)
+        .unwrap();
+    let readers = storage.member_reader_mask().unwrap();
+    for reader in [
+        MemberReader::MountReferences,
+        MemberReader::ParentMounts,
+        MemberReader::MetadataPresence,
+    ] {
+        assert!(reader.included(readers), "{reader:?}");
+    }
+}
+
+#[test]
+fn a_governed_store_is_not_founded_as_a_mount_target_without_permission() {
+    use crate::raft::VolumeIdentity;
+    let directory = tempfile::tempdir().unwrap();
+    let upgrade = crate::raft::StorageUpgrade::refused();
+    let storage = RaftStorage::open(directory.path())
+        .unwrap()
+        .governed_by(upgrade.clone());
+    assert!(matches!(
+        storage.bootstrap_empty_store(1, Some(VolumeIdentity::MountTarget([7; 16])), None),
+        Err(RaftError::StorageUpgradeNotAllowed)
+    ));
+    // Nothing of the refused founding is left behind.
+    assert!(rows(&storage.entries).is_empty());
+    assert!(released_reader_accepts(&storage));
+    storage
+        .bootstrap_empty_store(1, Some(VolumeIdentity::Identified([7; 16])), None)
+        .unwrap();
+    assert!(released_reader_accepts(&storage));
+
+    let other = tempfile::tempdir().unwrap();
+    upgrade.allow();
+    let founded = RaftStorage::open(other.path())
+        .unwrap()
+        .governed_by(upgrade);
+    founded
+        .bootstrap_empty_store(1, Some(VolumeIdentity::MountTarget([7; 16])), None)
+        .unwrap();
+    assert!(MemberReader::MountReferences.included(founded.member_reader_mask().unwrap()));
+}
