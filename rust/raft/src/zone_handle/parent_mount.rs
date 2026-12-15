@@ -398,12 +398,21 @@ impl ZoneHandle {
         successor: u64,
     ) -> Result<Status> {
         let mut advanced = true;
+        // The queue head this call last tried to settle. The release worker
+        // settles the same queue: a head that it settled first has moved on,
+        // and that is progress as much as a settlement made here.
+        let mut tried = None;
         loop {
-            match self
+            let (slot, head) = self
                 .node
-                .confirmed_read(|sm| sm.declared_slot(self.zone_id(), path, selection))
-                .await?
-            {
+                .confirmed_read(|sm| {
+                    Ok((
+                        sm.declared_slot(self.zone_id(), path, selection)?,
+                        sm.pending_mount_transfer(selection.target, target.zone_id())?,
+                    ))
+                })
+                .await?;
+            match slot {
                 DeclaredSlot::Published(slot)
                     if slot.parent == parent && slot.generation == successor =>
                 {
@@ -413,9 +422,10 @@ impl ZoneHandle {
                     parent: id,
                     successor: active,
                 } if id == parent && active == successor => {
-                    if !advanced {
+                    if !advanced && head == tried {
                         return Ok(Status::Pending);
                     }
+                    tried = head;
                     let settled = self.settle_next_mount(selection.target, target).await?;
                     if let Some(out) = &settled {
                         if out.generation == Some(successor)
