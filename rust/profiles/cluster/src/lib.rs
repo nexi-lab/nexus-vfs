@@ -2054,11 +2054,9 @@ fn open_zone_manager(
         Some(self_address.clone()),
         extra_grpc_services,
         load_policy,
+        common.allow_storage_upgrade,
     )
     .map_err(|e| zone_manager_error(common, "ZoneManager::with_node_id", e))?;
-    if common.allow_storage_upgrade {
-        zm.allow_storage_upgrade();
-    }
 
     // S3 Phase B: hand the identity directory to the zone registry so
     // every future zone setup (both static founder and JoinZone joiner

@@ -64,7 +64,18 @@ impl Node {
 
     /// Start (or restart) this node. `seeds` are the operator `--peers`. A
     /// previous run released the data dir when its `shutdown` returned.
+    ///
+    /// Its stores may leave the format the previous release reads, as most of
+    /// these clusters exercise newer formats.
     pub async fn start(&self, seeds: Vec<String>) -> Arc<ZoneManager> {
+        let manager = self.start_released(seeds).await;
+        manager.allow_storage_upgrade();
+        manager
+    }
+
+    /// Start (or restart) this node as an operator who has not allowed a
+    /// storage upgrade does.
+    pub async fn start_released(&self, seeds: Vec<String>) -> Arc<ZoneManager> {
         wait_until_bindable(&self.bind).await;
         ZoneManager::with_node_id(
             "zone-cluster",
@@ -140,6 +151,7 @@ impl Witness {
     }
 
     async fn serve(&self, registry: WitnessZoneRegistry) -> RunningWitness {
+        registry.allow_storage_upgrade();
         wait_until_bindable(&self.bind).await;
         let registry = Arc::new(registry);
         let server = RaftWitnessServer::new(

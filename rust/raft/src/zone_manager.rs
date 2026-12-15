@@ -415,6 +415,7 @@ pub struct PreparedZoneManager {
         crate::transport::PreparedRaftListener,
         std::net::TcpListener,
     )>,
+    storage_upgrade: bool,
 }
 
 impl PreparedZoneManager {
@@ -517,7 +518,16 @@ impl PreparedZoneManager {
             bind_socket,
             foreign_ca_verifier,
             prepared_listener,
+            storage_upgrade: false,
         })
+    }
+
+    /// Let the node's stores leave the format the previous release reads.
+    /// See [`ZoneRaftRegistry::allow_storage_upgrade`]. It is decided here,
+    /// before a zone opens or a peer is served.
+    pub fn allowing_storage_upgrade(mut self, allowed: bool) -> Self {
+        self.storage_upgrade = allowed;
+        self
     }
 
     /// Open storage and serve the prepared transport with the supplied services.
@@ -538,6 +548,7 @@ impl PreparedZoneManager {
             bind_socket,
             foreign_ca_verifier,
             prepared_listener,
+            storage_upgrade,
         } = self;
         // A managed home already requires a format-aware daemon. In a flat
         // installation, upgrading a default mount here would also upgrade root
@@ -598,7 +609,7 @@ impl PreparedZoneManager {
         // The previous release cannot open a managed home, so its stores have
         // no way back to keep. A flat installation keeps its stores in the
         // released format until its operator allows the upgrade.
-        if managed_home {
+        if managed_home || storage_upgrade {
             registry.allow_storage_upgrade();
         }
         if let Some(ref addr) = self_address {
@@ -841,13 +852,18 @@ impl ZoneManager {
             self_address,
             extra_grpc_services,
             ZoneLoadPolicy::OnDemand,
+            false,
         )
     }
 
-    /// [`Self::with_node_id`] plus an explicit [`ZoneLoadPolicy`] — lets offline
-    /// tooling open only the zones it needs (e.g. `Only(["root"])`) and be
-    /// structurally unable to reach any other, instead of spinning up federated
-    /// zones as lone nodes. See [`ZoneLoadPolicy`].
+    /// [`Self::with_node_id`] plus the choices a daemon makes at start.
+    ///
+    /// An explicit [`ZoneLoadPolicy`] lets offline tooling open only the zones
+    /// it needs (e.g. `Only(["root"])`) and be structurally unable to reach
+    /// any other, instead of spinning up federated zones as lone nodes.
+    /// `storage_upgrade` says whether the node's stores may leave the format
+    /// the previous release reads
+    /// ([`PreparedZoneManager::allowing_storage_upgrade`]).
     #[allow(clippy::too_many_arguments)]
     pub fn with_node_id_opts(
         hostname: &str,
@@ -859,19 +875,20 @@ impl ZoneManager {
         self_address: Option<String>,
         extra_grpc_services: Option<tonic::service::Routes>,
         load_policy: ZoneLoadPolicy,
+        storage_upgrade: bool,
     ) -> Result<Arc<Self>> {
-        Self::with_node_id_profile(
+        PreparedZoneManager::prepare(
             hostname,
             node_id,
-            base_path,
             peers,
             bind_addr,
             load_tls_source(tls.as_ref())?,
             self_address,
-            extra_grpc_services,
             load_policy,
             RuntimeProfile::Networked,
-        )
+        )?
+        .allowing_storage_upgrade(storage_upgrade)
+        .open(base_path, extra_grpc_services)
     }
 
     /// Host data-zone replicas alongside a root with fixed local membership.
@@ -2528,6 +2545,7 @@ mod tests {
             None,
         )
         .expect("ZoneManager");
+        zm.allow_storage_upgrade();
         (zm, dir)
     }
 

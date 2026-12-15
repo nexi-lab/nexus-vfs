@@ -245,6 +245,24 @@ impl RaftClientPool {
         self.get_for_role(address, role).await
     }
 
+    /// Whether the member at `address` may take its store for `zone` out of
+    /// the format the previous release reads. A member that may not offers no
+    /// newer log codec, and a member running that release has no answer.
+    pub(crate) async fn may_leave_released_format(
+        &self,
+        address: &NodeAddress,
+        zone: &str,
+    ) -> Result<bool> {
+        self.get(address)
+            .await?
+            .offers_log_codec(
+                address.id,
+                zone,
+                crate::raft::MemberReader::MetadataPresence,
+            )
+            .await
+    }
+
     pub(crate) async fn qualify_log_reader(
         &self,
         address: &NodeAddress,
@@ -259,18 +277,7 @@ impl RaftClientPool {
             } else {
                 self.get(address).await?
             };
-            let codecs = client
-                .inner_mut()?
-                .get_log_codecs(super::proto::GetLogCodecsRequest {
-                    zone_id: zone.to_owned(),
-                })
-                .await?
-                .into_inner();
-            if codecs.node_id != address.id
-                || !codecs
-                    .readers
-                    .contains(&(super::proto::StorageReader::from(reader) as i32))
-            {
+            if !client.offers_log_codec(address.id, zone, reader).await? {
                 return Err(TransportError::Rpc(format!(
                     "member {} did not confirm the {reader:?} log codec",
                     address.id
@@ -445,6 +452,28 @@ impl RaftClient {
     fn inner_mut(&mut self) -> Result<&mut ZoneTransportServiceClient<Channel>> {
         require_current_credentials(&self.config, &self.tls_snapshot)?;
         Ok(&mut self.inner)
+    }
+
+    /// Ask member `id` whether it offers `reader`'s log codec for `zone`.
+    async fn offers_log_codec(
+        &mut self,
+        id: u64,
+        zone: &str,
+        reader: crate::raft::MemberReader,
+    ) -> Result<bool> {
+        let request = super::proto::GetLogCodecsRequest {
+            zone_id: zone.to_owned(),
+        };
+        let codecs = match self.inner_mut()?.get_log_codecs(request).await {
+            Ok(codecs) => codecs.into_inner(),
+            // The previous release has no log codecs to offer.
+            Err(status) if status.code() == tonic::Code::Unimplemented => return Ok(false),
+            Err(status) => return Err(status.into()),
+        };
+        Ok(codecs.node_id == id
+            && codecs
+                .readers
+                .contains(&(super::proto::StorageReader::from(reader) as i32)))
     }
 
     /// Connect to a Raft node.

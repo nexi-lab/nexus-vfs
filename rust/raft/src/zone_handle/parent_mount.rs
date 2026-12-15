@@ -276,13 +276,22 @@ impl ZoneHandle {
                 return Ok(Some(Status::TargetRefused(Decision::Closed)))
             }
             DeclaredSlot::Unenrolled(inventory) => {
-                // Enrolling this parent would take its store out of the format
-                // the previous release reads. Until that is allowed, a mount of
-                // an unenrolled target is the flat mount of that release.
+                if grants == TargetGrants::Unenrolled && inventory.is_mount_at(path)? {
+                    return Ok(None);
+                }
+                // An owned mount takes the stores of both groups out of the
+                // format the previous release reads. Until every member of
+                // both may do that, a mount of an unenrolled target is the
+                // flat mount of that release.
+                let ownable = self.node.group_storage_upgradable().await?;
                 if grants == TargetGrants::Unenrolled
-                    && (!self.node.storage_upgradable() || inventory.is_mount_at(path)?)
+                    && !(ownable && target.node.group_storage_upgradable().await?)
                 {
                     return Ok(None);
+                }
+                // An enrolled target grants only to an owned namespace.
+                if !ownable {
+                    return Err(RaftError::StorageUpgradeNotAllowed);
                 }
                 let occupied = tokio::task::spawn_blocking(move || inventory.first_mount_path())
                     .await
@@ -305,6 +314,12 @@ impl ZoneHandle {
                 return Ok(Some(Status::TargetRefused(Decision::Closed)))
             }
             None => {
+                // Refuse before the declaration commits: it could never settle.
+                if grants == TargetGrants::Unenrolled
+                    && !target.node.group_storage_upgradable().await?
+                {
+                    return Err(RaftError::StorageUpgradeNotAllowed);
+                }
                 if !self
                     .node
                     .confirmed_read(|sm| sm.accepts_mount_declarations())

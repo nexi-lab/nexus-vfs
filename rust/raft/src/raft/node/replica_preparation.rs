@@ -66,6 +66,51 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         .await
     }
 
+    /// Whether every member's store may leave the format the previous release
+    /// reads. A group takes up a newer format only then, and until then its
+    /// callers keep to what that release does.
+    ///
+    /// Each member answers for its own store. The answer guides a caller's
+    /// choice and qualifies nothing: selecting a reader still prepares and
+    /// confirms every member.
+    pub(crate) async fn group_storage_upgradable(&self) -> Result<bool> {
+        use std::sync::atomic::Ordering;
+        if !self.storage_upgradable() {
+            return Ok(false);
+        }
+        // A reader the group requires is already on every member's store.
+        if self.required_member_readers.load(Ordering::Acquire) != 0 {
+            return Ok(true);
+        }
+        let Some(context) = &self.forward_ctx else {
+            return Ok(true);
+        };
+        let members = self.cached_membership.read().members.clone();
+        for member in members.into_iter().filter(|member| *member != self.id()) {
+            let address = context
+                .peers
+                .read()
+                .map_err(|_| RaftError::Config("zone peer routes are unavailable".into()))?
+                .member_address(member)
+                .ok_or_else(|| {
+                    RaftError::Config(format!("configured member {member} has no route"))
+                })?;
+            let may = context
+                .client_pool
+                .may_leave_released_format(&address, &context.zone_id)
+                .await
+                .map_err(|error| {
+                    RaftError::ProposalRejected(format!(
+                        "cannot ask member {member} whether its store may be upgraded: {error}"
+                    ))
+                })?;
+            if !may {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Prepare all members from one driver-owned configuration observation.
     ///
     /// Routes and exact Node channels come from this handle's existing zone
