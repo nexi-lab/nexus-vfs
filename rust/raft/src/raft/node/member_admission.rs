@@ -7,6 +7,10 @@ use super::{
 #[cfg(all(feature = "grpc", has_protos))]
 use super::MemberReader;
 
+/// How long a group that could not take up a newer format is left unasked.
+#[cfg(all(feature = "grpc", has_protos))]
+const UPGRADE_ASK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The original membership proposal and its optional authenticated observation travel together.
 pub struct MembershipSubmission {
     change: ConfChange,
@@ -22,14 +26,40 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         self.storage_upgrade.is_allowed() || self.member_reader_mask.load(Ordering::Acquire) != 0
     }
 
-    /// Whether the group already uses the create-only metadata command, which
-    /// every member can then follow.
-    pub fn creates_metadata(&self) -> bool {
+    /// Whether a create goes to this group as the create-only command. It
+    /// does once every member's store may leave the released format.
+    ///
+    /// The released command is valid in either format, so a create does not
+    /// depend on the answer: a member that does not answer in time counts as
+    /// one that may not, and a group that could not take the command up is
+    /// asked again only after [`UPGRADE_ASK_INTERVAL`].
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) async fn takes_up_create_only(&self) -> bool {
+        if !self.storage_upgradable() {
+            return false;
+        }
         let selected = match self.config.membership_policy {
             crate::raft::MembershipPolicy::FixedLocal => &self.member_reader_mask,
             crate::raft::MembershipPolicy::Managed => &self.required_member_readers,
         };
-        crate::raft::MemberReader::MetadataPresence.included(selected.load(Ordering::Acquire))
+        if MemberReader::MetadataPresence.included(selected.load(Ordering::Acquire)) {
+            return true;
+        }
+        let declined = *self.upgrade_declined.lock();
+        if declined.is_some_and(|at| at.elapsed() < UPGRADE_ASK_INTERVAL) {
+            return false;
+        }
+        let asked =
+            tokio::time::timeout(super::REPLICA_READ_BUDGET, self.group_storage_upgradable());
+        let may = matches!(asked.await, Ok(Ok(true)));
+        *self.upgrade_declined.lock() = (!may).then(std::time::Instant::now);
+        may
+    }
+
+    /// Without a transport the group is this replica.
+    #[cfg(not(all(feature = "grpc", has_protos)))]
+    pub(crate) async fn takes_up_create_only(&self) -> bool {
+        self.storage_upgradable()
     }
 
     /// Whether this replica's store holds the records of an owned mount

@@ -1187,14 +1187,14 @@ impl ZoneManager {
         self.runtime.get()
     }
 
-    /// The internal zone registry — kernel uses this for apply-cb
-    /// installation (per v20.10 `install_federation_mount_coherence`).
     /// Let this node's stores leave the format the previous release reads.
     /// See [`ZoneRaftRegistry::allow_storage_upgrade`].
     pub fn allow_storage_upgrade(&self) {
         self.registry.allow_storage_upgrade();
     }
 
+    /// The internal zone registry — kernel uses this for apply-cb
+    /// installation (per v20.10 `install_federation_mount_coherence`).
     pub fn registry(&self) -> Arc<ZoneRaftRegistry> {
         self.registry.clone()
     }

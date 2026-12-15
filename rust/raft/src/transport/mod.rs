@@ -382,10 +382,13 @@ pub(crate) enum ReplicaOpen {
 
 /// Open the consensus history before the state machine on both full replicas and
 /// witnesses. An allocated replica must resume its original consensus history.
+/// `upgrade` says whether the history may leave the format the previous
+/// release reads.
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) fn open_zone_stores(
     zone_dir: &std::path::Path,
     mode: ReplicaOpen,
+    upgrade: crate::raft::StorageUpgrade,
 ) -> Result<(crate::raft::RaftStorage, crate::storage::RedbStore)> {
     use crate::{raft::RaftStorage, storage::RedbStore};
     let open_error = |path: &std::path::Path, error: crate::storage::StorageError| {
@@ -416,7 +419,7 @@ pub(crate) fn open_zone_stores(
         TransportError::Connection(format!("cannot open Raft history: {error}"))
     })?;
     let machine = RedbStore::open(&sm_path).map_err(|error| open_error(&sm_path, error))?;
-    Ok((raft, machine))
+    Ok((raft.governed_by(upgrade), machine))
 }
 
 /// A started zone: its route book and the tasks that run it.

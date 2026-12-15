@@ -8,9 +8,11 @@ mod cluster;
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use cluster::{await_leader, consensus, eventually, found, join_as_learner, stop, Node, ZONE};
+use cluster::{
+    await_leader, consensus, eventually, found, join_as_learner, stop, Node, Witness, BUDGET, ZONE,
+};
 use nexus_raft::transport::proto::StorageReader;
 use nexus_raft::transport::{ClientConfig, RaftApiClient};
 use nexus_raft::{Consistency, ZoneManager};
@@ -91,14 +93,34 @@ async fn mounted_at(
 }
 
 /// Create `path` through `manager`, as a caller that requires it to be absent.
-async fn create(manager: &Arc<ZoneManager>, path: &'static str) -> (bool, u32) {
+async fn create(manager: &Arc<ZoneManager>, path: impl Into<String>) -> (bool, u32) {
     let zone = manager.get_zone(ZONE).unwrap();
+    let path = path.into();
     tokio::task::spawn_blocking(move || {
-        zone.cas_set_metadata(path, br#"{"version":1}"#.to_vec(), 0, Consistency::Sc)
+        zone.cas_set_metadata(&path, br#"{"version":1}"#.to_vec(), 0, Consistency::Sc)
+            .unwrap_or_else(|error| panic!("create {path}: {error}"))
     })
     .await
     .unwrap()
-    .unwrap_or_else(|error| panic!("create {path}: {error}"))
+}
+
+/// Create fresh rows through the leader until its zone has taken up the
+/// create-only command. The leader asks its members before each create, and
+/// one that has just restarted may not answer the first.
+async fn creates_until_upgraded(leader: &Arc<ZoneManager>, founder: &Node, stem: &str) {
+    let presence = StorageReader::MetadataPresence as i32;
+    let deadline = Instant::now() + BUDGET;
+    for attempt in 0.. {
+        assert_eq!(create(leader, format!("{stem}-{attempt}")).await, (true, 1));
+        if durable_readers(founder).await.contains(&presence) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the zone never took up the create-only command"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -117,7 +139,6 @@ async fn a_zone_keeps_the_released_format_until_every_member_allows_the_upgrade(
     // the way the previous release does it, and no store changes format.
     assert_eq!(create(&leader, "/first").await, (true, 1));
     assert!(!create(&leader, "/first").await.0);
-    assert!(!consensus(&leader).creates_metadata());
     for node in [&founder, &member] {
         assert_eq!(durable_readers(node).await, Vec::<i32>::new());
     }
@@ -131,16 +152,41 @@ async fn a_zone_keeps_the_released_format_until_every_member_allows_the_upgrade(
         consensus(&peer).leader_id() == Some(founder.id)
     })
     .await;
-    assert_eq!(create(&leader, "/second").await, (true, 1));
-    assert!(consensus(&leader).creates_metadata());
+    creates_until_upgraded(&leader, &founder, "/second").await;
     let presence = StorageReader::MetadataPresence as i32;
-    for node in [&founder, &member] {
-        eventually("the store to require the reader", || async {
-            durable_readers(node).await.contains(&presence)
-        })
-        .await;
-    }
+    eventually("the member's store to require the reader", || async {
+        durable_readers(&member).await.contains(&presence)
+    })
+    .await;
     stop(peer).await;
+    stop(leader).await;
+}
+
+/// A witness is a member like any other: while it may not upgrade, the zone
+/// keeps the released format, and its own store stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zone_keeps_the_released_format_while_its_witness_may_not_upgrade() {
+    let founder = Node::new();
+    let witness = Witness::new();
+    let leader = found(&founder, vec![]).await;
+    let running = witness.boot_released(&[&founder], &[ZONE]).await;
+    eventually("the witness to follow the leader", || async {
+        running.follows(founder.id)
+    })
+    .await;
+
+    assert_eq!(create(&leader, "/first").await, (true, 1));
+    assert_eq!(durable_readers(&founder).await, Vec::<i32>::new());
+    assert!(!running.zone(ZONE).unwrap().storage_upgradable());
+
+    running.stop().await;
+    let running = witness.boot(&[&founder], &[ZONE]).await;
+    eventually("the witness to follow the leader again", || async {
+        running.follows(founder.id)
+    })
+    .await;
+    creates_until_upgraded(&leader, &founder, "/second").await;
+    running.stop().await;
     stop(leader).await;
 }
 

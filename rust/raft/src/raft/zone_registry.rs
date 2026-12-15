@@ -1197,13 +1197,16 @@ impl ZoneRaftRegistry {
             })?
         };
         let created_at = is_fresh_zone.then(now_ms);
+        let upgrade = self.storage_upgrade.clone();
         let (raft_storage, store) = match origin {
-            Setup::Verify(backup, role) => backup
-                .open_stores(&persistence, zone_id, node_id, role)
-                .map_err(|e| TransportError::Connection(e.to_string()))?,
-            _ => crate::transport::open_zone_stores(persistence.zone_path(), mode)?,
+            Setup::Verify(backup, role) => {
+                let (history, store) = backup
+                    .open_stores(&persistence, zone_id, node_id, role)
+                    .map_err(|e| TransportError::Connection(e.to_string()))?;
+                (history.governed_by(upgrade), store)
+            }
+            _ => crate::transport::open_zone_stores(persistence.zone_path(), mode, upgrade)?,
         };
-        let raft_storage = raft_storage.governed_by(self.storage_upgrade.clone());
         // R12: stamp the fresh replica's creation wall-clock — the boot
         // resurrection check compares the replicated deletion epoch against
         // it. Best-effort: a missing marker reads as epoch 0, which only
