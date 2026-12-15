@@ -162,9 +162,13 @@ fn verify_parent(
 
 impl ZoneRuntimeBackend {
     /// Whether a request against `parent` is served as the previous release
-    /// serves it. That holds while the parent's store is in the released
-    /// format and may not leave it: owning a namespace would take it out. A
+    /// serves it. An owned mount takes the stores of the parent's group and
+    /// of the target's out of the format that release reads, so the request
+    /// keeps to the released form until every member of both may leave it. A
     /// caller that names a physical volume asks for the owned namespace.
+    ///
+    /// One side already in the newer form cannot take the other in its
+    /// released form; that request is refused and says what it waits for.
     fn keeps_released_mounts(
         &self,
         parent: MountGroup<'_>,
@@ -173,11 +177,43 @@ impl ZoneRuntimeBackend {
         if parent.physical.is_some() || target.is_some_and(|target| target.physical.is_some()) {
             return Ok(false);
         }
-        Ok(self
-            .zm
-            .try_get_zone(parent.zone)
-            .map_err(unavailable)?
-            .is_some_and(|zone| !zone.consensus_node().storage_upgradable()))
+        let Some(source) = self.zm.try_get_zone(parent.zone).map_err(unavailable)? else {
+            return Ok(false);
+        };
+        let rt = self.zm.runtime_handle();
+        let upgradable = |group: &ZoneHandle| {
+            block_on_via(&rt, group.consensus_node().group_storage_upgradable())
+                .map_err(unavailable)
+        };
+        let parent_upgradable = upgradable(source.as_ref())?;
+        let Some(requested) = target else {
+            return Ok(!parent_upgradable);
+        };
+        let Some(target) = self.zm.try_get_zone(requested.zone).map_err(unavailable)? else {
+            return Ok(!parent_upgradable);
+        };
+        let waits_for = |group: &str| {
+            ZoneRuntimeError::RecoveryRequired(format!(
+                "mounting '{}' in '{}' waits for every member of '{group}' to be started \
+                 with --allow-storage-upgrade",
+                requested.zone, parent.zone,
+            ))
+        };
+        if !parent_upgradable {
+            // An enrolled target grants only to a parent that owns its namespace.
+            if target.consensus_node().mount_reference_reader_prepared() {
+                return Err(waits_for(parent.zone));
+            }
+            return Ok(true);
+        }
+        if upgradable(target.as_ref())? {
+            return Ok(false);
+        }
+        // A parent that owns its namespace mounts only enrolled targets.
+        if source.consensus_node().parent_mount_reader_prepared() {
+            return Err(waits_for(requested.zone));
+        }
+        Ok(true)
     }
 
     /// Mount as the previous release does: a mount row in the parent and one

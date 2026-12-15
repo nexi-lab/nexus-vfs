@@ -173,30 +173,40 @@ impl ZoneHandle {
             self.zone_id(),
             "",
         );
-        if !self.node.storage_upgradable() {
-            // The previous release has no create-only command. It writes the
-            // directory it just found absent, and so does this.
-            self.node
-                .propose(Command::SetMetadata {
+        if self.node.storage_upgradable() {
+            let created = self
+                .node
+                .propose(Command::CreateMetadata {
                     key: path.into(),
-                    value,
+                    value: value.clone(),
                 })
-                .await?;
-            return Ok(true);
+                .await;
+            match created {
+                Ok(result) => {
+                    if Self::comparison_result(result)?.0 {
+                        return Ok(true);
+                    }
+                    return self
+                        .node
+                        .confirmed_read(|sm| sm.namespace_view()?.directory_exists(path))
+                        .await;
+                }
+                // The group takes up the create-only command only when every
+                // member may leave the released format. A refusal before that
+                // leaves the released way open.
+                Err(RaftError::ProposalRejected(_)) if !self.node.creates_metadata() => {}
+                Err(error) => return Err(error),
+            }
         }
-        let result = self
-            .node
-            .propose(Command::CreateMetadata {
+        // The previous release has no create-only command. It writes the
+        // directory it just found absent, and so does this.
+        self.node
+            .propose(Command::SetMetadata {
                 key: path.into(),
                 value,
             })
             .await?;
-        if Self::comparison_result(result)?.0 {
-            return Ok(true);
-        }
-        self.node
-            .confirmed_read(|sm| sm.namespace_view()?.directory_exists(path))
-            .await
+        Ok(true)
     }
 
     pub fn cas_set_metadata(

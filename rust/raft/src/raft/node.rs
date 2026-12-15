@@ -1748,7 +1748,6 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// # Timeout
     /// Commit and local visibility share one 10-second deadline.
     pub async fn propose(&self, command: Command) -> Result<CommandResult> {
-        let command = command.into_live_proposal();
         if let Command::FileVersion(op) = &command {
             if op
                 .native_exporter()
@@ -1766,9 +1765,40 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         }
     }
 
-    /// Submit on this node only. A committed replacement at the same log index
-    /// proves the previous attempt never applied, so admission can run again.
+    /// Submit on this node only, in the form its group can take.
+    ///
+    /// A comparison against an absent row is the create-only command wherever
+    /// the group can take that command up. Where it cannot, because a member's
+    /// store has to stay in the format the previous release reads, it is the
+    /// comparison that release makes. Log replay uses the stored command.
     pub(crate) async fn propose_as_leader(
+        &self,
+        command: &Command,
+        deadline: tokio::time::Instant,
+    ) -> Result<CommandResult> {
+        if let Command::CasSetMetadata {
+            key,
+            value,
+            expected_version: 0,
+        } = command
+        {
+            if self.storage_upgradable() {
+                let create = Command::CreateMetadata {
+                    key: key.clone(),
+                    value: value.clone(),
+                };
+                match self.submit_as_leader(&create, deadline).await {
+                    Err(RaftError::ProposalRejected(_)) if !self.creates_metadata() => {}
+                    result => return result,
+                }
+            }
+        }
+        self.submit_as_leader(command, deadline).await
+    }
+
+    /// A committed replacement at the same log index proves the previous
+    /// attempt never applied, so admission can run again.
+    async fn submit_as_leader(
         &self,
         command: &Command,
         deadline: tokio::time::Instant,
@@ -2585,8 +2615,8 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             }
             RaftMsg::ProposeStorage { submission, tx } => {
                 let admitted = self
-                    .fence_fixed_root(&submission)
-                    .and_then(|()| self.validate_storage_submission(&submission));
+                    .validate_storage_submission(&submission)
+                    .and_then(|()| self.fence_fixed_root(&submission));
                 if let Err(error) = admitted {
                     let _ = tx.send(Err(error.before_storage_submission()));
                     return;

@@ -398,20 +398,6 @@ impl MetadataCondition {
 }
 
 impl Command {
-    /// Translate the public create-only comparison before selecting a leader or wire encoding.
-    /// Log replay always uses the original command unchanged.
-    #[cfg(feature = "consensus")]
-    pub(crate) fn into_live_proposal(self) -> Self {
-        match self {
-            Self::CasSetMetadata {
-                key,
-                value,
-                expected_version: 0,
-            } => Self::CreateMetadata { key, value },
-            command => command,
-        }
-    }
-
     pub(crate) fn is_create_only(&self) -> bool {
         matches!(
             self,

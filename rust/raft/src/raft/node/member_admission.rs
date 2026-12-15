@@ -18,8 +18,25 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// read: it has left the released format already, or its node was allowed
     /// to take it out. While this is false, every operation keeps to the
     /// commands and records of that release.
-    pub(crate) fn storage_upgradable(&self) -> bool {
+    pub fn storage_upgradable(&self) -> bool {
         self.storage_upgrade.is_allowed() || self.member_reader_mask.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether the group already uses the create-only metadata command, which
+    /// every member can then follow.
+    pub fn creates_metadata(&self) -> bool {
+        let selected = match self.config.membership_policy {
+            crate::raft::MembershipPolicy::FixedLocal => &self.member_reader_mask,
+            crate::raft::MembershipPolicy::Managed => &self.required_member_readers,
+        };
+        crate::raft::MemberReader::MetadataPresence.included(selected.load(Ordering::Acquire))
+    }
+
+    /// Whether this replica's store holds the records of an owned mount
+    /// namespace.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn parent_mount_reader_prepared(&self) -> bool {
+        MemberReader::ParentMounts.included(self.member_reader_mask.load(Ordering::Acquire))
     }
 
     #[cfg(all(feature = "grpc", has_protos))]

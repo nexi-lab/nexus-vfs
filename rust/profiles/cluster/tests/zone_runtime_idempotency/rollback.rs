@@ -885,5 +885,205 @@ async fn a_plaintext_zone_formed_on_this_build_reopens_under_the_released_daemon
     for port in [fport, jport] {
         let mut fs = common::Vfs::dial_ready(port, BUDGET).await;
         assert_eq!(served(&mut fs, FILE).await, b"written by the founder");
+        // Each released daemon opened its own replica of the zone.
+        let status = ZoneRuntime::dial_ready(port, BUDGET)
+            .await
+            .zone_status(SHARED, "")
+            .await
+            .unwrap();
+        assert_eq!(status.presence(), Presence::Resident, "{status:?}");
+        let group = status.cluster.expect("a resident zone reports its group");
+        assert!(
+            group.has_store && group.applied_index > 0 && group.leader_id != 0,
+            "{group:?}"
+        );
     }
+}
+
+/// One member's operator allows the storage upgrade while the other's has
+/// not. Their shared zone keeps the released format through ordinary use, so
+/// the member that did not allow it goes back to the released daemon and
+/// keeps following the member that stays on this build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn a_member_that_has_not_allowed_the_upgrade_keeps_its_way_back() {
+    const SHARED: &str = "sharedzone";
+    const FILES: [(&str, &[u8]); 3] = [
+        ("/agents/before", b"before the founder allowed it"),
+        ("/agents/dir/after", b"after the founder allowed it"),
+        ("/agents/later/still", b"with a released member"),
+    ];
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+    let (fdata, fid, jdata, jid) = (home("f-data"), home("f-id"), home("j-data"), home("j-id"));
+    let (fport, jport) = (free_port(), free_port());
+    let (faddr, jaddr) = (format!("127.0.0.1:{fport}"), format!("127.0.0.1:{jport}"));
+    let mut founder = env(&fdata, &fid, &faddr);
+    founder.extend([
+        ("NEXUS_CLUSTER_INIT", SHARED),
+        ("NEXUS_CLUSTER_INIT_MOUNTS", "/agents=sharedzone"),
+    ]);
+    let mut joiner = env(&jdata, &jid, &jaddr);
+    joiner.push(("NEXUS_PEERS", faddr.as_str()));
+    let registered = format!("Zone '{SHARED}' registered");
+    let readers = |address: &str| {
+        let endpoint = format!("http://{address}");
+        async move {
+            RaftApiClient::connect(&endpoint, ClientConfig::default())
+                .await
+                .unwrap()
+                .with_zone_id(SHARED.into())
+                .get_cluster_info()
+                .await
+                .unwrap()
+                .storage_readers
+                .expect("this build reports its durable readers")
+                .prepared
+        }
+    };
+    // Write through the founder, read through the other member.
+    let replicates = |(path, bytes): (&'static str, &'static [u8])| async move {
+        let mut fs = common::Vfs::dial_ready(fport, BUDGET).await;
+        fs.write_file(path, bytes, "").await.unwrap();
+        let mut peer = common::Vfs::dial_ready(jport, BUDGET).await;
+        assert_eq!(served(&mut peer, path).await, bytes, "{path}");
+    };
+
+    let second = {
+        let mut first = Daemon::spawn_binary(common::bin(), &["--bind-addr", &faddr], &founder);
+        first
+            .wait_for_log("Static topology applied", BUDGET)
+            .await
+            .unwrap();
+        let mut second = Daemon::spawn_binary(common::bin(), &["--bind-addr", &jaddr], &joiner);
+        second.wait_for_log(&registered, BUDGET).await.unwrap();
+        replicates(FILES[0]).await;
+        second
+    };
+
+    // The founder comes back allowed to upgrade. The other member is not.
+    founder.push(("NEXUS_ALLOW_STORAGE_UPGRADE", "true"));
+    let mut first = Daemon::spawn_binary(common::bin(), &["--bind-addr", &faddr], &founder);
+    first
+        .wait_for_log("ZoneRuntimeService live", BUDGET)
+        .await
+        .unwrap();
+    replicates(FILES[1]).await;
+    for address in [&faddr, &jaddr] {
+        assert_eq!(readers(address).await, Vec::<i32>::new(), "{address}");
+    }
+
+    // The other member goes back to the released daemon.
+    drop(second);
+    let _second = Daemon::spawn_binary(&released, &["--bind-addr", &jaddr], &joiner);
+    replicates(FILES[2]).await;
+    let mut peer = common::Vfs::dial_ready(jport, BUDGET).await;
+    for (path, bytes) in FILES {
+        assert_eq!(served(&mut peer, path).await, bytes, "{path}");
+    }
+    assert_eq!(readers(&faddr).await, Vec::<i32>::new());
+}
+
+/// An operator who allows the storage upgrade gives up the way back: once a
+/// zone has left the released format, the released daemon refuses the home.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn an_allowed_upgrade_ends_the_way_back_to_the_released_daemon() {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let address = format!("127.0.0.1:{port}");
+    let mut env = env(data.to_str().unwrap(), identity.to_str().unwrap(), &address);
+    let args = ["--bind-addr", address.as_str(), "--no-tls"];
+    {
+        env.push(("NEXUS_ALLOW_STORAGE_UPGRADE", "true"));
+        let mut daemon = Daemon::spawn_binary(common::bin(), &args, &env);
+        daemon
+            .wait_for_log("ZoneRuntimeService live", BUDGET)
+            .await
+            .unwrap();
+        let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
+        operator
+            .zone_create("new-zone", "create-new-zone", "")
+            .await
+            .unwrap();
+        let mounted = operator
+            .zone_mount("root", "/shared", "new-zone", "mount-new-zone", "")
+            .await
+            .unwrap();
+        assert_eq!(mounted.outcome, "MOUNTED");
+        env.pop();
+    }
+    let refused = Daemon::spawn_binary(&released, &args, &env)
+        .wait_for_log("ZoneRuntimeService live", BUDGET)
+        .await
+        .expect_err("the released daemon opened a home whose root owns a mount namespace");
+    assert!(
+        refused.contains("unsupported Raft log-boundary format"),
+        "{refused}"
+    );
+}
+
+/// A zone that has left the released format needs TLS to prepare a new
+/// member's store. Without TLS the join is refused, and the refusal says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upgraded_zone_without_tls_tells_a_joining_node_that_it_needs_tls() {
+    const SHARED: &str = "sharedzone";
+    let tmp = tempfile::tempdir().unwrap();
+    let home = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+    let (fdata, fid, jdata, jid) = (home("f-data"), home("f-id"), home("j-data"), home("j-id"));
+    let (fport, jport) = (free_port(), free_port());
+    let (faddr, jaddr) = (format!("127.0.0.1:{fport}"), format!("127.0.0.1:{jport}"));
+    let mut founder = env(&fdata, &fid, &faddr);
+    founder.extend([
+        ("NEXUS_ALLOW_STORAGE_UPGRADE", "true"),
+        ("NEXUS_CLUSTER_INIT", SHARED),
+        ("NEXUS_CLUSTER_INIT_MOUNTS", "/agents=sharedzone"),
+    ]);
+    let mut joiner = env(&jdata, &jid, &jaddr);
+    joiner.extend([
+        ("NEXUS_ALLOW_STORAGE_UPGRADE", "true"),
+        ("NEXUS_PEERS", faddr.as_str()),
+    ]);
+
+    let mut first = Daemon::spawn(&["--bind-addr", &faddr], &founder);
+    first
+        .wait_for_log("Static topology applied", BUDGET)
+        .await
+        .unwrap();
+    let second = Daemon::spawn(&["--bind-addr", &jaddr], &joiner);
+    tokio::time::timeout(BUDGET, async {
+        while ![&first, &second]
+            .iter()
+            .any(|daemon| daemon.log_contains("can be prepared for it only over TLS"))
+        {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "no node said why the join was refused:\n{}\n{}",
+            first.drain(),
+            second.drain()
+        )
+    });
+    // The zone's membership is as it was: its founder, alone.
+    let group = RaftApiClient::connect(&format!("http://{faddr}"), ClientConfig::default())
+        .await
+        .unwrap()
+        .with_zone_id(SHARED.into())
+        .get_cluster_info()
+        .await
+        .unwrap()
+        .config
+        .expect("the leader reports its membership");
+    assert_eq!(
+        (group.voters.len(), group.learners.len()),
+        (1, 0),
+        "{group:?}"
+    );
 }

@@ -326,17 +326,22 @@ pub(super) async fn serve(
         use nexus_raft::zone_manager::ZoneManager;
         match prepared_zones {
             Some(prepared) => prepared
+                .allowing_storage_upgrade(allow_storage_upgrade)
                 .open(&data_dir, Some(routes))
                 .map(|zones| (zones, None)),
-            None => ZoneManager::isolated(&data_dir).map(|zones| (zones, Some(routes))),
+            // No peer reaches an isolated root, so nothing can ask its store
+            // for a newer format before this is applied.
+            None => ZoneManager::isolated(&data_dir).map(|zones| {
+                if allow_storage_upgrade {
+                    zones.allow_storage_upgrade();
+                }
+                (zones, Some(routes))
+            }),
         }
     })
     .await
     .context("open user runtime zone task")?
     .context("open user runtime zone")?;
-    if allow_storage_upgrade {
-        zones.allow_storage_upgrade();
-    }
     let root = zones
         .create_zone_async(contracts::ROOT_ZONE_ID)
         .await

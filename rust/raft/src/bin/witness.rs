@@ -122,6 +122,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // outbound StepMessage.sender_address and registered as this
         // witness's member address in every zone it joins.
         let mut registry = WitnessZoneRegistry::new(data_path.clone(), node_id, tls_config.clone());
+        // The daemon's --allow-storage-upgrade, for a witness.
+        if env::var("NEXUS_ALLOW_STORAGE_UPGRADE").is_ok_and(|allowed| allowed == "true") {
+            registry.allow_storage_upgrade();
+        }
         registry.set_peers(peers.clone());
         let self_advertise = peers
             .iter()
