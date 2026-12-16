@@ -166,6 +166,7 @@ fn measure_quorum_reads_during_publication() {
             None,
             None,
             ZoneLoadPolicy::Only(vec!["scale".into(), "serving".into()]),
+            true,
         )
         .unwrap()
     };

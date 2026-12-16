@@ -256,7 +256,7 @@ pub(super) fn stage(member: &Member, zone: &str, manifest: &Path, root: &Path) -
     fs::rename(&original, custody.join(zone)).unwrap();
     let prepared = root.join(format!("prepared-{zone}"));
     let staged = json_output(
-        Command::new(common::bin())
+        common::nexusd()
             .arg("stage-mount-backup")
             .arg(manifest)
             .arg("--backup-dir")
@@ -294,7 +294,7 @@ pub(super) fn recovery_command(
 ) -> Command {
     let endpoint = member.endpoint();
     let address = endpoint.strip_prefix("https://").unwrap();
-    let mut cli = Command::new(common::bin());
+    let mut cli = common::nexusd();
     cli.arg("--data-dir")
         .arg(&member.data)
         .arg("--identity-dir")

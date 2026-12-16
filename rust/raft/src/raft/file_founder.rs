@@ -78,6 +78,8 @@ pub async fn prepare_file_founder(
     let node_id = node.id;
     // The private registry has no listener, peer seeds, published aliases or native drivers.
     let registry = ZoneRaftRegistry::new(root.to_path_buf(), node_id);
+    // This installs a managed node, which the previous release cannot open.
+    registry.allow_storage_upgrade();
     let member = registry
         .create_zone_with(
             zone,

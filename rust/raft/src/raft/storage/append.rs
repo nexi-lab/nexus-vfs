@@ -104,6 +104,9 @@ impl RaftStorage {
                     .map_err(storage_error)?;
             }
             if matches!(volume, Some(VolumeIdentity::MountTarget(_))) {
+                if !self.upgrade.is_allowed() {
+                    return Err(RaftError::StorageUpgradeNotAllowed);
+                }
                 let boundary = reader_format::LogBoundary::decode(
                     state
                         .get(KEY_FIRST_INDEX)

@@ -198,7 +198,11 @@ mod tests {
     async fn exercise_original_target(origin: crate::raft::NewZone) {
         let home = tempfile::tempdir().unwrap();
         let root = home.path();
-        let registry = || ZoneRaftRegistry::new(root.into(), 7);
+        let registry = || {
+            let registry = ZoneRaftRegistry::new(root.into(), 7);
+            registry.allow_storage_upgrade();
+            registry
+        };
         let zone = contracts::ROOT_ZONE_ID;
         let rt = tokio::runtime::Handle::current();
         let previous = registry();

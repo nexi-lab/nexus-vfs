@@ -80,6 +80,7 @@ fn mount_reference_fixtures_for_previous_reader() {
         std::fs::create_dir_all(&path).unwrap();
         {
             let manager = ZoneManager::isolated(path.to_str().unwrap()).unwrap();
+            manager.allow_storage_upgrade();
             let root = manager.create_zone("root").unwrap();
             assert!(root.wait_for_leader(Duration::from_secs(5)));
             // The snapshot must advance a released learner beyond its enrollment prefix.

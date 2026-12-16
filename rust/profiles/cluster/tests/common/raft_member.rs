@@ -2,7 +2,9 @@
 
 #![allow(dead_code)] // Each integration target uses a subset of the shared member fixture.
 
-use crate::common::{free_port, write_tls_bundle, Daemon, LOG_FILTER};
+use crate::common::{
+    free_port, suite_upgrades_storage, write_tls_bundle, Daemon, LOG_FILTER, STORAGE_UPGRADE,
+};
 use lib::transport_primitives::SharedTlsConfig;
 use nexus_raft::transport::{join_zone_round, JoinRound, TlsConfig};
 use std::{
@@ -35,6 +37,22 @@ pub fn provision_agent_auth<const N: usize>(members: [&Member; N]) {
 }
 
 impl Member {
+    /// Let this member take its stores out of the format the previous release
+    /// reads, in a suite that does not allow it for every process.
+    pub fn allow_storage_upgrade(&mut self) {
+        if !self.upgrades_storage() {
+            self.env.push((STORAGE_UPGRADE, "true".into()));
+        }
+    }
+
+    fn upgrades_storage(&self) -> bool {
+        suite_upgrades_storage()
+            || self
+                .env
+                .iter()
+                .any(|(key, value)| *key == STORAGE_UPGRADE && value == "true")
+    }
+
     pub fn new(root: &Path, id: u64, ca: &[u8], ca_key: &[u8]) -> Self {
         Self::with_data(root, root.join(format!("member-{id}")), id, ca, ca_key)
     }
@@ -113,7 +131,11 @@ impl Member {
             .arg(&self.data)
             .arg("--identity-dir")
             .arg(&self.identity)
-            .args(["--bind-addr", &self.address, command, zone]);
+            .args(["--bind-addr", &self.address]);
+        if self.upgrades_storage() {
+            cmd.arg("--allow-storage-upgrade");
+        }
+        cmd.args([command, zone]);
         if let Some(id) = expected {
             cmd.args(["--expect", &id.to_string()]);
         }
@@ -125,7 +147,7 @@ impl Member {
         let tls = nexus_raft::node_storage::host_directory(&self.data)
             .unwrap()
             .join("tls");
-        nexus_raft::ZoneManager::with_node_id(
+        nexus_raft::ZoneManager::with_node_id_opts(
             "test-member",
             self.id,
             self.data.to_str().unwrap(),
@@ -140,6 +162,8 @@ impl Member {
             }),
             Some(self.endpoint()),
             None,
+            nexus_raft::ZoneLoadPolicy::OnDemand,
+            self.upgrades_storage(),
         )
         .unwrap()
     }

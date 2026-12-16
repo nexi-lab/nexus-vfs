@@ -8,7 +8,7 @@
 
 mod journaled_mount;
 mod parent_mount;
-pub(crate) use parent_mount::DeclarationMode;
+pub(crate) use parent_mount::{mount_needs_store_upgrade, DeclarationMode};
 pub(crate) mod withdrawal;
 
 use std::sync::Arc;
@@ -143,6 +143,9 @@ impl ZoneHandle {
 
     /// Confirm the directory at a boot or mount root, creating it only on absence.
     pub(crate) async fn ensure_directory(&self, path: &str) -> Result<bool> {
+        // Decided before the directory is looked for, so the released write
+        // follows the read that found it absent as closely as it always has.
+        let create_only = self.node.takes_up_create_only().await;
         let (exists, parent) = self
             .node
             .confirmed_read(|sm| {
@@ -173,19 +176,44 @@ impl ZoneHandle {
             self.zone_id(),
             "",
         );
-        let result = self
-            .node
-            .propose(Command::CreateMetadata {
+        let directory_exists = || {
+            self.node
+                .confirmed_read(|sm| sm.namespace_view()?.directory_exists(path))
+        };
+        if create_only {
+            let created = self
+                .node
+                .propose(Command::CreateMetadata {
+                    key: path.into(),
+                    value: value.clone(),
+                })
+                .await;
+            match created {
+                Ok(result) => {
+                    if Self::comparison_result(result)?.0 {
+                        return Ok(true);
+                    }
+                    return directory_exists().await;
+                }
+                // The group kept the released format after all, and nothing
+                // entered its log. The released write follows a fresh look.
+                Err(RaftError::ProposalRejected(_)) if self.node.keeps_released_creates() => {
+                    if directory_exists().await? {
+                        return Ok(true);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // The previous release has no create-only command. It writes the
+        // directory it just found absent, and so does this.
+        self.node
+            .propose(Command::SetMetadata {
                 key: path.into(),
                 value,
             })
             .await?;
-        if Self::comparison_result(result)?.0 {
-            return Ok(true);
-        }
-        self.node
-            .confirmed_read(|sm| sm.namespace_view()?.directory_exists(path))
-            .await
+        Ok(true)
     }
 
     pub fn cas_set_metadata(

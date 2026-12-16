@@ -388,6 +388,7 @@ fn recovery_manager(data: &Path, zones: &[&str]) -> std::sync::Arc<nexus_raft::Z
         None,
         None,
         ZoneLoadPolicy::Only(zones.iter().map(|s| (*s).to_owned()).collect()),
+        true,
     )
     .unwrap()
 }

@@ -24,7 +24,7 @@ async fn exercise_terminal_volume(replicated: bool) {
     let [parent, writer] = [71, 73].map(|id| Member::new(root.path(), id, &ca, &key));
     let shelf = if replicated {
         let home = root.path().join("shelf");
-        let output = std::process::Command::new(common::bin())
+        let output = common::nexusd()
             .arg("--node-home")
             .arg(&home)
             .arg("--identity-dir")

@@ -538,6 +538,7 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     metadata_reader_preparation: Arc<tokio::sync::Mutex<()>>,
     member_reader_mask: Arc<AtomicU16>,
     required_member_readers: Arc<AtomicU16>,
+    storage_upgrade: super::StorageUpgrade,
     file_format_active: Arc<AtomicBool>,
     /// Cached leader ID, updated by driver after each advance().  SSOT
     /// for [`Self::is_leader`] — `is_leader() = leader_id() == Some(self.id)`.
@@ -579,6 +580,10 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     /// None in embedded/single-node mode.
     #[cfg(all(feature = "grpc", has_protos))]
     forward_ctx: Option<ForwardContext>,
+    /// When this group last could not take up a newer format. Creates use the
+    /// released command for a while after that without asking again.
+    #[cfg(all(feature = "grpc", has_protos))]
+    upgrade_declined: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
     /// Unified apply-side observer list — cached at construction so sync
     /// callers (kernel federation-mount install, ``ZoneMetaStore::new``
     /// DCache coherence) can register observers without holding the
@@ -654,6 +659,7 @@ impl<S: StateMachine + 'static> Clone for ZoneConsensus<S> {
             metadata_reader_preparation: self.metadata_reader_preparation.clone(),
             member_reader_mask: self.member_reader_mask.clone(),
             required_member_readers: self.required_member_readers.clone(),
+            storage_upgrade: self.storage_upgrade.clone(),
             file_format_active: self.file_format_active.clone(),
             cached_leader_id: self.cached_leader_id.clone(),
             cached_term: self.cached_term.clone(),
@@ -667,6 +673,8 @@ impl<S: StateMachine + 'static> Clone for ZoneConsensus<S> {
             replication_log: self.replication_log.clone(),
             #[cfg(all(feature = "grpc", has_protos))]
             forward_ctx: self.forward_ctx.clone(),
+            #[cfg(all(feature = "grpc", has_protos))]
+            upgrade_declined: self.upgrade_declined.clone(),
             apply_observers_slot: self.apply_observers_slot.clone(),
             advisory_handle: self.advisory_handle.clone(),
         }
@@ -920,6 +928,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             metadata_reader_preparation: Arc::new(tokio::sync::Mutex::new(())),
             member_reader_mask: member_reader_mask.clone(),
             required_member_readers: required_member_readers.clone(),
+            storage_upgrade: raw_node.store().upgrade_policy(),
             file_format_active: file_format_active.clone(),
             msg_tx,
             state_machine: state_machine.clone(),
@@ -936,6 +945,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             replication_log,
             #[cfg(all(feature = "grpc", has_protos))]
             forward_ctx: None,
+            #[cfg(all(feature = "grpc", has_protos))]
+            upgrade_declined: Arc::default(),
             apply_observers_slot,
             advisory_handle,
         };
@@ -1745,7 +1756,6 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// # Timeout
     /// Commit and local visibility share one 10-second deadline.
     pub async fn propose(&self, command: Command) -> Result<CommandResult> {
-        let command = command.into_live_proposal();
         if let Command::FileVersion(op) = &command {
             if op
                 .native_exporter()
@@ -1763,9 +1773,45 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         }
     }
 
-    /// Submit on this node only. A committed replacement at the same log index
-    /// proves the previous attempt never applied, so admission can run again.
+    /// Submit on this node only, in the form its group can take.
+    ///
+    /// A comparison against an absent row is the create-only command once
+    /// every member's store may leave the format the previous release reads.
+    /// Until then it stays the comparison that release makes, also when the
+    /// group refuses the create-only command after all. The leader decides,
+    /// so a member forwards the comparison as its caller wrote it. Log replay
+    /// uses the stored command.
     pub(crate) async fn propose_as_leader(
+        &self,
+        command: &Command,
+        deadline: tokio::time::Instant,
+    ) -> Result<CommandResult> {
+        if let Command::CasSetMetadata {
+            key,
+            value,
+            expected_version: 0,
+        } = command
+        {
+            if self.is_leader() && self.takes_up_create_only().await {
+                let create = Command::CreateMetadata {
+                    key: key.clone(),
+                    value: value.clone(),
+                };
+                match self.submit_as_leader(&create, deadline).await {
+                    // Nothing entered the log, and there is time left to submit.
+                    Err(RaftError::ProposalRejected(_))
+                        if tokio::time::Instant::now() < deadline
+                            && self.keeps_released_creates() => {}
+                    result => return result,
+                }
+            }
+        }
+        self.submit_as_leader(command, deadline).await
+    }
+
+    /// A committed replacement at the same log index proves the previous
+    /// attempt never applied, so admission can run again.
+    async fn submit_as_leader(
         &self,
         command: &Command,
         deadline: tokio::time::Instant,
@@ -2581,7 +2627,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 self.propose_command(&command, tx);
             }
             RaftMsg::ProposeStorage { submission, tx } => {
-                if let Err(error) = self.validate_storage_submission(&submission) {
+                let admitted = self
+                    .validate_storage_submission(&submission)
+                    .and_then(|()| self.fence_fixed_root(&submission));
+                if let Err(error) = admitted {
                     let _ = tx.send(Err(error.before_storage_submission()));
                     return;
                 }

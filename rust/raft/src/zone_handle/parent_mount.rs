@@ -22,6 +22,15 @@ pub(crate) enum DeclarationMode {
     Reconcile,
 }
 
+/// Why a mount of `target` in `parent` is refused on a node that keeps its
+/// store of `zone` in the released format.
+pub(crate) fn mount_needs_store_upgrade(parent: &str, target: &str, zone: &str) -> String {
+    format!(
+        "mounting '{target}' in '{parent}' needs this node's store of '{zone}' out of the \
+         released format; pass --allow-storage-upgrade to permit it"
+    )
+}
+
 impl ZoneHandle {
     /// Bind a namespace to one physical history. Concurrent founders and cold
     /// retries use the committed identity of that history.
@@ -279,6 +288,26 @@ impl ZoneHandle {
                 if grants == TargetGrants::Unenrolled && inventory.is_mount_at(path)? {
                     return Ok(None);
                 }
+                // An owned mount takes this node's stores of both zones out of
+                // the format the previous release reads. A node that may not
+                // do that mounts an unenrolled target as that release does.
+                // A node that may asks for the owned mount, and its groups
+                // decide: the mount waits while one of their members cannot
+                // follow.
+                let ownable = self.node.storage_upgradable();
+                if grants == TargetGrants::Unenrolled
+                    && !(ownable && target.node.storage_upgradable())
+                {
+                    return Ok(None);
+                }
+                // An enrolled target grants only to an owned namespace.
+                if !ownable {
+                    return Err(RaftError::ProposalRejected(mount_needs_store_upgrade(
+                        self.zone_id(),
+                        target.zone_id(),
+                        self.zone_id(),
+                    )));
+                }
                 let occupied = tokio::task::spawn_blocking(move || inventory.first_mount_path())
                     .await
                     .map_err(|error| RaftError::Storage(error.to_string()))??;
@@ -300,6 +329,15 @@ impl ZoneHandle {
                 return Ok(Some(Status::TargetRefused(Decision::Closed)))
             }
             None => {
+                // This node may not enroll the target, so the declaration
+                // could not settle here. Refuse before it commits.
+                if grants == TargetGrants::Unenrolled && !target.node.storage_upgradable() {
+                    return Err(RaftError::ProposalRejected(mount_needs_store_upgrade(
+                        self.zone_id(),
+                        target.zone_id(),
+                        target.zone_id(),
+                    )));
+                }
                 if !self
                     .node
                     .confirmed_read(|sm| sm.accepts_mount_declarations())
@@ -361,12 +399,21 @@ impl ZoneHandle {
         successor: u64,
     ) -> Result<Status> {
         let mut advanced = true;
+        // The queue head this call last tried to settle. The release worker
+        // settles the same queue: a head that it settled first has moved on,
+        // and that is progress as much as a settlement made here.
+        let mut tried = None;
         loop {
-            match self
+            let (slot, head) = self
                 .node
-                .confirmed_read(|sm| sm.declared_slot(self.zone_id(), path, selection))
-                .await?
-            {
+                .confirmed_read(|sm| {
+                    Ok((
+                        sm.declared_slot(self.zone_id(), path, selection)?,
+                        sm.pending_mount_transfer(selection.target, target.zone_id())?,
+                    ))
+                })
+                .await?;
+            match slot {
                 DeclaredSlot::Published(slot)
                     if slot.parent == parent && slot.generation == successor =>
                 {
@@ -376,9 +423,10 @@ impl ZoneHandle {
                     parent: id,
                     successor: active,
                 } if id == parent && active == successor => {
-                    if !advanced {
+                    if !advanced && head == tried {
                         return Ok(Status::Pending);
                     }
+                    tried = head;
                     let settled = self.settle_next_mount(selection.target, target).await?;
                     if let Some(out) = &settled {
                         if out.generation == Some(successor)

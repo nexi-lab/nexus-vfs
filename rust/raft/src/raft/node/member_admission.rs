@@ -7,6 +7,10 @@ use super::{
 #[cfg(all(feature = "grpc", has_protos))]
 use super::MemberReader;
 
+/// How long a group that could not take up a newer format is left unasked.
+#[cfg(all(feature = "grpc", has_protos))]
+const UPGRADE_ASK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The original membership proposal and its optional authenticated observation travel together.
 pub struct MembershipSubmission {
     change: ConfChange,
@@ -14,6 +18,77 @@ pub struct MembershipSubmission {
 }
 
 impl<S: StateMachine + 'static> ZoneConsensus<S> {
+    /// Whether this replica's store may hold what the previous release cannot
+    /// read: it has left the released format already, or its node was allowed
+    /// to take it out. While this is false, every operation keeps to the
+    /// commands and records of that release.
+    pub fn storage_upgradable(&self) -> bool {
+        self.storage_upgrade.is_allowed() || self.member_reader_mask.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether a create goes to this group as the create-only command. It
+    /// does once every member's store may leave the released format.
+    ///
+    /// The released command is valid in either format, so a create does not
+    /// depend on the answer: a member that does not answer in time counts as
+    /// one that may not, and a group that could not take the command up is
+    /// asked again only after [`UPGRADE_ASK_INTERVAL`].
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) async fn takes_up_create_only(&self) -> bool {
+        if !self.storage_upgradable() {
+            return false;
+        }
+        if self.create_only_selected() {
+            return true;
+        }
+        let declined = *self.upgrade_declined.lock();
+        if declined.is_some_and(|at| at.elapsed() < UPGRADE_ASK_INTERVAL) {
+            return false;
+        }
+        let asked =
+            tokio::time::timeout(super::REPLICA_READ_BUDGET, self.group_storage_upgradable());
+        let may = matches!(asked.await, Ok(Ok(true)));
+        *self.upgrade_declined.lock() = (!may).then(std::time::Instant::now);
+        may
+    }
+
+    /// Without a transport the group is this replica.
+    #[cfg(not(all(feature = "grpc", has_protos)))]
+    pub(crate) async fn takes_up_create_only(&self) -> bool {
+        self.storage_upgradable()
+    }
+
+    /// Whether the group has committed to the create-only command.
+    fn create_only_selected(&self) -> bool {
+        let selected = match self.config.membership_policy {
+            crate::raft::MembershipPolicy::FixedLocal => &self.member_reader_mask,
+            crate::raft::MembershipPolicy::Managed => &self.required_member_readers,
+        };
+        crate::raft::MemberReader::MetadataPresence.included(selected.load(Ordering::Acquire))
+    }
+
+    /// The group refused a create-only command before it entered the log.
+    /// Whether the released command is still the group's: it is until the
+    /// group commits to the create-only one. The refusal is remembered, so the
+    /// next creates do not try again at once.
+    pub(crate) fn keeps_released_creates(&self) -> bool {
+        if self.create_only_selected() {
+            return false;
+        }
+        #[cfg(all(feature = "grpc", has_protos))]
+        {
+            *self.upgrade_declined.lock() = Some(std::time::Instant::now());
+        }
+        true
+    }
+
+    /// Whether this replica's store holds the records of an owned mount
+    /// namespace.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn parent_mount_reader_prepared(&self) -> bool {
+        MemberReader::ParentMounts.included(self.member_reader_mask.load(Ordering::Acquire))
+    }
+
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn file_reader_prepared(&self) -> bool {
         MemberReader::Files.included(self.member_reader_mask.load(Ordering::Acquire))
@@ -68,6 +143,17 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             RaftError::Config("storage member preparation requires the zone transport".into())
         })?;
         let use_tls = context.client_pool.config().tls.snapshot().uses_tls();
+        // Only an authenticated leader may prepare a member's store, and a
+        // member prepares nothing but metadata presence for itself.
+        let unprepared = MemberReader::in_mask(configuration.member_readers)
+            .find(|reader| *reader != MemberReader::MetadataPresence);
+        if let Some(reader) = unprepared.filter(|_| !use_tls) {
+            return Err(RaftError::Config(format!(
+                "zone '{}' uses the {reader:?} storage reader, and a member can be prepared \
+                 for it only over TLS; this cluster runs without TLS",
+                context.zone_id
+            )));
+        }
         let target = std::str::from_utf8(address)
             .ok()
             .and_then(crate::raft::member_address::canonical)

@@ -59,6 +59,7 @@ fn import_ordinary_file_fixture() {
         None,
         None,
         ZoneLoadPolicy::Only(names.iter().cloned().collect()),
+        true,
     )
     .unwrap();
     let rt = manager.runtime_handle();
@@ -356,6 +357,7 @@ fn ordinary_offset_and_batch_write_preserve_versions_across_mount_aliases() {
         None,
         None,
         crate::raft::ZoneLoadPolicy::Only(vec!["files".into()]),
+        true,
     )
     .unwrap();
     let zone = manager.create_zone("files").unwrap();

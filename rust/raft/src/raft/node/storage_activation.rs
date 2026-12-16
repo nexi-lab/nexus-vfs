@@ -263,6 +263,22 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             .confirm_configuration(observed)
     }
 
+    /// A fixed root has no group to select a reader for, so a namespace or
+    /// reference command would reach its log with the store still in the
+    /// format the previous release reads. Raise the floor first: that release
+    /// then refuses the store instead of meeting an entry it cannot decode.
+    pub(super) fn fence_fixed_root(&mut self, submission: &StorageSubmission) -> Result<()> {
+        if self.config.membership_policy == MembershipPolicy::FixedLocal
+            && matches!(
+                submission.protocol,
+                StorageProtocol::ParentMounts | StorageProtocol::MountReferences
+            )
+        {
+            self.prepare_reader_store(MemberReader::MetadataPresence, true)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_storage_submission(&self, submission: &StorageSubmission) -> Result<()> {
         if submission.command.requires_activation_qualification() {
             return Err(RaftError::UnsupportedOperation(

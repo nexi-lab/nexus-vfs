@@ -98,7 +98,7 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
         )
         .unwrap();
         let address = format!("127.0.0.1:{port}");
-        std::process::Command::new(common::bin())
+        common::nexusd()
             .arg("--data-dir")
             .arg(work)
             .arg("--identity-dir")
@@ -158,7 +158,7 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
     .unwrap();
     let prepared = restored.path().join("prepared");
     let stage = || {
-        std::process::Command::new(common::bin())
+        common::nexusd()
             .arg("stage-mount-backup")
             .args([&manifest, &base_manifest])
             .arg("--backup-dir")
@@ -179,7 +179,7 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
         common::copy_stopped_data(&data.join(zone), &custody.join(zone));
         let destination = restored.path().join(format!("{zone}-staged"));
         let stage_here = |zones: &[&str]| {
-            let mut command = std::process::Command::new(common::bin());
+            let mut command = common::nexusd();
             command
                 .arg("stage-mount-backup")
                 .arg(&manifest)

@@ -124,6 +124,7 @@ async fn required_wire_prepares_witness_and_refuses_legacy_traffic() {
         7,
         Some(tls.clone()),
     ));
+    registry.allow_storage_upgrade();
     let node = registry
         .auto_join_zone("root", &tokio::runtime::Handle::current())
         .unwrap();
@@ -190,6 +191,7 @@ impl RunningNode {
             id,
             Some(tls.clone()),
         ));
+        registry.allow_storage_upgrade();
         registry
             .create_zone("root", &tokio::runtime::Handle::current())
             .unwrap()
