@@ -40,14 +40,27 @@ pub const LOG_FILTER: &str = "info,h2=warn,hyper=warn,tower=warn,tonic=warn";
 pub const STORAGE_UPGRADE: &str = "NEXUS_ALLOW_STORAGE_UPGRADE";
 
 /// Suites that exercise storage formats the previous release cannot read from
-/// start to end. Every process they start may take its stores out of the
-/// released format. Every other suite runs as an operator who has not allowed
-/// the upgrade runs a node, and names the exceptions where it starts them.
-const UPGRADING_SUITES: [&str; 2] = ["file_byte_origin", "file_member_upgrade"];
+/// start to end. The processes they start may take their stores out of the
+/// released format, with the exceptions [`process_upgrades_storage`] names.
+/// Every other suite runs as an operator who has not allowed the upgrade runs
+/// a node, and names the exceptions where it starts them.
+const UPGRADING_SUITES: [&str; 3] = [
+    "file_byte_origin",
+    "file_member_upgrade",
+    "native_reference_metadata",
+];
 
 /// Whether this test binary is one of the [`UPGRADING_SUITES`].
 pub fn suite_upgrades_storage() -> bool {
     UPGRADING_SUITES.contains(&env!("CARGO_CRATE_NAME"))
+}
+
+/// Whether a process started with `env` gets its suite's permission. A node
+/// without TLS keeps the released format, because a zone that has left it
+/// admits no member there. A test can also keep one daemon in the released
+/// format by setting the variable to `false` in `env`.
+fn process_upgrades_storage(env: &[(&str, &str)]) -> bool {
+    suite_upgrades_storage() && !env.contains(&("NEXUS_NO_TLS", "true"))
 }
 
 /// This build's command line, with the suite's storage permission.
@@ -253,7 +266,10 @@ impl Daemon {
         } else {
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         }
-        if suite_upgrades_storage() {
+        // A permission exported in the shell must not reach a daemon that a
+        // test starts without one.
+        cmd.env_remove(STORAGE_UPGRADE);
+        if process_upgrades_storage(env) {
             cmd.env(STORAGE_UPGRADE, "true");
         }
         for (k, v) in env {
@@ -566,7 +582,8 @@ pub fn cli_with_binary(
 ) -> (bool, String, String) {
     let mut cmd = Command::new(binary);
     cmd.args(args);
-    if suite_upgrades_storage() {
+    cmd.env_remove(STORAGE_UPGRADE);
+    if process_upgrades_storage(env) {
         cmd.env(STORAGE_UPGRADE, "true");
     }
     for (k, v) in env {

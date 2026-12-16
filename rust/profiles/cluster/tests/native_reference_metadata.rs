@@ -179,12 +179,6 @@ fn start_host(
         if let Some(peer) = founder {
             env.push(("NEXUS_PEERS", peer));
         }
-        // The authenticated hosts enroll members into zones that use newer
-        // storage formats. A host without TLS keeps the released format: an
-        // upgraded zone admits no member there.
-        if !settings.contains(&("NEXUS_NO_TLS", "true")) {
-            env.push((common::STORAGE_UPGRADE, "true"));
-        }
         Daemon::spawn_binary(&binary, &args, &env)
     })
 }
