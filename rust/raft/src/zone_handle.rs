@@ -8,7 +8,7 @@
 
 mod journaled_mount;
 mod parent_mount;
-pub(crate) use parent_mount::{mount_waits_for, DeclarationMode};
+pub(crate) use parent_mount::{mount_needs_store_upgrade, DeclarationMode};
 pub(crate) mod withdrawal;
 
 use std::sync::Arc;

@@ -744,6 +744,45 @@ fn a_mount_between_a_released_zone_and_a_newer_one_waits_for_the_released_zone()
     }
     assert!(!upgradable(&backend, "plain"));
 
+    // A request that names the enrolled volume asks for the newer form by
+    // itself. `plain` would have to found a namespace for it, so the request
+    // is refused and nothing is recorded.
+    let volume = backend.zm.get_zone("volume").unwrap();
+    let volume_id = backend
+        .zm
+        .runtime_handle()
+        .block_on(
+            volume
+                .consensus_node()
+                .confirmed_read(|sm| sm.volume_identity()),
+        )
+        .unwrap()
+        .expect("an enrolled volume")
+        .id();
+    let named = backend.zone_mount(&ZoneMountRequest {
+        parent: Some("plain".into()),
+        mount_path: "/named".into(),
+        target: Some(
+            kernel::kernel::vfs_proto::zone_mount_request::Target::TargetVolume(
+                kernel::kernel::vfs_proto::PhysicalMountTarget {
+                    zone_id: "volume".into(),
+                    target_id: uuid::Uuid::from_bytes(volume_id).to_string(),
+                },
+            ),
+        ),
+        mutation: Some(ZoneMutationHeader {
+            operation_id: "mount-named-volume".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let refused = format!("{:?}", named.unwrap_err());
+    assert!(refused.contains("--allow-storage-upgrade"), "{refused}");
+    assert!(probe.lookup("mount-named-volume").unwrap().is_none());
+    let plain = backend.zm.get_zone("plain").unwrap();
+    assert_eq!(plain.get_metadata("/named").unwrap(), None);
+    assert!(!upgradable(&backend, "plain"));
+
     // Two zones in the released form mount as the previous release mounts.
     let mounted = mount(&backend, "plain", "/other", "other", "mount-released").unwrap();
     assert_eq!(mounted.outcome, "MOUNTED");
