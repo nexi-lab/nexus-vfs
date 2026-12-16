@@ -67,8 +67,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     }
 
     /// Whether every member's store may leave the format the previous release
-    /// reads. A group takes up a newer format only then, and until then its
-    /// callers keep to what that release does.
+    /// reads. A create takes up the create-only command only then, and until
+    /// then it keeps to what that release does.
     ///
     /// Each member answers for its own store. The answer guides a caller's
     /// choice and qualifies nothing: selecting a reader still prepares and

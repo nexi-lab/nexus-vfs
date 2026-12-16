@@ -24,7 +24,7 @@ pub(crate) enum DeclarationMode {
 
 /// Why a mount of `target` in `parent` is refused on a node that keeps its
 /// store of `zone` in the released format.
-pub(crate) fn mount_waits_for(parent: &str, target: &str, zone: &str) -> String {
+pub(crate) fn mount_needs_store_upgrade(parent: &str, target: &str, zone: &str) -> String {
     format!(
         "mounting '{target}' in '{parent}' needs this node's store of '{zone}' out of the \
          released format; pass --allow-storage-upgrade to permit it"
@@ -302,7 +302,7 @@ impl ZoneHandle {
                 }
                 // An enrolled target grants only to an owned namespace.
                 if !ownable {
-                    return Err(RaftError::ProposalRejected(mount_waits_for(
+                    return Err(RaftError::ProposalRejected(mount_needs_store_upgrade(
                         self.zone_id(),
                         target.zone_id(),
                         self.zone_id(),
@@ -332,7 +332,7 @@ impl ZoneHandle {
                 // This node may not enroll the target, so the declaration
                 // could not settle here. Refuse before it commits.
                 if grants == TargetGrants::Unenrolled && !target.node.storage_upgradable() {
-                    return Err(RaftError::ProposalRejected(mount_waits_for(
+                    return Err(RaftError::ProposalRejected(mount_needs_store_upgrade(
                         self.zone_id(),
                         target.zone_id(),
                         target.zone_id(),
