@@ -1215,6 +1215,23 @@ pub async fn await_replicated(v: &mut Vfs, path: &str, token: &str, budget: Dura
     panic!("{path} never replicated within budget");
 }
 
+/// Repeat `request` while its zone answers `Unavailable`, as a zone does
+/// until it has opened and elected a leader.
+pub async fn after_election<T>(
+    budget: Duration,
+    mut request: impl AsyncFnMut() -> Result<T, tonic::Status>,
+) -> Result<T, tonic::Status> {
+    let deadline = Instant::now() + budget;
+    loop {
+        match request().await {
+            Err(error) if error.code() == tonic::Code::Unavailable && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Thin typed wrapper over the `ZoneRuntimeService` gRPC client — the
 /// typed zone-lifecycle surface (create/join/status/mount/... with
 /// receipts + idempotency). Same dial semantics as [`Vfs`]: one channel,
