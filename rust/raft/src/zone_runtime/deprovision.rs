@@ -48,6 +48,23 @@ impl ZoneRuntimeBackend {
             // read, and it needs an enrolled target. A node that may not take
             // this store out of the released format can provide neither.
             if !node.storage_upgradable() {
+                // That release's record removes no replica whose mount
+                // reader is prepared, so it would delete this zone in part.
+                let kept =
+                    block_on_via(&self.zm.runtime_handle(), node.members_with_mount_reader())
+                        .map_err(|error| {
+                            ZoneRuntimeError::Unavailable(format!(
+                                "cannot confirm the store format of every member of '{zone}': \
+                                 {error}"
+                            ))
+                        })?;
+                if !kept.is_empty() {
+                    return Err(ZoneRuntimeError::RecoveryRequired(format!(
+                        "zone '{zone}' is held by member(s) {kept:?} in a store prepared for \
+                         owned mounts; such a zone is deleted by retiring its mount target, \
+                         which requires that every member may upgrade its store"
+                    )));
+                }
                 return Ok(DeprovisionView {
                     node,
                     links,
@@ -82,7 +99,7 @@ impl ZoneRuntimeBackend {
         }
         self.resume_operation(id, zone, record)?.ok_or_else(|| {
             ZoneRuntimeError::RecoveryRequired(format!(
-                "operation '{id}' needs its original retirement decision"
+                "operation '{id}' has no recorded deletion to replay"
             ))
         })
     }
@@ -194,14 +211,12 @@ impl ZoneRuntimeBackend {
                 )
             }
         };
-        // The previous release tells the other members directly. Without TLS
-        // nothing else does: each node keeps a deletion registry of its own.
-        if binding.is_none() {
-            self.zm.announce_zone_deletion(&req.zone_id);
-        }
-        let removed = self
-            .zm
-            .remove_retired_replica(&req.zone_id, decision.replica_deletion());
+        let removed = match binding {
+            Some(_) => self
+                .zm
+                .remove_retired_replica(&req.zone_id, decision.replica_deletion()),
+            None => self.zm.remove_deleted_zone(&req.zone_id),
+        };
         if let Err(error) = removed {
             tracing::warn!(zone = %req.zone_id, epoch = decision.deletion_epoch, %error,
                 "zone deprovision: local teardown pending");

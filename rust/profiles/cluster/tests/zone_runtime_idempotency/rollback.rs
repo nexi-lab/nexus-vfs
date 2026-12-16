@@ -1101,12 +1101,13 @@ async fn a_member_that_may_upgrade_still_follows_a_released_leader() {
 }
 
 /// A member that has not allowed a storage upgrade deletes a zone the way the
-/// released daemon does. It records the deletion in the form that daemon
-/// reads and tells the other member, which drops its replica while it runs.
-/// The other release then opens the home that recorded the deletion: it
-/// reports the zone as deleted, answers a retry of the request with the
-/// original receipt, refuses to create the zone again and serves the zone
-/// that was kept.
+/// released daemon does. The zone holds a file and was mounted once. The
+/// member records the deletion in the form that daemon reads, tells the other
+/// member, which drops its replica while it runs, and drops its own. The
+/// other release then opens the home that recorded the deletion: it reports
+/// the zone as deleted, answers a retry of the request with the original
+/// receipt, refuses to create the zone again and serves the zone that was
+/// kept.
 ///
 /// The member that deletes runs `deleter`. The other member, and the daemon
 /// that reopens the deleting member's home, run `other`.
@@ -1123,7 +1124,8 @@ async fn a_deleted_zone_stays_deleted_under_the_other_release(deleter: &str, oth
     let founder = env(&fdata, &fid, &faddr);
     let mut joiner = env(&jdata, &jid, &jaddr);
     joiner.push(("NEXUS_PEERS", faddr.as_str()));
-    let replica = std::path::Path::new(&jdata).join(GONE).join("raft");
+    let [own, replica] =
+        [&fdata, &jdata].map(|data| std::path::Path::new(data).join(GONE).join("raft"));
     let live = "ZoneRuntimeService live";
 
     let (receipt, epoch) = {
@@ -1144,6 +1146,19 @@ async fn a_deleted_zone_stays_deleted_under_the_other_release(deleter: &str, oth
         assert_eq!(mounted.outcome, "MOUNTED");
         let mut fs = common::Vfs::dial_ready(fport, BUDGET).await;
         fs.write_file(LEDGER.0, LEDGER.1, "").await.unwrap();
+        let mounted = operator
+            .zone_mount("root", "/gone", GONE, "mount-gone-zone", "")
+            .await
+            .unwrap();
+        assert_eq!(mounted.outcome, "MOUNTED");
+        fs.write_file("/gone/gone-ledger", b"in the zone that goes", "")
+            .await
+            .unwrap();
+        let released = operator
+            .zone_unmount("root", "/gone", "unmount-gone-zone", "")
+            .await
+            .unwrap();
+        assert_eq!(released.outcome, "UNMOUNTED");
 
         let mut second = Daemon::spawn_binary(other, &["--bind-addr", &jaddr], &joiner);
         second.wait_for_log(live, BUDGET).await.unwrap();
@@ -1153,20 +1168,25 @@ async fn a_deleted_zone_stays_deleted_under_the_other_release(deleter: &str, oth
             .await
             .expect("a member on the other release joins the zone");
         assert_eq!(joined.outcome, "JOINED");
-        assert!(replica.exists(), "the other member holds a replica");
+        assert!(
+            own.exists() && replica.exists(),
+            "both members hold a replica"
+        );
 
         let receipt = operator
             .zone_deprovision(GONE, DELETE, "")
             .await
             .expect("a zone with no mounts is deleted");
         assert_eq!(receipt.outcome, "DEPROVISIONED");
-        tokio::time::timeout(BUDGET, async {
-            while replica.exists() {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .expect("the running member drops its replica when it is told");
+        for (replica, holder) in [(&own, "deleting"), (&replica, "running")] {
+            tokio::time::timeout(BUDGET, async {
+                while replica.exists() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the {holder} member keeps its replica"));
+        }
         let status = member.zone_status(GONE, "").await.unwrap();
         assert_ne!(status.presence(), Presence::Resident, "{status:?}");
         let status = operator.zone_status(GONE, "").await.unwrap();
@@ -1252,10 +1272,11 @@ async fn a_node_that_may_upgrade_refuses_to_delete_a_zone_it_has_not_enrolled() 
         let mut daemon = Daemon::spawn_binary(common::bin(), &args, &env);
         daemon.wait_for_log(live, BUDGET).await.unwrap();
         let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
-        let refused = operator
-            .zone_deprovision(GONE, DELETE, "")
-            .await
-            .expect_err("the zone has no enrolled target to retire");
+        let refused = common::after_election(BUDGET, async || {
+            operator.zone_deprovision(GONE, DELETE, "").await
+        })
+        .await
+        .expect_err("the zone has no enrolled target to retire");
         assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
         assert!(
             refused
@@ -1276,10 +1297,11 @@ async fn a_node_that_may_upgrade_refuses_to_delete_a_zone_it_has_not_enrolled() 
     let mut daemon = Daemon::spawn_binary(common::bin(), &args, &env);
     daemon.wait_for_log(live, BUDGET).await.unwrap();
     let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
-    let receipt = operator
-        .zone_deprovision(GONE, DELETE, "")
-        .await
-        .expect("the same request deletes the zone without the permission");
+    let receipt = common::after_election(BUDGET, async || {
+        operator.zone_deprovision(GONE, DELETE, "").await
+    })
+    .await
+    .expect("the same request deletes the zone without the permission");
     assert_eq!(receipt.outcome, "DEPROVISIONED");
     assert!(!receipt.replayed, "{receipt:?}");
     let status = operator.zone_status(GONE, "").await.unwrap();

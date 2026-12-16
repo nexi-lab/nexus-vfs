@@ -202,3 +202,87 @@ fn check_repaired_reference_count(format: crate::raft::NewZone) {
     }
     backend.zm.shutdown();
 }
+
+/// A node that keeps its stores in the format of the previous release deletes
+/// a zone with the journal row and the deletion record that release writes.
+/// It removes its own replica as that release does, whatever the replica's
+/// creation stamp says about its age.
+#[test]
+fn a_zone_in_the_released_format_is_deleted_with_the_rows_of_the_previous_release() {
+    use std::collections::BTreeSet;
+
+    let home = tempfile::tempdir().unwrap();
+    let (backend, journal) = open_backend_as(home.path(), false);
+    let zone = "flat-target";
+    let operation = "delete-flat-target";
+    let target = backend.zm.create_zone(zone).unwrap();
+    assert!(target.wait_for_leader(Duration::from_secs(10)));
+    drop(target);
+    // The clock was ahead when this replica was created.
+    crate::raft::ZonePersistence::open(home.path(), zone)
+        .unwrap()
+        .write_creation_epoch(u64::MAX)
+        .unwrap();
+    let request = ZoneDeprovisionRequest {
+        mutation: Some(ZoneMutationHeader {
+            operation_id: operation.into(),
+            ..Default::default()
+        }),
+        zone_id: zone.into(),
+        ..Default::default()
+    };
+
+    let receipt = backend.zone_deprovision(&request).unwrap();
+    assert_eq!(receipt.outcome, OUTCOME_DEPROVISIONED);
+    assert!(!receipt.replayed, "{receipt:?}");
+    assert!(!backend.zm.hosts_zone(zone));
+    assert!(!home.path().join(zone).exists());
+
+    let control = backend.zm.get_zone(contracts::CONTROL_ZONE_ID).unwrap();
+    let fields = |namespace: &'static str, key: &str| -> BTreeSet<String> {
+        let row = crate::control_state_store::ControlStateStore::new(
+            control.consensus_node(),
+            control.runtime_handle(),
+            namespace,
+        )
+        .get(key)
+        .unwrap()
+        .expect("the row is recorded");
+        let row: serde_json::Value = serde_json::from_slice(&row).unwrap();
+        row.as_object().unwrap().keys().cloned().collect()
+    };
+    let named = |names: &[&str]| -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    };
+    assert_eq!(
+        fields(
+            contracts::CONTROL_NS_ZONE_REGISTRY,
+            &format!("deleted/{zone}")
+        ),
+        named(&[
+            "deletion_epoch",
+            "deleted_at_ms",
+            "initiated_by_node",
+            "operation_id"
+        ])
+    );
+    assert_eq!(
+        fields(contracts::CONTROL_NS_ZONE_OPS, operation),
+        named(&[
+            "operation_id",
+            "request_hash",
+            "kind",
+            "zone_id",
+            "status",
+            "receipt",
+            "error",
+            "updated_at_ms"
+        ])
+    );
+    assert_eq!(
+        journal.lookup(operation).unwrap().unwrap().status,
+        crate::zone_op_journal::STATUS_COMPLETED
+    );
+    assert!(backend.zone_deprovision(&request).unwrap().replayed);
+    backend.zm.shutdown();
+}
