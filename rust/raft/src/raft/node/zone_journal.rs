@@ -13,6 +13,14 @@ pub enum Admission {
     Submitted(oneshot::Receiver<Result<CommandResult>>),
 }
 
+/// A decision held against the row it would replace.
+enum Judged {
+    /// The row already settles the decision.
+    Settled(Vec<u8>),
+    /// The row the decision leaves, and the applied index it was read at.
+    Replaces { index: u64, value: Vec<u8> },
+}
+
 impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     pub(super) fn append_zone_decision(
         &mut self,
@@ -103,7 +111,7 @@ impl ZoneConsensus<FullStateMachine> {
                     .route(leader)
                     .cloned()
                     .ok_or(RaftError::NotLeader { leader_hint: None })?;
-                crate::transport::forward_zone_operation(
+                let decided = crate::transport::forward_zone_operation(
                     &ctx.client_pool,
                     &endpoint,
                     &ctx.zone_id,
@@ -112,11 +120,126 @@ impl ZoneConsensus<FullStateMachine> {
                     deadline,
                     &ctx.cached_api_client,
                 )
-                .await
+                .await?;
+                match decided {
+                    Some(committed) => Ok(committed),
+                    None => {
+                        self.forward_released_row(ctx, &endpoint, id, update, deadline)
+                            .await
+                    }
+                }
             },
         )
         .await?;
-        self.applied_here(committed, deadline).await
+        let result = self.applied_here(committed, deadline).await?;
+        match update {
+            JournalUpdate::Claim(_) => self.claim_outcome(id, result).await,
+            _ => Ok(result),
+        }
+    }
+
+    /// Settle `update` through a leader of the previous release. That
+    /// release orders journal rows and judges none. The row is therefore
+    /// judged here, at a read the leader's quorum confirms, and sent the way
+    /// that release sends it: a claim as an insert, every other update as
+    /// the row it leaves.
+    async fn forward_released_row(
+        &self,
+        ctx: &super::ForwardContext,
+        leader: &crate::transport::NodeAddress,
+        id: &str,
+        update: JournalUpdate<'_>,
+        deadline: Instant,
+    ) -> Result<crate::raft::proposal::Committed> {
+        let (value, if_absent) = match update {
+            JournalUpdate::Claim(bytes) => (bytes.to_vec(), true),
+            decision => {
+                let judged = self
+                    .judge_zone_decision(id, decision, deadline, Some(self.id()), None)
+                    .await?;
+                match judged {
+                    Judged::Settled(row) => {
+                        return Ok(crate::raft::proposal::Committed {
+                            result: CommandResult::Value(row),
+                            index: Some(self.applied_index()),
+                        })
+                    }
+                    Judged::Replaces { value, .. } => (value, false),
+                }
+            }
+        };
+        let row = Command::PutControlState {
+            namespace: contracts::CONTROL_NS_ZONE_OPS.into(),
+            key: id.into(),
+            value,
+            if_absent,
+        };
+        crate::transport::forward_propose(
+            &ctx.client_pool,
+            leader,
+            &row,
+            &ctx.zone_id,
+            deadline,
+            &ctx.cached_api_client,
+        )
+        .await
+    }
+
+    /// A claim that found its operation taken answers with the row that
+    /// took it.
+    async fn claim_outcome(&self, id: &str, result: CommandResult) -> Result<CommandResult> {
+        let CommandResult::Error(reason) = result else {
+            return Ok(result);
+        };
+        let existing = self
+            .with_state_machine(|sm| sm.get_control_state(contracts::CONTROL_NS_ZONE_OPS, id))
+            .await?;
+        existing
+            .map(CommandResult::Value)
+            .ok_or(RaftError::InvalidState(reason))
+    }
+
+    /// Read the row of `id` at a quorum-confirmed point and apply `update`
+    /// to it.
+    async fn judge_zone_decision(
+        &self,
+        id: &str,
+        update: JournalUpdate<'_>,
+        deadline: Instant,
+        caller: Option<u64>,
+        expected: Option<&JournalRecord>,
+    ) -> Result<Judged> {
+        let (index, row) = tokio::time::timeout_at(
+            deadline,
+            self.read_linearizable(|sm| {
+                (
+                    sm.last_applied_index(),
+                    sm.get_control_state(contracts::CONTROL_NS_ZONE_OPS, id),
+                )
+            }),
+        )
+        .await
+        .map_err(|_| RaftError::ProposalRejected("zone journal read timed out".into()))??;
+        let bytes =
+            row?.ok_or_else(|| RaftError::InvalidState(format!("missing zone operation '{id}'")))?;
+        let mut record: JournalRecord =
+            serde_json::from_slice(&bytes).map_err(|e| RaftError::InvalidState(e.to_string()))?;
+        record.require_membership_executor(caller)?;
+        if record.operation_id != id
+            || expected.is_some_and(|claim| {
+                !claim.matches(id, &record.kind, &record.zone_id, record.payload_hash())
+            })
+        {
+            return Err(RaftError::InvalidState(format!(
+                "zone operation '{id}' has a different identity"
+            )));
+        }
+        if !record.apply_decision(update)? {
+            return Ok(Judged::Settled(bytes));
+        }
+        let value =
+            serde_json::to_vec(&record).map_err(|e| RaftError::Serialization(e.to_string()))?;
+        Ok(Judged::Replaces { index, value })
     }
 
     pub(crate) async fn decide_zone_operation_here(
@@ -159,49 +282,16 @@ impl ZoneConsensus<FullStateMachine> {
                     if_absent: true,
                 };
                 let result = self.propose_as_leader(&put, deadline).await?;
-                if let CommandResult::Error(ref reason) = result {
-                    let existing = self
-                        .with_state_machine(|sm| {
-                            sm.get_control_state(contracts::CONTROL_NS_ZONE_OPS, id)
-                        })
-                        .await?;
-                    return existing
-                        .map(CommandResult::Value)
-                        .ok_or_else(|| RaftError::InvalidState(reason.clone()));
-                }
-                return Ok(result);
+                return self.claim_outcome(id, result).await;
             }
             let term = self.term();
-            let (index, row) = tokio::time::timeout_at(
-                deadline,
-                self.read_linearizable(|sm| {
-                    (
-                        sm.last_applied_index(),
-                        sm.get_control_state(contracts::CONTROL_NS_ZONE_OPS, id),
-                    )
-                }),
-            )
-            .await
-            .map_err(|_| RaftError::ProposalRejected("zone journal read timed out".into()))??;
-            let bytes = row?
-                .ok_or_else(|| RaftError::InvalidState(format!("missing zone operation '{id}'")))?;
-            let mut record: JournalRecord = serde_json::from_slice(&bytes)
-                .map_err(|e| RaftError::InvalidState(e.to_string()))?;
-            record.require_membership_executor(caller)?;
-            if record.operation_id != id
-                || expected.is_some_and(|claim| {
-                    !claim.matches(id, &record.kind, &record.zone_id, record.payload_hash())
-                })
-            {
-                return Err(RaftError::InvalidState(format!(
-                    "zone operation '{id}' has a different identity"
-                )));
-            }
-            if !record.apply_decision(update)? {
-                return Ok(CommandResult::Value(bytes));
-            }
-            let value =
-                serde_json::to_vec(&record).map_err(|e| RaftError::Serialization(e.to_string()))?;
+            let judged = self
+                .judge_zone_decision(id, update, deadline, caller, expected)
+                .await?;
+            let (index, value) = match judged {
+                Judged::Settled(row) => return Ok(CommandResult::Value(row)),
+                Judged::Replaces { index, value } => (index, value),
+            };
             let (tx, rx) = oneshot::channel();
             self.msg_tx
                 .try_send(RaftMsg::AppendZoneDecision {

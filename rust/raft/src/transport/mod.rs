@@ -256,6 +256,10 @@ async fn connect_api_client(
 #[cfg(all(feature = "grpc", has_protos))]
 pub(super) const NOT_LEADER_ERROR: &str = "Not the leader";
 
+/// The refusal of a request in which the receiver found no command.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(super) const NO_COMMAND_ERROR: &str = "No command provided";
+
 #[cfg(all(feature = "grpc", has_protos))]
 fn proposal_refusal(reason: String) -> proto::nexus::raft::ProposeResponse {
     proto::nexus::raft::ProposeResponse {

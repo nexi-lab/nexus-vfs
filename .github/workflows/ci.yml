@@ -76,6 +76,7 @@ jobs:
         run: |
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_idempotency -- --include-ignored rollback:: membership:: --test-threads=1
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test force_refound_zone_resumes retirement_receipts_survive_upgrade_and_rollback -- --ignored --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test deleted_zone_no_resurrection -- --ignored --test-threads=1
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract upgrade_preserves_a_released_nested_mount_on_an_offline_parent -- --ignored --exact
       - name: Forwarded lease timing and exclusive ownership
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_forwarded_lease_time
