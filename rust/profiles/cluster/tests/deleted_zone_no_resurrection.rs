@@ -24,10 +24,10 @@ async fn a_stale_managed_replica_cannot_resurrect_a_retired_target() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires NEXUS_RECOVERY_PREVIOUS_BINARY pointing to a released cluster daemon"]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
 async fn a_returning_learner_recovers_a_previously_published_flat_retirement() {
     let previous =
-        std::env::var("NEXUS_RECOVERY_PREVIOUS_BINARY").expect("previous cluster binary");
+        std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").expect("previous cluster binary");
     check_returning_learner(Founder::Boot, &previous).await;
 }
 

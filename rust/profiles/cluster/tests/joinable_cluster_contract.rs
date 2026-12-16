@@ -760,12 +760,14 @@ async fn ordinary_reads_check_a_restored_parents_current_grant() {
     assert_eq!(client.read_file(path, "").await.unwrap(), bytes);
 }
 
-/// rc.21 could publish a flat alias while the target was offline. Removing
-/// the only counted reference leaves that uncounted alias on a separate disk.
+/// The released daemon publishes a flat alias while the target is offline.
+/// Removing the only counted reference leaves that uncounted alias on a
+/// separate disk. A node allowed to upgrade keeps the target until its
+/// references are enrolled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires NEXUS_RECOVERY_PREVIOUS_BINARY pointing to the rc.21 cluster daemon"]
-async fn upgrade_preserves_an_rc21_nested_mount_on_an_offline_parent() {
-    let released = std::env::var("NEXUS_RECOVERY_PREVIOUS_BINARY").unwrap();
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn upgrade_preserves_a_released_nested_mount_on_an_offline_parent() {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
     let id = tmp.path().join("identity");
@@ -843,7 +845,9 @@ async fn upgrade_preserves_an_rc21_nested_mount_on_an_offline_parent() {
     drop(rt);
     drop(founder);
 
-    let mut founder = Daemon::spawn(&bind, &e);
+    let mut upgraded = e.clone();
+    upgraded.push(("NEXUS_ALLOW_STORAGE_UPGRADE", "true"));
+    let mut founder = Daemon::spawn(&bind, &upgraded);
     founder.wait_ready(BUDGET).await.unwrap();
     let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
     let error = after_election(async || {
@@ -856,6 +860,6 @@ async fn upgrade_preserves_an_rc21_nested_mount_on_an_offline_parent() {
     drop(rt);
     drop(founder);
     std::fs::rename(parent, data.join("historical")).unwrap();
-    let (ok, out, err) = cli(&e, &copy_history);
+    let (ok, out, err) = cli(&upgraded, &copy_history);
     assert!(ok && out.contains("(2 entries copied)"), "{out} {err}");
 }
