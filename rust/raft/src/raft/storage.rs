@@ -64,6 +64,36 @@ pub struct RaftStorage {
     entries: RedbTree,
     /// Tree for raft state.
     state: RedbTree,
+    upgrade: StorageUpgrade,
+}
+
+/// Whether a node's stores may leave the format the previous release reads.
+///
+/// That release refuses a store whose reader floor was raised, so a raise
+/// ends the way back to it. A node's registry shares one of these with every
+/// store it opens. A store that has already left the released format may be
+/// raised further without it.
+#[derive(Clone, Debug)]
+pub struct StorageUpgrade(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl StorageUpgrade {
+    pub fn refused() -> Self {
+        Self(Default::default())
+    }
+
+    pub fn allowed() -> Self {
+        let upgrade = Self::refused();
+        upgrade.allow();
+        upgrade
+    }
+
+    pub fn allow(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_allowed(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// The local durable state and log bounds of a stopped Raft replica.
@@ -100,7 +130,8 @@ fn last_entry_index(first: u64, last_key: Option<&[u8]>) -> Result<u64> {
 }
 
 impl RaftStorage {
-    /// Create a new Raft storage instance.
+    /// Create a new Raft storage instance. Nothing governs its format until
+    /// its node attaches a policy with [`Self::governed_by`].
     ///
     /// # Arguments
     /// * `store` - The redb store to use for persistence
@@ -112,6 +143,7 @@ impl RaftStorage {
             store,
             entries,
             state,
+            upgrade: StorageUpgrade::allowed(),
         };
 
         // Existing stores need only a read. Initialization checks the current
@@ -132,6 +164,16 @@ impl RaftStorage {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let store = RedbStore::open(Self::database_path(path.as_ref()))?;
         Self::new(store)
+    }
+
+    /// Let `upgrade` decide whether this store may leave the released format.
+    pub fn governed_by(mut self, upgrade: StorageUpgrade) -> Self {
+        self.upgrade = upgrade;
+        self
+    }
+
+    pub(crate) fn upgrade_policy(&self) -> StorageUpgrade {
+        self.upgrade.clone()
     }
 
     /// Database file containing this replica's Raft log and HardState.

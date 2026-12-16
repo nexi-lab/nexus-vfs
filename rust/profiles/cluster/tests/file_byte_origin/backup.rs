@@ -56,7 +56,7 @@ async fn open_node_with_topology(
 }
 
 fn inspect(data: &Path, zone: &str, mode: &[&str]) -> std::process::Output {
-    Cli::new(common::bin())
+    common::nexusd()
         .arg("--data-dir")
         .arg(data)
         .args(["doctor", "--zone", zone])
@@ -128,6 +128,7 @@ fn submit_import(data: &Path, zone_id: &str, attempts: &[(&str, &[u8], [u8; 32],
         None,
     )
     .unwrap();
+    manager.allow_storage_upgrade();
     let zone = manager.get_zone(zone_id).unwrap();
     assert!(zone.wait_for_leader(BUDGET));
     let group = zone.consensus_node();

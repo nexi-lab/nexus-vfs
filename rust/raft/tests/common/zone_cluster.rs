@@ -64,9 +64,22 @@ impl Node {
 
     /// Start (or restart) this node. `seeds` are the operator `--peers`. A
     /// previous run released the data dir when its `shutdown` returned.
+    ///
+    /// Its stores may leave the format the previous release reads, as most of
+    /// these clusters exercise newer formats.
     pub async fn start(&self, seeds: Vec<String>) -> Arc<ZoneManager> {
+        self.open(seeds, true).await
+    }
+
+    /// Start (or restart) this node as an operator who has not allowed a
+    /// storage upgrade does.
+    pub async fn start_released(&self, seeds: Vec<String>) -> Arc<ZoneManager> {
+        self.open(seeds, false).await
+    }
+
+    async fn open(&self, seeds: Vec<String>, storage_upgrade: bool) -> Arc<ZoneManager> {
         wait_until_bindable(&self.bind).await;
-        ZoneManager::with_node_id(
+        ZoneManager::with_node_id_opts(
             "zone-cluster",
             self.id,
             self.dir.path().to_str().expect("utf-8 dir"),
@@ -75,6 +88,8 @@ impl Node {
             None,
             Some(self.bind.clone()),
             None,
+            nexus_raft::ZoneLoadPolicy::OnDemand,
+            storage_upgrade,
         )
         .unwrap_or_else(|error| panic!("start node {}: {error}", self.id))
     }
@@ -111,7 +126,25 @@ impl Witness {
     /// Boot the witness as `nexus-witness` does: advertising its address,
     /// with `seeds` as `NEXUS_PEERS`, joining `zones` at boot.
     pub async fn boot(&self, seeds: &[&Node], zones: &[&str]) -> RunningWitness {
+        self.boot_as(seeds, zones, true).await
+    }
+
+    /// Boot the witness as an operator who has not allowed a storage upgrade
+    /// does.
+    pub async fn boot_released(&self, seeds: &[&Node], zones: &[&str]) -> RunningWitness {
+        self.boot_as(seeds, zones, false).await
+    }
+
+    async fn boot_as(
+        &self,
+        seeds: &[&Node],
+        zones: &[&str],
+        storage_upgrade: bool,
+    ) -> RunningWitness {
         let mut registry = WitnessZoneRegistry::new(self.dir.path().to_path_buf(), self.id, None);
+        if storage_upgrade {
+            registry.allow_storage_upgrade();
+        }
         registry.set_peers(
             seeds
                 .iter()
@@ -131,12 +164,9 @@ impl Witness {
     /// advertise address and no seeds. It joins `ZONE` when the leader's
     /// first message arrives and never registers its address.
     pub async fn start_unregistered(&self) -> RunningWitness {
-        self.serve(WitnessZoneRegistry::new(
-            self.dir.path().to_path_buf(),
-            self.id,
-            None,
-        ))
-        .await
+        let registry = WitnessZoneRegistry::new(self.dir.path().to_path_buf(), self.id, None);
+        registry.allow_storage_upgrade();
+        self.serve(registry).await
     }
 
     async fn serve(&self, registry: WitnessZoneRegistry) -> RunningWitness {

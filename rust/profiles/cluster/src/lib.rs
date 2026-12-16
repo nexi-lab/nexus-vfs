@@ -298,6 +298,29 @@ struct CommonArgs {
     #[arg(long, env = "NEXUS_NO_TLS", default_value_t = false, global = true)]
     no_tls: bool,
 
+    /// Let this node's zones use storage formats the previous release cannot
+    /// read.
+    ///
+    /// Without it, every zone keeps to the commands and records of that
+    /// release, so its daemon can still open this node's data: the way back
+    /// after an upgrade. With it, a zone leaves the released format the first
+    /// time an operation needs a newer one, and from then on only this release
+    /// or a later one opens that zone. That step is not undone by starting
+    /// without the flag. A zone with several members leaves the released
+    /// format only when every member allows it. A node installed with
+    /// `--node-home` needs no flag: the previous release cannot open it.
+    ///
+    /// The variable takes a word for yes or no. Any other value is an error:
+    /// the step cannot be taken back, so a mistyped "false" must not allow it.
+    #[arg(
+        long,
+        env = "NEXUS_ALLOW_STORAGE_UPGRADE",
+        default_value_t = false,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        global = true
+    )]
+    allow_storage_upgrade: bool,
+
     /// Serve without authenticating anyone: every caller, including one
     /// presenting no token at all, becomes a system admin on this node's VFS.
     ///
@@ -2035,6 +2058,7 @@ fn open_zone_manager(
         Some(self_address.clone()),
         extra_grpc_services,
         load_policy,
+        common.allow_storage_upgrade,
     )
     .map_err(|e| zone_manager_error(common, "ZoneManager::with_node_id", e))?;
 

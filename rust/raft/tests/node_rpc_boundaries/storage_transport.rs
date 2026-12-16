@@ -243,6 +243,7 @@ async fn versioned_client_never_falls_back_on_legacy_peer_or_reconnect() {
     let peer = NodeAddress::new(7, format!("http://{address}"));
     let directory = tempfile::tempdir().unwrap();
     let registry = Arc::new(ZoneRaftRegistry::new(directory.path().to_path_buf(), 7));
+    registry.allow_storage_upgrade();
     let node = registry
         .create_zone("root", &tokio::runtime::Handle::current())
         .unwrap();

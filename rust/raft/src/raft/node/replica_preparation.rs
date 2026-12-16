@@ -66,6 +66,57 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         .await
     }
 
+    /// Whether every member's store may leave the format the previous release
+    /// reads. A create takes up the create-only command only then, and until
+    /// then it keeps to what that release does.
+    ///
+    /// Each member answers for its own store. The answer guides a caller's
+    /// choice and qualifies nothing: selecting a reader still prepares and
+    /// confirms every member.
+    pub(crate) async fn group_storage_upgradable(&self) -> Result<bool> {
+        if !self.storage_upgradable() {
+            return Ok(false);
+        }
+        // A reader the group has committed to is on every member's store.
+        if self.state_machine.read().await.required_member_readers()? != 0 {
+            return Ok(true);
+        }
+        let Some(context) = &self.forward_ctx else {
+            return Ok(true);
+        };
+        let members = {
+            let membership = self.cached_membership.read();
+            // A replica that has not seen its group's membership cannot speak for it.
+            if !membership.initialized {
+                return Ok(false);
+            }
+            membership.members.clone()
+        };
+        for member in members.into_iter().filter(|member| *member != self.id()) {
+            let address = context
+                .peers
+                .read()
+                .map_err(|_| RaftError::Config("zone peer routes are unavailable".into()))?
+                .member_address(member)
+                .ok_or_else(|| {
+                    RaftError::Config(format!("configured member {member} has no route"))
+                })?;
+            let may = context
+                .client_pool
+                .may_leave_released_format(&address, &context.zone_id)
+                .await
+                .map_err(|error| {
+                    RaftError::ProposalRejected(format!(
+                        "cannot ask member {member} whether its store may be upgraded: {error}"
+                    ))
+                })?;
+            if !may {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Prepare all members from one driver-owned configuration observation.
     ///
     /// Routes and exact Node channels come from this handle's existing zone
@@ -179,6 +230,45 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                     RaftError::Config(format!("configured member {member} has no route"))
                 })?;
             remote.push(address);
+        }
+        if let ReaderPreparation::FullMember(reader) = reader {
+            // Ask before any disk changes: a member of this release that has
+            // to keep the released format would refuse after others had left
+            // it. A member on the previous release has no answer here; its
+            // own refusal follows below, as it always has.
+            if !self.storage_upgradable() {
+                return Err(RaftError::StorageUpgradeNotAllowed.into());
+            }
+            if let (Some(context), true) = (
+                &self.forward_ctx,
+                reader != crate::raft::MemberReader::MetadataPresence,
+            ) {
+                for address in &remote {
+                    // A member that may not leave the released format offers
+                    // no newer codec at all.
+                    let may = context
+                        .client_pool
+                        .recipient_may_leave_released_format(
+                            address,
+                            &context.zone_id,
+                            observed.data_learner(&context.zone_id, address.id, None),
+                        )
+                        .await
+                        .map_err(|error| ReplicaPreparationError::Member {
+                            member: address.id,
+                            error: Box::new(error),
+                        })?;
+                    if may == Some(false) {
+                        return Err(RaftError::ProposalRejected(format!(
+                            "member {} keeps its store of '{}' in the released format; the \
+                             zone leaves it once every member runs this release with \
+                             --allow-storage-upgrade",
+                            address.id, context.zone_id,
+                        ))
+                        .into());
+                    }
+                }
+            }
         }
         if let Some(context) = &self.forward_ctx {
             for address in remote {

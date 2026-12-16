@@ -56,6 +56,7 @@ fn replaced_mount_cannot_reclaim_its_subtree_after_the_new_owner_loses_a_reply()
         None,
     )
     .unwrap();
+    manager.allow_storage_upgrade();
     let zone = manager.create_zone("library").unwrap();
     let budget = Duration::from_secs(30);
     assert!(zone.wait_for_leader(budget));

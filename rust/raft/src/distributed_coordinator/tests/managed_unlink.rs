@@ -24,6 +24,7 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
         None,
     )
     .unwrap();
+    manager.allow_storage_upgrade();
     let runtime = manager.runtime_handle();
     let control = manager.create_zone(contracts::CONTROL_ZONE_ID).unwrap();
     let root = manager.create_zone(contracts::ROOT_ZONE_ID).unwrap();
@@ -236,6 +237,7 @@ fn a_cold_parent_finishes_an_interrupted_kernel_release_without_a_caller() {
     let (parent_id, generation) = {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let registry = ZoneRaftRegistry::new(dir.path().to_owned(), 7);
+        registry.allow_storage_upgrade();
         let source = registry.create_zone("root", rt.handle()).unwrap();
         let destination = registry
             .create_zone_with("archive", rt.handle(), NewZone::MountTarget)
@@ -315,6 +317,7 @@ fn a_cold_parent_finishes_an_interrupted_kernel_release_without_a_caller() {
         None,
     )
     .unwrap();
+    manager.allow_storage_upgrade();
     let parent = manager.create_zone("root").unwrap();
     assert!(parent.wait_for_leader(Duration::from_secs(10)));
     let source = parent.consensus_node();

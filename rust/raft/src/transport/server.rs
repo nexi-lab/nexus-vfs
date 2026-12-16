@@ -685,10 +685,16 @@ async fn prepare_replica_control_reader<S: crate::raft::StateMachine + Send + Sy
     }))
 }
 
-fn log_codecs(node_id: u64) -> Response<super::proto::GetLogCodecsResponse> {
+/// The readers this member prepares for itself when the log first needs them.
+/// A member whose store has to stay in the released format offers none, so a
+/// leader that asks cannot select one for the group.
+fn log_codecs(node_id: u64, upgradable: bool) -> Response<super::proto::GetLogCodecsResponse> {
     Response::new(super::proto::GetLogCodecsResponse {
         node_id,
-        readers: vec![super::proto::StorageReader::MetadataPresence as i32],
+        readers: upgradable
+            .then_some(super::proto::StorageReader::MetadataPresence as i32)
+            .into_iter()
+            .collect(),
     })
 }
 
@@ -915,8 +921,10 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
             &self.registry,
             &request.get_ref().zone_id,
         )?;
+        let zone = &request.get_ref().zone_id;
         Ok(log_codecs(
-            self.registry.node_id_for_zone(&request.get_ref().zone_id),
+            self.registry.node_id_for_zone(zone),
+            self.registry.storage_upgradable(zone),
         ))
     }
 
@@ -1567,8 +1575,6 @@ impl ZoneApiService for ZoneApiServiceImpl {
                 }
             }
         };
-
-        let cmd = cmd.into_live_proposal();
 
         // raw_command is also reachable over the generic public Propose RPC.
         // A missing dedicated file RPC does not isolate an enum variant. Return
@@ -3194,6 +3200,8 @@ pub struct WitnessZoneRegistry {
     self_address: String,
     /// Set by [`Self::shutdown`]: no zone opens, and boot joins stop.
     closed: std::sync::atomic::AtomicBool,
+    /// Refused until the witness's operator allows it; shared with every store.
+    storage_upgrade: crate::raft::StorageUpgrade,
     /// Serializes ``auto_join_zone`` so concurrent step_messages from
     /// multiple data nodes for the same fresh zone don't both pass the
     /// ``zones.get()`` check, both call ``setup_witness_zone``, and
@@ -3225,8 +3233,24 @@ impl WitnessZoneRegistry {
             peers: Vec::new(),
             self_address: String::new(),
             closed: std::sync::atomic::AtomicBool::new(false),
+            storage_upgrade: crate::raft::StorageUpgrade::refused(),
             auto_join_lock: parking_lot::Mutex::new(()),
         }
+    }
+
+    /// Let this witness's stores leave the format the previous release reads.
+    pub fn allow_storage_upgrade(&self) {
+        self.storage_upgrade.allow();
+    }
+
+    /// Whether this witness's replica of `zone_id` may hold what the previous
+    /// release cannot read. A replica not yet open here follows the witness.
+    fn storage_upgradable(&self, zone_id: &str) -> bool {
+        self.storage_upgrade.is_allowed()
+            || self
+                .zones
+                .get(zone_id)
+                .is_some_and(|entry| entry.node.storage_upgradable())
     }
 
     /// Set the cluster peer addresses (called after parsing NEXUS_PEERS).
@@ -3425,8 +3449,11 @@ impl WitnessZoneRegistry {
         runtime_handle: &tokio::runtime::Handle,
     ) -> Result<ZoneConsensus<WitnessStateMachine>> {
         let zone_path = self.base_path.join(zone_id);
-        let (raft_storage, store) =
-            super::open_zone_stores(&zone_path, super::ReplicaOpen::CreateIfVacant)?;
+        let (raft_storage, store) = super::open_zone_stores(
+            &zone_path,
+            super::ReplicaOpen::CreateIfVacant,
+            self.storage_upgrade.clone(),
+        )?;
         let state_machine = WitnessStateMachine::new(&store).map_err(|e| {
             TransportError::Connection(format!("Failed to create witness state machine: {}", e))
         })?;
@@ -3664,7 +3691,8 @@ impl ZoneTransportService for WitnessServiceImpl {
         request: Request<super::proto::GetLogCodecsRequest>,
     ) -> std::result::Result<Response<super::proto::GetLogCodecsResponse>, Status> {
         super::node_authority::authenticated_node_id(request.extensions())?;
-        Ok(log_codecs(self.registry.node_id))
+        let upgradable = self.registry.storage_upgradable(&request.get_ref().zone_id);
+        Ok(log_codecs(self.registry.node_id, upgradable))
     }
 
     async fn withdraw_mount(
@@ -3939,6 +3967,7 @@ mod tests {
 
         let tmp_dir = TempDir::new().unwrap();
         let registry = Arc::new(ZoneRaftRegistry::new(tmp_dir.path().to_path_buf(), 1));
+        registry.allow_storage_upgrade();
 
         let config = ServerConfig {
             bind_address: "127.0.0.1:0".parse().unwrap(),
@@ -3961,6 +3990,7 @@ mod tests {
 
         let tmp_dir = TempDir::new().unwrap();
         let registry = Arc::new(ZoneRaftRegistry::new(tmp_dir.path().to_path_buf(), 1));
+        registry.allow_storage_upgrade();
         let svc = super::ZoneTransportServiceImpl {
             registry: registry.clone(),
             snapshots: Default::default(),
@@ -3985,8 +4015,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let runtime = tokio::runtime::Handle::current();
         let holder = ZoneRaftRegistry::new(tmp.path().into(), 1);
+        holder.allow_storage_upgrade();
         holder.create_zone("corp", &runtime).unwrap();
         let registry = Arc::new(ZoneRaftRegistry::new(tmp.path().into(), 1));
+        registry.allow_storage_upgrade();
         assert_eq!(registry.index_persisted_zones().unwrap(), 1);
         registry.arm_materialization(runtime, ZoneLoadPolicy::OnDemand);
         let service = ZoneTransportServiceImpl {
@@ -4023,6 +4055,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let witness_id = NodeAddress::parse("witness:2126", false).unwrap().id;
         let mut registry = WitnessZoneRegistry::new(tmp_dir.path().to_path_buf(), witness_id, None);
+        registry.allow_storage_upgrade();
         registry.set_peers(vec![
             NodeAddress::parse("nexus-1:2126", false).unwrap(),
             NodeAddress::parse("nexus-2:2126", false).unwrap(),

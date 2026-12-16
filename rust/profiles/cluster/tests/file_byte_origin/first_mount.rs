@@ -1,12 +1,12 @@
 use crate::{common, raft_member::Member};
 use nexus_raft::transport::generate_zone_ca;
-use std::{path::Path, process::Command, time::Duration};
+use std::{path::Path, time::Duration};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_managed_zone_serves_its_first_public_mount_to_a_joiner() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("founder");
-    let init = Command::new(common::bin())
+    let init = common::nexusd()
         .arg("--node-home")
         .arg(&home)
         .arg("--identity-dir")
@@ -362,6 +362,74 @@ async fn first_grant_waits_for_the_released_target_learner_before_publication() 
         .unwrap();
     assert!(replay.replayed);
     assert_eq!(replay.mount, mounted.mount);
+}
+
+/// The same wait for a member of this release whose operator has not allowed
+/// the storage upgrade. It is asked before any store of the target changes,
+/// so the grant is not published and that member's store stays in the
+/// released format. Once it is started with the option, the same request
+/// completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_grant_waits_for_a_target_learner_that_may_not_upgrade() {
+    use nexus_raft::transport::proto::raft_query_response::Result as QueryValue;
+    const BUDGET: Duration = Duration::from_secs(60);
+    const SLOT: &str = "/agents/qualified-library";
+    const OP: &str = "publish-library";
+    let temp = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [founder, mut keeping] = [41, 42].map(|id| Member::new(temp.path(), id, &ca, &key));
+    let bin = common::bin();
+    let _server = founder.start(bin, "sharedzone", BUDGET).await;
+    let mut api = founder.operator(BUDGET).await;
+    api.zone_create("library", "create-library", "")
+        .await
+        .unwrap();
+    let mut target = crate::elected_zone(&founder.data, founder.port(), "library").await;
+    keeping.env.push((common::STORAGE_UPGRADE, "false".into()));
+    let kept = keeping.start(bin, "discovery", BUDGET).await;
+    keeping
+        .join(&founder.endpoint(), "library", true, BUDGET)
+        .await;
+    let refused = api
+        .zone_mount("sharedzone", SLOT, "library", OP, "")
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .message()
+            .contains(&format!("member {} keeps its store", keeping.id)),
+        "{refused}"
+    );
+    assert!(target.get_mount_target().await.unwrap().is_none());
+    let mut parent = crate::elected_zone(&founder.data, founder.port(), "sharedzone").await;
+    let row = parent.get_metadata(SLOT, "sharedzone", true).await.unwrap();
+    assert!(matches!(row.result.and_then(|r| r.result),
+        Some(QueryValue::GetMetadataResult(row)) if row.metadata.is_none()));
+    let config = nexus_raft::transport::ClientConfig {
+        tls: lib::transport_primitives::SharedTlsConfig::new(Some(keeping.tls.clone())),
+        ..Default::default()
+    };
+    let readers = nexus_raft::transport::RaftApiClient::connect(&keeping.endpoint(), config)
+        .await
+        .unwrap()
+        .with_zone_id("library".into())
+        .get_cluster_info()
+        .await
+        .unwrap()
+        .storage_readers
+        .unwrap();
+    assert!(readers.prepared.is_empty(), "{readers:?}");
+
+    drop(kept);
+    keeping.env.pop();
+    let _allowed = keeping.start(bin, "discovery", BUDGET).await;
+    let mounted = api
+        .zone_mount("sharedzone", SLOT, "library", OP, "")
+        .await
+        .unwrap();
+    assert_eq!(mounted.outcome, "MOUNTED");
+    assert_eq!(mounted.mount.as_ref().unwrap().i_links_count, 1);
+    assert!(target.get_mount_target().await.unwrap().is_some());
 }
 
 #[path = "offline_mount_parent.rs"]

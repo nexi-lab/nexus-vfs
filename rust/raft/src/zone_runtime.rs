@@ -1117,8 +1117,17 @@ mod tests {
         (backend, probe, dir)
     }
 
+    /// These tests exercise owned mount namespaces and target grants, which
+    /// the previous release cannot read.
     fn open_backend(dir: &std::path::Path) -> (ZoneRuntimeBackend, ZoneOpJournal) {
-        let zm = ZoneManager::with_node_id(
+        open_backend_as(dir, true)
+    }
+
+    fn open_backend_as(
+        dir: &std::path::Path,
+        storage_upgrade: bool,
+    ) -> (ZoneRuntimeBackend, ZoneOpJournal) {
+        let zm = ZoneManager::with_node_id_opts(
             "takeover-test",
             1,
             dir.to_str().expect("utf-8"),
@@ -1127,6 +1136,8 @@ mod tests {
             None,
             None,
             None,
+            crate::raft::ZoneLoadPolicy::OnDemand,
+            storage_upgrade,
         )
         .expect("ZoneManager");
         let zone = zm

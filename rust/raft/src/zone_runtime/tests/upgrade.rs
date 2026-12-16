@@ -668,3 +668,144 @@ fn restating_an_older_whole_zone_mount_keeps_its_exact_row_and_reference_count()
     assert_eq!(parent.get_metadata("/disk").unwrap(), Some(driver));
     backend.zm.shutdown();
 }
+
+/// A mount needs both zones in one form. With one side already in the newer
+/// form and the other held in the released one, a node that may not upgrade
+/// refuses the request before anything is recorded, and names the store it
+/// would have to take out of the released format.
+#[test]
+fn a_mount_between_a_released_zone_and_a_newer_one_waits_for_the_released_zone() {
+    use crate::raft::NewZone;
+    use kernel::kernel::vfs_proto::ZoneMutationHeader;
+    const ZONES: [(&str, NewZone); 5] = [
+        ("owner", NewZone::Plain),
+        ("volume", NewZone::MountTarget),
+        ("raised", NewZone::Plain),
+        ("plain", NewZone::Plain),
+        ("other", NewZone::Plain),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let open = |storage_upgrade| {
+        let (backend, probe) = open_backend_as(dir.path(), storage_upgrade);
+        for (zone, origin) in ZONES {
+            let group = backend.zm.create_zone_with(zone, origin).unwrap();
+            assert!(group.wait_for_leader(Duration::from_secs(10)));
+        }
+        (backend, probe)
+    };
+    let mount = |backend: &ZoneRuntimeBackend, parent: &str, path: &str, target: &str, id: &str| {
+        backend.zone_mount(&ZoneMountRequest {
+            parent: Some(parent.into()),
+            mount_path: path.into(),
+            target: Some(TargetZoneId(target.into())),
+            mutation: Some(ZoneMutationHeader {
+                operation_id: id.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    let upgradable = |backend: &ZoneRuntimeBackend, zone: &str| {
+        let group = backend.zm.get_zone(zone).unwrap();
+        group.consensus_node().storage_upgradable()
+    };
+    {
+        // Allowed to upgrade, the node gives `owner` a namespace of its own
+        // and a grant from the enrolled `volume`. `raised` leaves the released
+        // format with a create and owns nothing.
+        let (backend, _) = open(true);
+        let mounted = mount(&backend, "owner", "/volume", "volume", "mount-volume").unwrap();
+        assert_eq!(mounted.outcome, "MOUNTED");
+        let raised = backend.zm.get_zone("raised").unwrap();
+        raised
+            .cas_set_metadata("/made", b"{}".to_vec(), 0, crate::Consistency::Sc)
+            .unwrap();
+        backend.zm.shutdown();
+    }
+
+    // It comes back without the permission. `plain` and `other` were never
+    // taken out of the released format.
+    let (backend, probe) = open(false);
+    assert!(upgradable(&backend, "owner") && upgradable(&backend, "volume"));
+    for (parent, path, target, id) in [
+        ("plain", "/volume", "volume", "mount-enrolled-target"),
+        ("owner", "/plain", "plain", "mount-under-owned-parent"),
+    ] {
+        let refused = mount(&backend, parent, path, target, id).unwrap_err();
+        assert!(
+            matches!(&refused, ZoneRuntimeError::RecoveryRequired(reason)
+                if reason.contains("this node's store of 'plain'")
+                    && reason.contains("--allow-storage-upgrade")),
+            "{refused:?}"
+        );
+        assert!(probe.lookup(id).unwrap().is_none());
+        let group = backend.zm.get_zone(parent).unwrap();
+        assert_eq!(group.get_metadata(path).unwrap(), None);
+    }
+    assert!(!upgradable(&backend, "plain"));
+
+    // A request that names the enrolled volume asks for the newer form by
+    // itself. `plain` would have to found a namespace for it, so the request
+    // is refused and nothing is recorded.
+    let volume = backend.zm.get_zone("volume").unwrap();
+    let volume_id = backend
+        .zm
+        .runtime_handle()
+        .block_on(
+            volume
+                .consensus_node()
+                .confirmed_read(|sm| sm.volume_identity()),
+        )
+        .unwrap()
+        .expect("an enrolled volume")
+        .id();
+    let named = backend.zone_mount(&ZoneMountRequest {
+        parent: Some("plain".into()),
+        mount_path: "/named".into(),
+        target: Some(
+            kernel::kernel::vfs_proto::zone_mount_request::Target::TargetVolume(
+                kernel::kernel::vfs_proto::PhysicalMountTarget {
+                    zone_id: "volume".into(),
+                    target_id: uuid::Uuid::from_bytes(volume_id).to_string(),
+                },
+            ),
+        ),
+        mutation: Some(ZoneMutationHeader {
+            operation_id: "mount-named-volume".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let refused = format!("{:?}", named.unwrap_err());
+    assert!(refused.contains("--allow-storage-upgrade"), "{refused}");
+    assert!(probe.lookup("mount-named-volume").unwrap().is_none());
+    let plain = backend.zm.get_zone("plain").unwrap();
+    assert_eq!(plain.get_metadata("/named").unwrap(), None);
+    assert!(!upgradable(&backend, "plain"));
+
+    // Two zones in the released form mount as the previous release mounts.
+    let mounted = mount(&backend, "plain", "/other", "other", "mount-released").unwrap();
+    assert_eq!(mounted.outcome, "MOUNTED");
+    assert!(!upgradable(&backend, "plain") && !upgradable(&backend, "other"));
+
+    // So does a parent that may upgrade and owns nothing, with a target that
+    // may not. The mount it made that way leaves that way.
+    assert!(upgradable(&backend, "raised"));
+    let mounted = mount(&backend, "raised", "/plain", "plain", "mount-flat").unwrap();
+    assert_eq!(mounted.outcome, "MOUNTED");
+    let unmounted = backend
+        .zone_unmount(&ZoneUnmountRequest {
+            parent: Some("raised".into()),
+            mount_path: "/plain".into(),
+            mutation: Some(ZoneMutationHeader {
+                operation_id: "unmount-flat".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(unmounted.outcome, "UNMOUNTED");
+    assert_eq!(backend.zm.get_links_count("plain").unwrap(), Some(0));
+    assert!(!upgradable(&backend, "plain"));
+    backend.zm.shutdown();
+}
