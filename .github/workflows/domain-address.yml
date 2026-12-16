@@ -7,6 +7,11 @@ on:
     branches: [main]
     paths: ['rust/a2a/**', 'rust/transport/**', 'rust/raft/**', 'rust/lib/src/transport_primitives/**', 'rust/contracts/**', 'docs/cross-domain-agent-join.md', '.github/workflows/domain-address.yml']
 
+# A new push to a pull request cancels the runs of its previous head.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
