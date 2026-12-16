@@ -1100,6 +1100,192 @@ async fn a_member_that_may_upgrade_still_follows_a_released_leader() {
     a_member_on_this_build_follows_a_released_leader(true).await;
 }
 
+/// A member that has not allowed a storage upgrade deletes a zone the way the
+/// released daemon does. It records the deletion in the form that daemon
+/// reads and tells the other member, which drops its replica while it runs.
+/// The other release then opens the home that recorded the deletion: it
+/// reports the zone as deleted, answers a retry of the request with the
+/// original receipt, refuses to create the zone again and serves the zone
+/// that was kept.
+///
+/// The member that deletes runs `deleter`. The other member, and the daemon
+/// that reopens the deleting member's home, run `other`.
+async fn a_deleted_zone_stays_deleted_under_the_other_release(deleter: &str, other: &str) {
+    const KEPT: &str = "kept-zone";
+    const GONE: &str = "gone-zone";
+    const LEDGER: (&str, &[u8]) = ("/kept/kept-ledger", b"in the zone that stays");
+    const DELETE: &str = "delete-gone-zone";
+    let tmp = tempfile::tempdir().unwrap();
+    let home = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+    let (fdata, fid, jdata, jid) = (home("f-data"), home("f-id"), home("j-data"), home("j-id"));
+    let (fport, jport) = (free_port(), free_port());
+    let (faddr, jaddr) = (format!("127.0.0.1:{fport}"), format!("127.0.0.1:{jport}"));
+    let founder = env(&fdata, &fid, &faddr);
+    let mut joiner = env(&jdata, &jid, &jaddr);
+    joiner.push(("NEXUS_PEERS", faddr.as_str()));
+    let replica = std::path::Path::new(&jdata).join(GONE).join("raft");
+    let live = "ZoneRuntimeService live";
+
+    let (receipt, epoch) = {
+        let mut first = Daemon::spawn_binary(deleter, &["--bind-addr", &faddr], &founder);
+        first.wait_for_log(live, BUDGET).await.unwrap();
+        let mut operator = ZoneRuntime::dial_ready(fport, BUDGET).await;
+        for zone in [KEPT, GONE] {
+            let created = operator
+                .zone_create(zone, &format!("create-{zone}"), "")
+                .await
+                .unwrap();
+            assert_eq!(created.outcome, "CREATED");
+        }
+        let mounted = operator
+            .zone_mount("root", "/kept", KEPT, "mount-kept-zone", "")
+            .await
+            .unwrap();
+        assert_eq!(mounted.outcome, "MOUNTED");
+        let mut fs = common::Vfs::dial_ready(fport, BUDGET).await;
+        fs.write_file(LEDGER.0, LEDGER.1, "").await.unwrap();
+
+        let mut second = Daemon::spawn_binary(other, &["--bind-addr", &jaddr], &joiner);
+        second.wait_for_log(live, BUDGET).await.unwrap();
+        let mut member = ZoneRuntime::dial_ready(jport, BUDGET).await;
+        let joined = member
+            .zone_join(GONE, false, "join-gone-zone", "")
+            .await
+            .expect("a member on the other release joins the zone");
+        assert_eq!(joined.outcome, "JOINED");
+        assert!(replica.exists(), "the other member holds a replica");
+
+        let receipt = operator
+            .zone_deprovision(GONE, DELETE, "")
+            .await
+            .expect("a zone with no mounts is deleted");
+        assert_eq!(receipt.outcome, "DEPROVISIONED");
+        tokio::time::timeout(BUDGET, async {
+            while replica.exists() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the running member drops its replica when it is told");
+        let status = member.zone_status(GONE, "").await.unwrap();
+        assert_ne!(status.presence(), Presence::Resident, "{status:?}");
+        let status = operator.zone_status(GONE, "").await.unwrap();
+        assert_eq!(status.presence(), Presence::Deleted, "{status:?}");
+        let epoch = status.deletion.expect("the deletion").deletion_epoch;
+        assert!(epoch > 0);
+        (receipt, epoch)
+    };
+
+    let mut reopened = Daemon::spawn_binary(other, &["--bind-addr", &faddr], &founder);
+    reopened
+        .wait_for_log(live, BUDGET)
+        .await
+        .expect("the other release opens the home that recorded the deletion");
+    let mut operator = ZoneRuntime::dial_ready(fport, BUDGET).await;
+    let status = operator.zone_status(GONE, "").await.unwrap();
+    assert_eq!(status.presence(), Presence::Deleted, "{status:?}");
+    assert_eq!(status.deletion.expect("the deletion").deletion_epoch, epoch);
+    let mut replay = operator
+        .zone_deprovision(GONE, DELETE, "")
+        .await
+        .expect("the other release answers a retry of the deletion");
+    assert!(replay.replayed, "{replay:?}");
+    replay.replayed = false;
+    assert_eq!(replay, receipt);
+    let again = operator
+        .zone_create(GONE, "create-gone-zone-again", "")
+        .await
+        .expect_err("a deleted zone is not created again");
+    assert_eq!(
+        again.code(),
+        Code::FailedPrecondition,
+        "{}",
+        again.message()
+    );
+    let mut fs = common::Vfs::dial_ready(fport, BUDGET).await;
+    assert_eq!(served(&mut fs, LEDGER.0).await, LEDGER.1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn a_zone_deleted_on_this_build_stays_deleted_under_the_released_daemon() {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    a_deleted_zone_stays_deleted_under_the_other_release(common::bin(), &released).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn a_zone_deleted_by_the_released_daemon_stays_deleted_on_this_build() {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    a_deleted_zone_stays_deleted_under_the_other_release(&released, common::bin()).await;
+}
+
+/// Allowing the storage upgrade changes how a zone is deleted: the deletion
+/// then retires an enrolled target. A zone made before the upgrade was
+/// allowed has none, so its deletion is refused and nothing is recorded. The
+/// same request deletes the zone once the node runs without the permission
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_may_upgrade_refuses_to_delete_a_zone_it_has_not_enrolled() {
+    const GONE: &str = "gone-zone";
+    const DELETE: &str = "delete-gone-zone";
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let address = format!("127.0.0.1:{port}");
+    let mut env = env(data.to_str().unwrap(), identity.to_str().unwrap(), &address);
+    let args = ["--bind-addr", address.as_str(), "--no-tls"];
+    let live = "ZoneRuntimeService live";
+    {
+        let mut daemon = Daemon::spawn_binary(common::bin(), &args, &env);
+        daemon.wait_for_log(live, BUDGET).await.unwrap();
+        let created = ZoneRuntime::dial_ready(port, BUDGET)
+            .await
+            .zone_create(GONE, "create-gone-zone", "")
+            .await
+            .unwrap();
+        assert_eq!(created.outcome, "CREATED");
+    }
+    {
+        env.push(("NEXUS_ALLOW_STORAGE_UPGRADE", "true"));
+        let mut daemon = Daemon::spawn_binary(common::bin(), &args, &env);
+        daemon.wait_for_log(live, BUDGET).await.unwrap();
+        let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
+        let refused = operator
+            .zone_deprovision(GONE, DELETE, "")
+            .await
+            .expect_err("the zone has no enrolled target to retire");
+        assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+        assert!(
+            refused
+                .message()
+                .contains("requires enrollment of its existing mount references"),
+            "{}",
+            refused.message()
+        );
+        let status = operator.zone_status(GONE, "").await.unwrap();
+        assert_eq!(status.presence(), Presence::Resident, "{status:?}");
+        let unrecorded = operator
+            .get_zone_operation(DELETE, "")
+            .await
+            .expect_err("a refusal before the journal leaves no operation");
+        assert_eq!(unrecorded.code(), Code::NotFound, "{unrecorded:?}");
+        env.pop();
+    }
+    let mut daemon = Daemon::spawn_binary(common::bin(), &args, &env);
+    daemon.wait_for_log(live, BUDGET).await.unwrap();
+    let mut operator = ZoneRuntime::dial_ready(port, BUDGET).await;
+    let receipt = operator
+        .zone_deprovision(GONE, DELETE, "")
+        .await
+        .expect("the same request deletes the zone without the permission");
+    assert_eq!(receipt.outcome, "DEPROVISIONED");
+    assert!(!receipt.replayed, "{receipt:?}");
+    let status = operator.zone_status(GONE, "").await.unwrap();
+    assert_eq!(status.presence(), Presence::Deleted, "{status:?}");
+}
+
 /// An operator who allows the storage upgrade gives up the way back: once a
 /// zone has left the released format, the released daemon refuses the home.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

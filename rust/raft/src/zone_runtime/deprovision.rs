@@ -5,14 +5,17 @@ use crate::zone_manager::read_links_count;
 use crate::zone_op_journal::MountRetirement;
 use lib::rt::block_on_via;
 
-struct RetirementTarget {
+struct DeprovisionView {
     node: ZoneConsensus<FullStateMachine>,
-    binding: MountRetirement,
+    /// The enrolled target this deletion retires. A node that keeps the
+    /// zone's store in the released format has none, and deletes the zone as
+    /// the previous release does.
+    binding: Option<MountRetirement>,
     links: i64,
 }
 
 impl ZoneRuntimeBackend {
-    fn deprovision_view(&self, zone: &str) -> Result<RetirementTarget, ZoneRuntimeError> {
+    fn deprovision_view(&self, zone: &str) -> Result<DeprovisionView, ZoneRuntimeError> {
         let node = self.zm.try_get_node(zone)
             .map_err(|error| ZoneRuntimeError::Unavailable(error.to_string()))?
             .ok_or_else(|| {
@@ -41,17 +44,27 @@ impl ZoneRuntimeBackend {
         }
         let Some(target) = target else {
             require_no_links(zone, links)?;
+            // Retiring a target is a command the previous release cannot
+            // read, and it needs an enrolled target. A node that may not take
+            // this store out of the released format can provide neither.
+            if !node.storage_upgradable() {
+                return Ok(DeprovisionView {
+                    node,
+                    links,
+                    binding: None,
+                });
+            }
             return Err(ZoneRuntimeError::RecoveryRequired(format!(
                 "zone '{zone}' requires enrollment of its existing mount references before retirement"
             )));
         };
-        Ok(RetirementTarget {
+        Ok(DeprovisionView {
             node,
             links,
-            binding: MountRetirement {
+            binding: Some(MountRetirement {
                 target,
                 operation: *uuid::Uuid::now_v7().as_bytes(),
-            },
+            }),
         })
     }
 
@@ -108,9 +121,9 @@ impl ZoneRuntimeBackend {
             }
             result => result,
         };
-        let claim = match &view {
-            Ok(target) => crate::zone_op_journal::OperationClaim::Retirement(target.binding),
-            Err(_) => crate::zone_op_journal::OperationClaim::Ordinary,
+        let claim = match view.as_ref().map(|view| view.binding) {
+            Ok(Some(binding)) => crate::zone_op_journal::OperationClaim::Retirement(binding),
+            Ok(None) | Err(_) => crate::zone_op_journal::OperationClaim::Ordinary,
         };
         if let BeginOutcome::AlreadyInProgress(record) = self
             .journal
@@ -128,9 +141,12 @@ impl ZoneRuntimeBackend {
 
         let admission = view.and_then(|view| {
             require_no_links(&req.zone_id, view.links)?;
+            let Some(binding) = view.binding else {
+                return Ok(None);
+            };
             let operation = Operation::Retire {
-                target: view.binding.target,
-                operation: view.binding.operation,
+                target: binding.target,
+                operation: binding.operation,
             };
             let receipt = block_on_via(
                 &self.zm.runtime_handle(),
@@ -142,7 +158,7 @@ impl ZoneRuntimeBackend {
                 ))
             })?;
             match receipt.decision {
-                Decision::Accepted => Ok(view.binding),
+                Decision::Accepted => Ok(Some(binding)),
                 Decision::OriginalReferencesUnresolved => Err(ZoneRuntimeError::RecoveryRequired(format!(
                     "zone '{}' retains original mounts whose parent references require reconciliation", req.zone_id
                 ))),
@@ -166,18 +182,23 @@ impl ZoneRuntimeBackend {
         // Record the deletion FIRST: the epoch must exist in the replicated
         // registry before any replica tears down, so a process crash
         // still leaves the anti-resurrection authority in place.
-        let decision =
-            match deletions.publish_retirement(&req.zone_id, &header.operation_id, binding) {
-                Ok(decision) => decision,
-                Err(e) => {
-                    return self.fail(
-                        &header.operation_id,
-                        ZoneRuntimeError::Internal(e),
-                        "deprovision",
-                        &req.zone_id,
-                    )
-                }
-            };
+        let decision = match deletions.publish_deletion(&req.zone_id, &header.operation_id, binding)
+        {
+            Ok(decision) => decision,
+            Err(e) => {
+                return self.fail(
+                    &header.operation_id,
+                    ZoneRuntimeError::Internal(e),
+                    "deprovision",
+                    &req.zone_id,
+                )
+            }
+        };
+        // The previous release tells the other members directly. Without TLS
+        // nothing else does: each node keeps a deletion registry of its own.
+        if binding.is_none() {
+            self.zm.announce_zone_deletion(&req.zone_id);
+        }
         let removed = self
             .zm
             .remove_retired_replica(&req.zone_id, decision.replica_deletion());
