@@ -1710,16 +1710,22 @@ impl ZoneManager {
         })
     }
 
-    /// Tell the other members that `zone_id` was deleted, as the previous
-    /// release does. A member that cannot be reached is not an error: where
-    /// the deletion registry is replicated, it drops its replica from the
-    /// published deletion at its next start.
-    pub(crate) fn announce_zone_deletion(&self, zone_id: &str) {
+    /// Remove `zone_id` after its deletion was published in the form of the
+    /// previous release, as that release does: each other member is asked to
+    /// drop its replica, then this node drops its own. Without TLS the
+    /// request is the only way a running member learns of the deletion,
+    /// because each node then keeps a deletion registry of its own.
+    ///
+    /// A member that did not drop its replica is not an error. Where the
+    /// registry is replicated, a member that was not reached drops it from
+    /// the published deletion at its next start.
+    pub(crate) fn remove_deleted_zone(&self, zone_id: &str) -> Result<()> {
         let _ = self.delete_on_peers(zone_id, false, |peer, error| {
             tracing::warn!(zone = %zone_id, %peer, %error,
-                "zone deprovision: a member was not told of the deletion");
+                "zone deprovision: a member did not drop its replica when asked");
             Ok(())
         });
+        self.remove_legacy_global_replica(zone_id)
     }
 
     fn remove_legacy_global_replica(&self, zone_id: &str) -> Result<()> {

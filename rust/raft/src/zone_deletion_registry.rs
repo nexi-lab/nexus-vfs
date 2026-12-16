@@ -11,11 +11,13 @@
 //! `ZoneRaftRegistry` consults without depending on the control store's
 //! implementation (high cohesion: the registry knows epochs, not stores).
 //!
-//! Current decisions carry the committed target incarnation and retirement
-//! operation. Older records identify a replica by its local creation epoch.
-//! Their comparison depends on synchronized host clocks. The epoch is selected
-//! from the previous quorum read and the current clock, so concurrent writers
-//! cannot use it as a globally ordered sequence.
+//! The decision for an enrolled mount target carries the committed target
+//! incarnation and retirement operation. The decision for a zone whose stores
+//! are in the format of the previous release is that release's record, which
+//! identifies a replica by its local creation epoch. That comparison depends
+//! on synchronized host clocks. The epoch is selected from the previous quorum
+//! read and the current clock, so concurrent writers cannot use it as a
+//! globally ordered sequence.
 
 use contracts::CONTROL_NS_ZONE_REGISTRY;
 
