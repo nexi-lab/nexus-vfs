@@ -45,6 +45,11 @@ on:
       - '.github/scripts/storage-format-compatibility.py'
       - '.github/actions/setup-rust-tests/**'
 
+# A new push to a pull request cancels the runs of its previous head.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_BUILD_JOBS: 2
 

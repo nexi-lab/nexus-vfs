@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to a pull request cancels the runs of its previous head.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -61,8 +66,8 @@ jobs:
           prior="$RUNNER_TEMP/mailbox-prior"
           mkdir -p "$prior"
           archive=nexusd-cluster-linux-x86_64.tar.gz
-          gh release download v0.8.29-rc.21 --repo nexi-lab/nexus-vfs --pattern "$archive" --dir "$prior"
-          (cd "$prior" && echo "8add28ad5bafdb27eaf928222c2aa8772e04cf46670f1d85e2499cf117df5d40  $archive" | sha256sum --check --strict)
+          gh release download v0.8.29-rc.23 --repo nexi-lab/nexus-vfs --pattern "$archive" --dir "$prior"
+          (cd "$prior" && echo "5dc673d754da31a17ff9f0ced6115470f9e22562082afd29875deeb2024509ad  $archive" | sha256sum --check --strict)
           tar -xzf "$prior/$archive" -C "$prior"
           export NEXUS_E2E_BASELINE_CLUSTER_BINARY="$prior/nexusd-cluster-linux-x86_64/nexusd-cluster"
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss three_voter_zone_survives_founder_loss_via_new_leader -- --exact
