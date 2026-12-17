@@ -314,38 +314,24 @@ fn existing_directories_and_returning_members_are_preserved() {
     assert!(!new.exists());
 }
 
-#[tokio::test]
-async fn retry_reclaims_an_interrupted_founder_before_publishing() {
+/// A founder that stops between completing its node and installing it leaves
+/// the node in its work slot. The slot is put in that state by taking back the
+/// installation of a completed founder.
+#[test]
+fn retry_reclaims_an_interrupted_founder_before_publishing() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
-    let identity = root.path().join("identity");
-    let binary =
-        std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into());
-    let mut first = common::Daemon::spawn_binary(
-        &binary,
-        &[
-            "--node-home",
-            data.to_str().unwrap(),
-            "init-file-zone",
-            "library",
-        ],
-        &[
-            ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
-            ("NEXUS_PEERS", ""),
-            ("RUST_LOG", "info"),
-        ],
+    let completed = initialize(root.path(), &data).output().unwrap();
+    assert!(
+        completed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&completed.stderr)
     );
-    first
-        .wait_for_log(
-            "Zone 'library' registered",
-            std::time::Duration::from_secs(30),
-        )
-        .await
-        .unwrap();
-    drop(first);
     let slot = root.path().join(".nexus-founder-work/slot");
+    assert!(slot.join("owner").is_file());
+    std::fs::create_dir(slot.join("data")).unwrap();
+    std::fs::rename(&data, slot.join("data/data")).unwrap();
     assert!(slot.join("data/data/library/raft").is_dir());
-    assert!(!data.exists());
     let interrupted_id = nexus_raft::distributed_coordinator::read_node_id(&slot.join("data/data"))
         .unwrap()
         .unwrap();

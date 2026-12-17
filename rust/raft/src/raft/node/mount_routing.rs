@@ -149,7 +149,8 @@ impl ZoneConsensus<FullStateMachine> {
             .map_err(|e| RaftError::ProposalOutcomeUnknown(e.to_string()))?
     }
 
-    /// Check the source grant at one applied, quorum-confirmed point on the target.
+    /// Check the source grant at one applied point on the target, quorum-confirmed
+    /// wherever the target's store can hold a grant.
     pub(crate) async fn confirms_mount_source(
         &self,
         parent_zone: &str,
@@ -234,7 +235,7 @@ impl ZoneConsensus<FullStateMachine> {
         } else {
             None
         };
-        self.confirmed_read(|sm| {
+        self.confirmed_unless_released(|sm| {
             if let Some((parent, generation, selection)) = selected {
                 match sm.grant_target_state()? {
                     Some((id, _)) if id != selection.target => {
