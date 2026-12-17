@@ -222,9 +222,13 @@ impl Kernel {
                             )));
                         }
                     }
-                    // A mounted selection names a published volume, and the
-                    // forwarded read carries no device.
-                    ReadSource::Mounted(..) => return Err(device_path_error(path)),
+                    // The members of the mounted zone hold its registrations.
+                    ReadSource::Mounted(mount, _) => {
+                        self.check_published_read(path, &mount.target_zone, ctx)?;
+                        return Err(KernelError::InvalidPath(format!(
+                            "{path} is behind a published mount; a device read needs an endpoint that holds the mounted zone"
+                        )));
+                    }
                 }
             }
             let origin = NativeReadOrigin {

@@ -35,6 +35,14 @@ struct MemberObservation {
     certificate: Vec<u8>,
 }
 
+/// A name conflict travels under its own code, which the calling member reads its kind from.
+pub(super) fn member_status(error: KernelError) -> Status {
+    match error {
+        error @ KernelError::AmbiguousPath(_) => Status::already_exists(error.to_string()),
+        other => stat_status(other),
+    }
+}
+
 fn decode_mount(body: MountedPathRequest) -> Result<RemoteMountPath, Status> {
     for zone in [&body.parent_zone, &body.target_zone] {
         contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone)
@@ -114,7 +122,7 @@ impl VfsServiceImpl {
         let visible = path.visible_path();
         let location = run_blocking(move || kernel.open_published_file(path, subtree, identity))
             .await?
-            .map_err(stat_status)?;
+            .map_err(member_status)?;
         let target = match location {
             PublishedFileLocation::Local(file) => {
                 if !matches!(operation, Observation::Owner) && file.owner_zone() != expected {
@@ -138,13 +146,13 @@ impl VfsServiceImpl {
                         _ => kernel.check_published_read(&path, &zone, &caller),
                     })
                     .await?
-                    .map_err(stat_status)?;
+                    .map_err(member_status)?;
                 }
                 visited.push(slot);
                 let mut reader = self
                     .connect_published_member(&relay, &certificate, visited, deadline)
                     .await
-                    .map_err(stat_status)?;
+                    .map_err(member_status)?;
                 reader.request.expected_owner_zone = expected;
                 MemberTarget::Remote(reader)
             }
@@ -185,7 +193,7 @@ impl VfsServiceImpl {
                         file.authorized_path(&kernel, &observation.ctx).map(|_| ())
                     })
                     .await?
-                    .map_err(stat_status)?;
+                    .map_err(member_status)?;
                     None
                 };
                 MountedFileOwner { zone, stat }
@@ -193,7 +201,7 @@ impl VfsServiceImpl {
             MemberTarget::Remote(mut peer) => self
                 .resolve_member(&mut peer, &observation.ctx, hint)
                 .await
-                .map_err(stat_status)?,
+                .map_err(member_status)?,
         };
         if owner.stat.is_some() {
             if prost::Message::encoded_len(&owner) <= budget {
@@ -235,7 +243,7 @@ impl VfsServiceImpl {
         source.confirm().await?;
         let result = result.map_err(|error| match error {
             KernelError::FileNotFound(path) => Status::not_found(path),
-            other => stat_status(other),
+            other => member_status(other),
         })?;
         Ok(MountedFileReadResponse {
             result: Some(result),
@@ -282,7 +290,7 @@ impl VfsServiceImpl {
             MemberTarget::Remote(peer) => {
                 let result = peer.stat().await;
                 source.confirm().await?;
-                return result.map_err(stat_status);
+                return result.map_err(member_status);
             }
         };
         let stat = self.local_published_stat(file, &ctx, &certificate).await?;
@@ -301,13 +309,13 @@ impl VfsServiceImpl {
         let context = ctx.clone();
         let prepared = run_blocking(move || kernel.prepare_mounted_stat(file, &context))
             .await?
-            .map_err(stat_status)?;
+            .map_err(member_status)?;
         let result = match prepared {
             PreparedStat::Observed(stat) => stat_response(stat),
             PreparedStat::Native { zone, sources } => {
                 self.observe_native_file(&visible, &zone, sources, ctx, Some(certificate))
                     .await
-                    .map_err(stat_status)?
+                    .map_err(member_status)?
                     .stat
             }
             PreparedStat::Remote(_) => {
