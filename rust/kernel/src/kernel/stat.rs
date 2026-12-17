@@ -108,8 +108,10 @@ impl Kernel {
         }
     }
 
+    /// Stat answers with the entry the mounted zone keeps at the path. The
+    /// root of a zone has no entry of its own and answers as the mount.
     fn mounted_stat_target(&self, path: &str, route: RouteResult) -> StatTarget {
-        if route.is_mount_point(path) {
+        if route.backend_path.is_empty() {
             return StatTarget::Observed(Some(directory(path, &route, DT_MOUNT)));
         }
         StatTarget::Mount(route)

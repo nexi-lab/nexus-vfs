@@ -13,7 +13,9 @@ impl ZoneManager {
         let node = parent.consensus_node();
         bridge_block_on(self.rt().handle(), async {
             let Some(selected) = node
-                .confirmed_read(|sm| sm.select_withdrawal(parent.zone_id(), path, expected_target))
+                .confirmed_unless_released(|sm| {
+                    sm.select_withdrawal(parent.zone_id(), path, expected_target)
+                })
                 .await?
             else {
                 return Ok(None);
