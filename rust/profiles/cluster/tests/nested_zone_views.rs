@@ -724,8 +724,12 @@ fn mounting_through_a_nested_alias_persists_in_its_parent_zone() {
 }
 
 fn mounted_library(dir: &Path) -> (Arc<ZoneManager>, Arc<Kernel>) {
+    library_mounted_on(dir, false)
+}
+
+fn library_mounted_on(dir: &Path, storage_upgrade: bool) -> (Arc<ZoneManager>, Arc<Kernel>) {
     let addr = address();
-    let manager = node(41, dir, &addr);
+    let manager = open_node(41, dir, &addr, storage_upgrade);
     for zone in ["root", "library", "books"] {
         let group = manager.create_zone(zone).unwrap();
         manager
@@ -794,8 +798,12 @@ fn orderly_federation_shutdown_releases_kernel_and_reopens_the_root() {
     recovered.shutdown();
 }
 
+/// A node that keeps its stores in the format the previous release reads.
 fn node(id: u64, dir: &Path, addr: &str) -> Arc<ZoneManager> {
-    // These tests exercise storage formats the previous release cannot read.
+    open_node(id, dir, addr, false)
+}
+
+fn open_node(id: u64, dir: &Path, addr: &str, storage_upgrade: bool) -> Arc<ZoneManager> {
     ZoneManager::with_node_id_opts(
         "nested-zone-views",
         id,
@@ -806,7 +814,7 @@ fn node(id: u64, dir: &Path, addr: &str) -> Arc<ZoneManager> {
         Some(format!("http://{addr}")),
         None,
         nexus_raft::ZoneLoadPolicy::OnDemand,
-        true,
+        storage_upgrade,
     )
     .unwrap_or_else(|error| panic!("open node: {error}"))
 }
@@ -1340,7 +1348,8 @@ fn native_disk_and_registered_source_follow_the_driver_after_an_alias_is_removed
     use kernel::kernel::convenience::{KernelConvenience, MountOptions};
 
     let dir = tempfile::tempdir().unwrap();
-    let (manager, kernel) = mounted_library(dir.path());
+    // The file format below is one the previous release cannot read.
+    let (manager, kernel) = library_mounted_on(dir.path(), true);
     let disk = tempfile::tempdir().unwrap();
     let node = manager.get_zone("library").unwrap().consensus_node();
     let runtime = manager.runtime_handle();
