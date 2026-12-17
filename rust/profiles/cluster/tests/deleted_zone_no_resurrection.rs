@@ -15,13 +15,17 @@
 //!      not the missed data-plane fan-out), local teardown succeeds, the
 //!      missed fan-out only warns.
 //!   4. Joiner restarts: the boot resurrection check (deletion epoch >
-//!      the local dir's creation epoch) destroys the stale replica, and
-//!      the join of the deleted zone is refused. Status answers DELETED.
+//!      the local dir's creation epoch) destroys the stale replica before
+//!      the node serves, and the join of the deleted zone is refused.
+//!      Status answers DELETED.
+//!   5. A Raft message that still names the zone reaches each node, the
+//!      founder after a restart of its own. Neither brings up a replica.
 
 mod common;
 
 use std::time::Duration;
 
+use common::raft_peer::{assert_deleted_zone_refuses, member_channel, node_id};
 use common::{free_port, free_port_pair, Daemon, ZoneRuntime, LOG_FILTER};
 use kernel::kernel::vfs_proto::zone_status_response::Presence;
 use tonic::Code;
@@ -170,12 +174,27 @@ async fn a_stale_replica_cannot_resurrect_a_deleted_zone() {
     // ── The joiner comes back ──
     let mut joiner2 = Daemon::spawn(&["--bind-addr", &jadv], &joiner_env);
     joiner2
-        .wait_for_log("predates a recorded deletion", BUDGET)
+        .wait_for_log("ZoneRuntimeService live", BUDGET)
         .await
-        .expect(
-            "the restarted joiner must DESTROY the stale replica (boot resurrection check), \
-             not re-index it",
-        );
+        .expect("the restarted joiner serves again");
+    // The node learns what was deleted while it was down before it acts on
+    // its disk: the sweep ahead of every boot action finds the replica.
+    let log = joiner2.drain();
+    let found = log.find("predates a recorded deletion").expect(
+        "the restarted joiner must DESTROY the stale replica (boot resurrection check), \
+         not re-index it",
+    );
+    assert!(
+        found < log.find("ZoneRuntimeService live").unwrap(),
+        "the boot sweep finds the stale replica before the node serves"
+    );
+    tokio::time::timeout(BUDGET, async {
+        while victim_dir.exists() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the returning joiner removes its replica");
 
     // Its status answers DELETED — the epoch reached it through the
     // control zone (the data-plane fan-out it missed was never needed).
@@ -203,4 +222,24 @@ async fn a_stale_replica_cannot_resurrect_a_deleted_zone() {
         "the join path refuses too — no resurrection via rejoin: {}",
         err.message()
     );
+
+    // ── Nor can a Raft message that still names the zone ──
+    // A leader keeps sending to a member it could not reach, and those sends
+    // outlive the zone. The joiner's boot sweep removed its replica a moment
+    // ago; the refusal names the recorded deletion, not that removal.
+    let to_joiner = member_channel(jport, &ca, &fcert, &fkey).await;
+    let to_founder = member_channel(fport, &ca, &jcert, &jkey).await;
+    let (founder_id, joiner_id) = (node_id(&to_founder).await, node_id(&to_joiner).await);
+    assert_deleted_zone_refuses(&to_joiner, ZONE, founder_id, joiner_id, &jdata).await;
+
+    // The founder removed a running replica and remembers that for a while.
+    // A restart clears the memory, and the recorded deletion still refuses.
+    drop((f_rt, to_founder, founder));
+    let mut founder = Daemon::spawn(&["--bind-addr", &fadv], &founder_env);
+    founder
+        .wait_for_log("ZoneRuntimeService live", BUDGET)
+        .await
+        .expect("the restarted founder serves again");
+    let to_founder = member_channel(fport, &ca, &jcert, &jkey).await;
+    assert_deleted_zone_refuses(&to_founder, ZONE, joiner_id, founder_id, &fdata).await;
 }
