@@ -2,7 +2,8 @@
 
 libtest succeeds when a test name matches nothing. The helper fails such a
 run, so a `cargo test` command in a workflow gives its test names to the
-helper and none to cargo or libtest directly.
+helper and none to cargo or libtest directly. The check reads a workflow one
+line at a time, so a cargo command is one shell line.
 """
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ CARGO_VALUE_OPTIONS = {
 LIBTEST_VALUE_OPTIONS = {"--skip", "--test-threads", "--format", "--color", "--logfile", "-Z"}
 STEP_COMMAND = re.compile(r"""^\s*(?:- )?(?:run: )?(?P<quote>['"]?)(?P<command>.*)(?P=quote)\s*$""")
 STEP_LABEL = re.compile(r"^\s*(?:- )?name:")
+FOLDED_STEP = re.compile(r"^(?P<indent>\s*)(?:- )?run: >[-+]?\s*$")
 
 
 def commands(line):
@@ -62,18 +64,26 @@ def direct_names(command):
 def check(root):
     """Each `(file, line number, names)` where a workflow names tests directly.
 
-    `names` is None for a line that mentions cargo and cannot be read as a
-    shell line.
+    `names` is None for a line that mentions cargo and is not one shell line:
+    a line the shell cannot read alone, or a line of a folded step, which
+    YAML joins to its neighbours.
     """
     found = []
     files = sorted((root / ".github").glob("workflows/*.yml")) + sorted((root / ".github").glob("actions/*/action.yml"))
     for file in files:
+        folded = None
         for number, line in enumerate(file.read_text(encoding="utf-8").splitlines(), 1):
+            if folded is not None and line.strip() and len(line) - len(line.lstrip()) <= folded:
+                folded = None
+            step = FOLDED_STEP.match(line)
+            if step:
+                folded = len(step["indent"])
             if "cargo" not in line or STEP_LABEL.match(line) or line.lstrip().startswith("#"):
                 continue
             try:
-                names = [name for command in commands(STEP_COMMAND.match(line)["command"])
-                         for name in direct_names(command)]
+                names = None if folded is not None else [
+                    name for command in commands(STEP_COMMAND.match(line)["command"])
+                    for name in direct_names(command)]
             except ValueError:
                 names = None
             if names != []:
