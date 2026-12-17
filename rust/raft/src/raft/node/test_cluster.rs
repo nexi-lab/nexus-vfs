@@ -1,6 +1,6 @@
 use super::{RaftConfig, RaftMsg, ZoneConsensus, ZoneConsensusDriver};
 use crate::raft::state_machine::FullStateMachine;
-use crate::raft::storage::RaftStorage;
+use crate::raft::storage::{RaftStorage, StorageUpgrade};
 use crate::storage::RedbStore;
 use raft::eraftpb::{ConfState, Message};
 use std::future::Future;
@@ -28,7 +28,17 @@ pub(super) fn open_node(
     voters: &[u64],
     directory: &std::path::Path,
 ) -> (ZoneConsensus<FullStateMachine>, Driver) {
-    let storage = RaftStorage::open(directory).unwrap();
+    open_governed(id, voters, directory, StorageUpgrade::allowed())
+}
+
+/// A node whose store may leave the released format when `upgrade` allows it.
+pub(super) fn open_governed(
+    id: u64,
+    voters: &[u64],
+    directory: &std::path::Path,
+    upgrade: StorageUpgrade,
+) -> (ZoneConsensus<FullStateMachine>, Driver) {
+    let storage = RaftStorage::open(directory).unwrap().governed_by(upgrade);
     if !voters.is_empty() {
         storage
             .set_conf_state(&ConfState {

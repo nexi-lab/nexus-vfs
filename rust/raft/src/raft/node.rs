@@ -1460,6 +1460,25 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         read(&state)
     }
 
+    /// Read for a decision the released daemon takes where it has applied.
+    ///
+    /// A group commits a parent's identity, a declared mount, a grant or a
+    /// mount reference only after every member's store holds the reader for
+    /// it, which takes the store out of the released format. A store that
+    /// keeps that format for the life of this process therefore answers these
+    /// decisions in full where this replica has applied. A store that has
+    /// left the format, or may leave it, answers at a quorum-confirmed point.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) async fn confirmed_unless_released<R>(
+        &self,
+        read: impl FnOnce(&S) -> Result<R>,
+    ) -> Result<R> {
+        if self.storage_upgradable() {
+            return self.confirmed_read(read).await;
+        }
+        self.with_state_machine(read).await
+    }
+
     /// The leader's commit index, confirmed through ReadIndex — the first
     /// half of [`Self::read_linearizable`], without its wait for the local
     /// apply. Every entry the leader had applied before this call is covered.

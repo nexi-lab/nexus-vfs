@@ -92,7 +92,7 @@ impl ResidentMountDeclarations {
                 None => {
                     self.views
                         .node
-                        .confirmed_read(|sm| select(&sm.namespace_view()?))
+                        .confirmed_unless_released(|sm| select(&sm.namespace_view()?))
                         .await?
                 }
             };

@@ -251,6 +251,60 @@ mod tests {
         drop(writer);
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
+    #[tokio::test]
+    async fn a_released_store_answers_where_it_applied_and_any_other_waits_for_a_leader() {
+        use crate::raft::{MemberReader, RaftStorage, StorageUpgrade};
+
+        // Each node is one of two voters, and the other is away: no replica
+        // here hears a leader.
+        let released = tempfile::TempDir::new().unwrap();
+        let (handle, _driver) =
+            open_governed(1, &[1, 2], released.path(), StorageUpgrade::refused());
+        assert!(!handle.storage_upgradable());
+        let applied = handle
+            .confirmed_unless_released(|sm| Ok(sm.last_applied_index()))
+            .await
+            .expect("a store that keeps the released format answers where it has applied");
+        assert_eq!(
+            applied,
+            handle.state_machine.read().await.last_applied_index()
+        );
+
+        // One store may leave the format. The other left it under an earlier
+        // process, and this process may not take a store out.
+        let may_leave = tempfile::TempDir::new().unwrap();
+        let has_left = tempfile::TempDir::new().unwrap();
+        RaftStorage::open(has_left.path())
+            .unwrap()
+            .governed_by(StorageUpgrade::allowed())
+            .prepare_local_reader(MemberReader::MetadataPresence)
+            .unwrap();
+        for (directory, upgrade) in [
+            (may_leave.path(), StorageUpgrade::allowed()),
+            (has_left.path(), StorageUpgrade::refused()),
+        ] {
+            let (handle, mut driver) = open_governed(1, &[1, 2], directory, upgrade);
+            assert!(handle.storage_upgradable());
+            let mut read = Box::pin(handle.confirmed_unless_released(
+                |_| -> crate::raft::Result<()> {
+                    panic!("a read without a leader must not answer")
+                },
+            ));
+            assert!(poll(&mut read).is_pending());
+            driver.process_messages();
+            driver.advance().await.unwrap();
+            assert!(poll(&mut read).is_pending());
+            let result = tokio::time::timeout(3 * crate::raft::REPLICA_READ_BUDGET, read)
+                .await
+                .expect("the read budget bounds the wait for a leader");
+            assert!(matches!(
+                result,
+                Err(crate::raft::RaftError::ReadBarrierTimeout)
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn cancelled_read_is_removed_before_election() {
         let (handle, mut driver, _dir) = node(1, &[]);

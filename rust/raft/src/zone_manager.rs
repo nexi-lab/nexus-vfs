@@ -159,7 +159,7 @@ fn plain_mount_image(
 ) -> Result<Option<Vec<u8>>> {
     bridge_block_on(
         handle,
-        parent_node.confirmed_read(|sm| {
+        parent_node.confirmed_unless_released(|sm| {
             if sm.mount_parent_identity()?.is_some() {
                 return Err(RaftError::InvalidState(
                     "qualified parent requires an enrolled mount target".into(),
