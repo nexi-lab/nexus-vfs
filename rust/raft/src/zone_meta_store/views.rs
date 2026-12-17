@@ -17,6 +17,9 @@ pub(crate) struct ResidentMountDeclarations {
 pub(crate) struct MountRouteRead {
     image: Weak<kernel::vfs_router::MountDeclarations>,
     view: crate::raft::NamespaceView,
+    /// The view was read at a quorum-confirmed point: the walk entered the
+    /// group through a grant.
+    confirmed: bool,
 }
 
 impl ResidentMountDeclarations {
@@ -80,9 +83,10 @@ impl ResidentMountDeclarations {
             let select = |view: &crate::raft::NamespaceView| {
                 view.routed_slot(source.zone, source.path, Some((zone, source.subtree)))
             };
-            let slot = match previous.take() {
+            let node = &self.views.node;
+            let (slot, confirmed) = match previous.take() {
                 Some(read) if std::ptr::eq(read.image.as_ptr(), source.image) => {
-                    select(&read.view)?
+                    (select(&read.view)?, read.confirmed)
                 }
                 Some(_) => {
                     return Err(super::RaftError::InvalidState(
@@ -90,23 +94,34 @@ impl ResidentMountDeclarations {
                     ))
                 }
                 None => {
-                    self.views
-                        .node
-                        .confirmed_read(|sm| select(&sm.namespace_view()?))
+                    let applied = node
+                        .with_state_machine(|sm| select(&sm.namespace_view()?))
+                        .await?;
+                    (applied, false)
+                }
+            };
+            // A selection without a grant is a mount in the released format. It
+            // stands where this replica has applied, which is where the released
+            // daemon routes it. A grant is selected at a quorum-confirmed point.
+            let slot = match slot {
+                Some(_) if !confirmed => {
+                    node.confirmed_read(|sm| select(&sm.namespace_view()?))
                         .await?
                 }
+                slot => slot,
             };
             if let Some(target) = target {
                 match target
                     .views
                     .node
-                    .locate_mount_source(source.zone, zone, slot.as_ref(), |sm| sm.namespace_view())
+                    .route_mount_source(source.zone, zone, slot.as_ref(), |sm| sm.namespace_view())
                     .await?
                 {
                     MountSourceRead::Local(view) => {
                         *previous = Some(MountRouteRead {
                             image: Arc::downgrade(&target.image),
                             view,
+                            confirmed: slot.is_some(),
                         });
                         return Ok(ZoneImage::Ready(target.image.clone()));
                     }
