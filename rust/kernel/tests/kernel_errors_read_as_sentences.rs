@@ -24,6 +24,7 @@ fn one_of_each() -> Vec<KernelError> {
         KernelError::InvalidPath("/bad\0path".into()),
         KernelError::FileNotFound("/ws/missing".into()),
         KernelError::FileExists("/ws/there".into()),
+        KernelError::AmbiguousPath("/ws/shared".into()),
         KernelError::IOError("Directory not empty: /ws/a".into()),
         KernelError::TrieError("no route for /x".into()),
         KernelError::PipeFull("/pipes/p".into()),
