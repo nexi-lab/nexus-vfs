@@ -22,6 +22,9 @@ jobs:
         os: [ubuntu-22.04, windows-2022, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_BUILD_JOBS: 1
     steps:
@@ -34,15 +37,15 @@ jobs:
         with:
           shared-key: domain-address-${{ matrix.os }}
       - run: cargo test --locked -p a2a --features experimental-domain-join --lib
-      - run: cargo test --locked -p lib --features transport --lib transport_primitives::foreign_ca::tests
-      - run: cargo test --locked -p lib --features transport --lib transport_primitives::crl::tests
+      - run: .github/scripts/named-tests.sh transport_primitives::foreign_ca::tests -- cargo test --locked -p lib --features transport --lib
+      - run: .github/scripts/named-tests.sh transport_primitives::crl::tests -- cargo test --locked -p lib --features transport --lib
       - run: cargo clippy --locked -p lib --features transport --all-targets -- -D warnings
-      - run: cargo test --locked -p raft@0.1.0 --lib transport::crl::tests
+      - run: .github/scripts/named-tests.sh transport::crl::tests -- cargo test --locked -p raft@0.1.0 --lib
       - run: cargo clippy --locked -p a2a --features experimental-domain-join --lib -- -D warnings
-      - run: cargo test --locked -p transport --features experimental-domain-join --lib collaboration_identity::tests
-      - run: cargo test --locked -p transport --features experimental-domain-join --lib peer_identity::tests::collaboration_only_anchor
-      - run: cargo test --locked -p raft@0.1.0 --features experimental-domain-join --lib collaboration_store::tests
-      - run: 'cargo test --locked -p raft@0.1.0 --features experimental-domain-join --lib collaboration_crl::'
+      - run: .github/scripts/named-tests.sh collaboration_identity::tests -- cargo test --locked -p transport --features experimental-domain-join --lib
+      - run: .github/scripts/named-tests.sh peer_identity::tests::collaboration_only_anchor -- cargo test --locked -p transport --features experimental-domain-join --lib
+      - run: .github/scripts/named-tests.sh collaboration_store::tests -- cargo test --locked -p raft@0.1.0 --features experimental-domain-join --lib
+      - run: '.github/scripts/named-tests.sh collaboration_crl:: -- cargo test --locked -p raft@0.1.0 --features experimental-domain-join --lib'
       - run: cargo clippy --locked -p raft@0.1.0 --features experimental-domain-join --all-targets -- -D warnings
-      - run: cargo test --locked -p raft@0.1.0 --features experimental-domain-join --lib foreign_ca_store::tests
+      - run: .github/scripts/named-tests.sh foreign_ca_store::tests -- cargo test --locked -p raft@0.1.0 --features experimental-domain-join --lib
       - run: cargo clippy --locked -p transport --features experimental-domain-join --lib -- -D warnings
