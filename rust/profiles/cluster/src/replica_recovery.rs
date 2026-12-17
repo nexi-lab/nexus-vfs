@@ -110,7 +110,8 @@ pub(super) fn run<T>(
 }
 
 fn check_deletions(zm: &ZoneManager, epoch: &str, zones: &[&str]) -> Result<()> {
-    let deletions = crate::wire_deletion_registry(zm, false, zm.node_id())
+    // Each zone's record is confirmed at the epoch zone's leader below.
+    let deletions = crate::install_deletion_registry(zm, false, zm.node_id())
         .with_context(|| format!("replica recovery requires deletion registry '{epoch}'"))?;
     let replicas = zm.registry();
     ensure!(

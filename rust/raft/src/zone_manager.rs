@@ -1340,7 +1340,7 @@ impl ZoneManager {
         // entry dies here, loudly). Escape hatch:
         // NEXUS_FORCE_DELETED_ZONE_RECREATE, which ALSO bumps the local
         // creation epoch so the operator's re-found survives later sweeps.
-        if std::env::var_os("NEXUS_FORCE_DELETED_ZONE_RECREATE").is_some() {
+        if crate::raft::deleted_zone_recreate_forced() {
             self.bump_creation_epoch(zone_id);
         } else if self.deleted_newer_than_disk(zone_id) {
             return Err(RaftError::InvalidState(format!(
@@ -1427,7 +1427,7 @@ impl ZoneManager {
             // topology proceeds). Escape hatch:
             // NEXUS_FORCE_DELETED_ZONE_RECREATE=1, which also bumps the
             // local creation epoch so the re-found survives later sweeps.
-            if std::env::var_os("NEXUS_FORCE_DELETED_ZONE_RECREATE").is_some() {
+            if crate::raft::deleted_zone_recreate_forced() {
                 self.bump_creation_epoch(zone_id);
             } else if self.deleted_newer_than_disk(zone_id) {
                 tracing::error!(
@@ -1459,7 +1459,7 @@ impl ZoneManager {
             // converges. Same epoch comparison and same operator escape
             // hatch as the zones loop (no epoch bump here: this path does
             // not re-found the zone).
-            else if std::env::var_os("NEXUS_FORCE_DELETED_ZONE_RECREATE").is_none()
+            else if !crate::raft::deleted_zone_recreate_forced()
                 && self.deleted_newer_than_disk(&decl.zone)
             {
                 tracing::warn!(
@@ -1742,6 +1742,7 @@ impl ZoneManager {
             self.registry
                 .remove_zone_for(zone_id, crate::raft::ReplicaRemoval::Local),
         )
+        .map(drop)
         .map_err(|e| RaftError::Raft(format!("Failed to remove zone: {}", e)))
     }
 
@@ -1760,6 +1761,7 @@ impl ZoneManager {
             self.registry
                 .remove_zone_for(zone_id, crate::raft::ReplicaRemoval::Published(decision)),
         )
+        .map(drop)
         .map_err(|error| RaftError::Raft(error.to_string()))
     }
 

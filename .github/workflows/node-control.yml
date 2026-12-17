@@ -45,6 +45,11 @@ on:
       - '.github/scripts/storage-format-compatibility.py'
       - '.github/actions/setup-rust-tests/**'
 
+# A new push to a pull request cancels the runs of its previous head.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_BUILD_JOBS: 2
 
@@ -77,18 +82,18 @@ jobs:
         run: cargo test --locked -p nexus-cluster --features driver-ai --test user_runtime
       - name: Applied membership routes and delayed sender observations
         run: |
-          cargo test --locked -p raft@0.1.0 --lib raft::node::tests::peer_routes
+          .github/scripts/named-tests.sh raft::node::tests::peer_routes -- cargo test --locked -p raft@0.1.0 --lib
           cargo test --locked -p raft@0.1.0 --test test_member_address_ssot
       - name: Durable replica allocation authority
         run: |
-          cargo test --locked -p raft@0.1.0 --lib raft::node::storage_submission_tests
-          cargo test --locked -p raft@0.1.0 --lib raft::state_machine::replica_binding::tests
-          cargo test --locked -p raft@0.1.0 --lib raft::state_machine::node_identity::tests
-          cargo test --locked -p raft@0.1.0 --lib raft::state_machine::replica_issuance::tests
-            cargo test --locked -p raft@0.1.0 --lib raft::state_machine::crl_control::tests
-          cargo test --locked -p raft@0.1.0 --lib raft::state_machine::replica_activation::tests
-          cargo test --locked -p raft@0.1.0 --lib transport::certgen::csr_intent::tests
-          cargo test --locked -p raft@0.1.0 --lib raft::state_machine::storage_admission
+          .github/scripts/named-tests.sh raft::node::storage_submission_tests -- cargo test --locked -p raft@0.1.0 --lib
+          .github/scripts/named-tests.sh raft::state_machine::replica_binding::tests -- cargo test --locked -p raft@0.1.0 --lib
+          .github/scripts/named-tests.sh raft::state_machine::node_identity::tests -- cargo test --locked -p raft@0.1.0 --lib
+          .github/scripts/named-tests.sh raft::state_machine::replica_issuance::tests -- cargo test --locked -p raft@0.1.0 --lib
+            .github/scripts/named-tests.sh raft::state_machine::crl_control::tests -- cargo test --locked -p raft@0.1.0 --lib
+          .github/scripts/named-tests.sh raft::state_machine::replica_activation::tests -- cargo test --locked -p raft@0.1.0 --lib
+          .github/scripts/named-tests.sh transport::certgen::csr_intent::tests -- cargo test --locked -p raft@0.1.0 --lib
+          .github/scripts/named-tests.sh raft::state_machine::storage_admission -- cargo test --locked -p raft@0.1.0 --lib
           cargo test --locked -p raft@0.1.0 --test replica_binding_authority
           cargo test --locked -p raft@0.1.0 --test test_durable_storage_admission -- --test-threads=1
           cargo test --locked -p raft@0.1.0 --test test_raft_apply_failure -- --test-threads=1
@@ -96,40 +101,40 @@ jobs:
       - name: Conditional metadata, local root and data-zone boundaries
         run: cargo test --locked -p raft@0.1.0 --test test_conditional_zone_metadata --test test_conditional_metadata_ec_boundary --test test_isolated_root_admission --test test_zone_owner_replication --test test_zone_runtime_removal -- --test-threads=1
       - name: ReadIndex election, quorum and cancellation boundaries
-        run: cargo test --locked -p raft@0.1.0 --lib raft::node::read_index::tests -- --test-threads=1
+        run: .github/scripts/named-tests.sh raft::node::read_index::tests -- cargo test --locked -p raft@0.1.0 --lib -- --test-threads=1
       - name: Registry shutdown drains owned tasks before reopening storage
-        run: cargo test --locked -p raft@0.1.0 --lib raft::zone_registry::tests -- --test-threads=1
-      - run: cargo test --locked -p raft@0.1.0 --lib transport::node_authority::tests
+        run: .github/scripts/named-tests.sh raft::zone_registry::tests -- cargo test --locked -p raft@0.1.0 --lib -- --test-threads=1
+      - run: .github/scripts/named-tests.sh transport::node_authority::tests -- cargo test --locked -p raft@0.1.0 --lib
       - name: Owner replica identity and renewal boundaries
         run: |
-          cargo test --locked -p lib --features transport --lib transport_primitives::authorship::tests
-          cargo test --locked -p lib --features transport --lib transport_primitives::federated_tls::tests
-          cargo test --locked -p lib --features transport --lib transport_primitives::replica_credential::tests
-          cargo test --locked -p raft@0.1.0 --lib transport::certgen::tests::replica_certificate_retains_owner_identity_without_node_authority
-          cargo test --locked -p raft@0.1.0 --lib transport::session_renewal::tests
-          cargo test --locked -p raft@0.1.0 --lib transport::replica_renewal::tests
-          cargo test --locked -p raft@0.1.0 --lib transport::crl::
-          cargo test --locked -p transport --lib peer_identity::tests::owner_replica_remains_an_owner_agent_on_the_existing_vfs_surface
+          .github/scripts/named-tests.sh transport_primitives::authorship::tests -- cargo test --locked -p lib --features transport --lib
+          .github/scripts/named-tests.sh transport_primitives::federated_tls::tests -- cargo test --locked -p lib --features transport --lib
+          .github/scripts/named-tests.sh transport_primitives::replica_credential::tests -- cargo test --locked -p lib --features transport --lib
+          .github/scripts/named-tests.sh transport::certgen::tests::replica_certificate_retains_owner_identity_without_node_authority -- cargo test --locked -p raft@0.1.0 --lib
+          .github/scripts/named-tests.sh transport::session_renewal::tests -- cargo test --locked -p raft@0.1.0 --lib
+          .github/scripts/named-tests.sh transport::replica_renewal::tests -- cargo test --locked -p raft@0.1.0 --lib
+          .github/scripts/named-tests.sh transport::crl:: -- cargo test --locked -p raft@0.1.0 --lib
+          .github/scripts/named-tests.sh peer_identity::tests::owner_replica_remains_an_owner_agent_on_the_existing_vfs_surface -- cargo test --locked -p transport --lib
       - name: Raft membership controls EC recipients
-        run: cargo test --locked -p raft@0.1.0 --lib transport::transport_loop::tests
+        run: .github/scripts/named-tests.sh transport::transport_loop::tests -- cargo test --locked -p raft@0.1.0 --lib
       - name: Content peer TLS configuration and connection rotation
         run: |
-          cargo test --locked -p lib --features transport --lib transport_primitives::shared_tls::tests
-          cargo test --locked -p lib --features transport --lib transport_primitives::credential_channel::tests
-          cargo test --locked -p nexus-search-common --features transport --lib transport::tests
-          cargo test --locked -p lib --features transport --lib transport_primitives::shared_tls_server::tests
-          cargo test --locked -p transport --lib peer_blob::
-          cargo test --locked -p transport --lib federation::
+          .github/scripts/named-tests.sh transport_primitives::shared_tls::tests -- cargo test --locked -p lib --features transport --lib
+          .github/scripts/named-tests.sh transport_primitives::credential_channel::tests -- cargo test --locked -p lib --features transport --lib
+          .github/scripts/named-tests.sh transport::tests -- cargo test --locked -p nexus-search-common --features transport --lib
+          .github/scripts/named-tests.sh transport_primitives::shared_tls_server::tests -- cargo test --locked -p lib --features transport --lib
+          .github/scripts/named-tests.sh peer_blob:: -- cargo test --locked -p transport --lib
+          .github/scripts/named-tests.sh federation:: -- cargo test --locked -p transport --lib
       - name: Retained user connection observes credential withdrawal
-        run: cargo test --locked -p transport --test user_runtime_scope retained_user_connection_obeys_the_shared_credential_source -- --exact
+        run: .github/scripts/named-tests.sh retained_user_connection_obeys_the_shared_credential_source -- cargo test --locked -p transport --test user_runtime_scope -- --exact
       - name: Forwarded proposal credentials and pending TLS dials
-        run: cargo test --locked -p raft@0.1.0 --lib transport::proposal_client_tests -- --test-threads=1
+        run: .github/scripts/named-tests.sh transport::proposal_client_tests -- cargo test --locked -p raft@0.1.0 --lib -- --test-threads=1
       - name: Shared executor bridge across runtime flavors
         run: 'cargo test --locked -p lib --features runtime-bridge --test runtime_bridge'
-      - run: cargo test --locked -p raft@0.1.0 --lib agent_csr_client::tests
-      - run: cargo test --locked -p raft@0.1.0 --lib zone_manager::tests::mismatched_node_certificate
-      - run: cargo test --locked -p raft@0.1.0 --lib zone_manager::tests::renewal_
-      - run: 'cargo test --locked -p raft@0.1.0 --lib zone_manager::shutdown_tests::'
+      - run: .github/scripts/named-tests.sh agent_csr_client::tests -- cargo test --locked -p raft@0.1.0 --lib
+      - run: .github/scripts/named-tests.sh zone_manager::tests::mismatched_node_certificate -- cargo test --locked -p raft@0.1.0 --lib
+      - run: .github/scripts/named-tests.sh zone_manager::tests::renewal_ -- cargo test --locked -p raft@0.1.0 --lib
+      - run: '.github/scripts/named-tests.sh zone_manager::shutdown_tests:: -- cargo test --locked -p raft@0.1.0 --lib'
       - name: Previous reader refuses the durable replica format
         if: runner.os == 'Linux'
         run: python3 .github/scripts/storage-format-compatibility.py --output "${{ runner.temp }}/replica-storage-compatibility"
@@ -147,9 +152,9 @@ jobs:
       - name: 'Runtime enrollment: enroll, replicate credentials and restore the same Node identity'
         run: cargo test --locked -p nexus-cluster --test node_enrollment --test node_certificate_renewal --test cross_node_sk_replication -- --test-threads=1
       - name: 'Managed credentials: CSR'
-        run: cargo test --locked -p nexus-cluster --features experimental-managed-agent-csr --lib managed_csr::tests
-      - run: cargo test --locked -p managed-agent --lib credential_binding::tests
-      - run: 'cargo test --locked -p nexus-cluster --features experimental-managed-agent-csr --lib managed_csr_binding::'
+        run: .github/scripts/named-tests.sh managed_csr::tests -- cargo test --locked -p nexus-cluster --features experimental-managed-agent-csr --lib
+      - run: .github/scripts/named-tests.sh credential_binding::tests -- cargo test --locked -p managed-agent --lib
+      - run: '.github/scripts/named-tests.sh managed_csr_binding:: -- cargo test --locked -p nexus-cluster --features experimental-managed-agent-csr --lib'
       - run: cargo test --locked -p nexus-cluster --features experimental-managed-agent-csr --test csr_operator
       - name: Allocation-bound replica issuer and original-operation readback
         run: cargo test --locked -p nexus-cluster --features experimental-managed-agent-csr --test replica_issuer -- --test-threads=1

@@ -137,6 +137,8 @@ pub(crate) use zone_registry::ReplicaRemoval;
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use zone_registry::RESUME_STALL_BUDGET;
 #[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use zone_registry::{deleted_zone_recreate_forced, SetupError};
+#[cfg(all(feature = "grpc", has_protos))]
 pub use zone_registry::{ZoneLoadPolicy, ZoneMaterializedCb, ZoneRaftRegistry};
 
 /// A proposal to be replicated through Raft.

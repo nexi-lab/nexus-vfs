@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to a pull request cancels the runs of its previous head.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -40,21 +45,21 @@ jobs:
         with:
           shared-key: ci-native-suites-${{ matrix.os }}
       - name: "Database bootstrap: cargo test -p lib --features redb-storage redb_storage --lib"
-        run: cargo --config .github/ci/functional-tests.toml test -p lib --features redb-storage redb_storage --lib
+        run: .github/scripts/named-tests.sh redb_storage -- cargo --config .github/ci/functional-tests.toml test -p lib --features redb-storage --lib
       - name: "Database bootstrap: cargo test -p lib --features redb-storage file_durability::tests --lib"
-        run: cargo --config .github/ci/functional-tests.toml test -p lib --features redb-storage file_durability::tests --lib
+        run: .github/scripts/named-tests.sh file_durability::tests -- cargo --config .github/ci/functional-tests.toml test -p lib --features redb-storage --lib
       - name: "Database bootstrap: cargo test -p raft@0.1.0 --lib -- zone_runtime:: raft::storage:: raft::replication_log::tests r"
-        run: 'cargo --config .github/ci/functional-tests.toml test -p raft@0.1.0 --lib -- zone_runtime:: raft::storage:: raft::replication_log::tests raft::zone_persistence::tests data_zone_genesis_preserves_the_original_format_across_reopen snapshot_row_encoding_preserves_the_existing_image snapshot_preserves_hidden_metadata snapshot_refuses_an_unrepresentable_row snapshot_image::tests'
+        run: '.github/scripts/named-tests.sh zone_runtime:: raft::storage:: raft::replication_log::tests raft::zone_persistence::tests data_zone_genesis_preserves_the_original_format_across_reopen snapshot_row_encoding_preserves_the_existing_image snapshot_preserves_hidden_metadata snapshot_refuses_an_unrepresentable_row snapshot_image::tests -- cargo --config .github/ci/functional-tests.toml test -p raft@0.1.0 --lib'
       - name: "Database bootstrap: Record I/O lifetime on the native filesystem"
-        run: 'cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata -- record_io::'
+        run: '.github/scripts/named-tests.sh record_io:: -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata'
       - name: Replace a plaintext learner after zone creation
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_async_bootstrap learner
+        run: .github/scripts/named-tests.sh learner -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_async_bootstrap
       - name: Plaintext operator mount, file I/O and member admission
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_receipts typed_zone_lifecycle_returns_real_receipts -- --exact
+        run: .github/scripts/named-tests.sh typed_zone_lifecycle_returns_real_receipts -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_receipts -- --exact
       - name: First public mount and remote file read on authenticated flat and managed nodes
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: |
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin first_mount:: -- --test-threads=1
+          .github/scripts/named-tests.sh first_mount:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin -- --test-threads=1
       - name: Recover membership without the gRPC transport
         if: runner.os == 'Linux'
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --no-default-features --features consensus --test test_membership_recovery
@@ -68,50 +73,50 @@ jobs:
         if: ${{ !cancelled() && steps.released_cluster.outcome == 'success' }}
         env:
           NEXUS_E2E_BASELINE_CLUSTER_BINARY: ${{ steps.released_cluster.outputs.binary }}
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss three_voter_zone_survives_founder_loss_via_new_leader -- --exact
+        run: .github/scripts/named-tests.sh three_voter_zone_survives_founder_loss_via_new_leader -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss -- --exact
       - name: Read and write flat zones and their original aliases through binary changes
         if: ${{ !cancelled() && steps.released_cluster.outcome == 'success' }}
         env:
           NEXUS_E2E_BASELINE_CLUSTER_BINARY: ${{ steps.released_cluster.outputs.binary }}
         run: |
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_idempotency -- --include-ignored rollback:: membership:: --test-threads=1
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test force_refound_zone_resumes retirement_receipts_survive_upgrade_and_rollback -- --ignored --exact
+          .github/scripts/named-tests.sh rollback:: membership:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_idempotency -- --include-ignored --test-threads=1
+          .github/scripts/named-tests.sh retirement_receipts_survive_upgrade_and_rollback -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test force_refound_zone_resumes -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test deleted_zone_no_resurrection -- --ignored --test-threads=1
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract upgrade_preserves_a_released_nested_mount_on_an_offline_parent -- --ignored --exact
+          .github/scripts/named-tests.sh upgrade_preserves_a_released_nested_mount_on_an_offline_parent -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract -- --ignored --exact
       - name: Forwarded lease timing and exclusive ownership
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_forwarded_lease_time
       - name: "Database bootstrap: Committed record notifications on the native filesystem"
-        run: 'cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata -- record_wakeup::'
+        run: '.github/scripts/named-tests.sh record_wakeup:: -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata'
       - name: "Database bootstrap: Owned WAL I/O and background retirement on the native filesystem"
-        run: 'cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata -- record_wal::'
+        run: '.github/scripts/named-tests.sh record_wal:: -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata'
       - name: "Raft catch-up and learner proposal recovery"
         if: runner.os != 'Linux'
         run: |
-          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib -- transport::snapshot_transfer::tests raft::node::tests::snapshot_retention
+          .github/scripts/named-tests.sh transport::snapshot_transfer::tests raft::node::tests::snapshot_retention -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib
           cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_append_backlog_slow_link --test test_snapshot_transfer_compaction --test test_offline_snapshot_recovery
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test test_snapshot_redelivery --test advisory_locks_follow_shared_mounts
       - name: "CAS publication: Kernel boot and CAS publication on the native filesystem"
         run: cargo --config .github/ci/functional-tests.toml test -p kernel --test cas_publication --test boot_metastore
       - name: "CAS publication: Reject malformed content identifiers before filesystem access"
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib core::cas::transport::tests::invalid_content_ids_are_refused_before_filesystem_access
+        run: .github/scripts/named-tests.sh core::cas::transport::tests::invalid_content_ids_are_refused_before_filesystem_access -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib
       - name: "CAS publication: Cold peer reads retain their owning zone"
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib federation::cold_segment
+        run: .github/scripts/named-tests.sh federation::cold_segment -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib
       - name: Peer file discovery and readback after catalog reopen
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test peer_mount_view
       - name: "CAS publication: Concurrent mounts retain complete storage pairs"
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib kernel::mount::tests
+        run: .github/scripts/named-tests.sh kernel::mount::tests -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib
       - name: Retired native mounts reject discovery from in-flight peer reads
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib -- core::vfs_router::drivers::retirement_tests core::vfs_router::namespace::tests
+        run: .github/scripts/named-tests.sh core::vfs_router::drivers::retirement_tests core::vfs_router::namespace::tests -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib
       - name: Native observations across remount, disk loss and reopen
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test native_observation_publication
       - name: Driver registration across a committed mount change
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: |
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views driver_registration:: -- --test-threads=1
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views driver_binding_belongs_to_one_kernel_and_one_live_zone -- --exact
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views replicated_directory_zones_keep_separate_views_after_source_loss_and_restart -- --exact
+          .github/scripts/named-tests.sh driver_registration:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views -- --test-threads=1
+          .github/scripts/named-tests.sh driver_binding_belongs_to_one_kernel_and_one_live_zone -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views -- --exact
+          .github/scripts/named-tests.sh replicated_directory_zones_keep_separate_views_after_source_loss_and_restart -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views -- --exact
       - name: "CAS publication: Batch write results and commit notifications on the native filesystem"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test batch_write_outcomes
       - name: "CAS publication: Durable CAS ObjectStore composition"
@@ -119,48 +124,44 @@ jobs:
       - name: "CAS publication: Trusted Kernel WAL admission and platform refusal"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test owned_wal_storage
       - name: "CAS publication: Logical file size across CAS manifest and partial writes"
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p backends --no-default-features --features driver-cas-local,driver-path-local,driver-local-connector --lib storage::cas_local::tests::manifest_shaped_content_keeps_its_logical_size_after_partial_writes
+        run: .github/scripts/named-tests.sh storage::cas_local::tests::manifest_shaped_content_keeps_its_logical_size_after_partial_writes -- cargo --config .github/ci/functional-tests.toml test --locked -p backends --no-default-features --features driver-cas-local,driver-path-local,driver-local-connector --lib
       - name: "Mounted file publication, migration and majority recovery"
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         # Each journey starts multiple full Raft runtimes sized for the host.
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone --test file_publication --test three_voter_survives_founder_loss -- --test-threads=2
       - name: "Managed mount grants across failover and public deprovision"
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- managed_mount_target reader_preparation_quorum --test-threads=1
+        run: .github/scripts/named-tests.sh managed_mount_target reader_preparation_quorum -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- --test-threads=1
       - name: "Parent mount visibility and operator replay across quorum loss, restart and learner ingress"
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
-        run: >
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade --
-          parent_mount::parent_mount_survives_target_quorum_loss_and_publishes_the_original_grant_after_reopen
-          mount_publication:: kernel_mount_withdrawal:: --test-threads=1
+        run: '.github/scripts/named-tests.sh parent_mount::parent_mount_survives_target_quorum_loss_and_publishes_the_original_grant_after_reopen mount_publication:: kernel_mount_withdrawal:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- --test-threads=1'
       - name: Boot mount grants, physical routing and cold recovery
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: |
-          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --lib -- zone_runtime::tests::mount_recovery:: zone_runtime::tests::share:: private_grants_and_receipts_follow_the_allocation_across_target_recovery zone_meta_store::views:: distributed_coordinator::tests::managed_unlink:: raft::state_machine::mount_parent:: preparing_one_parent_reader --test-threads=2
+          .github/scripts/named-tests.sh zone_runtime::tests::mount_recovery:: zone_runtime::tests::share:: private_grants_and_receipts_follow_the_allocation_across_target_recovery zone_meta_store::views:: distributed_coordinator::tests::managed_unlink:: raft::state_machine::mount_parent:: preparing_one_parent_reader -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --lib -- --test-threads=2
           cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --test test_discover_zones -- --test-threads=2
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract offline_share_preserves_a_nested_target_across_restart_and_retry -- --exact
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract ordinary_reads_check_a_restored_parents_current_grant -- --exact
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract restored_target::a_restored_parent_serves_only_its_original_target_history -- --exact
+          .github/scripts/named-tests.sh offline_share_preserves_a_nested_target_across_restart_and_retry -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract -- --exact
+          .github/scripts/named-tests.sh ordinary_reads_check_a_restored_parents_current_grant -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract -- --exact
+          .github/scripts/named-tests.sh restored_target::a_restored_parent_serves_only_its_original_target_history -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract -- --exact
       - name: "File format admission with a running rc.21 voter or learner"
         if: runner.os == 'Linux'
         env:
           NEXUS_FILE_PRIOR_BINARY: ${{ steps.released_cluster.outputs.binary }}
         run: |
           export NEXUS_REPLICA_FORMAT_FIXTURES="$RUNNER_TEMP/file-reader-prior/fixtures"
-          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib raft::node::storage_submission_tests::mount_references::mount_reference_fixtures_for_previous_reader -- --exact
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin a_stopped_flat_zone_from_the_previous_release_reports_its_original_file_head -- --ignored --exact
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone a_released_daemon_refuses_a_managed_launch_before_touching_disk -- --ignored --exact
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- \
-            --ignored --test-threads=1
+          .github/scripts/named-tests.sh raft::node::storage_submission_tests::mount_references::mount_reference_fixtures_for_previous_reader -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib -- --exact
+          .github/scripts/named-tests.sh a_stopped_flat_zone_from_the_previous_release_reports_its_original_file_head -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin -- --ignored --exact
+          .github/scripts/named-tests.sh a_released_daemon_refuses_a_managed_launch_before_touching_disk -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone -- --ignored --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- --ignored --test-threads=1
       - name: "Secret file permissions: cargo test -p lib --features transport transport_primitives::secret_file --lib"
-        run: cargo test -p lib --features transport transport_primitives::secret_file --lib
+        run: .github/scripts/named-tests.sh transport_primitives::secret_file -- cargo test -p lib --features transport --lib
       - name: "Runtime observations: Real RPC instance, ownership, expiry and partial-directory journeys"
         run: |
-          cargo --config .github/ci/functional-tests.toml test --locked -p kernel --no-default-features core::agents::registry::runtime_observation::tests:: --lib
+          .github/scripts/named-tests.sh core::agents::registry::runtime_observation::tests:: -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --no-default-features --lib
           cargo --config .github/ci/functional-tests.toml test --locked -p transport --all-features --test runtime_observation_rpc --test managed_agent_grpc_auth -- --test-threads=1
       - name: "Process instances: cargo test -p kernel --no-default-features core::agents --lib"
         if: runner.os != 'Linux'
-        run: cargo --config .github/ci/functional-tests.toml test -p kernel --no-default-features core::agents --lib
+        run: .github/scripts/named-tests.sh core::agents -- cargo --config .github/ci/functional-tests.toml test -p kernel --no-default-features --lib
       - name: "Process instances: cargo test -p managed-agent --all-features --lib --test host_cleanup --test session_mailbox --test session_resume --test local_terminal"
         if: runner.os != 'Linux'
         run: cargo --config .github/ci/functional-tests.toml test -p managed-agent --all-features --lib --test host_cleanup --test session_mailbox --test session_resume --test local_terminal
@@ -177,33 +178,33 @@ jobs:
           git init --quiet "$NEXUS_TEST_NEXUS_SOURCE"
           git -C "$NEXUS_TEST_NEXUS_SOURCE" fetch --depth=1 https://github.com/nexi-lab/nexus.git "$NEXUS_CONNECTOR_REV"
           git -C "$NEXUS_TEST_NEXUS_SOURCE" checkout --quiet --detach FETCH_HEAD
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata an_unreachable_native_disk_refuses_file_and_directory_lookups -- --ignored --exact
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::a_remote_directory_requires_a_response_from_its_filesystem -- --ignored --exact
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::a_configured_disk_has_a_committed_installation_before_and_after_restart -- --ignored --exact
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test native_reference_metadata authorized_reader:: -- --ignored --test-threads=1
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test file_byte_origin -- first_mount::disjoint_mount::grants:: first_mount::disjoint_mount::consecutive:: backup::mounts::recorded_writer:: --test-threads=1
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test founder_resume_founds_declared_topology volumes:: -- --ignored
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone alias::same_zone_redirect_writes_the_native_disk_at_its_declared_target -- --ignored --exact
+          .github/scripts/named-tests.sh an_unreachable_native_disk_refuses_file_and_directory_lookups -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata -- --ignored --exact
+          .github/scripts/named-tests.sh remote_directory::a_remote_directory_requires_a_response_from_its_filesystem -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata -- --ignored --exact
+          .github/scripts/named-tests.sh remote_directory::a_configured_disk_has_a_committed_installation_before_and_after_restart -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata -- --ignored --exact
+          .github/scripts/named-tests.sh authorized_reader:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test native_reference_metadata -- --ignored --test-threads=1
+          .github/scripts/named-tests.sh first_mount::disjoint_mount::grants:: first_mount::disjoint_mount::consecutive:: backup::mounts::recorded_writer:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test file_byte_origin -- --test-threads=1
+          .github/scripts/named-tests.sh volumes:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test founder_resume_founds_declared_topology -- --ignored
+          .github/scripts/named-tests.sh alias::same_zone_redirect_writes_the_native_disk_at_its_declared_target -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone -- --ignored --exact
       - name: Recover released file versions from overlapping disks and nested mounts
         if: ${{ !cancelled() && steps.released_cluster.outcome == 'success' }}
         env:
           NEXUS_FILE_PRIOR_BINARY: ${{ steps.released_cluster.outputs.binary }}
           NEXUS_TEST_NEXUS_SOURCE: ${{ runner.temp }}/nexus-local-connector
         run: |
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin backup:: -- --ignored --test-threads=1
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin first_mount::old_daemon_cannot_downgrade_a_qualified_mount_to_a_name -- --ignored --exact
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin first_mount::first_grant_waits_for_the_released_target_learner_before_publication -- --ignored --exact
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin first_mount::a_member_in_the_released_format_cannot_delete_a_zone_another_member_took_out_of_it -- --ignored --exact
+          .github/scripts/named-tests.sh backup:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin -- --ignored --test-threads=1
+          .github/scripts/named-tests.sh first_mount::old_daemon_cannot_downgrade_a_qualified_mount_to_a_name -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin -- --ignored --exact
+          .github/scripts/named-tests.sh first_mount::first_grant_waits_for_the_released_target_learner_before_publication -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin -- --ignored --exact
+          .github/scripts/named-tests.sh first_mount::a_member_in_the_released_format_cannot_delete_a_zone_another_member_took_out_of_it -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin -- --ignored --exact
       - name: Peer-shared native directories expose both exporters
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         env:
           NEXUS_TEST_NEXUS_SOURCE: ${{ runner.temp }}/nexus-local-connector
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::both_exporters_can_list_and_read_distinct_files_at_the_same_mount -- --ignored --exact
+        run: .github/scripts/named-tests.sh remote_directory::both_exporters_can_list_and_read_distinct_files_at_the_same_mount -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata -- --ignored --exact
       - name: Enrolled exporters serve both disks through either ordinary agent endpoint
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         env:
           NEXUS_TEST_NEXUS_SOURCE: ${{ runner.temp }}/nexus-local-connector
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test native_reference_metadata remote_directory::an_authorized_agent_reads_both_registered_native_disks_from_either_endpoint -- --ignored --exact
+        run: .github/scripts/named-tests.sh remote_directory::an_authorized_agent_reads_both_registered_native_disks_from_either_endpoint -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test native_reference_metadata -- --ignored --exact
 
   durable-runtime-build:
     name: Durable runtime executables / Linux
@@ -229,7 +230,7 @@ jobs:
       - name: Verify source-bound executable transfer
         run: python3 -m unittest discover -s scripts/e2e -p test_durable_artifacts.py
       - name: Required backend availability at startup
-        run: cargo test --locked -p nexus-cluster -p raft@0.1.0 --test user_runtime --test test_protected_zone_metadata required_durable_backend_obeys_build_and_platform_at_startup
+        run: .github/scripts/named-tests.sh required_durable_backend_obeys_build_and_platform_at_startup -- cargo test --locked -p nexus-cluster -p raft@0.1.0 --test user_runtime --test test_protected_zone_metadata
       - name: Build and record the shared runtime executables
         run: |
           cargo test --locked -p nexus-cluster -p raft@0.1.0 --features nexus-cluster/driver-cas-local --test user_runtime --test conditional_content --test cas_peer_blob --test zone_content_blob --test dt_stream_unbounded --test test_protected_zone_metadata --no-run --message-format=json > "$RUNNER_TEMP/durable-runtime-artifacts.json"
@@ -354,7 +355,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-search-postgres-ubuntu-22.04
-      - run: cargo test -p nexus-search-plugin --no-default-features path_contexts::tests::postgres_durable_replacement_and_cache_invalidation -- --ignored
+      - run: .github/scripts/named-tests.sh path_contexts::tests::postgres_durable_replacement_and_cache_invalidation -- cargo test -p nexus-search-plugin --no-default-features -- --ignored
+
+  # libtest passes a run whose test names match nothing. Steps give their
+  # names to .github/scripts/named-tests.sh, which fails such a run.
+  named-tests:
+    name: Named tests run
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          python3 scripts/check_named_tests.py
+          python3 -m unittest discover -s scripts/tests -p test_named_tests.py
 
   check:
     name: cargo check

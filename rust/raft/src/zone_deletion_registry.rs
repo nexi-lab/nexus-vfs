@@ -14,10 +14,13 @@
 //! The decision for an enrolled mount target carries the committed target
 //! incarnation and retirement operation. The decision for a zone whose stores
 //! are in the format of the previous release is that release's record, which
-//! identifies a replica by its local creation epoch. That comparison depends
-//! on synchronized host clocks. The epoch is selected from the previous quorum
-//! read and the current clock, so concurrent writers cannot use it as a
-//! globally ordered sequence.
+//! identifies a replica by its local creation epoch. A replica that was
+//! founded or joined in the ordinary way carries epoch 0, so every such
+//! record outranks it on every node. A re-found dates its replica by the
+//! clock of the node it runs on, and for that replica the comparison depends
+//! on synchronized host clocks. The record's epoch is selected from the
+//! previous quorum read and the current clock, so concurrent writers cannot
+//! use it as a globally ordered sequence.
 
 use contracts::CONTROL_NS_ZONE_REGISTRY;
 
@@ -114,6 +117,12 @@ impl ZoneDeletionRegistry {
             .put(&Self::key(zone_id), &bytes)
             .map_err(|e| format!("publish deletion of {zone_id}: {e}"))?;
         Ok(record.info())
+    }
+
+    /// Wait until this node's replica holds every deletion recorded before
+    /// the call, through one Raft ReadIndex.
+    pub fn catch_up(&self) -> Result<(), String> {
+        self.store.read_barrier()
     }
 
     /// Take over the deletions of the registry this node kept before this
