@@ -10,8 +10,8 @@ use crate::raft_member::provision_agent_auth;
 
 use super::{common, published_mount, Member};
 use kernel::kernel::vfs_proto::{
-    zone_mount_request, zone_status_response::Presence, PhysicalMountParent, PhysicalMountTarget,
-    ReadRequest,
+    zone_mount_request, zone_status_response::Presence, BatchReadItemRequest, PhysicalMountParent,
+    PhysicalMountTarget, ReadFromDeviceRequest, ReadRequest,
 };
 use lib::transport_primitives::{
     create_node_channel, ClientConfig as ChannelConfig, SharedTlsConfig,
@@ -269,6 +269,34 @@ async fn read_published_library(local_namesake: bool) {
         }
         first_generation = Some(read.gen);
     }
+    // Registrations stay with the members of the mounted zone, so this endpoint names none.
+    let device = files
+        .rpc()
+        .read_from_device(ReadFromDeviceRequest {
+            device_id: publisher.id,
+            items: vec![BatchReadItemRequest {
+                path: path.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .results;
+    assert!(device[0].is_error && device[0].content.is_empty());
+    let refusal: serde_json::Value = serde_json::from_slice(&device[0].error_payload).unwrap();
+    assert_eq!(
+        refusal["code"],
+        contracts::RpcErrorCode::InvalidPath as i64,
+        "{refusal}"
+    );
+    assert!(
+        refusal["message"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("published mount")),
+        "{refusal}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
