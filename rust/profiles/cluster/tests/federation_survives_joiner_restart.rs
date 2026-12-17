@@ -423,10 +423,16 @@ async fn a_learner_restarted_without_the_zone_voter_waits_and_serves_when_it_ret
     drop(founder);
     drop(restarted);
     let mut restarted = Daemon::spawn(&["--bind-addr", &aadv], &aenv);
+    // The other learner reports the published mount, and this boot mounts it
+    // while the zone behind it has no voter.
+    restarted
+        .wait_for_log("reconciled_zones=1", BUDGET)
+        .await
+        .expect("the learner mounts the zone its peer reports while the voter is away");
     restarted
         .wait_for_log("holding the data plane closed", BUDGET)
         .await
-        .expect("a learner whose zone has no voter waits for one after it found its mounts");
+        .expect("a learner whose zone has no voter waits for one");
     assert!(
         !restarted.log_contains("VFS data plane ready"),
         "a zone without a voter admits no write, so the learner is not ready"
