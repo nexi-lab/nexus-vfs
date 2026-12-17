@@ -17,6 +17,29 @@ pub(crate) struct ForwardClient {
     reusable: Arc<AtomicBool>,
 }
 
+impl ForwardClient {
+    pub(crate) fn new(client: RaftApiClient) -> Self {
+        Self {
+            client,
+            reusable: Arc::new(AtomicBool::new(true)),
+        }
+    }
+}
+
+/// Whether the channel could not open a connection for this call. It
+/// reconnects inside a call once its connection has ended, and a connection
+/// it could not open carried no request.
+fn never_connected(status: &tonic::Status) -> bool {
+    let mut source = std::error::Error::source(status);
+    while let Some(error) = source {
+        if error.is::<tonic::ConnectError>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 /// The caller can cancel the future at its proposal deadline before tonic
 /// returns a status. Retire only the connection that carried that request.
 struct PendingReply<'a> {
@@ -55,12 +78,7 @@ pub(crate) async fn forward_propose(
                 *cached = None;
                 let client =
                     connect_api_client(client_pool.config(), &leader_addr.endpoint).await?;
-                cached
-                    .insert(ForwardClient {
-                        client,
-                        reusable: Arc::new(AtomicBool::new(true)),
-                    })
-                    .clone()
+                cached.insert(ForwardClient::new(client)).clone()
             }
         }
     };
@@ -80,6 +98,11 @@ pub(crate) async fn forward_propose(
             pending.answered = true;
             decode_propose_response(reply.into_inner())
         }
+        // The connection is retired with the call, as after any missing answer.
+        Err(status) if never_connected(&status) => Err(RaftError::NotSubmitted {
+            endpoint: leader_addr.endpoint.clone(),
+            reason: status.to_string(),
+        }),
         Err(status) => {
             // Explicit service refusals still establish that the RPC returned.
             // A transport failure after dispatch leaves the command outcome unknown.
