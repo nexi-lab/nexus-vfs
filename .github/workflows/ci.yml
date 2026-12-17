@@ -141,7 +141,7 @@ jobs:
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract offline_share_preserves_a_nested_target_across_restart_and_retry -- --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract ordinary_reads_check_a_restored_parents_current_grant -- --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract restored_target::a_restored_parent_serves_only_its_original_target_history -- --exact
-      - name: "File format admission with a running rc.21 voter or learner"
+      - name: File format admission with a running released voter or learner
         if: runner.os == 'Linux'
         env:
           NEXUS_FILE_PRIOR_BINARY: ${{ steps.released_cluster.outputs.binary }}
