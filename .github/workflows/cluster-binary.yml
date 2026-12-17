@@ -45,6 +45,11 @@ on:
       - "scripts/e2e/windows_enrollment_accounts.*"
       - "scripts/ci/build_cluster_release.py"
 
+# A new push to a pull request cancels the runs of its previous head.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     uses: ./.github/workflows/cluster-binary-build.yml
