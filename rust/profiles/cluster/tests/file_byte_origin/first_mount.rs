@@ -432,5 +432,101 @@ async fn first_grant_waits_for_a_target_learner_that_may_not_upgrade() {
     assert!(target.get_mount_target().await.unwrap().is_some());
 }
 
+/// A first grant asks the target's members in order. A member of this release
+/// that may upgrade prepares its store, and a later member on the previous
+/// release then refuses the grant. The prepared store stays prepared. The
+/// refusing member then runs this release without the option, so its own
+/// store is still in the released format, and a deletion through it would use
+/// the record of the previous release, which removes no prepared replica. The
+/// request is refused before anything is recorded and the zone stays whole.
+/// The grant completes once that member may upgrade.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
+async fn a_member_in_the_released_format_cannot_delete_a_zone_another_member_took_out_of_it() {
+    use kernel::kernel::vfs_proto::zone_status_response::Presence;
+    use nexus_raft::transport::{proto::StorageReader, ClientConfig, RaftApiClient};
+    const BUDGET: Duration = Duration::from_secs(60);
+    const SLOT: &str = "/agents/qualified-library";
+    const OP: &str = "publish-library";
+    const DELETE: &str = "delete-library";
+    let previous = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    // Members are asked in the order of their IDs, the leader's own store last.
+    let [founder, prepared, mut rolling] =
+        [41, 42, 43].map(|id| Member::new(temp.path(), id, &ca, &key));
+    let bin = common::bin();
+    let _server = founder.start(bin, "sharedzone", BUDGET).await;
+    let mut api = founder.operator(BUDGET).await;
+    api.zone_create("library", "create-library", "")
+        .await
+        .unwrap();
+    let mut target = crate::elected_zone(&founder.data, founder.port(), "library").await;
+    let _prepared = prepared.start(bin, "discovery", BUDGET).await;
+    prepared
+        .join(&founder.endpoint(), "library", true, BUDGET)
+        .await;
+    let old = rolling.start(&previous, "discovery", BUDGET).await;
+    rolling
+        .join(&founder.endpoint(), "library", true, BUDGET)
+        .await;
+    assert!(api
+        .zone_mount("sharedzone", SLOT, "library", OP, "")
+        .await
+        .is_err());
+    assert!(target.get_mount_target().await.unwrap().is_none());
+    let readers = async |member: &Member| {
+        let config = ClientConfig {
+            tls: lib::transport_primitives::SharedTlsConfig::new(Some(member.tls.clone())),
+            ..Default::default()
+        };
+        RaftApiClient::connect(&member.endpoint(), config)
+            .await
+            .unwrap()
+            .with_zone_id("library".into())
+            .get_cluster_info()
+            .await
+            .unwrap()
+            .storage_readers
+            .unwrap()
+            .prepared
+    };
+    let mount_reader = StorageReader::ManagedMountTargetV1 as i32;
+    assert!(readers(&prepared).await.contains(&mount_reader));
+
+    drop(old);
+    rolling.env.push((common::STORAGE_UPGRADE, "false".into()));
+    let kept = rolling.start(bin, "discovery", BUDGET).await;
+    assert!(readers(&rolling).await.is_empty());
+    let mut member = rolling.operator(BUDGET).await;
+    let refused = common::after_election(BUDGET, async || {
+        member.zone_deprovision("library", DELETE, "").await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    assert!(
+        refused.message().contains("held by member(s) [")
+            && refused.message().contains(&prepared.id.to_string()),
+        "{refused}"
+    );
+    let unrecorded = member.get_zone_operation(DELETE, "").await.unwrap_err();
+    assert_eq!(unrecorded.code(), tonic::Code::NotFound, "{unrecorded}");
+    for operator in [&mut api, &mut member] {
+        let status = operator.zone_status("library", "").await.unwrap();
+        assert_eq!(status.presence, i32::from(Presence::Resident));
+    }
+
+    drop((member, kept));
+    rolling.env.pop();
+    let _allowed = rolling.start(bin, "discovery", BUDGET).await;
+    let mounted = api
+        .zone_mount("sharedzone", SLOT, "library", OP, "")
+        .await
+        .unwrap();
+    assert_eq!(mounted.outcome, "MOUNTED");
+    assert!(target.get_mount_target().await.unwrap().is_some());
+}
+
 #[path = "offline_mount_parent.rs"]
 mod offline_mount_parent;

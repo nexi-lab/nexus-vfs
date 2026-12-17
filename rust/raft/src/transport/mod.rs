@@ -230,6 +230,39 @@ pub(crate) async fn member_addresses_at(
         .collect())
 }
 
+/// Whether the replica of `zone_id` at `endpoint` has its mount reader
+/// prepared, as that node's `GetClusterInfo` reports its own store. A node on
+/// the previous release reports no readers and has none, and a node that
+/// holds no replica of the zone has none either.
+///
+/// A node that could not be connected to fails with
+/// [`crate::raft::RaftError::NotSubmitted`]; any other failure is an answer
+/// that says nothing about the store.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) async fn mount_reader_prepared_at(
+    config: &ClientConfig,
+    endpoint: &str,
+    zone_id: &str,
+) -> crate::raft::Result<bool> {
+    let answer = connect_api_client(config, endpoint)
+        .await?
+        .with_zone_id(zone_id.to_string())
+        .get_cluster_info()
+        .await;
+    let info = match answer {
+        Ok(info) => info,
+        Err(TransportError::Status(status)) if status.code() == tonic::Code::NotFound => {
+            return Ok(false)
+        }
+        Err(error) => return Err(crate::raft::RaftError::Transport(error.to_string())),
+    };
+    let mount_reader =
+        proto::StorageReader::from(crate::raft::MemberReader::MountReferences) as i32;
+    Ok(info
+        .storage_readers
+        .is_some_and(|readers| readers.prepared.contains(&mount_reader)))
+}
+
 /// Connect an API client with short timeouts — fail fast on an unreachable
 /// node.
 ///
@@ -255,6 +288,10 @@ async fn connect_api_client(
 
 #[cfg(all(feature = "grpc", has_protos))]
 pub(super) const NOT_LEADER_ERROR: &str = "Not the leader";
+
+/// The refusal of a request in which the receiver found no command.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(super) const NO_COMMAND_ERROR: &str = "No command provided";
 
 #[cfg(all(feature = "grpc", has_protos))]
 fn proposal_refusal(reason: String) -> proto::nexus::raft::ProposeResponse {

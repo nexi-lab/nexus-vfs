@@ -335,35 +335,20 @@ async fn share_against_a_running_daemon_explains_itself() {
     );
 }
 
-async fn after_election<T>(
-    mut request: impl AsyncFnMut() -> Result<T, tonic::Status>,
-) -> Result<T, tonic::Status> {
-    let deadline = tokio::time::Instant::now() + BUDGET;
-    loop {
-        match request().await {
-            Err(error)
-                if error.code() == tonic::Code::Unavailable
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            result => return result,
-        }
-    }
-}
-
 async fn release_after_election(
     rt: &mut common::ZoneRuntime,
     parent: &str,
     path: &str,
     operation: &str,
 ) -> i64 {
-    after_election(async || rt.zone_unmount(parent, path, operation, "").await)
-        .await
-        .unwrap()
-        .mount
-        .unwrap()
-        .i_links_count
+    common::after_election(BUDGET, async || {
+        rt.zone_unmount(parent, path, operation, "").await
+    })
+    .await
+    .unwrap()
+    .mount
+    .unwrap()
+    .i_links_count
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -391,7 +376,7 @@ async fn stopped_mount_inventory_requires_the_committed_parent_namespace() {
             .await
             .unwrap();
     }
-    after_election(async || {
+    common::after_election(BUDGET, async || {
         client
             .zone_mount("parent", "/old", "books", "old", "")
             .await
@@ -405,7 +390,7 @@ async fn stopped_mount_inventory_requires_the_committed_parent_namespace() {
     let mut daemon = Daemon::spawn(&args, &env);
     daemon.wait_ready(BUDGET).await.unwrap();
     let mut client = common::ZoneRuntime::dial_ready(port, BUDGET).await;
-    after_election(async || {
+    common::after_election(BUDGET, async || {
         client
             .zone_mount("parent", "/new", "books", "new", "")
             .await
@@ -639,7 +624,7 @@ async fn ordinary_reads_check_a_restored_parents_current_grant() {
         daemon.wait_ready(BUDGET).await.unwrap();
         let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
         for zone in ["books", "catalog", "notes"] {
-            after_election(async || rt.zone_create(zone, zone, "").await)
+            common::after_election(BUDGET, async || rt.zone_create(zone, zone, "").await)
                 .await
                 .unwrap();
         }
@@ -648,7 +633,7 @@ async fn ordinary_reads_check_a_restored_parents_current_grant() {
             ("root", "/catalog", "catalog"),
             ("catalog", "/shelf", "books"),
         ] {
-            after_election(async || {
+            common::after_election(BUDGET, async || {
                 rt.zone_mount(
                     parent,
                     path,
@@ -676,7 +661,7 @@ async fn ordinary_reads_check_a_restored_parents_current_grant() {
             release_after_election(&mut rt, "catalog", "/shelf", "release").await,
             1
         );
-        after_election(async || {
+        common::after_election(BUDGET, async || {
             rt.zone_mount("catalog", "/shelf", "books", "republish", "")
                 .await
         })
@@ -760,12 +745,14 @@ async fn ordinary_reads_check_a_restored_parents_current_grant() {
     assert_eq!(client.read_file(path, "").await.unwrap(), bytes);
 }
 
-/// rc.21 could publish a flat alias while the target was offline. Removing
-/// the only counted reference leaves that uncounted alias on a separate disk.
+/// The released daemon publishes a flat alias while the target is offline.
+/// Removing the only counted reference leaves that uncounted alias on a
+/// separate disk. A node allowed to upgrade keeps the target until its
+/// references are enrolled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires NEXUS_RECOVERY_PREVIOUS_BINARY pointing to the rc.21 cluster daemon"]
-async fn upgrade_preserves_an_rc21_nested_mount_on_an_offline_parent() {
-    let released = std::env::var("NEXUS_RECOVERY_PREVIOUS_BINARY").unwrap();
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn upgrade_preserves_a_released_nested_mount_on_an_offline_parent() {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
     let id = tmp.path().join("identity");
@@ -843,10 +830,12 @@ async fn upgrade_preserves_an_rc21_nested_mount_on_an_offline_parent() {
     drop(rt);
     drop(founder);
 
-    let mut founder = Daemon::spawn(&bind, &e);
+    let mut upgraded = e.clone();
+    upgraded.push(("NEXUS_ALLOW_STORAGE_UPGRADE", "true"));
+    let mut founder = Daemon::spawn(&bind, &upgraded);
     founder.wait_ready(BUDGET).await.unwrap();
     let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
-    let error = after_election(async || {
+    let error = common::after_election(BUDGET, async || {
         rt.zone_deprovision("books", "retire-with-offline-parent", "")
             .await
     })
@@ -856,6 +845,6 @@ async fn upgrade_preserves_an_rc21_nested_mount_on_an_offline_parent() {
     drop(rt);
     drop(founder);
     std::fs::rename(parent, data.join("historical")).unwrap();
-    let (ok, out, err) = cli(&e, &copy_history);
+    let (ok, out, err) = cli(&upgraded, &copy_history);
     assert!(ok && out.contains("(2 entries copied)"), "{out} {err}");
 }

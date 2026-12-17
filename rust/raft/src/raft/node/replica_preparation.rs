@@ -117,6 +117,56 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         Ok(true)
     }
 
+    /// The other members whose replica has the mount reader prepared, as each
+    /// reports its own store. Such a replica answers only to a retirement of
+    /// its mount target, so the deletion record of the previous release
+    /// leaves it in place.
+    ///
+    /// A member that cannot be reached is not counted: that release's
+    /// deletion does not wait for a member that is down either. A member that
+    /// is reached and does not report its store fails the question, because
+    /// its replica may be a prepared one.
+    pub(crate) async fn members_with_mount_reader(&self) -> Result<Vec<u64>> {
+        let Some(context) = &self.forward_ctx else {
+            return Ok(Vec::new());
+        };
+        let members = {
+            let membership = self.cached_membership.read();
+            // A replica that has not seen its group's membership cannot speak for it.
+            if !membership.initialized {
+                return Err(RaftError::NotInitialized);
+            }
+            membership.members.clone()
+        };
+        let mut prepared = Vec::new();
+        for member in members.into_iter().filter(|member| *member != self.id()) {
+            let route = context
+                .peers
+                .read()
+                .map_err(|_| RaftError::Config("zone peer routes are unavailable".into()))?
+                .member_address(member);
+            let Some(address) = route else {
+                continue;
+            };
+            let answer = crate::transport::mount_reader_prepared_at(
+                context.client_pool.config(),
+                &address.endpoint,
+                &context.zone_id,
+            )
+            .await;
+            match answer {
+                Ok(true) => prepared.push(member),
+                Ok(false) | Err(RaftError::NotSubmitted { .. }) => {}
+                Err(error) => {
+                    return Err(RaftError::Transport(format!(
+                        "member {member} did not report its store: {error}"
+                    )))
+                }
+            }
+        }
+        Ok(prepared)
+    }
+
     /// Prepare all members from one driver-owned configuration observation.
     ///
     /// Routes and exact Node channels come from this handle's existing zone

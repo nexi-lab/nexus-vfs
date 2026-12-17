@@ -1561,7 +1561,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
                 Some(cmd) => cmd,
                 None => {
                     return Ok(Response::new(super::proposal_refusal(
-                        "No command provided".to_string(),
+                        super::NO_COMMAND_ERROR.to_string(),
                     )));
                 }
             };
