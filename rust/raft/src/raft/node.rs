@@ -1460,6 +1460,23 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         read(&state)
     }
 
+    /// Read for a decision the released daemon takes where it has applied.
+    ///
+    /// A group commits what the released format cannot hold only after every
+    /// member's store has left that format. A store still in it therefore
+    /// answers in full where this replica has applied. Any other store
+    /// answers at a quorum-confirmed point.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) async fn confirmed_unless_released<R>(
+        &self,
+        read: impl FnOnce(&S) -> Result<R>,
+    ) -> Result<R> {
+        if self.storage_upgradable() {
+            return self.confirmed_read(read).await;
+        }
+        self.with_state_machine(read).await
+    }
+
     /// The leader's commit index, confirmed through ReadIndex — the first
     /// half of [`Self::read_linearizable`], without its wait for the local
     /// apply. Every entry the leader had applied before this call is covered.

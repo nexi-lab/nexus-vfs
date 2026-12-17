@@ -117,8 +117,14 @@ impl ZoneManager {
         let prefix = normalize_subtree_prefix(prefix)?;
         let rt = self.rt().handle();
         let copy = SubtreeCopy::from_views(
-            bridge_block_on(rt, source.confirmed_read(FullStateMachine::namespace_view))?,
-            bridge_block_on(rt, node.confirmed_read(FullStateMachine::namespace_view))?,
+            bridge_block_on(
+                rt,
+                source.confirmed_unless_released(FullStateMachine::namespace_view),
+            )?,
+            bridge_block_on(
+                rt,
+                node.confirmed_unless_released(FullStateMachine::namespace_view),
+            )?,
             parent_zone_id,
             new_zone_id,
             &prefix,

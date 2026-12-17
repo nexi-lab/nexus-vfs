@@ -10,17 +10,6 @@ pub(crate) enum MountSourceRead<T> {
     Unconfirmed,
 }
 
-/// A mount in the released format enters a group that keeps no mount references.
-fn released_mount_source<T>(
-    sm: &FullStateMachine,
-    read: impl FnOnce(&FullStateMachine) -> Result<T>,
-) -> Result<MountSourceRead<T>> {
-    if sm.mount_reference_target()?.is_some() {
-        return Ok(MountSourceRead::Unconfirmed);
-    }
-    read(sm).map(MountSourceRead::Local)
-}
-
 impl ZoneConsensus<FullStateMachine> {
     pub(crate) async fn mount_peer(&self, peer: u64) -> Result<RaftClient> {
         self.mount_origin(peer, false).await
@@ -160,7 +149,8 @@ impl ZoneConsensus<FullStateMachine> {
             .map_err(|e| RaftError::ProposalOutcomeUnknown(e.to_string()))?
     }
 
-    /// Check the source grant at one applied, quorum-confirmed point on the target.
+    /// Check the source grant at one applied point on the target, quorum-confirmed
+    /// wherever the target's store can hold a grant.
     pub(crate) async fn confirms_mount_source(
         &self,
         parent_zone: &str,
@@ -245,50 +235,32 @@ impl ZoneConsensus<FullStateMachine> {
         } else {
             None
         };
-        self.confirmed_read(|sm| {
-            let Some((parent, generation, selection)) = selected else {
-                return released_mount_source(sm, read);
-            };
-            match sm.grant_target_state()? {
-                Some((id, _)) if id != selection.target => {
-                    return Ok(MountSourceRead::DifferentVolume)
+        self.confirmed_unless_released(|sm| {
+            if let Some((parent, generation, selection)) = selected {
+                match sm.grant_target_state()? {
+                    Some((id, _)) if id != selection.target => {
+                        return Ok(MountSourceRead::DifferentVolume)
+                    }
+                    Some((_, true)) if sm.has_mount_grant(parent, generation, replica)? => {}
+                    None if sm
+                        .physical_volume_id()?
+                        .is_some_and(|id| id != selection.target) =>
+                    {
+                        return Ok(MountSourceRead::DifferentVolume)
+                    }
+                    _ => return Ok(MountSourceRead::Unconfirmed),
                 }
-                Some((_, true)) if sm.has_mount_grant(parent, generation, replica)? => {}
-                None if sm
-                    .physical_volume_id()?
-                    .is_some_and(|id| id != selection.target) =>
-                {
-                    return Ok(MountSourceRead::DifferentVolume)
+                if let Some(lineage) = selection.publication {
+                    if sm.file_publication_lineage()? != Some(lineage) {
+                        return Ok(MountSourceRead::Unconfirmed);
+                    }
                 }
-                _ => return Ok(MountSourceRead::Unconfirmed),
-            }
-            if let Some(lineage) = selection.publication {
-                if sm.file_publication_lineage()? != Some(lineage) {
-                    return Ok(MountSourceRead::Unconfirmed);
-                }
+            } else if sm.mount_reference_target()?.is_some() {
+                return Ok(MountSourceRead::Unconfirmed);
             }
             read(sm).map(MountSourceRead::Local)
         })
         .await
-    }
-
-    /// Judge the incoming route of a path walk in this group: a granted route
-    /// at the quorum-confirmed point that accepts its grant, a mount in the
-    /// released format where this replica has applied.
-    pub(crate) async fn route_mount_source<T>(
-        &self,
-        parent_zone: &str,
-        target_zone: &str,
-        selected: Option<&crate::raft::mount_parent::SelectedMount>,
-        read: impl FnOnce(&FullStateMachine) -> Result<T>,
-    ) -> Result<MountSourceRead<T>> {
-        if selected.is_some() {
-            return self
-                .locate_mount_source(parent_zone, target_zone, selected, read)
-                .await;
-        }
-        self.with_state_machine(|sm| released_mount_source(sm, read))
-            .await
     }
 
     fn private_mount_origin(
