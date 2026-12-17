@@ -601,6 +601,7 @@ mod tests {
                 Ok(Response::new(StepMessageResponse {
                     success: admit,
                     error: (!admit).then(|| "reader refused".to_owned()),
+                    ..Default::default()
                 }))
             },
         )

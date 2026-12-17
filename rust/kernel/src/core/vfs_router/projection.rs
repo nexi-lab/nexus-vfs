@@ -69,7 +69,7 @@ impl Index {
                 },
             )?;
             let guard = match &state {
-                ZoneImage::Unhosted => continue,
+                ZoneImage::Unhosted | ZoneImage::Remote(_) => continue,
                 ZoneImage::Ready(image) => Some(image.rows.read()),
                 ZoneImage::Cold => None,
             };

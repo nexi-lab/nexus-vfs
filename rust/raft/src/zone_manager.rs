@@ -160,7 +160,7 @@ fn plain_mount_image(
 ) -> Result<Option<Vec<u8>>> {
     bridge_block_on(
         handle,
-        parent_node.confirmed_read(|sm| {
+        parent_node.confirmed_unless_released(|sm| {
             if sm.mount_parent_identity()?.is_some() {
                 return Err(RaftError::InvalidState(
                     "qualified parent requires an enrolled mount target".into(),
@@ -416,6 +416,7 @@ pub struct PreparedZoneManager {
         crate::transport::PreparedRaftListener,
         std::net::TcpListener,
     )>,
+    storage_upgrade: bool,
 }
 
 impl PreparedZoneManager {
@@ -518,7 +519,16 @@ impl PreparedZoneManager {
             bind_socket,
             foreign_ca_verifier,
             prepared_listener,
+            storage_upgrade: false,
         })
+    }
+
+    /// Let the node's stores leave the format the previous release reads.
+    /// See [`ZoneRaftRegistry::allow_storage_upgrade`]. It is decided here,
+    /// before a zone opens or a peer is served.
+    pub fn allowing_storage_upgrade(mut self, allowed: bool) -> Self {
+        self.storage_upgrade = allowed;
+        self
     }
 
     /// Open storage and serve the prepared transport with the supplied services.
@@ -539,19 +549,19 @@ impl PreparedZoneManager {
             bind_socket,
             foreign_ca_verifier,
             prepared_listener,
+            storage_upgrade,
         } = self;
         // A managed home already requires a format-aware daemon. In a flat
         // installation, upgrading a default mount here would also upgrade root
         // and prevent the prior daemon from serving any of its other zones.
         let root = std::path::Path::new(base_path);
-        let federation_origin = if tls_config.is_some()
-            && crate::node_storage::host_directory(root)
-                .map_err(|e| RaftError::Storage(format!("resolve node home: {e}")))?
-                != root
-        {
+        let managed_home = crate::node_storage::host_directory(root)
+            .map_err(|e| RaftError::Storage(format!("resolve node home: {e}")))?
+            != root;
+        let federation_origin = if tls_config.is_some() && managed_home {
             crate::raft::NewZone::MountTarget
         } else {
-            crate::raft::NewZone::Plain
+            crate::raft::NewZone::Identified
         };
         let bind_addr = bind_socket.to_string();
         // This runtime hosts BOTH the tonic gRPC server (accept loop +
@@ -597,6 +607,12 @@ impl PreparedZoneManager {
                 ZoneRaftRegistry::isolated_root(PathBuf::from(base_path), node_id)
             }
         });
+        // The previous release cannot open a managed home, so its stores have
+        // no way back to keep. A flat installation keeps its stores in the
+        // released format until its operator allows the upgrade.
+        if managed_home || storage_upgrade {
+            registry.allow_storage_upgrade();
+        }
         if let Some(ref addr) = self_address {
             registry.set_self_address(addr.clone());
         }
@@ -837,13 +853,18 @@ impl ZoneManager {
             self_address,
             extra_grpc_services,
             ZoneLoadPolicy::OnDemand,
+            false,
         )
     }
 
-    /// [`Self::with_node_id`] plus an explicit [`ZoneLoadPolicy`] — lets offline
-    /// tooling open only the zones it needs (e.g. `Only(["root"])`) and be
-    /// structurally unable to reach any other, instead of spinning up federated
-    /// zones as lone nodes. See [`ZoneLoadPolicy`].
+    /// [`Self::with_node_id`] plus the choices a daemon makes at start.
+    ///
+    /// An explicit [`ZoneLoadPolicy`] lets offline tooling open only the zones
+    /// it needs (e.g. `Only(["root"])`) and be structurally unable to reach
+    /// any other, instead of spinning up federated zones as lone nodes.
+    /// `storage_upgrade` says whether the node's stores may leave the format
+    /// the previous release reads
+    /// ([`PreparedZoneManager::allowing_storage_upgrade`]).
     #[allow(clippy::too_many_arguments)]
     pub fn with_node_id_opts(
         hostname: &str,
@@ -855,19 +876,20 @@ impl ZoneManager {
         self_address: Option<String>,
         extra_grpc_services: Option<tonic::service::Routes>,
         load_policy: ZoneLoadPolicy,
+        storage_upgrade: bool,
     ) -> Result<Arc<Self>> {
-        Self::with_node_id_profile(
+        PreparedZoneManager::prepare(
             hostname,
             node_id,
-            base_path,
             peers,
             bind_addr,
             load_tls_source(tls.as_ref())?,
             self_address,
-            extra_grpc_services,
             load_policy,
             RuntimeProfile::Networked,
-        )
+        )?
+        .allowing_storage_upgrade(storage_upgrade)
+        .open(base_path, extra_grpc_services)
     }
 
     /// Host data-zone replicas alongside a root with fixed local membership.
@@ -1164,6 +1186,12 @@ impl ZoneManager {
     /// Internal runtime accessor.
     fn rt(&self) -> &tokio::runtime::Runtime {
         self.runtime.get()
+    }
+
+    /// Let this node's stores leave the format the previous release reads.
+    /// See [`ZoneRaftRegistry::allow_storage_upgrade`].
+    pub fn allow_storage_upgrade(&self) {
+        self.registry.allow_storage_upgrade();
     }
 
     /// The internal zone registry — kernel uses this for apply-cb
@@ -1492,6 +1520,7 @@ impl ZoneManager {
         }
 
         let mut remaining: BTreeMap<String, MountDecl> = BTreeMap::new();
+        let mut first_error = None;
 
         for (global_path, decl) in &sorted {
             let target_zone = decl.zone.as_str();
@@ -1508,6 +1537,9 @@ impl ZoneManager {
                 result => {
                     if let Err(error) = result {
                         tracing::debug!(path = %global_path, target = %target_zone, %error, "static mount deferred");
+                        first_error.get_or_insert_with(|| {
+                            format!("{global_path} -> {target_zone}: {error}")
+                        });
                     }
                     remaining.insert(global_path.clone(), decl.clone());
                 }
@@ -1526,6 +1558,7 @@ impl ZoneManager {
             Ok(true)
         } else {
             tracing::info!(
+                first_mount_error = first_error.as_deref(),
                 "Topology progress: {}/{} mounts applied, {} pending",
                 total - pending_after,
                 total,
@@ -1535,78 +1568,14 @@ impl ZoneManager {
         }
     }
 
-    /// Ensure the root `/` DT_DIR exists in `root_zone_id`. Returns
-    /// `Ok(false)` if this node is not the leader yet (caller should
-    /// retry on the next tick); `Ok(true)` once present.
     fn ensure_root_entry(&self, root_zone_id: &str) -> Result<bool> {
-        self.ensure_dir_entry(root_zone_id, contracts::VFS_ROOT)
-    }
-
-    /// Ensure a DT_DIR exists at `key` in `zone_id`.
-    ///
-    /// `/` is the zone's own root ([`Self::ensure_root_entry`]); a non-root key
-    /// is the root of the SUBTREE a mount exposes. Both need the same guarantee
-    /// for the same reason: `readdir` of a directory that was never written
-    /// answers "not found" rather than "empty", so a mount with nothing under
-    /// it yet would make `agent_list` on a fresh cluster an error instead of an
-    /// empty list.
-    ///
-    /// One function rather than two: before subtrees, a mount's listing landed
-    /// on the zone root, which `ensure_root_entry` had already created — so the
-    /// guarantee existed by accident of the key translation. Now that a mount
-    /// keys under its own subtree, it has to be stated.
-    ///
-    /// Returns `Ok(false)` when this node cannot reach the leader yet; the
-    /// topology tick retries.
-    fn ensure_dir_entry(&self, zone_id: &str, key: &str) -> Result<bool> {
-        let Some(node) = self.try_get_node(zone_id)? else {
+        let Some(zone) = self.try_get_zone(root_zone_id)? else {
             return Ok(false);
         };
-        let handle = self.rt().handle().clone();
-
-        let (existing, parent) = bridge_block_on(
-            &handle,
-            node.with_state_machine(|sm| -> Result<_> {
-                let row = sm.get_metadata(key)?;
-                let owner = if key == contracts::VFS_ROOT && row.is_none() {
-                    sm.mount_parent_identity()?
-                } else {
-                    None
-                };
-                Ok((row, owner))
-            }),
-        )?;
-        if existing.is_some() {
-            return Ok(true);
-        }
-        if let Some(parent) = parent {
-            use crate::raft::mount_parent::{Operation, Status};
-            let result = bridge_block_on(
-                &handle,
-                node.commit_parent_mount(Operation::EnableDeclarations { parent: parent.id }),
-            );
-            return match result {
-                Ok(outcome) => Ok(outcome.status == Status::Founded),
-                Err(error) => {
-                    tracing::debug!(zone = %zone_id, %error, "boot namespace root deferred");
-                    Ok(false)
-                }
-            };
-        }
-
-        // Try to write — propose forwards to leader if we're a follower
-        // and reachable; errors mean leader unreachable / not elected.
-        let bytes = encode_file_metadata(key, DT_DIR, zone_id, "");
-        match propose_set_metadata(&handle, &node, key, bytes) {
-            Ok(()) => {
-                tracing::info!("'{key}' created in zone '{zone_id}'");
-                Ok(true)
-            }
-            Err(err) => {
-                tracing::debug!("'{key}' creation in zone '{zone_id}' deferred: {}", err);
-                Ok(false)
-            }
-        }
+        bridge_block_on(
+            self.rt().handle(),
+            zone.ensure_directory(contracts::VFS_ROOT),
+        )
     }
 
     /// Publish the declared target and subtree at `local_path` in `parent_zone`.
@@ -1703,6 +1672,19 @@ impl ZoneManager {
             .check_legacy_global_removal(zone_id)
             .map_err(|e| RaftError::Raft(e.to_string()))?;
 
+        self.delete_on_peers(zone_id, force, |_, error| Err(error))?;
+        self.remove_legacy_global_replica(zone_id)
+    }
+
+    /// Ask every other full member of `zone_id` to drop its replica. A
+    /// member that could not be told goes to `missed`, which decides whether
+    /// the remaining members are still asked.
+    fn delete_on_peers(
+        &self,
+        zone_id: &str,
+        force: bool,
+        mut missed: impl FnMut(&str, RaftError) -> Result<()> + Send,
+    ) -> Result<()> {
         let peers = self.registry.get_peers(zone_id).unwrap_or_default();
         let self_id = self.registry.node_id();
         bridge_block_on(self.rt().handle(), async {
@@ -1710,19 +1692,40 @@ impl ZoneManager {
                 if peer_id == self_id || peer.hostname.to_ascii_lowercase().starts_with("witness") {
                     continue;
                 }
-                let tls = self.registry.tls_config().map_err(RaftError::Config)?;
-                call_delete_zone(&peer.endpoint, zone_id, force, tls, 10)
-                    .await
-                    .map_err(|e| {
-                        RaftError::Raft(format!(
-                            "Failed to remove zone '{zone_id}' from peer {}: {e}",
-                            peer.endpoint
-                        ))
-                    })?;
+                let told = match self.registry.tls_config() {
+                    Ok(tls) => call_delete_zone(&peer.endpoint, zone_id, force, tls, 10)
+                        .await
+                        .map_err(|e| {
+                            RaftError::Raft(format!(
+                                "Failed to remove zone '{zone_id}' from peer {}: {e}",
+                                peer.endpoint
+                            ))
+                        }),
+                    Err(error) => Err(RaftError::Config(error)),
+                };
+                if let Err(error) = told {
+                    missed(&peer.endpoint, error)?;
+                }
             }
-            Ok::<(), RaftError>(())
-        })?;
+            Ok(())
+        })
+    }
 
+    /// Remove `zone_id` after its deletion was published in the form of the
+    /// previous release, as that release does: each other member is asked to
+    /// drop its replica, then this node drops its own. Without TLS the
+    /// request is the only way a running member learns of the deletion,
+    /// because each node then keeps a deletion registry of its own.
+    ///
+    /// A member that did not drop its replica is not an error. Where the
+    /// registry is replicated, a member that was not reached drops it from
+    /// the published deletion at its next start.
+    pub(crate) fn remove_deleted_zone(&self, zone_id: &str) -> Result<()> {
+        let _ = self.delete_on_peers(zone_id, false, |peer, error| {
+            tracing::warn!(zone = %zone_id, %peer, %error,
+                "zone deprovision: a member did not drop its replica when asked");
+            Ok(())
+        });
         self.remove_legacy_global_replica(zone_id)
     }
 
@@ -1820,6 +1823,14 @@ impl ZoneManager {
                 replication: Default::default(),
             };
         };
+        self.resident_cluster_status(zone_id, &node)
+    }
+
+    pub(crate) fn resident_cluster_status(
+        &self,
+        zone_id: &str,
+        node: &ZoneConsensus<FullStateMachine>,
+    ) -> ClusterStatus {
         // Membership SSOT is raft's ConfState (the authoritative voter set),
         // NOT the transport peer address book. Iterate `node.voters()` —
         // learners are already excluded (they never count toward quorum). The
@@ -1967,7 +1978,7 @@ impl ZoneManager {
 
         let handle = self.rt().handle().clone();
 
-        match bridge_block_on(&handle, parent.publish_mount(mount_path, target, target_subtree))? {
+        match bridge_block_on(&handle, parent.publish_mount(mount_path, target, target_subtree, crate::zone_handle::DeclarationMode::Create))? {
             Some(crate::raft::mount_parent::Status::Mounted) => return Ok(()),
             Some(status) => return Err(RaftError::InvalidState(format!(
                 "mount {parent_zone_id}:{mount_path} could not publish {target_zone_id}:{target_subtree}: {status:?}"
@@ -2044,7 +2055,12 @@ impl ZoneManager {
         let parent = self.try_get_zone(parent_zone_id)?.ok_or_else(|| {
             RaftError::InvalidState(format!("Parent zone '{parent_zone_id}' not found"))
         })?;
-        if let Some(target) = self.withdraw_mount(&parent, mount_path, None)? {
+        if let Some(target) = self.withdraw_mount(
+            &parent,
+            mount_path,
+            None,
+            crate::raft::mount_parent::Disposition::RestoreDirectory,
+        )? {
             return Ok(Some(target));
         }
         let parent_node = parent.consensus_node();
@@ -2588,6 +2604,7 @@ mod tests {
             None,
         )
         .expect("ZoneManager");
+        zm.allow_storage_upgrade();
         (zm, dir)
     }
 
@@ -2676,6 +2693,138 @@ mod tests {
             Some(original)
         );
         restored.shutdown();
+    }
+
+    #[test]
+    fn a_delayed_unmount_cannot_remove_a_redeclared_subtree_even_after_switching_back() {
+        use crate::raft::mount_parent::{Intent, Status};
+        use crate::raft::mount_references::{Decision, Operation as Reference};
+
+        let (manager, _directory) = make_zm(1);
+        let root = manager.create_zone("root").unwrap();
+        let books = manager.create_zone("books").unwrap();
+        for group in [&root, &books] {
+            assert!(group.wait_for_leader(std::time::Duration::from_secs(5)));
+        }
+        let rt = manager.runtime_handle();
+        let issued = rt
+            .block_on(
+                books
+                    .consensus_node()
+                    .commit_mount_reference(Reference::Found { target: [19; 16] }),
+            )
+            .unwrap();
+        assert_eq!(issued.decision, Decision::Accepted);
+        let declare = |subtree: &str| {
+            let decl = MountDecl {
+                zone: "books".into(),
+                subtree: subtree.into(),
+            };
+            let mounts = BTreeMap::from([("/shelf".into(), decl)]);
+            manager
+                .bootstrap_static(&["books".into()], &mounts)
+                .unwrap();
+            assert!(
+                manager.apply_topology("root").unwrap(),
+                "publish /shelf at {subtree}"
+            );
+            let bytes = root.get_metadata("/shelf").unwrap().unwrap();
+            assert!(mount_points_to(
+                &decode_file_metadata(&bytes).unwrap(),
+                "root",
+                "books",
+                subtree
+            ));
+        };
+        declare("/a");
+        let parent = rt.block_on(root.ensure_mount_parent()).unwrap().id;
+        rt.block_on(root.qualify_mount_parent(parent, None))
+            .unwrap();
+        let selected = rt
+            .block_on(
+                root.consensus_node()
+                    .confirmed_read(|sm| sm.mount_generation_at(parent, "/shelf")),
+            )
+            .unwrap()
+            .unwrap();
+        let references = manager
+            .get_links_count_linearizable("books")
+            .unwrap()
+            .unwrap();
+        for subtree in ["/b", "/a"] {
+            declare(subtree);
+            assert_eq!(
+                manager.get_links_count_linearizable("books").unwrap(),
+                Some(references)
+            );
+        }
+        let delayed = rt
+            .block_on(root.accept_parent_mount(
+                parent,
+                "old-view".into(),
+                Intent::UnmountAt {
+                    path: "/shelf".into(),
+                    generation: Some(selected),
+                },
+            ))
+            .unwrap();
+        assert_eq!(delayed.status, Status::Occupied);
+        let bytes = root.get_metadata("/shelf").unwrap().unwrap();
+        assert!(mount_points_to(
+            &decode_file_metadata(&bytes).unwrap(),
+            "root",
+            "books",
+            "/a"
+        ));
+        assert_eq!(
+            manager.get_links_count_linearizable("books").unwrap(),
+            Some(references)
+        );
+        manager.shutdown();
+    }
+
+    #[test]
+    fn a_regular_file_cannot_become_a_declared_subtree() {
+        use crate::raft::mount_references::Operation;
+        let (manager, _directory) = make_zm(1);
+        let root = manager.create_zone("root").unwrap();
+        let books = manager.create_zone("books").unwrap();
+        for group in [&root, &books] {
+            assert!(group.wait_for_leader(std::time::Duration::from_secs(5)));
+        }
+        let rt = manager.runtime_handle();
+        rt.block_on(
+            books
+                .consensus_node()
+                .commit_mount_reference(Operation::Found { target: [19; 16] }),
+        )
+        .unwrap();
+        let declare = |subtree| {
+            let mounts =
+                BTreeMap::from([("/shelf".into(), MountDecl::subtree_of("books", subtree))]);
+            manager
+                .bootstrap_static(&["books".into()], &mounts)
+                .unwrap();
+            manager.apply_topology("root").unwrap()
+        };
+        assert!(declare("/first"));
+        let original = root.get_metadata("/shelf").unwrap().unwrap();
+        let links = manager.get_links_count_linearizable("books").unwrap();
+        let file = encode_file_metadata("/ledger", DT_REG, "books", "");
+        books
+            .set_metadata("/ledger", file.clone(), crate::Consistency::Sc)
+            .unwrap();
+        assert!(
+            !declare("/ledger"),
+            "a regular file cannot serve directory operations"
+        );
+        assert_eq!(books.get_metadata("/ledger").unwrap(), Some(file));
+        assert_eq!(root.get_metadata("/shelf").unwrap(), Some(original));
+        assert_eq!(
+            manager.get_links_count_linearizable("books").unwrap(),
+            links
+        );
+        manager.shutdown();
     }
 
     #[test]

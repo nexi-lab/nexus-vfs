@@ -18,7 +18,11 @@ const ALL_READERS: u16 = LEGACY_READERS
     | MemberReader::PrivateMounts as u16
     | MemberReader::OriginalMountTarget as u16
     | MemberReader::OriginalMountAdoption as u16
-    | MemberReader::OriginalMountReconciliation as u16;
+    | MemberReader::OriginalMountReconciliation as u16
+    | MemberReader::FoundingMountGrants as u16
+    | MemberReader::MountUnlink as u16
+    | MemberReader::MountReplacement as u16
+    | MemberReader::MetadataPresence as u16;
 const BOTH: u16 = REPLICA_CONTROL | FILE_BODIES;
 const MEMBER_FORMAT: &[u8; 8] = b"NXRMEM01";
 const WIDE_MEMBER_FORMAT: &[u8; 8] = b"NXRMEM02";
@@ -107,6 +111,12 @@ impl LogBoundary {
     pub(super) fn with_reader(mut self, reader: MemberReader) -> Vec<u8> {
         self.requirements |= reader as u16;
         self.encode()
+    }
+
+    /// Whether the previous release reads this record: it knows the plain
+    /// index and the replica-control reader, and refuses every other floor.
+    pub(super) fn released(self) -> bool {
+        self.legacy_membership.is_none() && self.requirements & !REPLICA_CONTROL == 0
     }
 
     fn encode(self) -> Vec<u8> {
@@ -248,6 +258,7 @@ impl RaftStorage {
             let current = table.get(KEY_FIRST_INDEX).map_err(to_storage_error)?;
             let mut boundary = LogBoundary::decode(current.as_ref().map(|value| value.value()))?;
             drop(current);
+            let released = boundary.released();
             boundary.index = index.unwrap_or(boundary.index);
             if local_only {
                 boundary
@@ -257,6 +268,10 @@ impl RaftStorage {
                 *legacy |= upgrade & !REPLICA_CONTROL;
             }
             boundary.requirements |= upgrade;
+            // Every raise of the floor is written here.
+            if released && !boundary.released() && !self.upgrade.is_allowed() {
+                return Err(RaftError::StorageUpgradeNotAllowed);
+            }
             table
                 .insert(KEY_FIRST_INDEX, boundary.encode().as_slice())
                 .map_err(to_storage_error)?;

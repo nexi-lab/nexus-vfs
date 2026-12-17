@@ -31,6 +31,7 @@ async fn withdrawal_before_first_poll(witness: bool) {
             7,
             Some(initial),
         ));
+        registry.allow_storage_upgrade();
         let credentials = registry.shared_tls();
         let serving = RaftWitnessServer::new(registry, config).serve_with_shutdown(shutdown);
         credentials.replace(TlsPolicy::Rejected("withdrawn before listener poll"));
@@ -41,6 +42,7 @@ async fn withdrawal_before_first_poll(witness: bool) {
             7,
             Some(initial),
         ));
+        registry.allow_storage_upgrade();
         let credentials = registry.shared_tls();
         let serving = RaftGrpcServer::new(registry, config).serve_with_shutdown(shutdown);
         credentials.replace(TlsPolicy::Rejected("withdrawn before listener poll"));

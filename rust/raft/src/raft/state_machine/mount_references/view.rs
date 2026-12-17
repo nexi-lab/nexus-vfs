@@ -53,14 +53,17 @@ pub(in crate::raft::state_machine) fn link_count_in(
             .checked_add(1)
             .ok_or_else(|| failed("mount reference count overflow"))?;
     }
+    count
+        .checked_add(original_link_count_in(txn)?)
+        .ok_or_else(|| failed("invalid mount reference count"))
+}
+
+pub(in crate::raft::state_machine) fn original_link_count_in(txn: &ReadTransaction) -> Result<i64> {
     let metadata = txn
         .open_table(TableDefinition::<&[u8], &[u8]>::new(TREE_METADATA))
         .map_err(failed)?;
     let raw = metadata
         .get(crate::zone_manager::I_LINKS_COUNT_KEY.as_bytes())
         .map_err(failed)?;
-    let legacy = crate::zone_manager::decode_links_count(raw.as_ref().map(|v| v.value()))?;
-    count
-        .checked_add(legacy)
-        .ok_or_else(|| failed("invalid mount reference count"))
+    crate::zone_manager::decode_links_count(raw.as_ref().map(|v| v.value()))
 }

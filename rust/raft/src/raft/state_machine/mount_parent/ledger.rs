@@ -1,4 +1,6 @@
 mod original;
+mod replacement;
+use replacement::Replacement;
 
 use super::super::{
     control_key,
@@ -27,6 +29,52 @@ enum Release {
     Idle,
     Pending,
     Accepted,
+    UnlinkPending,
+    Unlinked,
+    Replaced,
+}
+
+impl Release {
+    fn pending(self) -> Option<Disposition> {
+        match self {
+            Self::Pending => Some(Disposition::RestoreDirectory),
+            Self::UnlinkPending => Some(Disposition::Unlink),
+            _ => None,
+        }
+    }
+
+    fn settled(self) -> Option<Disposition> {
+        match self {
+            Self::Accepted => Some(Disposition::RestoreDirectory),
+            Self::Unlinked => Some(Disposition::Unlink),
+            _ => None,
+        }
+    }
+}
+
+enum Source<'a> {
+    Journal(&'a str),
+    Declaration,
+    Founder,
+    Withdrawal(Disposition),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Origin {
+    #[default]
+    Ordinary,
+    Founder,
+    Original([u8; 32]),
+}
+
+impl Origin {
+    fn original_image(self) -> Option<[u8; 32]> {
+        if let Self::Original(hash) = self {
+            Some(hash)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -36,7 +84,7 @@ struct Generation {
     grant: Option<Decision>,
     release: Release,
     #[serde(skip)]
-    original_image: Option<[u8; 32]>,
+    origin: Origin,
 }
 
 impl Selection {
@@ -70,7 +118,7 @@ impl Generation {
     fn matches_original(&self, path: &str, selection: &Selection, image: [u8; 32]) -> bool {
         self.path == path
             && &self.selection == selection
-            && self.original_image == Some(image)
+            && self.origin.original_image() == Some(image)
             && self.release == Release::Idle
     }
 
@@ -79,9 +127,9 @@ impl Generation {
             parent,
             generation,
             target: self.selection,
-            pending: self.release == Release::Pending,
+            pending: self.release.pending(),
             enabled: readers.withdrawals,
-            original_image: self.original_image,
+            original_image: self.origin.original_image(),
         }
     }
 
@@ -105,13 +153,14 @@ impl Generation {
                 Some(refusal) => Status::TargetRefused(refusal),
                 None => Status::Pending,
             },
-            Action::Unmount if self.release == Release::Accepted => Status::Unmounted,
+            Action::Unmount if self.release.settled().is_some() => Status::Unmounted,
             Action::Unmount => Status::Pending,
         };
         Outcome {
             status,
             generation: Some(generation),
             row: None,
+            removed: None,
         }
     }
 }
@@ -154,7 +203,11 @@ fn decode_generation(bytes: &[u8]) -> Result<Generation> {
             .split_first_chunk::<32>()
             .ok_or_else(|| failed("missing original mount row digest"))?;
         let mut fact: Generation = bincode::deserialize(fields)?;
-        fact.original_image = Some(*hash);
+        fact.origin = Origin::Original(*hash);
+        Ok(fact)
+    } else if let Some(fields) = bytes.strip_prefix(FOUNDER_GENERATION) {
+        let mut fact: Generation = bincode::deserialize(fields)?;
+        fact.origin = Origin::Founder;
         Ok(fact)
     } else {
         Ok(bincode::deserialize(bytes)?)
@@ -162,15 +215,20 @@ fn decode_generation(bytes: &[u8]) -> Result<Generation> {
 }
 
 // A generated record starts with the little-endian length of a validated path.
+const FOUNDER_GENERATION: &[u8; 8] = b"NXMFND01";
 const ORIGINAL_GENERATION: &[u8; 8] = b"NXMROW01";
 
 fn put_generation(rows: &mut Rows<'_>, id: u64, fact: &Generation) -> Result<()> {
     let key = generation_key(id);
-    let Some(hash) = fact.original_image else {
-        return put(rows, &key, fact);
+    let mut bytes = match fact.origin {
+        Origin::Ordinary => return put(rows, &key, fact),
+        Origin::Founder => FOUNDER_GENERATION.to_vec(),
+        Origin::Original(hash) => {
+            let mut bytes = ORIGINAL_GENERATION.to_vec();
+            bytes.extend_from_slice(&hash);
+            bytes
+        }
     };
-    let mut bytes = ORIGINAL_GENERATION.to_vec();
-    bytes.extend_from_slice(&hash);
     bincode::serialize_into(&mut bytes, fact)?;
     rows.insert(key.as_slice(), bytes.as_slice())
         .map_err(failed)?;
@@ -188,7 +246,7 @@ fn reserve_generation(
         parent,
         index,
         &fact.selection,
-        if fact.original_image.is_some() {
+        if fact.origin.original_image().is_some() {
             Effect::Adopt
         } else {
             Effect::Grant {
@@ -278,6 +336,7 @@ impl ReleaseQueue {
                 found.insert(selected.target, selected.zone);
             }
         }
+        Replacement::add_targets(&self.0, &mut found)?;
         Ok(found)
     }
 }
@@ -288,9 +347,8 @@ impl FullStateMachine {
         let rows = txn
             .open_table(TableDefinition::new(self.control_state.name()))
             .map_err(failed)?;
-        Ok(Self::mount_readers_in(&rows)?
-            .withdrawals
-            .then_some(ReleaseQueue(rows)))
+        let readers = Self::mount_readers_in(&rows)?;
+        Ok((readers.withdrawals || readers.replacements).then_some(ReleaseQueue(rows)))
     }
 
     pub(crate) fn mount_generation_at(&self, parent: Id, path: &str) -> Result<Option<u64>> {
@@ -333,7 +391,7 @@ impl FullStateMachine {
         let fact = generation(&rows, id)?;
         if fact.path != path
             || fact.grant != Some(Decision::Accepted)
-            || fact.release == Release::Accepted
+            || fact.release.settled().is_some()
             || expected_target.is_some_and(|name| name != fact.selection.zone)
         {
             return Err(changed());
@@ -345,13 +403,18 @@ impl FullStateMachine {
         )))
     }
 
-    pub(crate) fn mount_release_settled(&self, parent: Id, id: u64) -> Result<bool> {
+    pub(crate) fn mount_release_settled(
+        &self,
+        parent: Id,
+        id: u64,
+        disposition: Disposition,
+    ) -> Result<bool> {
         let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
         let rows = txn
             .open_table(TableDefinition::new(self.control_state.name()))
             .map_err(failed)?;
         require_parent(&rows, parent)?;
-        Ok(generation(&rows, id)?.release == Release::Accepted)
+        Ok(generation(&rows, id)?.release.settled() == Some(disposition))
     }
 
     pub(crate) fn declared_slot(
@@ -375,7 +438,28 @@ impl FullStateMachine {
         let Some(id) = read(&rows, &slot_key(path))? else {
             return Ok(DeclaredSlot::Owned(owner.id, None));
         };
+        if let Some(switch) = Replacement::at(&rows, path)? {
+            return Ok(if switch.successor(&rows)?.selection == *selection {
+                DeclaredSlot::Replacing {
+                    parent: owner.id,
+                    successor: switch.successor,
+                }
+            } else {
+                DeclaredSlot::Owned(owner.id, Some(Status::Occupied))
+            });
+        }
         let fact = generation(&rows, id)?;
+        if fact.origin == Origin::Founder
+            && fact.path == path
+            && fact.release == Release::Idle
+            && fact.grant == Some(Decision::Accepted)
+            && selection.different_subtree_of(&fact.selection)
+        {
+            return Ok(DeclaredSlot::DifferentSubtree {
+                parent: owner.id,
+                generation: id,
+            });
+        }
         let status =
             if fact.path == path && fact.selection == *selection && fact.release == Release::Idle {
                 fact.outcome(id, Action::Mount).status
@@ -393,7 +477,7 @@ impl FullStateMachine {
                 zone,
                 path,
                 row.as_ref().map(|value| value.value()),
-                fact.original_image,
+                fact.origin.original_image(),
             )?;
             return Ok(DeclaredSlot::Published(fact.selected(
                 owner.id,
@@ -515,7 +599,14 @@ impl FullStateMachine {
                 {
                     return Ok(Outcome::new(Status::Invalid));
                 }
-                self.accept_mount(txn, &mut rows, &owner, index, Some(operation_id), intent)
+                self.accept_mount(
+                    txn,
+                    &mut rows,
+                    &owner,
+                    index,
+                    Source::Journal(operation_id),
+                    intent,
+                )
             }
             Operation::Declare {
                 parent,
@@ -532,7 +623,13 @@ impl FullStateMachine {
                     path: path.clone(),
                     selection: selection.clone(),
                 };
-                self.accept_mount(txn, &mut rows, &owner, index, None, &intent)
+                self.accept_mount(txn, &mut rows, &owner, index, Source::Declaration, &intent)
+            }
+            Operation::ReconcileDeclaration(request) => {
+                let Some(owner) = existing.filter(|owner| owner.id == request.parent) else {
+                    return Ok(Outcome::new(Status::WrongParent));
+                };
+                self.reconcile_declaration(txn, rows, index, &owner, request)
             }
             Operation::EnableDeclarations { parent } => {
                 let Some(owner) = existing.filter(|owner| owner.id == *parent) else {
@@ -576,18 +673,40 @@ impl FullStateMachine {
                 parent,
                 path,
                 generation,
+            }
+            | Operation::Unlink {
+                parent,
+                path,
+                generation,
             } => {
-                let Some(owner) = existing.filter(|owner| owner.id == *parent) else {
+                let Some(owner) = existing.filter(|p| p.id == *parent) else {
                     return Ok(Outcome::new(Status::WrongParent));
                 };
                 if !Self::mount_readers_in(&rows)?.withdrawals {
                     return Ok(Outcome::new(Status::Invalid));
                 }
+                let disposition = if matches!(op, Operation::Unlink { .. }) {
+                    Disposition::Unlink
+                } else {
+                    Disposition::RestoreDirectory
+                };
                 let intent = Intent::UnmountAt {
                     path: path.clone(),
                     generation: Some(*generation),
                 };
-                self.accept_mount(txn, &mut rows, &owner, index, None, &intent)
+                let result = self.accept_mount(
+                    txn,
+                    &mut rows,
+                    &owner,
+                    index,
+                    Source::Withdrawal(disposition),
+                    &intent,
+                )?;
+                if result.removed.is_some() {
+                    drop(rows);
+                    self.require_mount_unlink(txn)?;
+                }
+                Ok(result)
             }
             Operation::EnableWithdrawals { parent } => {
                 if existing.is_none_or(|owner| owner.id != *parent) {
@@ -628,9 +747,13 @@ impl FullStateMachine {
         rows: &mut Rows<'_>,
         parent: &Parent,
         index: u64,
-        id: Option<&str>,
+        source: Source<'_>,
         intent: &Intent,
     ) -> Result<Outcome> {
+        let id = match source {
+            Source::Journal(id) => Some(id),
+            _ => None,
+        };
         let path = intent.path();
         if id.is_some_and(|id| contracts::validate_operation_id(id).is_err())
             || path == "/"
@@ -674,7 +797,9 @@ impl FullStateMachine {
         }
         let slot = slot_key(path);
         let occupied = read::<u64>(rows, &slot)?;
+        let mut removed = None;
         let bound = match (intent, occupied) {
+            _ if Replacement::at(rows, path)?.is_some() => Err(Status::Occupied),
             (Intent::UnmountAt { generation, .. }, actual) if *generation != actual => {
                 Err(Status::Occupied)
             }
@@ -691,11 +816,15 @@ impl FullStateMachine {
                     && !super::guard::overlaps_slot(rows, path)? =>
             {
                 let fact = Generation {
+                    origin: if matches!(source, Source::Founder) {
+                        Origin::Founder
+                    } else {
+                        Origin::Ordinary
+                    },
                     path: path.to_owned(),
                     selection: selection.clone(),
                     grant: None,
                     release: Release::Idle,
-                    original_image: None,
                 };
                 reserve_generation(rows, parent.id, index, &fact)?;
                 Ok((index, Action::Mount, fact, None))
@@ -710,7 +839,16 @@ impl FullStateMachine {
             }
             (Intent::Unmount { .. } | Intent::UnmountAt { .. }, Some(id)) => {
                 let mut fact = generation(rows, id)?;
-                if fact.grant != Some(Decision::Accepted) {
+                let disposition = match source {
+                    Source::Withdrawal(kind) => kind,
+                    _ => Disposition::RestoreDirectory,
+                };
+                if fact.grant != Some(Decision::Accepted)
+                    || fact
+                        .release
+                        .pending()
+                        .is_some_and(|kind| kind != disposition)
+                {
                     Err(Status::Occupied)
                 } else {
                     let mut row = None;
@@ -721,22 +859,36 @@ impl FullStateMachine {
                                 &parent.zone,
                                 path,
                                 self.metadata_in_txn(txn, path)?.as_deref(),
-                                fact.original_image,
+                                fact.origin.original_image(),
                             )
                             .is_err()
                         {
                             return Ok(Outcome::new(Status::Occupied));
                         }
-                        let bytes = crate::zone_manager::encode_file_metadata(
-                            path,
-                            crate::zone_manager::DT_DIR,
-                            &parent.zone,
-                            "",
-                        );
-                        self.replace_parent_row(txn, path, &bytes)?;
-                        row = Some((path.to_owned(), bytes));
+                        fact.release = match disposition {
+                            Disposition::RestoreDirectory => {
+                                let bytes = crate::zone_manager::encode_file_metadata(
+                                    path,
+                                    crate::zone_manager::DT_DIR,
+                                    &parent.zone,
+                                    "",
+                                );
+                                self.replace_parent_row(txn, path, &bytes)?;
+                                row = Some((path.to_owned(), bytes));
+                                Release::Pending
+                            }
+                            Disposition::Unlink => {
+                                txn.open_table(TableDefinition::<&[u8], &[u8]>::new(
+                                    self.metadata.name(),
+                                ))
+                                .map_err(failed)?
+                                .remove(path.as_bytes())
+                                .map_err(failed)?;
+                                removed = Some(path.to_owned());
+                                Release::UnlinkPending
+                            }
+                        };
                         enqueue(rows, parent.id, id, &fact.selection, Effect::Release)?;
-                        fact.release = Release::Pending;
                         put_generation(rows, id, &fact)?;
                     }
                     Ok((id, Action::Unmount, fact, row))
@@ -759,6 +911,7 @@ impl FullStateMachine {
                 }
                 let mut out = fact.outcome(id, action);
                 out.row = row;
+                out.removed = removed;
                 Ok(out)
             }
             Err(status) => {
@@ -793,7 +946,12 @@ impl FullStateMachine {
         }
         let mut fact = generation(rows, change.generation)?;
         let slot = slot_key(&fact.path);
-        if read::<u64>(rows, &slot)? != Some(change.generation) || fact.selection.target != target {
+        let visible = read::<u64>(rows, &slot)?;
+        let replacement = Replacement::at(rows, &fact.path)?;
+        let expected = replacement.map_or(visible == Some(change.generation), |r| {
+            r.expects(visible, change)
+        });
+        if !expected || fact.selection.target != target {
             return Err(failed(
                 "mount queue head and namespace reservation disagree",
             ));
@@ -804,15 +962,17 @@ impl FullStateMachine {
                 if links == Some(0) {
                     return Ok(Outcome::new(Status::Invalid));
                 }
-                if fact.original_image.is_some() {
+                if fact.origin.original_image().is_some() {
                     fact.selection.require_image(
                         &owner.zone,
                         &fact.path,
                         self.metadata_in_txn(txn, &fact.path)?.as_deref(),
-                        fact.original_image,
+                        fact.origin.original_image(),
                     )?;
                 } else {
-                    if !self.mount_slot_available(txn, &fact.path)? {
+                    if let Some(replacement) = replacement {
+                        replacement.publish(self, txn, rows, owner, &fact.path)?;
+                    } else if !self.mount_slot_available(txn, &fact.path)? {
                         return Ok(Outcome::new(Status::Occupied));
                     }
                     let bytes = fact.selection.mount_image(&owner.zone, &fact.path);
@@ -827,12 +987,27 @@ impl FullStateMachine {
                 d @ (Decision::Closed | Decision::PublicationMismatch | Decision::OriginMismatch),
             ) => {
                 fact.grant = Some(d);
-                rows.remove(slot.as_slice()).map_err(failed)?;
+                if replacement.is_some() {
+                    Replacement::finish(rows, &fact.path)?;
+                } else {
+                    rows.remove(slot.as_slice()).map_err(failed)?;
+                }
                 Action::Mount
             }
             (Effect::Release, Decision::Accepted) => {
-                fact.release = Release::Accepted;
-                rows.remove(slot.as_slice()).map_err(failed)?;
+                if replacement.is_some() {
+                    if fact.release != Release::Replaced {
+                        return Err(failed("predecessor release does not match its replacement"));
+                    }
+                    Replacement::finish(rows, &fact.path)?;
+                } else {
+                    fact.release = match fact.release {
+                        Release::Pending => Release::Accepted,
+                        Release::UnlinkPending => Release::Unlinked,
+                        _ => return Ok(Outcome::new(Status::UnmatchedReceipt)),
+                    };
+                    rows.remove(slot.as_slice()).map_err(failed)?;
+                }
                 Action::Unmount
             }
             _ => return Ok(Outcome::new(Status::UnmatchedReceipt)),
@@ -845,6 +1020,9 @@ impl FullStateMachine {
             .map_err(failed)?;
         let mut out = fact.outcome(change.generation, action);
         out.row = row;
+        if change.effect == Effect::Release {
+            out.status = Status::Unmounted;
+        }
         Ok(out)
     }
 

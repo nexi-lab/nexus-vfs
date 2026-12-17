@@ -5,6 +5,7 @@ use crate::raft::{
     NewZone,
 };
 use crate::zone_op_journal::{NamespaceMount, OperationClaim, STATUS_PENDING};
+use kernel::kernel::vfs_proto::zone_mount_request::Target::TargetZoneId;
 use kernel::kernel::vfs_proto::ZoneMutationHeader;
 
 fn open_mount_backend(dir: &std::path::Path, parent: &str, target: &str) -> ZoneRuntimeBackend {
@@ -39,6 +40,7 @@ fn losing_each_target_reply_recovers_the_original_mount_and_release_after_restar
                 .block_on(mounts::select_mount_parent(
                     &source,
                     (!granting).then_some(PATH),
+                    None,
                 ))
                 .unwrap()
             else {
@@ -124,15 +126,15 @@ fn losing_each_target_reply_recovers_the_original_mount_and_release_after_restar
         });
         let receipt = if granting {
             backend.zone_mount(&ZoneMountRequest {
-                parent_zone_id: PARENT.into(),
+                parent: Some(PARENT.into()),
                 mount_path: PATH.into(),
-                target_zone_id: TARGET.into(),
+                target: Some(TargetZoneId(TARGET.into())),
                 mutation: header,
                 ..Default::default()
             })
         } else {
             backend.zone_unmount(&ZoneUnmountRequest {
-                parent_zone_id: PARENT.into(),
+                parent: Some(PARENT.into()),
                 mount_path: PATH.into(),
                 mutation: header,
                 ..Default::default()
@@ -179,9 +181,9 @@ fn two_physical_aliases_keep_independent_grants_across_a_cold_reopen() {
     for (id, path, count) in [("standalone", "/team", 1), ("subtree", "/public/team", 2)] {
         let receipt = backend
             .zone_mount(&ZoneMountRequest {
-                parent_zone_id: PARENT.into(),
+                parent: Some(PARENT.into()),
                 mount_path: path.into(),
-                target_zone_id: TARGET.into(),
+                target: Some(TargetZoneId(TARGET.into())),
                 mutation: header(id),
                 ..Default::default()
             })
@@ -216,7 +218,7 @@ fn two_physical_aliases_keep_independent_grants_across_a_cold_reopen() {
     let original = parent.get_metadata("/team").unwrap().unwrap();
     let release = backend
         .zone_unmount(&ZoneUnmountRequest {
-            parent_zone_id: PARENT.into(),
+            parent: Some(PARENT.into()),
             mount_path: "/public/team".into(),
             mutation: header("release-subtree"),
             ..Default::default()
@@ -252,7 +254,7 @@ fn missing_mount_refusal_survives_restart_and_later_use_of_the_slot() {
     };
     let remove = ZoneUnmountRequest {
         mutation: header("remove-missing"),
-        parent_zone_id: "library".into(),
+        parent: Some("library".into()),
         mount_path: "/books".into(),
         ..Default::default()
     };
@@ -275,8 +277,8 @@ fn missing_mount_refusal_survives_restart_and_later_use_of_the_slot() {
     let grant = backend
         .zone_mount(&ZoneMountRequest {
             mutation: header("publish-after-refusal"),
-            parent_zone_id: "library".into(),
-            target_zone_id: "teams".into(),
+            parent: Some("library".into()),
+            target: Some(TargetZoneId("teams".into())),
             mount_path: "/books".into(),
             ..Default::default()
         })
@@ -323,7 +325,7 @@ fn unmounting_a_missing_flat_slot_preserves_the_original_namespace_and_refusal()
         backend
     };
     let request = |id: &str, path: &str| ZoneUnmountRequest {
-        parent_zone_id: "archive".into(),
+        parent: Some("archive".into()),
         mount_path: path.into(),
         mutation: Some(ZoneMutationHeader {
             operation_id: id.into(),

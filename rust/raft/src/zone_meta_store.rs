@@ -91,7 +91,8 @@ fn require_metadata_success(
         CommandResult::Error(error) => Err(MetaStoreError::IOError(format!(
             "{operation} rejected: {error}"
         ))),
-        _ => Err(MetaStoreError::IOError(format!(
+        // The entry committed, and this answer does not say what it did.
+        _ => Err(MetaStoreError::OutcomeUnknown(format!(
             "{operation}: unexpected apply result"
         ))),
     }
@@ -201,6 +202,7 @@ fn register_cache_invalidator(
                 None => return,
             },
             Command::SetMetadata { key, .. }
+            | Command::CreateMetadata { key, .. }
             | Command::CasSetMetadata { key, .. }
             | Command::DeleteMetadata { key }
             | Command::WriteVersionedMetadata { key, .. }

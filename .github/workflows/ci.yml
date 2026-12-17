@@ -31,6 +31,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - uses: ./.github/actions/setup-protoc
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -77,7 +80,10 @@ jobs:
         env:
           NEXUS_E2E_BASELINE_CLUSTER_BINARY: ${{ steps.released_cluster.outputs.binary }}
         run: |
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_idempotency rollback:: -- --ignored --test-threads=1
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_idempotency -- --include-ignored rollback:: membership:: --test-threads=1
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test force_refound_zone_resumes retirement_receipts_survive_upgrade_and_rollback -- --ignored --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test deleted_zone_no_resurrection -- --ignored --test-threads=1
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract upgrade_preserves_a_released_nested_mount_on_an_offline_parent -- --ignored --exact
       - name: Forwarded lease timing and exclusive ownership
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_forwarded_lease_time
       - name: "Database bootstrap: Committed record notifications on the native filesystem"
@@ -110,7 +116,7 @@ jobs:
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: |
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views driver_registration:: -- --test-threads=1
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views driver_binding_belongs_to_one_kernel_and_one_live_zone -- --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views driver_binding_belongs_to_one_kernel_and_one_live_zone
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views replicated_directory_zones_keep_separate_views_after_source_loss_and_restart -- --exact
       - name: "CAS publication: Batch write results and commit notifications on the native filesystem"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test batch_write_outcomes
@@ -141,7 +147,7 @@ jobs:
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract offline_share_preserves_a_nested_target_across_restart_and_retry -- --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract ordinary_reads_check_a_restored_parents_current_grant -- --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract restored_target::a_restored_parent_serves_only_its_original_target_history -- --exact
-      - name: "File format admission with a running rc.21 voter or learner"
+      - name: File format admission with a running released voter or learner
         if: runner.os == 'Linux'
         env:
           NEXUS_FILE_PRIOR_BINARY: ${{ steps.released_cluster.outputs.binary }}
@@ -181,6 +187,9 @@ jobs:
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::a_remote_directory_requires_a_response_from_its_filesystem -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::a_configured_disk_has_a_committed_installation_before_and_after_restart -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test native_reference_metadata authorized_reader:: -- --ignored --test-threads=1
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test file_byte_origin -- first_mount::disjoint_mount::grants:: first_mount::disjoint_mount::consecutive:: backup::mounts::recorded_writer:: --test-threads=1
+          npm ci --prefix clients/node --no-audit
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test native_reference_metadata device_client::node_client_reads_namesakes_through_either_endpoint -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test founder_resume_founds_declared_topology volumes:: -- --ignored
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone alias::same_zone_redirect_writes_the_native_disk_at_its_declared_target -- --ignored --exact
       - name: Recover released file versions from overlapping disks and nested mounts
@@ -190,6 +199,9 @@ jobs:
           NEXUS_TEST_NEXUS_SOURCE: ${{ runner.temp }}/nexus-local-connector
         run: |
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin backup:: -- --ignored --test-threads=1
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin first_mount::old_daemon_cannot_downgrade_a_qualified_mount_to_a_name -- --ignored --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin first_mount::first_grant_waits_for_the_released_target_learner_before_publication -- --ignored --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin first_mount::a_member_in_the_released_format_cannot_delete_a_zone_another_member_took_out_of_it -- --ignored --exact
       - name: Peer-shared native directories expose both exporters
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         env:

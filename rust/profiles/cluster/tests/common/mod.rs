@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kernel::kernel::vfs_proto::{
-    nexus_vfs_service_client::NexusVfsServiceClient,
+    nexus_vfs_service_client::NexusVfsServiceClient, zone_mount_request::Target as MountTarget,
     zone_runtime_service_client::ZoneRuntimeServiceClient, CallRequest, DeleteRequest,
     GetRuntimeCapabilitiesRequest, GetZoneOperationRequest, IpcPathRequest, MkdirRequest,
     PingRequest, ReadRequest, ReaddirRequest, SetattrRequest, SetattrResponse, StatRequest,
@@ -35,6 +35,42 @@ pub const DT_STREAM: i32 = 4;
 /// gRPC-stack crates pinned to warn. Pass via the daemon env (overrides the
 /// spawn default). A caller can still override with `NEXUS_E2E_INHERIT_LOGS`.
 pub const LOG_FILTER: &str = "info,h2=warn,hyper=warn,tower=warn,tonic=warn";
+
+/// The daemon's `--allow-storage-upgrade`.
+pub const STORAGE_UPGRADE: &str = "NEXUS_ALLOW_STORAGE_UPGRADE";
+
+/// Suites that exercise storage formats the previous release cannot read from
+/// start to end. The processes they start may take their stores out of the
+/// released format, with the exceptions [`process_upgrades_storage`] names.
+/// Every other suite runs as an operator who has not allowed the upgrade runs
+/// a node, and names the exceptions where it starts them.
+const UPGRADING_SUITES: [&str; 3] = [
+    "file_byte_origin",
+    "file_member_upgrade",
+    "native_reference_metadata",
+];
+
+/// Whether this test binary is one of the [`UPGRADING_SUITES`].
+pub fn suite_upgrades_storage() -> bool {
+    UPGRADING_SUITES.contains(&env!("CARGO_CRATE_NAME"))
+}
+
+/// Whether a process started with `env` gets its suite's permission. A node
+/// without TLS keeps the released format, because a zone that has left it
+/// admits no member there. A test can also keep one daemon in the released
+/// format by setting the variable to `false` in `env`.
+fn process_upgrades_storage(env: &[(&str, &str)]) -> bool {
+    suite_upgrades_storage() && !env.contains(&("NEXUS_NO_TLS", "true"))
+}
+
+/// This build's command line, with the suite's storage permission.
+pub fn nexusd() -> Command {
+    let mut command = Command::new(bin());
+    if suite_upgrades_storage() {
+        command.env(STORAGE_UPGRADE, "true");
+    }
+    command
+}
 
 /// Path to the built binary — Cargo sets this for the crate's integration tests.
 pub fn bin() -> &'static str {
@@ -229,6 +265,12 @@ impl Daemon {
             cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
         } else {
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        // A permission exported in the shell must not reach a daemon that a
+        // test starts without one.
+        cmd.env_remove(STORAGE_UPGRADE);
+        if process_upgrades_storage(env) {
+            cmd.env(STORAGE_UPGRADE, "true");
         }
         for (k, v) in env {
             cmd.env(k, v);
@@ -540,6 +582,10 @@ pub fn cli_with_binary(
 ) -> (bool, String, String) {
     let mut cmd = Command::new(binary);
     cmd.args(args);
+    cmd.env_remove(STORAGE_UPGRADE);
+    if process_upgrades_storage(env) {
+        cmd.env(STORAGE_UPGRADE, "true");
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -1169,6 +1215,23 @@ pub async fn await_replicated(v: &mut Vfs, path: &str, token: &str, budget: Dura
     panic!("{path} never replicated within budget");
 }
 
+/// Repeat `request` while its zone answers `Unavailable`, as a zone does
+/// until it has opened and elected a leader.
+pub async fn after_election<T>(
+    budget: Duration,
+    mut request: impl AsyncFnMut() -> Result<T, tonic::Status>,
+) -> Result<T, tonic::Status> {
+    let deadline = Instant::now() + budget;
+    loop {
+        match request().await {
+            Err(error) if error.code() == tonic::Code::Unavailable && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Thin typed wrapper over the `ZoneRuntimeService` gRPC client — the
 /// typed zone-lifecycle surface (create/join/status/mount/... with
 /// receipts + idempotency). Same dial semantics as [`Vfs`]: one channel,
@@ -1273,6 +1336,24 @@ impl ZoneRuntime {
         operation_id: &str,
         token: &str,
     ) -> Result<kernel::kernel::vfs_proto::ZoneReceipt, tonic::Status> {
+        self.zone_mount_target(
+            parent_zone_id,
+            mount_path,
+            MountTarget::TargetZoneId(target_zone_id.to_owned()),
+            operation_id,
+            token,
+        )
+        .await
+    }
+
+    pub async fn zone_mount_target(
+        &mut self,
+        parent: impl Into<kernel::kernel::vfs_proto::zone_mount_request::Parent>,
+        mount_path: &str,
+        target: MountTarget,
+        operation_id: &str,
+        token: &str,
+    ) -> Result<kernel::kernel::vfs_proto::ZoneReceipt, tonic::Status> {
         Ok(self
             .c
             .zone_mount(ZoneMountRequest {
@@ -1281,9 +1362,9 @@ impl ZoneRuntime {
                     operation_id: operation_id.to_string(),
                     request_hash: 0,
                 }),
-                parent_zone_id: parent_zone_id.to_string(),
+                parent: Some(parent.into()),
                 mount_path: mount_path.to_string(),
-                target_zone_id: target_zone_id.to_string(),
+                target: Some(target),
             })
             .await?
             .into_inner())
@@ -1333,7 +1414,7 @@ impl ZoneRuntime {
 
     pub async fn zone_unmount(
         &mut self,
-        parent_zone_id: &str,
+        parent: impl Into<kernel::kernel::vfs_proto::zone_unmount_request::Parent>,
         mount_path: &str,
         operation_id: &str,
         token: &str,
@@ -1346,7 +1427,7 @@ impl ZoneRuntime {
                     operation_id: operation_id.to_string(),
                     request_hash: 0,
                 }),
-                parent_zone_id: parent_zone_id.to_string(),
+                parent: Some(parent.into()),
                 mount_path: mount_path.to_string(),
             })
             .await?

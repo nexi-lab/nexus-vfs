@@ -61,6 +61,26 @@ async fn submit(members: &[RunningMember<'_>], config: &ClientConfig, op: Operat
     submit_at_leader(members, config, op).await.1
 }
 
+/// Found `ZONE` on `founder` as the mount target `target` and seat `peer` as
+/// its joiner, before either daemon starts.
+pub(super) fn found_target(founder: &Member, peer: &Member, target: [u8; 16]) {
+    let manager = founder.open_manager();
+    let zone = manager.create_zone(ZONE).unwrap();
+    assert!(zone.wait_for_leader(TIMEOUT));
+    let node = zone.consensus_node();
+    let found = zone
+        .runtime_handle()
+        .block_on(node.commit_mount_reference(Operation::Found { target }))
+        .unwrap();
+    assert_eq!(found.decision, Decision::Accepted);
+    drop((zone, node));
+    manager.shutdown();
+
+    let joining = peer.open_manager();
+    joining.join_zone(ZONE, true).unwrap();
+    joining.shutdown();
+}
+
 #[test]
 fn managed_mount_target_survives_leader_loss_and_cold_majority() {
     let dir = tempfile::tempdir().unwrap();
@@ -230,8 +250,28 @@ fn managed_mount_target_survives_leader_loss_and_cold_majority() {
         ),
         "{refused}"
     );
-    for (_, manager) in cold {
+    drop(node);
+    for (member, manager) in cold {
         manager.shutdown();
+        drop(manager);
+        let (ok, out, err) = common::cli(
+            &[],
+            &[
+                "doctor",
+                "--data-dir",
+                member.data.to_str().unwrap(),
+                "--zone",
+                ZONE,
+                "--mounts",
+            ],
+        );
+        assert!(ok, "{out} {err}");
+        let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            report["volume"]["id"],
+            uuid::Uuid::from_bytes(TARGET).to_string()
+        );
+        assert_eq!(report["volume"]["retired"], true);
     }
 }
 
@@ -416,6 +456,7 @@ fn target_quorum_loss_before_deprovision_leaves_the_original_request_retryable()
         tls: lib::transport_primitives::SharedTlsConfig::new(Some(founder.tls.clone())),
         ..Default::default()
     };
+    found_target(&founder, &peer, TARGET);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -423,7 +464,6 @@ fn target_quorum_loss_before_deprovision_leaves_the_original_request_retryable()
         .unwrap();
     runtime.block_on(async {
         let (_daemon, mut api) = reopen_public_api(&founder, common::bin()).await;
-        api.zone_create(ZONE, "create-target", "").await.unwrap();
         let peer_daemon = peer.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
         let mut target = client(&founder.endpoint(), &config).await;
         write_marker(&mut target, "before-join").await;

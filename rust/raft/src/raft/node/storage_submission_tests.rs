@@ -18,6 +18,7 @@ mod member_preparation;
 mod mount_references;
 mod reader_preparation;
 mod reader_transport;
+mod zone_journal_recovery;
 
 fn node(
     policy: MembershipPolicy,

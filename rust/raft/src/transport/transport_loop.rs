@@ -25,8 +25,9 @@
 //!                                              └──────────────────┘
 //! ```
 
-use super::client::{ClientConfig, RaftClient, RaftClientPool};
+use super::client::{ClientConfig, RaftClient, RaftClientPool, StepMethod};
 use super::proto::nexus::raft::EcReplicationEntry;
+use super::replication_replies::{self, ReplicationReplies};
 use super::snapshot_transfer::{Pacing, Route, SnapshotTransfers};
 use super::{NodeAddress, SharedPeerMap};
 use crate::raft::message_bound::{MAX_RAFT_MESSAGE_BYTES, MAX_RAFT_PAYLOAD_BYTES};
@@ -69,7 +70,7 @@ pub(super) struct SendReport {
     pub(super) payload: Payload,
     /// `None` when the message was held back without being sent (see
     /// [`HeldBack`]): raft-rs is still told, the peer's send health is not.
-    pub(super) outcome: Option<Result<(), SendFailure>>,
+    pub(super) outcome: Option<Result<Option<ReplicationReplies>, SendFailure>>,
 }
 
 /// Why a message did not reach its peer — each kind is handled differently.
@@ -1109,6 +1110,16 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             payload,
             outcome,
         } = report;
+        let outcome = outcome.map(|result| {
+            result.map(|replies| {
+                if let Some(replies) = replies {
+                    for reply in replies.messages {
+                        self.driver
+                            .accept_replication_reply(reply, replies.protocol);
+                    }
+                }
+            })
+        });
         if payload.msg_type == MessageType::MsgAppend {
             if let Some(appends) = self.appends.get_mut(&peer_id) {
                 appends.in_flight.remove(&payload);
@@ -1224,22 +1235,25 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             let peers = peers.read().unwrap();
             messages
                 .into_iter()
-                .filter_map(|msg| match peers.route(msg.to) {
+                .filter_map(|mut msg| match peers.route(msg.to) {
                     Some(address) => {
                         if !self.unrouted.is_empty() {
                             self.unrouted.remove(&msg.to);
                         }
                         Some((address.clone(), msg))
                     }
+                    None if self.driver.hold_replication_reply(&mut msg) => None,
                     None => {
                         if self.unrouted.insert(msg.to) {
                             tracing::warn!(
                                 zone = %self.zone_id,
+                                local_node_id = self.node_id,
                                 peer_node_id = msg.to,
                                 msg_type = ?msg.get_msg_type(),
-                                "member has no registered or observed address — its \
-                                 messages are dropped until it registers its address \
-                                 or reaches this node",
+                                registered_address = peers.registered.contains_key(&msg.to),
+                                observed_address = peers.observed.contains_key(&msg.to),
+                                membership_permits_route = peers.membership.as_ref().is_none_or(|view| view.read().permits_route(msg.to)),
+                                "no eligible route for outgoing Raft message",
                             );
                         }
                         unsent.push(SendReport {
@@ -1676,33 +1690,34 @@ async fn send_raft_message(
     self_address: String,
     protocol: RaftMessageProtocol,
     guarded_append: bool,
-) -> std::result::Result<(), SendFailure> {
+) -> std::result::Result<Option<ReplicationReplies>, SendFailure> {
     let bytes = msg
         .write_to_bytes()
         .map_err(|e| SendFailure::Refused(format!("serialize: {e}")))?;
     let mut client = protocol_client(client_pool, addr, protocol).await?;
-    match protocol {
+    let replies = match protocol {
         RaftMessageProtocol::Legacy if guarded_append => {
-            let answer = client.step_storage_v1(bytes, zone_id.clone(), self_address.clone()).await;
+            let answer = client.exchange_step(StepMethod::StorageV1, bytes, zone_id.clone(), self_address.clone()).await;
             // Nodes predating the checked Step method can still receive ordinary
             // traffic during a partial upgrade. Decode only on that compatibility path.
             if matches!(&answer, Err(super::TransportError::Status(status)) if status.code() == tonic::Code::Unimplemented)
                 && permits_legacy_append(&msg)
             {
                 let bytes = msg.write_to_bytes().map_err(|e| SendFailure::Refused(e.to_string()))?;
-                client.step_message(bytes, zone_id, self_address).await
+                client.exchange_step(StepMethod::Legacy, bytes, zone_id, self_address).await
             } else {
                 answer
             }
         }
-        RaftMessageProtocol::Legacy => client.step_message(bytes, zone_id, self_address).await,
+        RaftMessageProtocol::Legacy => client.exchange_step(StepMethod::Legacy, bytes, zone_id, self_address).await,
         RaftMessageProtocol::ReplicaControlV1 => {
             client
-                .step_replica_control_v1(bytes, zone_id, self_address)
+                .exchange_step(StepMethod::ReplicaControlV1, bytes, zone_id, self_address)
                 .await
         }
     }
-    .map_err(SendFailure::of)
+    .map_err(SendFailure::of)?;
+    replication_replies::decode(&msg, addr.id, protocol, replies)
 }
 
 fn permits_legacy_append(message: &raft::eraftpb::Message) -> bool {
@@ -1942,7 +1957,7 @@ pub(super) mod tests {
                 .expect("transport report");
             assert_eq!(report.payload, expected);
             assert!(
-                matches!(report.outcome, Some(Ok(()))),
+                matches!(report.outcome, Some(Ok(_))),
                 "{:?}",
                 report.outcome
             );
@@ -1953,7 +1968,7 @@ pub(super) mod tests {
             crate::transport::snapshot_transfer::tests::outcome(&mut transport.snapshot_transfers)
                 .await;
         assert!(
-            matches!(report.outcome, Some(Ok(()))),
+            matches!(report.outcome, Some(Ok(_))),
             "{:?}",
             report.outcome
         );
@@ -2450,7 +2465,7 @@ pub(super) mod tests {
             SendReport {
                 peer_id: 2,
                 payload: Payload::of(&heartbeat),
-                outcome: Some(Ok(())),
+                outcome: Some(Ok(None)),
             },
             now,
         );
@@ -2463,7 +2478,7 @@ pub(super) mod tests {
             SendReport {
                 peer_id: 2,
                 payload: Payload::of(&append(7)),
-                outcome: Some(Ok(())),
+                outcome: Some(Ok(None)),
             },
             now,
         );
@@ -2590,7 +2605,7 @@ pub(super) mod tests {
         SendReport {
             peer_id: message.to,
             payload: Payload::of(message),
-            outcome: Some(outcome),
+            outcome: Some(outcome.map(|()| None)),
         }
     }
 
@@ -2970,7 +2985,7 @@ pub(super) mod tests {
             SendReport {
                 peer_id: 2,
                 payload: probe[0],
-                outcome: Some(Ok(())),
+                outcome: Some(Ok(None)),
             },
             Instant::now(),
         );
@@ -3011,7 +3026,7 @@ pub(super) mod tests {
                 SendReport {
                     peer_id: 2,
                     payload: crossing,
-                    outcome: Some(Ok(())),
+                    outcome: Some(Ok(None)),
                 },
                 Instant::now(),
             );
