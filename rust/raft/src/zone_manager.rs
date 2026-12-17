@@ -1671,6 +1671,19 @@ impl ZoneManager {
             .check_legacy_global_removal(zone_id)
             .map_err(|e| RaftError::Raft(e.to_string()))?;
 
+        self.delete_on_peers(zone_id, force, |_, error| Err(error))?;
+        self.remove_legacy_global_replica(zone_id)
+    }
+
+    /// Ask every other full member of `zone_id` to drop its replica. A
+    /// member that could not be told goes to `missed`, which decides whether
+    /// the remaining members are still asked.
+    fn delete_on_peers(
+        &self,
+        zone_id: &str,
+        force: bool,
+        mut missed: impl FnMut(&str, RaftError) -> Result<()> + Send,
+    ) -> Result<()> {
         let peers = self.registry.get_peers(zone_id).unwrap_or_default();
         let self_id = self.registry.node_id();
         bridge_block_on(self.rt().handle(), async {
@@ -1678,19 +1691,40 @@ impl ZoneManager {
                 if peer_id == self_id || peer.hostname.to_ascii_lowercase().starts_with("witness") {
                     continue;
                 }
-                let tls = self.registry.tls_config().map_err(RaftError::Config)?;
-                call_delete_zone(&peer.endpoint, zone_id, force, tls, 10)
-                    .await
-                    .map_err(|e| {
-                        RaftError::Raft(format!(
-                            "Failed to remove zone '{zone_id}' from peer {}: {e}",
-                            peer.endpoint
-                        ))
-                    })?;
+                let told = match self.registry.tls_config() {
+                    Ok(tls) => call_delete_zone(&peer.endpoint, zone_id, force, tls, 10)
+                        .await
+                        .map_err(|e| {
+                            RaftError::Raft(format!(
+                                "Failed to remove zone '{zone_id}' from peer {}: {e}",
+                                peer.endpoint
+                            ))
+                        }),
+                    Err(error) => Err(RaftError::Config(error)),
+                };
+                if let Err(error) = told {
+                    missed(&peer.endpoint, error)?;
+                }
             }
-            Ok::<(), RaftError>(())
-        })?;
+            Ok(())
+        })
+    }
 
+    /// Remove `zone_id` after its deletion was published in the form of the
+    /// previous release, as that release does: each other member is asked to
+    /// drop its replica, then this node drops its own. Without TLS the
+    /// request is the only way a running member learns of the deletion,
+    /// because each node then keeps a deletion registry of its own.
+    ///
+    /// A member that did not drop its replica is not an error. Where the
+    /// registry is replicated, a member that was not reached drops it from
+    /// the published deletion at its next start.
+    pub(crate) fn remove_deleted_zone(&self, zone_id: &str) -> Result<()> {
+        let _ = self.delete_on_peers(zone_id, false, |peer, error| {
+            tracing::warn!(zone = %zone_id, %peer, %error,
+                "zone deprovision: a member did not drop its replica when asked");
+            Ok(())
+        });
         self.remove_legacy_global_replica(zone_id)
     }
 

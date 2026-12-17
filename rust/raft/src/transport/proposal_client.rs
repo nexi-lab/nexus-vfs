@@ -1,8 +1,9 @@
 //! Shared connection for proposals forwarded to a zone leader.
 
 use super::{
-    connect_api_client, decode_propose_response, propose_request, NodeAddress, RaftApiClient,
-    RaftClientPool,
+    connect_api_client, decode_propose_response, propose_request,
+    proto::nexus::raft::ProposeResponse, NodeAddress, RaftApiClient, RaftClientPool,
+    NO_COMMAND_ERROR,
 };
 use crate::raft::{proposal::Committed, Command, RaftError, Result};
 use std::sync::{
@@ -41,9 +42,14 @@ pub(crate) async fn forward_propose(
     cache: &Mutex<Option<ForwardClient>>,
 ) -> Result<Committed> {
     let request = propose_request(command, zone_id, true, deadline)?;
-    forward_request(client_pool, leader_addr, request, cache).await
+    decode_propose_response(forward_request(client_pool, leader_addr, request, cache).await?)
 }
 
+/// Ask the leader at `endpoint` to decide a zone operation.
+///
+/// `None` is a leader that read no zone operation in the request and
+/// submitted nothing. The previous release answers so: the request carries
+/// no command that it knows.
 pub(crate) async fn forward_zone_operation(
     pool: &RaftClientPool,
     endpoint: &NodeAddress,
@@ -52,7 +58,7 @@ pub(crate) async fn forward_zone_operation(
     change: crate::zone_op_journal::JournalUpdate<'_>,
     deadline: Instant,
     cache: &Mutex<Option<ForwardClient>>,
-) -> Result<Committed> {
+) -> Result<Option<Committed>> {
     use super::proto::nexus::raft::{
         zone_operation_decision::Change, ProposeRequest, ZoneOperationDecision,
     };
@@ -73,7 +79,18 @@ pub(crate) async fn forward_zone_operation(
         ..Default::default()
     });
     request.set_timeout(deadline.saturating_duration_since(Instant::now()));
-    forward_request(pool, endpoint, request, cache).await
+    let reply = forward_request(pool, endpoint, request, cache).await?;
+    if read_no_command(&reply) {
+        return Ok(None);
+    }
+    decode_propose_response(reply).map(Some)
+}
+
+fn read_no_command(reply: &ProposeResponse) -> bool {
+    !reply.success
+        && reply.result.is_none()
+        && reply.applied_index.is_none()
+        && reply.error.as_deref() == Some(NO_COMMAND_ERROR)
 }
 
 async fn forward_request(
@@ -81,7 +98,7 @@ async fn forward_request(
     leader_addr: &NodeAddress,
     request: tonic::Request<super::proto::nexus::raft::ProposeRequest>,
     cache: &Mutex<Option<ForwardClient>>,
-) -> Result<Committed> {
+) -> Result<ProposeResponse> {
     let mut connection = {
         let mut cached = cache.lock().await;
         match cached.as_ref() {
@@ -119,7 +136,7 @@ async fn forward_request(
     match client.propose(request).await {
         Ok(reply) => {
             pending.answered = true;
-            decode_propose_response(reply.into_inner())
+            Ok(reply.into_inner())
         }
         Err(status) => {
             // Explicit service refusals still establish that the RPC returned.
@@ -133,5 +150,40 @@ async fn forward_request(
             );
             Err(RaftError::Transport(status.to_string()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_no_command, ProposeResponse, NO_COMMAND_ERROR};
+
+    /// The previous release has no field that marks a refusal as one made
+    /// before submission. It answers a request without a command with this
+    /// text, and this release answers with the same text.
+    #[test]
+    fn a_leader_that_read_no_command_is_recognised_in_either_release() {
+        let released = ProposeResponse {
+            error: Some("No command provided".into()),
+            ..Default::default()
+        };
+        assert!(read_no_command(&released));
+        assert!(read_no_command(&super::super::proposal_refusal(
+            NO_COMMAND_ERROR.into()
+        )));
+        let another_refusal = ProposeResponse {
+            error: Some(super::super::NOT_LEADER_ERROR.into()),
+            ..Default::default()
+        };
+        assert!(!read_no_command(&another_refusal));
+        let committed = ProposeResponse {
+            success: true,
+            ..Default::default()
+        };
+        assert!(!read_no_command(&committed));
+        let applied = ProposeResponse {
+            applied_index: Some(7),
+            ..released
+        };
+        assert!(!read_no_command(&applied));
     }
 }

@@ -1,5 +1,5 @@
 //! Warm public reads after reopening the original disks and endpoint.
-use super::{after_election, common, env, free_port, Daemon, BUDGET};
+use super::{common, env, free_port, Daemon, BUDGET};
 use std::time::Instant;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -21,7 +21,7 @@ async fn mounted_read_latency_after_restart() {
         daemon.wait_ready(BUDGET).await.unwrap();
         let mut runtime = common::ZoneRuntime::dial_ready(port, BUDGET).await;
         for zone in ["books", "catalog"] {
-            after_election(async || runtime.zone_create(zone, zone, "").await)
+            common::after_election(BUDGET, async || runtime.zone_create(zone, zone, "").await)
                 .await
                 .unwrap();
         }
@@ -31,7 +31,7 @@ async fn mounted_read_latency_after_restart() {
             ("catalog", "/shelf", "books"),
         ] {
             let operation = format!("publish-{parent}-{target}");
-            after_election(async || {
+            common::after_election(BUDGET, async || {
                 runtime
                     .zone_mount(parent, path, target, &operation, "")
                     .await
