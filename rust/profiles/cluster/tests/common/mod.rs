@@ -9,6 +9,7 @@
 
 #![allow(dead_code)] // each test file uses a different subset
 
+pub mod raft_peer;
 pub mod search_plugin;
 
 use std::process::{Child, Command, Stdio};
@@ -195,7 +196,7 @@ impl Daemon {
         cmd.args(args)
             .env_remove("NEXUS_API_KEY_SECRET")
             .env_remove("NEXUS_INSECURE_NO_AUTH")
-            .env_remove("NEXUS_FORCE_DELETED_ZONE_RECREATE")
+            .env_remove(contracts::env::FORCE_DELETED_ZONE_RECREATE)
             .env_remove("RUST_LOG");
         if let Some(filter) = filter {
             cmd.env("RUST_LOG", filter);
