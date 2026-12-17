@@ -42,11 +42,12 @@ if [ "$status" -ne 0 ]; then
   exit "$status"
 fi
 
-# libtest reports each test as `test NAME ... RESULT`, coloured on some runners.
+# libtest reports each test as `test NAME ... RESULT`, coloured on some
+# runners. A doc test's name has spaces, and a test that must panic carries
+# a note after its name.
 ran=$(sed -E $'s/\x1b\\[[0-9;]*m//g' "$log" \
-  | sed -n -E 's/^test ([^ ]+) \.\.\. (.*)$/\1 \2/p' \
-  | grep -v -E '^[^ ]+ ignored' \
-  | cut -d' ' -f1)
+  | sed -n -E '/ \.\.\. ignored/!s/^test (.+) \.\.\. .*$/\1/p' \
+  | sed -E 's/ - should panic$//')
 
 missing=0
 for name in "${names[@]}"; do

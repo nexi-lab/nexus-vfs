@@ -34,6 +34,14 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(run(["rollback::"], "test rollback::a ... \x1b[32mok\x1b[m").returncode, 0)
         self.assertEqual(run(["rollback::"], "test rollback::a ... FAILED", status=101).returncode, 101)
 
+    def test_a_test_that_must_panic_and_a_doc_test_ran(self):
+        self.assertEqual(run(["refuses"], "test refuses - should panic ... ok", libtest=["--exact"]).returncode, 0)
+        self.assertEqual(run(["zone::open"], "test src/lib.rs - zone::open (line 12) ... ok").returncode, 0)
+        self.assertEqual(run(["zone::open"], "test src/lib.rs - zone::open (line 12) ... ignored").returncode, 1)
+
+    def test_a_result_on_a_later_line_ran(self):
+        self.assertEqual(run(["slow"], "test slow ... \nINFO a daemon the test started\nok").returncode, 0)
+
     def test_a_name_that_matches_nothing_fails(self):
         result = run(["renamed"], "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored")
         self.assertEqual(result.returncode, 1)
