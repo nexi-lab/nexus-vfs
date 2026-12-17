@@ -173,6 +173,12 @@ stderr: {err}"
             "the refusal for {why} must say the id is permanent, or it reads as \
              a style complaint: {said}"
         );
+        for opened in [&data, &ident] {
+            assert!(
+                !std::path::Path::new(opened).exists(),
+                "a refused id must open nothing, and {opened} exists: {said}"
+            );
+        }
     }
 }
 
