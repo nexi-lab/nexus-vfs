@@ -88,7 +88,6 @@ pub const USER_RUNTIME_MAX_VALIDITY_SECS: u64 = 300;
 ///                        owner (`raft::session_mint_allow_store`).
 /// `zone-ops`           — zone-mutation operation journal (`raft::zone_op_journal`).
 /// `zone-registry`      — zone deletion epochs/tombstone registry (`raft::zone_deletion_registry`).
-/// `boot-sync`          — per-node boot catch-up markers (`profiles/cluster` boot).
 /// `member-address`     — zone member id → dial address (`raft::raft::member_address`).
 pub const CONTROL_NS_AUTH: &str = "auth";
 /// Key prefix for a permanent certificate agent name in the auth namespace.
@@ -105,15 +104,11 @@ pub const CONTROL_NS_SESSION_MINT_ALLOW: &str = "session-mint-allow";
 pub const CONTROL_NS_ZONE_OPS: &str = "zone-ops";
 /// See [`CONTROL_NS_AUTH`].
 pub const CONTROL_NS_ZONE_REGISTRY: &str = "zone-registry";
-/// See [`CONTROL_NS_AUTH`]. Placement note: single-crate owner
-/// (`nexus-cluster` boot), admitted because the namespace registry's
+/// Every zone member's advertise address, keyed by its decimal Raft node id.
+/// Single-crate owner (`raft`), admitted because the namespace registry's
 /// collision-prevention SSOT requirement outranks the "used by two or more
 /// crates" guideline at the top of this file — same trade-off as
 /// `CONTROL_NS_ZONE_OPS`/`CONTROL_NS_ZONE_REGISTRY`.
-pub const CONTROL_NS_BOOT_SYNC: &str = "boot-sync";
-/// Every zone member's advertise address, keyed by its decimal Raft node id.
-/// Single-crate owner (`raft`), registered here for the same collision-
-/// prevention reason as [`CONTROL_NS_BOOT_SYNC`].
 pub const CONTROL_NS_MEMBER_ADDRESS: &str = "member-address";
 
 /// Zone IDs that can never be deleted — the replicated-control substrate
@@ -253,6 +248,11 @@ pub mod env {
     /// `0.0.0.0:2126`. Parsed to derive the default raft port when
     /// `ADVERTISE_ADDR` is unset.
     pub const BIND_ADDR: &str = "NEXUS_BIND_ADDR";
+
+    /// Set in a process that re-founds zones the deletion registry records
+    /// as deleted. `nexusd-cluster --force` sets it for itself; the zone
+    /// runtime reads it wherever it founds or joins a zone.
+    pub const FORCE_DELETED_ZONE_RECREATE: &str = "NEXUS_FORCE_DELETED_ZONE_RECREATE";
 }
 
 /// Maximum gRPC message size (bytes) on the data-plane port.
