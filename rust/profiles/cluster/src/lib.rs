@@ -4068,7 +4068,7 @@ async fn run_share(
     // judged from the argument alone, before this command opens the node.
     contracts::zone_id::validate_zone_id(new_zone_id).map_err(|e| {
         anyhow::anyhow!(
-            "--new-zone {new_zone_id:?} is not a valid zone id: {e}. \
+            "--zone-id {new_zone_id:?} is not a valid zone id: {e}. \
              The id becomes the first path segment of everything under it and \
              cannot be changed afterwards."
         )
@@ -4088,7 +4088,7 @@ async fn run_share(
     // creation epoch and is NOT refused here).
     if zm.deleted_newer_than_disk(new_zone_id) {
         anyhow::bail!(
-            "--new-zone '{new_zone_id}' was deprovisioned (recorded deletion outranks \
+            "--zone-id '{new_zone_id}' was deprovisioned (recorded deletion outranks \
              this replica); refusing to create. Re-use of the id requires an \
              operator-supervised recovery (founder boot with --force)."
         );

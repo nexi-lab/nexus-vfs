@@ -165,6 +165,10 @@ stderr: {err}"
             "the refusal for {why} must name the offending id {zone:?}: {said}"
         );
         assert!(
+            said.contains("--zone-id"),
+            "the refusal for {why} must name the flag that carried it: {said}"
+        );
+        assert!(
             said.contains("cannot be changed"),
             "the refusal for {why} must say the id is permanent, or it reads as \
              a style complaint: {said}"
