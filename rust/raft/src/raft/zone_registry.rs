@@ -217,6 +217,46 @@ enum Setup {
 }
 
 impl Setup {
+    /// Found a new replica's history: a founder's first voter and entry, a
+    /// managed zone's volume identity and the root zone's namespace root. A
+    /// joining replica receives its history from the zone's leader.
+    fn found(
+        self,
+        history: &RaftStorage,
+        config: &RaftConfig,
+        zone_id: &str,
+    ) -> Result<(), TransportError> {
+        use super::{MembershipPolicy, VolumeIdentity};
+        if config.skip_bootstrap {
+            return Ok(());
+        }
+        let identity = || *uuid::Uuid::now_v7().as_bytes();
+        let volume = match (config.membership_policy, self) {
+            (MembershipPolicy::Managed, Self::Create(NewZone::Identified)) => {
+                Some(VolumeIdentity::Identified(identity()))
+            }
+            (MembershipPolicy::Managed, Self::Create(NewZone::MountTarget)) => {
+                Some(VolumeIdentity::MountTarget(identity()))
+            }
+            _ => None,
+        };
+        let namespace_root = (zone_id == contracts::ROOT_ZONE_ID).then(|| {
+            let path = contracts::VFS_ROOT;
+            (
+                path.to_owned(),
+                crate::zone_manager::encode_file_metadata(
+                    path,
+                    crate::zone_manager::DT_DIR,
+                    zone_id,
+                    "",
+                ),
+            )
+        });
+        history
+            .bootstrap_empty_store(config.id, volume, namespace_root)
+            .map_err(|e| TransportError::Connection(format!("cannot found volume: {e}")))
+    }
+
     fn resident(
         self,
         entry: &ZoneEntry,
@@ -1196,8 +1236,9 @@ impl ZoneRaftRegistry {
                 ))
             })?
         };
-        let created_at = is_fresh_zone.then(now_ms);
         let upgrade = self.storage_upgrade.clone();
+        // Set when this call creates the replica's history.
+        let mut created_at = None;
         let (raft_storage, store) = match origin {
             Setup::Verify(backup, role) => {
                 let (history, store) = backup
@@ -1205,9 +1246,17 @@ impl ZoneRaftRegistry {
                     .map_err(|e| TransportError::Connection(e.to_string()))?;
                 (history.governed_by(upgrade), store)
             }
-            _ => crate::transport::open_zone_stores(persistence.zone_path(), mode, upgrade)?,
+            _ => crate::transport::open_zone_stores(
+                persistence.zone_path(),
+                mode,
+                upgrade,
+                |history| {
+                    created_at = Some(now_ms());
+                    origin.found(history, &config, zone_id)
+                },
+            )?,
         };
-        // R12: stamp the fresh replica's creation wall-clock — the boot
+        // R12: stamp the new replica's creation wall-clock — the boot
         // resurrection check compares the replicated deletion epoch against
         // it. Best-effort: a missing marker reads as epoch 0, which only
         // makes the check more conservative.
@@ -1234,36 +1283,6 @@ impl ZoneRaftRegistry {
         } else {
             None
         };
-
-        if is_fresh_zone && !config.skip_bootstrap {
-            use super::VolumeIdentity;
-            let volume = match (config.membership_policy, origin) {
-                (super::MembershipPolicy::Managed, Setup::Create(NewZone::Identified)) => {
-                    Some(VolumeIdentity::Identified(*uuid::Uuid::now_v7().as_bytes()))
-                }
-                (super::MembershipPolicy::Managed, Setup::Create(NewZone::MountTarget)) => Some(
-                    VolumeIdentity::MountTarget(*uuid::Uuid::now_v7().as_bytes()),
-                ),
-                _ => None,
-            };
-            let namespace_root = (zone_id == contracts::ROOT_ZONE_ID).then(|| {
-                let path = contracts::VFS_ROOT;
-                (
-                    path.to_owned(),
-                    crate::zone_manager::encode_file_metadata(
-                        path,
-                        crate::zone_manager::DT_DIR,
-                        zone_id,
-                        "",
-                    ),
-                )
-            });
-            if volume.is_some() || namespace_root.is_some() {
-                raft_storage
-                    .bootstrap_empty_store(config.id, volume, namespace_root)
-                    .map_err(|e| TransportError::Connection(format!("cannot found volume: {e}")))?;
-            }
-        }
 
         // Create ZoneConsensus handle + driver
         let (mut handle, driver) =
@@ -1886,6 +1905,75 @@ mod tests {
         assert_eq!(reg2.resident_zones(), vec!["corp-eng".to_string()]);
 
         reg2.shutdown().released().await;
+    }
+
+    #[test]
+    fn a_history_takes_its_name_only_once_it_is_founded() {
+        use crate::transport::{open_zone_stores, ReplicaOpen};
+        let tmp = TempDir::new().unwrap();
+        let zone = tmp.path().join("books");
+        let raft = zone.join("raft");
+        let open = |found: &dyn Fn(&RaftStorage) -> Result<(), TransportError>| {
+            let upgrade = crate::raft::StorageUpgrade::refused();
+            open_zone_stores(&zone, ReplicaOpen::CreateIfVacant, upgrade, found)
+        };
+
+        // A founding that fails leaves neither a history nor its staging.
+        assert!(open(&|_| Err(TransportError::Connection("refused".into()))).is_err());
+        assert!(std::fs::read_dir(&zone).unwrap().next().is_none());
+
+        let (history, machine) = open(&|staged| {
+            assert!(!raft.exists(), "the history is named before it is founded");
+            staged
+                .bootstrap_empty_store(7, None, None)
+                .map_err(|e| TransportError::Connection(e.to_string()))
+        })
+        .unwrap();
+        assert_eq!(history.initial_state_impl().unwrap().conf_state.voters, [7]);
+        drop((history, machine));
+
+        // An allocated replica resumes its history; it is founded once.
+        let (history, machine) = open(&|_| panic!("an existing history is founded")).unwrap();
+        assert_eq!(history.last_index_impl().unwrap(), 1);
+        drop((history, machine));
+        std::fs::remove_file(RaftStorage::database_path(&raft)).unwrap();
+        assert!(open(&|_| panic!("a lost history is founded")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_creation_stopped_before_its_history_is_installed_is_founded_by_the_next() {
+        use crate::raft::Command;
+        let root = contracts::ROOT_ZONE_ID;
+        // The zone's directory as the stop leaves it: empty, or holding the staged history.
+        for staged in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let zone = tmp.path().join(root);
+            std::fs::create_dir(&zone).unwrap();
+            let staging = zone.join(".raft-staged");
+            if staged {
+                std::fs::create_dir(&staging).unwrap();
+                std::fs::write(RaftStorage::database_path(&staging), b"stopped").unwrap();
+            }
+
+            let reg = ZoneRaftRegistry::new(tmp.path().into(), 1);
+            assert_eq!(reg.index_persisted_zones().unwrap(), 0);
+            let founder = reg.node_id_for_zone(root);
+            reg.create_zone(root, &tokio::runtime::Handle::current())
+                .unwrap();
+            reg.shutdown().released().await;
+            drop(reg);
+
+            assert!(!staging.exists());
+            assert!(ZonePersistence::read_creation_epoch(tmp.path(), root).is_some());
+            let history = RaftStorage::open(zone.join("raft")).unwrap();
+            let membership = history.initial_state_impl().unwrap().conf_state;
+            assert_eq!(membership.voters, [founder]);
+            let namespace_root = history.get_entry(2).unwrap().unwrap();
+            assert!(matches!(
+                Command::from_log_data(&namespace_root.data).unwrap().1,
+                Command::SetMetadata { key, .. } if key == contracts::VFS_ROOT
+            ));
+        }
     }
 
     #[tokio::test]
