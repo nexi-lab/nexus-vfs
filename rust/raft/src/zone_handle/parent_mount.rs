@@ -140,7 +140,7 @@ impl ZoneHandle {
     ) -> Result<Option<Status>> {
         let Some((id, grants)) = target
             .node
-            .confirmed_read(|sm| {
+            .confirmed_unless_released(|sm| {
                 if mode == DeclarationMode::Reconcile && subtree != contracts::VFS_ROOT {
                     sm.namespace_view()?.directory_exists(subtree)?;
                 }
@@ -225,7 +225,7 @@ impl ZoneHandle {
     ) -> Result<Option<Status>> {
         let observe = || {
             self.node
-                .confirmed_read(|sm| sm.declared_slot(self.zone_id(), path, selection))
+                .confirmed_unless_released(|sm| sm.declared_slot(self.zone_id(), path, selection))
         };
         let prepare_directory = || async {
             if mode == DeclarationMode::Reconcile

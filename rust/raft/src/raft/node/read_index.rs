@@ -251,6 +251,42 @@ mod tests {
         drop(writer);
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
+    #[tokio::test]
+    async fn a_released_store_answers_where_it_applied_and_any_other_waits_for_a_leader() {
+        // One of two voters, and the other is away: this replica hears no leader.
+        let dir = tempfile::TempDir::new().unwrap();
+        let released = crate::raft::StorageUpgrade::refused();
+        let (handle, mut driver) = open_governed(1, &[1, 2], dir.path(), released);
+        assert!(!handle.storage_upgradable());
+        let applied = handle
+            .confirmed_unless_released(|sm| Ok(sm.last_applied_index()))
+            .await
+            .expect("a store in the released format answers where it has applied");
+        assert_eq!(
+            applied,
+            handle.state_machine.read().await.last_applied_index()
+        );
+
+        handle.storage_upgrade.allow();
+        let mut read = Box::pin(
+            handle.confirmed_unless_released(|_| -> crate::raft::Result<()> {
+                panic!("a read without a leader must not answer")
+            }),
+        );
+        assert!(poll(&mut read).is_pending());
+        driver.process_messages();
+        driver.advance().await.unwrap();
+        assert!(poll(&mut read).is_pending());
+        let result = tokio::time::timeout(3 * crate::raft::REPLICA_READ_BUDGET, read)
+            .await
+            .expect("the read budget bounds the wait for a leader");
+        assert!(matches!(
+            result,
+            Err(crate::raft::RaftError::ReadBarrierTimeout)
+        ));
+    }
+
     #[tokio::test]
     async fn cancelled_read_is_removed_before_election() {
         let (handle, mut driver, _dir) = node(1, &[]);
