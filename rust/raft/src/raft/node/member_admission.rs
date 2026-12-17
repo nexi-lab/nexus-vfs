@@ -23,9 +23,10 @@ pub struct MembershipSubmission {
 
 impl MembershipSubmission {
     /// Bind the change to the membership in effect at `epoch`: the leader
-    /// admits it only while that membership still is.
+    /// admits it only while that membership still is. A change its caller
+    /// decided from an earlier read keeps that binding.
     pub(super) fn decide_at(&mut self, epoch: Option<u64>) {
-        self.decided_at = epoch;
+        self.decided_at = self.decided_at.or(epoch);
     }
 }
 
