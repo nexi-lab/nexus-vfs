@@ -80,7 +80,7 @@ impl ZoneManager {
         let rt = self.rt().handle();
         let mut view = bridge_block_on(
             rt,
-            node(root)?.confirmed_read(FullStateMachine::namespace_view),
+            node(root)?.confirmed_unless_released(FullStateMachine::namespace_view),
         )?;
         let mut mount_point = contracts::VFS_ROOT;
         let mut parent = MountDecl::whole_zone(root);

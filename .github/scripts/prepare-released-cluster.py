@@ -8,14 +8,14 @@ import subprocess
 import sys
 
 
-RELEASE = "v0.8.29-rc.21"
+RELEASE = "v0.8.29-rc.23"
 DIGESTS = {
-    "linux-x86_64": "8add28ad5bafdb27eaf928222c2aa8772e04cf46670f1d85e2499cf117df5d40",
-    "linux-aarch64": "2a94b2ab4536ac342cb137c862bb4014c026085b408504cb5072759276b30cb7",
-    "macos-x86_64": "a4dfca1f89c57119f5ab83f1f312a29fd00506b27f21dfdd6c3a8b67c6013450",
-    "macos-aarch64": "73a2a2f729425e0f91b0fbc281cd973bdc5334425a51cdc8fa77cc97f6b7500d",
-    "windows-x86_64": "692eee01a431d2fa266174ba1c1faa75e127214132795fcb4e4d751952f8c1d8",
-    "windows-aarch64": "35540a4cb2b556edba3cb20c2cebb5ad02d06ad41585e2b7947363cd502000ea",
+    "linux-x86_64": "5dc673d754da31a17ff9f0ced6115470f9e22562082afd29875deeb2024509ad",
+    "linux-aarch64": "5dcbcb05bb724edf2453bc6133e2996f5c8ba01355b962625ffa6d36cd68201d",
+    "macos-x86_64": "bb929402f2860173b402d0eceed734430bc950f5d6e19e1b523b33189201fb63",
+    "macos-aarch64": "d47b7ea00e992f952a75a7d544febd2625deaf87299f49f4fb49ad41a3ab52d2",
+    "windows-x86_64": "fade55bd1e6adf8534ff3771db5156490c46b7153da5c7e990415c6669d2a240",
+    "windows-aarch64": "c9adf542130a8a634b946791c9a4931258549755bd74491ae100b17d21b6e1ae",
 }
 
 

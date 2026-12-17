@@ -1,5 +1,5 @@
 use super::*;
-use crate::backup::open_node_with_topology;
+use crate::backup::{open_node_in_released_format, open_node_with_topology};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
@@ -489,7 +489,9 @@ async fn a_new_grant_cannot_certify_a_missing_historical_reference() {
     let data = root.join("data");
     let port = common::free_port_pair();
     {
-        let (_node, mut api, _) = open_node(common::bin(), root, port).await;
+        // The released daemon opens this home next, so this founder keeps it
+        // in the released format. The zones get their volume IDs either way.
+        let (_node, mut api, _) = open_node_in_released_format(root, port).await;
         for zone in ["library", "catalog"] {
             api.zone_create(zone, &format!("create-{zone}"), "")
                 .await
