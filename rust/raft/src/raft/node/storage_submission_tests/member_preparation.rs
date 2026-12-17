@@ -580,7 +580,8 @@ async fn newly_elected_leader_fences_membership_across_an_inherited_reader_propo
         change_type: ConfChangeType::AddLearnerNode,
         ..Default::default()
     };
-    let stale = reopened.prepare_member(addition).await.unwrap();
+    let stale = reopened.prepare_member(addition.clone()).await.unwrap();
+    let submission = reopened.prepare_member(addition).await.unwrap();
     // Drive raft-rs through election, stopping before a majority can acknowledge
     // the first entry of the new term.
     leader.raw_node.raft.become_candidate();
@@ -593,6 +594,17 @@ async fn newly_elected_leader_fences_membership_across_an_inherited_reader_propo
         .unwrap_err()
         .to_string()
         .contains("pending"));
+    // The driver holds the same addition while it applies the inherited selection.
+    let (tx, mut held) = oneshot::channel();
+    reopened
+        .msg_tx
+        .try_send(RaftMsg::ProposeConfChange { submission, tx })
+        .unwrap();
+    leader.process_messages();
+    assert!(matches!(
+        held.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
 
     leader.advance().await.unwrap();
     let ack = Message {
@@ -615,6 +627,13 @@ async fn newly_elected_leader_fences_membership_across_an_inherited_reader_propo
             .required_member_readers()
             .unwrap()
     ));
+    // The held addition meets the applied selection at its admission.
+    leader.advance().await.unwrap();
+    let refusal = held.try_recv().unwrap().unwrap_err();
+    assert!(
+        refusal.to_string().contains("required member readers"),
+        "{refusal}"
+    );
     assert_eq!(
         leader.storage_activation_view().unwrap().member_ids(),
         [1, 2]

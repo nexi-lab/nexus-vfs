@@ -188,7 +188,7 @@ The owning data zone records two decisions. Enabling the file format permits its
 
 Format activation requires every configured member, including learners, to prepare its reader. The elected leader rechecks its term and configuration before submitting the change. A member can have prepared its disk when another member refuses. An operator planning a binary rollback must account for that durable reader requirement even if activation failed. Subsequent file publications use Raft's normal quorum rules.
 
-To exercise a rolling upgrade, set `NEXUS_FILE_PRIOR_BINARY` to the extracted rc.21 daemon for the host and run the tests below in a clean checkout. The first command checks that the test coordinator refuses activation with an rc.21 member present and enables the format after the upgrade. The voter case also forces a new election. The second reads an acknowledged ordinary file from both surviving voters after losing the writer and after restarting the surviving pair.
+To exercise a rolling upgrade, set `NEXUS_FILE_PRIOR_BINARY` to the extracted rc.23 daemon for the host and run the tests below in a clean checkout. The first command checks that the test coordinator refuses activation with an rc.23 member present and enables the format after the upgrade. The voter case also forces a new election. The second reads an acknowledged ordinary file from both surviving voters after losing the writer and after restarting the surviving pair.
 
 ```sh
 cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- --ignored --test-threads=1
