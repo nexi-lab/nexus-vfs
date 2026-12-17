@@ -362,3 +362,94 @@ async fn replication_survives_a_joiner_dropped_before_the_mount_is_durable() {
          was not re-established on Resume so the path is unroutable.\n{evidence}"
     );
 }
+
+/// A learner restarted while the only voter of its zone is away recovers its
+/// mounts from another learner and finds them where it applied them, as the
+/// released daemon does. It waits for the voter and serves again once the
+/// voter is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_learner_restarted_without_the_zone_voter_waits_and_serves_when_it_returns() {
+    use nexus_raft::identity::{load, persist_peers, persist_zone_intent, IdentityZoneRole};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+    let (fport, aport, bport) = (free_port(), free_port(), free_port());
+    let fadv = format!("127.0.0.1:{fport}");
+    let aadv = format!("127.0.0.1:{aport}");
+    let badv = format!("127.0.0.1:{bport}");
+    let (fdata, fid) = (dir("f-data"), dir("f-id"));
+    let (adata, aid) = (dir("a-data"), dir("a-id"));
+    let (bdata, bid) = (dir("b-data"), dir("b-id"));
+    let mounts = format!("{MOUNT}={ZONE}");
+    // Each learner names the founder and the other learner, so a restarted
+    // learner recovers the published mounts while the founder is away.
+    let apeers = format!("{fadv},{badv}");
+    let bpeers = format!("{fadv},{aadv}");
+    for (id, peers) in [(&aid, [&fadv, &badv]), (&bid, [&fadv, &aadv])] {
+        let id = std::path::Path::new(id);
+        let identity = persist_peers(id, &load(id).unwrap(), &peers.map(String::clone)).unwrap();
+        persist_zone_intent(id, &identity, ZONE, IdentityZoneRole::Learner).unwrap();
+    }
+
+    let fenv = founder_env(&fdata, &fid, &fadv, &mounts, ZONE);
+    let aenv = joiner_env(&adata, &aid, &aadv, &apeers);
+    let benv = joiner_env(&bdata, &bid, &badv, &bpeers);
+    let mut founder = Daemon::spawn(&["--bind-addr", &fadv], &fenv);
+    founder
+        .wait_ready(BUDGET)
+        .await
+        .expect("founder serves the zone");
+    let mut restarted = Daemon::spawn(&["--bind-addr", &aadv], &aenv);
+    let mut staying = Daemon::spawn(&["--bind-addr", &badv], &benv);
+    for (learner, name) in [(&mut restarted, "first"), (&mut staying, "second")] {
+        learner
+            .wait_ready(BUDGET)
+            .await
+            .unwrap_or_else(|log| panic!("the {name} learner serves: {log}"));
+    }
+
+    let before = format!("{MOUNT}/before.txt");
+    let mut f = Vfs::dial_ready(fport, BUDGET).await;
+    f.write_file(&before, b"before", "")
+        .await
+        .expect("founder write before the outage");
+    for port in [aport, bport] {
+        let mut learner = Vfs::dial_ready(port, BUDGET).await;
+        await_replicated(&mut learner, &before, "", BUDGET).await;
+    }
+
+    // The zone loses its only voter, and one learner restarts without it.
+    drop(f);
+    drop(founder);
+    drop(restarted);
+    let mut restarted = Daemon::spawn(&["--bind-addr", &aadv], &aenv);
+    restarted
+        .wait_for_log("holding the data plane closed", BUDGET)
+        .await
+        .expect("a learner whose zone has no voter waits for one after it found its mounts");
+    assert!(
+        !restarted.log_contains("VFS data plane ready"),
+        "a zone without a voter admits no write, so the learner is not ready"
+    );
+
+    // The voter returns, and the same learner process serves the zone again.
+    let mut founder = Daemon::spawn(&["--bind-addr", &fadv], &fenv);
+    founder
+        .wait_ready(BUDGET)
+        .await
+        .expect("founder resumes the zone");
+    restarted
+        .wait_ready(BUDGET)
+        .await
+        .expect("the waiting learner serves once its voter is back");
+    let mut a = Vfs::dial_ready(aport, BUDGET).await;
+    assert_eq!(a.read_file(&before, "").await.unwrap(), b"before");
+    let after = format!("{MOUNT}/after.txt");
+    let mut f = Vfs::dial_ready(fport, BUDGET).await;
+    f.write_file(&after, b"after", "")
+        .await
+        .expect("founder write after the outage");
+    await_replicated(&mut a, &after, "", BUDGET).await;
+    assert_eq!(a.read_file(&after, "").await.unwrap(), b"after");
+    drop(staying);
+}
