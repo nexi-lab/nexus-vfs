@@ -110,7 +110,7 @@ jobs:
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: |
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views driver_registration:: -- --test-threads=1
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views driver_binding_belongs_to_one_kernel_and_one_live_zone -- --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views driver_binding_belongs_to_one_kernel_and_one_live_zone
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views replicated_directory_zones_keep_separate_views_after_source_loss_and_restart -- --exact
       - name: "CAS publication: Batch write results and commit notifications on the native filesystem"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test batch_write_outcomes
@@ -141,7 +141,7 @@ jobs:
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract offline_share_preserves_a_nested_target_across_restart_and_retry -- --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract ordinary_reads_check_a_restored_parents_current_grant -- --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract restored_target::a_restored_parent_serves_only_its_original_target_history -- --exact
-      - name: "File format admission with a running rc.21 voter or learner"
+      - name: File format admission with a running released voter or learner
         if: runner.os == 'Linux'
         env:
           NEXUS_FILE_PRIOR_BINARY: ${{ steps.released_cluster.outputs.binary }}
