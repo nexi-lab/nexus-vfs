@@ -114,6 +114,43 @@ async fn preparation_barrier_rejects_a_membership_change_even_if_the_roster_retu
     assert!(matches!(error, RaftError::Config(reason) if reason.contains("configuration changed")));
 }
 
+/// A caller that reads the membership and then proposes from what it read is
+/// admitted only while that membership is still the one in effect, also when
+/// the changes in between left the same members.
+#[tokio::test]
+async fn a_change_decided_from_an_overtaken_membership_is_refused() {
+    let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
+    drive(&mut driver, handle.campaign()).await.unwrap();
+    let read = drive(&mut driver, handle.membership()).await.unwrap();
+    for change in [ConfChangeType::AddLearnerNode, ConfChangeType::RemoveNode] {
+        drive(&mut driver, handle.propose_conf_change(change, 3, vec![]))
+            .await
+            .unwrap();
+    }
+    let current = drive(&mut driver, handle.membership()).await.unwrap();
+    assert_eq!(
+        (&current.voters, &current.learners),
+        (&read.voters, &read.learners)
+    );
+    let overtaken = drive(
+        &mut driver,
+        handle.propose_conf_change_from(&read, ConfChangeType::AddLearnerNode, 2, vec![]),
+    )
+    .await;
+    assert!(
+        matches!(&overtaken, Err(RaftError::ProposalRejected(reason)) if reason.contains("decide it again")),
+        "{overtaken:?}"
+    );
+    assert!(driver.read_membership().learners.is_empty());
+    let admitted = drive(
+        &mut driver,
+        handle.propose_conf_change_from(&current, ConfChangeType::AddLearnerNode, 2, vec![]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(admitted.learners, [2]);
+}
+
 #[tokio::test]
 async fn completion_rechecks_epoch_and_original_incarnation_after_remote_awaits() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);

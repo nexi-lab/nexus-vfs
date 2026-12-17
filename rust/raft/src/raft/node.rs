@@ -301,6 +301,10 @@ pub struct Membership {
     /// is being fed and should be waited for however long its backlog is; one
     /// whose `matched` is stuck is the only case a budget can honestly fail.
     pub learner_matched: Vec<(u64, u64)>,
+    /// The driver's count of applied membership changes when this was read.
+    /// A change decided from this view names it
+    /// ([`ZoneConsensus::propose_conf_change_from`]).
+    epoch: Option<u64>,
 }
 
 /// When this node last received a message from its current leader, measured
@@ -2160,6 +2164,37 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         node_id: u64,
         context: Vec<u8>,
     ) -> Result<ConfState> {
+        self.submit_conf_change(change_type, node_id, context, None)
+            .await
+    }
+
+    /// Propose a configuration change that was decided from `view`, a read
+    /// of this replica's [`Self::membership`].
+    ///
+    /// The leader admits it only while that membership is still the one in
+    /// effect. After any other change has applied it refuses, and the caller
+    /// reads the membership and decides again.
+    pub async fn propose_conf_change_from(
+        &self,
+        view: &Membership,
+        change_type: ConfChangeType,
+        node_id: u64,
+        context: Vec<u8>,
+    ) -> Result<ConfState> {
+        let epoch = view
+            .epoch
+            .ok_or_else(|| RaftError::Config("membership observation space exhausted".into()))?;
+        self.submit_conf_change(change_type, node_id, context, Some(epoch))
+            .await
+    }
+
+    async fn submit_conf_change(
+        &self,
+        change_type: ConfChangeType,
+        node_id: u64,
+        context: Vec<u8>,
+        decided_at: Option<u64>,
+    ) -> Result<ConfState> {
         self.config.membership_policy.require_managed()?;
         if !self.is_leader() {
             return Err(RaftError::NotLeader {
@@ -2171,7 +2206,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         cc.set_change_type(change_type);
         cc.node_id = node_id;
         cc.context = context.into();
-        let submission = self.prepare_member(cc).await?;
+        let mut submission = self.prepare_member(cc).await?;
+        submission.decide_at(decided_at);
 
         let (tx, rx) = oneshot::channel();
         self.msg_tx
@@ -2728,7 +2764,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 }
             }
             RaftMsg::Membership { tx } => {
-                let _ = tx.send(read_membership(&self.raw_node));
+                let _ = tx.send(self.read_membership());
             }
             #[cfg(all(feature = "grpc", has_protos))]
             RaftMsg::MemberAddressView { tx } => {
@@ -3523,39 +3559,43 @@ fn learner_ids_from_raw_node(raw_node: &RawNode<RaftStorage>) -> Vec<u64> {
     ids
 }
 
-/// Snapshot voters + learners + caught-up learners into a [`Membership`]
-/// via the SSOT readers, so the JoinZone handler classifies a join and
-/// decides promotion off the same authoritative `ProgressTracker` view the
-/// cached status mirrors.  A learner is "caught up" when the leader has
-/// replicated up to its commit index to it (`matched >= committed`) —
-/// reachable AND current, so promoting it can't strand quorum.
-#[inline]
-fn read_membership(raw_node: &RawNode<RaftStorage>) -> Membership {
-    let committed = raw_node.raft.raft_log.committed;
-    let voters = voter_ids_from_raw_node(raw_node);
-    let learners = learner_ids_from_raw_node(raw_node);
-    let caught_up_learners = learners
-        .iter()
-        .copied()
-        .filter(|&id| progress_matched(raw_node, id) >= committed)
-        .collect();
-    let learner_matched = learners
-        .iter()
-        .copied()
-        .map(|id| (id, progress_matched(raw_node, id)))
-        .collect();
-    Membership {
-        voters,
-        learners,
-        caught_up_learners,
-        commit_index: committed,
-        learner_matched,
+impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
+    /// Snapshot voters + learners + caught-up learners into a [`Membership`]
+    /// via the SSOT readers, so the JoinZone handler classifies a join and
+    /// decides promotion off the same authoritative `ProgressTracker` view the
+    /// cached status mirrors.  A learner is "caught up" when the leader has
+    /// replicated up to its commit index to it (`matched >= committed`) —
+    /// reachable AND current, so promoting it can't strand quorum.
+    #[inline]
+    fn read_membership(&self) -> Membership {
+        let raw_node = &self.raw_node;
+        let committed = raw_node.raft.raft_log.committed;
+        let voters = voter_ids_from_raw_node(raw_node);
+        let learners = learner_ids_from_raw_node(raw_node);
+        let caught_up_learners = learners
+            .iter()
+            .copied()
+            .filter(|&id| progress_matched(raw_node, id) >= committed)
+            .collect();
+        let learner_matched = learners
+            .iter()
+            .copied()
+            .map(|id| (id, progress_matched(raw_node, id)))
+            .collect();
+        Membership {
+            voters,
+            learners,
+            caught_up_learners,
+            commit_index: committed,
+            learner_matched,
+            epoch: self.membership_epoch,
+        }
     }
 }
 
 /// `matched` index the leader has confirmed replicated to `peer_id`, or
 /// `0` if the peer has no `Progress` entry yet.  Feeds the learner→voter
-/// promotion gate in [`read_membership`]: a learner with `matched >=
+/// promotion gate in [`ZoneConsensusDriver::read_membership`]: a learner with `matched >=
 /// committed` is reachable AND caught up, so promoting it cannot strand
 /// quorum.  `#[inline]`: a zero-cost `ProgressTracker` field read.
 #[inline]
@@ -4104,7 +4144,7 @@ mod tests {
                 .advance()
                 .await
                 .expect("advance during membership apply");
-            let state = read_membership(&driver.raw_node);
+            let state = driver.read_membership();
             let joint = !driver
                 .raw_node
                 .store()
@@ -4119,7 +4159,7 @@ mod tests {
         }
         panic!(
             "membership change did not apply within the bounded loop: {:?} {:?}",
-            read_membership(&driver.raw_node),
+            driver.read_membership(),
             driver.raw_node.store().conf_state()
         );
     }
@@ -4406,7 +4446,7 @@ mod tests {
         // whatever this fixture's log happens to be, so pinning it would assert
         // the fixture rather than the membership, and filling it from a second
         // `read_membership` call would make that field compare equal to itself.
-        let baseline = read_membership(&driver.raw_node);
+        let baseline = driver.read_membership();
         assert_eq!(baseline.voters, vec![1], "baseline: self is sole voter");
         assert!(baseline.learners.is_empty(), "baseline: no learners");
         assert!(
@@ -4434,7 +4474,7 @@ mod tests {
                 .advance()
                 .await
                 .expect("advance during AddLearnerNode apply");
-            if read_membership(&driver.raw_node).learners == vec![2] {
+            if driver.read_membership().learners == vec![2] {
                 applied = true;
                 break;
             }
@@ -4445,7 +4485,7 @@ mod tests {
             "AddLearnerNode(2) must apply within the bounded loop"
         );
 
-        let m = read_membership(&driver.raw_node);
+        let m = driver.read_membership();
         assert_eq!(m.voters, vec![1], "a learner must NOT enter the voter set");
         assert_eq!(m.learners, vec![2]);
         assert!(m.is_voter(1) && !m.is_learner(1));
