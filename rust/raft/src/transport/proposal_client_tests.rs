@@ -1,8 +1,8 @@
 use super::{
-    forward_propose, generate_node_cert, generate_zone_ca, ClientConfig, NodeAddress,
-    RaftApiClient, RaftClientPool, RaftGrpcServer, ServerConfig, TlsConfig,
+    forward_propose, generate_node_cert, generate_zone_ca, ClientConfig, ForwardClient,
+    NodeAddress, RaftApiClient, RaftClientPool, RaftGrpcServer, ServerConfig, TlsConfig,
 };
-use crate::raft::{Command, ZoneRaftRegistry};
+use crate::raft::{Command, RaftError, ZoneRaftRegistry};
 use std::{sync::Arc, time::Duration};
 
 #[path = "../../tests/common/mod.rs"]
@@ -357,6 +357,59 @@ async fn proposal_client_refuses_a_completed_dial_from_the_previous_credentials(
     proxy.abort();
     let _ = proxy.await;
     peer.shutdown().await;
+}
+
+/// A follower that has forwarded to its leader keeps that connection. Once
+/// the leader has stopped, the next forward finds the connection ended and
+/// cannot open another, so it reports a request that never left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forward_that_cannot_reopen_its_connection_was_not_submitted() {
+    use tokio::time::Instant;
+
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let peer = Peer::start(node_tls(7, &ca, &key)).await;
+    let pool = RaftClientPool::with_config(ClientConfig {
+        tls: lib::transport_primitives::SharedTlsConfig::new(Some(node_tls(2, &ca, &key))),
+        ..Default::default()
+    });
+    // The forward path and this handle share one channel.
+    let mut channel = RaftApiClient::connect(&peer.address.endpoint, pool.config().clone())
+        .await
+        .unwrap()
+        .with_zone_id("root".into());
+    let cache = tokio::sync::Mutex::new(Some(ForwardClient::new(channel.clone())));
+    let write = |name: &str| Command::SetMetadata {
+        key: name.into(),
+        value: b"ok".to_vec(),
+    };
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    forward_propose(
+        &pool,
+        &peer.address,
+        &write("/warm"),
+        "root",
+        deadline(),
+        &cache,
+    )
+    .await
+    .unwrap();
+    assert_eq!(peer.read("/warm").await, Some(b"ok".to_vec()));
+
+    let leader = peer.address.clone();
+    peer.shutdown().await;
+    // A read that fails on the shared channel establishes that the channel
+    // has seen its connection end, whichever way that read failed.
+    channel.get_cluster_info().await.unwrap_err();
+
+    let unsent = forward_propose(&pool, &leader, &write("/after"), "root", deadline(), &cache)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&unsent, RaftError::NotSubmitted { endpoint, .. } if *endpoint == leader.endpoint),
+        "{unsent:?}"
+    );
+    assert!(!unsent.proposal_outcome_unknown());
+    drop((cache, channel, pool));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
