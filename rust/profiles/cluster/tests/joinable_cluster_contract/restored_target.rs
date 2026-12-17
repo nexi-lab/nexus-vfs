@@ -1,4 +1,4 @@
-use super::{after_election, common, env, stopped_mounts, Daemon, BUDGET};
+use super::{common, env, stopped_mounts, Daemon, BUDGET};
 use std::fs;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17,10 +17,12 @@ async fn a_restored_parent_serves_only_its_original_target_history() {
         let mut daemon = start();
         daemon.wait_ready(BUDGET).await.unwrap();
         let mut rt = connect().await;
-        after_election(async || rt.zone_create("anchor", "create-anchor", "").await)
-            .await
-            .unwrap();
-        after_election(async || {
+        common::after_election(BUDGET, async || {
+            rt.zone_create("anchor", "create-anchor", "").await
+        })
+        .await
+        .unwrap();
+        common::after_election(BUDGET, async || {
             rt.zone_mount("root", "/anchor", "anchor", "anchor", "")
                 .await
         })
@@ -36,10 +38,12 @@ async fn a_restored_parent_serves_only_its_original_target_history() {
         let mut daemon = start();
         daemon.wait_ready(BUDGET).await.unwrap();
         let mut rt = connect().await;
-        after_election(async || rt.zone_create("books", "create-books", "").await)
-            .await
-            .unwrap();
-        let receipt = after_election(async || {
+        common::after_election(BUDGET, async || {
+            rt.zone_create("books", "create-books", "").await
+        })
+        .await
+        .unwrap();
+        let receipt = common::after_election(BUDGET, async || {
             rt.zone_mount("root", "/books", "books", "publish", "")
                 .await
         })
@@ -89,7 +93,7 @@ async fn a_restored_parent_serves_only_its_original_target_history() {
         let mut daemon = start();
         daemon.wait_ready(BUDGET).await.unwrap();
         let mut rt = connect().await;
-        let mut replay = after_election(async || {
+        let mut replay = common::after_election(BUDGET, async || {
             rt.zone_mount("root", "/books", "books", "publish", "")
                 .await
         })

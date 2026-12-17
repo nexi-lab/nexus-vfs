@@ -59,6 +59,8 @@ mod membership_policy;
 pub mod message_bound;
 #[cfg(feature = "consensus")]
 mod node;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use node::MountSourceRead;
 #[cfg(feature = "consensus")]
 pub(crate) mod proposal;
 #[cfg(all(feature = "grpc", has_protos))]
@@ -106,7 +108,7 @@ pub use node::{
     ZoneConsensusDriver, PROGRESS_WINDOW, REPLICATION_STALL, RETAINED_LOG_THRESHOLDS,
 };
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) use node::{MemberRegistration, MembershipSnapshot};
+pub(crate) use node::{MemberRegistration, Membership, MembershipSnapshot};
 #[cfg(all(feature = "grpc", has_protos))]
 pub use node::{PreparedReplicaControl, ReplicaPreparationError};
 #[cfg(feature = "consensus")]
@@ -119,9 +121,11 @@ pub use state_machine::inspection::file_backup::{
 pub use state_machine::inspection::{visit_file_records, FileRecord, FileRecordSource};
 #[cfg(all(feature = "grpc", has_protos))]
 pub use state_machine::mount_backup;
+#[cfg(feature = "consensus")]
+pub(crate) use state_machine::volume_identity::VolumeIdentity;
 pub use state_machine::{mount_parent, mount_references};
 #[cfg(feature = "consensus")]
-pub use storage::RaftStorage;
+pub use storage::{RaftStorage, StorageUpgrade};
 #[cfg(all(feature = "grpc", has_protos))]
 pub use zone_persistence::{DeletionRecord, ZonePersistence};
 #[cfg(all(feature = "grpc", has_protos))]

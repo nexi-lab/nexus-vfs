@@ -1,6 +1,7 @@
 //! A stopped learner recovers the control group's deletion and removes its
 //! original replica. The TLS founder uses either a boot-declared flat target
-//! or one founded through ZoneCreate. Neither target has a parent mount.
+//! or one founded through ZoneCreate. Neither target has a parent mount. The
+//! founder and the learner each run this build or the released daemon.
 
 mod common;
 
@@ -15,20 +16,28 @@ const BUDGET: Duration = Duration::from_secs(180);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_replica_cannot_resurrect_a_deleted_zone() {
-    check_returning_learner(Founder::Boot, common::bin()).await;
+    check_returning_learner(Founder::Boot, common::bin(), [common::bin(); 2]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_managed_replica_cannot_resurrect_a_retired_target() {
-    check_returning_learner(Founder::Operator, common::bin()).await;
+    check_returning_learner(Founder::Operator, common::bin(), [common::bin(); 2]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires NEXUS_RECOVERY_PREVIOUS_BINARY pointing to a released cluster daemon"]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
 async fn a_returning_learner_recovers_a_previously_published_flat_retirement() {
     let previous =
-        std::env::var("NEXUS_RECOVERY_PREVIOUS_BINARY").expect("previous cluster binary");
-    check_returning_learner(Founder::Boot, &previous).await;
+        std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").expect("previous cluster binary");
+    check_returning_learner(Founder::Boot, &previous, [&previous, common::bin()]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn a_returning_released_learner_drops_a_zone_this_build_deleted() {
+    let previous =
+        std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").expect("previous cluster binary");
+    check_returning_learner(Founder::Boot, common::bin(), [&previous; 2]).await;
 }
 
 #[derive(Clone, Copy)]
@@ -37,7 +46,9 @@ enum Founder {
     Operator,
 }
 
-async fn check_returning_learner(founder_kind: Founder, publisher: &str) {
+/// `publisher` founds the cluster and deletes the zone. `learner` names the
+/// binary the learner runs before it stops and the one it returns with.
+async fn check_returning_learner(founder_kind: Founder, publisher: &str, learner: [&str; 2]) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let fdata = tmp.path().join("f-data").to_string_lossy().into_owned();
     let fid = tmp.path().join("f-id").to_string_lossy().into_owned();
@@ -108,7 +119,7 @@ async fn check_returning_learner(founder_kind: Founder, publisher: &str) {
         ("NEXUS_JOIN_TOKEN", token.as_str()),
         ("RUST_LOG", LOG_FILTER),
     ];
-    let mut joiner = Daemon::spawn_binary(publisher, &["--bind-addr", &jadv], &joiner_env);
+    let mut joiner = Daemon::spawn_binary(learner[0], &["--bind-addr", &jadv], &joiner_env);
     // The joiner must ALSO hold a control-zone learner replica BEFORE it
     // goes down — that local replica is how the deletion epoch reaches it
     // while it is offline (the data-plane fan-out it is about to miss).
@@ -181,7 +192,7 @@ async fn check_returning_learner(founder_kind: Founder, publisher: &str) {
         "the DELETED answer must carry the recorded epoch"
     );
 
-    let mut joiner2 = Daemon::spawn(&["--bind-addr", &jadv], &joiner_env);
+    let mut joiner2 = Daemon::spawn_binary(learner[1], &["--bind-addr", &jadv], &joiner_env);
     joiner2
         .wait_for_log("ZoneRuntimeService live", BUDGET)
         .await

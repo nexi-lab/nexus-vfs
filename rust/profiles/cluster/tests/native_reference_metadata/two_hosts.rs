@@ -10,8 +10,11 @@
 //! JSON argv array invoking the remote test executable via a stdin/stdout launcher.
 //! Its wrapper must set `NEXUS_TEST_NATIVE_WORKER=1` and forward the test arguments.
 use super::{
-    authorized_reader::assert_read_denied, common, range_timing, remote_directory, DiskHost, Vfs,
-    BUDGET,
+    authorized_reader::{
+        assert_name_conflict, assert_read_denied, device_files::assert_device_bytes,
+        wait_for_reader_grants,
+    },
+    common, range_timing, remote_directory, DiskHost, Vfs, BUDGET,
 };
 use kernel::kernel::vfs_proto::ReadRequest;
 use lib::transport_primitives::{
@@ -239,15 +242,33 @@ async fn registered_files_across_hosts() {
     for client in [&mut left, &mut right] {
         assert_read_denied(client, LEFT).await;
     }
-    host.grant_reader(
-        &http,
-        &[ROOT, LEFT, RIGHT, range_timing::SMALL, range_timing::LARGE],
-    )
-    .await;
+    let paths = [ROOT, LEFT, RIGHT, range_timing::SMALL, range_timing::LARGE];
+    host.grant_reader(&http, &paths).await;
+    tokio::join!(
+        wait_for_reader_grants(&mut left, &paths),
+        wait_for_reader_grants(&mut right, &paths)
+    );
     verify_files(&mut left, &mut right, b"first disk").await;
     std::fs::write(host.disk.join("left-note"), b"fresh disk").unwrap();
     verify_files(&mut left, &mut right, b"fresh disk").await;
     assert!(!host.disk.join("right-note").exists());
+    let local_namesake = b"local namesake";
+    std::fs::write(host.disk.join("right-note"), local_namesake).unwrap();
+    for client in [&mut left, &mut right] {
+        let ordinary = client
+            .rpc()
+            .read(ReadRequest {
+                path: RIGHT.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(ordinary.is_error && ordinary.content.is_empty());
+        assert_name_conflict(&ordinary.error_payload);
+        assert_device_bytes(client, identities[0].get(), RIGHT, local_namesake).await;
+        assert_device_bytes(client, identities[1].get(), RIGHT, RIGHT_BYTES).await;
+    }
     range_timing::measure(&mut left).await;
     worker.finish();
     let offline = left

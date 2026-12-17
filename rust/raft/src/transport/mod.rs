@@ -112,7 +112,15 @@ mod client;
 mod server;
 pub(crate) use server::PreparedRaftListener;
 #[cfg(all(feature = "grpc", has_protos))]
+mod mount_authority;
+#[cfg(all(feature = "grpc", has_protos))]
+mod remote_mount;
+#[cfg(all(feature = "grpc", has_protos))]
+mod replication_replies;
+#[cfg(all(feature = "grpc", has_protos))]
 mod snapshot_transfer;
+#[cfg(all(feature = "grpc", has_protos))]
+pub use mount_authority::{MountAuthority, PublishedMountSource};
 #[cfg(all(feature = "grpc", has_protos))]
 mod transport_loop;
 
@@ -139,7 +147,7 @@ pub use transport_loop::TransportLoop;
 #[cfg(all(feature = "grpc", has_protos))]
 mod proposal_client;
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) use proposal_client::{forward_propose, ForwardClient};
+pub(crate) use proposal_client::{forward_propose, forward_zone_operation, ForwardClient};
 
 /// Submit `command` to the node at `endpoint` as an original request
 /// (`forwarded=false`): that node admits it as coming from this node and may
@@ -185,6 +193,7 @@ fn propose_request(
         zone_id: zone_id.to_string(),
         raw_command,
         forwarded,
+        zone_operation: None,
     });
     request.set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
     Ok(request)
@@ -221,6 +230,39 @@ pub(crate) async fn member_addresses_at(
         .collect())
 }
 
+/// Whether the replica of `zone_id` at `endpoint` has its mount reader
+/// prepared, as that node's `GetClusterInfo` reports its own store. A node on
+/// the previous release reports no readers and has none, and a node that
+/// holds no replica of the zone has none either.
+///
+/// A node that could not be connected to fails with
+/// [`crate::raft::RaftError::NotSubmitted`]; any other failure is an answer
+/// that says nothing about the store.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) async fn mount_reader_prepared_at(
+    config: &ClientConfig,
+    endpoint: &str,
+    zone_id: &str,
+) -> crate::raft::Result<bool> {
+    let answer = connect_api_client(config, endpoint)
+        .await?
+        .with_zone_id(zone_id.to_string())
+        .get_cluster_info()
+        .await;
+    let info = match answer {
+        Ok(info) => info,
+        Err(TransportError::Status(status)) if status.code() == tonic::Code::NotFound => {
+            return Ok(false)
+        }
+        Err(error) => return Err(crate::raft::RaftError::Transport(error.to_string())),
+    };
+    let mount_reader =
+        proto::StorageReader::from(crate::raft::MemberReader::MountReferences) as i32;
+    Ok(info
+        .storage_readers
+        .is_some_and(|readers| readers.prepared.contains(&mount_reader)))
+}
+
 /// Connect an API client with short timeouts — fail fast on an unreachable
 /// node.
 ///
@@ -246,6 +288,10 @@ async fn connect_api_client(
 
 #[cfg(all(feature = "grpc", has_protos))]
 pub(super) const NOT_LEADER_ERROR: &str = "Not the leader";
+
+/// The refusal of a request in which the receiver found no command.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(super) const NO_COMMAND_ERROR: &str = "No command provided";
 
 #[cfg(all(feature = "grpc", has_protos))]
 fn proposal_refusal(reason: String) -> proto::nexus::raft::ProposeResponse {
@@ -373,10 +419,13 @@ pub(crate) enum ReplicaOpen {
 
 /// Open the consensus history before the state machine on both full replicas and
 /// witnesses. An allocated replica must resume its original consensus history.
+/// `upgrade` says whether the history may leave the format the previous
+/// release reads.
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) fn open_zone_stores(
     zone_dir: &std::path::Path,
     mode: ReplicaOpen,
+    upgrade: crate::raft::StorageUpgrade,
 ) -> Result<(crate::raft::RaftStorage, crate::storage::RedbStore)> {
     use crate::{raft::RaftStorage, storage::RedbStore};
     let open_error = |path: &std::path::Path, error: crate::storage::StorageError| {
@@ -407,7 +456,7 @@ pub(crate) fn open_zone_stores(
         TransportError::Connection(format!("cannot open Raft history: {error}"))
     })?;
     let machine = RedbStore::open(&sm_path).map_err(|error| open_error(&sm_path, error))?;
-    Ok((raft, machine))
+    Ok((raft.governed_by(upgrade), machine))
 }
 
 /// A started zone: its route book and the tasks that run it.
@@ -794,6 +843,10 @@ pub mod proto {
                 MemberReader::OriginalMountTarget => Self::OriginalMountTarget,
                 MemberReader::OriginalMountAdoption => Self::OriginalMountAdoption,
                 MemberReader::OriginalMountReconciliation => Self::OriginalMountReconciliation,
+                MemberReader::FoundingMountGrants => Self::FoundingMountGrants,
+                MemberReader::MountUnlink => Self::MountUnlink,
+                MemberReader::MountReplacement => Self::MountReplacement,
+                MemberReader::MetadataPresence => Self::MetadataPresence,
             }
         }
     }

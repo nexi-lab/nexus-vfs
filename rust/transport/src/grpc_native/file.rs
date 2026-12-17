@@ -6,8 +6,8 @@ use kernel::kernel::vfs_proto::{NativeFileReadRequest, StatResponse};
 use kernel::kernel::{KernelError, OperationContext, PreparedRead, PreparedStat, SysReadResult};
 use tonic::Request;
 
-struct ObservedFile {
-    stat: StatResponse,
+pub(super) struct ObservedFile {
+    pub(super) stat: StatResponse,
     member: Option<NativeMember>,
 }
 
@@ -29,6 +29,9 @@ impl VfsServiceImpl {
         for (path, stat) in paths.iter().zip(prepared) {
             results.push(match stat {
                 PreparedStat::Observed(stat) => stat_response(stat),
+                PreparedStat::Remote(selected) => {
+                    self.published_stat(&selected, cert.as_deref(), ctx).await?
+                }
                 PreparedStat::Native { zone, sources } => {
                     self.observe_native_file(path, &zone, sources, ctx, cert.as_deref())
                         .await?
@@ -39,7 +42,7 @@ impl VfsServiceImpl {
         Ok(results)
     }
 
-    async fn observe_native_file(
+    pub(super) async fn observe_native_file(
         &self,
         path: &str,
         zone: &str,
@@ -88,9 +91,7 @@ impl VfsServiceImpl {
         };
         if let Some((second, _)) = found.next() {
             if !(first.is_directory && second.is_directory && found.all(|(s, _)| s.is_directory)) {
-                return Err(KernelError::InvalidPath(format!(
-                    "multiple native entries at {path}"
-                )));
+                return Err(KernelError::AmbiguousPath(path.to_owned()));
             }
             return Ok(ObservedFile {
                 stat: stat_response(Some(
@@ -147,12 +148,18 @@ impl VfsServiceImpl {
         request: &Request<T>,
         inputs: Vec<kernel::kernel::ReadRequest>,
         ctx: &OperationContext,
+        device: Option<std::num::NonZeroU64>,
     ) -> Result<Vec<Result<SysReadResult, KernelError>>, tonic::Status> {
         let kernel = self.kernel.clone();
         let caller = ctx.clone();
-        let (prepared, inputs) =
-            run_blocking(move || (kernel.prepare_shared_batch_reads(&inputs, &caller), inputs))
-                .await?;
+        let (prepared, inputs) = run_blocking(move || {
+            let reads = match device {
+                Some(id) => kernel.prepare_device_reads(&inputs, &caller, id),
+                None => kernel.prepare_shared_batch_reads(&inputs, &caller),
+            };
+            (reads, inputs)
+        })
+        .await?;
         let cap = self
             .kernel
             .read_batch_max_aggregate_bytes()
@@ -205,22 +212,57 @@ impl VfsServiceImpl {
         Ok(result)
     }
 
-    async fn finish_file_read(
+    pub(super) async fn finish_file_read(
         &self,
-        prepared: PreparedRead,
+        mut prepared: PreparedRead,
         path: &str,
         ctx: &OperationContext,
         range: contracts::FileRange,
         budget: usize,
         certificate: Option<&[u8]>,
     ) -> Result<SysReadResult, KernelError> {
-        let (zone, sources, origin) = match prepared {
-            PreparedRead::Ready(read) => return Ok(read),
-            PreparedRead::Native {
-                zone,
-                sources,
-                origin,
-            } => (zone, sources, origin),
+        use kernel::kernel::vfs_proto::mounted_file_read_response::Result as ReadReply;
+        let (zone, sources, origin) = loop {
+            match prepared {
+                PreparedRead::Ready(read) => return Ok(read),
+                PreparedRead::Native {
+                    zone,
+                    sources,
+                    origin,
+                } => break (zone, sources, origin),
+                PreparedRead::Mounted { selected, origin } => {
+                    let member = self
+                        .authorize_published_member(&selected, certificate, ctx)
+                        .await?;
+                    let (origin, redirect) = run_blocking(move || {
+                        let link = origin.admitted_link(&selected)?;
+                        Ok::<_, KernelError>((origin, link))
+                    })
+                    .await
+                    .map_err(unavailable)??;
+                    if let Some(link) = redirect {
+                        prepared = link;
+                        continue;
+                    }
+                    match member.read(range, budget).await? {
+                        ReadReply::Link(target) => {
+                            prepared = run_blocking(move || origin.follow(&target))
+                                .await
+                                .map_err(unavailable)??;
+                        }
+                        ReadReply::File(f) => {
+                            return Ok(SysReadResult {
+                                data: Some(f.content),
+                                entry_type: kernel::meta_store::DT_REG,
+                                post_hook_needed: origin.post_hook_needed() || f.post_hook_needed,
+                                content_id: (!f.content_id.is_empty()).then_some(f.content_id),
+                                gen: f.gen,
+                                stream_next_offset: None,
+                            })
+                        }
+                    }
+                }
+            }
         };
         let observed = self
             .observe_native_file(path, &zone, sources, ctx, certificate)

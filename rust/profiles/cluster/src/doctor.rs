@@ -313,12 +313,23 @@ pub(super) fn stopped_replica(
     Ok(nexus_raft::raft::ZonePersistence::open(data_dir, zone)?)
 }
 
-pub(super) fn published_mounts(data_dir: &Path, zone: &str) -> Result<()> {
-    let replica = stopped_replica(data_dir, zone)?;
-    let image = nexus_raft::raft::mount_parent::inspect_published_mounts(&replica)
-        .with_context(|| format!("inspect published mounts for '{zone}'"))?;
+pub(super) fn published_mounts(data_dir: &Path, selected: Option<&str>) -> Result<()> {
+    let mut images = Vec::new();
+    for (zone, _) in discover_zones(data_dir, selected)? {
+        let replica = nexus_raft::raft::ZonePersistence::open(data_dir, &zone)?;
+        let image = nexus_raft::raft::mount_parent::inspect_published_mounts(&replica)
+            .with_context(|| format!("inspect published mounts for '{zone}'"))?;
+        images.push(image);
+    }
     let mut out = std::io::stdout().lock();
-    serde_json::to_writer(&mut out, &image)?;
+    if let Some(zone) = selected {
+        let image = images
+            .first()
+            .with_context(|| format!("no zone '{zone}' found under {}", data_dir.display()))?;
+        serde_json::to_writer(&mut out, image)?;
+    } else {
+        serde_json::to_writer(&mut out, &images)?;
+    }
     writeln!(out)?;
     Ok(())
 }

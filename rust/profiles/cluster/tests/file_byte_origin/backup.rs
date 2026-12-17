@@ -1,4 +1,4 @@
-use super::common;
+use super::{common, elected_zone, node_tls, BUDGET};
 #[path = "backup/disks.rs"]
 mod disks;
 #[path = "backup/mounts.rs"]
@@ -10,41 +10,8 @@ use nexus_raft::raft::{
     file_publication_trials::{ImportPage, Operation, PAGE},
     Command, CommandResult,
 };
-use nexus_raft::transport::TlsConfig;
 use serde_json::{json, Value};
-use std::{fs, path::Path, process::Command as Cli, time::Duration};
-
-const BUDGET: Duration = Duration::from_secs(60);
-
-fn node_tls(data: &Path) -> TlsConfig {
-    let tls = data.join("tls");
-    TlsConfig {
-        ca_pem: fs::read(tls.join("ca.pem")).unwrap(),
-        cert_pem: fs::read(tls.join("node.pem")).unwrap(),
-        key_pem: fs::read(tls.join("node-key.pem")).unwrap(),
-    }
-}
-
-async fn elected_zone(data: &Path, port: u16, zone: &str) -> nexus_raft::transport::RaftApiClient {
-    use lib::transport_primitives::SharedTlsConfig;
-    use nexus_raft::transport::{ClientConfig, RaftApiClient};
-    let config = ClientConfig {
-        tls: SharedTlsConfig::new(Some(node_tls(data))),
-        ..Default::default()
-    };
-    let mut client = RaftApiClient::connect(&format!("https://127.0.0.1:{port}"), config)
-        .await
-        .unwrap()
-        .with_zone_id(zone.into());
-    tokio::time::timeout(BUDGET, async {
-        while !client.get_cluster_info().await.unwrap().is_leader {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the released zone elects its original voter");
-    client
-}
+use std::{fs, path::Path, process::Command as Cli};
 
 async fn open_node(
     binary: &str,
@@ -54,11 +21,38 @@ async fn open_node(
     open_node_with_topology(binary, root, port, &["--cluster-init", "base"]).await
 }
 
+/// This build without the storage option, for a home the previous release
+/// opens next. A founder that may upgrade asks for owned startup mounts, which
+/// take `root` out of the released format. Without the option they are flat.
+async fn open_node_in_released_format(
+    root: &Path,
+    port: u16,
+) -> (common::Daemon, common::ZoneRuntime, common::Vfs) {
+    start_node(
+        common::bin(),
+        root,
+        port,
+        &["--cluster-init", "base"],
+        &[(common::STORAGE_UPGRADE, "false")],
+    )
+    .await
+}
+
 async fn open_node_with_topology(
     binary: &str,
     root: &Path,
     port: u16,
     topology: &[&str],
+) -> (common::Daemon, common::ZoneRuntime, common::Vfs) {
+    start_node(binary, root, port, topology, &[]).await
+}
+
+async fn start_node(
+    binary: &str,
+    root: &Path,
+    port: u16,
+    topology: &[&str],
+    options: &[(&str, &str)],
 ) -> (common::Daemon, common::ZoneRuntime, common::Vfs) {
     let address = format!("127.0.0.1:{port}");
     let data = root.join("data");
@@ -77,8 +71,9 @@ async fn open_node_with_topology(
         disk.to_str().unwrap(),
     ];
     args.extend_from_slice(topology);
-    let mut daemon =
-        common::Daemon::spawn_binary(binary, &args, &[("RUST_LOG", common::LOG_FILTER)]);
+    let mut env = vec![("RUST_LOG", common::LOG_FILTER)];
+    env.extend_from_slice(options);
+    let mut daemon = common::Daemon::spawn_binary(binary, &args, &env);
     daemon.wait_ready(BUDGET).await.unwrap();
     let tls = node_tls(&data);
     let operator =
@@ -89,7 +84,7 @@ async fn open_node_with_topology(
 }
 
 fn inspect(data: &Path, zone: &str, mode: &[&str]) -> std::process::Output {
-    Cli::new(common::bin())
+    common::nexusd()
         .arg("--data-dir")
         .arg(data)
         .args(["doctor", "--zone", zone])
@@ -161,6 +156,7 @@ fn submit_import(data: &Path, zone_id: &str, attempts: &[(&str, &[u8], [u8; 32],
         None,
     )
     .unwrap();
+    manager.allow_storage_upgrade();
     let zone = manager.get_zone(zone_id).unwrap();
     assert!(zone.wait_for_leader(BUDGET));
     let group = zone.consensus_node();

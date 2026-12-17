@@ -1,4 +1,5 @@
 use super::*;
+use kernel::kernel::vfs_proto::zone_mount_request::Target::TargetZoneId;
 use kernel::kernel::vfs_proto::ZoneMutationHeader;
 
 fn private_root() -> (Arc<ZoneManager>, tempfile::TempDir) {
@@ -72,22 +73,29 @@ fn local_runtime_refuses_global_authority_before_recording_intent() {
         }),
         backend.zone_mount(&ZoneMountRequest {
             mutation: header("remote-parent"),
-            parent_zone_id: "data-zone".into(),
+            parent: Some("data-zone".into()),
             mount_path: "/nested".into(),
-            target_zone_id: "other-zone".into(),
+            target: Some(TargetZoneId("other-zone".into())),
             ..Default::default()
         }),
         backend.zone_unmount(&ZoneUnmountRequest {
             mutation: header("remote-unmount"),
-            parent_zone_id: "data-zone".into(),
+            parent: Some(
+                kernel::kernel::vfs_proto::zone_unmount_request::Parent::ParentNamespace(
+                    kernel::kernel::vfs_proto::PhysicalMountParent {
+                        zone_id: "data-zone".into(),
+                        parent_id: uuid::Uuid::new_v4().to_string(),
+                    },
+                ),
+            ),
             mount_path: "/nested".into(),
             ..Default::default()
         }),
         backend.zone_mount(&ZoneMountRequest {
             mutation: header("control-mount"),
-            parent_zone_id: contracts::ROOT_ZONE_ID.into(),
+            parent: Some(contracts::ROOT_ZONE_ID.into()),
             mount_path: "/control".into(),
-            target_zone_id: contracts::CONTROL_ZONE_ID.into(),
+            target: Some(TargetZoneId(contracts::CONTROL_ZONE_ID.into())),
             ..Default::default()
         }),
     ];
@@ -135,6 +143,7 @@ fn local_executor_retains_aged_pending_across_backend_instances() {
         updated_at_ms: 0,
         mount_retirement: None,
         namespace_mount: None,
+        pending_membership: None,
     };
     let root = manager.get_zone(contracts::ROOT_ZONE_ID).unwrap();
     let storage = crate::control_state_store::ControlStateStore::new(
@@ -143,12 +152,12 @@ fn local_executor_retains_aged_pending_across_backend_instances() {
         contracts::CONTROL_NS_ZONE_OPS,
     );
     let original = serde_json::to_vec(&record).unwrap();
-    storage.put(operation, &original).unwrap();
+    assert!(storage.put_if_absent(operation, &original).unwrap());
     let executing = first.local_execution().unwrap();
     assert!(executing.is_some());
     let request = ZoneUnmountRequest {
         mutation: header(operation),
-        parent_zone_id: contracts::ROOT_ZONE_ID.into(),
+        parent: Some(contracts::ROOT_ZONE_ID.into()),
         mount_path: "/absent".into(),
         ..Default::default()
     };

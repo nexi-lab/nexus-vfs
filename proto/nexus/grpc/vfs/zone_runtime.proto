@@ -100,15 +100,36 @@ message ZoneStatusRequest {
 message ZoneMountRequest {
   string auth_token = 1;
   ZoneMutationHeader mutation = 2;
-  string parent_zone_id = 3;
+  oneof parent {
+    string parent_zone_id = 3;
+    PhysicalMountParent parent_namespace = 7;
+  }
   string mount_path = 4;
-  string target_zone_id = 5;
+  oneof target {
+    string target_zone_id = 5;
+    PhysicalMountTarget target_volume = 6;
+  }
+}
+
+// An enrolled physical volume observed through a quorum-confirmed mount-target query.
+message PhysicalMountTarget {
+  string zone_id = 1;
+  string target_id = 2; // UUID
+}
+
+// The namespace observed at a quorum of the original parent.
+message PhysicalMountParent {
+  string zone_id = 1;
+  string parent_id = 2; // UUID
 }
 
 message ZoneUnmountRequest {
   string auth_token = 1;
   ZoneMutationHeader mutation = 2;
-  string parent_zone_id = 3;
+  oneof parent {
+    string parent_zone_id = 3;
+    PhysicalMountParent parent_namespace = 5;
+  }
   string mount_path = 4;
 }
 

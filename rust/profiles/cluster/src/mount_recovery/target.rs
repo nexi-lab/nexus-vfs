@@ -1,6 +1,5 @@
 //! Enroll an original target voter and confirm its existing Raft receipt.
 use super::{
-    enrolled,
     manifest::{Backup, Replica},
     ready_group, working, VerifiedMountReplica,
 };
@@ -8,7 +7,7 @@ use crate::CommonArgs;
 use anyhow::{ensure, Context, Result};
 use nexus_raft::{
     raft::{
-        mount_backup::{MountBackup, MountEnrollment, PreparedMountReplica, VerifiedMountTarget},
+        mount_backup::{MountBackup, PreparedMountReplica, VerifiedMountTarget},
         mount_references::{Decision, Operation},
         ZonePersistence,
     },
@@ -27,15 +26,15 @@ pub(crate) struct TargetArgs {
     /// Separate stopped backup containing the original zones used by this command.
     #[arg(long)]
     pub(super) backup_dir: PathBuf,
-    /// Stable UUID for this original target. Reuse it on every invocation.
+    /// Original target UUID. Required when neither the backup nor its enrollment has one.
     #[arg(long)]
-    pub(super) target_id: Uuid,
+    pub(super) target_id: Option<Uuid>,
 }
 
 impl TargetArgs {
     pub(super) fn manifest_path(&self) -> Result<&Path> {
         ensure!(
-            !self.target_id.is_nil(),
+            !self.target_id.is_some_and(|id| id.is_nil()),
             "original target IDs must be nonzero"
         );
         Ok(&self.manifest)
@@ -64,7 +63,7 @@ pub(crate) fn enroll(common: CommonArgs, request: TargetArgs) -> Result<()> {
 
 pub(super) struct Target<'a> {
     image: &'a Replica,
-    id: Uuid,
+    pub(super) id: Uuid,
     prepared: Option<PreparedMountReplica>,
 }
 
@@ -72,24 +71,37 @@ impl<'a> Target<'a> {
     pub(super) fn prepare(
         working: &Path,
         image: &'a Replica,
-        id: Uuid,
+        requested: Option<Uuid>,
         source: Option<&VerifiedMountReplica>,
     ) -> Result<Self> {
-        if let Some(source) = source {
-            source.original_mount_target()?;
+        let archived = source
+            .map(|cut| cut.original_mount_target())
+            .transpose()?
+            .and_then(|target| target.physical_target);
+        if let (Some(physical), Some(id)) = (archived, requested) {
+            ensure!(
+                physical == id,
+                "original target backup identifies {physical}, requested {id}"
+            );
         }
-        let prepared = if enrolled(working, image, MountEnrollment::Target(id))? {
+        let disk = ZonePersistence::open(working, &image.zone)?;
+        let backup = image.backup();
+        let enrolled = backup.enrolled_target_at(&disk)?;
+        ensure!(
+            source.is_some() || enrolled.is_some(),
+            "target '{}' needs its original backup or the matching committed enrollment",
+            image.zone
+        );
+        let id = archived.or(requested).or(enrolled)
+            .context("the verified original has no physical target ID: supply --target-id for its first enrollment")?;
+        let prepared = if let Some(registered) = enrolled {
+            ensure!(
+                registered == id,
+                "matching committed enrollment identifies {registered}, requested {id}"
+            );
             None
         } else {
-            ensure!(
-                source.is_some(),
-                "target '{}' needs its original backup or the matching committed enrollment",
-                image.zone
-            );
-            Some(PreparedMountReplica::read(
-                &ZonePersistence::open(working, &image.zone)?,
-                image.backup(),
-            )?)
+            Some(PreparedMountReplica::read(&disk, backup)?)
         };
         Ok(Self {
             image,

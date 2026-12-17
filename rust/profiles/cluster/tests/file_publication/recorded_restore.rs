@@ -75,7 +75,11 @@ fn restore_selects_retained_pages_and_rejects_a_changed_mount_target() {
     let view = after.published_file_view().unwrap().unwrap();
     assert_eq!(view.objects_and_stages().unwrap(), counts);
     let row = FileMetadata::decode(view.metadata(key).unwrap().unwrap().as_slice()).unwrap();
-    assert_eq!(view.head_body(key, &row.content_id).unwrap(), first);
+    assert_eq!(
+        view.head_body(key, &row.content_id, contracts::FileRange::WHOLE)
+            .unwrap(),
+        first
+    );
     let back = w
         .files
         .restore_recorded_body(path, owner, position, VersionSide::After)

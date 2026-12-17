@@ -26,6 +26,8 @@ const MEMBER_READERS_WIDE: &[u8] = b"member-readers-v2\0";
 const MOUNT_READER: &[u8] = b"mount-references-v1\0";
 
 const ORIGINAL_PARENT_READER: &[u8] = b"original-mount-parent-v1\0";
+const REPLACEMENT_READER: &[u8] = b"mount-replacement-v1\0";
+const UNLINK_READER: &[u8] = b"mount-unlink-v1\0";
 const WITHDRAWAL_READER: &[u8] = b"mount-withdrawals-v1\0";
 const DECLARATION_READER: &[u8] = b"mount-declarations-v1\0";
 const RECEIPT_READER: &[u8] = b"mount-receipts-v1\0";
@@ -35,6 +37,8 @@ const PARENT_READER: &[u8] = b"mount-parent-v1\0";
 struct ReaderDomains<'a> {
     selected_members: u16,
     originals: bool,
+    unlinks: bool,
+    replacements: bool,
     withdrawals: bool,
     declarations: bool,
     reported: bool,
@@ -74,6 +78,10 @@ impl<'a> ReaderDomains<'a> {
         if selected_members != known {
             return Err(storage_error("unknown membership reader selection"));
         }
+        let replacements = bytes.strip_prefix(REPLACEMENT_READER);
+        let bytes = replacements.unwrap_or(bytes);
+        let unlinks = bytes.strip_prefix(UNLINK_READER);
+        let bytes = unlinks.unwrap_or(bytes);
         let originals = bytes.strip_prefix(ORIGINAL_PARENT_READER);
         let bytes = originals.unwrap_or(bytes);
         let withdrawals = bytes.strip_prefix(WITHDRAWAL_READER);
@@ -89,6 +97,8 @@ impl<'a> ReaderDomains<'a> {
         Ok(Self {
             selected_members,
             originals: originals.is_some(),
+            unlinks: unlinks.is_some(),
+            replacements: replacements.is_some(),
             withdrawals: withdrawals.is_some(),
             declarations: declarations.is_some(),
             reported: reports.is_some(),
@@ -114,6 +124,12 @@ impl<'a> ReaderDomains<'a> {
                 bytes.extend_from_slice(MEMBER_READERS_WIDE);
                 bytes.extend_from_slice(&self.selected_members.to_be_bytes());
             }
+        }
+        if self.replacements {
+            bytes.extend_from_slice(REPLACEMENT_READER);
+        }
+        if self.unlinks {
+            bytes.extend_from_slice(UNLINK_READER);
         }
         if self.originals {
             bytes.extend_from_slice(ORIGINAL_PARENT_READER);
@@ -217,6 +233,22 @@ fn validate_requirement(
     {
         return Err(RaftError::Config(
             "membership selection requires a prepared member reader".into(),
+        ));
+    }
+    if domains.replacements
+        && (!domains.declarations
+            || (policy != MembershipPolicy::FixedLocal && !readers.mount_replacement))
+    {
+        return Err(storage_error(
+            "mount replacement requires a qualified declaration reader",
+        ));
+    }
+    if domains.unlinks
+        && (!domains.withdrawals
+            || (policy != MembershipPolicy::FixedLocal && !readers.mount_unlink))
+    {
+        return Err(storage_error(
+            "mount unlink requires a qualified parent reader",
         ));
     }
     if domains.withdrawals
@@ -378,6 +410,16 @@ impl FullStateMachine {
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn require_mount_replacement(&self, txn: &redb::WriteTransaction) -> Result<()> {
+        self.require_namespace_reader(txn, |d| &mut d.replacements)
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn require_mount_unlink(&self, txn: &redb::WriteTransaction) -> Result<()> {
+        self.require_namespace_reader(txn, |d| &mut d.unlinks)
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(super) fn require_mount_withdrawals(&self, txn: &redb::WriteTransaction) -> Result<()> {
         self.require_namespace_reader(txn, |d| &mut d.withdrawals)
     }
@@ -417,6 +459,8 @@ impl FullStateMachine {
             (domains.reported, MemberReader::MountReceipts),
             (domains.declarations, MemberReader::MountDeclarations),
             (domains.withdrawals, MemberReader::MountWithdrawals),
+            (domains.unlinks, MemberReader::MountUnlink),
+            (domains.replacements, MemberReader::MountReplacement),
             (domains.originals, MemberReader::OriginalMountAdoption),
         ] {
             if active {
@@ -439,18 +483,14 @@ impl FullStateMachine {
             MemberReader::ParentMounts => domains.parent,
             MemberReader::MountReceipts => domains.reported,
             MemberReader::MountWithdrawals => domains.withdrawals,
+            MemberReader::MountUnlink => domains.unlinks,
+            MemberReader::MountReplacement => domains.replacements,
             MemberReader::MountDeclarations => domains.declarations,
             _ => false,
         })
     }
 
-    pub(crate) fn accepts_mount_withdrawals(&self) -> Result<bool> {
-        Ok(
-            ReaderDomains::decode(self.control_state.get(&requirement_key())?.as_deref())?
-                .withdrawals,
-        )
-    }
-
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn accepts_mount_declarations(&self) -> Result<bool> {
         Ok(
             ReaderDomains::decode(self.control_state.get(&requirement_key())?.as_deref())?
@@ -458,6 +498,7 @@ impl FullStateMachine {
         )
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn reports_mounts(&self) -> Result<bool> {
         Ok(ReaderDomains::decode(self.control_state.get(&requirement_key())?.as_deref())?.reported)
     }
@@ -472,6 +513,7 @@ impl FullStateMachine {
         let domains = ReaderDomains::decode(marker.as_ref().map(|v| v.value()))?;
         Ok(super::mount_parent::ReaderFeatures {
             receipts: domains.reported,
+            replacements: domains.replacements,
             declarations: domains.declarations,
             withdrawals: domains.withdrawals,
         })
@@ -585,23 +627,26 @@ impl FullStateMachine {
             .transpose()?;
         let domains = ReaderDomains::decode(snapshot.control_state.get(&marker).copied())?;
         let current = self.control_state.get(&requirement_key())?;
-        let selected = ReaderDomains::decode(current.as_deref())?.selected_members;
+        let current = ReaderDomains::decode(current.as_deref())?;
         if snapshot.last_applied >= self.last_applied_index()
-            && selected & !domains.selected_members != 0
+            && current.selected_members & !domains.selected_members != 0
         {
             return Err(storage_error(
                 "snapshot removes a committed membership reader",
             ));
         }
         if domains.parent != incoming.is_some()
-            || (domains.reported || domains.declarations || domains.withdrawals) && !domains.parent
+            || (domains.reported || domains.declarations || domains.withdrawals || domains.unlinks)
+                && !domains.parent
             || (snapshot.last_applied >= self.last_applied_index()
                 && (self
                     .mount_parent_identity()?
                     .is_some_and(|parent| incoming.as_ref() != Some(&parent))
-                    || self.reports_mounts()? && !domains.reported
-                    || self.accepts_mount_declarations()? && !domains.declarations
-                    || self.accepts_mount_withdrawals()? && !domains.withdrawals))
+                    || current.reported && !domains.reported
+                    || current.declarations && !domains.declarations
+                    || current.replacements && !domains.replacements
+                    || current.unlinks && !domains.unlinks
+                    || current.withdrawals && !domains.withdrawals))
         {
             return Err(storage_error(
                 "snapshot changes the committed mount parent identity or receipt format",
@@ -650,6 +695,17 @@ fn snapshot_activation(
     )
 }
 
+#[cfg(feature = "consensus")]
+pub(crate) fn snapshot_selects_metadata_presence(data: &[u8]) -> Result<bool> {
+    if data.is_empty() {
+        return Ok(false);
+    }
+    let snapshot = SnapshotView::decode(data)?;
+    let key = String::from_utf8(requirement_key()).map_err(storage_error)?;
+    let domains = ReaderDomains::decode(snapshot.control_state.get(&key).copied())?;
+    Ok(crate::raft::MemberReader::MetadataPresence.included(domains.selected_members))
+}
+
 pub(super) fn validate_witness_image(
     data: &[u8],
     policy: MembershipPolicy,
@@ -678,6 +734,8 @@ pub(super) fn validate_snapshot_reader(
     let domains = ReaderDomains::decode(floor)?;
     let mount_active = domains.target;
     validate_requirement(floor, policy, readers)?;
+    #[cfg(all(feature = "grpc", has_protos))]
+    FullStateMachine::validate_declared_replacements(snapshot, domains.replacements)?;
     validate_owned_namespaces(
         policy,
         active && readers.replica_control,
