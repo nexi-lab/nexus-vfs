@@ -1462,10 +1462,12 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
 
     /// Read for a decision the released daemon takes where it has applied.
     ///
-    /// A group commits what the released format cannot hold only after every
-    /// member's store has left that format. A store still in it therefore
-    /// answers in full where this replica has applied. Any other store
-    /// answers at a quorum-confirmed point.
+    /// A group commits a parent's identity, a declared mount, a grant or a
+    /// mount reference only after every member's store holds the reader for
+    /// it, which takes the store out of the released format. A store that
+    /// keeps that format for the life of this process therefore answers these
+    /// decisions in full where this replica has applied. A store that has
+    /// left the format, or may leave it, answers at a quorum-confirmed point.
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn confirmed_unless_released<R>(
         &self,
