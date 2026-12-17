@@ -260,11 +260,11 @@ impl ZonePersistence {
         write_atomic(&self.tombstone_path, &bytes)
     }
 
-    /// Record when this local replica was created (wall-clock ms) — the
-    /// boot resurrection check's comparison point. Best-effort by design:
-    /// an unreadable/missing epoch reads as 0, which makes the check
-    /// conservative (a stale copy with epoch 0 is cleaned only by the
-    /// tombstone/60s-window paths, never resurrected as authoritative).
+    /// Record the epoch a recorded deletion must exceed to outrank this
+    /// replica: the wall-clock ms of a re-found, which dates the replica
+    /// after every deletion recorded until then, and 0 for a replica that was
+    /// founded or joined in the ordinary way, which every recorded deletion
+    /// of its zone outranks. An unreadable or missing epoch reads as 0.
     /// Written via temp-file + rename, same as the tombstone above.
     pub fn write_creation_epoch(&self, epoch_ms: u64) -> io::Result<()> {
         write_atomic(

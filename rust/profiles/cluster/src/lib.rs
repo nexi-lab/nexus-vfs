@@ -1135,10 +1135,19 @@ type BoxedServiceDeclsBuilder =
 /// Ordered: `bring_up_services` installs in list order.
 #[must_use]
 pub fn default_service_decls(ctx: &ServiceBootCtx) -> Vec<kernel::kernel::ServiceDecl> {
-    let services = vec![
-        a2a::service_decl(ctx.auth_armed),
-        managed_agent::service_decl(),
-    ];
+    let managed_agent = match std::env::var_os("NEXUS_MANAGED_CHILD_PROFILE") {
+        Some(path) if ctx.auth_armed && ctx.credential_plane.is_some() => {
+            managed_agent::service_decl_with_child_profile(path.into())
+        }
+        Some(_) => kernel::kernel::ServiceDecl {
+            name: managed_agent::SERVICE_NAME.to_string(),
+            install: Box::new(|_| {
+                Err("managed child profiles require an authenticated cluster".into())
+            }),
+        },
+        None => managed_agent::service_decl(),
+    };
+    let services = vec![a2a::service_decl(ctx.auth_armed), managed_agent];
     // Present only in a `driver-ai` build. Without it an LLM mount can be
     // created and will store a request, but nothing turns that write into
     // a completion — so the driver ships with the connectors it drives,
@@ -2093,64 +2102,59 @@ fn control_home(no_tls: bool) -> &'static str {
     }
 }
 
-/// Wire the R12 deletion-epoch source onto the zone manager's registry,
-/// bound to the epoch home (the control zone under TLS, the per-node root
-/// otherwise). Shared by the daemon's boot wire points and the offline CLI
-/// subcommands (`run_share`/`run_join`), so every path that can create or
-/// join zones consults the replicated deletion registry. `None` = the
-/// epoch zone is not hosted on this node (e.g. a first-boot founder has no
-/// control zone yet): pre-R12 behavior, no protection.
-fn wire_deletion_registry(
+/// The deletion registry over this node's replica of the epoch home (the
+/// control zone under TLS, the per-node root otherwise), installed as the
+/// registry every zone setup reads. `None` = this node hosts no epoch zone
+/// yet (a first boot founds or joins it later in boot).
+fn install_deletion_registry(
     zm: &nexus_raft::ZoneManager,
     no_tls: bool,
     node_id: u64,
 ) -> Option<Arc<nexus_raft::ZoneDeletionRegistry>> {
-    let epoch_zone = control_home(no_tls);
-    let z = zm.get_zone(epoch_zone)?;
-    let reg = Arc::new(nexus_raft::ZoneDeletionRegistry::new(
-        z.consensus_node(),
-        z.runtime_handle(),
+    let zone = zm.get_zone(control_home(no_tls))?;
+    let registry = Arc::new(nexus_raft::ZoneDeletionRegistry::new(
+        zone.consensus_node(),
+        zone.runtime_handle(),
         node_id,
     ));
-    zm.registry()
-        .set_deletion_epoch_source(Arc::clone(&reg) as Arc<dyn nexus_raft::DeletionEpochSource>);
-    Some(reg)
+    zm.registry().set_deletion_epoch_source(
+        Arc::clone(&registry) as Arc<dyn nexus_raft::DeletionEpochSource>
+    );
+    Some(registry)
 }
 
-/// Prove the epoch zone's local replica is current: commit a fresh boot
-/// marker through the leader. The put succeeds only once THIS replica has
-/// applied the marker, which implies every earlier entry — any deletion
-/// record included — has applied locally (raft replicates contiguously). An
-/// index comparison (`applied >= commit`) cannot prove this on a follower:
-/// right after a propose, the local `commit_index` is still stale, so an
-/// index check passes immediately on OLD state. Degradation on a failed or
-/// not-yet-visible put is a WARN — boot continues and the sweep runs on the
-/// local replica's current state.
-fn catch_up_epoch_zone(zm: &nexus_raft::ZoneManager, epoch_zone: &str, node_id: u64) {
-    let Some(z) = zm.get_zone(epoch_zone) else {
-        return;
-    };
-    let store = nexus_raft::control_state_store::ControlStateStore::new(
-        z.consensus_node(),
-        z.runtime_handle(),
-        contracts::CONTROL_NS_BOOT_SYNC,
-    );
-    // Fixed key, upserted: the namespace does not grow per boot (a unique key
-    // per boot would accumulate forever). The value records the boot time.
-    let marker_key = format!("boot/{node_id}");
-    let marker_value = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .to_string();
-    if let Err(e) = store.put(&marker_key, marker_value.as_bytes()) {
+/// Install the deletion registry and bring its replica to every deletion
+/// recorded before the call. The daemon's boot and the offline subcommands
+/// (`run_share`/`run_join`) share it, so every path that sets up a zone reads
+/// the same registry.
+///
+/// A node that was stopped missed what the zone committed meanwhile, and each
+/// guard that reads the registry afterwards is only as current as the
+/// replica. A zone that confirms no read leaves the replica as it is: the
+/// guards then act on the records it already holds, and the periodic sweep
+/// removes what a later record outranks.
+async fn wire_deletion_registry(
+    zm: &nexus_raft::ZoneManager,
+    no_tls: bool,
+    node_id: u64,
+) -> Option<Arc<nexus_raft::ZoneDeletionRegistry>> {
+    let registry = install_deletion_registry(zm, no_tls, node_id)?;
+    // The read blocks its thread until the zone answers, so it runs off the
+    // async workers.
+    let reader = Arc::clone(&registry);
+    let caught_up = tokio::task::spawn_blocking(move || reader.catch_up())
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|read| read);
+    if let Err(error) = caught_up {
         tracing::warn!(
-            zone = %epoch_zone,
-            error = %e,
-            "boot-sync marker not applied on this replica; the anti-resurrection \
-             sweep runs on the local replica's current state",
+            zone = %control_home(no_tls),
+            %error,
+            "the epoch zone confirmed no read; deletion guards act on the records this \
+             replica already holds",
         );
     }
+    Some(registry)
 }
 
 /// R12 runtime self-heal cadence: how often the daemon re-runs the
@@ -2270,7 +2274,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // every bootstrap signature would churn the public seams for a flag
     // that exists to be rare.
     if common.force {
-        std::env::set_var("NEXUS_FORCE_DELETED_ZONE_RECREATE", "1");
+        std::env::set_var(contracts::env::FORCE_DELETED_ZONE_RECREATE, "1");
         tracing::warn!("--force: re-founding registry-deleted zones is ENABLED");
     }
 
@@ -2604,43 +2608,19 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // the deletion registry must be consultable BEFORE the boot action
     // re-joins/resumes persisted zones, and the purge sweep must run BEFORE
     // it too. On a restarted node the control zone's local replica is on
-    // disk, so this succeeds immediately; a FIRST-boot founder has no
-    // control zone yet (it is founded later in boot) and the late wiring
+    // disk and is brought up to date here; a FIRST-boot node has no control
+    // zone yet (it is founded or joined later in boot) and the late wiring
     // at the ZoneRuntime backend re-runs this. Under `--no-tls` the
     // per-node root zone is the store (same as the auth-key store).
     let mut deletion_registry_wired: Option<Arc<nexus_raft::ZoneDeletionRegistry>> = None;
     {
         let epoch_zone = control_home(common.no_tls);
-        if let Some(reg) = wire_deletion_registry(&zm, common.no_tls, node_id) {
+        if let Some(reg) = wire_deletion_registry(&zm, common.no_tls, node_id).await {
             deletion_registry_wired = Some(reg);
             tracing::info!(
                 zone = %epoch_zone,
                 "deletion-epoch registry wired early (anti-resurrection active for boot)",
             );
-            // A restarted LEARNER of the epoch zone missed whatever was
-            // committed while it was down — the purge sweep below is only
-            // as current as this replica. PROVE the replica caught up by
-            // committing a fresh boot marker and waiting for it to become
-            // VISIBLE in the local state machine. Value visibility, not an
-            // index comparison: on a follower `commit_index` right after a
-            // propose is still stale (AppendEntries not yet arrived), so
-            // "wait applied >= commit" passes immediately on OLD state —
-            // node.rs documents exactly this trap. The marker's visibility
-            // implies every earlier entry — any deletion record included —
-            // has applied locally (raft replicates contiguously). A solo
-            // epoch zone commits locally, nothing to catch up: skip.
-            let solo = zm.zone_peers(epoch_zone).is_empty();
-            if !solo {
-                // Off the async worker (the run_enroll/sweep pattern): the
-                // catch-up blocks the calling thread for up to one proposal
-                // deadline.
-                let zm_catchup = std::sync::Arc::clone(&zm);
-                tokio::task::spawn_blocking(move || {
-                    catch_up_epoch_zone(&zm_catchup, epoch_zone, node_id)
-                })
-                .await
-                .ok();
-            }
         }
     }
     // Purge stale replicas NOW — before any boot action can rejoin them.
@@ -3635,6 +3615,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
             Some(reg) => reg,
             None => {
                 let reg = wire_deletion_registry(&zm, common.no_tls, node_id)
+                    .await
                     .expect("journal zone is resident here, so the epoch wire cannot miss");
                 zm.purge_deleted_zones();
                 reg
@@ -4022,20 +4003,7 @@ async fn run_share(
     // R12 on the CLI path too: wire the deletion registry so the guard
     // below actually consults replicated state (without this the CLI-side
     // guards would silently see "no record" forever).
-    wire_deletion_registry(&zm, common.no_tls, node_id);
-    // The wire bound a registry over THIS replica of the epoch zone — a
-    // replica that stopped when this node's daemon stopped. A deletion
-    // recorded on another member since then is invisible until the replica
-    // catches up, so prove the replica current BEFORE the guard reads it
-    // (same call the daemon's own boot makes). A no-op when the epoch zone
-    // is not hosted here. Off the async worker, the same wrap the daemon's
-    // boot uses: the catch-up blocks the calling thread for up to one
-    // proposal deadline.
-    let epoch_zone = control_home(common.no_tls);
-    let zm_catchup = std::sync::Arc::clone(&zm);
-    tokio::task::spawn_blocking(move || catch_up_epoch_zone(&zm_catchup, epoch_zone, node_id))
-        .await
-        .ok();
+    wire_deletion_registry(&zm, common.no_tls, node_id).await;
     // `share` names a brand-new zone, so the id is being chosen here and the
     // format is refused rather than warned about: unlike a resumed node, there
     // is no existing data whose only migration path is a copy.
@@ -4474,19 +4442,7 @@ async fn run_join(
     // R12 on the CLI path too: wire the deletion registry so the D9 guard
     // inside `bootstrap_or_join_zone` actually consults replicated state
     // (without this the guard would silently see "no record" forever).
-    wire_deletion_registry(&zm, common.no_tls, node_id);
-    // A rejoining node's epoch-zone replica stopped with its daemon: catch
-    // it up BEFORE the joiner's D9 guard reads it, or a deletion the
-    // founder recorded while this node was down stays invisible and the
-    // joiner would re-found the deleted zone (same call the daemon's boot
-    // makes; no-op when the epoch zone is not hosted here). Off the async
-    // worker, the same wrap the daemon's boot uses: the catch-up blocks the
-    // calling thread for up to one proposal deadline.
-    let epoch_zone = control_home(common.no_tls);
-    let zm_catchup = std::sync::Arc::clone(&zm);
-    tokio::task::spawn_blocking(move || catch_up_epoch_zone(&zm_catchup, epoch_zone, node_id))
-        .await
-        .ok();
+    wire_deletion_registry(&zm, common.no_tls, node_id).await;
 
     // Pre-#3996 (and pre-this commit) ``run_join`` only invoked
     // ``zm.join_zone(remote_zone_id, false)`` — that registers

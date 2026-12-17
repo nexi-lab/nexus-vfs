@@ -804,11 +804,6 @@ impl ZoneTransportServiceImpl {
         if !self.registry.permits_automatic_zone_join() {
             return Err(Status::not_found("zone is not admitted on this runtime"));
         }
-        if self.registry.is_auto_join_suppressed(zone_id) {
-            return Err(Status::not_found(format!(
-                "zone '{zone_id}' was recently removed on this node"
-            )));
-        }
         if !self.registry.is_resident(contracts::ROOT_ZONE_ID) {
             return Err(Status::not_found(format!(
                 "zone '{zone_id}' not found on this node"
@@ -818,8 +813,13 @@ impl ZoneTransportServiceImpl {
         // admission and membership rules.
         let handle = tokio::runtime::Handle::current();
         self.registry
-            .join_zone(zone_id, learner, &handle)
-            .map_err(|e| Status::internal(format!("failed to auto-join zone '{zone_id}': {e}")))
+            .join_zone_from_ingress(zone_id, learner, &handle)
+            .map_err(|error| match error {
+                crate::raft::SetupError::Refused(refusal) => Status::not_found(refusal),
+                crate::raft::SetupError::Failed(error) => {
+                    Status::internal(format!("failed to auto-join zone '{zone_id}': {error}"))
+                }
+            })
     }
 
     /// Admit a caller at a step boundary, before its payload is parsed.
