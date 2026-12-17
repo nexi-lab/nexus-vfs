@@ -134,6 +134,11 @@ async fn a_conforming_zone_id_still_boots() {
 async fn share_refuses_a_malformed_new_zone_id() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (data, ident) = dirs(dir.path());
+    // `share` opens the node on its listener address, which a running daemon
+    // holds. This test holds it the same way: the id is refused from the
+    // argument alone, before the command opens anything.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").expect("hold a listener address");
+    let bind = held.local_addr().expect("held address").to_string();
 
     for (zone, why) in MALFORMED {
         // `--zone-id=<id>`, not `--zone-id <id>`: an id starting with a hyphen
@@ -144,6 +149,7 @@ async fn share_refuses_a_malformed_new_zone_id() {
             &[
                 ("NEXUS_DATA_DIR", data.as_str()),
                 ("NEXUS_IDENTITY_DIR", ident.as_str()),
+                ("NEXUS_BIND_ADDR", bind.as_str()),
             ],
             &["share", &format!("--zone-id={zone}"), "/some/subtree"],
         );
@@ -160,7 +166,8 @@ stderr: {err}"
         );
         assert!(
             said.contains("cannot be changed"),
-            "the refusal for {why} must say the id is permanent, or it reads as              a style complaint: {said}"
+            "the refusal for {why} must say the id is permanent, or it reads as \
+             a style complaint: {said}"
         );
     }
 }
