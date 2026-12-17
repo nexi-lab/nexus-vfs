@@ -21,11 +21,38 @@ async fn open_node(
     open_node_with_topology(binary, root, port, &["--cluster-init", "base"]).await
 }
 
+/// This build without the storage option, for a home the previous release
+/// opens next. A founder that may upgrade asks for owned startup mounts, which
+/// take `root` out of the released format. Without the option they are flat.
+async fn open_node_in_released_format(
+    root: &Path,
+    port: u16,
+) -> (common::Daemon, common::ZoneRuntime, common::Vfs) {
+    start_node(
+        common::bin(),
+        root,
+        port,
+        &["--cluster-init", "base"],
+        &[(common::STORAGE_UPGRADE, "false")],
+    )
+    .await
+}
+
 async fn open_node_with_topology(
     binary: &str,
     root: &Path,
     port: u16,
     topology: &[&str],
+) -> (common::Daemon, common::ZoneRuntime, common::Vfs) {
+    start_node(binary, root, port, topology, &[]).await
+}
+
+async fn start_node(
+    binary: &str,
+    root: &Path,
+    port: u16,
+    topology: &[&str],
+    options: &[(&str, &str)],
 ) -> (common::Daemon, common::ZoneRuntime, common::Vfs) {
     let address = format!("127.0.0.1:{port}");
     let data = root.join("data");
@@ -44,8 +71,9 @@ async fn open_node_with_topology(
         disk.to_str().unwrap(),
     ];
     args.extend_from_slice(topology);
-    let mut daemon =
-        common::Daemon::spawn_binary(binary, &args, &[("RUST_LOG", common::LOG_FILTER)]);
+    let mut env = vec![("RUST_LOG", common::LOG_FILTER)];
+    env.extend_from_slice(options);
+    let mut daemon = common::Daemon::spawn_binary(binary, &args, &env);
     daemon.wait_ready(BUDGET).await.unwrap();
     let tls = node_tls(&data);
     let operator =
