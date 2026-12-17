@@ -106,6 +106,20 @@ class WorkflowTests(unittest.TestCase):
     def test_a_line_that_cannot_be_read_is_reported(self):
         self.assertEqual(self.findings("          cargo test -p cluster 'unterminated"), [(1, None)])
 
+    def test_a_command_spread_over_lines_is_reported(self):
+        self.assertEqual(self.findings(
+            "          cargo test -p cluster --test upgrade -- \\",
+            "            mount_publication:: --test-threads=1",
+            "      - run: >",
+            "          cargo test -p cluster --test upgrade --",
+            "          mount_publication:: --test-threads=1",
+            "      - name: Download",
+            "        run: >-",
+            "          python3 scripts/artifacts.py download",
+            "          --directory out",
+            "      - run: cargo test --workspace",
+        ), [(1, None), (4, None)])
+
 
 if __name__ == "__main__":
     unittest.main()
