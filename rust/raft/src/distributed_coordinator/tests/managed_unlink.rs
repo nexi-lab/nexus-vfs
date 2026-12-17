@@ -136,13 +136,15 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
     manager
         .mount_subtree("root", "/east", "archive", "/docs", true)
         .unwrap();
+    // Stat answers with the directory the target keeps there. The unlink
+    // below still releases the mount and leaves that directory alone.
     assert_eq!(
         kernel
             .try_stat("/east", "root")
             .unwrap()
             .unwrap()
             .entry_type,
-        kernel::meta_store::DT_MOUNT
+        DT_DIR
     );
     let unlink = kernel
         .sys_unlink(
