@@ -44,17 +44,17 @@ jobs:
         with:
           shared-key: ci-native-suites-${{ matrix.os }}
       - name: "Database bootstrap: cargo test -p lib --features redb-storage redb_storage --lib"
-        run: cargo --config .github/ci/functional-tests.toml test -p lib --features redb-storage redb_storage --lib
+        run: .github/scripts/named-tests.sh redb_storage -- cargo --config .github/ci/functional-tests.toml test -p lib --features redb-storage --lib
       - name: "Database bootstrap: cargo test -p lib --features redb-storage file_durability::tests --lib"
-        run: cargo --config .github/ci/functional-tests.toml test -p lib --features redb-storage file_durability::tests --lib
+        run: .github/scripts/named-tests.sh file_durability::tests -- cargo --config .github/ci/functional-tests.toml test -p lib --features redb-storage --lib
       - name: "Database bootstrap: cargo test -p raft@0.1.0 --lib -- zone_runtime:: raft::storage:: raft::replication_log::tests r"
-        run: 'cargo --config .github/ci/functional-tests.toml test -p raft@0.1.0 --lib -- zone_runtime:: raft::storage:: raft::replication_log::tests raft::zone_persistence::tests snapshot_row_encoding_preserves_the_existing_image'
+        run: '.github/scripts/named-tests.sh zone_runtime:: raft::storage:: raft::replication_log::tests raft::zone_persistence::tests snapshot_row_encoding_preserves_the_existing_image -- cargo --config .github/ci/functional-tests.toml test -p raft@0.1.0 --lib'
       - name: "Database bootstrap: Record I/O lifetime on the native filesystem"
-        run: 'cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata -- record_io::'
+        run: '.github/scripts/named-tests.sh record_io:: -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata'
       - name: Replace a plaintext learner after zone creation
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_async_bootstrap learner
+        run: .github/scripts/named-tests.sh learner -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_async_bootstrap
       - name: Plaintext operator mount, file I/O and member admission
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_receipts typed_zone_lifecycle_returns_real_receipts -- --exact
+        run: .github/scripts/named-tests.sh typed_zone_lifecycle_returns_real_receipts -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_receipts -- --exact
       - name: Recover membership without the gRPC transport
         if: runner.os == 'Linux'
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --no-default-features --features consensus --test test_membership_recovery
@@ -70,30 +70,30 @@ jobs:
           (cd "$prior" && echo "5dc673d754da31a17ff9f0ced6115470f9e22562082afd29875deeb2024509ad  $archive" | sha256sum --check --strict)
           tar -xzf "$prior/$archive" -C "$prior"
           export NEXUS_E2E_BASELINE_CLUSTER_BINARY="$prior/nexusd-cluster-linux-x86_64/nexusd-cluster"
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss three_voter_zone_survives_founder_loss_via_new_leader -- --exact
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_idempotency rollback:: -- --ignored --test-threads=1
+          .github/scripts/named-tests.sh three_voter_zone_survives_founder_loss_via_new_leader -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss -- --exact
+          .github/scripts/named-tests.sh rollback:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_idempotency -- --ignored --test-threads=1
       - name: Forwarded lease timing and exclusive ownership
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_forwarded_lease_time
       - name: "Database bootstrap: Committed record notifications on the native filesystem"
-        run: 'cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata -- record_wakeup::'
+        run: '.github/scripts/named-tests.sh record_wakeup:: -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata'
       - name: "Database bootstrap: Owned WAL I/O and background retirement on the native filesystem"
-        run: 'cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata -- record_wal::'
+        run: '.github/scripts/named-tests.sh record_wal:: -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_protected_zone_metadata'
       - name: "Raft catch-up and learner proposal recovery"
         if: runner.os != 'Linux'
         run: |
-          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib -- transport::snapshot_transfer::tests raft::node::tests::snapshot_retention
+          .github/scripts/named-tests.sh transport::snapshot_transfer::tests raft::node::tests::snapshot_retention -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib
           cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_append_backlog_slow_link --test test_snapshot_transfer_compaction --test test_offline_snapshot_recovery
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test test_snapshot_redelivery --test advisory_locks_follow_shared_mounts
       - name: "CAS publication: Kernel boot and CAS publication on the native filesystem"
         run: cargo --config .github/ci/functional-tests.toml test -p kernel --test cas_publication --test boot_metastore
       - name: "CAS publication: Reject malformed content identifiers before filesystem access"
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib core::cas::transport::tests::invalid_content_ids_are_refused_before_filesystem_access
+        run: .github/scripts/named-tests.sh core::cas::transport::tests::invalid_content_ids_are_refused_before_filesystem_access -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib
       - name: "CAS publication: Cold peer reads retain their owning zone"
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib federation::cold_segment
+        run: .github/scripts/named-tests.sh federation::cold_segment -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib
       - name: Peer file discovery and readback after catalog reopen
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test peer_mount_view
       - name: "CAS publication: Concurrent mounts retain complete storage pairs"
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib kernel::mount::tests
+        run: .github/scripts/named-tests.sh kernel::mount::tests -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib
       - name: "CAS publication: Batch write results and commit notifications on the native filesystem"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test batch_write_outcomes
       - name: "CAS publication: Durable CAS ObjectStore composition"
@@ -101,16 +101,16 @@ jobs:
       - name: "CAS publication: Trusted Kernel WAL admission and platform refusal"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test owned_wal_storage
       - name: "CAS publication: Logical file size across CAS manifest and partial writes"
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p backends --no-default-features --features driver-cas-local,driver-path-local,driver-local-connector --lib storage::cas_local::tests::manifest_shaped_content_keeps_its_logical_size_after_partial_writes
+        run: .github/scripts/named-tests.sh storage::cas_local::tests::manifest_shaped_content_keeps_its_logical_size_after_partial_writes -- cargo --config .github/ci/functional-tests.toml test --locked -p backends --no-default-features --features driver-cas-local,driver-path-local,driver-local-connector --lib
       - name: "Secret file permissions: cargo test -p lib --features transport transport_primitives::secret_file --lib"
-        run: cargo test -p lib --features transport transport_primitives::secret_file --lib
+        run: .github/scripts/named-tests.sh transport_primitives::secret_file -- cargo test -p lib --features transport --lib
       - name: "Runtime observations: Real RPC instance, ownership, expiry and partial-directory journeys"
         run: |
-          cargo --config .github/ci/functional-tests.toml test --locked -p kernel --no-default-features core::agents::registry::runtime_observation::tests:: --lib
+          .github/scripts/named-tests.sh core::agents::registry::runtime_observation::tests:: -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --no-default-features --lib
           cargo --config .github/ci/functional-tests.toml test --locked -p transport --all-features --test runtime_observation_rpc --test managed_agent_grpc_auth -- --test-threads=1
       - name: "Process instances: cargo test -p kernel --no-default-features core::agents --lib"
         if: runner.os != 'Linux'
-        run: cargo --config .github/ci/functional-tests.toml test -p kernel --no-default-features core::agents --lib
+        run: .github/scripts/named-tests.sh core::agents -- cargo --config .github/ci/functional-tests.toml test -p kernel --no-default-features --lib
       - name: "Process instances: cargo test -p managed-agent --all-features --lib --test host_cleanup --test session_mailbox --test session_resume --test local_terminal"
         if: runner.os != 'Linux'
         run: cargo --config .github/ci/functional-tests.toml test -p managed-agent --all-features --lib --test host_cleanup --test session_mailbox --test session_resume --test local_terminal
@@ -142,7 +142,7 @@ jobs:
       - name: Verify source-bound executable transfer
         run: python3 -m unittest discover -s scripts/e2e -p test_durable_artifacts.py
       - name: Required backend availability at startup
-        run: cargo test --locked -p nexus-cluster -p raft@0.1.0 --test user_runtime --test test_protected_zone_metadata required_durable_backend_obeys_build_and_platform_at_startup
+        run: .github/scripts/named-tests.sh required_durable_backend_obeys_build_and_platform_at_startup -- cargo test --locked -p nexus-cluster -p raft@0.1.0 --test user_runtime --test test_protected_zone_metadata
       - name: Build and record the shared runtime executables
         run: |
           cargo test --locked -p nexus-cluster -p raft@0.1.0 --features nexus-cluster/driver-cas-local --test user_runtime --test conditional_content --test cas_peer_blob --test zone_content_blob --test dt_stream_unbounded --test test_protected_zone_metadata --no-run --message-format=json > "$RUNNER_TEMP/durable-runtime-artifacts.json"
@@ -267,7 +267,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-search-postgres-ubuntu-22.04
-      - run: cargo test -p nexus-search-plugin --no-default-features path_contexts::tests::postgres_durable_replacement_and_cache_invalidation -- --ignored
+      - run: .github/scripts/named-tests.sh path_contexts::tests::postgres_durable_replacement_and_cache_invalidation -- cargo test -p nexus-search-plugin --no-default-features -- --ignored
+
+  # libtest passes a run whose test names match nothing. Steps give their
+  # names to .github/scripts/named-tests.sh, which fails such a run.
+  named-tests:
+    name: Named tests run
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          python3 scripts/check_named_tests.py
+          python3 -m unittest discover -s scripts/tests -p test_named_tests.py
 
   check:
     name: cargo check
