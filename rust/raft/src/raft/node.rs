@@ -96,7 +96,9 @@ pub use replication::{
 };
 mod member_admission;
 mod metadata_presence;
+mod term_opening;
 pub use member_admission::MembershipSubmission;
+use term_opening::ConfigurationRequest;
 mod storage_activation;
 pub use storage_activation::{RaftMessageProtocol, StorageActivationView, StorageSubmission};
 #[cfg(all(feature = "grpc", has_protos))]
@@ -731,6 +733,9 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     /// [`RaftMsg::AwaitApplied`]. Released after every apply and every
     /// snapshot install.
     applied_waiters: Vec<(u64, oneshot::Sender<Result<()>>)>,
+    /// Requests that read or change this leader's configuration, held while
+    /// it applies the log it was elected with.
+    held_for_term_opening: Vec<term_opening::HeldRequest>,
     /// Local application progress shared with the handle and applied waiters.
     applied_index_atom: Arc<AtomicU64>,
     driver_publishes_applied: bool,
@@ -982,6 +987,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             last_waiter_cleanup: Instant::now(),
             pending_reads_by_ctx: BTreeMap::new(),
             applied_waiters: Vec::new(),
+            held_for_term_opening: Vec::new(),
             applied_index_atom,
             driver_publishes_applied,
             read_request_ids,
@@ -2452,9 +2458,14 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// This is deliberately the narrowest predicate that covers the case that
     /// matters (a single-tenant zone nobody is using).  Multi-member zones —
     /// and any follower — keep exactly their previous tick cadence.
+    ///
+    /// A request held for the opening of this leader's term is answered by
+    /// [`Self::advance`] within a budget measured by the tick clock, so the
+    /// driver keeps its cadence while it holds one.
     pub fn tick_is_noop(&self) -> bool {
         self.raw_node.raft.state == raft::StateRole::Leader
             && self.raw_node.raft.prs().iter().len() == 1
+            && self.held_for_term_opening.is_empty()
     }
 
     /// The instant this zone next needs a `tick()`, given the tick pacing in
@@ -2647,7 +2658,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 }
             }
             RaftMsg::StorageActivationView { tx } => {
-                let _ = tx.send(self.storage_activation_view());
+                self.take_configuration_request(ConfigurationRequest::ActivationView(tx));
             }
             #[cfg(all(feature = "grpc", has_protos))]
             RaftMsg::CompleteReplicaControlPreparation { observed, tx } => {
@@ -2673,34 +2684,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             }
 
             RaftMsg::ProposeConfChange { submission, tx } => {
-                if let Err(error) = self.config.membership_policy.require_managed() {
-                    let _ = tx.send(Err(error));
-                    return;
-                }
-                if !self.is_leader() {
-                    let _ = tx.send(Err(RaftError::NotLeader { leader_hint: None }));
-                    return;
-                }
-                let change = match self.admit_member(submission) {
-                    Ok(change) => change,
-                    Err(error) => {
-                        let _ = tx.send(Err(error));
-                        return;
-                    }
-                };
-                let target_node_id = change.node_id;
-                tracing::debug!(
-                    peer_node_id = target_node_id,
-                    "raft.driver.propose_conf_change"
-                );
-                match self.raw_node.propose_conf_change(vec![], change) {
-                    Ok(()) => {
-                        self.await_proposed_entry(ProposalReply::Membership(tx));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(RaftError::Raft(e.to_string())));
-                    }
-                }
+                self.take_configuration_request(ConfigurationRequest::Membership(submission, tx));
             }
             RaftMsg::Campaign { tx } => {
                 tracing::debug!("raft.driver.campaign");
@@ -2881,6 +2865,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             self.receipts = ProposalReceipts::default();
             self.pending_reads_by_ctx.clear();
             self.applied_waiters.clear();
+            self.held_for_term_opening.clear();
             self.cached_leader_id.store(0, Ordering::Release);
         }
         result
@@ -2920,6 +2905,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
 
     async fn advance_ready(&mut self) -> Result<Vec<Message>> {
         let mut messages = vec![];
+        if !self.held_for_term_opening.is_empty() {
+            self.settle_held_requests(self.last_tick);
+        }
 
         if self.installing_snapshot.is_none() {
             // A new Ready starts with the current tick and any pending reads.
