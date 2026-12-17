@@ -187,13 +187,26 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn original_target_enrollment_uses_the_verified_voter_and_survives_restart() {
+        exercise_original_target(crate::raft::NewZone::Plain).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identified_backup_refuses_another_id_before_selecting_readers() {
+        exercise_original_target(crate::raft::NewZone::Identified).await;
+    }
+
+    async fn exercise_original_target(origin: crate::raft::NewZone) {
         let home = tempfile::tempdir().unwrap();
         let root = home.path();
-        let registry = || ZoneRaftRegistry::new(root.into(), 7);
+        let registry = || {
+            let registry = ZoneRaftRegistry::new(root.into(), 7);
+            registry.allow_storage_upgrade();
+            registry
+        };
         let zone = contracts::ROOT_ZONE_ID;
         let rt = tokio::runtime::Handle::current();
         let previous = registry();
-        let member = previous.create_zone(zone, &rt).unwrap();
+        let member = previous.create_zone_with(zone, &rt, origin).unwrap();
         elect(&member).await;
         member
             .propose(Command::SetMetadata {
@@ -230,7 +243,18 @@ mod tests {
             assert_eq!(hash(&log), backup.raft_sha256);
             assert_eq!(hash(&disk.sm_path()), backup.state_sha256);
         }
-        let target = Uuid::now_v7();
+        let source = super::super::inspection::replica::ReplicaImage::read(
+            &disk,
+            backup.raft_sha256,
+            backup.state_sha256,
+        )
+        .unwrap();
+        let founding = source.original_mount_target().unwrap().physical_target;
+        assert_eq!(
+            founding.is_some(),
+            origin == crate::raft::NewZone::Identified
+        );
+        let target = founding.unwrap_or_else(Uuid::now_v7);
         let original = Operation::EnrollOriginal {
             target: *target.as_bytes(),
             backup: backup.commitment(zone),
@@ -244,6 +268,28 @@ mod tests {
             .open_verified_mount_target(zone, backup, &rt)
             .is_err());
         assert!(live.commit_mount_reference(original).await.is_err());
+        if founding.is_some() {
+            let before = live.last_index();
+            let request = Operation::Found {
+                target: *target.as_bytes(),
+            };
+            let outcome = live.commit_mount_reference(request).await;
+            assert!(
+                outcome.is_err(),
+                "a founding UUID cannot certify an empty mount ledger: {outcome:?}"
+            );
+            assert_eq!(live.last_index(), before);
+            assert!(!live.mount_reference_reader_prepared());
+            let wrong = verified.enroll(Uuid::now_v7()).await.unwrap_err();
+            assert!(
+                wrong
+                    .to_string()
+                    .contains("original target identity differs"),
+                "{wrong}"
+            );
+            assert_eq!(live.last_index(), before);
+            assert!(!live.mount_reference_reader_prepared());
+        }
         let receipt = verified.enroll(target).await.unwrap();
         assert_eq!(receipt.operation, original);
         assert_eq!(receipt.decision, Decision::Accepted);

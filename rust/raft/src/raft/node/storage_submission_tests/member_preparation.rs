@@ -114,6 +114,43 @@ async fn preparation_barrier_rejects_a_membership_change_even_if_the_roster_retu
     assert!(matches!(error, RaftError::Config(reason) if reason.contains("configuration changed")));
 }
 
+/// A caller that reads the membership and then proposes from what it read is
+/// admitted only while that membership is still the one in effect, also when
+/// the changes in between left the same members.
+#[tokio::test]
+async fn a_change_decided_from_an_overtaken_membership_is_refused() {
+    let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
+    drive(&mut driver, handle.campaign()).await.unwrap();
+    let read = drive(&mut driver, handle.membership()).await.unwrap();
+    for change in [ConfChangeType::AddLearnerNode, ConfChangeType::RemoveNode] {
+        drive(&mut driver, handle.propose_conf_change(change, 3, vec![]))
+            .await
+            .unwrap();
+    }
+    let current = drive(&mut driver, handle.membership()).await.unwrap();
+    assert_eq!(
+        (&current.voters, &current.learners),
+        (&read.voters, &read.learners)
+    );
+    let overtaken = drive(
+        &mut driver,
+        handle.propose_conf_change_from(&read, ConfChangeType::AddLearnerNode, 2, vec![]),
+    )
+    .await;
+    assert!(
+        matches!(&overtaken, Err(RaftError::ProposalRejected(reason)) if reason.contains("decide it again")),
+        "{overtaken:?}"
+    );
+    assert!(driver.read_membership().learners.is_empty());
+    let admitted = drive(
+        &mut driver,
+        handle.propose_conf_change_from(&current, ConfChangeType::AddLearnerNode, 2, vec![]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(admitted.learners, [2]);
+}
+
 #[tokio::test]
 async fn completion_rechecks_epoch_and_original_incarnation_after_remote_awaits() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
@@ -580,7 +617,8 @@ async fn newly_elected_leader_fences_membership_across_an_inherited_reader_propo
         change_type: ConfChangeType::AddLearnerNode,
         ..Default::default()
     };
-    let stale = reopened.prepare_member(addition).await.unwrap();
+    let stale = reopened.prepare_member(addition.clone()).await.unwrap();
+    let submission = reopened.prepare_member(addition).await.unwrap();
     // Drive raft-rs through election, stopping before a majority can acknowledge
     // the first entry of the new term.
     leader.raw_node.raft.become_candidate();
@@ -593,6 +631,17 @@ async fn newly_elected_leader_fences_membership_across_an_inherited_reader_propo
         .unwrap_err()
         .to_string()
         .contains("pending"));
+    // The driver holds the same addition while it applies the inherited selection.
+    let (tx, mut held) = oneshot::channel();
+    reopened
+        .msg_tx
+        .try_send(RaftMsg::ProposeConfChange { submission, tx })
+        .unwrap();
+    leader.process_messages();
+    assert!(matches!(
+        held.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
 
     leader.advance().await.unwrap();
     let ack = Message {
@@ -615,6 +664,13 @@ async fn newly_elected_leader_fences_membership_across_an_inherited_reader_propo
             .required_member_readers()
             .unwrap()
     ));
+    // The held addition meets the applied selection at its admission.
+    leader.advance().await.unwrap();
+    let refusal = held.try_recv().unwrap().unwrap_err();
+    assert!(
+        refusal.to_string().contains("required member readers"),
+        "{refusal}"
+    );
     assert_eq!(
         leader.storage_activation_view().unwrap().member_ids(),
         [1, 2]

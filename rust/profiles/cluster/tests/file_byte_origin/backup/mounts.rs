@@ -1,9 +1,17 @@
 #[path = "mounts/deficit.rs"]
 mod deficit;
+#[path = "mounts/existing_alias.rs"]
+mod existing_alias;
 #[path = "mounts/first.rs"]
 mod first;
+#[path = "mounts/legacy_route.rs"]
+mod legacy_route;
 #[path = "mounts/majority.rs"]
 mod majority;
+#[path = "mounts/native_disk.rs"]
+mod native_disk;
+#[path = "mounts/recorded_writer.rs"]
+mod recorded_writer;
 #[path = "mounts/separate.rs"]
 mod separate;
 use super::{common, inspect, json_output, open_node, sha256};
@@ -15,6 +23,66 @@ use nexus_raft::raft::{
 };
 use serde_json::{json, Value};
 use std::{fs, path::Path};
+
+async fn transfer_leadership(
+    zone: &str,
+    founder: &crate::raft_member::Member,
+    successor: &crate::raft_member::Member,
+) {
+    use crate::{backup::BUDGET, voting::await_endpoints};
+    use lib::transport_primitives::SharedTlsConfig;
+    use nexus_raft::transport::{ClientConfig, RaftApiClient, RaftClient};
+    use protobuf::Message as _;
+    use raft_proto::eraftpb::{Message, MessageType};
+
+    let config = ClientConfig {
+        tls: SharedTlsConfig::new(Some(successor.tls.clone())),
+        ..Default::default()
+    };
+    let endpoints = vec![founder.endpoint(), successor.endpoint()];
+    let before = await_endpoints(
+        zone,
+        BUDGET,
+        endpoints.iter().cloned().collect(),
+        endpoints,
+        config.clone(),
+    )
+    .await;
+    if before.leader == successor.id {
+        return;
+    }
+    assert_eq!(before.leader, founder.id);
+    let mut transfer = Message::default();
+    transfer.set_msg_type(MessageType::MsgTransferLeader);
+    transfer.from = successor.id;
+    transfer.to = founder.id;
+    let mut leader = RaftClient::connect(&founder.endpoint(), config.clone())
+        .await
+        .unwrap();
+    leader
+        .step_storage_v1(
+            transfer.write_to_bytes().unwrap(),
+            zone.into(),
+            successor.endpoint(),
+        )
+        .await
+        .unwrap();
+    let mut elected = RaftApiClient::connect(&successor.endpoint(), config)
+        .await
+        .unwrap()
+        .with_zone_id(zone.into());
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let info = elected.get_cluster_info().await.unwrap();
+            if info.is_leader && info.leader_id == successor.id {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the requested voter becomes leader");
+}
 
 fn image(data: &Path, zone: &str) -> Value {
     let dir = data.join(zone);
@@ -320,6 +388,7 @@ fn recovery_manager(data: &Path, zones: &[&str]) -> std::sync::Arc<nexus_raft::Z
         None,
         None,
         ZoneLoadPolicy::Only(zones.iter().map(|s| (*s).to_owned()).collect()),
+        true,
     )
     .unwrap()
 }

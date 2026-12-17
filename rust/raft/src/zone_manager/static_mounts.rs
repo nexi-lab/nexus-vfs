@@ -42,20 +42,26 @@ impl ZoneManager {
         };
         match bridge_block_on(
             self.rt().handle(),
-            parent.publish_mount(&key, &target, &decl.subtree),
+            parent.publish_mount(
+                &key,
+                &target,
+                &decl.subtree,
+                crate::zone_handle::DeclarationMode::Reconcile,
+            ),
         )? {
             Some(Status::Mounted) => {}
             Some(_) => return Ok(false),
             None => {
+                if decl.subtree != contracts::VFS_ROOT
+                    && !bridge_block_on(self.rt().handle(), target.ensure_directory(&decl.subtree))?
+                {
+                    return Ok(false);
+                }
                 self.write_mount_entry(&zone, &key, &decl.zone, &decl.subtree)?;
                 self.ensure_links_count(&decl.zone, expected)?;
             }
         }
-        if decl.subtree == contracts::VFS_ROOT {
-            Ok(true)
-        } else {
-            self.ensure_dir_entry(&decl.zone, &decl.subtree)
-        }
+        Ok(true)
     }
 
     fn static_mount_parent(&self, root: &str, path: &str) -> Result<(String, String)> {
@@ -74,7 +80,7 @@ impl ZoneManager {
         let rt = self.rt().handle();
         let mut view = bridge_block_on(
             rt,
-            node(root)?.confirmed_read(FullStateMachine::namespace_view),
+            node(root)?.confirmed_unless_released(FullStateMachine::namespace_view),
         )?;
         let mut mount_point = contracts::VFS_ROOT;
         let mut parent = MountDecl::whole_zone(root);
@@ -99,7 +105,8 @@ impl ZoneManager {
                 }
             }
             if !target.is_driver_in(&parent.zone) {
-                let slot = view.routed_slot(&parent.zone, &key, &target.zone, target.subtree())?;
+                let slot =
+                    view.routed_slot(&parent.zone, &key, Some((&target.zone, target.subtree())))?;
                 drop(view);
                 view = bridge_block_on(
                     rt,

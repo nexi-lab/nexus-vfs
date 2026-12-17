@@ -61,7 +61,8 @@ impl DiskHost {
             .unwrap()
             .expect("started founder has a Node ID");
         tokio::task::spawn_blocking(move || {
-            let manager = nexus_raft::ZoneManager::with_node_id(
+            // The file format is one the previous release cannot read.
+            let manager = nexus_raft::ZoneManager::with_node_id_opts(
                 "export-test",
                 member,
                 data.to_str().unwrap(),
@@ -70,6 +71,8 @@ impl DiskHost {
                 tls,
                 None,
                 None,
+                nexus_raft::ZoneLoadPolicy::OnDemand,
+                true,
             )
             .unwrap();
             let group = manager.get_zone("library").unwrap();
@@ -186,6 +189,10 @@ mod remote_directory;
 #[cfg(feature = "http-api")]
 #[path = "native_reference_metadata/authorized_reader.rs"]
 mod authorized_reader;
+
+#[cfg(feature = "http-api")]
+#[path = "native_reference_metadata/device_client.rs"]
+mod device_client;
 
 #[cfg(feature = "http-api")]
 #[path = "native_reference_metadata/range_timing.rs"]

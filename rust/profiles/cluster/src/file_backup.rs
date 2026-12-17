@@ -130,6 +130,9 @@ pub(crate) struct PublishArgs {
     /// Physical UUID of the volume receiving these historical versions.
     #[arg(long)]
     target_id: uuid::Uuid,
+    /// Require the manifest SHA-256 from a previously verified backup receipt.
+    #[arg(long, value_name = "DIGEST", value_parser = digest)]
+    expect_manifest_sha256: Option<[u8; 32]>,
 }
 
 pub(crate) fn publish(common: CommonArgs, request: PublishArgs) -> Result<()> {
@@ -142,6 +145,12 @@ pub(crate) fn publish(common: CommonArgs, request: PublishArgs) -> Result<()> {
     replica_recovery::check(&common, &request.backup_dir, &zones)?;
     let source = stopped_replica(&request.backup_dir, &backup.zone)?;
     let plan = FileBackupPublication::prepare(&source, backup.physical_target, backup.files)?;
+    if let Some(expected) = request.expect_manifest_sha256 {
+        ensure!(
+            plan.manifest_digest() == expected,
+            "backup differs from the expected manifest SHA-256"
+        );
+    }
     replica_recovery::run(
         &common,
         &zones,

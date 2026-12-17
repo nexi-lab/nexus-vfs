@@ -1,6 +1,6 @@
 //! Read-only inspection of a stopped replica's applied namespace.
 use super::{
-    file_format, mount_references, namespace_view::NamespaceView, storage_admission,
+    file_format, namespace_view::NamespaceView, storage_admission, volume_identity,
     TREE_CONTROL_STATE,
 };
 use crate::raft::{zone_persistence::ColdRead, RaftError, RaftStorage, Result, ZonePersistence};
@@ -167,8 +167,8 @@ fn regular_heads_at(
     rows: &ReadOnlyTable<&'static [u8], &'static [u8]>,
     visit: &mut VisitHead<'_>,
 ) -> Result<FileRecordSource> {
-    let physical_target =
-        mount_references::target_in(rows)?.map(|id| uuid::Uuid::from_bytes(id).to_string());
+    let physical_target = volume_identity::physical_state_in(rows)?
+        .map(|(id, _)| uuid::Uuid::from_bytes(id).to_string());
     let publication = match view
         .transaction()
         .open_table(TableDefinition::<&[u8], &[u8]>::new(file_format::TABLE))

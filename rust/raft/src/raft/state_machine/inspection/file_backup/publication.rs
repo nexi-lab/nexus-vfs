@@ -47,7 +47,7 @@ impl FileBackupPublication {
         sm: &FullStateMachine,
         target: Uuid,
     ) -> Result<Option<Uuid>> {
-        if sm.mount_target_for_declaration()? != Some((*target.as_bytes(), true)) {
+        if sm.grant_target_state()? != Some((*target.as_bytes(), true)) {
             return Err(RaftError::InvalidState(
                 "working volume has a different or retired physical target".into(),
             ));

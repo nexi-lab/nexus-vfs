@@ -227,4 +227,4 @@ opt-level = "s"
 # Size-optimize the Nexus Raft integration linked into the release daemons.
 # The registry's consensus engine is a separate package.
 [profile.release.package."raft@0.1.0"]
-opt-level = "s"
+opt-level = "z"

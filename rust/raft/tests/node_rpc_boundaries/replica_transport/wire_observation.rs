@@ -72,6 +72,7 @@ impl Service<http::Request<Body>> for ObserveWire {
                     Ok(tonic::Response::new(StepMessageResponse {
                         success: true,
                         error: None,
+                        ..Default::default()
                     }))
                 })
             }

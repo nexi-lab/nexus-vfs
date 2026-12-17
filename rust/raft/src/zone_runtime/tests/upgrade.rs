@@ -1,4 +1,5 @@
 use super::*;
+use kernel::kernel::vfs_proto::zone_mount_request::Target::TargetZoneId;
 
 #[test]
 fn upgraded_membership_replays_only_the_recorded_request() {
@@ -46,6 +47,7 @@ fn upgraded_membership_replays_only_the_recorded_request() {
             updated_at_ms: 1,
             mount_retirement: None,
             namespace_mount: None,
+            pending_membership: None,
         };
         store_put_record(&backend, operation, &record);
         receipt.replayed = true;
@@ -110,6 +112,57 @@ fn a_completed_record_requires_its_original_receipt_on_query_and_replay() {
 }
 
 #[test]
+fn the_control_leader_protects_a_pending_join_and_keeps_its_role() {
+    let (backend, journal, _dir) = make_backend();
+    let id = "join-scoped";
+    let zone = "tenant-a";
+    assert!(backend
+        .begin_membership(id, zone, Some(true), &[])
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        backend.begin_membership(id, zone, Some(false), &[]),
+        Err(ZoneRuntimeError::Conflict(_))
+    ));
+    let pending = journal.lookup(id).unwrap().unwrap();
+    let group = backend.zm.get_zone(contracts::CONTROL_ZONE_ID).unwrap();
+    let node = group.consensus_node();
+    let owner = backend.zm.node_id();
+    assert_eq!(pending.pending_membership.unwrap().member, owner);
+    let hash = request_hash(b"join", &[zone, "true"]);
+    assert_eq!(pending.payload_hash(), hash);
+    assert_ne!(pending.request_hash, hash);
+    group.runtime_handle().block_on(async {
+        for update in [
+            JournalUpdate::Refresh(pending.updated_at_ms),
+            JournalUpdate::Reject("different node"),
+            JournalUpdate::Complete(b"incorrect"),
+        ] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            assert!(matches!(
+                node.decide_zone_operation_here(id, update, deadline, Some(owner + 1), None)
+                    .await,
+                Err(RaftError::ProposalRejected(_))
+            ));
+        }
+    });
+    let retained = journal.lookup(id).unwrap().unwrap();
+    assert_eq!(retained.updated_at_ms, pending.updated_at_ms);
+    assert_eq!(retained.status, crate::zone_op_journal::STATUS_PENDING);
+    let rejection = backend.fail(
+        id,
+        ZoneRuntimeError::Conflict("invalid join".into()),
+        "join",
+        zone,
+    );
+    assert!(matches!(rejection, Err(ZoneRuntimeError::Conflict(_))));
+    let terminal = journal.lookup(id).unwrap().unwrap();
+    assert_eq!(terminal.status, crate::zone_op_journal::STATUS_REJECTED);
+    assert_eq!(terminal.request_hash, hash);
+    assert!(terminal.pending_membership.is_none());
+}
+
+#[test]
 fn upgraded_pending_membership_keeps_its_original_configuration() {
     let (backend, probe, _dir) = make_backend();
     let operation = "op-pending-upgrade";
@@ -150,7 +203,9 @@ fn journaled_mount_selection_preserves_an_existing_parent_identity() {
             .unwrap()
             .unwrap();
         assert_eq!(
-            mounts::select_mount_parent(&handle, None).await.unwrap(),
+            mounts::select_mount_parent(&handle, None, None)
+                .await
+                .unwrap(),
             mounts::ParentSlot::Selected(physical, None)
         );
         let mut earlier_parent = physical;
@@ -175,11 +230,26 @@ fn journaled_mount_selection_preserves_an_existing_parent_identity() {
             .unwrap();
         assert_eq!(founded.status, Status::Founded);
         assert_eq!(
-            mounts::select_mount_parent(&handle, Some("/absent"))
+            mounts::select_mount_parent(&handle, Some("/absent"), None)
                 .await
                 .unwrap(),
             mounts::ParentSlot::Selected(earlier_parent, None)
         );
+        assert_eq!(
+            node.confirmed_read(|sm| Ok(sm.mount_namespace(zone)?.id()))
+                .await
+                .unwrap(),
+            Some(earlier_parent)
+        );
+        assert!(matches!(
+            mounts::select_mount_parent(
+                &handle,
+                Some("/absent"),
+                Some(uuid::Uuid::from_bytes(physical))
+            )
+            .await,
+            Err(ZoneRuntimeError::Conflict(_))
+        ));
         assert!(handle.qualify_mount_parent(physical, None).await.is_err());
         assert!(!node.confirmed_read(|sm| sm.reports_mounts()).await.unwrap());
         handle
@@ -208,9 +278,9 @@ fn recovering_a_pending_unmount_preserves_a_reused_path() {
     };
     let mount = |id: &str, target: &str| ZoneMountRequest {
         mutation: header(id),
-        parent_zone_id: parent_id.into(),
+        parent: Some(parent_id.into()),
         mount_path: path.into(),
-        target_zone_id: target.into(),
+        target: Some(TargetZoneId(target.into())),
         ..Default::default()
     };
     let directory = tempfile::TempDir::new().unwrap();
@@ -281,7 +351,7 @@ fn recovering_a_pending_unmount_preserves_a_reused_path() {
 
     let retry = backend.zone_unmount(&ZoneUnmountRequest {
         mutation: header(operation),
-        parent_zone_id: parent_id.into(),
+        parent: Some(parent_id.into()),
         mount_path: path.into(),
         ..Default::default()
     });
@@ -299,7 +369,7 @@ fn recovering_a_pending_unmount_preserves_a_reused_path() {
     backend
         .zone_unmount(&ZoneUnmountRequest {
             mutation: header("remove-replacement"),
-            parent_zone_id: parent_id.into(),
+            parent: Some(parent_id.into()),
             mount_path: path.into(),
             ..Default::default()
         })
@@ -511,9 +581,9 @@ fn restating_an_older_whole_zone_mount_keeps_its_exact_row_and_reference_count()
 
     backend.zm.mount("parent", path, "target", true).unwrap();
     let request = ZoneMountRequest {
-        parent_zone_id: "parent".into(),
+        parent: Some("parent".into()),
         mount_path: path.into(),
-        target_zone_id: "target".into(),
+        target: Some(TargetZoneId("target".into())),
         mutation: Some(ZoneMutationHeader {
             operation_id: "confirm-books".into(),
             ..Default::default()
@@ -596,5 +666,146 @@ fn restating_an_older_whole_zone_mount_keeps_its_exact_row_and_reference_count()
 
     assert!(backend.zm.mount("parent", "/disk", "parent", true).is_err());
     assert_eq!(parent.get_metadata("/disk").unwrap(), Some(driver));
+    backend.zm.shutdown();
+}
+
+/// A mount needs both zones in one form. With one side already in the newer
+/// form and the other held in the released one, a node that may not upgrade
+/// refuses the request before anything is recorded, and names the store it
+/// would have to take out of the released format.
+#[test]
+fn a_mount_between_a_released_zone_and_a_newer_one_waits_for_the_released_zone() {
+    use crate::raft::NewZone;
+    use kernel::kernel::vfs_proto::ZoneMutationHeader;
+    const ZONES: [(&str, NewZone); 5] = [
+        ("owner", NewZone::Plain),
+        ("volume", NewZone::MountTarget),
+        ("raised", NewZone::Plain),
+        ("plain", NewZone::Plain),
+        ("other", NewZone::Plain),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let open = |storage_upgrade| {
+        let (backend, probe) = open_backend_as(dir.path(), storage_upgrade);
+        for (zone, origin) in ZONES {
+            let group = backend.zm.create_zone_with(zone, origin).unwrap();
+            assert!(group.wait_for_leader(Duration::from_secs(10)));
+        }
+        (backend, probe)
+    };
+    let mount = |backend: &ZoneRuntimeBackend, parent: &str, path: &str, target: &str, id: &str| {
+        backend.zone_mount(&ZoneMountRequest {
+            parent: Some(parent.into()),
+            mount_path: path.into(),
+            target: Some(TargetZoneId(target.into())),
+            mutation: Some(ZoneMutationHeader {
+                operation_id: id.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    let upgradable = |backend: &ZoneRuntimeBackend, zone: &str| {
+        let group = backend.zm.get_zone(zone).unwrap();
+        group.consensus_node().storage_upgradable()
+    };
+    {
+        // Allowed to upgrade, the node gives `owner` a namespace of its own
+        // and a grant from the enrolled `volume`. `raised` leaves the released
+        // format with a create and owns nothing.
+        let (backend, _) = open(true);
+        let mounted = mount(&backend, "owner", "/volume", "volume", "mount-volume").unwrap();
+        assert_eq!(mounted.outcome, "MOUNTED");
+        let raised = backend.zm.get_zone("raised").unwrap();
+        raised
+            .cas_set_metadata("/made", b"{}".to_vec(), 0, crate::Consistency::Sc)
+            .unwrap();
+        backend.zm.shutdown();
+    }
+
+    // It comes back without the permission. `plain` and `other` were never
+    // taken out of the released format.
+    let (backend, probe) = open(false);
+    assert!(upgradable(&backend, "owner") && upgradable(&backend, "volume"));
+    for (parent, path, target, id) in [
+        ("plain", "/volume", "volume", "mount-enrolled-target"),
+        ("owner", "/plain", "plain", "mount-under-owned-parent"),
+    ] {
+        let refused = mount(&backend, parent, path, target, id).unwrap_err();
+        assert!(
+            matches!(&refused, ZoneRuntimeError::RecoveryRequired(reason)
+                if reason.contains("this node's store of 'plain'")
+                    && reason.contains("--allow-storage-upgrade")),
+            "{refused:?}"
+        );
+        assert!(probe.lookup(id).unwrap().is_none());
+        let group = backend.zm.get_zone(parent).unwrap();
+        assert_eq!(group.get_metadata(path).unwrap(), None);
+    }
+    assert!(!upgradable(&backend, "plain"));
+
+    // A request that names the enrolled volume asks for the newer form by
+    // itself. `plain` would have to found a namespace for it, so the request
+    // is refused and nothing is recorded.
+    let volume = backend.zm.get_zone("volume").unwrap();
+    let volume_id = backend
+        .zm
+        .runtime_handle()
+        .block_on(
+            volume
+                .consensus_node()
+                .confirmed_read(|sm| sm.volume_identity()),
+        )
+        .unwrap()
+        .expect("an enrolled volume")
+        .id();
+    let named = backend.zone_mount(&ZoneMountRequest {
+        parent: Some("plain".into()),
+        mount_path: "/named".into(),
+        target: Some(
+            kernel::kernel::vfs_proto::zone_mount_request::Target::TargetVolume(
+                kernel::kernel::vfs_proto::PhysicalMountTarget {
+                    zone_id: "volume".into(),
+                    target_id: uuid::Uuid::from_bytes(volume_id).to_string(),
+                },
+            ),
+        ),
+        mutation: Some(ZoneMutationHeader {
+            operation_id: "mount-named-volume".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let refused = format!("{:?}", named.unwrap_err());
+    assert!(refused.contains("--allow-storage-upgrade"), "{refused}");
+    assert!(probe.lookup("mount-named-volume").unwrap().is_none());
+    let plain = backend.zm.get_zone("plain").unwrap();
+    assert_eq!(plain.get_metadata("/named").unwrap(), None);
+    assert!(!upgradable(&backend, "plain"));
+
+    // Two zones in the released form mount as the previous release mounts.
+    let mounted = mount(&backend, "plain", "/other", "other", "mount-released").unwrap();
+    assert_eq!(mounted.outcome, "MOUNTED");
+    assert!(!upgradable(&backend, "plain") && !upgradable(&backend, "other"));
+
+    // So does a parent that may upgrade and owns nothing, with a target that
+    // may not. The mount it made that way leaves that way.
+    assert!(upgradable(&backend, "raised"));
+    let mounted = mount(&backend, "raised", "/plain", "plain", "mount-flat").unwrap();
+    assert_eq!(mounted.outcome, "MOUNTED");
+    let unmounted = backend
+        .zone_unmount(&ZoneUnmountRequest {
+            parent: Some("raised".into()),
+            mount_path: "/plain".into(),
+            mutation: Some(ZoneMutationHeader {
+                operation_id: "unmount-flat".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(unmounted.outcome, "UNMOUNTED");
+    assert_eq!(backend.zm.get_links_count("plain").unwrap(), Some(0));
+    assert!(!upgradable(&backend, "plain"));
     backend.zm.shutdown();
 }

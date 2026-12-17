@@ -80,6 +80,7 @@ fn mount_reference_fixtures_for_previous_reader() {
         std::fs::create_dir_all(&path).unwrap();
         {
             let manager = ZoneManager::isolated(path.to_str().unwrap()).unwrap();
+            manager.allow_storage_upgrade();
             let root = manager.create_zone("root").unwrap();
             assert!(root.wait_for_leader(Duration::from_secs(5)));
             // The snapshot must advance a released learner beyond its enrollment prefix.
@@ -215,7 +216,11 @@ async fn mount_genesis_append_requires_the_receiving_disk_to_be_prepared() {
     let founder = TempDir::new().unwrap();
     RaftStorage::open(founder.path())
         .unwrap()
-        .bootstrap_empty_store(1, Some(target))
+        .bootstrap_empty_store(
+            1,
+            Some(crate::raft::VolumeIdentity::MountTarget(target)),
+            None,
+        )
         .unwrap();
     let (leader, mut source) = open(
         &founder,

@@ -55,12 +55,11 @@ use raft::eraftpb::{
 };
 use raft::{Config, RawNode, Storage};
 use slog::{o, Logger};
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock, RwLockReadGuard};
 
 use super::replication_log::ReplicationLog;
 use super::state_machine::StateMachine;
 use super::storage::RaftStorage;
-#[cfg(all(feature = "grpc", has_protos))]
 use super::storage_protocol::StorageProtocol;
 use super::PROPOSAL_TIMEOUT_SECS;
 use super::{Command, CommandResult, RaftError, Result};
@@ -79,7 +78,10 @@ mod proposal_receipt;
 #[cfg(test)]
 mod proposal_receipt_tests;
 mod recovery;
+mod replication_replies;
 mod snapshot_install;
+#[cfg(all(feature = "grpc", has_protos))]
+mod zone_journal;
 use proposal_receipt::{ProposalReceipts, Reply as ProposalReply};
 mod read_index;
 #[cfg(test)]
@@ -93,13 +95,18 @@ pub use replication::{
     REPLICATION_STALL,
 };
 mod member_admission;
+mod metadata_presence;
+mod term_opening;
 pub use member_admission::MembershipSubmission;
+use term_opening::ConfigurationRequest;
 mod storage_activation;
 pub use storage_activation::{RaftMessageProtocol, StorageActivationView, StorageSubmission};
 #[cfg(all(feature = "grpc", has_protos))]
 mod mount_references;
 #[cfg(all(feature = "grpc", has_protos))]
 mod mount_routing;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use mount_routing::MountSourceRead;
 #[cfg(all(feature = "grpc", has_protos))]
 mod parent_mount;
 #[cfg(all(feature = "grpc", has_protos))]
@@ -294,6 +301,10 @@ pub struct Membership {
     /// is being fed and should be waited for however long its backlog is; one
     /// whose `matched` is stuck is the only case a budget can honestly fail.
     pub learner_matched: Vec<(u64, u64)>,
+    /// The driver's count of applied membership changes when this was read.
+    /// A change decided from this view names it
+    /// ([`ZoneConsensus::propose_conf_change_from`]).
+    epoch: Option<u64>,
 }
 
 /// When this node last received a message from its current leader, measured
@@ -389,13 +400,23 @@ pub enum RaftMsg {
     StepTransport {
         msg: Message,
         protocol: RaftMessageProtocol,
-        tx: oneshot::Sender<Result<()>>,
+        tx: oneshot::Sender<Result<Vec<Message>>>,
     },
     /// Propose a client command for replication.
     Propose {
         data: Vec<u8>,
         file_operation: bool,
         tx: oneshot::Sender<Result<CommandResult>>,
+    },
+    /// Append a row only when its observation covers prior journal decisions
+    /// in the log inherited or extended by this leader.
+    #[cfg(all(feature = "grpc", has_protos))]
+    AppendZoneDecision {
+        term: u64,
+        index: u64,
+        key: String,
+        value: Vec<u8>,
+        tx: oneshot::Sender<Result<zone_journal::Admission>>,
     },
     /// The driver supplies the decision time for a lease grant or renewal.
     ProposeAdvisory {
@@ -520,8 +541,10 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     state_machine: Arc<RwLock<S>>,
     /// Node configuration.
     config: RaftConfig,
+    metadata_reader_preparation: Arc<tokio::sync::Mutex<()>>,
     member_reader_mask: Arc<AtomicU16>,
     required_member_readers: Arc<AtomicU16>,
+    storage_upgrade: super::StorageUpgrade,
     file_format_active: Arc<AtomicBool>,
     /// Cached leader ID, updated by driver after each advance().  SSOT
     /// for [`Self::is_leader`] — `is_leader() = leader_id() == Some(self.id)`.
@@ -563,6 +586,10 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     /// None in embedded/single-node mode.
     #[cfg(all(feature = "grpc", has_protos))]
     forward_ctx: Option<ForwardContext>,
+    /// When this group last could not take up a newer format. Creates use the
+    /// released command for a while after that without asking again.
+    #[cfg(all(feature = "grpc", has_protos))]
+    upgrade_declined: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
     /// Unified apply-side observer list — cached at construction so sync
     /// callers (kernel federation-mount install, ``ZoneMetaStore::new``
     /// DCache coherence) can register observers without holding the
@@ -635,8 +662,10 @@ impl<S: StateMachine + 'static> Clone for ZoneConsensus<S> {
             msg_tx: self.msg_tx.clone(),
             state_machine: self.state_machine.clone(),
             config: self.config.clone(),
+            metadata_reader_preparation: self.metadata_reader_preparation.clone(),
             member_reader_mask: self.member_reader_mask.clone(),
             required_member_readers: self.required_member_readers.clone(),
+            storage_upgrade: self.storage_upgrade.clone(),
             file_format_active: self.file_format_active.clone(),
             cached_leader_id: self.cached_leader_id.clone(),
             cached_term: self.cached_term.clone(),
@@ -650,6 +679,8 @@ impl<S: StateMachine + 'static> Clone for ZoneConsensus<S> {
             replication_log: self.replication_log.clone(),
             #[cfg(all(feature = "grpc", has_protos))]
             forward_ctx: self.forward_ctx.clone(),
+            #[cfg(all(feature = "grpc", has_protos))]
+            upgrade_declined: self.upgrade_declined.clone(),
             apply_observers_slot: self.apply_observers_slot.clone(),
             advisory_handle: self.advisory_handle.clone(),
         }
@@ -675,6 +706,7 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     /// All access must go through the channel ([`RaftMsg`]). Exposing this
     /// field will cause `"not leader but has new msg after advance"` panics.
     raw_node: RawNode<RaftStorage>,
+    pending_replication_replies: Vec<Message>,
     installing_snapshot: Option<snapshot_install::InstallingSnapshot>,
     /// Process-local identity and configuration generation for probe results.
     incarnation: Arc<()>,
@@ -694,6 +726,9 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     /// Node configuration.
     config: RaftConfig,
     receipts: ProposalReceipts,
+    /// The inherited prefix or latest zone decision admitted in this leadership term.
+    #[cfg(all(feature = "grpc", has_protos))]
+    zone_decision_prefix: Option<(u64, u64)>,
     last_waiter_cleanup: Instant,
     /// Linearizable reads in admission order within this driver incarnation.
     pending_reads_by_ctx: BTreeMap<ReadContext, PendingRead>,
@@ -702,6 +737,9 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     /// [`RaftMsg::AwaitApplied`]. Released after every apply and every
     /// snapshot install.
     applied_waiters: Vec<(u64, oneshot::Sender<Result<()>>)>,
+    /// Requests that read or change this leader's configuration, held while
+    /// it applies the log it was elected with.
+    held_for_term_opening: Vec<term_opening::HeldRequest>,
     /// Local application progress shared with the handle and applied waiters.
     applied_index_atom: Arc<AtomicU64>,
     driver_publishes_applied: bool,
@@ -820,7 +858,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             .membership_policy
             .validate_storage(&config, &storage, &state_machine)?;
         if !config.skip_bootstrap && state_machine.last_applied_index() == 0 {
-            storage.bootstrap_empty_store(config.id, None)?;
+            storage.bootstrap_empty_store(config.id, None, None)?;
         }
         let logger = Logger::root(slog::Discard, o!());
         raft_config.applied = recovery::recover(&config, &storage, &mut state_machine, &logger)?;
@@ -896,8 +934,10 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         ));
         let member_reader_mask = Arc::new(AtomicU16::new(raw_node.store().member_reader_mask()?));
         let handle = ZoneConsensus {
+            metadata_reader_preparation: Arc::new(tokio::sync::Mutex::new(())),
             member_reader_mask: member_reader_mask.clone(),
             required_member_readers: required_member_readers.clone(),
+            storage_upgrade: raw_node.store().upgrade_policy(),
             file_format_active: file_format_active.clone(),
             msg_tx,
             state_machine: state_machine.clone(),
@@ -914,6 +954,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             replication_log,
             #[cfg(all(feature = "grpc", has_protos))]
             forward_ctx: None,
+            #[cfg(all(feature = "grpc", has_protos))]
+            upgrade_declined: Arc::default(),
             apply_observers_slot,
             advisory_handle,
         };
@@ -929,6 +971,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         let replica_control_reader_prepared = raw_node.store().replica_control_reader_required()?;
         let read_request_ids = ReadRequestIds::new(config.id);
         let driver = ZoneConsensusDriver {
+            pending_replication_replies: Vec::new(),
             installing_snapshot: None,
             raw_node,
             incarnation: Arc::new(()),
@@ -943,9 +986,12 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             state_machine,
             config,
             receipts: ProposalReceipts::default(),
+            #[cfg(all(feature = "grpc", has_protos))]
+            zone_decision_prefix: None,
             last_waiter_cleanup: Instant::now(),
             pending_reads_by_ctx: BTreeMap::new(),
             applied_waiters: Vec::new(),
+            held_for_term_opening: Vec::new(),
             applied_index_atom,
             driver_publishes_applied,
             read_request_ids,
@@ -1401,9 +1447,13 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     where
         F: FnOnce(&S) -> R,
     {
+        let state = self.linearizable_state().await?;
+        Ok(f(&state))
+    }
+
+    async fn linearizable_state(&self) -> Result<RwLockReadGuard<'_, S>> {
         self.applied_read_barrier().await?;
-        let sm = self.state_machine.read().await;
-        Ok(f(&*sm))
+        Ok(self.state_machine.read().await)
     }
 
     async fn applied_read_barrier(&self) -> Result<()> {
@@ -1416,7 +1466,27 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
 
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn confirmed_read<R>(&self, read: impl FnOnce(&S) -> Result<R>) -> Result<R> {
-        bounded_replica_read(self.read_linearizable(read)).await?
+        let state = bounded_replica_read(self.linearizable_state()).await?;
+        read(&state)
+    }
+
+    /// Read for a decision the released daemon takes where it has applied.
+    ///
+    /// A group commits a parent's identity, a declared mount, a grant or a
+    /// mount reference only after every member's store holds the reader for
+    /// it, which takes the store out of the released format. A store that
+    /// keeps that format for the life of this process therefore answers these
+    /// decisions in full where this replica has applied. A store that has
+    /// left the format, or may leave it, answers at a quorum-confirmed point.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) async fn confirmed_unless_released<R>(
+        &self,
+        read: impl FnOnce(&S) -> Result<R>,
+    ) -> Result<R> {
+        if self.storage_upgradable() {
+            return self.confirmed_read(read).await;
+        }
+        self.with_state_machine(read).await
     }
 
     /// The leader's commit index, confirmed through ReadIndex — the first
@@ -1449,6 +1519,16 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         &self,
         command: &Command,
     ) -> Result<oneshot::Receiver<Result<CommandResult>>> {
+        if super::state_machine::volume_identity::writes(command) {
+            return Err(RaftError::ProposalRejected(
+                "volume identity is assigned at founding".into(),
+            ));
+        }
+        if command.unchecked_zone_decision() {
+            return Err(RaftError::ProposalRejected(
+                "zone operation update requires a checked journal decision".into(),
+            ));
+        }
         if command.storage_protocol().is_some() && !matches!(command, Command::FileVersion(_)) {
             return Err(RaftError::Config(
                 "command requires its native storage authority".into(),
@@ -1549,7 +1629,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             ));
         }
         let (supported, refusal) = match protocol {
-            StorageProtocol::MemberReaders => {
+            StorageProtocol::MetadataPresence | StorageProtocol::MemberReaders => {
                 return Err(RaftError::UnsupportedOperation(
                     "member format selection requires a qualified configuration",
                 ))
@@ -1598,11 +1678,18 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 leader_hint: self.leader_hint_addr(),
             });
         }
+        storage_activation::await_storage_commit(self.submit_storage(submission)?).await
+    }
+
+    fn submit_storage(
+        &self,
+        submission: StorageSubmission,
+    ) -> Result<oneshot::Receiver<Result<CommandResult>>> {
         let (tx, receiver) = oneshot::channel();
         self.msg_tx
             .try_send(RaftMsg::ProposeStorage { submission, tx })
             .map_err(channel_try_send_err)?;
-        storage_activation::await_storage_commit(receiver).await
+        Ok(receiver)
     }
 
     /// The record owner submits through its own admission domain and the
@@ -1715,15 +1802,55 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         }
     }
 
-    /// Submit on this node only. A committed replacement at the same log index
-    /// proves the previous attempt never applied, so admission can run again.
+    /// Submit on this node only, in the form its group can take.
+    ///
+    /// A comparison against an absent row is the create-only command once
+    /// every member's store may leave the format the previous release reads.
+    /// Until then it stays the comparison that release makes, also when the
+    /// group refuses the create-only command after all. The leader decides,
+    /// so a member forwards the comparison as its caller wrote it. Log replay
+    /// uses the stored command.
     pub(crate) async fn propose_as_leader(
         &self,
         command: &Command,
         deadline: tokio::time::Instant,
     ) -> Result<CommandResult> {
+        if let Command::CasSetMetadata {
+            key,
+            value,
+            expected_version: 0,
+        } = command
+        {
+            if self.is_leader() && self.takes_up_create_only().await {
+                let create = Command::CreateMetadata {
+                    key: key.clone(),
+                    value: value.clone(),
+                };
+                match self.submit_as_leader(&create, deadline).await {
+                    // Nothing entered the log, and there is time left to submit.
+                    Err(RaftError::ProposalRejected(_))
+                        if tokio::time::Instant::now() < deadline
+                            && self.keeps_released_creates() => {}
+                    result => return result,
+                }
+            }
+        }
+        self.submit_as_leader(command, deadline).await
+    }
+
+    /// A committed replacement at the same log index proves the previous
+    /// attempt never applied, so admission can run again.
+    async fn submit_as_leader(
+        &self,
+        command: &Command,
+        deadline: tokio::time::Instant,
+    ) -> Result<CommandResult> {
         loop {
-            let receipt = self.submit_to_channel(command)?;
+            let receipt = if matches!(command, Command::CreateMetadata { .. }) {
+                self.submit_metadata_create(command, deadline).await?
+            } else {
+                self.submit_to_channel(command)?
+            };
             match super::proposal::wait_for_commit(receipt, deadline).await {
                 Err(RaftError::ProposalSuperseded { .. })
                     if tokio::time::Instant::now() < deadline => {}
@@ -2037,6 +2164,37 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         node_id: u64,
         context: Vec<u8>,
     ) -> Result<ConfState> {
+        self.submit_conf_change(change_type, node_id, context, None)
+            .await
+    }
+
+    /// Propose a configuration change that was decided from `view`, a read
+    /// of this replica's [`Self::membership`].
+    ///
+    /// The leader admits it only while that membership is still the one in
+    /// effect. After any other change has applied it refuses, and the caller
+    /// reads the membership and decides again.
+    pub async fn propose_conf_change_from(
+        &self,
+        view: &Membership,
+        change_type: ConfChangeType,
+        node_id: u64,
+        context: Vec<u8>,
+    ) -> Result<ConfState> {
+        let epoch = view
+            .epoch
+            .ok_or_else(|| RaftError::Config("membership observation space exhausted".into()))?;
+        self.submit_conf_change(change_type, node_id, context, Some(epoch))
+            .await
+    }
+
+    async fn submit_conf_change(
+        &self,
+        change_type: ConfChangeType,
+        node_id: u64,
+        context: Vec<u8>,
+        decided_at: Option<u64>,
+    ) -> Result<ConfState> {
         self.config.membership_policy.require_managed()?;
         if !self.is_leader() {
             return Err(RaftError::NotLeader {
@@ -2048,7 +2206,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         cc.set_change_type(change_type);
         cc.node_id = node_id;
         cc.context = context.into();
-        let submission = self.prepare_member(cc).await?;
+        let mut submission = self.prepare_member(cc).await?;
+        submission.decide_at(decided_at);
 
         let (tx, rx) = oneshot::channel();
         self.msg_tx
@@ -2108,7 +2267,6 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         self.prepare_reader_store(reader, false).await
     }
 
-    #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn prepare_reader_store(
         &self,
         reader: MemberReader,
@@ -2151,7 +2309,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         &self,
         msg: Message,
         protocol: RaftMessageProtocol,
-    ) -> Result<()> {
+    ) -> Result<Vec<Message>> {
         self.validate_step_message(&msg, protocol).await?;
         let (tx, rx) = oneshot::channel();
         self.msg_tx
@@ -2171,6 +2329,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             protocol == RaftMessageProtocol::ReplicaControlV1,
             self.member_reader_mask.load(Ordering::Acquire),
         );
+        // This data-log codec installs its disk floor when Raft accepts the corresponding history.
+        let readers = super::StorageReaders {
+            metadata_presence: true,
+            ..readers
+        };
         // ReadIndex also carries entries, whose data is an opaque request
         // context. Only proposal/append entries contain serialized commands.
         if matches!(
@@ -2350,9 +2513,14 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// This is deliberately the narrowest predicate that covers the case that
     /// matters (a single-tenant zone nobody is using).  Multi-member zones —
     /// and any follower — keep exactly their previous tick cadence.
+    ///
+    /// A request held for the opening of this leader's term is answered by
+    /// [`Self::advance`] within a budget measured by the tick clock, so the
+    /// driver keeps its cadence while it holds one.
     pub fn tick_is_noop(&self) -> bool {
         self.raw_node.raft.state == raft::StateRole::Leader
             && self.raw_node.raft.prs().iter().len() == 1
+            && self.held_for_term_opening.is_empty()
     }
 
     /// The instant this zone next needs a `tick()`, given the tick pacing in
@@ -2491,7 +2659,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 }
             }
             RaftMsg::StepTransport { msg, protocol, tx } => {
-                let _ = tx.send(self.step_message(msg, protocol));
+                let _ = tx.send(self.step_with_replies(msg, protocol));
             }
             RaftMsg::Propose {
                 data,
@@ -2506,6 +2674,16 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     self.propose_data(data, tx);
                 }
             }
+            #[cfg(all(feature = "grpc", has_protos))]
+            RaftMsg::AppendZoneDecision {
+                term,
+                index,
+                key,
+                value,
+                tx,
+            } => {
+                self.append_zone_decision(term, index, key, value, tx);
+            }
             RaftMsg::ProposeAdvisory { mut command, tx } => {
                 if let Command::AcquireLock { now_secs, .. }
                 | Command::ExtendLock { now_secs, .. } = &mut command
@@ -2515,7 +2693,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 self.propose_command(&command, tx);
             }
             RaftMsg::ProposeStorage { submission, tx } => {
-                if let Err(error) = self.validate_storage_submission(&submission) {
+                let admitted = self
+                    .validate_storage_submission(&submission)
+                    .and_then(|()| self.fence_fixed_root(&submission));
+                if let Err(error) = admitted {
                     let _ = tx.send(Err(error.before_storage_submission()));
                     return;
                 }
@@ -2532,7 +2713,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 }
             }
             RaftMsg::StorageActivationView { tx } => {
-                let _ = tx.send(self.storage_activation_view());
+                self.take_configuration_request(ConfigurationRequest::ActivationView(tx));
             }
             #[cfg(all(feature = "grpc", has_protos))]
             RaftMsg::CompleteReplicaControlPreparation { observed, tx } => {
@@ -2558,34 +2739,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             }
 
             RaftMsg::ProposeConfChange { submission, tx } => {
-                if let Err(error) = self.config.membership_policy.require_managed() {
-                    let _ = tx.send(Err(error));
-                    return;
-                }
-                if !self.is_leader() {
-                    let _ = tx.send(Err(RaftError::NotLeader { leader_hint: None }));
-                    return;
-                }
-                let change = match self.admit_member(submission) {
-                    Ok(change) => change,
-                    Err(error) => {
-                        let _ = tx.send(Err(error));
-                        return;
-                    }
-                };
-                let target_node_id = change.node_id;
-                tracing::debug!(
-                    peer_node_id = target_node_id,
-                    "raft.driver.propose_conf_change"
-                );
-                match self.raw_node.propose_conf_change(vec![], change) {
-                    Ok(()) => {
-                        self.await_proposed_entry(ProposalReply::Membership(tx));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(RaftError::Raft(e.to_string())));
-                    }
-                }
+                self.take_configuration_request(ConfigurationRequest::Membership(submission, tx));
             }
             RaftMsg::Campaign { tx } => {
                 tracing::debug!("raft.driver.campaign");
@@ -2610,7 +2764,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 }
             }
             RaftMsg::Membership { tx } => {
-                let _ = tx.send(read_membership(&self.raw_node));
+                let _ = tx.send(self.read_membership());
             }
             #[cfg(all(feature = "grpc", has_protos))]
             RaftMsg::MemberAddressView { tx } => {
@@ -2631,6 +2785,31 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 return Err(RaftError::Config(
                     "snapshot does not meet the zone file format requirement".into(),
                 ));
+            }
+        }
+        if msg.get_msg_type() == raft::eraftpb::MessageType::MsgPropose {
+            for entry in &msg.entries {
+                if entry.get_entry_type() != raft::eraftpb::EntryType::EntryNormal
+                    || entry.data.is_empty()
+                {
+                    continue;
+                }
+                let (_, command) = Command::from_log_data(&entry.data)?;
+                if command.is_create_only() {
+                    return Err(RaftError::ProposalRejected(
+                        "metadata creation requires admission by the zone leader".into(),
+                    ));
+                }
+                if super::state_machine::volume_identity::writes(&command) {
+                    return Err(RaftError::ProposalRejected(
+                        "volume identity is assigned at founding".into(),
+                    ));
+                }
+                if command.unchecked_zone_decision() {
+                    return Err(RaftError::ProposalRejected(
+                        "zone operation update requires a checked journal decision".into(),
+                    ));
+                }
             }
         }
         tracing::trace!(from = msg.from, to = msg.to, msg_type = ?msg.get_msg_type(),
@@ -2741,6 +2920,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             self.receipts = ProposalReceipts::default();
             self.pending_reads_by_ctx.clear();
             self.applied_waiters.clear();
+            self.held_for_term_opening.clear();
             self.cached_leader_id.store(0, Ordering::Release);
         }
         result
@@ -2780,6 +2960,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
 
     async fn advance_ready(&mut self) -> Result<Vec<Message>> {
         let mut messages = vec![];
+        if !self.held_for_term_opening.is_empty() {
+            self.settle_held_requests(self.last_tick);
+        }
 
         if self.installing_snapshot.is_none() {
             // A new Ready starts with the current tick and any pending reads.
@@ -2848,6 +3031,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
 
         // 2. Persist entries and hard state
         if !ready.entries().is_empty() {
+            self.prepare_metadata_log(ready.entries())?;
             self.raw_node
                 .mut_store()
                 .append(ready.entries())
@@ -3125,13 +3309,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 EntryType::EntryNormal => {
                     let (_, command) = Command::from_log_data(&entry.data)?;
                     let result = sm.apply(entry.index, &command)?;
-                    if matches!(
-                        command,
-                        Command::MountReference(
-                            super::mount_references::Operation::Found { .. }
-                                | super::mount_references::Operation::EnrollOriginal { .. }
-                        )
-                    ) {
+                    if matches!(&command, Command::MountReference(op) if op.initializes_ledger()) {
                         self.mount_target_active = sm.mount_target_initialized()?;
                     }
                     if command.selects_member_reader() {
@@ -3381,39 +3559,43 @@ fn learner_ids_from_raw_node(raw_node: &RawNode<RaftStorage>) -> Vec<u64> {
     ids
 }
 
-/// Snapshot voters + learners + caught-up learners into a [`Membership`]
-/// via the SSOT readers, so the JoinZone handler classifies a join and
-/// decides promotion off the same authoritative `ProgressTracker` view the
-/// cached status mirrors.  A learner is "caught up" when the leader has
-/// replicated up to its commit index to it (`matched >= committed`) —
-/// reachable AND current, so promoting it can't strand quorum.
-#[inline]
-fn read_membership(raw_node: &RawNode<RaftStorage>) -> Membership {
-    let committed = raw_node.raft.raft_log.committed;
-    let voters = voter_ids_from_raw_node(raw_node);
-    let learners = learner_ids_from_raw_node(raw_node);
-    let caught_up_learners = learners
-        .iter()
-        .copied()
-        .filter(|&id| progress_matched(raw_node, id) >= committed)
-        .collect();
-    let learner_matched = learners
-        .iter()
-        .copied()
-        .map(|id| (id, progress_matched(raw_node, id)))
-        .collect();
-    Membership {
-        voters,
-        learners,
-        caught_up_learners,
-        commit_index: committed,
-        learner_matched,
+impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
+    /// Snapshot voters + learners + caught-up learners into a [`Membership`]
+    /// via the SSOT readers, so the JoinZone handler classifies a join and
+    /// decides promotion off the same authoritative `ProgressTracker` view the
+    /// cached status mirrors.  A learner is "caught up" when the leader has
+    /// replicated up to its commit index to it (`matched >= committed`) —
+    /// reachable AND current, so promoting it can't strand quorum.
+    #[inline]
+    fn read_membership(&self) -> Membership {
+        let raw_node = &self.raw_node;
+        let committed = raw_node.raft.raft_log.committed;
+        let voters = voter_ids_from_raw_node(raw_node);
+        let learners = learner_ids_from_raw_node(raw_node);
+        let caught_up_learners = learners
+            .iter()
+            .copied()
+            .filter(|&id| progress_matched(raw_node, id) >= committed)
+            .collect();
+        let learner_matched = learners
+            .iter()
+            .copied()
+            .map(|id| (id, progress_matched(raw_node, id)))
+            .collect();
+        Membership {
+            voters,
+            learners,
+            caught_up_learners,
+            commit_index: committed,
+            learner_matched,
+            epoch: self.membership_epoch,
+        }
     }
 }
 
 /// `matched` index the leader has confirmed replicated to `peer_id`, or
 /// `0` if the peer has no `Progress` entry yet.  Feeds the learner→voter
-/// promotion gate in [`read_membership`]: a learner with `matched >=
+/// promotion gate in [`ZoneConsensusDriver::read_membership`]: a learner with `matched >=
 /// committed` is reachable AND caught up, so promoting it cannot strand
 /// quorum.  `#[inline]`: a zero-cost `ProgressTracker` field read.
 #[inline]
@@ -3962,7 +4144,7 @@ mod tests {
                 .advance()
                 .await
                 .expect("advance during membership apply");
-            let state = read_membership(&driver.raw_node);
+            let state = driver.read_membership();
             let joint = !driver
                 .raw_node
                 .store()
@@ -3977,7 +4159,7 @@ mod tests {
         }
         panic!(
             "membership change did not apply within the bounded loop: {:?} {:?}",
-            read_membership(&driver.raw_node),
+            driver.read_membership(),
             driver.raw_node.store().conf_state()
         );
     }
@@ -4264,7 +4446,7 @@ mod tests {
         // whatever this fixture's log happens to be, so pinning it would assert
         // the fixture rather than the membership, and filling it from a second
         // `read_membership` call would make that field compare equal to itself.
-        let baseline = read_membership(&driver.raw_node);
+        let baseline = driver.read_membership();
         assert_eq!(baseline.voters, vec![1], "baseline: self is sole voter");
         assert!(baseline.learners.is_empty(), "baseline: no learners");
         assert!(
@@ -4292,7 +4474,7 @@ mod tests {
                 .advance()
                 .await
                 .expect("advance during AddLearnerNode apply");
-            if read_membership(&driver.raw_node).learners == vec![2] {
+            if driver.read_membership().learners == vec![2] {
                 applied = true;
                 break;
             }
@@ -4303,7 +4485,7 @@ mod tests {
             "AddLearnerNode(2) must apply within the bounded loop"
         );
 
-        let m = read_membership(&driver.raw_node);
+        let m = driver.read_membership();
         assert_eq!(m.voters, vec![1], "a learner must NOT enter the voter set");
         assert_eq!(m.learners, vec![2]);
         assert!(m.is_voter(1) && !m.is_learner(1));

@@ -8,7 +8,7 @@ pub(super) mod staging;
 
 use crate::CommonArgs;
 use anyhow::{ensure, Context, Result};
-use manifest::{Manifest, Replica};
+use manifest::{Backup, Manifest, Replica};
 use nexus_raft::raft::{
     mount_backup::{MountEnrollment, PreparedMountReplica, VerifiedMountParent},
     mount_parent::{Status, VerifiedMountReplica},
@@ -29,13 +29,20 @@ pub(super) struct Args {
 }
 
 pub(super) fn verify_mount_backup(data: &Path, zone: &str, manifest: &Path) -> Result<()> {
-    let input = Manifest::load(manifest)?;
-    ensure!(input.parent.zone == zone, "expected parent zone '{zone}'");
-    let (_, observed) = input.inspect(data)?;
-    observed.require_recorded_references()?;
-    write_report(
-        &json!({"images":{"parent":input.parent,"target":input.target},"observed":observed}),
-    )
+    let report = match Backup::load(manifest)? {
+        Backup::Target(input) => {
+            ensure!(input.zone == zone, "expected target zone '{zone}'");
+            let observed = input.read(data)?.original_mount_target()?;
+            json!({"images":{"target":input},"observed":{"target":observed}})
+        }
+        Backup::Mounts(input) => {
+            ensure!(input.parent.zone == zone, "expected parent zone '{zone}'");
+            let (_, observed) = input.inspect(data)?;
+            observed.require_recorded_references()?;
+            json!({"images":{"parent":input.parent,"target":input.target},"observed":observed})
+        }
+    };
+    write_report(&report)
 }
 
 fn enrolled(working: &Path, image: &Replica, enrollment: MountEnrollment) -> Result<bool> {
@@ -57,10 +64,6 @@ pub(super) fn run(common: CommonArgs, request: Args) -> Result<()> {
         !parent_target_id.is_some_and(|id| id.is_nil()),
         "original target IDs must be nonzero"
     );
-    ensure!(
-        !same_zone || parent_target_id.is_none_or(|id| id == request.target_id),
-        "same-zone recovery requires one original target ID"
-    );
     let images: Vec<_> = input.replicas().map(|image| image.zone.as_str()).collect();
     working::check(&common, &request.backup_dir, &images)?;
     let working = common.replicas();
@@ -74,6 +77,11 @@ pub(super) fn run(common: CommonArgs, request: Args) -> Result<()> {
             .transpose()?;
         Target::prepare(working, &input.target, request.target_id, archive.as_ref())?
     };
+    let target_id = target_image.id;
+    ensure!(
+        !same_zone || parent_target_id.is_none_or(|id| id == target_id),
+        "same-zone recovery requires one original target ID"
+    );
     let parent_proof = match parent_target_id {
         Some(id) => MountEnrollment::Target(id),
         None => MountEnrollment::Parent,
@@ -108,7 +116,7 @@ pub(super) fn run(common: CommonArgs, request: Args) -> Result<()> {
                     ParentOpening::Enrolled(
                         source,
                         if same_zone {
-                            MountEnrollment::Target(request.target_id)
+                            MountEnrollment::Target(target_id)
                         } else {
                             parent_proof
                         },

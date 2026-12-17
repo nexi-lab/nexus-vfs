@@ -49,10 +49,10 @@ async fn a_managed_replacement_survives_normal_boot_and_replays_the_original_ret
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires NEXUS_RECOVERY_PREVIOUS_BINARY pointing to a released cluster daemon"]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
 async fn retirement_receipts_survive_upgrade_and_rollback() {
     let previous =
-        std::env::var("NEXUS_RECOVERY_PREVIOUS_BINARY").expect("previous cluster binary");
+        std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").expect("previous cluster binary");
     verify_recovery(&previous, common::bin(), "--data-dir", Presence::Deleted).await;
     verify_recovery(common::bin(), &previous, "--data-dir", Presence::Deleted).await;
 }

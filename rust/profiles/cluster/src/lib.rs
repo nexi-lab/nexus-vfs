@@ -45,6 +45,7 @@ mod file_zone;
 mod founder_mounts;
 mod mount_recovery;
 mod replica_recovery;
+mod zone_inspection;
 use founder_mounts::{
     declared_mount_targets, parse_founder_subtree, refuse_aliased_subtrees,
     with_default_replicated_mounts,
@@ -296,6 +297,29 @@ struct CommonArgs {
     /// Disable TLS — plaintext gRPC for local testing only.
     #[arg(long, env = "NEXUS_NO_TLS", default_value_t = false, global = true)]
     no_tls: bool,
+
+    /// Let this node's zones use storage formats the previous release cannot
+    /// read.
+    ///
+    /// Without it, every zone keeps to the commands and records of that
+    /// release, so its daemon can still open this node's data: the way back
+    /// after an upgrade. With it, a zone leaves the released format the first
+    /// time an operation needs a newer one, and from then on only this release
+    /// or a later one opens that zone. That step is not undone by starting
+    /// without the flag. A zone with several members leaves the released
+    /// format only when every member allows it. A node installed with
+    /// `--node-home` needs no flag: the previous release cannot open it.
+    ///
+    /// The variable takes a word for yes or no. Any other value is an error:
+    /// the step cannot be taken back, so a mistyped "false" must not allow it.
+    #[arg(
+        long,
+        env = "NEXUS_ALLOW_STORAGE_UPGRADE",
+        default_value_t = false,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        global = true
+    )]
+    allow_storage_upgrade: bool,
 
     /// Serve without authenticating anyone: every caller, including one
     /// presenting no token at all, becomes a system admin on this node's VFS.
@@ -703,12 +727,11 @@ enum Cmd {
         zone: String,
     },
     /// Read the running data zone's quorum-confirmed file publication using this Node's credentials.
-    FilePublication {
-        zone: String,
-        /// Require this previously recorded publication. A mismatch exits with an error.
-        #[arg(long)]
-        expect: Option<uuid::Uuid>,
-    },
+    FilePublication(zone_inspection::Args),
+    /// Read the running zone's quorum-confirmed physical mount target using this Node's credentials.
+    MountTarget(zone_inspection::Args),
+    /// Read the physical mount namespace of this zone through its quorum.
+    MountParent(zone_inspection::Args),
     /// Detach a local subtree into a new federation zone.
     ///
     /// The subtree under `<path>` (in the parent zone) is copied into a
@@ -810,9 +833,10 @@ enum Cmd {
         /// lag) instead of the stopped daemon's on-disk state.
         #[arg(long)]
         live: bool,
-        /// Print the mounts at the local Raft commit of one stopped parent zone
-        /// as JSON. Pending committed entries require recovery first.
-        #[arg(long, requires = "zone", conflicts_with = "live")]
+        /// Print each stopped replica's physical volume and published mounts at its
+        /// local Raft commit. Select one zone for a single JSON object, or omit
+        /// the selector for an array covering the home.
+        #[arg(long, conflicts_with = "live")]
         mounts: bool,
         /// Print the regular-file records and local Raft position of a stopped zone as JSON.
         #[arg(long, requires = "zone", conflicts_with_all = ["live", "mounts"])]
@@ -820,7 +844,7 @@ enum Cmd {
         /// Verify the stopped zone's recorded regular files against trusted backup evidence.
         #[arg(long, value_name = "MANIFEST", requires = "zone", conflicts_with_all = ["live", "mounts", "file_records"])]
         verify_file_backup: Option<PathBuf>,
-        /// Check original mount paths against independently recorded parent and target backups.
+        /// Verify an original target or the parent and target backups for selected mount paths.
         #[arg(long, value_name = "MANIFEST", requires = "zone", conflicts_with_all = ["live", "mounts", "file_records", "verify_file_backup"])]
         verify_mount_backup: Option<PathBuf>,
         /// With `--live`: how long a peer may hold Snapshot/Probe, or an
@@ -1283,8 +1307,20 @@ where
                 Some(Cmd::InitFileZone { zone }) => {
                     file_zone::initialize(&args.common, &zone).await
                 }
-                Some(Cmd::FilePublication { zone, expect }) => {
-                    file_zone::read_publication(&args.common, &zone, expect).await
+                Some(Cmd::FilePublication(command)) => {
+                    command
+                        .inspect(&args.common, zone_inspection::Identity::FilePublication)
+                        .await
+                }
+                Some(Cmd::MountTarget(command)) => {
+                    command
+                        .inspect(&args.common, zone_inspection::Identity::MountTarget)
+                        .await
+                }
+                Some(Cmd::MountParent(command)) => {
+                    command
+                        .inspect(&args.common, zone_inspection::Identity::MountParent)
+                        .await
                 }
                 Some(Cmd::ServeUser {
                     owner,
@@ -1368,10 +1404,8 @@ where
                     &manifest,
                 ),
                 Some(Cmd::Doctor {
-                    zone: Some(zone),
-                    mounts: true,
-                    ..
-                }) => doctor::published_mounts(args.common.inspection_root()?, &zone),
+                    zone, mounts: true, ..
+                }) => doctor::published_mounts(args.common.inspection_root()?, zone.as_deref()),
                 Some(Cmd::Doctor {
                     zone: Some(zone),
                     file_records: true,
@@ -2024,6 +2058,7 @@ fn open_zone_manager(
         Some(self_address.clone()),
         extra_grpc_services,
         load_policy,
+        common.allow_storage_upgrade,
     )
     .map_err(|e| zone_manager_error(common, "ZoneManager::with_node_id", e))?;
 
@@ -2047,10 +2082,10 @@ fn open_zone_manager(
     })
 }
 
-/// Which zone carries the R12 deletion epochs: the control zone under
-/// TLS, the per-node root otherwise. The single source for
-/// [`wire_deletion_registry`] and the CLI catch-up call sites.
-fn epoch_zone_id(no_tls: bool) -> &'static str {
+/// Which zone holds this node's cluster-control state (credentials, the zone
+/// runtime's operation journal and deletion registry): the control zone
+/// under TLS, the per-node root otherwise.
+fn control_home(no_tls: bool) -> &'static str {
     if no_tls {
         contracts::ROOT_ZONE_ID
     } else {
@@ -2070,7 +2105,7 @@ fn wire_deletion_registry(
     no_tls: bool,
     node_id: u64,
 ) -> Option<Arc<nexus_raft::ZoneDeletionRegistry>> {
-    let epoch_zone = epoch_zone_id(no_tls);
+    let epoch_zone = control_home(no_tls);
     let z = zm.get_zone(epoch_zone)?;
     let reg = Arc::new(nexus_raft::ZoneDeletionRegistry::new(
         z.consensus_node(),
@@ -2575,11 +2610,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // per-node root zone is the store (same as the auth-key store).
     let mut deletion_registry_wired: Option<Arc<nexus_raft::ZoneDeletionRegistry>> = None;
     {
-        let epoch_zone = if common.no_tls {
-            contracts::ROOT_ZONE_ID
-        } else {
-            contracts::CONTROL_ZONE_ID
-        };
+        let epoch_zone = control_home(common.no_tls);
         if let Some(reg) = wire_deletion_registry(&zm, common.no_tls, node_id) {
             deletion_registry_wired = Some(reg);
             tracing::info!(
@@ -3229,8 +3260,8 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // (same as the mint path): present ⇒ found sole-voter, absent ⇒ enrolled
     // joiner ⇒ learn. The learner join retries (`max_attempts`) so it self-heals
     // the boot race where a joiner starts before the founder's control zone is up.
+    let is_founder = !common.no_tls && common.data_dir.join("tls").join("ca-key.pem").exists();
     if !common.no_tls {
-        let is_founder = common.data_dir.join("tls").join("ca-key.pem").exists();
         let zm_cz = zm.clone();
         let self_addr_cz = self_address.clone();
         let control_zone = contracts::CONTROL_ZONE_ID.to_string();
@@ -3299,11 +3330,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // turning auth on for the first time. Only the cache-eviction observer is
     // conditional, because only a provider has a cache.
     {
-        let auth_zone = if common.no_tls {
-            contracts::ROOT_ZONE_ID
-        } else {
-            contracts::CONTROL_ZONE_ID
-        };
+        let auth_zone = control_home(common.no_tls);
         let cred_zone = zm.get_zone(auth_zone).ok_or_else(|| {
             anyhow::anyhow!(
                 "credential-store zone '{auth_zone}' is not open — cannot bind the auth key \
@@ -3521,11 +3548,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // up, so both branches yield a valid zone; the `.expect` is a
     // pinned-invariant, not a runtime error).
     let (credential_consensus, credential_zone_runtime) = {
-        let auth_zone = if common.no_tls {
-            contracts::ROOT_ZONE_ID
-        } else {
-            contracts::CONTROL_ZONE_ID
-        };
+        let auth_zone = control_home(common.no_tls);
         let cred_zone = zm.get_zone(auth_zone).ok_or_else(|| {
             anyhow::anyhow!(
                 "credential zone '{auth_zone}' vanished between auth-store bind and \
@@ -3596,11 +3619,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // `Unavailable`; after it they are live for the rest of the daemon's
     // life. The capability snapshot rides the same instant.
     {
-        let journal_zone = if common.no_tls {
-            contracts::ROOT_ZONE_ID
-        } else {
-            contracts::CONTROL_ZONE_ID
-        };
+        let journal_zone = control_home(common.no_tls);
         let zone = zm.get_zone(journal_zone).ok_or_else(|| {
             anyhow::anyhow!(
                 "zone-runtime journal zone '{journal_zone}' is not open — cannot bind the \
@@ -3627,6 +3646,23 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
             journal,
             deletion_registry,
         ));
+        // A founder that ran without TLS kept both stores in its private
+        // root. Its records join the control zone before the first lookup.
+        // Only a voter adopts: the control zone was never a learner's home.
+        if is_founder && zone.consensus_node().voters().contains(&node_id) {
+            let adopting = Arc::clone(&backend);
+            let copied = tokio::task::spawn_blocking(move || adopting.adopt_local_root())
+                .await
+                .map_err(|e| anyhow::anyhow!("zone-runtime journal adoption task panicked: {e}"))?
+                .map_err(|e| anyhow::anyhow!("adopt the local root's zone-runtime journal: {e}"))?;
+            if copied > 0 {
+                tracing::info!(
+                    copied,
+                    zone = %journal_zone,
+                    "adopted zone-runtime records from the local root"
+                );
+            }
+        }
         if zone_runtime_ops_slot
             .set(backend as Arc<dyn transport::zone_runtime::ZoneRuntimeOps>)
             .is_err()
@@ -3996,7 +4032,7 @@ async fn run_share(
     // is not hosted here. Off the async worker, the same wrap the daemon's
     // boot uses: the catch-up blocks the calling thread for up to one
     // proposal deadline.
-    let epoch_zone = epoch_zone_id(common.no_tls);
+    let epoch_zone = control_home(common.no_tls);
     let zm_catchup = std::sync::Arc::clone(&zm);
     tokio::task::spawn_blocking(move || catch_up_epoch_zone(&zm_catchup, epoch_zone, node_id))
         .await
@@ -4426,7 +4462,7 @@ async fn run_join(
     // makes; no-op when the epoch zone is not hosted here). Off the async
     // worker, the same wrap the daemon's boot uses: the catch-up blocks the
     // calling thread for up to one proposal deadline.
-    let epoch_zone = epoch_zone_id(common.no_tls);
+    let epoch_zone = control_home(common.no_tls);
     let zm_catchup = std::sync::Arc::clone(&zm);
     tokio::task::spawn_blocking(move || catch_up_epoch_zone(&zm_catchup, epoch_zone, node_id))
         .await
@@ -5254,9 +5290,7 @@ fn open_auth_store(
     // AND a fresh founder-to-be dir (neither file — `open_zone_manager`
     // bootstraps its CA below) are BOTH allowed: the latter is a founder's
     // legitimate cold-start (`auth mint` before the first daemon boot).
-    let auth_zone = if common.no_tls {
-        contracts::ROOT_ZONE_ID
-    } else {
+    if !common.no_tls {
         let tls_dir = common.data_dir.join("tls");
         let enrolled_joiner =
             tls_dir.join("node.pem").exists() && !tls_dir.join("ca-key.pem").exists();
@@ -5268,8 +5302,8 @@ fn open_auth_store(
                  consensus), or run it on the founder."
             ));
         }
-        contracts::CONTROL_ZONE_ID
-    };
+    }
+    let auth_zone = control_home(common.no_tls);
 
     let ZoneManagerBundle { zm, .. } = open_zone_manager(
         common,
