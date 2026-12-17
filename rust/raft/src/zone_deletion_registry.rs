@@ -23,15 +23,16 @@
 //!   Deprovision is an admin-rate operation and the journal already
 //!   dedups per `operation_id`, so the exposure is accepted rather than
 //!   paying for a state-machine-side epoch command.
-//! * Both sides of the comparison are wall-clocks read on DIFFERENT
-//!   nodes: the deletion epoch on the initiating node, the replica's
-//!   `.creation-epoch` where it was created. A replica whose clock runs
-//!   ahead of the initiator by more than the zone's created→deprovisioned
-//!   interval satisfies `creation_epoch >= deletion_epoch` forever, and
-//!   the resurrection check never fires for it — fail-open, the same
-//!   degradation direction as a store-unreachable `None`. Operations
-//!   premise: node clocks stay synchronized to well under a zone's
-//!   minimum lifetime.
+//! * A replica that was founded or joined in the ordinary way carries
+//!   `.creation-epoch` 0, so every recorded deletion of its zone outranks
+//!   it on every node, whatever the clocks say. A re-found dates its
+//!   replica by the wall-clock of the node it runs on, and a deletion
+//!   recorded afterwards is dated on the initiating node: a re-founded
+//!   replica whose clock ran ahead of that initiator by more than the
+//!   re-founded→deprovisioned interval satisfies
+//!   `creation_epoch >= deletion_epoch` and the check leaves it in place.
+//!   Operations premise: node clocks stay synchronized to well under a
+//!   re-founded zone's minimum lifetime.
 //!
 //! Deliberately NOT provided: any
 //! restore/un-delete method — R12 has no recovery requirement. The escape
@@ -125,6 +126,12 @@ impl ZoneDeletionRegistry {
             .put(&Self::key(zone_id), &bytes)
             .map_err(|e| format!("mark_deleted({zone_id}): {e}"))?;
         Ok(record.info())
+    }
+
+    /// Wait until this node's replica holds every deletion recorded before
+    /// the call, through one Raft ReadIndex.
+    pub fn catch_up(&self) -> Result<(), String> {
+        self.store.read_barrier()
     }
 
     /// Take over the deletions of the registry this node kept before this

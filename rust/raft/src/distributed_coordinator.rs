@@ -816,7 +816,7 @@ fn create_founder_zone(
     // NEXUS_FORCE_DELETED_ZONE_RECREATE=1 (set by the daemon's `--force`
     // flag), which also bumps the local creation epoch so the re-found
     // survives later sweeps.
-    if std::env::var_os("NEXUS_FORCE_DELETED_ZONE_RECREATE").is_some() {
+    if crate::raft::deleted_zone_recreate_forced() {
         tracing::warn!(
             zone = %zone_id,
             "force escape hatch active — re-founding a zone the registry records as deleted"
@@ -1240,7 +1240,7 @@ pub fn bootstrap_or_join_zone(
     // not resurrect the zone NOR abort the rest of boot. Escape hatch
     // (founder re-founding): NEXUS_FORCE_DELETED_ZONE_RECREATE, which also
     // bumps the local creation epoch so the re-found survives later sweeps.
-    if std::env::var_os("NEXUS_FORCE_DELETED_ZONE_RECREATE").is_some() {
+    if crate::raft::deleted_zone_recreate_forced() {
         zm.bump_creation_epoch(zone_id);
     } else if zm.deleted_newer_than_disk(zone_id) {
         tracing::error!(
@@ -1942,7 +1942,7 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
         // purge/materialize gates never suppress it again. Escape hatch:
         // NEXUS_FORCE_DELETED_ZONE_RECREATE (the daemon's --force), which
         // bumps the local creation epoch.
-        if std::env::var_os("NEXUS_FORCE_DELETED_ZONE_RECREATE").is_some() {
+        if crate::raft::deleted_zone_recreate_forced() {
             zm.bump_creation_epoch(new_zone_id);
         } else if zm.deleted_newer_than_disk(new_zone_id) {
             return Err(format!(
