@@ -15,11 +15,16 @@
 //!
 //! A name-wide deletion remains visible after re-founding. A deletion bound to a
 //! physical target applies only to the retired instance; its original receipt survives.
+//!
+//! `--force` re-founds what the node itself founds or joins. A Raft message
+//! from a peer is judged by the recorded deletion on a forced boot as on any
+//! other.
 
 mod common;
 
 use std::time::Duration;
 
+use common::raft_peer::{assert_deleted_zone_refuses, member_channel, node_id};
 use common::{free_port_pair, Daemon, Vfs, ZoneRuntime, LOG_FILTER};
 use kernel::kernel::vfs_proto::zone_status_response::Presence;
 
@@ -55,6 +60,66 @@ async fn retirement_receipts_survive_upgrade_and_rollback() {
         std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").expect("previous cluster binary");
     verify_recovery(&previous, common::bin(), "--data-dir", Presence::Deleted).await;
     verify_recovery(common::bin(), &previous, "--data-dir", Presence::Deleted).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_boot_refuses_a_message_for_a_deleted_zone() {
+    const SPARE: &str = "spare";
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fdata = tmp.path().join("f-data").to_string_lossy().into_owned();
+    let fid = tmp.path().join("f-id").to_string_lossy().into_owned();
+    let fport = free_port_pair();
+    let fadv = format!("127.0.0.1:{fport}");
+    let founder_env = vec![
+        ("NEXUS_DATA_DIR", fdata.as_str()),
+        ("NEXUS_IDENTITY_DIR", fid.as_str()),
+        ("NEXUS_ADVERTISE_ADDR", fadv.as_str()),
+        ("NEXUS_CLUSTER_INIT", ZONE),
+        ("RUST_LOG", LOG_FILTER),
+    ];
+
+    // A zone the node declares nowhere is founded and deprovisioned.
+    let mut founder = Daemon::spawn(&["--bind-addr", &fadv], &founder_env);
+    founder
+        .wait_for_log("ZoneRuntimeService live", BUDGET)
+        .await
+        .expect("TLS founder boots the typed surface");
+    let tls = std::path::Path::new(&fdata).join("tls");
+    let (ca, cert, key) = (
+        std::fs::read(tls.join("ca.pem")).expect("ca"),
+        std::fs::read(tls.join("node.pem")).expect("cert"),
+        std::fs::read(tls.join("node-key.pem")).expect("key"),
+    );
+    let mut rt = ZoneRuntime::dial_tls(fport, &ca, &cert, &key, BUDGET).await;
+    rt.zone_create(SPARE, "op-spare-create-0001", "")
+        .await
+        .expect("found a zone outside the declared topology");
+    let receipt = rt
+        .zone_deprovision(SPARE, "op-spare-retire-0001", "")
+        .await
+        .expect("deprovision it");
+    assert_eq!(receipt.outcome, "DEPROVISIONED");
+    drop(rt);
+    drop(founder);
+
+    let mut forced = Daemon::spawn(&["--bind-addr", &fadv, "--force"], &founder_env);
+    forced
+        .wait_for_log(
+            "--force: re-founding registry-deleted zones is ENABLED",
+            BUDGET,
+        )
+        .await
+        .expect("the escape hatch is engaged");
+    forced
+        .wait_for_log("ZoneRuntimeService live", BUDGET)
+        .await
+        .expect("the forced boot serves");
+
+    // The message arrives under the node's own certificate, the one sender
+    // this single-node cluster admits.
+    let peer = member_channel(fport, &ca, &cert, &key).await;
+    let id = node_id(&peer).await;
+    assert_deleted_zone_refuses(&peer, SPARE, id, id, &fdata).await;
 }
 
 async fn verify_recovery(

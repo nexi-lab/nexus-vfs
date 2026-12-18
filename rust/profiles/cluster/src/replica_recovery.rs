@@ -1,5 +1,5 @@
 //! Open a retained node and check its control quorum before recovering a volume.
-use crate::{open_zone_manager, CommonArgs, ListenerBind};
+use crate::{open_local_node, open_zone_manager, CommonArgs, ListenerBind};
 use anyhow::{ensure, Context, Result};
 use nexus_raft::{
     raft::{mount_backup::require_outside_backup, RaftStorage, ZonePersistence},
@@ -94,7 +94,14 @@ pub(super) fn run<T>(
     } else {
         vec![]
     });
-    let manager = open_zone_manager(common, None, policy, ListenerBind::Advertised)?.zm;
+    let manager = open_zone_manager(
+        common,
+        open_local_node(common)?,
+        None,
+        policy,
+        ListenerBind::Advertised,
+    )?
+    .zm;
     let result = (|| {
         if separate {
             check_deletions(&manager, epoch, zones)?;
@@ -110,7 +117,8 @@ pub(super) fn run<T>(
 }
 
 fn check_deletions(zm: &ZoneManager, epoch: &str, zones: &[&str]) -> Result<()> {
-    let deletions = crate::wire_deletion_registry(zm, false, zm.node_id())
+    // Each zone's record is confirmed at the epoch zone's leader below.
+    let deletions = crate::install_deletion_registry(zm, false, zm.node_id())
         .with_context(|| format!("replica recovery requires deletion registry '{epoch}'"))?;
     let replicas = zm.registry();
     ensure!(
