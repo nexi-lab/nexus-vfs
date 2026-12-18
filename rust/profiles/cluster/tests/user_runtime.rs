@@ -1466,7 +1466,8 @@ async fn owner_boundary_stream_history_and_memory_survive_a_real_process_restart
         b"original-history\n"
     );
     drop(owner);
-    drop(daemon);
+    // The first run was killed; this one is asked to stop and exits cleanly.
+    daemon.stop().await;
 
     let (bob_server, bob_server_key) =
         generate_user_runtime_cert("runtime-bob", "bob", 300, &ca, &ca_key).unwrap();
