@@ -1,8 +1,9 @@
 //! Bind storage reader preparation to the membership change the leader admits.
 use super::{
-    ConfChange, ConfChangeType, EntryType, Message, Ordering, RaftError, Result, StateMachine,
-    StorageActivationView, ZoneConsensus, ZoneConsensusDriver,
+    ConfChange, ConfChangeType, ConfState, EntryType, Message, Ordering, ProposalReply, RaftError,
+    Result, StateMachine, StorageActivationView, ZoneConsensus, ZoneConsensusDriver,
 };
+use tokio::sync::oneshot;
 
 #[cfg(all(feature = "grpc", has_protos))]
 use super::MemberReader;
@@ -15,6 +16,18 @@ const UPGRADE_ASK_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 pub struct MembershipSubmission {
     change: ConfChange,
     configuration: Option<Box<StorageActivationView>>,
+    /// The driver's count of applied membership changes under which the
+    /// change was decided, for a change bound to one membership.
+    decided_at: Option<u64>,
+}
+
+impl MembershipSubmission {
+    /// Bind the change to the membership in effect at `epoch`: the leader
+    /// admits it only while that membership still is. A change its caller
+    /// decided from an earlier read keeps that binding.
+    pub(super) fn decide_at(&mut self, epoch: Option<u64>) {
+        self.decided_at = self.decided_at.or(epoch);
+    }
 }
 
 impl<S: StateMachine + 'static> ZoneConsensus<S> {
@@ -125,6 +138,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         Ok(MembershipSubmission {
             change,
             configuration,
+            decided_at: None,
         })
     }
 
@@ -221,6 +235,14 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 "membership waits for the pending Raft configuration or reader selection".into(),
             ));
         }
+        if submission
+            .decided_at
+            .is_some_and(|epoch| self.membership_epoch != Some(epoch))
+        {
+            return Err(RaftError::ProposalRejected(
+                "the membership changed after this change was decided; decide it again".into(),
+            ));
+        }
         let required = self.required_member_readers.load(Ordering::Acquire);
         if adding && required != 0 {
             let view = submission
@@ -233,6 +255,40 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             self.storage_activation_view()?.confirm(view)?;
         }
         Ok(submission.change)
+    }
+
+    /// Admit `submission` and propose its change. `reply` is answered with
+    /// the refusal, or with the membership once the change is applied.
+    pub(super) fn propose_membership(
+        &mut self,
+        submission: MembershipSubmission,
+        reply: oneshot::Sender<Result<ConfState>>,
+    ) {
+        if let Err(error) = self.config.membership_policy.require_managed() {
+            let _ = reply.send(Err(error));
+            return;
+        }
+        if !self.is_leader() {
+            let _ = reply.send(Err(RaftError::NotLeader { leader_hint: None }));
+            return;
+        }
+        let change = match self.admit_member(submission) {
+            Ok(change) => change,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        tracing::debug!(
+            peer_node_id = change.node_id,
+            "raft.driver.propose_conf_change"
+        );
+        match self.raw_node.propose_conf_change(vec![], change) {
+            Ok(()) => self.await_proposed_entry(ProposalReply::Membership(reply)),
+            Err(e) => {
+                let _ = reply.send(Err(RaftError::Raft(e.to_string())));
+            }
+        }
     }
 
     pub(super) fn check_forwarded_membership(&self, msg: &Message) -> Result<()> {

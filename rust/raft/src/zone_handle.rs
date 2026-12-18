@@ -148,7 +148,7 @@ impl ZoneHandle {
         let create_only = self.node.takes_up_create_only().await;
         let (exists, parent) = self
             .node
-            .confirmed_read(|sm| {
+            .confirmed_unless_released(|sm| {
                 let exists = sm.namespace_view()?.directory_exists(path)?;
                 let parent = if !exists && path == contracts::VFS_ROOT {
                     sm.mount_parent_identity()?

@@ -190,7 +190,7 @@ impl PublishedReader {
         let owner = timeout_at(self.deadline, self.client.resolve_mounted_file_owner(probe))
             .await
             .map_err(|_| unavailable("published mount observation deadline expired"))?
-            .map_err(observation_error)?
+            .map_err(|status| member_error(status, &self.visible))?
             .into_inner();
         contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, &owner.zone)
             .map_err(unavailable)?;
@@ -212,7 +212,7 @@ impl PublishedReader {
                 .client
                 .stat_mounted_file(request)
                 .await
-                .map_err(observation_error)?
+                .map_err(|status| member_error(status, &self.visible))?
                 .into_inner();
             validate_attributes(&stat, &self.visible, &expected)?;
             Ok(stat)
@@ -241,7 +241,7 @@ impl PublishedReader {
                 .map_err(|e| match e.code() {
                     tonic::Code::NotFound => KernelError::FileNotFound(self.visible),
                     tonic::Code::InvalidArgument => KernelError::InvalidPath(e.message().into()),
-                    _ => observation_error(e),
+                    _ => member_error(e, &self.visible),
                 })?
                 .into_inner()
                 .result
@@ -268,6 +268,14 @@ impl PublishedReader {
     }
 }
 
+/// A name conflict at the storage member is an answer about the path this member resolved.
+fn member_error(status: tonic::Status, visible: &str) -> KernelError {
+    match status.code() {
+        tonic::Code::AlreadyExists => KernelError::AmbiguousPath(visible.into()),
+        _ => observation_error(status),
+    }
+}
+
 fn validate_attributes(stat: &StatResponse, visible: &str, owner: &str) -> Result<(), KernelError> {
     if stat.is_error
         || (stat.found && (stat.path != visible || stat.zone_id != owner || stat.size < 0))
@@ -277,4 +285,23 @@ fn validate_attributes(stat: &StatResponse, visible: &str, owner: &str) -> Resul
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_conflict_keeps_its_kind_across_the_mount() {
+        let refusal = member::member_status(KernelError::AmbiguousPath("/ledger".into()));
+        assert!(matches!(member_error(refusal, "/agents/books/ledger"),
+            KernelError::AmbiguousPath(path) if path == "/agents/books/ledger"));
+        assert!(matches!(
+            member_error(
+                tonic::Status::failed_precondition("published file owner changed"),
+                "/agents/books/ledger"
+            ),
+            KernelError::WouldBlock(_)
+        ));
+    }
 }

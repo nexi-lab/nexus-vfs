@@ -106,7 +106,14 @@ pub fn copy_stopped_data(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// A spawned `nexusd-cluster`, killed on drop. Reader threads capture
+#[path = "../../../../raft/tests/common/stop_request.rs"]
+mod stop_request;
+
+/// The daemon drains for up to ten seconds once it is asked to stop.
+const STOP_BUDGET: Duration = Duration::from_secs(30);
+
+/// A spawned `nexusd-cluster`, killed on drop wherever it happens to be;
+/// [`Daemon::stop`] asks it to stop first. Reader threads capture
 /// stdout+stderr into a shared buffer, so `drain()` can read a refusal's prose
 /// and `wait_for_log()` can gate on a readiness line — the only RELIABLE
 /// "the zone is registered / ready" signal, since `readdir`/`stat` on a mount
@@ -115,6 +122,10 @@ pub fn copy_stopped_data(from: &std::path::Path, to: &std::path::Path) {
 /// a mount point).
 pub struct Daemon {
     child: Child,
+    /// Whether the process runs this build. [`Daemon::stop`] depends on it:
+    /// this build answers each request the harness can address to one
+    /// process, and a released daemon on Windows answers none of them.
+    this_build: bool,
     log: Arc<Mutex<String>>,
     /// Handles of the two pipe-reader threads, so a caller that has seen the
     /// child exit can wait for them to finish draining — see [`Daemon::drain_settled`].
@@ -276,10 +287,14 @@ impl Daemon {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        Self::from_child(cmd.spawn().expect("spawn nexusd-cluster"))
+        Self::start(&mut cmd)
     }
 
-    pub fn from_child(mut child: Child) -> Self {
+    /// Start `command` as a daemon this harness can ask to stop.
+    pub fn start(command: &mut Command) -> Self {
+        stop_request::own_process_group(command);
+        let this_build = command.get_program() == std::ffi::OsStr::new(bin());
+        let mut child = command.spawn().expect("spawn nexusd-cluster");
         let log = Arc::new(Mutex::new(String::new()));
         let pumps = [
             pump(child.stdout.take(), Arc::clone(&log)),
@@ -288,7 +303,12 @@ impl Daemon {
         .into_iter()
         .flatten()
         .collect();
-        Daemon { child, log, pumps }
+        Daemon {
+            child,
+            this_build,
+            log,
+            pumps,
+        }
     }
 
     /// Poll until the TCP `port` accepts a connection (came up) or the process
@@ -426,6 +446,34 @@ impl Daemon {
             let _ = pump.join();
         }
         self.drain()
+    }
+
+    /// Ask a ready daemon to stop the way its operator does and wait for it
+    /// to exit. It has then drained and released its data directory, and its
+    /// replicas have applied what they committed: what a test needs before it
+    /// reads that directory itself.
+    ///
+    /// A daemon of this build must end the stop cleanly. A released daemon is
+    /// asked the same way on Unix and its exit is its own; on Windows it hears
+    /// Ctrl+C alone, which reaches a console and not a process, so there it
+    /// is ended as a drop ends it.
+    pub async fn stop(mut self) {
+        if cfg!(windows) && !self.this_build {
+            return;
+        }
+        let Some(status) = stop_request::stop(&mut self.child, STOP_BUDGET).await else {
+            panic!(
+                "daemon {} still runs {STOP_BUDGET:?} after it was asked to stop:\n{}",
+                self.pid(),
+                self.drain()
+            )
+        };
+        assert!(
+            status.success() || !self.this_build,
+            "daemon {} ended its stop with {status}:\n{}",
+            self.pid(),
+            self.drain_settled()
+        );
     }
 
     /// The daemon's OS process id — for tests that measure the process itself

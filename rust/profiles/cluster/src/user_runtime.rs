@@ -415,6 +415,7 @@ pub(super) async fn serve(
     // Fetch the first list before serving, so an ordinary start has no window
     // of refusals; without one every request is refused until a list arrives.
     log_revocation_refresh(revocation.refresh(&crl).await);
+    let stop_request = super::listen_for_stop()?;
     let revocation_refresh = tokio::spawn(async move {
         let mut interval = tokio::time::interval(revocation::REFRESH);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -485,13 +486,13 @@ pub(super) async fn serve(
                 .add_routes(routes)
                 .serve_with_incoming_shutdown(
                     tls_listener.incoming(listener),
-                    super::wait_for_shutdown(),
+                    super::stop_requested(stop_request),
                 )
                 .await
                 .context("user runtime server")
         }
         (None, None) => {
-            super::wait_for_shutdown().await;
+            super::stop_requested(stop_request).await;
             Ok(())
         }
         _ => unreachable!("runtime listener and routes belong to the same transport"),

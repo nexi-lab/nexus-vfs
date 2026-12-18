@@ -96,7 +96,9 @@ pub use replication::{
 };
 mod member_admission;
 mod metadata_presence;
+mod term_opening;
 pub use member_admission::MembershipSubmission;
+use term_opening::ConfigurationRequest;
 mod storage_activation;
 pub use storage_activation::{RaftMessageProtocol, StorageActivationView, StorageSubmission};
 #[cfg(all(feature = "grpc", has_protos))]
@@ -299,6 +301,10 @@ pub struct Membership {
     /// is being fed and should be waited for however long its backlog is; one
     /// whose `matched` is stuck is the only case a budget can honestly fail.
     pub learner_matched: Vec<(u64, u64)>,
+    /// The driver's count of applied membership changes when this was read.
+    /// A change decided from this view names it
+    /// ([`ZoneConsensus::propose_conf_change_from`]).
+    epoch: Option<u64>,
 }
 
 /// When this node last received a message from its current leader, measured
@@ -731,6 +737,9 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     /// [`RaftMsg::AwaitApplied`]. Released after every apply and every
     /// snapshot install.
     applied_waiters: Vec<(u64, oneshot::Sender<Result<()>>)>,
+    /// Requests that read or change this leader's configuration, held while
+    /// it applies the log it was elected with.
+    held_for_term_opening: Vec<term_opening::HeldRequest>,
     /// Local application progress shared with the handle and applied waiters.
     applied_index_atom: Arc<AtomicU64>,
     driver_publishes_applied: bool,
@@ -982,6 +991,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             last_waiter_cleanup: Instant::now(),
             pending_reads_by_ctx: BTreeMap::new(),
             applied_waiters: Vec::new(),
+            held_for_term_opening: Vec::new(),
             applied_index_atom,
             driver_publishes_applied,
             read_request_ids,
@@ -1458,6 +1468,25 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     pub(crate) async fn confirmed_read<R>(&self, read: impl FnOnce(&S) -> Result<R>) -> Result<R> {
         let state = bounded_replica_read(self.linearizable_state()).await?;
         read(&state)
+    }
+
+    /// Read for a decision the released daemon takes where it has applied.
+    ///
+    /// A group commits a parent's identity, a declared mount, a grant or a
+    /// mount reference only after every member's store holds the reader for
+    /// it, which takes the store out of the released format. A store that
+    /// keeps that format for the life of this process therefore answers these
+    /// decisions in full where this replica has applied. A store that has
+    /// left the format, or may leave it, answers at a quorum-confirmed point.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) async fn confirmed_unless_released<R>(
+        &self,
+        read: impl FnOnce(&S) -> Result<R>,
+    ) -> Result<R> {
+        if self.storage_upgradable() {
+            return self.confirmed_read(read).await;
+        }
+        self.with_state_machine(read).await
     }
 
     /// The leader's commit index, confirmed through ReadIndex — the first
@@ -2135,6 +2164,37 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         node_id: u64,
         context: Vec<u8>,
     ) -> Result<ConfState> {
+        self.submit_conf_change(change_type, node_id, context, None)
+            .await
+    }
+
+    /// Propose a configuration change that was decided from `view`, a read
+    /// of this replica's [`Self::membership`].
+    ///
+    /// The leader admits it only while that membership is still the one in
+    /// effect. After any other change has applied it refuses, and the caller
+    /// reads the membership and decides again.
+    pub async fn propose_conf_change_from(
+        &self,
+        view: &Membership,
+        change_type: ConfChangeType,
+        node_id: u64,
+        context: Vec<u8>,
+    ) -> Result<ConfState> {
+        let epoch = view
+            .epoch
+            .ok_or_else(|| RaftError::Config("membership observation space exhausted".into()))?;
+        self.submit_conf_change(change_type, node_id, context, Some(epoch))
+            .await
+    }
+
+    async fn submit_conf_change(
+        &self,
+        change_type: ConfChangeType,
+        node_id: u64,
+        context: Vec<u8>,
+        decided_at: Option<u64>,
+    ) -> Result<ConfState> {
         self.config.membership_policy.require_managed()?;
         if !self.is_leader() {
             return Err(RaftError::NotLeader {
@@ -2146,7 +2206,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         cc.set_change_type(change_type);
         cc.node_id = node_id;
         cc.context = context.into();
-        let submission = self.prepare_member(cc).await?;
+        let mut submission = self.prepare_member(cc).await?;
+        submission.decide_at(decided_at);
 
         let (tx, rx) = oneshot::channel();
         self.msg_tx
@@ -2452,9 +2513,14 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// This is deliberately the narrowest predicate that covers the case that
     /// matters (a single-tenant zone nobody is using).  Multi-member zones —
     /// and any follower — keep exactly their previous tick cadence.
+    ///
+    /// A request held for the opening of this leader's term is answered by
+    /// [`Self::advance`] within a budget measured by the tick clock, so the
+    /// driver keeps its cadence while it holds one.
     pub fn tick_is_noop(&self) -> bool {
         self.raw_node.raft.state == raft::StateRole::Leader
             && self.raw_node.raft.prs().iter().len() == 1
+            && self.held_for_term_opening.is_empty()
     }
 
     /// The instant this zone next needs a `tick()`, given the tick pacing in
@@ -2647,7 +2713,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 }
             }
             RaftMsg::StorageActivationView { tx } => {
-                let _ = tx.send(self.storage_activation_view());
+                self.take_configuration_request(ConfigurationRequest::ActivationView(tx));
             }
             #[cfg(all(feature = "grpc", has_protos))]
             RaftMsg::CompleteReplicaControlPreparation { observed, tx } => {
@@ -2673,34 +2739,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             }
 
             RaftMsg::ProposeConfChange { submission, tx } => {
-                if let Err(error) = self.config.membership_policy.require_managed() {
-                    let _ = tx.send(Err(error));
-                    return;
-                }
-                if !self.is_leader() {
-                    let _ = tx.send(Err(RaftError::NotLeader { leader_hint: None }));
-                    return;
-                }
-                let change = match self.admit_member(submission) {
-                    Ok(change) => change,
-                    Err(error) => {
-                        let _ = tx.send(Err(error));
-                        return;
-                    }
-                };
-                let target_node_id = change.node_id;
-                tracing::debug!(
-                    peer_node_id = target_node_id,
-                    "raft.driver.propose_conf_change"
-                );
-                match self.raw_node.propose_conf_change(vec![], change) {
-                    Ok(()) => {
-                        self.await_proposed_entry(ProposalReply::Membership(tx));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(RaftError::Raft(e.to_string())));
-                    }
-                }
+                self.take_configuration_request(ConfigurationRequest::Membership(submission, tx));
             }
             RaftMsg::Campaign { tx } => {
                 tracing::debug!("raft.driver.campaign");
@@ -2725,7 +2764,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 }
             }
             RaftMsg::Membership { tx } => {
-                let _ = tx.send(read_membership(&self.raw_node));
+                let _ = tx.send(self.read_membership());
             }
             #[cfg(all(feature = "grpc", has_protos))]
             RaftMsg::MemberAddressView { tx } => {
@@ -2881,6 +2920,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             self.receipts = ProposalReceipts::default();
             self.pending_reads_by_ctx.clear();
             self.applied_waiters.clear();
+            self.held_for_term_opening.clear();
             self.cached_leader_id.store(0, Ordering::Release);
         }
         result
@@ -2920,6 +2960,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
 
     async fn advance_ready(&mut self) -> Result<Vec<Message>> {
         let mut messages = vec![];
+        if !self.held_for_term_opening.is_empty() {
+            self.settle_held_requests(self.last_tick);
+        }
 
         if self.installing_snapshot.is_none() {
             // A new Ready starts with the current tick and any pending reads.
@@ -3516,39 +3559,43 @@ fn learner_ids_from_raw_node(raw_node: &RawNode<RaftStorage>) -> Vec<u64> {
     ids
 }
 
-/// Snapshot voters + learners + caught-up learners into a [`Membership`]
-/// via the SSOT readers, so the JoinZone handler classifies a join and
-/// decides promotion off the same authoritative `ProgressTracker` view the
-/// cached status mirrors.  A learner is "caught up" when the leader has
-/// replicated up to its commit index to it (`matched >= committed`) —
-/// reachable AND current, so promoting it can't strand quorum.
-#[inline]
-fn read_membership(raw_node: &RawNode<RaftStorage>) -> Membership {
-    let committed = raw_node.raft.raft_log.committed;
-    let voters = voter_ids_from_raw_node(raw_node);
-    let learners = learner_ids_from_raw_node(raw_node);
-    let caught_up_learners = learners
-        .iter()
-        .copied()
-        .filter(|&id| progress_matched(raw_node, id) >= committed)
-        .collect();
-    let learner_matched = learners
-        .iter()
-        .copied()
-        .map(|id| (id, progress_matched(raw_node, id)))
-        .collect();
-    Membership {
-        voters,
-        learners,
-        caught_up_learners,
-        commit_index: committed,
-        learner_matched,
+impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
+    /// Snapshot voters + learners + caught-up learners into a [`Membership`]
+    /// via the SSOT readers, so the JoinZone handler classifies a join and
+    /// decides promotion off the same authoritative `ProgressTracker` view the
+    /// cached status mirrors.  A learner is "caught up" when the leader has
+    /// replicated up to its commit index to it (`matched >= committed`) —
+    /// reachable AND current, so promoting it can't strand quorum.
+    #[inline]
+    fn read_membership(&self) -> Membership {
+        let raw_node = &self.raw_node;
+        let committed = raw_node.raft.raft_log.committed;
+        let voters = voter_ids_from_raw_node(raw_node);
+        let learners = learner_ids_from_raw_node(raw_node);
+        let caught_up_learners = learners
+            .iter()
+            .copied()
+            .filter(|&id| progress_matched(raw_node, id) >= committed)
+            .collect();
+        let learner_matched = learners
+            .iter()
+            .copied()
+            .map(|id| (id, progress_matched(raw_node, id)))
+            .collect();
+        Membership {
+            voters,
+            learners,
+            caught_up_learners,
+            commit_index: committed,
+            learner_matched,
+            epoch: self.membership_epoch,
+        }
     }
 }
 
 /// `matched` index the leader has confirmed replicated to `peer_id`, or
 /// `0` if the peer has no `Progress` entry yet.  Feeds the learner→voter
-/// promotion gate in [`read_membership`]: a learner with `matched >=
+/// promotion gate in [`ZoneConsensusDriver::read_membership`]: a learner with `matched >=
 /// committed` is reachable AND caught up, so promoting it cannot strand
 /// quorum.  `#[inline]`: a zero-cost `ProgressTracker` field read.
 #[inline]
@@ -4097,7 +4144,7 @@ mod tests {
                 .advance()
                 .await
                 .expect("advance during membership apply");
-            let state = read_membership(&driver.raw_node);
+            let state = driver.read_membership();
             let joint = !driver
                 .raw_node
                 .store()
@@ -4112,7 +4159,7 @@ mod tests {
         }
         panic!(
             "membership change did not apply within the bounded loop: {:?} {:?}",
-            read_membership(&driver.raw_node),
+            driver.read_membership(),
             driver.raw_node.store().conf_state()
         );
     }
@@ -4399,7 +4446,7 @@ mod tests {
         // whatever this fixture's log happens to be, so pinning it would assert
         // the fixture rather than the membership, and filling it from a second
         // `read_membership` call would make that field compare equal to itself.
-        let baseline = read_membership(&driver.raw_node);
+        let baseline = driver.read_membership();
         assert_eq!(baseline.voters, vec![1], "baseline: self is sole voter");
         assert!(baseline.learners.is_empty(), "baseline: no learners");
         assert!(
@@ -4427,7 +4474,7 @@ mod tests {
                 .advance()
                 .await
                 .expect("advance during AddLearnerNode apply");
-            if read_membership(&driver.raw_node).learners == vec![2] {
+            if driver.read_membership().learners == vec![2] {
                 applied = true;
                 break;
             }
@@ -4438,7 +4485,7 @@ mod tests {
             "AddLearnerNode(2) must apply within the bounded loop"
         );
 
-        let m = read_membership(&driver.raw_node);
+        let m = driver.read_membership();
         assert_eq!(m.voters, vec![1], "a learner must NOT enter the voter set");
         assert_eq!(m.learners, vec![2]);
         assert!(m.is_voter(1) && !m.is_learner(1));

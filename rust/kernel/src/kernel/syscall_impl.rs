@@ -226,11 +226,18 @@ enum ReadSource {
     Native(String, crate::abc::meta_store::NativeReadSources),
     Mounted(RemoteMountPath, ReadCursor),
 }
-type SelectSource<'a, T> = &'a dyn Fn(&str, ReadSource) -> T;
+type SelectSource<'a, T> = &'a dyn Fn(&str, ReadSource) -> Result<T, KernelError>;
 
 enum ReadLocation<T> {
     Local(Result<RouteResult, KernelError>),
     Selected(T),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReadMode {
+    Single,
+    Batch,
+    Device(std::num::NonZeroU64),
 }
 
 #[derive(Clone, Copy)]
@@ -238,12 +245,12 @@ struct ReadCursor {
     hops: u8,
     timeout_ms: u64,
     range: contracts::FileRange,
-    batch: bool,
+    mode: ReadMode,
 }
 
 impl ReadCursor {
     fn follow(self, path: &str, kernel: &Kernel) -> Result<Self, KernelError> {
-        if self.batch && kernel.read_batch_max_aggregate_bytes() < usize::MAX {
+        if self.mode == ReadMode::Batch && kernel.read_batch_max_aggregate_bytes() < usize::MAX {
             return Err(KernelError::IOError(
                 "sys_read cannot pre-bound a batch link target".into(),
             ));
@@ -253,6 +260,12 @@ impl ReadCursor {
         })?;
         Ok(Self { hops, ..self })
     }
+}
+
+fn device_path_error(path: &str) -> KernelError {
+    KernelError::InvalidPath(format!(
+        "{path} does not resolve to a registered native file"
+    ))
 }
 
 fn finish_read_range(
@@ -285,7 +298,7 @@ impl Kernel {
             let req = &reqs[0];
             return vec![self.read_one(&req.path, ctx, req.timeout_ms, req.range())];
         }
-        self.sys_read_batch_impl(reqs, ctx, None)
+        self.sys_read_batch_impl(reqs, ctx, None, ReadMode::Batch)
     }
 
     pub(super) fn read_one(
@@ -302,7 +315,7 @@ impl Kernel {
                 hops: 1,
                 timeout_ms,
                 range,
-                batch: false,
+                mode: ReadMode::Single,
             },
             None,
         )
@@ -327,7 +340,7 @@ impl Kernel {
                     offset,
                     length: None,
                 },
-                batch: false,
+                mode: ReadMode::Single,
             },
             None,
         )
@@ -399,7 +412,7 @@ impl Kernel {
                 return Ok(ReadLocation::Selected(select(
                     path,
                     ReadSource::Mounted(mount, cursor),
-                )));
+                )?));
             }
             (location, _) => location,
         };
@@ -453,7 +466,7 @@ impl Kernel {
             hops: 1,
             timeout_ms: 5000,
             range,
-            batch: true,
+            mode: ReadMode::Batch,
         };
         // Directory aliases re-enter the gated target. Otherwise keep the
         // exact metadata/backend pair authorized in Phase A through I/O.
@@ -538,10 +551,7 @@ impl Kernel {
                             Permission::Read,
                             ctx,
                         )?;
-                        return Ok(select(
-                            path,
-                            ReadSource::Native(route.zone_id.clone(), sources),
-                        ));
+                        return select(path, ReadSource::Native(route.zone_id.clone(), sources));
                     }
                     SharedStatLookup::Namespace(StatLookup::Entry(row)) => entry = Some(*row),
                     SharedStatLookup::Namespace(StatLookup::Directory) => {
@@ -561,7 +571,10 @@ impl Kernel {
         {
             return self.read_path(target, ctx, cursor.follow(path, self)?, native);
         }
-        if cursor.batch
+        if matches!(cursor.mode, ReadMode::Device(_)) {
+            return Err(device_path_error(path));
+        }
+        if cursor.mode == ReadMode::Batch
             && entry
                 .as_ref()
                 .is_some_and(|row| matches!(row.entry_type, DT_PIPE | DT_STREAM))
@@ -3599,6 +3612,7 @@ impl Kernel {
         reqs: &[crate::kernel::ReadRequest],
         ctx: &OperationContext,
         native: Option<SelectSource<'_, T>>,
+        mode: ReadMode,
     ) -> Vec<Result<T, KernelError>> {
         let declared_namespace = self.vfs_router.mount_namespace.get().is_some();
         let n = reqs.len();
@@ -3621,7 +3635,7 @@ impl Kernel {
                 hops: 1,
                 timeout_ms: req.timeout_ms,
                 range: req.range(),
-                batch: true,
+                mode,
             };
             let route = match self.admit_read_location(&req.path, ctx, cursor, native) {
                 Ok(ReadLocation::Local(Ok(route))) => route,
@@ -3661,6 +3675,14 @@ impl Kernel {
                     continue;
                 }
             };
+            if matches!(mode, ReadMode::Device(_))
+                && entry
+                    .as_ref()
+                    .is_some_and(|row| row.entry_type != crate::meta_store::DT_LINK)
+            {
+                results[i] = Some(Err(device_path_error(&req.path)));
+                continue;
+            }
             if entry
                 .as_ref()
                 .is_some_and(|m| matches!(m.entry_type, DT_PIPE | DT_STREAM))
@@ -3692,7 +3714,22 @@ impl Kernel {
         }
 
         if let Some(select) = native {
-            self.prepare_registered_batch_misses(reqs, ctx, &mut resolved, &mut results, select);
+            self.prepare_registered_batch_misses(
+                reqs,
+                ctx,
+                &mut resolved,
+                &mut results,
+                select,
+                mode,
+            );
+        }
+
+        if matches!(mode, ReadMode::Device(_)) {
+            return results
+                .into_iter()
+                .zip(reqs)
+                .map(|(item, req)| item.unwrap_or_else(|| Err(device_path_error(&req.path))))
+                .collect();
         }
 
         // Aggregate-bytes cap from kernel config.

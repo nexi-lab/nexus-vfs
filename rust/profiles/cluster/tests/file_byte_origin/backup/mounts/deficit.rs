@@ -1,5 +1,5 @@
 use super::*;
-use crate::backup::open_node_with_topology;
+use crate::backup::{open_node_in_released_format, open_node_with_topology};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
@@ -27,7 +27,7 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
         receipt
     };
     {
-        let (_daemon, _, mut files) = open_node_with_topology(
+        let (daemon, _, mut files) = open_node_with_topology(
             &prior,
             root,
             port,
@@ -49,6 +49,8 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
             .await
             .unwrap();
         assert!(!read.is_error && read.data == b"same target");
+        drop(files);
+        daemon.stop().await;
     }
     let parent = image(&data, "root");
     let target = image(&data, "library");
@@ -489,7 +491,9 @@ async fn a_new_grant_cannot_certify_a_missing_historical_reference() {
     let data = root.join("data");
     let port = common::free_port_pair();
     {
-        let (_node, mut api, _) = open_node(common::bin(), root, port).await;
+        // The released daemon opens this home next, so this founder keeps it
+        // in the released format. The zones get their volume IDs either way.
+        let (_node, mut api, _) = open_node_in_released_format(root, port).await;
         for zone in ["library", "catalog"] {
             api.zone_create(zone, &format!("create-{zone}"), "")
                 .await
@@ -517,12 +521,14 @@ async fn a_new_grant_cannot_certify_a_missing_historical_reference() {
         .await;
     }
     {
-        let (_node, mut api, _) = open_node(common::bin(), root, port).await;
+        let (node, mut api, _) = open_node(common::bin(), root, port).await;
         let receipt = api
             .zone_mount("catalog", "/books", "library", "grant-books", "")
             .await
             .unwrap();
         assert_eq!(receipt.mount.unwrap().i_links_count, 2);
+        drop(api);
+        node.stop().await;
     }
     let parent = image(&data, "root");
     let target = image(&data, "library");

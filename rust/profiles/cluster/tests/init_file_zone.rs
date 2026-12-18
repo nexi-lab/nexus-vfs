@@ -69,21 +69,16 @@ fn mint_reader(root: &Path, data: &Path) -> lib::transport_primitives::LoadedCre
 }
 
 fn serve_mount(root: &Path, data: &Path, zone: &str, address: &str) -> common::Daemon {
-    let child = operator(root, data)
-        .env("RUST_LOG", "info")
-        .args([
-            "--bind-addr",
-            address,
-            "--advertise-addr",
-            address,
-            "--cluster-init",
-            zone,
-            "--cluster-init-mount",
-            &format!("/shared={zone}"),
-        ])
-        .spawn()
-        .unwrap();
-    common::Daemon::from_child(child)
+    common::Daemon::start(operator(root, data).env("RUST_LOG", "info").args([
+        "--bind-addr",
+        address,
+        "--advertise-addr",
+        address,
+        "--cluster-init",
+        zone,
+        "--cluster-init-mount",
+        &format!("/shared={zone}"),
+    ]))
 }
 
 fn file_records(root: &Path, data: &Path, zone: &str) -> serde_json::Value {
@@ -141,7 +136,8 @@ async fn serve_fresh_zone(zone: &str) {
     assert_eq!(after.zone_id, before.zone_id);
     assert_eq!(after.content_id, before.content_id);
     assert_eq!(after.gen, before.gen);
-    drop((client, founder));
+    drop(client);
+    founder.stop().await;
     let doctor = operator(root.path(), &data).arg("doctor").output().unwrap();
     assert!(
         doctor.status.success(),
@@ -314,38 +310,24 @@ fn existing_directories_and_returning_members_are_preserved() {
     assert!(!new.exists());
 }
 
-#[tokio::test]
-async fn retry_reclaims_an_interrupted_founder_before_publishing() {
+/// A founder that stops between completing its node and installing it leaves
+/// the node in its work slot. The slot is put in that state by taking back the
+/// installation of a completed founder.
+#[test]
+fn retry_reclaims_an_interrupted_founder_before_publishing() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
-    let identity = root.path().join("identity");
-    let binary =
-        std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into());
-    let mut first = common::Daemon::spawn_binary(
-        &binary,
-        &[
-            "--node-home",
-            data.to_str().unwrap(),
-            "init-file-zone",
-            "library",
-        ],
-        &[
-            ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
-            ("NEXUS_PEERS", ""),
-            ("RUST_LOG", "info"),
-        ],
+    let completed = initialize(root.path(), &data).output().unwrap();
+    assert!(
+        completed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&completed.stderr)
     );
-    first
-        .wait_for_log(
-            "Zone 'library' registered",
-            std::time::Duration::from_secs(30),
-        )
-        .await
-        .unwrap();
-    drop(first);
     let slot = root.path().join(".nexus-founder-work/slot");
+    assert!(slot.join("owner").is_file());
+    std::fs::create_dir(slot.join("data")).unwrap();
+    std::fs::rename(&data, slot.join("data/data")).unwrap();
     assert!(slot.join("data/data/library/raft").is_dir());
-    assert!(!data.exists());
     let interrupted_id = nexus_raft::distributed_coordinator::read_node_id(&slot.join("data/data"))
         .unwrap()
         .unwrap();
@@ -446,7 +428,7 @@ async fn fresh_members_read_and_update_the_file_after_the_founder_stops() {
     let fa = format!("127.0.0.1:{fp}");
     let budget = std::time::Duration::from_secs(75);
     let start = || {
-        common::Daemon::from_child(
+        common::Daemon::start(
             operator(founder.path(), &f)
                 .env("RUST_LOG", common::LOG_FILTER)
                 .args([
@@ -459,9 +441,7 @@ async fn fresh_members_read_and_update_the_file_after_the_founder_stops() {
                     "rootfs",
                     "--cluster-init-mount",
                     "/shared=rootfs",
-                ])
-                .spawn()
-                .unwrap(),
+                ]),
         )
     };
     let mut serving = start();
@@ -477,7 +457,7 @@ async fn fresh_members_read_and_update_the_file_after_the_founder_stops() {
         .unwrap();
     let start_member = |root: &Path, port| {
         let address = format!("127.0.0.1:{port}");
-        common::Daemon::from_child(
+        common::Daemon::start(
             operator(root, &root.join("node"))
                 .env("RUST_LOG", common::LOG_FILTER)
                 .args([
@@ -489,9 +469,7 @@ async fn fresh_members_read_and_update_the_file_after_the_founder_stops() {
                     &fa,
                     "--token",
                     &token,
-                ])
-                .spawn()
-                .unwrap(),
+                ]),
         )
     };
     let mut member = start_member(joiner.path(), jp);
@@ -620,12 +598,12 @@ async fn a_released_daemon_refuses_a_managed_launch_before_touching_disk() {
         String::from_utf8_lossy(&installed.stderr)
     );
     let before = contents(root.path());
-    let mut old = common::Daemon::from_child(
-        managed_command(&previous, root.path(), &data)
-            .args(["--bind-addr", "127.0.0.1:0", "--cluster-init", "library"])
-            .spawn()
-            .unwrap(),
-    );
+    let mut old = common::Daemon::start(managed_command(&previous, root.path(), &data).args([
+        "--bind-addr",
+        "127.0.0.1:0",
+        "--cluster-init",
+        "library",
+    ]));
     let logs = old
         .wait_exit(std::time::Duration::from_secs(10))
         .await

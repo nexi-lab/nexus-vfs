@@ -10,9 +10,13 @@ async fn an_offline_historical_parent_keeps_its_file_across_a_new_grant_and_rele
     let released = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
     let temp = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
-    let member = Member::new(temp.path(), 41, &ca, &key);
+    let mut member = Member::new(temp.path(), 41, &ca, &key);
     let bin = common::bin();
     {
+        // The released writer opens this home next. A founder that may upgrade
+        // owns its startup mounts, which takes `root` out of the released
+        // format. The zones get their volume IDs either way.
+        member.env.push((common::STORAGE_UPGRADE, "false".into()));
         let _node = member.start(bin, "discovery", BUDGET).await;
         let mut api = member.operator(BUDGET).await;
         for zone in ["catalog", "library"] {
@@ -21,8 +25,9 @@ async fn an_offline_historical_parent_keeps_its_file_across_a_new_grant_and_rele
                 .unwrap();
         }
     }
+    member.env.pop();
     let historical = {
-        let _node = member.start(&released, "discovery", BUDGET).await;
+        let node = member.start(&released, "discovery", BUDGET).await;
         let mut api = member.operator(BUDGET).await;
         for zone in ["library", "catalog"] {
             crate::elected_zone(&member.data, member.port(), zone).await;
@@ -37,6 +42,8 @@ async fn an_offline_historical_parent_keeps_its_file_across_a_new_grant_and_rele
         let mut files = member.files(BUDGET).await;
         files.write_file(PATH, BODY, "").await.unwrap();
         assert_eq!(files.read_file(PATH, "").await.unwrap(), BODY);
+        drop((files, api));
+        node.stop().await;
         receipt
     };
 
