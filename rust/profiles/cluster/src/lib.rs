@@ -3797,6 +3797,10 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         }
     }
 
+    // The waits of this boot are behind it: what remains installs the drivers
+    // and starts the loops, and a request held from here is answered then.
+    let stop_request = listen_for_stop()?;
+
     for raw in &common.mount_drivers {
         let spec = parse_mount_driver_spec(raw)
             .map_err(|e| anyhow::anyhow!("--mount-driver parse error: {e}"))?;
@@ -4059,7 +4063,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         }
     });
 
-    wait_for_shutdown().await;
+    stop_requested(stop_request).await;
     tracing::info!("nexusd-cluster shutting down");
 
     // Stop the convergence loop first — it's a best-effort reconciler,
@@ -5379,26 +5383,20 @@ fn wire_durable_metastore(
     }
 }
 
-#[cfg(unix)]
-async fn wait_for_shutdown() {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => tracing::info!("Received Ctrl+C"),
-        _ = sigterm.recv() => tracing::info!("Received SIGTERM"),
-    }
+/// Start listening for the request to stop this daemon.
+///
+/// Each serving path calls this once its boot waits for nothing more, before
+/// it installs its drivers or marks its data plane ready. A daemon that logs
+/// either is one that hears the request to stop; one still joining or
+/// converging ends as the platform ends a process.
+fn listen_for_stop() -> Result<nexus_raft::stop_request::StopRequest> {
+    nexus_raft::stop_request::listen().context("listen for a stop request")
 }
 
-#[cfg(not(unix))]
-async fn wait_for_shutdown() {
-    // An Err here means the Ctrl+C handler could not be installed — and this
-    // future is what holds the daemon open, so returning would shut a healthy
-    // node down for no reason anyone could see. Say why it is going down.
-    if let Err(e) = tokio::signal::ctrl_c().await {
-        tracing::error!(error = %e, "Ctrl+C handler failed; shutting down");
-        return;
-    }
-    tracing::info!("Received Ctrl+C");
+/// Holds the daemon open until it is asked to stop.
+async fn stop_requested(request: nexus_raft::stop_request::StopRequest) {
+    let received = request.received().await;
+    tracing::info!("Received {received}");
 }
 
 // -- `auth` subcommand: the useradd / passwd side ---------------------
