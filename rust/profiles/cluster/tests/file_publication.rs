@@ -1075,6 +1075,7 @@ fn file_participant_journals_ordinary_mounted_writes_and_deletes_across_aliases(
     use kernel::meta_store::FileMetadata;
     use nexus_raft::prelude::{FullStateMachine, StateMachine};
     use nexus_raft::raft::file_publication_trials::ReplicatedFiles;
+    use nexus_raft::raft::{MembershipPolicy, StorageReaders};
     use nexus_raft::storage::RedbStore;
     use nexus_raft::transport::proto::nexus::core::FileMetadata as WireMetadata;
     use prost::Message;
@@ -1228,7 +1229,19 @@ fn file_participant_journals_ordinary_mounted_writes_and_deletes_across_aliases(
         .unwrap();
     let db = RedbStore::open(directory.path().join("restored.redb")).unwrap();
     let mut cold = FullStateMachine::new(&db).unwrap();
-    cold.restore_snapshot(&image).unwrap();
+    // The refused create above reached the group as its create-only command, so the
+    // group selected that reader. A member receives the image with the readers the
+    // group requires: its file format and metadata presence.
+    cold.restore_snapshot_for_reader(
+        &image,
+        MembershipPolicy::Managed,
+        StorageReaders {
+            files: true,
+            metadata_presence: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let view = cold.published_file_view().unwrap().unwrap();
     assert_eq!(view.journal_entries(&owner).unwrap(), entries);
     assert!(view.journal_entries(&competitor).unwrap().is_empty());
