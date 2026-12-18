@@ -2143,7 +2143,12 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     cluster_config(&addresses, &membership.voters, &membership.learners),
                 )));
             };
-            if let Err(e) = node.propose_conf_change(change, req.node_id, ctx).await {
+            // A change that applies after the read above makes this one stale:
+            // the leader refuses it and the joiner's next round decides again.
+            if let Err(e) = node
+                .propose_conf_change_from(&membership, change, req.node_id, ctx)
+                .await
+            {
                 return Ok(Response::new(fail(e)));
             }
             if change == ConfChangeType::AddNode {
