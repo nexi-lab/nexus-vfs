@@ -204,7 +204,7 @@ async fn completion_rechecks_epoch_and_original_incarnation_after_remote_awaits(
 
 #[tokio::test]
 async fn file_format_on_a_follower_reports_leadership_before_admission() {
-    let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
+    let (handle, mut driver, _directory) = stepped_down(MembershipPolicy::Managed).await;
     let last = driver.raw_node.raft.raft_log.last_index();
     assert!(matches!(
         drive(&mut driver, handle.enable_file_format()).await,

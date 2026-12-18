@@ -40,6 +40,32 @@ fn node(
     (handle, driver, dir)
 }
 
+/// A zone's only voter leads from construction. This one has since heard of a
+/// later term: it follows, and its store holds every round it owed.
+async fn stepped_down(
+    policy: MembershipPolicy,
+) -> (
+    ZoneConsensus<FullStateMachine>,
+    ZoneConsensusDriver<FullStateMachine>,
+    TempDir,
+) {
+    let (handle, mut driver, dir) = node(policy);
+    assert!(handle.is_leader());
+    while driver.has_ready() {
+        assert!(driver.advance().await.unwrap().is_empty());
+    }
+    let later = driver.raw_node.raft.term + 1;
+    driver
+        .raw_node
+        .raft
+        .become_follower(later, raft::INVALID_ID);
+    while driver.has_ready() {
+        assert!(driver.advance().await.unwrap().is_empty());
+    }
+    assert!(!handle.is_leader());
+    (handle, driver, dir)
+}
+
 fn poll<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
     Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
 }

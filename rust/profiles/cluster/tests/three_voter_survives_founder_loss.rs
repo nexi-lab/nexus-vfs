@@ -11,6 +11,7 @@ use std::{
 };
 
 use common::{await_replicated, free_port, Daemon, Vfs, LOG_FILTER};
+use nexus_raft::raft::RaftConfig;
 use nexus_raft::transport::ClientConfig;
 #[path = "common/voting.rs"]
 mod voting;
@@ -269,6 +270,38 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
         .await
         .expect("restarted voter 2 serves");
     assert_eq!(await_voting_majority(all, &pair).await, membership);
+    // The founder stays away, so neither restarted voter hears a leader. Each
+    // counts its election timeout in ticks from the start of its loop, where
+    // the first tick may fall due, before it campaigns. The zone's leader is
+    // one that campaigned.
+    let timing = RaftConfig::default();
+    let shortest_wait = (timing.shortest_election_timeout() - timing.tick_interval).as_secs_f64();
+    let started = format!("Transport loop started (zone={ZONE},");
+    let campaigned = format!("raft leadership changed zone={ZONE} role=PreCandidate");
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    let waits: Vec<f64> = loop {
+        let waits: Vec<f64> = [&j1, &j2]
+            .into_iter()
+            .filter_map(|voter| voter.logged_between(&started, &campaigned))
+            .collect();
+        if !waits.is_empty() {
+            break waits;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the log of neither restarted voter shows its campaign for {ZONE}:\n{}\n{}",
+            j1.drain(),
+            j2.drain()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        waits.iter().all(|wait| *wait >= shortest_wait),
+        "a restarted voter campaigned for {ZONE} sooner than {shortest_wait} s after its loop \
+         started; those that campaigned waited {waits:?} s:\n{}\n{}",
+        j1.drain(),
+        j2.drain()
+    );
     let mut j1c = Vfs::dial_ready(j1port, BUDGET).await;
     let mut j2c = Vfs::dial_ready(j2port, BUDGET).await;
     for reader in [&mut j1c, &mut j2c] {

@@ -187,23 +187,17 @@ mod tests {
             .any(|pending| pending[..] == *context)
     }
 
-    async fn early_singleton_read(before_campaign: bool) {
+    /// A zone's only voter leads from construction, and its reads wait for
+    /// the first entry of its term to commit and apply.
+    #[tokio::test]
+    async fn read_at_a_sole_voters_opening_waits_for_its_terms_first_commit() {
         let (handle, mut driver, _dir) = node(1, &[]);
-        let mut read = Box::pin(handle.read_linearizable(StateMachine::last_applied_index));
-        if before_campaign {
-            assert!(poll(&mut read).is_pending());
-            driver.process_messages();
-            driver.advance().await.unwrap();
-            assert!(poll(&mut read).is_pending());
-        }
-        campaign(&handle, &mut driver);
         assert!(handle.is_leader());
         assert!(!driver.raw_node.raft.commit_to_current_term());
-        if !before_campaign {
-            assert!(poll(&mut read).is_pending());
-            driver.process_messages();
-        }
-        // Exercise the exact campaign -> read -> persist ordering without a
+        let mut read = Box::pin(handle.read_linearizable(StateMachine::last_applied_index));
+        assert!(poll(&mut read).is_pending());
+        driver.process_messages();
+        // Exercise the exact open -> read -> persist ordering without a
         // scheduler race, sleeps, retries or a longer timeout.
         driver.advance().await.unwrap();
         assert!(driver.raw_node.raft.commit_to_current_term());
@@ -215,21 +209,29 @@ mod tests {
         assert!(driver.applied_waiters.is_empty());
     }
 
+    /// A member of a zone that has no leader yet holds its read through its
+    /// own election and answers it from the term it opens.
     #[tokio::test]
     async fn read_queued_before_election_completes_after_commit_and_apply() {
-        early_singleton_read(true).await;
-    }
-
-    #[tokio::test]
-    async fn read_after_campaign_waits_for_current_term_persistence() {
-        early_singleton_read(false).await;
+        let mut cluster = Cluster::new();
+        let candidate = cluster.handles[0].clone();
+        let mut read = Box::pin(candidate.read_linearizable(StateMachine::last_applied_index));
+        assert!(poll(&mut read).is_pending());
+        cluster.round(|_| true).await;
+        assert!(poll(&mut read).is_pending());
+        cluster.elect(0).await;
+        for _ in 0..4 {
+            cluster.round(|_| true).await;
+        }
+        assert!(matches!(poll(&mut read), Poll::Ready(Ok(index)) if index >= 1));
+        assert!(cluster.drivers[0].pending_reads_by_ctx.is_empty());
+        assert!(cluster.drivers[0].applied_waiters.is_empty());
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
     #[tokio::test]
     async fn confirmed_read_deadline_covers_waiting_for_the_state_machine() {
         let (handle, mut driver, _dir) = node(1, &[]);
-        campaign(&handle, &mut driver);
         driver.advance().await.unwrap();
         let mut read = Box::pin(handle.confirmed_read(|_| -> crate::raft::Result<()> {
             panic!("a timed-out read must not evaluate its query")
@@ -305,17 +307,20 @@ mod tests {
         }
     }
 
+    /// A read its caller gave up while the leader's term was still opening
+    /// is gone by the round that opens the term, which leaves nothing to do.
     #[tokio::test]
-    async fn cancelled_read_is_removed_before_election() {
+    async fn cancelled_read_is_removed_before_its_term_opens() {
         let (handle, mut driver, _dir) = node(1, &[]);
+        assert!(!driver.raw_node.raft.commit_to_current_term());
         let mut read = Box::pin(handle.read_linearizable(|_| ()));
         assert!(poll(&mut read).is_pending());
         driver.process_messages();
+        assert_eq!(driver.pending_reads_by_ctx.len(), 1);
         drop(read);
         driver.advance().await.unwrap();
+        assert!(driver.raw_node.raft.commit_to_current_term());
         assert!(driver.pending_reads_by_ctx.is_empty());
-        campaign(&handle, &mut driver);
-        driver.advance().await.unwrap();
         assert!(!driver.has_ready());
     }
 

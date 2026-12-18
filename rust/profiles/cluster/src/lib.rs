@@ -85,6 +85,8 @@ use nexus_raft::{TlsFiles, ZoneLoadPolicy, ZoneManager};
 
 const DEFAULT_BIND: &str = "0.0.0.0:2126";
 const TOPOLOGY_TICK: Duration = Duration::from_secs(10);
+/// How often boot looks again for the leader a resident zone is electing.
+const LEADER_POLL: Duration = Duration::from_millis(100);
 /// The time a node process gives its shutdown once it is asked to stop.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
@@ -3950,7 +3952,19 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                                      moment one is",
                                 );
                             }
-                            tokio::time::sleep(TOPOLOGY_TICK).await;
+                            // Readiness follows the election: look again
+                            // as soon as every resident zone has a leader,
+                            // and after a tick at the latest to say what is
+                            // still awaited.
+                            let next_report = tokio::time::Instant::now() + TOPOLOGY_TICK;
+                            while tokio::time::Instant::now() < next_report
+                                && !zm_for_loop
+                                    .registry()
+                                    .resident_zones_without_leader()
+                                    .is_empty()
+                            {
+                                tokio::time::sleep(LEADER_POLL).await;
+                            }
                             continue;
                         }
                         ready_for_loop.mark_ready();
@@ -4222,8 +4236,8 @@ const JOINER_DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// How long a joiner waits for its PARENT zone to elect before proposing the
 /// declared mounts into it.
 ///
-/// A raft election is campaign + votes + a term — tens to hundreds of
-/// milliseconds on a reachable quorum — so this is generous by two orders of
+/// A raft election is an election timeout, a campaign, votes and a term: one
+/// to a few seconds on a reachable quorum, so this is generous by an order of
 /// magnitude and still finite. Flat on purpose: unlike log replay, an election
 /// does not take longer because the cluster has been busy, so a timeout here is
 /// evidence about reachability rather than about size.
@@ -5366,8 +5380,8 @@ fn open_auth_store(
 
     // Writes go through consensus, so this node has to be able to commit. The
     // zone is SOLO here (root per-node, or the founder's sole-voter control
-    // zone), so leadership is immediate -- but wait for it rather than race the
-    // campaign and fail with a confusing `not leader`.
+    // zone), so this node leads it from its opening; the wait names a zone
+    // that has no leader rather than let the write fail with `not leader`.
     if !cred_zone.wait_for_leader(std::time::Duration::from_secs(10)) {
         return Err(anyhow::anyhow!(
             "{auth_zone} zone has no leader after 10s -- cannot commit a credential"
