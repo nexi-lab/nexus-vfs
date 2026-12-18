@@ -79,8 +79,10 @@ mod proposal_receipt;
 #[cfg(test)]
 mod proposal_receipt_tests;
 mod recovery;
+mod round;
 mod snapshot_install;
 use proposal_receipt::{ProposalReceipts, Reply as ProposalReply};
+pub use round::{Leadership, Round};
 mod read_index;
 #[cfg(test)]
 mod test_cluster;
@@ -220,6 +222,13 @@ impl RaftConfig {
             skip_bootstrap: true,
             ..Default::default()
         }
+    }
+
+    /// The shortest time after which a member that hears no leader may
+    /// start an election.
+    pub fn shortest_election_timeout(&self) -> Duration {
+        self.tick_interval
+            .saturating_mul(u32::try_from(self.election_tick).unwrap_or(u32::MAX))
     }
 
     /// Convert to raft-rs Config.
@@ -637,6 +646,8 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     proposal_id: Arc<AtomicU64>,
     /// Last tick time.
     last_tick: Instant,
+    /// The latest round, for the transport loop to report.
+    round: Round,
     /// A failed persistence/apply cut requires reopening the durable log.
     failed: bool,
     /// Bounded channel receiver — messages from the handle.
@@ -855,6 +866,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             config,
             receipts: ProposalReceipts::default(),
             last_waiter_cleanup: Instant::now(),
+            round: Round::default(),
             pending_reads_by_ctx: BTreeMap::new(),
             applied_waiters: Vec::new(),
             applied_index_atom,
@@ -2191,6 +2203,11 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             && self.raw_node.raft.prs().iter().len() == 1
     }
 
+    /// What the latest [`Self::advance`] cost and came to see.
+    pub fn round(&self) -> &Round {
+        &self.round
+    }
+
     /// The instant this zone next needs a `tick()`, given the tick pacing in
     /// [`Self::advance`] (which is the SSOT for when a tick actually fires).
     pub fn next_tick_at(&self) -> Instant {
@@ -2578,6 +2595,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
 
     async fn advance_ready(&mut self) -> Result<Vec<Message>> {
         let mut messages = vec![];
+        let started = Instant::now();
+        let mut round = Round::default();
+        self.round = round;
 
         if self.installing_snapshot.is_none() {
             // A new Ready starts with the current tick and any pending reads.
@@ -2602,6 +2622,11 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             }
         }
         let (mut ready, transport_reports) = self.take_installed_ready().await?;
+        round.leadership = ready.ss().map(|seen| Leadership {
+            role: seen.raft_state,
+            leader: seen.leader_id,
+            term: self.raw_node.raft.term,
+        });
 
         // Handle messages to send
         if !ready.messages().is_empty() {
@@ -2646,17 +2671,21 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
 
         // 2. Persist entries and hard state
         if !ready.entries().is_empty() {
+            let step = Instant::now();
             self.raw_node
                 .mut_store()
                 .append(ready.entries())
                 .map_err(|e| RaftError::Storage(e.to_string()))?;
+            round.append = step.elapsed();
         }
 
         if let Some(hs) = ready.hs() {
+            let step = Instant::now();
             self.raw_node
                 .mut_store()
                 .set_hard_state(hs)
                 .map_err(|e| RaftError::Storage(e.to_string()))?;
+            round.hard_state = step.elapsed();
         }
 
         // 3. Acknowledge apply only after every committed entry succeeds.
@@ -2665,7 +2694,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         let committed = ready.take_committed_entries();
         if !committed.is_empty() {
             tracing::debug!(count = committed.len(), "raft.apply");
+            let step = Instant::now();
+            round.applied = committed.len();
             self.apply_entries(committed).await?;
+            round.apply = step.elapsed();
             self.release_applied_waiters();
         }
 
@@ -2675,8 +2707,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         // Persist the commit made visible by advance() before its application
         // effects, as required by raft-rs's LightReady contract.
         if light_rd.commit_index().is_some() {
+            let step = Instant::now();
             let hard_state = self.raw_node.raft.hard_state();
             self.raw_node.mut_store().set_hard_state(&hard_state)?;
+            round.hard_state += step.elapsed();
         }
 
         // Handle light ready
@@ -2686,7 +2720,10 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
 
         if !light_rd.committed_entries().is_empty() {
             let committed = light_rd.take_committed_entries();
+            let step = Instant::now();
+            round.applied += committed.len();
             self.apply_entries(committed).await?;
+            round.apply += step.elapsed();
             self.release_applied_waiters();
         }
 
@@ -2705,12 +2742,16 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
 
         // Compaction follows successful apply. A failed compaction retains the
         // log and can be retried without acknowledging additional application.
+        let step = Instant::now();
         if let Err(e) = self.maybe_snapshot_and_compact().await {
             tracing::warn!(
                 error = %e,
                 "raft SC snapshot+compact failed; log stays, retried next ready"
             );
         }
+        round.compaction = step.elapsed();
+        round.total = started.elapsed();
+        self.round = round;
 
         // Layer 2: Witness campaign suppression (TiKV pattern).
         if self.config.is_witness {
