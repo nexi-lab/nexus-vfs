@@ -82,10 +82,10 @@ jobs:
         if: runner.os != 'Linux'
         run: |
           .github/scripts/named-tests.sh transport::snapshot_transfer::tests raft::node::tests::snapshot_retention -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib
-          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_append_backlog_slow_link --test test_snapshot_transfer_compaction --test test_offline_snapshot_recovery
-          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test test_snapshot_redelivery --test advisory_locks_follow_shared_mounts
+          cargo --config .github/ci/functional-tests.toml test --locked --no-fail-fast -p raft@0.1.0 --test test_append_backlog_slow_link --test test_snapshot_transfer_compaction --test test_offline_snapshot_recovery
+          cargo --config .github/ci/functional-tests.toml test --locked --no-fail-fast -p nexus-cluster --test test_snapshot_redelivery --test advisory_locks_follow_shared_mounts
       - name: "CAS publication: Kernel boot and CAS publication on the native filesystem"
-        run: cargo --config .github/ci/functional-tests.toml test -p kernel --test cas_publication --test boot_metastore
+        run: cargo --config .github/ci/functional-tests.toml test --no-fail-fast -p kernel --test cas_publication --test boot_metastore
       - name: "CAS publication: Reject malformed content identifiers before filesystem access"
         run: .github/scripts/named-tests.sh core::cas::transport::tests::invalid_content_ids_are_refused_before_filesystem_access -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib
       - name: "CAS publication: Cold peer reads retain their owning zone"
@@ -97,7 +97,7 @@ jobs:
       - name: "CAS publication: Batch write results and commit notifications on the native filesystem"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test batch_write_outcomes
       - name: "CAS publication: Durable CAS ObjectStore composition"
-        run: cargo --config .github/ci/functional-tests.toml test -p backends --no-default-features --features driver-cas-local --test cas_durable_backend --test zone_cas_local
+        run: cargo --config .github/ci/functional-tests.toml test --no-fail-fast -p backends --no-default-features --features driver-cas-local --test cas_durable_backend --test zone_cas_local
       - name: "CAS publication: Trusted Kernel WAL admission and platform refusal"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test owned_wal_storage
       - name: "CAS publication: Logical file size across CAS manifest and partial writes"
@@ -107,13 +107,13 @@ jobs:
       - name: "Runtime observations: Real RPC instance, ownership, expiry and partial-directory journeys"
         run: |
           .github/scripts/named-tests.sh core::agents::registry::runtime_observation::tests:: -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --no-default-features --lib
-          cargo --config .github/ci/functional-tests.toml test --locked -p transport --all-features --test runtime_observation_rpc --test managed_agent_grpc_auth -- --test-threads=1
+          cargo --config .github/ci/functional-tests.toml test --locked --no-fail-fast -p transport --all-features --test runtime_observation_rpc --test managed_agent_grpc_auth -- --test-threads=1
       - name: "Process instances: cargo test -p kernel --no-default-features core::agents --lib"
         if: runner.os != 'Linux'
         run: .github/scripts/named-tests.sh core::agents -- cargo --config .github/ci/functional-tests.toml test -p kernel --no-default-features --lib
       - name: "Process instances: cargo test -p managed-agent --all-features --lib --test host_cleanup --test session_mailbox --test session_resume --test local_terminal"
         if: runner.os != 'Linux'
-        run: cargo --config .github/ci/functional-tests.toml test -p managed-agent --all-features --lib --test host_cleanup --test session_mailbox --test session_resume --test local_terminal
+        run: cargo --config .github/ci/functional-tests.toml test --no-fail-fast -p managed-agent --all-features --lib --test host_cleanup --test session_mailbox --test session_resume --test local_terminal
       - name: "Native terminal admission and OS ownership"
         if: runner.os != 'Linux'
         run: cargo --config .github/ci/functional-tests.toml test -p subprocess --test local_host
@@ -142,7 +142,7 @@ jobs:
       - name: Verify source-bound executable transfer
         run: python3 -m unittest discover -s scripts/e2e -p test_durable_artifacts.py
       - name: Required backend availability at startup
-        run: .github/scripts/named-tests.sh required_durable_backend_obeys_build_and_platform_at_startup -- cargo test --locked -p nexus-cluster -p raft@0.1.0 --test user_runtime --test test_protected_zone_metadata
+        run: .github/scripts/named-tests.sh required_durable_backend_obeys_build_and_platform_at_startup -- cargo test --locked --no-fail-fast -p nexus-cluster -p raft@0.1.0 --test user_runtime --test test_protected_zone_metadata
       - name: Build and record the shared runtime executables
         run: |
           cargo test --locked -p nexus-cluster -p raft@0.1.0 --features nexus-cluster/driver-cas-local --test user_runtime --test conditional_content --test cas_peer_blob --test zone_content_blob --test dt_stream_unbounded --test test_protected_zone_metadata --no-run --message-format=json > "$RUNNER_TEMP/durable-runtime-artifacts.json"
@@ -267,7 +267,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-search-postgres-ubuntu-22.04
-      - run: .github/scripts/named-tests.sh path_contexts::tests::postgres_durable_replacement_and_cache_invalidation -- cargo test -p nexus-search-plugin --no-default-features -- --ignored
+      - run: .github/scripts/named-tests.sh path_contexts::tests::postgres_durable_replacement_and_cache_invalidation -- cargo test --no-fail-fast -p nexus-search-plugin --no-default-features -- --ignored
 
   # libtest passes a run whose test names match nothing. Steps give their
   # names to .github/scripts/named-tests.sh, which fails such a run.
@@ -322,7 +322,7 @@ jobs:
       # driver-s3, ...) are feature-gated off by default, so a plain
       # `--workspace` never compiles them and never runs their tests. They were
       # invisible to CI until this line.
-      - run: cargo test --workspace --all-features
+      - run: cargo test --no-fail-fast --workspace --all-features
 
   clippy:
     name: cargo clippy
