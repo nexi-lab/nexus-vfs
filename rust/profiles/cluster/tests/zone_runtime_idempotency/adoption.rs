@@ -212,8 +212,7 @@ async fn an_operation_pending_under_tls_takes_its_plaintext_completion() {
     const JOIN: &str = "join-library";
     let home = Home::new();
     // The home exists before the start that names a seed, so that start
-    // resumes it. It is the home's only TLS start before the return to
-    // plaintext: a founder's second one begins requiring API keys.
+    // resumes it.
     drop(home.plaintext(&[]).await);
     let unreachable = format!("127.0.0.1:{}", free_port());
     let pending = {
