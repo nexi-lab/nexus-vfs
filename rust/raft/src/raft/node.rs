@@ -34,7 +34,6 @@
 //!     ┌────┴──────────────────────────┐
 //!     │ gRPC handlers: send Step      │
 //!     │ kernel propose: send Propose   │
-//!     │ startup: send Campaign        │
 //!     └───────────────────────────────┘
 //! ```
 //!
@@ -177,12 +176,11 @@ pub struct RaftConfig {
     /// Unique node ID within the cluster.
     pub id: u64,
 
-    /// Number of ticks before triggering election.
-    /// An election tick is typically 100-500ms.
+    /// Ticks a member waits without hearing from a leader before it starts an
+    /// election. raft-rs draws each wait from `election_tick..2 * election_tick`.
     pub election_tick: usize,
 
-    /// Number of ticks between heartbeats.
-    /// Should be much smaller than election_tick (e.g., election_tick / 3).
+    /// Ticks between a leader's heartbeats.
     pub heartbeat_tick: usize,
 
     /// Entry bytes raft-rs batches into one append message — a soft cap it
@@ -214,7 +212,10 @@ impl Default for RaftConfig {
     fn default() -> Self {
         Self {
             id: 1,
-            election_tick: 10,
+            // A member hears from its leader every 30 ms and waits 1 to 2 s
+            // for it, so a round that a slow disk stretches to hundreds of
+            // milliseconds costs the zone no election.
+            election_tick: 100,
             heartbeat_tick: 3,
             max_size_per_msg: super::message_bound::CALL_PAYLOAD_BYTES as u64,
             max_inflight_msgs: 256,
@@ -875,8 +876,18 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         raft_config.applied = recovery::recover(&config, &storage, &mut state_machine, &logger)?;
 
         // Create the raw node
-        let raw_node = RawNode::new(&raft_config, storage, &logger)
+        let mut raw_node = RawNode::new(&raft_config, storage, &logger)
             .map_err(|e| RaftError::Raft(e.to_string()))?;
+        // A zone whose only voter is this node has no leader to wait for, so
+        // the node leads from here on. Its whole log is on disk and recovery
+        // has applied everything committed, which is what raft-rs requires of
+        // a member that wins an election on its own vote. A witness votes and
+        // never leads.
+        if !config.is_witness && voter_ids_from_raw_node(&raw_node) == [config.id] {
+            raw_node
+                .campaign()
+                .map_err(|e| RaftError::Raft(e.to_string()))?;
+        }
 
         // Capture the apply-side observer slot BEFORE moving
         // state_machine into the async RwLock — once inside, only async
@@ -914,7 +925,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         // `check_zone_resumable`'s "log_last >= 1 implies state
         // durable past bootstrap milestone" invariant against the
         // legitimate just-loaded case.  One call to the SSOT mapping
-        // helper pins all four atoms to truth from t=0.
+        // helper pins all four atoms to truth from t=0.  For a zone's
+        // only voter that truth includes the election above: its term
+        // and the entry that opens it, which the first round writes.
         let group_readers = state_machine.required_member_readers()?;
         let mount_target_active = state_machine.mount_target_initialized()?;
         let file_format_active = Arc::new(AtomicBool::new(state_machine.file_format_enabled()?));
@@ -1133,8 +1146,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     ///
     /// SSOT for the "is_leader poll with sleep" primitive — both
     /// `ZoneHandle::wait_for_leader` and any raft-internal helper that
-    /// must wait for self-election (e.g. `share_subtree_core` after a
-    /// fresh `create_zone`) call into here.  Keeps the polling shape
+    /// proposes only as the leader (e.g. `share_subtree_core` to its
+    /// destination zone) call into here.  Keeps the polling shape
     /// (atomic read + 50 ms sleep) in one place, identical to the
     /// atomic that `submit_to_channel` checks — so a successful
     /// `wait_for_leader` return is guaranteed to see `is_leader()=true`
@@ -1921,17 +1934,16 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// known after a bounded wait (transparent initial-election
     /// handling, mirrors etcd's pattern).
     ///
-    /// When ``leader_id()`` returns ``None`` we are almost always in the
-    /// 100-300ms initial-election window right after ``create_zone`` —
-    /// waiting here is cheaper than returning an error and making the
-    /// caller (``propose_adjust_counter``, federation RPC handlers) run
-    /// its own backoff loop. The wait also handles leader-lease gaps
-    /// during failover.
+    /// When ``leader_id()`` returns ``None`` the zone's voters are electing:
+    /// this member has just joined, or the leader was lost. Waiting here is
+    /// cheaper than returning an error and making the caller
+    /// (``propose_adjust_counter``, federation RPC handlers) run its own
+    /// backoff loop.
     ///
-    /// Bound: 5 s. One raft election completes in <300 ms (our
-    /// ``election_tick=10 * tick_interval=10ms = 100ms`` + jitter); 5s
-    /// covers >10 election rounds which is enough to conclude the
-    /// cluster is actually down rather than still electing.
+    /// Bound: `LEADER_DISCOVERY_TIMEOUT`. Voters that lose their leader start
+    /// an election after `election_tick` to twice that many ticks (1 to 2 s
+    /// at the default) and settle it in one round of votes, so the bound
+    /// covers an election and a repeat of it.
     async fn forward_to_leader(
         &self,
         command: Command,
@@ -3748,7 +3760,6 @@ mod tests {
 
         assert_eq!(handle.id(), 1);
         assert!(!handle.is_witness());
-        assert!(!handle.is_leader());
     }
 
     #[tokio::test]
@@ -3808,7 +3819,70 @@ mod tests {
 
         let (handle, _driver) = ZoneConsensus::new(config, storage, state_machine, None).unwrap();
         assert_eq!(handle.id(), 1);
-        assert!(!handle.is_leader());
+        assert_eq!(handle.voters(), vec![1u64]);
+    }
+
+    /// A zone's only voter has no leader to wait for. It leads when it is
+    /// constructed, at the zone's founding and at every reopening.
+    #[tokio::test]
+    async fn a_sole_voter_leads_from_construction() {
+        let dir = TempDir::new().unwrap();
+        let open = |skip_bootstrap| {
+            let storage = RaftStorage::open(dir.path()).unwrap();
+            let store = RedbStore::open(dir.path().join("sm")).unwrap();
+            let state_machine = FullStateMachine::new(&store).unwrap();
+            let config = RaftConfig {
+                id: 1,
+                skip_bootstrap,
+                // No tick falls due in this test, so the election timer has no part in it.
+                tick_interval: Duration::from_secs(3600),
+                ..Default::default()
+            };
+            ZoneConsensus::new(config, storage, state_machine, None).unwrap()
+        };
+
+        let (handle, mut driver) = open(false);
+        assert!(handle.is_leader());
+        assert_eq!(handle.leader_id(), Some(1));
+        let founded = handle.term();
+        // The rounds that follow persist the election and commit the term's first entry.
+        assert!(!driver.raw_node.raft.commit_to_current_term());
+        while driver.has_ready() {
+            driver.advance().await.unwrap();
+        }
+        assert!(driver.raw_node.raft.commit_to_current_term());
+        assert!(handle.is_leader());
+        assert_eq!(handle.term(), founded);
+        drop((handle, driver));
+
+        let (handle, _driver) = open(true);
+        assert!(handle.is_leader());
+        assert_eq!(handle.term(), founded + 1);
+    }
+
+    /// Any other member is constructed a follower: one of several voters
+    /// waits for the others, and a witness votes and never leads.
+    #[tokio::test]
+    async fn a_member_that_cannot_lead_alone_waits_for_a_leader() {
+        let (one_of_two, _driver, _dir) = super::test_cluster::node(1, &[1, 2]);
+        assert!(!one_of_two.is_leader());
+        assert_eq!(one_of_two.leader_id(), None);
+
+        let dir = TempDir::new().unwrap();
+        let storage = RaftStorage::open(dir.path()).unwrap();
+        storage
+            .set_conf_state(&ConfState {
+                voters: vec![1],
+                ..Default::default()
+            })
+            .unwrap();
+        let store = RedbStore::open(dir.path().join("witness")).unwrap();
+        let state_machine = WitnessStateMachine::new(&store).unwrap();
+        let (witness, _driver) =
+            ZoneConsensus::new(RaftConfig::witness(1), storage, state_machine, None).unwrap();
+        assert_eq!(witness.voters(), vec![1u64]);
+        assert!(!witness.is_leader());
+        assert_eq!(witness.leader_id(), None);
     }
 
     /// #7 dynamic-membership regression: `cached_membership` mirror MUST
@@ -3846,19 +3920,15 @@ mod tests {
         let (handle, mut driver) =
             ZoneConsensus::new(config, storage, state_machine, None).unwrap();
 
-        // Drive to leader.
-        for _ in 0..100 {
-            driver.process_messages();
-            driver
-                .advance()
-                .await
-                .expect("advance during self-election must be Ok");
-            if handle.is_leader() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(handle.is_leader(), "single voter must self-elect");
+        assert!(
+            handle.is_leader(),
+            "a zone's only voter leads from construction"
+        );
+        driver.process_messages();
+        driver
+            .advance()
+            .await
+            .expect("the round that persists the election");
         assert_eq!(
             handle.voters(),
             vec![1u64],
@@ -3912,10 +3982,10 @@ mod tests {
 
     /// `tick_is_noop` gates whether the transport loop may sleep with no timer
     /// at all, so it has to be exactly right about which raft states have
-    /// time-based work.  Walks the real transitions a tenant zone goes through:
-    /// fresh follower (owes an election) → self-elected lone leader (owes
-    /// nothing) → leader with a learner attached (owes that learner a
-    /// heartbeat) → leader with a second voter (owes heartbeats + quorum).
+    /// time-based work.  A member waiting for a leader owes an election
+    /// timeout.  A tenant zone goes from lone leader (owes nothing) to leader
+    /// with a learner attached (owes that learner a heartbeat) to leader with
+    /// a second voter (owes heartbeats + quorum).
     #[tokio::test]
     async fn tick_is_noop_only_while_a_lone_leader_has_nobody_to_talk_to() {
         let dir = TempDir::new().unwrap();
@@ -3929,26 +3999,22 @@ mod tests {
         let (handle, mut driver) =
             ZoneConsensus::new(config, storage, state_machine, None).unwrap();
 
-        // A fresh zone is a follower: its election timer is real work, and
-        // skipping it would mean the zone never elects itself and never serves.
+        // A member that waits for a leader has time-based work: its election
+        // timeout is how the zone replaces a leader it has lost.
+        let (_waiting, follower, _follower_dir) = super::test_cluster::node(1, &[1, 2]);
         assert!(
-            !driver.tick_is_noop(),
-            "a follower must keep ticking — the election timeout is its only path to leadership"
+            !follower.tick_is_noop(),
+            "a follower must keep ticking: its election timeout replaces a lost leader"
         );
 
-        // Drive the self-election the way the transport loop does.
-        for _ in 0..100 {
+        // The zone's only voter leads from construction. Its election is in
+        // the first Ready, which keeps the loop awake until it is persisted.
+        assert!(handle.is_leader());
+        assert!(driver.has_ready());
+        while driver.has_ready() {
             driver.process_messages();
-            driver
-                .advance()
-                .await
-                .expect("advance during self-election");
-            if handle.is_leader() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            driver.advance().await.expect("advance after construction");
         }
-        assert!(handle.is_leader(), "single voter must self-elect");
         assert!(
             driver.tick_is_noop(),
             "a lone leader broadcasts to nobody, so its ticks are unobservable — this is the \
@@ -4022,19 +4088,13 @@ mod tests {
         let (handle, mut driver) =
             ZoneConsensus::new(config, storage, state_machine, None).unwrap();
 
-        // Elect first: `propose` only enqueues on the leader.
-        for _ in 0..100 {
-            driver.process_messages();
-            driver
-                .advance()
-                .await
-                .expect("advance during self-election");
-            if handle.is_leader() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // `propose` only enqueues on the leader, which the only voter is.
         assert!(handle.is_leader());
+        driver.process_messages();
+        driver
+            .advance()
+            .await
+            .expect("the round that persists the election");
 
         let proposer = handle.clone();
         let proposal = tokio::spawn(async move {
@@ -4159,18 +4219,15 @@ mod tests {
         };
         let (handle, mut driver) =
             ZoneConsensus::new(config, storage, state_machine, None).unwrap();
-        for _ in 0..100 {
-            driver.process_messages();
-            driver
-                .advance()
-                .await
-                .expect("advance during self-election");
-            if handle.is_leader() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(handle.is_leader(), "single voter must self-elect");
+        assert!(
+            handle.is_leader(),
+            "a zone's only voter leads from construction"
+        );
+        driver.process_messages();
+        driver
+            .advance()
+            .await
+            .expect("the round that persists the election");
         (handle, driver, dir)
     }
 
@@ -4215,14 +4272,8 @@ mod tests {
             ..Default::default()
         };
         let (handle, mut driver) = ZoneConsensus::new(config, storage, sm, None).unwrap();
-        driver.raw_node.campaign().unwrap();
-        for _ in 0..10 {
-            driver.advance().await.unwrap();
-            if handle.is_leader() {
-                break;
-            }
-        }
         assert!(handle.is_leader());
+        driver.advance().await.unwrap();
         // Separate learner admission and promotion across the bounded Ready batches on restart.
         driver.raw_node.propose(Vec::new(), Vec::new()).unwrap();
         let fence = driver.raw_node.raft.raft_log.last_index();
@@ -4588,19 +4639,15 @@ mod tests {
         let (handle, mut driver) =
             ZoneConsensus::new(config, storage, state_machine, None).unwrap();
 
-        // Drive the single voter to self-elect.
-        for _ in 0..100 {
-            driver.process_messages();
-            driver
-                .advance()
-                .await
-                .expect("advance before conf change must be Ok");
-            if handle.is_leader() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(handle.is_leader(), "single voter must self-elect to leader");
+        assert!(
+            handle.is_leader(),
+            "a zone's only voter leads from construction"
+        );
+        driver.process_messages();
+        driver
+            .advance()
+            .await
+            .expect("advance before conf change must be Ok");
 
         // Propose removing the only voter. On a single-voter group this
         // commits via self-ack, then fails at apply with "removed all
@@ -4866,9 +4913,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_propose_ec_not_leader_returns_error() {
-        let (handle, _driver, _dir) = create_test_node();
-
-        // Node is a follower (single node, no campaign), propose_ec should fail
+        // One of two voters whose peer is away: a follower that hears no leader.
+        let (handle, _driver, _dir) = super::test_cluster::node(1, &[1, 2]);
         let cmd = Command::SetMetadata {
             key: "/test".into(),
             value: b"data".to_vec(),
@@ -4881,15 +4927,11 @@ mod tests {
         );
     }
 
-    /// Regression test: after campaign() on a single-node cluster,
-    /// is_leader() must return true IMMEDIATELY — without needing advance().
-    ///
-    /// Previously, update_cached_status() was only called inside advance(),
-    /// so the cached role stayed Follower until the next transport loop tick.
-    /// Callers (set_metadata) that checked is_leader() right after
-    /// create_zone() would get "not leader" errors.
+    /// A campaign's outcome is on the handle when the campaign returns: the
+    /// driver publishes the role it reached before it answers, ahead of the
+    /// round that persists the new term.
     #[tokio::test]
-    async fn test_single_node_is_leader_after_campaign_without_advance() {
+    async fn a_campaign_is_on_the_handle_before_the_next_round() {
         let dir = TempDir::new().unwrap();
         let storage = RaftStorage::open(dir.path()).unwrap();
         let store = RedbStore::open(dir.path().join("sm")).unwrap();
@@ -4902,29 +4944,30 @@ mod tests {
 
         let (handle, mut driver) =
             ZoneConsensus::new(config, storage, state_machine, None).unwrap();
-
-        // Before campaign: should be a follower (not leader)
+        while driver.has_ready() {
+            driver.advance().await.unwrap();
+        }
+        // The zone's only voter gives up its term, as a member does on
+        // hearing of a later one.
+        let term = driver.raw_node.raft.term;
+        driver
+            .raw_node
+            .raft
+            .become_follower(term + 1, raft::INVALID_ID);
+        driver.update_cached_status();
         assert!(!handle.is_leader());
 
-        // Spawn campaign on a separate task (it blocks waiting for driver response).
-        // Then drive process_messages() to dequeue and process the Campaign msg.
+        // The campaign waits for the driver's answer, so it runs on its own
+        // task while this one hands the driver its message.
         let campaign_handle = handle.clone();
         let campaign_task = tokio::spawn(async move { campaign_handle.campaign().await });
-
-        // Yield to let the campaign task send the message
         tokio::task::yield_now().await;
-
-        // Process the Campaign message in the driver (no advance!)
         driver.process_messages();
-
-        // Wait for campaign to complete
         campaign_task.await.unwrap().unwrap();
 
-        // is_leader() must be true now — the cached status was synced
-        // inside the campaign handler, not deferred to advance().
         assert!(
             handle.is_leader(),
-            "is_leader() must be true after campaign() + process_messages(), without advance()"
+            "the handle shows the campaign's outcome with no round in between"
         );
         assert_eq!(handle.leader_id(), Some(1));
     }

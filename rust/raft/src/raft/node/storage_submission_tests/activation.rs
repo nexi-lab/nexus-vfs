@@ -56,7 +56,7 @@ async fn apply_local<F: Future>(
 
 #[tokio::test]
 async fn activation_view_reads_actual_members_and_does_not_write_storage() {
-    let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
+    let (handle, mut driver, _dir) = stepped_down(MembershipPolicy::Managed).await;
     assert!(matches!(
         apply_local(&mut driver, handle.storage_activation_view()).await,
         Err(RaftError::NotLeader { .. })
@@ -211,8 +211,10 @@ async fn reopened_driver_refuses_prior_incarnation_and_keeps_original_store() {
         .unwrap_err()
         .to_string()
         .contains("different driver incarnation"));
-    // Rebuild the driver's committed configuration and advisory state before
-    // requesting a new election, as the production Ready loop does on restart.
+    // The reopened voter leads from construction. Its rounds persist that
+    // election and rebuild the committed configuration and advisory state, as
+    // the production Ready loop does on restart.
+    assert!(handle.is_leader());
     while driver.has_ready() {
         let _ = driver.advance().await.unwrap();
     }
@@ -220,16 +222,11 @@ async fn reopened_driver_refuses_prior_incarnation_and_keeps_original_store() {
         driver.raw_node.raft.raft_log.applied,
         driver.raw_node.raft.raft_log.committed
     );
-    assert_eq!(
-        handle.state_machine.read().await.snapshot().unwrap(),
-        before
-    );
     assert!(driver
         .validate_storage_activation_view(&observed)
         .unwrap_err()
         .to_string()
         .contains("different driver incarnation"));
-    apply_local(&mut driver, handle.campaign()).await.unwrap();
     let fresh = apply_local(&mut driver, handle.storage_activation_view())
         .await
         .unwrap();

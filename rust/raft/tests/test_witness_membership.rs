@@ -35,8 +35,8 @@ async fn a_witness_never_founds_a_zone_and_joins_once_admitted() {
         .registry
         .auto_join_zone(ZONE, &tokio::runtime::Handle::current())
         .expect("the witness opens a replica of a zone it does not hold");
-    // Ten election timeouts: a witness that formed its own cluster would show it.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // A witness that formed its own cluster would show it by now.
+    tokio::time::sleep(election_window()).await;
     assert!(replica.voters().is_empty(), "no ConfState of its own");
     assert_eq!(replica.last_index(), 0, "no bootstrap entry");
     assert_eq!(replica.leader_id(), None, "no leader");

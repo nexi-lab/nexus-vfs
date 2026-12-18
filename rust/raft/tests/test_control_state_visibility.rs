@@ -102,12 +102,6 @@ async fn cas_loss_reads_back_the_winners_value() {
     )
     .unwrap();
     let zone = zm.create_zone("sharedzone").unwrap();
-    for _ in 0..100 {
-        if zone.is_leader() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     assert!(zone.is_leader(), "solo node must self-elect");
 
     let store = ControlStateStore::new(

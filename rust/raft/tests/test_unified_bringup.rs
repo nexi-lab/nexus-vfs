@@ -32,7 +32,6 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use nexus_raft::bootstrap::{
     plan_boot_action, BootAction, BootConfig, REASON_AMBIGUOUS_FRESH_FOUNDER_WITH_PEERS,
@@ -140,13 +139,6 @@ async fn scenario1_split_roles_fresh_bringup_no_split_brain() {
         let zone_a = zm_a
             .create_zone(z)
             .expect("create_zone(founder) admits BootAction value");
-        // Wait for self-election on 1-voter.
-        for _ in 0..100 {
-            if zone_a.is_leader() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         assert!(zone_a.is_leader(), "founder must self-elect on {z}");
     }
 
