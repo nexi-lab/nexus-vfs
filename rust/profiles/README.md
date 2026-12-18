@@ -131,9 +131,9 @@ part of the same measurement policy. The workflow limits above remain the SSOT.
 ### Managed-agent cleanup latch and bootstrap
 
 With the same pinned Rust 1.99.0 toolchain, the managed-agent candidate adds
-40?56 KB (0.2?0.3%) over protected main. That candidate is the host cleanup
+40–56 KB (0.2–0.3%) over protected main. That candidate is the host cleanup
 latch, the shared bootstrap frame and the pending-stop response. Protected main
-had 12,288?131,576 bytes left under the previous caps (0.06?0.6%), so the
+had 12,288–131,576 bytes left under the previous caps (0.06–0.6%), so the
 documented approximately 3% headroom had again been consumed by subsequent
 changes.
 
