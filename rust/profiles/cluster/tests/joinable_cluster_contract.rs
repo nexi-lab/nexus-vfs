@@ -456,7 +456,10 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
     let id = tmp.path().join("identity");
     let port = free_port();
     let adv = format!("127.0.0.1:{port}");
-    let e = env(data.to_str().unwrap(), id.to_str().unwrap(), &adv);
+    let mut e = env(data.to_str().unwrap(), id.to_str().unwrap(), &adv);
+    // A mount's grant and its parent's identity belong to an owned mount
+    // namespace, which the previous release cannot read.
+    e.push(("NEXUS_ALLOW_STORAGE_UPGRADE", "true"));
     let mut founder = Daemon::spawn(&["--bind-addr", &adv], &e);
     founder.wait_ready(BUDGET).await.unwrap();
     let mut rt = common::ZoneRuntime::dial_ready(port, BUDGET).await;
@@ -579,28 +582,29 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
         assert_eq!(file.zone_id, before.zone_id);
     }
     drop(client);
-    assert_eq!(
-        release_after_election(&mut rt, "original", "/tree/shelf", "release-original").await,
-        1
-    );
-    assert_eq!(
-        rt.zone_deprovision("books", "refuse-retirement", "")
+    // The share holds its own grant, so releasing the original mount leaves one.
+    // `books` grants mounts as an identified volume, and retiring one takes
+    // evidence about its historical parents: with a grant outstanding and with
+    // none, the zone waits for that reconciliation.
+    for (parent, slot, operation, remaining) in [
+        ("original", "/tree/shelf", "release-original", 1),
+        ("shared", "/shelf", "release-shared", 0),
+    ] {
+        assert_eq!(
+            release_after_election(&mut rt, parent, slot, operation).await,
+            remaining
+        );
+        let refused = rt
+            .zone_deprovision("books", &format!("retire-after-{operation}"), "")
             .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::FailedPrecondition
-    );
-    assert_eq!(
-        release_after_election(&mut rt, "shared", "/shelf", "release-shared").await,
-        0
-    );
-    assert_eq!(
-        rt.zone_deprovision("books", "retire-after-release", "")
-            .await
-            .unwrap()
-            .outcome,
-        "DEPROVISIONED"
-    );
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+        assert_eq!(
+            refused.metadata().get("nexus-zone-precondition").unwrap(),
+            "recovery-required",
+            "{refused}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
