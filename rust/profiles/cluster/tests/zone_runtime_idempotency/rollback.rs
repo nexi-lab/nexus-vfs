@@ -197,6 +197,8 @@ async fn unmounted_flat_zones_serve_acknowledged_writes_after_rollback() {
             assert!(write.success, "{stage}: write {zone}: {write:?}");
             history.insert(zone, (receipt, stage));
         }
+        drop(operator);
+        daemon.stop().await;
     }
     let (ok, out, err) = common::cli(
         &env,
@@ -382,7 +384,8 @@ async fn an_alias_published_during_rollback_remains_readable_after_upgrade() {
             .await
             .unwrap();
             assert!(group.get_mount_target().await.unwrap().is_none());
-            drop((group, operator, daemon));
+            drop((group, operator));
+            daemon.stop().await;
             let physical = stopped_library_id(data);
             assert!(create
                 .evidence
@@ -422,7 +425,8 @@ async fn an_alias_published_during_rollback_remains_readable_after_upgrade() {
                     .await
                     .unwrap();
             }
-            drop((files, operator, daemon));
+            drop((files, operator));
+            daemon.stop().await;
             let group = nexus_raft::raft::ZonePersistence::open(data, "library").unwrap();
             let log = nexus_raft::raft::RaftStorage::open(group.raft_path()).unwrap();
             assert!(
@@ -460,7 +464,8 @@ async fn an_alias_published_during_rollback_remains_readable_after_upgrade() {
                     + 1
             );
             assert_eq!(files.read_file(path, "").await.unwrap(), contents);
-            drop((files, operator, daemon));
+            drop((files, operator));
+            daemon.stop().await;
         }
         assert_eq!(Some(stopped_library_id(data)), founding);
     }
@@ -507,10 +512,11 @@ async fn create_receipts_identify_each_flat_namesake_at_either_member() {
             .as_ref(),
         Some(&second)
     );
-    drop((remote, peer, founder));
+    drop(remote);
+    peer.stop().await;
+    founder.stop().await;
 
-    // A hard stop can leave an unrelated committed tail awaiting apply. The
-    // founding row is immutable and belongs to the already applied prefix.
+    // A member that stopped on request has applied all it committed.
     let [original, namesake] = [(&a, first), (&b, second)].map(|(member, receipt)| {
         use nexus_raft::prelude::{FullStateMachine, RedbStore, StateMachine};
         use nexus_raft::raft::{RaftStorage, ZonePersistence};
@@ -520,7 +526,7 @@ async fn create_receipts_identify_each_flat_namesake_at_either_member() {
         let state = FullStateMachine::new(&db).unwrap();
         let applied = state.last_applied_index();
         let confirmed = receipt.cluster.as_ref().unwrap().applied_index;
-        assert!(confirmed >= 2 && (confirmed..=log.state.hard_state.commit).contains(&applied));
+        assert!(confirmed >= 2 && applied >= confirmed && applied == log.state.hard_state.commit);
         let row = state
             .get_control_state("zone-volume", "id")
             .unwrap()

@@ -8,7 +8,10 @@ async fn a_restored_parent_serves_only_its_original_target_history() {
     let id = tmp.path().join("identity");
     let port = common::free_port_pair();
     let address = format!("127.0.0.1:{port}");
-    let env = env(data.to_str().unwrap(), id.to_str().unwrap(), &address);
+    let mut env = env(data.to_str().unwrap(), id.to_str().unwrap(), &address);
+    // A grant names its target volume in an owned mount namespace, which the
+    // previous release cannot read.
+    env.push(("NEXUS_ALLOW_STORAGE_UPGRADE", "true"));
     let start = || Daemon::spawn(&["--bind-addr", &address], &env);
     let connect = || common::ZoneRuntime::dial_ready(port, BUDGET);
     let path = "/books/transcript";
@@ -62,7 +65,8 @@ async fn a_restored_parent_serves_only_its_original_target_history() {
             files.stream_read_at(path, 0, "").await.unwrap().data,
             edition.as_bytes()
         );
-        drop((files, rt, daemon));
+        drop((files, rt));
+        daemon.stop().await;
 
         let root = stopped_mounts(&data, &env, "root");
         let row = root["published_mounts"]
@@ -103,13 +107,16 @@ async fn a_restored_parent_serves_only_its_original_target_history() {
         replay.replayed = false;
         assert_eq!(replay, receipt);
 
+        // The grant names the first edition's volume. The replica now under
+        // this name is another volume, so the mount's target is not on this
+        // node, and a request without an agent certificate goes no further.
         let mut files = common::Vfs::dial_ready(port, BUDGET).await;
         let refused = files.stat(path, "").await.unwrap_err();
         assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused}");
         assert!(
             refused
                 .message()
-                .contains("cannot confirm the published mount"),
+                .contains("original agent identity unavailable for the published mount"),
             "{refused}"
         );
         assert!(
@@ -129,7 +136,8 @@ async fn a_restored_parent_serves_only_its_original_target_history() {
     fs::rename(&data, tmp.path().join("first")).unwrap();
     for edition in ["first", "second"] {
         let recovered = tmp.path().join(edition);
-        let launch = super::env(recovered.to_str().unwrap(), id.to_str().unwrap(), &address);
+        let mut launch = super::env(recovered.to_str().unwrap(), id.to_str().unwrap(), &address);
+        launch.push(("NEXUS_ALLOW_STORAGE_UPGRADE", "true"));
         let mut daemon = Daemon::spawn(&["--bind-addr", &address], &launch);
         daemon.wait_ready(BUDGET).await.unwrap();
         let mut files = common::Vfs::dial_ready(port, BUDGET).await;

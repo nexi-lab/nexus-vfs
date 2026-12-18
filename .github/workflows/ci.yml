@@ -21,7 +21,8 @@ jobs:
   native-suites:
     name: Native functional suites / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    # Covers a build from an empty cache and every suite on the slowest runner.
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -36,6 +37,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - uses: ./.github/actions/setup-protoc
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -115,7 +119,7 @@ jobs:
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: |
           .github/scripts/named-tests.sh driver_registration:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views -- --test-threads=1
-          .github/scripts/named-tests.sh driver_binding_belongs_to_one_kernel_and_one_live_zone -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views -- --exact
+          .github/scripts/named-tests.sh driver_binding_belongs_to_one_kernel_and_one_live_zone -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views
           .github/scripts/named-tests.sh replicated_directory_zones_keep_separate_views_after_source_loss_and_restart -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test nested_zone_views -- --exact
       - name: "CAS publication: Batch write results and commit notifications on the native filesystem"
         run: cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test batch_write_outcomes
@@ -143,7 +147,7 @@ jobs:
           .github/scripts/named-tests.sh offline_share_preserves_a_nested_target_across_restart_and_retry -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract -- --exact
           .github/scripts/named-tests.sh ordinary_reads_check_a_restored_parents_current_grant -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract -- --exact
           .github/scripts/named-tests.sh restored_target::a_restored_parent_serves_only_its_original_target_history -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract -- --exact
-      - name: "File format admission with a running rc.21 voter or learner"
+      - name: File format admission with a running released voter or learner
         if: runner.os == 'Linux'
         env:
           NEXUS_FILE_PRIOR_BINARY: ${{ steps.released_cluster.outputs.binary }}
@@ -183,6 +187,8 @@ jobs:
           .github/scripts/named-tests.sh remote_directory::a_configured_disk_has_a_committed_installation_before_and_after_restart -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata -- --ignored --exact
           .github/scripts/named-tests.sh authorized_reader:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test native_reference_metadata -- --ignored --test-threads=1
           .github/scripts/named-tests.sh first_mount::disjoint_mount::grants:: first_mount::disjoint_mount::consecutive:: backup::mounts::recorded_writer:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test file_byte_origin -- --test-threads=1
+          npm ci --prefix clients/node --no-audit
+          .github/scripts/named-tests.sh device_client::node_client_reads_namesakes_through_either_endpoint -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features http-api --test native_reference_metadata -- --ignored --exact
           .github/scripts/named-tests.sh volumes:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test founder_resume_founds_declared_topology -- --ignored
           .github/scripts/named-tests.sh alias::same_zone_redirect_writes_the_native_disk_at_its_declared_target -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone -- --ignored --exact
       - name: Recover released file versions from overlapping disks and nested mounts
@@ -195,11 +201,11 @@ jobs:
           .github/scripts/named-tests.sh first_mount::old_daemon_cannot_downgrade_a_qualified_mount_to_a_name -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin -- --ignored --exact
           .github/scripts/named-tests.sh first_mount::first_grant_waits_for_the_released_target_learner_before_publication -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin -- --ignored --exact
           .github/scripts/named-tests.sh first_mount::a_member_in_the_released_format_cannot_delete_a_zone_another_member_took_out_of_it -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin -- --ignored --exact
-      - name: Peer-shared native directories expose both exporters
+      - name: Exporters without a registered disk share authored files and serve only their own
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         env:
           NEXUS_TEST_NEXUS_SOURCE: ${{ runner.temp }}/nexus-local-connector
-        run: .github/scripts/named-tests.sh remote_directory::both_exporters_can_list_and_read_distinct_files_at_the_same_mount -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata -- --ignored --exact
+        run: .github/scripts/named-tests.sh remote_directory::exporters_without_a_registered_disk_share_authored_files_and_serve_only_their_own -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata -- --ignored --exact
       - name: Enrolled exporters serve both disks through either ordinary agent endpoint
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         env:
