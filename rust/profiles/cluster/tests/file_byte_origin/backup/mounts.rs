@@ -137,7 +137,7 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
             assert_eq!(nested.outcome, "MOUNTED");
         }
         {
-            let (_daemon, _, mut files) = open_node(&prior, root, port).await;
+            let (daemon, _, mut files) = open_node(&prior, root, port).await;
             files.create_stream("/east/events", "").await.unwrap();
             assert_eq!(
                 files.stream_write("/east/events", frame, "").await.unwrap(),
@@ -158,6 +158,8 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
                 .await
                 .unwrap();
             assert!(!nested.is_error && nested.data == frame);
+            drop(files);
+            daemon.stop().await;
         }
     }
     let data = original.join("data");
@@ -251,7 +253,7 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
         (&fork, b"second".as_slice()),
         (&original, b"first".as_slice()),
     ] {
-        let (_daemon, mut operator, mut files) = open_node(&prior, volume, port).await;
+        let (daemon, mut operator, mut files) = open_node(&prior, volume, port).await;
         let mut target = super::elected_zone(&volume.join("data"), port, "library").await;
         let barrier = target
             .get_metadata("/events", "library", true)
@@ -270,6 +272,8 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
         files.create_stream("/east/events", "").await.unwrap();
         let record = files.stream_read_at("/west/events", 0, "").await.unwrap();
         assert!(!record.is_error && record.data == expected);
+        drop((target, files, operator));
+        daemon.stop().await;
     }
     reject(&data, &evidence, "differs from its backup SHA-256");
     let mut current = evidence.clone();

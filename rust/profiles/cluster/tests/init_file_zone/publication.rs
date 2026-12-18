@@ -43,7 +43,7 @@ async fn same_name_after_refounding_does_not_confirm_a_retired_publication() {
         if force {
             cmd.arg("--force");
         }
-        common::Daemon::from_child(cmd.spawn().unwrap())
+        common::Daemon::start(&mut cmd)
     };
     let mut original = boot(false);
     original.wait_ready(BUDGET).await.unwrap();

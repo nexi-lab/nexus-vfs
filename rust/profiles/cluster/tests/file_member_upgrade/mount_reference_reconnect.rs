@@ -139,7 +139,7 @@ fn released_learner_checks_mount_log_and_snapshot_before_admitting_direct_replic
         ..Default::default()
     };
     manager.runtime_handle().block_on(async {
-        let _old = learner.start(&binary, BOOT_ZONE, TIMEOUT).await;
+        let old = learner.start(&binary, BOOT_ZONE, TIMEOUT).await;
         learner.join(&founder.endpoint(), ZONE, true, TIMEOUT).await;
         let mut writer = client(&founder.endpoint(), &config).await;
         write_marker(&mut writer, "before-reconnect").await;
@@ -148,6 +148,7 @@ fn released_learner_checks_mount_log_and_snapshot_before_admitting_direct_replic
             "before-reconnect",
         )
         .await;
+        old.stop().await;
     });
     drop(group);
     manager.shutdown();
@@ -159,7 +160,7 @@ fn released_learner_checks_mount_log_and_snapshot_before_admitting_direct_replic
         .build()
         .unwrap();
     runtime.block_on(async {
-        let _old = learner.start(&binary, BOOT_ZONE, TIMEOUT).await;
+        let old = learner.start(&binary, BOOT_ZONE, TIMEOUT).await;
         let pool = RaftClientPool::with_config(config.clone());
         let mut peer = pool
             .get_node(&NodeAddress::new(learner.id, learner.endpoint()))
@@ -173,6 +174,8 @@ fn released_learner_checks_mount_log_and_snapshot_before_admitting_direct_replic
         };
         check_append(&mut peer, message.clone(), &before, entry).await;
         check_snapshot(&mut peer, message, &before, image).await;
+        drop((peer, pool));
+        old.stop().await;
     });
     assert_eq!(stopped_log(&learner), before);
 

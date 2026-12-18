@@ -172,7 +172,8 @@ async fn exercise_terminal_volume(replicated: bool) {
         let mut group = crate::elected_zone(&shelf.data, shelf.port(), "editions").await;
         let original = group.get_mount_target().await.unwrap().unwrap();
         assert_ne!(original, other_id);
-        drop((shelf_ops, local, shelf_daemon));
+        drop((shelf_ops, local));
+        shelf_daemon.stop().await;
         publish_archive(&shelf, original, other_id, root.path(), bytes, &head);
         shelf_daemon = shelf.discover(bin, &parent, BUDGET).await;
         assert_eq!(
