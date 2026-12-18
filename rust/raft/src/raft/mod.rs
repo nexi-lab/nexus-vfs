@@ -103,9 +103,10 @@ pub use membership_policy::{MembershipPolicy, StorageReaders};
 pub(crate) use node::{bounded_replica_read, REPLICA_READ_BUDGET};
 #[cfg(feature = "consensus")]
 pub use node::{
-    LeaderCommit, PeerReplication, RaftConfig, RaftMessageProtocol, RaftMsg, ReplicationState,
-    ReplicationStatus, StorageActivationView, StorageSubmission, ZoneConsensus,
-    ZoneConsensusDriver, PROGRESS_WINDOW, REPLICATION_STALL, RETAINED_LOG_THRESHOLDS,
+    LeaderCommit, Leadership, PeerReplication, RaftConfig, RaftMessageProtocol, RaftMsg,
+    ReplicationState, ReplicationStatus, Round, StorageActivationView, StorageSubmission,
+    ZoneConsensus, ZoneConsensusDriver, PROGRESS_WINDOW, REPLICATION_STALL,
+    RETAINED_LOG_THRESHOLDS,
 };
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use node::{MemberRegistration, Membership, MembershipSnapshot};
