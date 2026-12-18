@@ -27,6 +27,7 @@ fn join(learner: &Member, voter: &Member) -> common::Daemon {
         &[
             ("NEXUS_ADVERTISE_ADDR", &address),
             ("NEXUS_IDENTITY_DIR", learner.identity.to_str().unwrap()),
+            (common::STORAGE_UPGRADE, "true"),
             ("RUST_LOG", common::LOG_FILTER),
         ],
     )
@@ -50,8 +51,12 @@ async fn a_joined_learner_finishes_its_original_mount_when_the_target_quorum_ret
     let id = nexus_raft::node_storage::read_node_id(&data)
         .unwrap()
         .unwrap();
-    let voter = Member::with_data(root.path(), data, id, &ca, &key);
-    let learner = Member::new(root.path(), 52, &ca, &key);
+    // A file zone prepares each member's store for its readers, in a format
+    // the previous release cannot open.
+    let mut voter = Member::with_data(root.path(), data, id, &ca, &key);
+    voter.allow_storage_upgrade();
+    let mut learner = Member::new(root.path(), 52, &ca, &key);
+    learner.allow_storage_upgrade();
     std::fs::remove_file(learner.data.join("tls/ca-key.pem")).unwrap();
     let leader = voter.start(bin, "sharedzone", BUDGET).await;
     let mut api = voter.operator(BUDGET).await;
