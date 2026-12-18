@@ -62,7 +62,58 @@ pub(crate) enum ReplicaRemoval {
     Published(ReplicaDeletion),
 }
 
+/// What asks for a replica to come up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupSource {
+    /// This node founds, joins or reopens the zone.
+    ThisNode,
+    /// A peer's Raft message names a zone this node does not hold.
+    RaftMessage,
+}
+
+impl SetupSource {
+    /// Whether the setup re-founds the zone: a process started with `--force`
+    /// founds or joins it. A recorded deletion gives way to a re-found and to
+    /// nothing else, so a peer's message and a reopened replica are judged by
+    /// the record whatever the process was started with.
+    fn refounds(self, origin: Setup) -> bool {
+        self == Self::ThisNode
+            && matches!(origin, Setup::Create(_))
+            && deleted_zone_recreate_forced()
+    }
+}
+
+/// Why a setup produced no replica.
+#[derive(Debug)]
+pub(crate) enum SetupError {
+    /// This node declines to hold the zone. Nothing was opened or written.
+    Refused(String),
+    /// The replica could not be opened.
+    Failed(TransportError),
+}
+
+impl From<TransportError> for SetupError {
+    fn from(error: TransportError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<SetupError> for TransportError {
+    fn from(error: SetupError) -> Self {
+        match error {
+            SetupError::Refused(refusal) => TransportError::Connection(refusal),
+            SetupError::Failed(error) => error,
+        }
+    }
+}
+
 const AUTO_JOIN_REMOVAL_SUPPRESSION: Duration = Duration::from_secs(60);
+
+/// Whether this process re-founds zones the registry records as deleted
+/// (`nexusd-cluster --force`).
+pub(crate) fn deleted_zone_recreate_forced() -> bool {
+    std::env::var_os(contracts::env::FORCE_DELETED_ZONE_RECREATE).is_some()
+}
 
 /// How long resuming a persisted zone waits for its state machine to apply
 /// what its log already says is committed.
@@ -140,8 +191,11 @@ pub(crate) fn wait_until_caught_up(
 
 /// Which hosted zones this process is allowed to materialize.
 ///
-/// The daemon uses [`ZoneLoadPolicy::OnDemand`]: any zone on disk becomes
-/// resident the first time something asks for it. Offline tooling (e.g.
+/// The daemon uses [`ZoneLoadPolicy::OnDemandAfterDeletions`]: any zone on
+/// disk becomes resident the first time something asks for it, from the
+/// moment the daemon has read which zones were deleted while it was stopped.
+/// Its Raft port takes peers' messages before boot reads that record, and a
+/// replica opened in between would be judged without it. Offline tooling (e.g.
 /// `nexusd-cluster auth mint`, which only needs the SOLO `root` zone's
 /// credential store) uses [`ZoneLoadPolicy::Only`]: opening a FEDERATED zone
 /// offline would spin up its raft group as a lone node with no reachable
@@ -153,23 +207,36 @@ pub(crate) fn wait_until_caught_up(
 /// tool cannot reach a federated zone through some later call path either.
 #[derive(Debug, Clone)]
 pub enum ZoneLoadPolicy {
-    /// Materialize any hosted zone on first access (the daemon).
+    /// Materialize any hosted zone on first access.
     OnDemand,
+    /// [`Self::OnDemand`] from [`ZoneRaftRegistry::deletions_read`] on. Until
+    /// that call a lookup materializes the zones that can never be deleted
+    /// ([`contracts::RESERVED_ZONE_IDS`], which hold the record of the
+    /// others' deletions) and fails for every other zone that is not
+    /// resident: its caller retries, as it does with a node still starting.
+    OnDemandAfterDeletions,
     /// Materialize only these zone ids, ever; every other lookup reports the
     /// zone as absent.
     Only(Vec<String>),
 }
 
 impl ZoneLoadPolicy {
+    /// A zone that can be deleted stays closed until the deletions are read.
+    fn awaits_deletions(&self, zone_id: &str) -> bool {
+        matches!(self, ZoneLoadPolicy::OnDemandAfterDeletions)
+            && !contracts::RESERVED_ZONE_IDS.contains(&zone_id)
+    }
+
     fn may_materialize(&self, zone_id: &str) -> bool {
         match self {
             ZoneLoadPolicy::OnDemand => true,
+            ZoneLoadPolicy::OnDemandAfterDeletions => !self.awaits_deletions(zone_id),
             ZoneLoadPolicy::Only(ids) => ids.iter().any(|id| id == zone_id),
         }
     }
 }
 
-/// What a hosted zone needs to become resident, captured once at boot.
+/// What a hosted zone needs to become resident.
 struct Materialization {
     runtime: tokio::runtime::Handle,
     policy: ZoneLoadPolicy,
@@ -490,7 +557,7 @@ impl ZoneRaftRegistry {
         }
     }
 
-    pub(crate) fn is_auto_join_suppressed(&self, zone_id: &str) -> bool {
+    fn is_auto_join_suppressed(&self, zone_id: &str) -> bool {
         let Some(removed_at) = self.recently_removed.get(zone_id) else {
             return false;
         };
@@ -502,10 +569,6 @@ impl ZoneRaftRegistry {
         } else {
             true
         }
-    }
-
-    fn clear_auto_join_suppression(&self, zone_id: &str) {
-        self.recently_removed.remove(zone_id);
     }
 
     /// Set this node's advertise address — see [`Self::self_address`].
@@ -535,8 +598,8 @@ impl ZoneRaftRegistry {
     }
 
     /// Inject the replicated deletion-epoch authority (R12). Call at boot,
-    /// once the control zone is up; the registry consults it before
-    /// indexing/materializing a persisted zone so a replica that missed a
+    /// once the control zone is up; the registry consults it wherever it
+    /// sets up, indexes or sweeps a zone, so a replica that missed a
     /// deprovision's peer fan-out destroys itself instead of resurrecting
     /// the deleted zone.
     pub fn set_deletion_epoch_source(&self, source: Arc<dyn DeletionEpochSource>) {
@@ -661,6 +724,21 @@ impl ZoneRaftRegistry {
             .is_some_and(|decision| self.deletion_matches(zone_id, decision).unwrap_or(true))
     }
 
+    /// Why this node brings up no replica of `zone_id` for this setup.
+    ///
+    /// A published deletion that outranks the disk refuses every setup except
+    /// a re-found, and is the reason given wherever it applies. A Raft
+    /// message is also refused while the zone was recently removed here: a
+    /// sender keeps addressing a member for a while after the member dropped
+    /// the zone.
+    fn setup_refusal(&self, zone_id: &str, source: SetupSource, origin: Setup) -> Option<String> {
+        if !source.refounds(origin) && self.deletion_outranks_disk(zone_id) {
+            return Some(format!("zone '{zone_id}' has a recorded deletion"));
+        }
+        (source == SetupSource::RaftMessage && self.is_auto_join_suppressed(zone_id))
+            .then(|| format!("zone '{zone_id}' was recently removed on this node"))
+    }
+
     /// Sweep catalogued replicas under the same per-zone ownership as setup and removal.
     pub fn purge_deleted_zones(&self, rt: &tokio::runtime::Handle) {
         let hosted: Vec<_> = self
@@ -672,11 +750,14 @@ impl ZoneRaftRegistry {
             let Some(decision) = self.replica_deletion(&zone) else {
                 continue;
             };
-            if let Err(error) = bridge_block_on(
-                rt,
-                self.remove_zone_for(&zone, ReplicaRemoval::Published(decision)),
-            ) {
-                tracing::warn!(%zone, %error, "replica deletion pending");
+            let removal = self.remove_zone_for(&zone, ReplicaRemoval::Published(decision));
+            match bridge_block_on(rt, removal) {
+                Ok(true) => tracing::error!(
+                    %zone,
+                    "catalogued zone predates a recorded deletion; retired the stale replica",
+                ),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%zone, %error, "replica deletion pending"),
             }
         }
     }
@@ -694,6 +775,17 @@ impl ZoneRaftRegistry {
     /// already-resident zone.
     pub fn arm_materialization(&self, runtime: tokio::runtime::Handle, policy: ZoneLoadPolicy) {
         *self.materialization.write().unwrap() = Some(Materialization { runtime, policy });
+    }
+
+    /// This process has read the recorded zone deletions: a registry armed
+    /// with [`ZoneLoadPolicy::OnDemandAfterDeletions`] materializes every
+    /// hosted zone on first access from here on.
+    pub fn deletions_read(&self) {
+        if let Some(m) = self.materialization.write().unwrap().as_mut() {
+            if matches!(m.policy, ZoneLoadPolicy::OnDemandAfterDeletions) {
+                m.policy = ZoneLoadPolicy::OnDemand;
+            }
+        }
     }
 
     /// Subscribe to per-zone materialization — see [`ZoneMaterializedCb`].
@@ -772,20 +864,20 @@ impl ZoneRaftRegistry {
         runtime_handle: &tokio::runtime::Handle,
         origin: NewZone,
     ) -> Result<ZoneConsensus<FullStateMachine>, TransportError> {
-        self.clear_auto_join_suppression(zone_id);
         let config = RaftConfig {
             id: self.node_id_for_zone(zone_id),
             ..Default::default()
         };
 
         // Founder authors the zone as a voter.
-        self.setup_zone(
+        Ok(self.setup_zone(
             zone_id,
             config,
             runtime_handle,
             crate::identity::IdentityZoneRole::Voter,
             Setup::Create(origin),
-        )
+            SetupSource::ThisNode,
+        )?)
     }
 
     /// Join an existing zone as a Voter or Learner.
@@ -805,11 +897,40 @@ impl ZoneRaftRegistry {
         learner: bool,
         runtime_handle: &tokio::runtime::Handle,
     ) -> Result<ZoneConsensus<FullStateMachine>, TransportError> {
+        Ok(self.join_zone_as(zone_id, learner, runtime_handle, SetupSource::ThisNode)?)
+    }
+
+    /// Join a zone that a peer's Raft message names and this node does not
+    /// hold.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn join_zone_from_ingress(
+        &self,
+        zone_id: &str,
+        learner: bool,
+        runtime_handle: &tokio::runtime::Handle,
+    ) -> Result<ZoneConsensus<FullStateMachine>, SetupError> {
+        // A sender repeats its messages: one for a zone this node refuses is
+        // answered here, ahead of the wait for the zone's slot.
+        let source = SetupSource::RaftMessage;
+        let origin = Setup::Create(NewZone::Plain);
+        if let Some(refusal) = self.setup_refusal(zone_id, source, origin) {
+            return Err(SetupError::Refused(refusal));
+        }
+        self.join_zone_as(zone_id, learner, runtime_handle, source)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn join_zone_as(
+        &self,
+        zone_id: &str,
+        learner: bool,
+        runtime_handle: &tokio::runtime::Handle,
+        source: SetupSource,
+    ) -> Result<ZoneConsensus<FullStateMachine>, SetupError> {
         self.storage_policy
             .membership(zone_id)?
             .require_managed()
             .map_err(|error| TransportError::Connection(error.to_string()))?;
-        self.clear_auto_join_suppression(zone_id);
         // Per raft contract: joining nodes start uninitialized (empty ConfState).
         // The leader will send a snapshot with the correct voter set after
         // the ConfChange(AddNode/AddLearnerNode) is committed.
@@ -835,6 +956,7 @@ impl ZoneRaftRegistry {
             runtime_handle,
             intended_role,
             Setup::Create(NewZone::Plain),
+            source,
         )
     }
 
@@ -855,7 +977,15 @@ impl ZoneRaftRegistry {
         zone_id: &str,
         runtime_handle: &tokio::runtime::Handle,
     ) -> Result<ZoneConsensus<FullStateMachine>, TransportError> {
-        self.clear_auto_join_suppression(zone_id);
+        Ok(self.resume_zone(zone_id, runtime_handle)?)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn resume_zone(
+        &self,
+        zone_id: &str,
+        runtime_handle: &tokio::runtime::Handle,
+    ) -> Result<ZoneConsensus<FullStateMachine>, SetupError> {
         let config = RaftConfig {
             id: self.node_id_for_zone(zone_id),
             skip_bootstrap: true,
@@ -869,6 +999,7 @@ impl ZoneRaftRegistry {
             runtime_handle,
             intended_role,
             Setup::Resume,
+            SetupSource::ThisNode,
         )?;
         // Deliberately not fatal here, and deliberately not re-logged: the wait
         // itself warns with the zone and both indices, and this path has no
@@ -937,13 +1068,14 @@ impl ZoneRaftRegistry {
             skip_bootstrap: true,
             ..Default::default()
         };
-        self.setup_zone(
+        Ok(self.setup_zone(
             zone_id,
             config,
             runtime_handle,
             self.persisted_intent(zone_id),
             Setup::Verify(backup, role),
-        )
+            SetupSource::ThisNode,
+        )?)
     }
 
     /// The DURABLE role intent persisted for `zone_id` in `identity.json`,
@@ -1094,11 +1226,10 @@ impl ZoneRaftRegistry {
         // persisted. See `identity::persist_zone_intent`.
         intended_role: crate::identity::IdentityZoneRole,
         origin: Setup,
-    ) -> Result<ZoneConsensus<FullStateMachine>, TransportError> {
+        source: SetupSource,
+    ) -> Result<ZoneConsensus<FullStateMachine>, SetupError> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(TransportError::Connection(
-                "zone registry is shut down".into(),
-            ));
+            return Err(TransportError::Connection("zone registry is shut down".into()).into());
         }
         let node_id = config.id;
         let membership_policy = self.storage_policy.membership(zone_id)?;
@@ -1107,7 +1238,7 @@ impl ZoneRaftRegistry {
         }
         // Fast path: zone already exists — no work needed.
         if let Some(entry) = self.zones.get(zone_id) {
-            return origin.resident(&entry);
+            return Ok(origin.resident(&entry)?);
         }
 
         // Per-zone concurrent-op guard using DashMap::entry for atomic
@@ -1127,7 +1258,7 @@ impl ZoneRaftRegistry {
                     // first setup to publish the handle before treating it as
                     // an actual conflict.
                     if let Some(entry) = self.zones.get(zone_id) {
-                        return origin.resident(&entry);
+                        return Ok(origin.resident(&entry)?);
                     }
                     if setup_wait_started.elapsed() >= std::time::Duration::from_secs(3) {
                         return self
@@ -1140,7 +1271,8 @@ impl ZoneRaftRegistry {
                                     "Zone '{}' concurrent op in progress",
                                     zone_id,
                                 )))
-                            });
+                            })
+                            .map_err(SetupError::from);
                     }
                     // sync sleep — `setup_zone` is now sync (no campaign
                     // dependency means no `.await`). Contention is rare
@@ -1170,17 +1302,25 @@ impl ZoneRaftRegistry {
             creating: &self.creating,
             zone_id: zone_id.to_string(),
         };
-        let publication = self.shutdown_tasks.read().unwrap();
-        if self.closed.load(Ordering::Acquire) {
-            return Err(TransportError::Connection(
-                "zone registry is shut down".into(),
-            ));
-        }
 
         // Re-check: zone may have been created between the fast-path check
         // and acquiring the per-zone guard.
         if let Some(entry) = self.zones.get(zone_id) {
-            return origin.resident(&entry);
+            return Ok(origin.resident(&entry)?);
+        }
+
+        // Admission is decided here, where setup and removal of one zone are
+        // serialized: every replica this registry holds comes up through this
+        // point, and a call that waited for a removal sees what the removal
+        // left.
+        if let Some(refusal) = self.setup_refusal(zone_id, source, origin) {
+            return Err(SetupError::Refused(refusal));
+        }
+        let refounds = source.refounds(origin);
+
+        let publication = self.shutdown_tasks.read().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(TransportError::Connection("zone registry is shut down".into()).into());
         }
 
         // Open the zone dir via ZonePersistence. Existing dir →
@@ -1194,7 +1334,8 @@ impl ZoneRaftRegistry {
             return Err(TransportError::Connection(format!(
                 "Zone '{}' has a pending tombstone; cleanup before recreate",
                 zone_id
-            )));
+            ))
+            .into());
         }
         let zone_dir = self.base_path.join(zone_id);
         if let Setup::Verify(_, role) = origin {
@@ -1202,11 +1343,6 @@ impl ZoneRaftRegistry {
                 membership_policy
                     .require_managed()
                     .map_err(|e| TransportError::Connection(e.to_string()))?;
-            }
-            if self.deletion_outranks_disk(zone_id) {
-                return Err(TransportError::Connection(format!(
-                    "zone '{zone_id}' has a published deletion"
-                )));
             }
         }
         let mode = if matches!(origin, Setup::Create(_)) && !self.hosted.contains(zone_id) {
@@ -1237,7 +1373,12 @@ impl ZoneRaftRegistry {
             })?
         };
         let upgrade = self.storage_upgrade.clone();
-        // Set when this call creates the replica's history.
+        // Set when this call creates the replica's history: the epoch a
+        // recorded deletion must exceed to outrank the replica. A re-found
+        // dates the replica now, after every deletion recorded so far. Any
+        // other replica is dated 0: this node can vouch for the records it has
+        // read and for no others, so a deletion it reads later outranks the
+        // replica and the sweep removes it.
         let mut created_at = None;
         let (raft_storage, store) = match origin {
             Setup::Verify(backup, role) => {
@@ -1251,22 +1392,18 @@ impl ZoneRaftRegistry {
                 mode,
                 upgrade,
                 |history| {
-                    created_at = Some(now_ms());
+                    created_at = Some(if refounds { now_ms() } else { 0 });
                     origin.found(history, &config, zone_id)
                 },
             )?,
         };
-        // R12: stamp the new replica's creation wall-clock — the boot
-        // resurrection check compares the replicated deletion epoch against
-        // it. Best-effort: a missing marker reads as epoch 0, which only
-        // makes the check more conservative.
+        // Best-effort: a missing marker reads as epoch 0.
         if let Some(epoch) = created_at {
             if let Err(e) = persistence.write_creation_epoch(epoch) {
                 tracing::warn!(
                     zone = %zone_id,
                     error = %e,
-                    "Failed to write creation-epoch marker (resurrection check degrades \
-                     to epoch 0 for this replica)",
+                    "Failed to write creation-epoch marker (the replica reads as epoch 0)",
                 );
             }
         }
@@ -1371,6 +1508,8 @@ impl ZoneRaftRegistry {
         // hosts the zone whichever way we got here — created, joined, or
         // materialized from disk.
         self.hosted.insert(zone_id.to_string());
+        // The replica is back, which ends the suppression its removal left.
+        self.recently_removed.remove(zone_id);
         drop(publication);
 
         // Per-zone wiring rides the zone's own lifecycle. Fired after the
@@ -1447,26 +1586,21 @@ impl ZoneRaftRegistry {
         &self,
         zone_id: &str,
     ) -> Result<Option<ZoneConsensus<FullStateMachine>>, TransportError> {
-        if !self.hosted.contains(zone_id) {
-            return Ok(None);
-        }
-        // R12 runtime guard: a catalogued dir whose recorded deletion
-        // outranks its creation epoch must NEVER come alive on first access
-        // — before this check, a deleted-but-not-yet-swept zone would
-        // materialize and keep serving until the next reboot.
-        if self.deletion_outranks_disk(zone_id) {
-            tracing::error!(
-                zone = %zone_id,
-                "refusing to materialize a deprovisioned zone (deletion epoch outranks \
-                 this replica's creation epoch); the sweep will destroy the stale dir",
-            );
-            return Ok(None);
-        }
         let runtime = {
             let guard = self.materialization.read().unwrap();
             let Some(m) = guard.as_ref() else {
                 return Ok(None);
             };
+            // Asked ahead of the catalogue: a zone this node does not hold
+            // waits too, so that its caller sets up no replica of it either.
+            if m.policy.awaits_deletions(zone_id) {
+                return Err(TransportError::Connection(format!(
+                    "zone '{zone_id}' opens once this node has read the recorded zone deletions"
+                )));
+            }
+            if !self.hosted.contains(zone_id) {
+                return Ok(None);
+            }
             if !m.policy.may_materialize(zone_id) {
                 tracing::debug!(
                     zone = %zone_id,
@@ -1476,13 +1610,22 @@ impl ZoneRaftRegistry {
             }
             m.runtime.clone()
         };
-        let node = self
-            .open_persisted_zone(zone_id, &runtime)
-            .inspect_err(|error| {
+        match self.resume_zone(zone_id, &runtime) {
+            Ok(node) => {
+                tracing::info!(zone = %zone_id, "Zone materialized on first access");
+                Ok(Some(node))
+            }
+            // A hosted replica this node declines to bring up is absent to
+            // its callers; the sweep removes the directory.
+            Err(SetupError::Refused(refusal)) => {
+                tracing::error!(zone = %zone_id, %refusal, "Hosted zone stays down");
+                Ok(None)
+            }
+            Err(SetupError::Failed(error)) => {
                 tracing::error!(zone = %zone_id, %error, "Cannot open hosted Raft zone");
-            })?;
-        tracing::info!(zone = %zone_id, "Zone materialized on first access");
-        Ok(Some(node))
+                Err(error)
+            }
+        }
     }
 
     /// Get the base path for zone storage directories.
@@ -1554,13 +1697,18 @@ impl ZoneRaftRegistry {
     pub async fn remove_zone(&self, zone_id: &str) -> Result<(), TransportError> {
         self.remove_zone_for(zone_id, ReplicaRemoval::LegacyGlobal)
             .await
+            .map(drop)
     }
 
+    /// Retire this node's replica of `zone_id`.
+    ///
+    /// Answers whether the replica was retired: a published deletion that
+    /// does not cover this replica leaves it in place.
     pub(crate) async fn remove_zone_for(
         &self,
         zone_id: &str,
         removal: ReplicaRemoval,
-    ) -> Result<(), TransportError> {
+    ) -> Result<bool, TransportError> {
         // R12 bottom-layer guard: the reserved zones are the substrate the
         // deletion itself rides on (the control store lives IN the control
         // zone) — destroying them is never a valid zone operation.
@@ -1604,7 +1752,7 @@ impl ZoneRaftRegistry {
         }
         if let ReplicaRemoval::Published(decision) = removal {
             if !self.inspect_deletion(zone_id, decision, ColdRead::Recover)? {
-                return Ok(());
+                return Ok(false);
             }
             if let ReplicaDeletion::MountTarget(target) = decision {
                 self.creating
@@ -1614,7 +1762,7 @@ impl ZoneRaftRegistry {
                 ZonePersistence::cleanup_tombstoned(&self.base_path, zone_id)
                     .map_err(|error| TransportError::Connection(error.to_string()))?;
                 self.hosted.remove(zone_id);
-                return Ok(());
+                return Ok(true);
             }
         }
 
@@ -1722,7 +1870,7 @@ impl ZoneRaftRegistry {
         }
 
         tracing::info!("Zone '{}' removed", zone_id);
-        Ok(())
+        Ok(true)
     }
 
     /// Every zone this node hosts, materialized or not.
@@ -2177,6 +2325,121 @@ mod tests {
         reg.shutdown().released().await;
     }
 
+    /// Every setup of this registry passes one judgment, so a recorded
+    /// deletion stops a request made on this node and a Raft message alike.
+    #[tokio::test]
+    async fn no_setup_brings_up_a_zone_with_a_recorded_deletion() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        let reg = ZoneRaftRegistry::new(base.clone(), 1);
+        let handle = tokio::runtime::Handle::current();
+        reg.set_deletion_epoch_source(Arc::new(StubEpochSource(Some(1))));
+
+        for refused in [
+            reg.create_zone("victim", &handle),
+            reg.join_zone("victim", true, &handle),
+        ] {
+            let error = refused.err().expect("the zone was deleted").to_string();
+            assert!(error.contains("has a recorded deletion"), "{error}");
+        }
+        let refused = reg.join_zone_from_ingress("victim", false, &handle);
+        assert!(
+            matches!(&refused, Err(SetupError::Refused(why)) if why.contains("has a recorded deletion")),
+            "{:?}",
+            refused.err()
+        );
+        use crate::raft::mount_backup::{BackupImage, BackupRole, MountBackup};
+        let image = BackupImage::Working(MountBackup {
+            raft_sha256: [0; 32],
+            state_sha256: [0; 32],
+        });
+        for role in [BackupRole::Parent, BackupRole::Target] {
+            let error = reg
+                .open_mount_backup("victim", image, role, &handle)
+                .err()
+                .expect("a backup of a deleted zone is not opened")
+                .to_string();
+            assert!(error.contains("has a recorded deletion"), "{error}");
+        }
+        assert!(!base.join("victim").exists(), "no replica was laid down");
+        assert!(reg.resident_zones().is_empty());
+        reg.shutdown().released().await;
+    }
+
+    /// A node can set a replica up before it has read the zone's deletion.
+    /// The replica is dated before every record, so the sweep removes it
+    /// once the record is read, and the zone stays down afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replica_set_up_before_its_deletion_was_read_is_swept() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        let reg = ZoneRaftRegistry::new(base.clone(), 1);
+        let handle = tokio::runtime::Handle::current();
+        reg.create_zone("founded", &handle).unwrap();
+        reg.join_zone("joined", true, &handle).unwrap();
+        reg.join_zone_from_ingress("messaged", false, &handle)
+            .unwrap();
+
+        // The oldest deletion a registry can hold outranks all three.
+        reg.set_deletion_epoch_source(Arc::new(StubEpochSource(Some(1))));
+        reg.purge_deleted_zones(&handle);
+
+        assert!(reg.resident_zones().is_empty(), "every replica went down");
+        for zone in ["founded", "joined", "messaged"] {
+            assert!(!base.join(zone).exists(), "{zone} left its directory");
+            assert!(!reg.hosts(zone));
+            // The sweep's removal is recent as well; the record is the reason.
+            let refused = reg.join_zone_from_ingress(zone, false, &handle);
+            assert!(
+                matches!(&refused, Err(SetupError::Refused(why)) if why.contains("has a recorded deletion")),
+                "{zone} stays down: {:?}",
+                refused.err()
+            );
+        }
+        reg.shutdown().released().await;
+    }
+
+    /// A Raft message can ask for a zone while its replica is being removed.
+    /// The request waits for the removal and is judged on what the removal
+    /// left, and it leaves the removal's suppression for the next message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ingress_that_waited_for_a_removal_does_not_recreate_the_zone() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        let reg = Arc::new(ZoneRaftRegistry::new(base.clone(), 1));
+        let handle = tokio::runtime::Handle::current();
+
+        // A removal owns the zone.
+        reg.creating.insert("victim".into(), ZoneOp::Removing);
+        let waiting = tokio::task::spawn_blocking({
+            let (reg, handle) = (reg.clone(), handle.clone());
+            move || reg.join_zone_from_ingress("victim", false, &handle)
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished(), "the request waits for the removal");
+        // The removal ends as `remove_zone` ends.
+        reg.recently_removed.insert("victim".into(), Instant::now());
+        reg.creating.remove("victim");
+
+        let refused = waiting.await.unwrap();
+        assert!(
+            matches!(&refused, Err(SetupError::Refused(why)) if why.contains("was recently removed")),
+            "{:?}",
+            refused.err()
+        );
+        let again = reg.join_zone_from_ingress("victim", false, &handle);
+        assert!(
+            matches!(again, Err(SetupError::Refused(_))),
+            "the next message is refused as well"
+        );
+        assert!(!base.join("victim").exists(), "no replica was laid down");
+
+        reg.join_zone("victim", false, &handle)
+            .expect("a join requested on this node proceeds");
+        assert!(base.join("victim").exists());
+        reg.shutdown().released().await;
+    }
+
     #[tokio::test]
     async fn materialize_refuses_a_deleted_zone() {
         // A cold hosted dir whose deletion outranks its creation must
@@ -2201,6 +2464,61 @@ mod tests {
         assert!(reg2.resident_zones().is_empty(), "nothing became resident");
         // The dir itself stays for the sweep (documented split: the gate
         // stops resurrection, the sweep reclaims the dir).
+        reg2.shutdown().released().await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_opens_only_undeletable_zones_until_the_deletions_are_read() {
+        // A restarted daemon takes peers' messages before boot has read
+        // which zones were deleted while it was stopped. Until then a lookup
+        // opens the zone that holds the record and waits for every other
+        // one, on disk or named by a peer.
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        let runtime = tokio::runtime::Handle::current();
+        let reg = ZoneRaftRegistry::new(base.clone(), 1);
+        for zone in ["root", "victim", "kept"] {
+            reg.create_zone(zone, &runtime).unwrap();
+        }
+        reg.shutdown().released().await;
+        drop(reg);
+
+        let reg2 = ZoneRaftRegistry::new(base, 1);
+        assert_eq!(reg2.index_persisted_zones().unwrap(), 3);
+        reg2.arm_materialization(runtime, ZoneLoadPolicy::OnDemandAfterDeletions);
+
+        assert!(reg2.try_get_node("root").unwrap().is_some());
+        for zone in ["victim", "kept", "named-by-a-peer"] {
+            let waits = reg2
+                .try_get_node(zone)
+                .err()
+                .expect("a zone that can be deleted waits for the record");
+            assert!(
+                waits.to_string().contains("recorded zone deletions"),
+                "{waits}"
+            );
+        }
+        assert_eq!(reg2.resident_zones(), vec!["root".to_string()]);
+
+        struct VictimDeleted;
+        impl DeletionEpochSource for VictimDeleted {
+            fn deletion_epoch(&self, zone_id: &str) -> Option<u64> {
+                (zone_id == "victim").then_some(u64::MAX)
+            }
+        }
+        reg2.set_deletion_epoch_source(Arc::new(VictimDeleted));
+        reg2.deletions_read();
+
+        assert!(
+            reg2.try_get_node("victim").unwrap().is_none(),
+            "judged with the record, the deleted zone stays down"
+        );
+        assert!(reg2.try_get_node("kept").unwrap().is_some());
+        assert!(reg2.try_get_node("named-by-a-peer").unwrap().is_none());
+        let mut resident = reg2.resident_zones();
+        resident.sort();
+        assert_eq!(resident, vec!["kept".to_string(), "root".to_string()]);
+
         reg2.shutdown().released().await;
     }
 
@@ -2286,6 +2604,17 @@ mod tests {
             reg.is_auto_join_suppressed("temp-zone"),
             "stale raft messages must not resurrect a just-removed zone",
         );
+        let handle = tokio::runtime::Handle::current();
+        let refused = reg.join_zone_from_ingress("temp-zone", false, &handle);
+        assert!(
+            matches!(&refused, Err(SetupError::Refused(why)) if why.contains("was recently removed")),
+            "{:?}",
+            refused.err()
+        );
+        // A lookup of the removed zone leaves the suppression in force.
+        assert!(reg.get_node("temp-zone").is_none());
+        assert!(reg.is_auto_join_suppressed("temp-zone"));
+        assert!(!reg.base_path().join("temp-zone").exists());
 
         reg.join_zone("temp-zone", false, &tokio::runtime::Handle::current())
             .unwrap();
