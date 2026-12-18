@@ -364,7 +364,7 @@ async fn an_authorized_agent_reads_both_registered_native_disks_from_either_endp
             [(right_path, right_bytes), (left_path, left_bytes)]
         ),
     );
-    super::authorized_reader::verify_registrations([left, right]);
+    super::authorized_reader::verify_registrations([left, right]).await;
     assert!(observed.is_ok() && left_points.is_ok() && right_points.is_ok(),
         "bilateral reads with confirmed registrations and direct grants: listing/full reads={observed:?}, left point/range={left_points:?}, right point/range={right_points:?}");
 }
@@ -384,6 +384,7 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
             .wait_for_log("mounted driver plugin", BUDGET)
             .await
             .unwrap();
+        bootstrap.stop().await;
     }
     {
         let db = RedbStore::open(data.join("library/sm")).unwrap();
@@ -423,6 +424,8 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
                 .unwrap();
             let listing = super::list(&mut fs, root, Some("")).await;
             assert!(!listing.is_error);
+            drop(fs);
+            server.stop().await;
             listing
                 .native_directory
                 .expect("local directory from the confirmed installation")
@@ -472,6 +475,8 @@ async fn a_configured_disk_has_a_committed_installation_before_and_after_restart
             listing.is_error && listing.native_directory.is_none(),
             "diskless restart returned an installation"
         );
+        drop(fs);
+        diskless.stop().await;
     }
     let db = RedbStore::open(data.join("library/sm")).unwrap();
     let state = FullStateMachine::new(&db).unwrap();

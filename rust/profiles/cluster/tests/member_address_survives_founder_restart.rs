@@ -96,7 +96,7 @@ async fn a_restarted_founder_without_peers_still_replicates_to_its_learner() {
     .await;
 
     drop(fc);
-    drop(founder);
+    founder.stop().await;
     let retained =
         nexus_raft::raft::RaftStorage::open(tmp.path().join("f-data").join(ZONE).join("raft"))
             .expect("stopped founder's raft storage")
