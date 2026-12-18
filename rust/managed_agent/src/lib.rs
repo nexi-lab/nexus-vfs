@@ -65,6 +65,8 @@ pub mod session_transport;
 mod durable_session;
 
 pub mod bootstrap;
+#[cfg(feature = "subprocess-host")]
+mod child_profile;
 pub mod credential_binding;
 pub(crate) mod proc_entry;
 mod runtime_discovery;
@@ -118,6 +120,22 @@ pub fn service_decl() -> kernel::kernel::ServiceDecl {
     kernel::kernel::ServiceDecl {
         name: SERVICE_NAME.to_string(),
         install: Box::new(install_managed_agent),
+    }
+}
+
+/// Install the raw process host with an operator-owned managed child profile.
+/// With a profile, only its fixed program may be launched as a daemon subprocess.
+pub fn service_decl_with_child_profile(path: std::path::PathBuf) -> kernel::kernel::ServiceDecl {
+    kernel::kernel::ServiceDecl {
+        name: SERVICE_NAME.to_string(),
+        install: Box::new(move |kernel| {
+            ManagedAgentService::<kernel::kernel::Kernel>::install_configured(
+                kernel,
+                None,
+                Some(&path),
+            )
+            .map(|_| ())
+        }),
     }
 }
 
@@ -176,6 +194,9 @@ pub(crate) struct StartSessionRequest {
     /// Launch policy (command, model and credentials) belongs to the embedder.
     #[serde(default)]
     pub spawn_spec: Option<SpawnSpec>,
+    /// Launch the node's fixed agent profile and deliver its private prelude.
+    #[serde(default)]
+    pub managed_child: bool,
     /// A one-use local host capability. The authenticated controller admits
     /// a session in the caller's existing process; it grants no OS PID authority.
     /// Mutually exclusive with daemon-owned `spawn_spec`.
@@ -208,6 +229,12 @@ pub(crate) struct SpawnSpec {
 /// in the same managed-session path. Neither variant carries terminal bytes.
 pub(crate) enum ProcessLaunch {
     Daemon(SpawnSpec),
+    Managed {
+        agent: String,
+        owner: String,
+        zone: String,
+        model: String,
+    },
     Local(contracts::local_host::LocalHostOffer),
 }
 
@@ -255,6 +282,11 @@ pub(crate) struct GetSessionResponse {
     /// Raw subprocesses report it only after original ACP establishment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_session_id: Option<String>,
+    /// Selected resume target on a bootstrapped managed child. The host's
+    /// private pipe allows only this load. Existence, writer acquisition and
+    /// completed load are still proved by the child's ACP response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_resume_session_id: Option<String>,
     pub workspace_path: String,
     pub model: String,
     pub state: String,
@@ -347,6 +379,10 @@ pub trait SpawnHandle: Send + Sync {
 
     /// Durable transcript identity, independent of the registry pid.
     fn durable_session_id(&self) -> Option<String> {
+        None
+    }
+
+    fn prepared_resume_session_id(&self) -> Option<String> {
         None
     }
 }
@@ -744,6 +780,13 @@ impl<K: KernelSyscall> ManagedAgentService<K> {
                 "spawn_spec and local_host are mutually exclusive".into(),
             ));
         }
+        if req.managed_child
+            && (req.spawn_spec.is_some() || req.local_host.is_some() || !req.repos.is_empty())
+        {
+            return Err(ManagedAgentError::InvalidArgument(
+                "a managed child uses only the node's launch and workspace profile".into(),
+            ));
+        }
         if let Some(offer) = &req.local_host {
             offer
                 .validate()
@@ -756,7 +799,7 @@ impl<K: KernelSyscall> ManagedAgentService<K> {
                 ));
             }
             if req.local_host.is_some()
-                || (req.spawn_spec.is_none() && self.spawn_provider.is_none())
+                || (!req.managed_child && req.spawn_spec.is_none() && self.spawn_provider.is_none())
             {
                 return Err(ManagedAgentError::InvalidArgument(
                     "resume_session_id requires a hosted runtime provider".into(),
@@ -766,11 +809,19 @@ impl<K: KernelSyscall> ManagedAgentService<K> {
         // Take the raw spawn spec out early — it selects the spawn
         // strategy below (raw ACP subprocess vs. runtime body) and the
         // rest of the descriptor build doesn't touch it.
-        let process_launch = req
-            .spawn_spec
-            .take()
-            .map(ProcessLaunch::Daemon)
-            .or_else(|| req.local_host.take().map(ProcessLaunch::Local));
+        let process_launch = if req.managed_child {
+            Some(ProcessLaunch::Managed {
+                agent: req.agent_id.clone(),
+                owner: req.owner_id.clone(),
+                zone: req.zone_id.clone(),
+                model: req.model.clone(),
+            })
+        } else {
+            req.spawn_spec
+                .take()
+                .map(ProcessLaunch::Daemon)
+                .or_else(|| req.local_host.take().map(ProcessLaunch::Local))
+        };
         let session_endpoint = if process_launch.is_some() || self.spawn_provider.is_some() {
             let controller = controller.filter(|id| !id.is_empty()).ok_or_else(|| {
                 ManagedAgentError::InvalidArgument(
@@ -1185,23 +1236,24 @@ impl<K: KernelSyscall> ManagedAgentService<K> {
         instance: &AgentInstance,
         desc: AgentDescriptor,
     ) -> Result<GetSessionResponse, ManagedAgentError> {
-        let (mut session_endpoint, durable_session_id, stop_outcome) = self
-            .spawn_handles
-            .get(&desc.pid)
-            .map(|host| {
-                if host.instance.incarnation() != instance.incarnation() {
-                    return Err(ManagedAgentError::UnknownSession(desc.pid.clone()));
-                }
-                Ok((
-                    host.handle.session_endpoint().cloned(),
-                    host.handle.durable_session_id(),
-                    host.cleanup
-                        .as_ref()
-                        .and_then(ManagedHostCleanup::stop_outcome),
-                ))
-            })
-            .transpose()?
-            .unwrap_or_default();
+        let (mut session_endpoint, durable_session_id, prepared_resume_session_id, stop_outcome) =
+            self.spawn_handles
+                .get(&desc.pid)
+                .map(|host| {
+                    if host.instance.incarnation() != instance.incarnation() {
+                        return Err(ManagedAgentError::UnknownSession(desc.pid.clone()));
+                    }
+                    Ok((
+                        host.handle.session_endpoint().cloned(),
+                        host.handle.durable_session_id(),
+                        host.handle.prepared_resume_session_id(),
+                        host.cleanup
+                            .as_ref()
+                            .and_then(ManagedHostCleanup::stop_outcome),
+                    ))
+                })
+                .transpose()?
+                .unwrap_or_default();
         // Never combine an authorized PCB with another incarnation's handle.
         let desc = self
             .agent_registry
@@ -1237,10 +1289,19 @@ impl<K: KernelSyscall> ManagedAgentService<K> {
         };
         let workspace_path = format!("/proc/{}/workspace/", desc.pid);
         let model = desc.labels.get(MODEL_LABEL).cloned().unwrap_or_default();
+        let prepared_resume_session_id = if session_endpoint.is_some()
+            && durable_session_id.is_none()
+            && desc.state == AgentState::WarmingUp
+        {
+            prepared_resume_session_id
+        } else {
+            None
+        };
         Ok(GetSessionResponse {
             session_id: desc.pid.clone(),
             session_endpoint,
             durable_session_id,
+            prepared_resume_session_id,
             agent_id: desc.name.clone(),
             owner_id: desc.owner_id.clone(),
             workspace_path,
@@ -1296,6 +1357,18 @@ impl ManagedAgentService<kernel::kernel::Kernel> {
         kernel: &Arc<kernel::kernel::Kernel>,
         spawn_provider: Option<Arc<dyn SpawnTask<kernel::kernel::Kernel>>>,
     ) -> Result<Arc<Self>, String> {
+        Self::install_configured(kernel, spawn_provider, None)
+    }
+
+    fn install_configured(
+        kernel: &Arc<kernel::kernel::Kernel>,
+        spawn_provider: Option<Arc<dyn SpawnTask<kernel::kernel::Kernel>>>,
+        child_profile: Option<&std::path::Path>,
+    ) -> Result<Arc<Self>, String> {
+        #[cfg(not(feature = "subprocess-host"))]
+        if child_profile.is_some() {
+            return Err("managed child profiles require subprocess hosting".into());
+        }
         // State at boot what this build can and cannot do with a session,
         // because the two capabilities look identical from a caller until the
         // agent fails to come up.
@@ -1386,6 +1459,9 @@ impl ManagedAgentService<kernel::kernel::Kernel> {
             Arc::clone(kernel),
             Arc::clone(&agent_registry),
             Arc::clone(&spawn_handles),
+            child_profile
+                .map(child_profile::ManagedChildProfile::load)
+                .transpose()?,
         )));
         #[cfg(not(feature = "subprocess-host"))]
         let raw_spawn: Option<Arc<dyn RawSpawn>> = None;
@@ -1712,6 +1788,20 @@ impl<K: KernelSyscall> RustService for ManagedAgentService<K> {
                         "verified cohost delegation unavailable".to_string(),
                     ));
                 }
+                if req.managed_child
+                    && (ctx.trust_domain.is_some()
+                        || ctx.is_system
+                        || ctx.subject_type != "agent"
+                        || ctx.subject_id != ctx.agent_id
+                        || ctx
+                            .agent_id
+                            .as_deref()
+                            .is_none_or(|actor| actor == ctx.user_id || actor == req.agent_id))
+                {
+                    return Err(RustCallError::PermissionDenied(
+                        "managed children require a separate authenticated local controller delegated by the owner".into(),
+                    ));
+                }
                 let resp = self.start_session_for(
                     req,
                     Some(ctx.agent_id.as_deref().unwrap_or(&ctx.user_id)),
@@ -1802,6 +1892,7 @@ mod tests {
             owner_id: "ethan".to_string(),
             zone_id: "root".to_string(),
             spawn_spec: None,
+            managed_child: false,
             local_host: None,
             resume_session_id: None,
             session_protocol: None,
