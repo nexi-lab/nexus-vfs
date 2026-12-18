@@ -451,15 +451,16 @@ impl Daemon {
     /// Ask a ready daemon to stop the way its operator does and wait for it
     /// to exit. It has then drained and released its data directory, and its
     /// replicas have applied what they committed: what a test needs before it
-    /// reads that directory itself.
+    /// reads that directory itself. Returns everything it logged.
     ///
     /// A daemon of this build must end the stop cleanly. A released daemon is
     /// asked the same way on Unix and its exit is its own; on Windows it hears
     /// Ctrl+C alone, which reaches a console and not a process, so there it
     /// is ended as a drop ends it.
-    pub async fn stop(mut self) {
+    pub async fn stop(mut self) -> String {
         if cfg!(windows) && !self.this_build {
-            return;
+            self.end();
+            return self.drain_settled();
         }
         let Some(status) = stop_request::stop(&mut self.child, STOP_BUDGET).await else {
             panic!(
@@ -468,12 +469,19 @@ impl Daemon {
                 self.drain()
             )
         };
+        let log = self.drain_settled();
         assert!(
             status.success() || !self.this_build,
-            "daemon {} ended its stop with {status}:\n{}",
-            self.pid(),
-            self.drain_settled()
+            "daemon {} ended its stop with {status}:\n{log}",
+            self.pid()
         );
+        log
+    }
+
+    /// End the process wherever it is and wait until it is gone.
+    fn end(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     /// The daemon's OS process id — for tests that measure the process itself
@@ -505,8 +513,7 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.end();
         if std::thread::panicking() {
             let logs = self.drain_settled();
             eprintln!("daemon {} logs at test failure:\n{logs}", self.pid());

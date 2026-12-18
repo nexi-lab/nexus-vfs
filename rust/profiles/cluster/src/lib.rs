@@ -85,6 +85,8 @@ use nexus_raft::{TlsFiles, ZoneLoadPolicy, ZoneManager};
 
 const DEFAULT_BIND: &str = "0.0.0.0:2126";
 const TOPOLOGY_TICK: Duration = Duration::from_secs(10);
+/// The time a node process gives its shutdown once it is asked to stop.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -4009,7 +4011,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
 
     // The whole daemon has one grace period. Keep Raft available to admitted
     // renames, then join its original tasks within the remaining time.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
     let origin = Arc::clone(&kernel);
     let rename_drain = tokio::task::spawn_blocking(move || {
         origin.drain_renames(deadline.saturating_duration_since(tokio::time::Instant::now()))
