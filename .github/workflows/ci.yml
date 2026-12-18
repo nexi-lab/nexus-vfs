@@ -199,11 +199,11 @@ jobs:
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin first_mount::old_daemon_cannot_downgrade_a_qualified_mount_to_a_name -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin first_mount::first_grant_waits_for_the_released_target_learner_before_publication -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin first_mount::a_member_in_the_released_format_cannot_delete_a_zone_another_member_took_out_of_it -- --ignored --exact
-      - name: Peer-shared native directories expose both exporters
+      - name: Exporters without a registered disk share authored files and serve only their own
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         env:
           NEXUS_TEST_NEXUS_SOURCE: ${{ runner.temp }}/nexus-local-connector
-        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::both_exporters_can_list_and_read_distinct_files_at_the_same_mount -- --ignored --exact
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --features driver-cas-local --test native_reference_metadata remote_directory::exporters_without_a_registered_disk_share_authored_files_and_serve_only_their_own -- --ignored --exact
       - name: Enrolled exporters serve both disks through either ordinary agent endpoint
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         env:
