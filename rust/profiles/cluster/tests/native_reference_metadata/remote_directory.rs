@@ -197,6 +197,7 @@ async fn exporters_without_a_registered_disk_share_authored_files_and_serve_only
     assert!(!second.disk.join("left").exists());
 }
 
+#[cfg(feature = "http-api")]
 pub(super) async fn read_both_disks(
     left: &mut Vfs,
     right: &mut Vfs,
