@@ -194,7 +194,9 @@ pub struct RaftConfig {
     /// Whether this node is a witness (vote-only, no state machine).
     pub is_witness: bool,
 
-    /// Tick interval (how often to call tick()).
+    /// The least time between two ticks. A round ticks once however late it
+    /// runs, so a wait of n ticks lasts n intervals or longer: longer by what
+    /// the rounds take, and by how late the host's timer wakes the driver.
     pub tick_interval: Duration,
 
     /// Skip ConfState bootstrap for joining nodes.
@@ -212,9 +214,9 @@ impl Default for RaftConfig {
     fn default() -> Self {
         Self {
             id: 1,
-            // A member hears from its leader every 30 ms and waits 1 to 2 s
-            // for it, so a round that a slow disk stretches to hundreds of
-            // milliseconds costs the zone no election.
+            // At the 10 ms tick a member hears from its leader every 30 ms
+            // and waits 1 to 2 s for it, so a round that a slow disk stretches
+            // to hundreds of milliseconds costs the zone no election.
             election_tick: 100,
             heartbeat_tick: 3,
             max_size_per_msg: super::message_bound::CALL_PAYLOAD_BYTES as u64,
