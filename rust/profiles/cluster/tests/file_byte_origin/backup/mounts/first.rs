@@ -29,10 +29,14 @@ async fn exercise_original_enrollment(identified: bool) {
     let prior = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
     let home = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
-    let founder = Member::new(home.path(), 41, &ca, &key);
+    let mut founder = Member::new(home.path(), 41, &ca, &key);
     let peer = Member::new(home.path(), 42, &ca, &key);
 
     let first = if identified {
+        // The released daemon opens this home after each of these starts. A
+        // founder that may upgrade owns its startup mounts, which takes `root`
+        // out of the released format. The zones get their volume IDs either way.
+        founder.env.push((common::STORAGE_UPGRADE, "false".into()));
         common::bin()
     } else {
         prior.as_str()
@@ -140,6 +144,11 @@ async fn exercise_original_enrollment(identified: bool) {
             assert_eq!(image(&founder.data, "library"), working);
             assert_eq!(image(&archive, "library"), working);
         }
+    }
+    if identified {
+        // The released daemon does not open this home again, and the grants
+        // below are owned mounts.
+        founder.env.pop();
     }
 
     let daemon = founder.start(common::bin(), "discovery", BUDGET).await;
