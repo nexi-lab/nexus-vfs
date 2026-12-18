@@ -1,7 +1,7 @@
 //! Resolve registered file sources within the authorized point or batch read.
 use super::*;
 use crate::abc::meta_store::{NativeReadSources, SharedStatLookup, StatLookup};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU64};
 
 /// A file read can finish on the authorized mount or require a live registered disk.
 pub enum PreparedRead {
@@ -73,7 +73,11 @@ impl MountedReadOrigin {
             path,
             &origin.caller,
             cursor,
-            Some(&origin.kernel.registered_read_selector(&origin.caller)),
+            Some(
+                &origin
+                    .kernel
+                    .registered_read_selector(&origin.caller, cursor.mode),
+            ),
         )
     }
 }
@@ -144,10 +148,9 @@ impl Kernel {
                     .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?,
             )? {
                 SharedStatLookup::Native(sources) => {
-                    return Ok(MountedFileRead::Native(self.registered_read_selector(ctx)(
-                        &path,
-                        ReadSource::Native(mount.route.zone_id, sources),
-                    )))
+                    let select = self.registered_read_selector(ctx, ReadMode::Single);
+                    let source = ReadSource::Native(mount.route.zone_id, sources);
+                    return Ok(MountedFileRead::Native(select(&path, source)?));
                 }
                 SharedStatLookup::Namespace(StatLookup::Entry(row)) => entry = Some(*row),
                 SharedStatLookup::Namespace(StatLookup::Directory) => {
@@ -181,7 +184,7 @@ impl Kernel {
                 hops: 0,
                 timeout_ms: 0,
                 range,
-                batch: false,
+                mode: ReadMode::Single,
             },
             &mount,
             entry,
@@ -202,15 +205,38 @@ impl Kernel {
     fn registered_read_selector<'a>(
         self: &'a Arc<Self>,
         ctx: &'a OperationContext,
-    ) -> impl Fn(&str, ReadSource) -> PreparedRead + 'a {
+        mode: ReadMode,
+    ) -> impl Fn(&str, ReadSource) -> Result<PreparedRead, KernelError> + 'a {
         let caller = std::sync::OnceLock::new();
-        move |path, selection| {
+        move |path, mut selection| {
+            if let ReadMode::Device(id) = mode {
+                match &mut selection {
+                    ReadSource::Native(_, sources) => {
+                        sources
+                            .selected
+                            .members
+                            .retain(|member, _| *member == id.get());
+                        if sources.selected.members.is_empty() {
+                            return Err(KernelError::InvalidPath(format!(
+                                "device {id} has no registered source for {path}"
+                            )));
+                        }
+                    }
+                    // The members of the mounted zone hold its registrations.
+                    ReadSource::Mounted(mount, _) => {
+                        self.check_published_read(path, &mount.target_zone, ctx)?;
+                        return Err(KernelError::InvalidPath(format!(
+                            "{path} is behind a published mount; a device read needs an endpoint that holds the mounted zone"
+                        )));
+                    }
+                }
+            }
             let origin = NativeReadOrigin {
                 kernel: self.clone(),
                 path: path.into(),
                 caller: Arc::clone(caller.get_or_init(|| Arc::new(ctx.clone()))),
             };
-            match selection {
+            Ok(match selection {
                 ReadSource::Native(zone, sources) => PreparedRead::Native {
                     zone,
                     sources,
@@ -220,7 +246,7 @@ impl Kernel {
                     selected,
                     origin: MountedReadOrigin { origin, cursor },
                 },
-            }
+            })
         }
     }
 
@@ -232,6 +258,17 @@ impl Kernel {
         timeout_ms: u64,
         range: contracts::FileRange,
     ) -> Result<PreparedRead, KernelError> {
+        self.prepare_registered_read(path, ctx, timeout_ms, range, ReadMode::Single)
+    }
+
+    fn prepare_registered_read(
+        self: &Arc<Self>,
+        path: &str,
+        ctx: &OperationContext,
+        timeout_ms: u64,
+        range: contracts::FileRange,
+        mode: ReadMode,
+    ) -> Result<PreparedRead, KernelError> {
         self.read_path(
             path,
             ctx,
@@ -239,9 +276,9 @@ impl Kernel {
                 hops: 1,
                 timeout_ms,
                 range,
-                batch: false,
+                mode,
             },
-            Some(&self.registered_read_selector(ctx)),
+            Some(&self.registered_read_selector(ctx, mode)),
         )
     }
 
@@ -250,10 +287,45 @@ impl Kernel {
         requests: &[super::super::ReadRequest],
         ctx: &OperationContext,
     ) -> Vec<Result<PreparedRead, KernelError>> {
+        self.prepare_registered_reads(requests, ctx, ReadMode::Batch)
+    }
+
+    /// Admit the caller's paths and retain only the installations registered by this device.
+    pub fn prepare_device_reads(
+        self: &Arc<Self>,
+        requests: &[super::super::ReadRequest],
+        ctx: &OperationContext,
+        device: NonZeroU64,
+    ) -> Vec<Result<PreparedRead, KernelError>> {
+        self.prepare_registered_reads(requests, ctx, ReadMode::Device(device))
+    }
+
+    fn prepare_registered_reads(
+        self: &Arc<Self>,
+        requests: &[super::super::ReadRequest],
+        ctx: &OperationContext,
+        mode: ReadMode,
+    ) -> Vec<Result<PreparedRead, KernelError>> {
         if let [req] = requests {
-            return vec![self.prepare_shared_read(&req.path, ctx, req.timeout_ms, req.range())];
+            let single = if mode == ReadMode::Batch {
+                ReadMode::Single
+            } else {
+                mode
+            };
+            return vec![self.prepare_registered_read(
+                &req.path,
+                ctx,
+                req.timeout_ms,
+                req.range(),
+                single,
+            )];
         }
-        self.sys_read_batch_impl(requests, ctx, Some(&self.registered_read_selector(ctx)))
+        self.sys_read_batch_impl(
+            requests,
+            ctx,
+            Some(&self.registered_read_selector(ctx, mode)),
+            mode,
+        )
     }
 
     pub(super) fn prepare_registered_batch_misses<T: From<SysReadResult>>(
@@ -263,6 +335,7 @@ impl Kernel {
         resolved: &mut [Option<ResolvedRead>],
         results: &mut [Option<Result<T, KernelError>>],
         select: SelectSource<'_, T>,
+        mode: ReadMode,
     ) {
         let mut groups = BTreeMap::<usize, Vec<usize>>::new();
         for i in 0..requests.len() {
@@ -290,7 +363,7 @@ impl Kernel {
             match link {
                 Ok(None) => {}
                 Ok(Some(target)) => {
-                    results[i] = Some(self.read_shared_batch_link(req, ctx, &target, select));
+                    results[i] = Some(self.read_shared_batch_link(req, ctx, &target, select, mode));
                     resolved[i] = None;
                     continue;
                 }
@@ -339,7 +412,7 @@ impl Kernel {
                 let result = match observation {
                     SharedStatLookup::Native(sources) => self
                         .check_metadata_permission_at(&req.path, Some(route), Permission::Read, ctx)
-                        .map(|()| {
+                        .and_then(|()| {
                             select(
                                 &req.path,
                                 ReadSource::Native(route.zone_id.clone(), sources),
@@ -351,7 +424,7 @@ impl Kernel {
                     SharedStatLookup::Namespace(StatLookup::Entry(entry)) => {
                         match Self::dt_link_target(&req.path, &entry) {
                             Ok(Some(target)) => {
-                                self.read_shared_batch_link(req, ctx, target, select)
+                                self.read_shared_batch_link(req, ctx, target, select, mode)
                             }
                             Ok(None) => {
                                 r.entry = Some(*entry);
@@ -374,12 +447,13 @@ impl Kernel {
         ctx: &OperationContext,
         target: &str,
         select: SelectSource<'_, T>,
+        mode: ReadMode,
     ) -> Result<T, KernelError> {
         let cursor = ReadCursor {
             hops: 1,
             timeout_ms: req.timeout_ms,
             range: req.range(),
-            batch: true,
+            mode,
         };
         self.read_path(target, ctx, cursor.follow(&req.path, self)?, Some(select))
     }
