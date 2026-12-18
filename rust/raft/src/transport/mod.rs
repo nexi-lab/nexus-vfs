@@ -485,8 +485,12 @@ fn install_history(
         .and_then(|()| {
             #[cfg(unix)]
             lib::file_durability::sync_directory(&staging).map_err(staging_error)?;
-            lib::file_durability::install_new_directory(&staging, raft_dir)
-                .map_err(staging_error)?;
+            lib::file_durability::install_new_directory(&staging, raft_dir).map_err(|error| {
+                TransportError::Connection(format!(
+                    "cannot install {}: {error}",
+                    raft_dir.display()
+                ))
+            })?;
             #[cfg(unix)]
             lib::file_durability::sync_directory(zone_dir).map_err(staging_error)?;
             Ok(())
