@@ -2663,14 +2663,16 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         &common,
         node,
         Some(vfs_routes),
-        ZoneLoadPolicy::OnDemand,
+        ZoneLoadPolicy::OnDemandAfterDeletions,
         ListenerBind::Advertised,
     )?;
 
     // R12 anti-resurrection, wired AS EARLY as the epoch home is reachable:
     // the deletion registry must be consultable BEFORE the boot action
     // re-joins/resumes persisted zones, and the purge sweep must run BEFORE
-    // it too. On a restarted node the control zone's local replica is on
+    // it too. The Raft port already takes peers' messages, so until the
+    // sweep is done the registry opens the epoch home for them and no other
+    // zone. On a restarted node the control zone's local replica is on
     // disk and is brought up to date here; a FIRST-boot node has no control
     // zone yet (it is founded or joined later in boot) and the late wiring
     // at the ZoneRuntime backend re-runs this. Under `--no-tls` the
@@ -2688,6 +2690,8 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     }
     // Purge stale replicas NOW — before any boot action can rejoin them.
     zm.purge_deleted_zones();
+    // The replicas that are left open on first access from here on.
+    zm.registry().deletions_read();
 
     // Fill the VFS service's verifier slot now that the ZoneManager (and its
     // eagerly-built verifier) exists. Auth-on ⇒ the VFS request path classifies
@@ -4058,13 +4062,14 @@ async fn run_share(
         &common,
         open_local_node(&common)?,
         None,
-        ZoneLoadPolicy::OnDemand,
+        ZoneLoadPolicy::OnDemandAfterDeletions,
         ListenerBind::Advertised,
     )?;
     // R12 on the CLI path too: wire the deletion registry so the guard
     // below actually consults replicated state (without this the CLI-side
     // guards would silently see "no record" forever).
     wire_deletion_registry(&zm, common.no_tls, node_id).await;
+    zm.registry().deletions_read();
     // R12: never create over a deprovisioned zone id (same epoch judgment
     // as the boot guards — an id re-founded via --force carries a fresh
     // creation epoch and is NOT refused here).
@@ -4489,13 +4494,14 @@ async fn run_join(
         &common,
         open_local_node(&common)?,
         None,
-        ZoneLoadPolicy::OnDemand,
+        ZoneLoadPolicy::OnDemandAfterDeletions,
         ListenerBind::Advertised,
     )?;
     // R12 on the CLI path too: wire the deletion registry so the D9 guard
     // inside `bootstrap_or_join_zone` actually consults replicated state
     // (without this the guard would silently see "no record" forever).
     wire_deletion_registry(&zm, common.no_tls, node_id).await;
+    zm.registry().deletions_read();
 
     // Pre-#3996 (and pre-this commit) ``run_join`` only invoked
     // ``zm.join_zone(remote_zone_id, false)`` — that registers
