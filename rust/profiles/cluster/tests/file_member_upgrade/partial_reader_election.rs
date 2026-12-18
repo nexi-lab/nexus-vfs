@@ -247,7 +247,7 @@ fn repeat_admission_after_election(history: Qualification) {
                 previous_member.id,
             );
         }
-        drop(old);
+        old.stop().await;
         if let Some(selected) = selection_index {
             let store =
                 nexus_raft::storage::RedbStore::open(previous_member.data.join(ZONE).join("sm"))
