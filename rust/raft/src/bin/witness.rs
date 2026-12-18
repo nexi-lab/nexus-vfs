@@ -194,6 +194,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        // Listening before the server accepts: a request to stop that arrives
+        // once the witness is reachable is one it hears.
+        let stop_request = nexus_raft::stop_request::listen()?;
         tracing::info!("Witness server starting on {}", bind_addr);
 
         // Named federation zones join independently. A previously held root
@@ -202,10 +205,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let shutdown_registry = registry.clone();
         let shutdown = async move {
-            tokio::signal::ctrl_c()
-                .await
-                .expect("Failed to install Ctrl+C handler");
-            tracing::info!("Shutdown signal received");
+            let received = stop_request.received().await;
+            tracing::info!("Received {received}");
             shutdown_registry.shutdown().released().await;
         };
 

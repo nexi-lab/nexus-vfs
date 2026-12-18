@@ -281,7 +281,8 @@ async fn trusted_backup_selects_only_the_original_file_versions() {
         .await
         .unwrap();
     agent.write_file("/shared/empty", &[], "").await.unwrap();
-    drop((agent, daemon));
+    drop(agent);
+    daemon.stop().await;
     let first = json_output(inspect(&data, "library", &["--file-records"]));
     let backup = root.join("backup");
     fs::create_dir_all(backup.join("older")).unwrap();
@@ -313,7 +314,8 @@ async fn trusted_backup_selects_only_the_original_file_versions() {
         agent.read_file("/shared/files/ledger", "").await.unwrap(),
         body
     );
-    drop((agent, daemon));
+    drop(agent);
+    daemon.stop().await;
     let current = json_output(inspect(&data, "library", &["--file-records"]));
     fs::write(backup.join("ledger"), &body).unwrap();
     let evidence = backup_evidence(&current, "ledger", &body);
@@ -382,7 +384,7 @@ async fn trusted_backup_selects_only_the_original_file_versions() {
         .wait_for_log("VFS data plane ready", BUDGET)
         .await
         .unwrap();
-    drop(overlapping);
+    overlapping.stop().await;
     let previous_mounts = json_output(inspect(&data, "library", &["--mounts"]));
     let mount = previous_mounts["published_mounts"]
         .as_array()

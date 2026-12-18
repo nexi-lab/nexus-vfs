@@ -40,6 +40,8 @@ async fn stopped_backup_identifies_its_own_version_after_a_same_size_overwrite()
         assert_eq!(client.read_file("/shared/report", "").await.unwrap(), body);
         let head = client.stat("/shared/report", "").await.unwrap();
         assert!(head.found && !head.is_error);
+        drop(client);
+        founder.stop().await;
         head
     };
     let first = publish(b"first draft").await;

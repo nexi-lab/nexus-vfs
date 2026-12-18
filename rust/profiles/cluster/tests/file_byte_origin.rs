@@ -179,7 +179,8 @@ async fn a_zone_backed_by_each_nodes_root_reads_from_the_last_writer() {
         .await
         .unwrap()
         .expect("the newly founded volume has a physical identity");
-    drop((writer, reader, rpc, group, peer, founder));
+    drop((writer, reader, rpc, group, peer));
+    founder.stop().await;
     assert_flat_inventory(&state.path().join("founder/data"), &row, Some(physical));
 }
 
@@ -253,7 +254,8 @@ async fn a_stopped_flat_zone_from_the_previous_release_reports_its_original_file
     let head = client.stat("/shared/ledger", "").await.unwrap();
     assert!(head.found && !head.is_error);
     assert_eq!(head.zone_id, "library");
-    drop((client, daemon));
+    drop(client);
+    daemon.stop().await;
     assert_flat_inventory(&data, &head, None);
 }
 

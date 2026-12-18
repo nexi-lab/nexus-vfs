@@ -76,6 +76,8 @@ async fn recovered_namespace_detaches_one_disk_alias_and_acquires_one_new_volume
             content
         );
         assert_eq!(std::fs::read(disk.join("ledger")).unwrap(), content);
+        drop((fs, operator));
+        daemon.stop().await;
     }
 
     let inventoried = json_output(super::inspect(&member.data, "root", &["--mounts"]));
@@ -150,6 +152,8 @@ async fn recovered_namespace_detaches_one_disk_alias_and_acquires_one_new_volume
             .zone_create("archive", "create-archive", "")
             .await
             .unwrap();
+        drop(files);
+        daemon.stop().await;
     }
     assert_eq!(
         target_inventory(&member.data, "library")["reference_count"],
@@ -201,7 +205,8 @@ async fn recovered_namespace_detaches_one_disk_alias_and_acquires_one_new_volume
             files.read_file("/archive/marker", "").await.unwrap(),
             b"new volume"
         );
-        drop((files, daemon));
+        drop(files);
+        daemon.stop().await;
         assert_eq!(
             target_inventory(&member.data, "library")["reference_count"],
             before - 1
