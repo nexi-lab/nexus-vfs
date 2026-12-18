@@ -69,21 +69,16 @@ fn mint_reader(root: &Path, data: &Path) -> lib::transport_primitives::LoadedCre
 }
 
 fn serve_mount(root: &Path, data: &Path, zone: &str, address: &str) -> common::Daemon {
-    let child = operator(root, data)
-        .env("RUST_LOG", "info")
-        .args([
-            "--bind-addr",
-            address,
-            "--advertise-addr",
-            address,
-            "--cluster-init",
-            zone,
-            "--cluster-init-mount",
-            &format!("/shared={zone}"),
-        ])
-        .spawn()
-        .unwrap();
-    common::Daemon::from_child(child)
+    common::Daemon::start(operator(root, data).env("RUST_LOG", "info").args([
+        "--bind-addr",
+        address,
+        "--advertise-addr",
+        address,
+        "--cluster-init",
+        zone,
+        "--cluster-init-mount",
+        &format!("/shared={zone}"),
+    ]))
 }
 
 fn file_records(root: &Path, data: &Path, zone: &str) -> serde_json::Value {
@@ -141,7 +136,8 @@ async fn serve_fresh_zone(zone: &str) {
     assert_eq!(after.zone_id, before.zone_id);
     assert_eq!(after.content_id, before.content_id);
     assert_eq!(after.gen, before.gen);
-    drop((client, founder));
+    drop(client);
+    founder.stop().await;
     let doctor = operator(root.path(), &data).arg("doctor").output().unwrap();
     assert!(
         doctor.status.success(),
@@ -432,7 +428,7 @@ async fn fresh_members_read_and_update_the_file_after_the_founder_stops() {
     let fa = format!("127.0.0.1:{fp}");
     let budget = std::time::Duration::from_secs(75);
     let start = || {
-        common::Daemon::from_child(
+        common::Daemon::start(
             operator(founder.path(), &f)
                 .env("RUST_LOG", common::LOG_FILTER)
                 .args([
@@ -445,9 +441,7 @@ async fn fresh_members_read_and_update_the_file_after_the_founder_stops() {
                     "rootfs",
                     "--cluster-init-mount",
                     "/shared=rootfs",
-                ])
-                .spawn()
-                .unwrap(),
+                ]),
         )
     };
     let mut serving = start();
@@ -463,7 +457,7 @@ async fn fresh_members_read_and_update_the_file_after_the_founder_stops() {
         .unwrap();
     let start_member = |root: &Path, port| {
         let address = format!("127.0.0.1:{port}");
-        common::Daemon::from_child(
+        common::Daemon::start(
             operator(root, &root.join("node"))
                 .env("RUST_LOG", common::LOG_FILTER)
                 .args([
@@ -475,9 +469,7 @@ async fn fresh_members_read_and_update_the_file_after_the_founder_stops() {
                     &fa,
                     "--token",
                     &token,
-                ])
-                .spawn()
-                .unwrap(),
+                ]),
         )
     };
     let mut member = start_member(joiner.path(), jp);
@@ -606,12 +598,12 @@ async fn a_released_daemon_refuses_a_managed_launch_before_touching_disk() {
         String::from_utf8_lossy(&installed.stderr)
     );
     let before = contents(root.path());
-    let mut old = common::Daemon::from_child(
-        managed_command(&previous, root.path(), &data)
-            .args(["--bind-addr", "127.0.0.1:0", "--cluster-init", "library"])
-            .spawn()
-            .unwrap(),
-    );
+    let mut old = common::Daemon::start(managed_command(&previous, root.path(), &data).args([
+        "--bind-addr",
+        "127.0.0.1:0",
+        "--cluster-init",
+        "library",
+    ]));
     let logs = old
         .wait_exit(std::time::Duration::from_secs(10))
         .await

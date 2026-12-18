@@ -100,7 +100,7 @@ async fn two_enrolled_members_register_their_disks_and_preserve_the_agent_grants
     for disk in &mut disks {
         assert_eq!(disk.client.read_file(REPORT, "").await.unwrap(), b"blue");
     }
-    verify_registrations(disks);
+    verify_registrations(disks).await;
 }
 
 pub(super) struct EnrolledDisk {
@@ -357,12 +357,14 @@ pub(super) async fn wait_for_reader_grants(client: &mut Vfs, paths: &[&str]) {
     }
 }
 
-pub(super) fn verify_registrations(
+pub(super) async fn verify_registrations(
     disks: [EnrolledDisk; 2],
 ) -> std::collections::BTreeMap<u64, kernel::abc::meta_store::NativeMountReceipt> {
     let members = disks.each_ref().map(|disk| disk.member.get());
-    let [left, right] = disks.map(|disk| {
-        drop(disk.daemon);
+    let mut applied = Vec::new();
+    for disk in disks {
+        drop(disk.client);
+        disk.daemon.stop().await;
         let db =
             nexus_raft::prelude::RedbStore::open(disk.host.root.path().join("data/library/sm"))
                 .unwrap();
@@ -380,8 +382,9 @@ pub(super) fn verify_registrations(
             assert_eq!(covering.root, DIRECTORY);
             assert_eq!(covering.members, exact);
         }
-        exact
-    });
+        applied.push(exact);
+    }
+    let [left, right] = <[_; 2]>::try_from(applied).unwrap();
     assert_eq!(left, right);
     assert_eq!(left.len(), members.len());
     for member in members {
@@ -602,7 +605,7 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
             "resolved conflict: {restored:?}"
         );
     }
-    let committed = verify_registrations(disks);
+    let committed = verify_registrations(disks).await;
     for (member, source) in &committed {
         let obs = &observed[member];
         assert_eq!(obs.installation.as_slice(), source.installation);
