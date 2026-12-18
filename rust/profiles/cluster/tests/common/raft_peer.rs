@@ -6,12 +6,14 @@ use nexus_raft::transport::proto::{
     zone_transport_service_client::ZoneTransportServiceClient, GetClusterInfoRequest,
     StepMessageRequest,
 };
-use tonic::transport::Channel;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tonic::transport::{Channel, Endpoint};
 
-/// A member's connection to the node at `port`, under the member's own
+/// Where a member reaches the node at `port`, under the member's own
 /// certificate.
-pub async fn member_channel(port: u16, ca: &[u8], cert: &[u8], key: &[u8]) -> Channel {
-    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+pub fn member_endpoint(port: u16, ca: &[u8], cert: &[u8], key: &[u8]) -> Endpoint {
+    use tonic::transport::{Certificate, ClientTlsConfig, Identity};
     let tls = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(ca))
         .identity(Identity::from_pem(cert, key))
@@ -20,6 +22,12 @@ pub async fn member_channel(port: u16, ca: &[u8], cert: &[u8], key: &[u8]) -> Ch
         .expect("valid uri")
         .tls_config(tls)
         .expect("tls config")
+}
+
+/// A member's connection to the node at `port`, under the member's own
+/// certificate.
+pub async fn member_channel(port: u16, ca: &[u8], cert: &[u8], key: &[u8]) -> Channel {
+    member_endpoint(port, ca, cert, key)
         .connect()
         .await
         .expect("the node accepts its peer")
@@ -61,6 +69,37 @@ pub async fn deliver_heartbeat(
         })
         .await
         .map(drop)
+}
+
+/// A leader keeps sending to a member it cannot reach. Deliver the heartbeat
+/// `from` sends `to` for `zone` again and again while `during` runs, the
+/// first of them before the node at `member` listens, and return how many
+/// the node accepted, beside what `during` returned.
+pub async fn heartbeats_accepted_during<T>(
+    during: impl std::future::Future<Output = T>,
+    member: Endpoint,
+    zone: &str,
+    from: u64,
+    to: u64,
+) -> (usize, T) {
+    // A dial that began before the node listened is given up for a new one.
+    let member = member.connect_timeout(Duration::from_millis(50));
+    let accepted = AtomicUsize::new(0);
+    let sending = async {
+        loop {
+            if let Ok(channel) = member.connect().await {
+                if deliver_heartbeat(&channel, zone, from, to).await.is_ok() {
+                    accepted.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    let returned = tokio::select! {
+        returned = during => returned,
+        () = sending => unreachable!("the sender runs until it is dropped"),
+    };
+    (accepted.load(Ordering::Relaxed), returned)
 }
 
 /// The refusal a node gives a heartbeat for a zone whose deletion it has
