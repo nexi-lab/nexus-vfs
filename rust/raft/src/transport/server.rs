@@ -3454,10 +3454,12 @@ impl WitnessZoneRegistry {
         runtime_handle: &tokio::runtime::Handle,
     ) -> Result<ZoneConsensus<WitnessStateMachine>> {
         let zone_path = self.base_path.join(zone_id);
+        // A witness is admitted by the zone's leader and founds nothing itself.
         let (raft_storage, store) = super::open_zone_stores(
             &zone_path,
             super::ReplicaOpen::CreateIfVacant,
             self.storage_upgrade.clone(),
+            |_| Ok(()),
         )?;
         let state_machine = WitnessStateMachine::new(&store).map_err(|e| {
             TransportError::Connection(format!("Failed to create witness state machine: {}", e))

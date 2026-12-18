@@ -417,8 +417,14 @@ pub(crate) enum ReplicaOpen {
     CreateIfVacant,
 }
 
+/// Where a new consensus history is completed before it takes the name `raft`.
+#[cfg(all(feature = "grpc", has_protos))]
+const HISTORY_STAGING: &str = ".raft-staged";
+
 /// Open the consensus history before the state machine on both full replicas and
 /// witnesses. An allocated replica must resume its original consensus history.
+/// A vacant directory receives a new one, which `found` completes before it is
+/// installed, so the name `raft` always holds a founded history.
 /// `upgrade` says whether the history may leave the format the previous
 /// release reads.
 #[cfg(all(feature = "grpc", has_protos))]
@@ -426,16 +432,11 @@ pub(crate) fn open_zone_stores(
     zone_dir: &std::path::Path,
     mode: ReplicaOpen,
     upgrade: crate::raft::StorageUpgrade,
+    found: impl FnOnce(&crate::raft::RaftStorage) -> Result<()>,
 ) -> Result<(crate::raft::RaftStorage, crate::storage::RedbStore)> {
     use crate::{raft::RaftStorage, storage::RedbStore};
-    let open_error = |path: &std::path::Path, error: crate::storage::StorageError| {
-        if error.is_data_dir_locked() {
-            TransportError::DataDirLocked(path.display().to_string())
-        } else {
-            TransportError::Connection(format!("cannot open {}: {error}", path.display()))
-        }
-    };
-    let history = RaftStorage::database_path(&zone_dir.join("raft"));
+    let raft_dir = zone_dir.join("raft");
+    let history = RaftStorage::database_path(&raft_dir);
     let sm_path = zone_dir.join("sm");
     let inspect_error = |error| {
         TransportError::Connection(format!(
@@ -446,17 +447,72 @@ pub(crate) fn open_zone_stores(
     let existing = mode == ReplicaOpen::Existing
         || crate::raft::ZonePersistence::has_replica_record(zone_dir).map_err(inspect_error)?
         || sm_path.try_exists().map_err(inspect_error)?;
-    let db = if existing {
-        RedbStore::open_existing(&history)
-    } else {
-        RedbStore::open(&history)
+    if !existing {
+        install_history(zone_dir, &raft_dir, &upgrade, found)?;
     }
-    .map_err(|error| open_error(&history, error))?;
-    let raft = RaftStorage::new(db).map_err(|error| {
-        TransportError::Connection(format!("cannot open Raft history: {error}"))
-    })?;
+    let raft = open_history(&history, RedbStore::open_existing(&history))?;
     let machine = RedbStore::open(&sm_path).map_err(|error| open_error(&sm_path, error))?;
     Ok((raft.governed_by(upgrade), machine))
+}
+
+/// Complete a new history in a private directory of the zone and install that
+/// directory as `raft_dir`. A creation stopped at any point leaves no `raft_dir`.
+#[cfg(all(feature = "grpc", has_protos))]
+fn install_history(
+    zone_dir: &std::path::Path,
+    raft_dir: &std::path::Path,
+    upgrade: &crate::raft::StorageUpgrade,
+    found: impl FnOnce(&crate::raft::RaftStorage) -> Result<()>,
+) -> Result<()> {
+    use crate::{raft::RaftStorage, storage::RedbStore};
+    let staging = zone_dir.join(HISTORY_STAGING);
+    let staging_error = |error: std::io::Error| {
+        TransportError::Connection(format!("cannot stage {}: {error}", raft_dir.display()))
+    };
+    // Only a creation that stopped before its installation leaves this directory.
+    match std::fs::remove_dir_all(&staging) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(staging_error(error))
+        }
+        _ => {}
+    }
+    std::fs::create_dir_all(zone_dir).map_err(staging_error)?;
+    std::fs::create_dir(&staging).map_err(staging_error)?;
+    let staged = RaftStorage::database_path(&staging);
+    let installed = open_history(&staged, RedbStore::open(&staged))
+        // The history is closed when `found` returns, ahead of the rename.
+        .and_then(|history| found(&history.governed_by(upgrade.clone())))
+        .and_then(|()| {
+            #[cfg(unix)]
+            lib::file_durability::sync_directory(&staging).map_err(staging_error)?;
+            lib::file_durability::install_new_directory(&staging, raft_dir)
+                .map_err(staging_error)?;
+            #[cfg(unix)]
+            lib::file_durability::sync_directory(zone_dir).map_err(staging_error)?;
+            Ok(())
+        });
+    if installed.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    installed
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+fn open_history(
+    path: &std::path::Path,
+    database: std::result::Result<crate::storage::RedbStore, crate::storage::StorageError>,
+) -> Result<crate::raft::RaftStorage> {
+    crate::raft::RaftStorage::new(database.map_err(|error| open_error(path, error))?)
+        .map_err(|error| TransportError::Connection(format!("cannot open Raft history: {error}")))
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+fn open_error(path: &std::path::Path, error: crate::storage::StorageError) -> TransportError {
+    if error.is_data_dir_locked() {
+        TransportError::DataDirLocked(path.display().to_string())
+    } else {
+        TransportError::Connection(format!("cannot open {}: {error}", path.display()))
+    }
 }
 
 /// A started zone: its route book and the tasks that run it.
