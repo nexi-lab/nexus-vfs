@@ -14,10 +14,11 @@
 //!      joiner's control-zone learner replica too — via the control plane,
 //!      not the missed data-plane fan-out), local teardown succeeds, the
 //!      missed fan-out only warns.
-//!   4. Joiner restarts: the boot resurrection check (deletion epoch >
-//!      the local dir's creation epoch) destroys the stale replica before
-//!      the node serves, and the join of the deleted zone is refused.
-//!      Status answers DELETED.
+//!   4. Joiner restarts, with a leader's heartbeats for the victim arriving
+//!      from the moment it listens: none is accepted, the replica never
+//!      comes up, the boot resurrection check (deletion epoch > the local
+//!      dir's creation epoch) destroys it before the node serves, and the
+//!      join of the deleted zone is refused. Status answers DELETED.
 //!   5. A Raft message that still names the zone reaches each node, the
 //!      founder after a restart of its own. Neither brings up a replica.
 
@@ -25,7 +26,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::raft_peer::{assert_deleted_zone_refuses, member_channel, node_id};
+use common::raft_peer::{
+    assert_deleted_zone_refuses, heartbeats_accepted_during, member_channel, member_endpoint,
+    node_id,
+};
 use common::{free_port, free_port_pair, Daemon, ZoneRuntime, LOG_FILTER};
 use kernel::kernel::vfs_proto::zone_status_response::Presence;
 use tonic::Code;
@@ -128,6 +132,10 @@ async fn a_stale_replica_cannot_resurrect_a_deleted_zone() {
         std::fs::read(std::path::Path::new(&jdata).join("tls/node-key.pem")).expect("j node key"),
     );
 
+    // Each node's Raft id, as its peer addresses it.
+    let founder_id = node_id(&member_channel(fport, &ca, &jcert, &jkey).await).await;
+    let joiner_id = node_id(&member_channel(jport, &ca, &fcert, &fkey).await).await;
+
     // The joiner joins the victim explicitly (no mount involved): a live
     // replica exists on the joiner.
     let mut j_rt = ZoneRuntime::dial_tls(jport, &ca, &jcert, &jkey, BUDGET).await;
@@ -172,14 +180,31 @@ async fn a_stale_replica_cannot_resurrect_a_deleted_zone() {
     );
 
     // ── The joiner comes back ──
+    // A leader keeps sending to a member it could not reach, so the victim's
+    // heartbeats arrive from the moment the joiner listens, ahead of its
+    // read of what was deleted while it was down.
     let mut joiner2 = Daemon::spawn(&["--bind-addr", &jadv], &joiner_env);
-    joiner2
-        .wait_for_log("ZoneRuntimeService live", BUDGET)
-        .await
-        .expect("the restarted joiner serves again");
+    let (accepted, serving) = heartbeats_accepted_during(
+        joiner2.wait_for_log("ZoneRuntimeService live", BUDGET),
+        member_endpoint(jport, &ca, &fcert, &fkey),
+        ZONE,
+        founder_id,
+        joiner_id,
+    )
+    .await;
+    serving.expect("the restarted joiner serves again");
+    assert_eq!(
+        accepted, 0,
+        "a heartbeat for the deleted zone reached a replica the joiner had brought up"
+    );
     // The node learns what was deleted while it was down before it acts on
-    // its disk: the sweep ahead of every boot action finds the replica.
+    // its disk: the replica stays closed, and the sweep ahead of every boot
+    // action finds it.
     let log = joiner2.drain();
+    assert!(
+        !log.contains(&format!("Zone '{ZONE}' registered")),
+        "the restarted joiner brought the deleted zone's replica up:\n{log}"
+    );
     let found = log.find("predates a recorded deletion").expect(
         "the restarted joiner must DESTROY the stale replica (boot resurrection check), \
          not re-index it",
@@ -228,13 +253,11 @@ async fn a_stale_replica_cannot_resurrect_a_deleted_zone() {
     // outlive the zone. The joiner's boot sweep removed its replica a moment
     // ago; the refusal names the recorded deletion, not that removal.
     let to_joiner = member_channel(jport, &ca, &fcert, &fkey).await;
-    let to_founder = member_channel(fport, &ca, &jcert, &jkey).await;
-    let (founder_id, joiner_id) = (node_id(&to_founder).await, node_id(&to_joiner).await);
     assert_deleted_zone_refuses(&to_joiner, ZONE, founder_id, joiner_id, &jdata).await;
 
     // The founder removed a running replica and remembers that for a while.
     // A restart clears the memory, and the recorded deletion still refuses.
-    drop((f_rt, to_founder, founder));
+    drop((f_rt, founder));
     let mut founder = Daemon::spawn(&["--bind-addr", &fadv], &founder_env);
     founder
         .wait_for_log("ZoneRuntimeService live", BUDGET)

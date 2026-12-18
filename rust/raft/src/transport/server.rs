@@ -3423,6 +3423,51 @@ mod tests {
         registry.shutdown().released().await;
     }
 
+    #[tokio::test]
+    async fn a_peers_message_waits_for_the_recorded_deletions_before_it_opens_a_zone() {
+        use crate::raft::ZoneLoadPolicy;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let earlier = ZoneRaftRegistry::new(tmp.path().into(), 1);
+        for zone in ["root", "corp"] {
+            earlier.create_zone(zone, &runtime).unwrap();
+        }
+        earlier.shutdown().released().await;
+        drop(earlier);
+
+        let registry = Arc::new(ZoneRaftRegistry::new(tmp.path().into(), 1));
+        assert_eq!(registry.index_persisted_zones().unwrap(), 2);
+        registry.arm_materialization(runtime, ZoneLoadPolicy::OnDemandAfterDeletions);
+        let service = ZoneTransportServiceImpl {
+            registry: registry.clone(),
+            snapshots: Default::default(),
+        };
+
+        // The zone that holds the record takes its messages from the start.
+        assert!(service.step_zone("root").is_ok());
+        // A replica on disk, and a zone only the sender knows, both wait: the
+        // sender is told to come back, and neither comes up nor is joined.
+        for zone in ["corp", "named-by-a-peer"] {
+            assert_eq!(
+                service.step_zone(zone).err().unwrap().code(),
+                tonic::Code::Unavailable,
+                "{zone}"
+            );
+        }
+        assert_eq!(registry.resident_zones(), vec!["root".to_string()]);
+        assert!(!tmp.path().join("named-by-a-peer").exists());
+
+        registry.deletions_read();
+        assert!(service.step_zone("corp").is_ok());
+        assert!(
+            service.step_zone("named-by-a-peer").is_ok(),
+            "a zone a peer names is joined on first contact"
+        );
+        registry.shutdown().released().await;
+    }
+
     /// A witness opening a zone it does not hold — even with seeds known —
     /// never founds it: no bootstrap entry, no ConfState of its own.
     #[test]

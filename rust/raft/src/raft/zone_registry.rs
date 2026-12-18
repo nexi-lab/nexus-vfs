@@ -181,8 +181,11 @@ pub(crate) fn wait_until_caught_up(
 
 /// Which hosted zones this process is allowed to materialize.
 ///
-/// The daemon uses [`ZoneLoadPolicy::OnDemand`]: any zone on disk becomes
-/// resident the first time something asks for it. Offline tooling (e.g.
+/// The daemon uses [`ZoneLoadPolicy::OnDemandAfterDeletions`]: any zone on
+/// disk becomes resident the first time something asks for it, from the
+/// moment the daemon has read which zones were deleted while it was stopped.
+/// Its Raft port takes peers' messages before boot reads that record, and a
+/// replica opened in between would be judged without it. Offline tooling (e.g.
 /// `nexusd-cluster auth mint`, which only needs the SOLO `root` zone's
 /// credential store) uses [`ZoneLoadPolicy::Only`]: opening a FEDERATED zone
 /// offline would spin up its raft group as a lone node with no reachable
@@ -194,23 +197,36 @@ pub(crate) fn wait_until_caught_up(
 /// tool cannot reach a federated zone through some later call path either.
 #[derive(Debug, Clone)]
 pub enum ZoneLoadPolicy {
-    /// Materialize any hosted zone on first access (the daemon).
+    /// Materialize any hosted zone on first access.
     OnDemand,
+    /// [`Self::OnDemand`] from [`ZoneRaftRegistry::deletions_read`] on. Until
+    /// that call a lookup materializes the zones that can never be deleted
+    /// ([`contracts::RESERVED_ZONE_IDS`], which hold the record of the
+    /// others' deletions) and fails for every other zone that is not
+    /// resident: its caller retries, as it does with a node still starting.
+    OnDemandAfterDeletions,
     /// Materialize only these zone ids, ever; every other lookup reports the
     /// zone as absent.
     Only(Vec<String>),
 }
 
 impl ZoneLoadPolicy {
+    /// A zone that can be deleted stays closed until the deletions are read.
+    fn awaits_deletions(&self, zone_id: &str) -> bool {
+        matches!(self, ZoneLoadPolicy::OnDemandAfterDeletions)
+            && !contracts::RESERVED_ZONE_IDS.contains(&zone_id)
+    }
+
     fn may_materialize(&self, zone_id: &str) -> bool {
         match self {
             ZoneLoadPolicy::OnDemand => true,
+            ZoneLoadPolicy::OnDemandAfterDeletions => !self.awaits_deletions(zone_id),
             ZoneLoadPolicy::Only(ids) => ids.iter().any(|id| id == zone_id),
         }
     }
 }
 
-/// What a hosted zone needs to become resident, captured once at boot.
+/// What a hosted zone needs to become resident.
 struct Materialization {
     runtime: tokio::runtime::Handle,
     policy: ZoneLoadPolicy,
@@ -632,6 +648,17 @@ impl ZoneRaftRegistry {
     /// already-resident zone.
     pub fn arm_materialization(&self, runtime: tokio::runtime::Handle, policy: ZoneLoadPolicy) {
         *self.materialization.write().unwrap() = Some(Materialization { runtime, policy });
+    }
+
+    /// This process has read the recorded zone deletions: a registry armed
+    /// with [`ZoneLoadPolicy::OnDemandAfterDeletions`] materializes every
+    /// hosted zone on first access from here on.
+    pub fn deletions_read(&self) {
+        if let Some(m) = self.materialization.write().unwrap().as_mut() {
+            if matches!(m.policy, ZoneLoadPolicy::OnDemandAfterDeletions) {
+                m.policy = ZoneLoadPolicy::OnDemand;
+            }
+        }
     }
 
     /// Subscribe to per-zone materialization — see [`ZoneMaterializedCb`].
@@ -1354,14 +1381,21 @@ impl ZoneRaftRegistry {
         &self,
         zone_id: &str,
     ) -> Result<Option<ZoneConsensus<FullStateMachine>>, TransportError> {
-        if !self.hosted.contains(zone_id) {
-            return Ok(None);
-        }
         let runtime = {
             let guard = self.materialization.read().unwrap();
             let Some(m) = guard.as_ref() else {
                 return Ok(None);
             };
+            // Asked ahead of the catalogue: a zone this node does not hold
+            // waits too, so that its caller sets up no replica of it either.
+            if m.policy.awaits_deletions(zone_id) {
+                return Err(TransportError::Connection(format!(
+                    "zone '{zone_id}' opens once this node has read the recorded zone deletions"
+                )));
+            }
+            if !self.hosted.contains(zone_id) {
+                return Ok(None);
+            }
             if !m.policy.may_materialize(zone_id) {
                 tracing::debug!(
                     zone = %zone_id,
@@ -2014,6 +2048,61 @@ mod tests {
         assert!(reg2.resident_zones().is_empty(), "nothing became resident");
         // The dir itself stays for the sweep (documented split: the gate
         // stops resurrection, the sweep reclaims the dir).
+        reg2.shutdown().released().await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_opens_only_undeletable_zones_until_the_deletions_are_read() {
+        // A restarted daemon takes peers' messages before boot has read
+        // which zones were deleted while it was stopped. Until then a lookup
+        // opens the zone that holds the record and waits for every other
+        // one, on disk or named by a peer.
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        let runtime = tokio::runtime::Handle::current();
+        let reg = ZoneRaftRegistry::new(base.clone(), 1);
+        for zone in ["root", "victim", "kept"] {
+            reg.create_zone(zone, &runtime).unwrap();
+        }
+        reg.shutdown().released().await;
+        drop(reg);
+
+        let reg2 = ZoneRaftRegistry::new(base, 1);
+        assert_eq!(reg2.index_persisted_zones().unwrap(), 3);
+        reg2.arm_materialization(runtime, ZoneLoadPolicy::OnDemandAfterDeletions);
+
+        assert!(reg2.try_get_node("root").unwrap().is_some());
+        for zone in ["victim", "kept", "named-by-a-peer"] {
+            let waits = reg2
+                .try_get_node(zone)
+                .err()
+                .expect("a zone that can be deleted waits for the record");
+            assert!(
+                waits.to_string().contains("recorded zone deletions"),
+                "{waits}"
+            );
+        }
+        assert_eq!(reg2.resident_zones(), vec!["root".to_string()]);
+
+        struct VictimDeleted;
+        impl DeletionEpochSource for VictimDeleted {
+            fn deletion_epoch(&self, zone_id: &str) -> Option<u64> {
+                (zone_id == "victim").then_some(u64::MAX)
+            }
+        }
+        reg2.set_deletion_epoch_source(Arc::new(VictimDeleted));
+        reg2.deletions_read();
+
+        assert!(
+            reg2.try_get_node("victim").unwrap().is_none(),
+            "judged with the record, the deleted zone stays down"
+        );
+        assert!(reg2.try_get_node("kept").unwrap().is_some());
+        assert!(reg2.try_get_node("named-by-a-peer").unwrap().is_none());
+        let mut resident = reg2.resident_zones();
+        resident.sort();
+        assert_eq!(resident, vec!["kept".to_string(), "root".to_string()]);
+
         reg2.shutdown().released().await;
     }
 
