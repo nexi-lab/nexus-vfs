@@ -91,9 +91,7 @@ impl VfsServiceImpl {
         };
         if let Some((second, _)) = found.next() {
             if !(first.is_directory && second.is_directory && found.all(|(s, _)| s.is_directory)) {
-                return Err(KernelError::InvalidPath(format!(
-                    "multiple native entries at {path}"
-                )));
+                return Err(KernelError::AmbiguousPath(path.to_owned()));
             }
             return Ok(ObservedFile {
                 stat: stat_response(Some(
@@ -150,12 +148,18 @@ impl VfsServiceImpl {
         request: &Request<T>,
         inputs: Vec<kernel::kernel::ReadRequest>,
         ctx: &OperationContext,
+        device: Option<std::num::NonZeroU64>,
     ) -> Result<Vec<Result<SysReadResult, KernelError>>, tonic::Status> {
         let kernel = self.kernel.clone();
         let caller = ctx.clone();
-        let (prepared, inputs) =
-            run_blocking(move || (kernel.prepare_shared_batch_reads(&inputs, &caller), inputs))
-                .await?;
+        let (prepared, inputs) = run_blocking(move || {
+            let reads = match device {
+                Some(id) => kernel.prepare_device_reads(&inputs, &caller, id),
+                None => kernel.prepare_shared_batch_reads(&inputs, &caller),
+            };
+            (reads, inputs)
+        })
+        .await?;
         let cap = self
             .kernel
             .read_batch_max_aggregate_bytes()
