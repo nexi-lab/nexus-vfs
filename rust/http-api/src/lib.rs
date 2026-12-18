@@ -90,13 +90,15 @@ pub struct AppState {
     /// two surfaces (gRPC + HTTP).
     pub auth_key_store: Arc<dyn kernel::hal::auth_key_store::AuthKeyStore>,
     /// The daemon's HMAC secret for sk- key material — `Some(_)`
-    /// under API-key auth, `None` under `--no-tls` (mint returns
-    /// 503).  Threaded from `ServiceBootCtx.api_key_secret` (the
-    /// same secret `DaemonKeyMinter` uses on the gRPC side) so the
-    /// HTTP mint plane hashes with the identical secret.  Never
-    /// exposed in logs / Debug output — the mint layer's own
-    /// `auth::mint::mint_key` takes it as `&str` and consumes it
-    /// only for HMAC.
+    /// when this start authenticates `sk-` keys (on either
+    /// transport), `None` when it serves open or certificate-only
+    /// (mint returns 503).  Threaded from the cluster profile's
+    /// `CredentialPlaneBootCtx.api_key_secret` — the one value the
+    /// start resolved, which the auth provider and
+    /// `DaemonKeyMinter` also use — so the HTTP mint plane hashes
+    /// with the identical secret.  Never exposed in logs / Debug
+    /// output — the mint layer's own `auth::mint::mint_key` takes
+    /// it as `&str` and consumes it only for HMAC.
     pub api_key_secret: Option<Arc<str>>,
     /// Read-your-writes fence backend (Issue #4737).  Any object that
     /// can report `sys_stat(path).gen` — the middleware polls this to
