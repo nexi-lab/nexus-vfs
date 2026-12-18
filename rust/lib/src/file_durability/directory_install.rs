@@ -5,7 +5,8 @@ use std::{io, path::Path};
 ///
 /// The rename is exclusive where the filesystem has one. A filesystem that
 /// has none says so (a sandbox's shared view of a host directory does), and
-/// the directory is installed with [`install_at_vacant_name`].
+/// the directory is installed with [`install_at_vacant_name`]. Callers are
+/// the only writer of the destination's name while they install.
 pub fn install_new_directory(staged: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     {
@@ -60,9 +61,10 @@ pub fn install_new_directory(staged: &Path, destination: &Path) -> io::Result<()
 
 /// Install where the filesystem has no exclusive rename: look at the name,
 /// then rename. The installation is still one step, so a stop leaves the
-/// destination absent or complete. A destination that exists is preserved;
-/// one that appears between the look and the rename is preserved unless it is
-/// an empty directory, which the caller's own lock on the parent rules out.
+/// destination absent or complete. A destination that exists is preserved.
+/// The caller is the only writer of this name, so none appears between the
+/// look and the rename; the rename itself preserves anything but an empty
+/// directory.
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 fn install_at_vacant_name(staged: &Path, destination: &Path) -> io::Result<()> {
     match destination.symlink_metadata() {
