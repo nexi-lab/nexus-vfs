@@ -105,7 +105,14 @@ pub fn copy_stopped_data(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// A spawned `nexusd-cluster`, killed on drop. Reader threads capture
+#[path = "../../../../raft/tests/common/stop_request.rs"]
+mod stop_request;
+
+/// The daemon drains for up to ten seconds once it is asked to stop.
+const STOP_BUDGET: Duration = Duration::from_secs(30);
+
+/// A spawned `nexusd-cluster`, killed on drop wherever it happens to be;
+/// [`Daemon::stop`] asks it to stop first. Reader threads capture
 /// stdout+stderr into a shared buffer, so `drain()` can read a refusal's prose
 /// and `wait_for_log()` can gate on a readiness line — the only RELIABLE
 /// "the zone is registered / ready" signal, since `readdir`/`stat` on a mount
@@ -275,6 +282,7 @@ impl Daemon {
         for (k, v) in env {
             cmd.env(k, v);
         }
+        stop_request::own_process_group(&mut cmd);
         Self::from_child(cmd.spawn().expect("spawn nexusd-cluster"))
     }
 
@@ -425,6 +433,24 @@ impl Daemon {
             let _ = pump.join();
         }
         self.drain()
+    }
+
+    /// Ask a ready daemon to stop the way its operator does and wait for it
+    /// to exit. It has then drained and released its data directory.
+    pub async fn stop(mut self) {
+        let Some(status) = stop_request::stop(&mut self.child, STOP_BUDGET).await else {
+            panic!(
+                "daemon {} still runs {STOP_BUDGET:?} after it was asked to stop:\n{}",
+                self.pid(),
+                self.drain()
+            )
+        };
+        assert!(
+            status.success(),
+            "daemon {} ended its stop with {status}:\n{}",
+            self.pid(),
+            self.drain_settled()
+        );
     }
 
     /// The daemon's OS process id — for tests that measure the process itself
