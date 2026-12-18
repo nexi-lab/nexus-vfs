@@ -151,6 +151,20 @@ the same bytes. Every new revision still builds and measures all four native
 artifacts in source CI. Caps are fixed at 103% of these observations, rounded up
 to 64 KiB. The workflow limits above remain the SSOT.
 
+The shared release builder removes private Mach-O and ELF symbols before the
+workflow measures and packages each macOS or Linux binary. It compares external
+symbol names and types, plus the dynamic symbol table on ELF, before replacing
+the build output.
+
+On Windows x86_64, enabling the authenticated managed-child startup increased
+the pinned-toolchain artifact from 21,480,960 bytes on `23c46f9a0` to 21,565,952
+bytes on `d0c524b9a`. The candidate exceeded the previous cap by 4,608 bytes.
+The linker maps show the increase primarily in code and unwind metadata. The
+Windows workflow reapplies the existing 103% policy with 64 KiB rounding and
+still qualifies the resulting executable.
+[Protected main build](https://github.com/nexi-lab/nexus-vfs/actions/runs/49382468669/job/151984545513) ·
+[Measured candidate build](https://github.com/nexi-lab/nexus-vfs/actions/runs/49486160471/job/152341284672)
+
 ## Adding a new dependency
 
 Add it to **`profiles/cluster/Cargo.toml`** only. It flows to every binary
