@@ -645,6 +645,16 @@ async fn original_file_and_operator_receipts_after_a_plaintext_founder_enables_t
     }
     drop((fs, operator, daemon));
 
+    // The released daemon keys a plaintext start with `tls/api-key-secret`
+    // whenever the file is there, and the TLS start above provisioned it. Set
+    // aside, it leaves the released daemon serving its plaintext start open,
+    // the way this build serves one.
+    std::fs::rename(
+        tls.join("api-key-secret"),
+        home.path().join("tls-api-key-secret"),
+    )
+    .unwrap();
+
     // Check the custody of the original records without replaying a mutation.
     let mut plain_again =
         Daemon::spawn_binary(&released, &["--bind-addr", &address, "--no-tls"], &plain);

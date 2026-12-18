@@ -31,6 +31,16 @@ impl PathLocalBackend {
         })
     }
 
+    /// Flush what `file` wrote to the device when the mount asks for it. The
+    /// handle that wrote is the one flushed: Windows flushes only a handle
+    /// opened for writing.
+    fn flush(&self, file: &fs::File) -> Result<(), StorageError> {
+        if self.fsync {
+            file.sync_all().map_err(StorageError::IOError)?;
+        }
+        Ok(())
+    }
+
     /// Resolve backend_path to absolute file path under root.
     pub(crate) fn resolve_path(&self, backend_path: &str) -> Result<PathBuf, StorageError> {
         let clean = backend_path.trim_start_matches('/');
@@ -70,15 +80,13 @@ impl ObjectStore for PathLocalBackend {
             fs::create_dir_all(parent).map_err(StorageError::IOError)?;
         }
 
+        use std::io::{Seek, SeekFrom, Write};
         if offset == 0 {
             // Fast path: truncate + write full content. Hash + size
             // come from `content` directly — no read-back needed.
-            fs::write(&file_path, content).map_err(StorageError::IOError)?;
-            if self.fsync {
-                if let Ok(f) = fs::File::open(&file_path) {
-                    let _ = f.sync_all();
-                }
-            }
+            let mut f = fs::File::create(&file_path).map_err(StorageError::IOError)?;
+            f.write_all(content).map_err(StorageError::IOError)?;
+            self.flush(&f)?;
             let hash = lib::hash::hash_content(content);
             // PAS contract: content_id = backend_path (the addressing key
             // the metastore stores so subsequent read_content(content_id)
@@ -98,7 +106,6 @@ impl ObjectStore for PathLocalBackend {
         // don't fail when backend_path was never written before —
         // matches pwrite(O_CREAT); kernel gates on "file exists" at
         // the metastore layer, not here.
-        use std::io::{Seek, SeekFrom, Write};
         let mut f = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -114,10 +121,7 @@ impl ObjectStore for PathLocalBackend {
         f.seek(SeekFrom::Start(offset))
             .map_err(StorageError::IOError)?;
         f.write_all(content).map_err(StorageError::IOError)?;
-
-        if self.fsync {
-            let _ = f.sync_all();
-        }
+        self.flush(&f)?;
         drop(f);
 
         // Partial writes only: final bytes differ from `content`, so
@@ -336,9 +340,7 @@ impl crate::addressing::path::PathAddressingEngine for PathLocalBackend {
             let bytes = chunk?;
             f.write_all(&bytes).map_err(StorageError::IOError)?;
         }
-        if self.fsync {
-            let _ = f.sync_all();
-        }
+        self.flush(&f)?;
         Ok(None)
     }
 
@@ -403,4 +405,49 @@ impl Iterator for ChunkedReader {
     }
 }
 
-// ── LocalConnectorBackend ──────────────────────────────────────────
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::addressing::path::PathAddressingEngine;
+    use kernel::kernel::OperationContext;
+
+    fn context() -> OperationContext {
+        OperationContext::new("owner", "root", false, None, false)
+    }
+
+    /// A flush that fails is reported, so each of these succeeds only where
+    /// the handle it flushes can be flushed.
+    #[test]
+    fn every_write_path_flushes_on_a_mount_that_asks_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = PathLocalBackend::new(dir.path(), true).unwrap();
+        disk.write_content(b"whole", "whole", &context(), 0)
+            .unwrap();
+        disk.write_content(b"tail", "whole", &context(), 5).unwrap();
+        let chunks: [Result<Vec<u8>, StorageError>; 2] = [Ok(b"one".to_vec()), Ok(b"two".to_vec())];
+        disk.write_file_chunked("chunked", Box::new(chunks.into_iter()), "")
+            .unwrap();
+        assert_eq!(fs::read(dir.path().join("whole")).unwrap(), b"wholetail");
+        assert_eq!(fs::read(dir.path().join("chunked")).unwrap(), b"onetwo");
+    }
+
+    /// Linux accepts bytes written to a pipe and refuses to flush one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_write_whose_flush_fails_is_an_error_on_a_mount_that_asks_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        for (fsync, stored) in [(true, false), (false, true)] {
+            let reader = std::thread::spawn({
+                let pipe = pipe.clone();
+                move || fs::read(pipe).unwrap()
+            });
+            let disk = PathLocalBackend::new(dir.path(), fsync).unwrap();
+            let written = disk.write_content(b"bytes", "pipe", &context(), 0);
+            assert_eq!(written.is_ok(), stored, "fsync={fsync}");
+            assert_eq!(reader.join().unwrap(), b"bytes");
+        }
+    }
+}
