@@ -58,7 +58,8 @@ async fn recover_a_populated_volume_and_retry_the_original_second_alias() {
     let mut files = node.files(BUDGET).await;
     assert_eq!(files.read_file(original, "").await.unwrap(), before);
     assert_eq!(file_version(&mut files, original).await, saved);
-    drop((files, operator, daemon));
+    drop((files, operator));
+    daemon.stop().await;
 
     recover_original_routes(&node, home.path()).await;
 
@@ -178,6 +179,7 @@ async fn recover_original_routes(node: &Member, home: &Path) {
                 .unwrap();
             assert!(partial.log_contains("/agents -> discovery"));
             assert!(!partial.log_contains("VFS data plane ready"));
+            partial.stop().await;
         }
     }
     for (zone, expected) in images {

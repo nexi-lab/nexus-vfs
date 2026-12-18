@@ -110,7 +110,9 @@ async fn exercise_recovery(expose_catalog: bool) {
     if !expose_catalog {
         assert!(!b.data.join("catalog").exists());
     }
-    drop((peer_operator, operator, peer, founder));
+    drop((peer_operator, operator));
+    peer.stop().await;
+    founder.stop().await;
 
     let parent = image(&a.data, "catalog");
     let target = image(&b.data, "library");
@@ -174,7 +176,7 @@ async fn exercise_recovery(expose_catalog: bool) {
         let read = files.read_file(path, "").await.unwrap_err();
         assert!(read.contains(reason), "{read}");
     }
-    drop(founder);
+    founder.stop().await;
     let wrong = recover(Uuid::now_v7());
     assert!(
         !wrong.status.success()

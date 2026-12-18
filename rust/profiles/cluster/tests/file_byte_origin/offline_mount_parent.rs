@@ -27,7 +27,7 @@ async fn an_offline_historical_parent_keeps_its_file_across_a_new_grant_and_rele
     }
     member.env.pop();
     let historical = {
-        let _node = member.start(&released, "discovery", BUDGET).await;
+        let node = member.start(&released, "discovery", BUDGET).await;
         let mut api = member.operator(BUDGET).await;
         for zone in ["library", "catalog"] {
             crate::elected_zone(&member.data, member.port(), zone).await;
@@ -42,6 +42,8 @@ async fn an_offline_historical_parent_keeps_its_file_across_a_new_grant_and_rele
         let mut files = member.files(BUDGET).await;
         files.write_file(PATH, BODY, "").await.unwrap();
         assert_eq!(files.read_file(PATH, "").await.unwrap(), BODY);
+        drop((files, api));
+        node.stop().await;
         receipt
     };
 

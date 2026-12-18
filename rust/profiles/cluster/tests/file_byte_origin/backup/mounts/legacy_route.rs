@@ -79,7 +79,8 @@ async fn paired_original_mount_excludes_the_second_members_independent_volume() 
     assert_eq!(second.read_file(LOCAL_PATH, "").await.unwrap(), OTHER);
     assert_eq!(source.read_file(PUBLIC_PATH, "").await.unwrap(), ORIGINAL);
     let published = file_version(&mut source, PUBLIC_PATH).await;
-    drop((source, second, peer, founder));
+    drop((source, second, peer));
+    founder.stop().await;
 
     let manifest = home.path().join("books.json");
     let parent_cut = image(&a.data, "sharedzone");
@@ -146,7 +147,8 @@ async fn paired_original_mount_excludes_the_second_members_independent_volume() 
     check_paired_writes(&mut source, &mut second).await;
     let last_version = file_version(&mut source, PUBLIC_PATH).await;
     let last_body = source.read_file(PUBLIC_PATH, "").await.unwrap();
-    drop((source, second, founder));
+    drop((source, second));
+    founder.stop().await;
     let inventory = json_output(crate::backup::inspect(&a.data, "sharedzone", &["--mounts"]));
     let rows = inventory["published_mounts"].as_array().unwrap();
     let claim = |path| &rows.iter().find(|r| r["path"] == path).unwrap()["grant"];
