@@ -472,15 +472,39 @@ pub(super) async fn serve(
     });
     let result = match (local_listener, local_routes) {
         (Some((tls_listener, listener)), Some(routes)) => {
-            lib::transport_primitives::apply_server_limits(tonic::transport::Server::builder())
-                .timeout(Duration::from_secs(60))
-                .add_routes(routes)
-                .serve_with_incoming_shutdown(
-                    tls_listener.incoming(listener),
-                    super::stop_requested(stop_request),
-                )
-                .await
-                .context("user runtime server")
+            let stop_serving = tokio::sync::Notify::new();
+            let serving =
+                lib::transport_primitives::apply_server_limits(tonic::transport::Server::builder())
+                    .timeout(Duration::from_secs(60))
+                    .add_routes(routes)
+                    .serve_with_incoming_shutdown(
+                        tls_listener.incoming(listener),
+                        stop_serving.notified(),
+                    );
+            tokio::pin!(serving);
+            let served = tokio::select! {
+                served = &mut serving => Some(served),
+                () = super::stop_requested(stop_request) => {
+                    // Asked to stop, the server accepts no more and waits for
+                    // its open connections. The grace period bounds that
+                    // wait: a client that holds a stream, or no longer
+                    // answers, does not keep the zones from closing.
+                    stop_serving.notify_one();
+                    tokio::time::timeout(super::SHUTDOWN_GRACE, serving)
+                        .await
+                        .ok()
+                }
+            };
+            match served {
+                Some(served) => served.context("user runtime server"),
+                None => {
+                    tracing::warn!(
+                        grace = ?super::SHUTDOWN_GRACE,
+                        "user runtime stops with client connections still open"
+                    );
+                    Ok(())
+                }
+            }
         }
         (None, None) => {
             super::stop_requested(stop_request).await;

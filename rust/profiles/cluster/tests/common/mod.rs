@@ -367,8 +367,9 @@ impl Daemon {
     }
 
     /// Ask a ready daemon to stop the way its operator does and wait for it
-    /// to exit. It has then drained and released its data directory.
-    pub async fn stop(mut self) {
+    /// to exit. It has then drained and released its data directory. Returns
+    /// everything it logged.
+    pub async fn stop(mut self) -> String {
         let Some(status) = stop_request::stop(&mut self.child, STOP_BUDGET).await else {
             panic!(
                 "daemon {} still runs {STOP_BUDGET:?} after it was asked to stop:\n{}",
@@ -376,12 +377,13 @@ impl Daemon {
                 self.drain()
             )
         };
+        let log = self.drain_settled();
         assert!(
             status.success(),
-            "daemon {} ended its stop with {status}:\n{}",
-            self.pid(),
-            self.drain_settled()
+            "daemon {} ended its stop with {status}:\n{log}",
+            self.pid()
         );
+        log
     }
 
     /// The daemon's OS process id — for tests that measure the process itself

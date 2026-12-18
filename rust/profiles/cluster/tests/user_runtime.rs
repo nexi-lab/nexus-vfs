@@ -1490,6 +1490,86 @@ async fn owner_boundary_stream_history_and_memory_survive_a_real_process_restart
     );
 }
 
+/// A client that neither closes its connection nor answers keeps the
+/// server's own shutdown waiting. The runtime gives that wait the grace
+/// period and then closes its zones: it exits cleanly, says why it did not
+/// wait longer, and its next start serves what the first run acknowledged.
+#[tokio::test]
+async fn a_client_that_keeps_its_connection_open_does_not_keep_the_runtime_from_stopping() {
+    let root = tempfile::tempdir().unwrap();
+    let (ca, ca_key) = generate_zone_ca("root").unwrap();
+    let issuer = Issuer::start(&ca, &ca_key).await;
+    let (server_cert, server_key) =
+        generate_user_runtime_cert("runtime-alice", "alice", 300, &ca, &ca_key).unwrap();
+    let credential_dir = root.path().join("server-credential");
+    bundle(
+        &credential_dir,
+        "runtime-alice",
+        "alice",
+        &ca,
+        &server_cert,
+        &server_key,
+    );
+    let (alice_cert, alice_key) =
+        generate_session_agent_cert("session-alice", "alice", 300, &ca, &ca_key).unwrap();
+    let alice = bundle(
+        &root.path().join("alice"),
+        "session-alice",
+        "alice",
+        &ca,
+        &alice_cert,
+        &alice_key,
+    );
+    let data = root.path().join("data");
+    let port = free_port();
+    let memory = "/agents/agent-a/memory/MEMORY.md";
+    let mut daemon = start(&data, &credential_dir, "alice", port, issuer.address());
+    daemon
+        .wait_for_log("confined user runtime ready", BUDGET)
+        .await
+        .unwrap();
+
+    // The client's runtime is kept and no longer driven: its connection stays
+    // open, and nothing the server sends on it is read.
+    let credential = alice.clone();
+    let silent = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = runtime.block_on(async {
+            let mut client = Vfs::connect_as_agent(port, &credential, BUDGET).await;
+            client
+                .write_file(memory, b"acknowledged", "")
+                .await
+                .unwrap();
+            client
+        });
+        (runtime, client)
+    })
+    .await
+    .unwrap();
+
+    let log = daemon.stop().await;
+    assert!(
+        log.contains("user runtime stops with client connections still open"),
+        "{log}"
+    );
+    tokio::task::spawn_blocking(move || drop(silent))
+        .await
+        .unwrap();
+
+    let mut daemon = start(&data, &credential_dir, "alice", port, issuer.address());
+    daemon
+        .wait_for_log("confined user runtime ready", BUDGET)
+        .await
+        .unwrap();
+    let mut owner = Vfs::connect_as_agent(port, &alice, BUDGET).await;
+    assert_eq!(owner.read_file(memory, "").await.unwrap(), b"acknowledged");
+    drop(owner);
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn boot_refuses_cluster_authority_and_a_client_only_identity_before_creating_data() {
     let root = tempfile::tempdir().unwrap();
