@@ -76,7 +76,7 @@ async fn check_alias(target: &str, editions: &str, storage: Storage) {
                     ),
                 ]);
         }
-        common::Daemon::from_child(command.spawn().unwrap())
+        common::Daemon::start(&mut command)
     };
     let mut first = boot();
     first.wait_ready(budget).await.unwrap();
@@ -109,6 +109,8 @@ async fn check_alias(target: &str, editions: &str, storage: Storage) {
         if connector.is_some() {
             assert_eq!(std::fs::read(&disk_book).unwrap(), b"second");
         }
+        drop(client);
+        daemon.stop().await;
     }
     let report = operator(home, &data)
         .args(["doctor", "--zone", "library", "--mounts"])
@@ -192,6 +194,8 @@ async fn publishing_a_parent_with_existing_mounts_writes_into_the_child_zone() {
                 bytes.len()
             );
         }
+        drop(files);
+        daemon.stop().await;
     }
     assert_eq!(
         file_records(root.path(), &data, "catalog")["files"],
