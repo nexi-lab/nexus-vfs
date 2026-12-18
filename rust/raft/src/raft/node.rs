@@ -1944,8 +1944,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     ///
     /// Bound: `LEADER_DISCOVERY_TIMEOUT`. Voters that lose their leader start
     /// an election after `election_tick` to twice that many ticks (1 to 2 s
-    /// at the default) and settle it in one round of votes, so the bound
-    /// covers an election and a repeat of it.
+    /// at the default, longer on a host whose rounds tick late) and settle it
+    /// in one round of votes, so the bound covers an election.
     async fn forward_to_leader(
         &self,
         command: Command,
