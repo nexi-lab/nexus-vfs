@@ -274,6 +274,13 @@ struct CommonArgs {
     cluster_init_mount: Vec<String>,
 
     /// Disable TLS — plaintext gRPC for local testing only.
+    ///
+    /// A `--no-tls` start has its own credential plane: API keys live in this
+    /// node's `root` zone and `NEXUS_API_KEY_SECRET` is the one source of the
+    /// secret that keys them. With that variable unset the start serves
+    /// without authentication on a loopback bind and refuses a reachable one
+    /// (see `--insecure-no-auth`). The keys and the `tls/api-key-secret` of the
+    /// TLS plane stay with the TLS starts of the same data dir.
     #[arg(long, env = "NEXUS_NO_TLS", default_value_t = false, global = true)]
     no_tls: bool,
 
@@ -839,8 +846,16 @@ enum Cmd {
     ///
     /// A key exists in the clear exactly once, in the output of `mint`. What
     /// lands in the store is its HMAC, so a lost key is reissued, never
-    /// recovered. `NEXUS_API_KEY_SECRET` must match the daemon's, or the
-    /// hashes will not line up and the key will authenticate as nobody.
+    /// recovered.
+    ///
+    /// A key belongs to the credential plane of the transport it is minted
+    /// under and authenticates on that transport only. With TLS the key store
+    /// is the cluster's control zone and the HMAC secret is the node's
+    /// `tls/api-key-secret`; with `--no-tls` the store is this node's `root`
+    /// zone and the secret is `NEXUS_API_KEY_SECRET`. Run `auth` with the
+    /// transport setting the daemon starts with (and, under `--no-tls`, its
+    /// `NEXUS_API_KEY_SECRET`), so the hashes line up. A deployment that
+    /// changes transport mints its keys again under the new one.
     Auth {
         #[command(subcommand)]
         action: AuthCmd,
@@ -1150,7 +1165,8 @@ pub struct CredentialPlaneBootCtx {
     pub consensus: nexus_raft::prelude::ZoneConsensus<nexus_raft::prelude::FullStateMachine>,
     /// The runtime owning that consensus; proposals must use this handle.
     pub runtime: tokio::runtime::Handle,
-    /// Secret for the token plane, absent under certificate-only authentication.
+    /// The secret this start authenticates `sk-` keys with, on either
+    /// transport; absent when the start serves certificate-only or open.
     pub api_key_secret: Option<String>,
 }
 
@@ -1806,17 +1822,6 @@ fn zone_manager_error(
     }
 }
 
-/// Open a `ZoneManager` against the data dir, sharing the daemon's
-/// startup conventions. Used by both `daemon` and the offline
-/// `share`/`join` subcommands.
-///
-/// Node identity is read from (or minted into) `<data_dir>/.node_id`
-/// via [`read_or_mint_node_id`] — the same SSOT Python `nexusd` uses.
-/// Decoupling node_id from hostname is the PR #3996 contract: a
-/// wiped-and-rejoined node's fresh random ID has
-/// `Progress[new_id].matched=0` from the moment AddNode commits, so
-/// heartbeats with `m.commit=0` cannot trip raft-rs 0.7's
-/// `commit_to`'s stale-`Progress` panic.
 /// Where this `ZoneManager`'s raft transport listens.
 ///
 /// A `ZoneManager` always starts a raft gRPC server, and the address it takes is
@@ -1842,12 +1847,35 @@ enum ListenerBind {
     Private,
 }
 
-fn open_zone_manager(
-    common: &CommonArgs,
-    extra_grpc_services: Option<tonic::service::Routes>,
-    load_policy: ZoneLoadPolicy,
-    listener: ListenerBind,
-) -> Result<ZoneManagerBundle> {
+/// What a node is on its data dir: the display hostname, the Raft node id and,
+/// under TLS, the certificate bundle in `<data_dir>/tls/`.
+struct LocalNode {
+    hostname: String,
+    /// The data dir, as the UTF-8 string the raft layer takes.
+    zones_dir: String,
+    node_id: u64,
+    tls: Option<TlsFiles>,
+}
+
+/// Load this data dir's [`LocalNode`]; a first start creates what it finds
+/// absent.
+///
+/// Node identity is read from (or minted into) `<data_dir>/.node_id`
+/// via [`read_or_mint_node_id`] — the same SSOT Python `nexusd` uses.
+/// Decoupling node_id from hostname is the PR #3996 contract: a
+/// wiped-and-rejoined node's fresh random ID has
+/// `Progress[new_id].matched=0` from the moment AddNode commits, so
+/// heartbeats with `m.commit=0` cannot trip raft-rs 0.7's
+/// `commit_to`'s stale-`Progress` panic.
+///
+/// Under TLS, [`bootstrap_tls`] reuses the bundle on disk (an enrolled node
+/// holds `ca.pem` and its node certificate) and, for a dir that holds none,
+/// signs this node's certificate with the cluster CA: the one `enroll-token`
+/// minted ahead of the first start, or a CA generated here (`ca.pem` +
+/// `ca-key.pem`). A node that founds its own cluster therefore holds the CA
+/// key from the moment this returns; the daemon provisions the TLS plane's
+/// API-key secret on that fact ([`provision_api_key_secret`]).
+fn open_local_node(common: &CommonArgs) -> Result<LocalNode> {
     std::fs::create_dir_all(&common.data_dir)
         .with_context(|| format!("create data dir {}", common.data_dir.display()))?;
 
@@ -1864,8 +1892,7 @@ fn open_zone_manager(
     let node_id = read_or_mint_node_id(&zones_dir)
         .map_err(|e| anyhow::anyhow!("read_or_mint_node_id: {}", e))?;
 
-    let use_tls = !common.no_tls;
-    let tls = if !use_tls {
+    let tls = if common.no_tls {
         tracing::warn!("TLS disabled (--no-tls / NEXUS_NO_TLS); plaintext gRPC");
         None
     } else {
@@ -1888,6 +1915,32 @@ fn open_zone_manager(
             join_token_hash: Some(bundle.join_token_hash),
         })
     };
+
+    Ok(LocalNode {
+        hostname,
+        zones_dir,
+        node_id,
+        tls,
+    })
+}
+
+/// Open a `ZoneManager` against the data dir as `node`, sharing the daemon's
+/// startup conventions. Used by `daemon` and the offline `share`/`join`/`auth`
+/// subcommands.
+fn open_zone_manager(
+    common: &CommonArgs,
+    node: LocalNode,
+    extra_grpc_services: Option<tonic::service::Routes>,
+    load_policy: ZoneLoadPolicy,
+    listener: ListenerBind,
+) -> Result<ZoneManagerBundle> {
+    let LocalNode {
+        hostname,
+        zones_dir,
+        node_id,
+        tls,
+    } = node;
+    let use_tls = !common.no_tls;
 
     // Parse `--peers` into structured `NodeAddress` entries.  Merge
     // with the node-bound `identity.json` peer list so a cold-boot
@@ -2422,34 +2475,41 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // are, and it is a RUNTIME decision, not a build-time one: nobody ships a
     // different `sshd` for a trusted network, they configure it. One binary,
     // one gate, and the security posture is a property of the deployment.
-    // Self-provision the cluster api-key secret BEFORE reading the auth posture,
-    // so an auth-on founder arms `sk-` auth on its own and the enrollment
-    // listener (below) has a secret to distribute — the minimal-info contract
-    // (#185). This lives ONLY here on the daemon boot, never in the shared
-    // `open_zone_manager`, so an offline `auth mint` / `share` / `join` can't
-    // persist a throwaway env (the #186 guarantee). Auth-off (`--no-tls`) needs
-    // no secret. Founder = the CA holder: `--cluster-init` on first boot, or a
-    // persisted `ca-key.pem` on resume; `NEXUS_API_KEY_SECRET` wins else random.
-    if !common.no_tls {
+    //
+    // The node's identity and TLS bundle come first: under TLS this is where a
+    // node founding its own cluster generates its CA, and holding the CA key is
+    // what makes a node the one that provisions the TLS plane's API-key secret.
+    // Provisioning reads that one fact on a first start and on every later one,
+    // so a founder arms `sk-` auth on its own from its first start and the
+    // enrollment listener (below) has a secret to distribute — the minimal-info
+    // contract (#185). The daemon boot is the one caller of
+    // `provision_api_key_secret`: an offline `auth mint` / `share` / `join`
+    // leaves `tls/api-key-secret` as it found it (the #186 guarantee).
+    let node = open_local_node(&common)?;
+    if use_tls {
         let tls_dir = common.data_dir.join("tls");
-        let is_founder = !common.cluster_init.is_empty() || tls_dir.join("ca-key.pem").exists();
-        if provision_api_key_secret(
-            &tls_dir,
-            is_founder,
-            std::env::var("NEXUS_API_KEY_SECRET").ok(),
-        )
-        .with_context(|| format!("persist {}", tls_dir.join("api-key-secret").display()))?
+        if provision_api_key_secret(&tls_dir, std::env::var("NEXUS_API_KEY_SECRET").ok())
+            .with_context(|| format!("persist {}", tls_dir.join("api-key-secret").display()))?
         {
             tracing::info!(dir = %tls_dir.display(), "founder provisioned cluster api-key secret");
         }
     }
+
+    // The secret this start authenticates `sk-` keys with, resolved once for
+    // its transport. The posture, the enrollment listener, the `MintKey`
+    // minter and the service credential plane all take this one value.
+    //
+    // One call site is also what the slim `nexusd-cluster` binary's §7
+    // macos-x86_64 size budget asks for: an extra `effective_api_key_secret`
+    // call site was measured to add ~430 KB of monomorphised codegen.
+    let api_key_secret = effective_api_key_secret(&common);
 
     // One provider, two composable planes: the certificate plane is always
     // there (a CA-verified cert carries its identity regardless of posture),
     // the `sk-` plane only where a credential policy exists. `Open` is the one
     // posture with no identity plane at all — legal on loopback, where the
     // caller is already inside the trust domain.
-    let posture = auth_posture(&common)?;
+    let posture = auth_posture(&common, api_key_secret.clone())?;
     let auth_provider = match &posture {
         AuthPosture::ApiKey(secret) => {
             // Reads the kernel's §3.B.3 slot per lookup, so the provider can be
@@ -2552,6 +2612,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         identity_zones,
     } = open_zone_manager(
         &common,
+        node,
         Some(vfs_routes),
         ZoneLoadPolicy::OnDemand,
         ListenerBind::Advertised,
@@ -2666,12 +2727,12 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
             let addr: std::net::SocketAddr = enroll_addr
                 .parse()
                 .map_err(|e| anyhow::anyhow!("enrollment listener addr '{enroll_addr}': {e}"))?;
-            // Serve the cluster API-key secret to enrollees over this same
-            // token-gated channel as the CA. Resolved read-only (env on a founder,
-            // else this node's own enrolled file) and served verbatim — the
-            // enrollee persists what it receives, so nothing is written here.
-            // `None` ⇒ auth-off: the response omits it and joiners stay auth-off too.
-            let api_key_secret = effective_api_key_secret(&tls_dir);
+            // Serve the TLS plane's API-key secret to enrollees over this same
+            // token-gated channel as the CA: the value this start resolved,
+            // served verbatim. The enrollee persists what it receives, so
+            // nothing is written here. With `None` the response omits it and the
+            // joiner starts without an API-key secret too.
+            let enrollee_secret = api_key_secret.clone();
             // The founder holds the CA, so it also serves the CRL: GetCrl reads
             // this file live and CA-signs a fresh CRL, so an offline `auth
             // revoke` takes effect without a restart.
@@ -2682,7 +2743,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                     ca_pem,
                     ca_key_pem,
                     hash_path,
-                    api_key_secret,
+                    enrollee_secret,
                     Some(revoked_path),
                     std::future::pending::<()>(),
                 )
@@ -3250,42 +3311,22 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         );
     }
 
-    // Resolve the API-key HMAC secret ONCE for this daemon boot: reused
-    // by (a) the `DaemonKeyMinter` slot below, (b) the `ServiceBootCtx`
-    // seam threaded down to downstream service crates that need to mint
-    // sk- tokens directly (e.g. the nexus HTTP-API's `/v2/auth/keys`
-    // POST handler, which cannot satisfy the gRPC `KeyMinter`'s
-    // node-cert gate).  `None` under `--no-tls` — no sk- plane, no
-    // secret file, and every downstream mint path must gate on
-    // `.is_some()` and refuse cleanly.
-    //
-    // Hoisting to ONE call site keeps the slim `nexusd-cluster` binary
-    // under its §7 macos-x86_64 size budget: an extra
-    // `effective_api_key_secret` call site was measured to add ~430 KB
-    // of monomorphised codegen the shipped binary does not otherwise
-    // link.  This shape reuses the existing call site + threads the
-    // result through, additive at the type level, zero at the ELF.
-    let api_key_secret: Option<String> = if common.no_tls {
-        None
-    } else {
-        effective_api_key_secret(&common.data_dir.join("tls"))
-    };
-
     // Auth-key store (Control-Plane HAL §3.B.3) + the cache eviction that
     // makes a revocation take effect without waiting out a TTL.
     //
-    // Bound to the CONTROL zone's consensus: credentials are a cluster-wide
-    // namespace, so a key minted on the founder must resolve on every node —
-    // the control zone is replicated to every member (founder voter + learners),
-    // whereas per-node `root` would silently give each node its own key space.
-    // Auth-off has no control zone, so it falls back to `root` (no cluster,
-    // nothing to replicate; `root` is always open, kernel-owned).
+    // The store follows the transport, like the secret (`control_home`,
+    // `resolve_api_key_secret`). Under TLS it is bound to the CONTROL zone's
+    // consensus: credentials are a cluster-wide namespace, so a key minted on
+    // the founder must resolve on every node, and the control zone is
+    // replicated to every member (founder voter + learners). Under `--no-tls`
+    // it is bound to the per-node `root` (no cluster, nothing to replicate;
+    // `root` is always open, kernel-owned). A key lives in the store of the
+    // transport that minted it and authenticates on that transport only.
     //
     // The store is bound REGARDLESS of the auth posture. It costs one Arc and is
-    // what lets `/__sys__/auth/keys/` answer and an operator mint keys on a
-    // daemon that is not yet authenticating — the usual order of operations when
-    // turning auth on for the first time. Only the cache-eviction observer is
-    // conditional, because only a provider has a cache.
+    // what lets `/__sys__/auth/keys/` answer on a daemon that is serving `Open`.
+    // Only the cache-eviction observer is conditional, because only a provider
+    // has a cache.
     {
         let auth_zone = control_home(common.no_tls);
         let cred_zone = zm.get_zone(auth_zone).ok_or_else(|| {
@@ -3313,11 +3354,13 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         );
         kernel.set_auth_key_store(Arc::clone(&store));
 
-        // Arm the sk- MintKey/RevokeKey RPC on every auth-on node: the CLI dials
-        // the LOCAL daemon and the store write forwards to the control-zone
-        // leader, so `auth mint --subject-type user|service` / `revoke` work
-        // WITHOUT stopping the daemon (matching the agent path). Auth-off has no
-        // sk- plane — the slot stays empty and both RPCs return success=false.
+        // Arm the sk- MintKey/RevokeKey RPC on every TLS node that holds the
+        // plane's secret: the CLI dials the LOCAL daemon and the store write
+        // forwards to the control-zone leader, so `auth mint --subject-type
+        // user|service` / `revoke` work WITHOUT stopping the daemon (matching
+        // the agent path). The RPC admits its caller by node certificate, which
+        // only TLS carries, so a `--no-tls` daemon leaves the slot empty and
+        // both RPCs return success=false.
         if !common.no_tls {
             if let Some(secret) = api_key_secret.as_deref() {
                 let minter: Arc<dyn nexus_raft::key_minter::KeyMinter> =
@@ -3754,6 +3797,10 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         }
     }
 
+    // The waits of this boot are behind it: what remains installs the drivers
+    // and starts the loops, and a request held from here is answered then.
+    let stop_request = listen_for_stop()?;
+
     for raw in &common.mount_drivers {
         let spec = parse_mount_driver_spec(raw)
             .map_err(|e| anyhow::anyhow!("--mount-driver parse error: {e}"))?;
@@ -4016,7 +4063,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         }
     });
 
-    wait_for_shutdown().await;
+    stop_requested(stop_request).await;
     tracing::info!("nexusd-cluster shutting down");
 
     // Stop the convergence loop first — it's a best-effort reconciler,
@@ -4075,6 +4122,7 @@ async fn run_share(
     })?;
     let ZoneManagerBundle { zm, node_id, .. } = open_zone_manager(
         &common,
+        open_local_node(&common)?,
         None,
         ZoneLoadPolicy::OnDemand,
         ListenerBind::Advertised,
@@ -4584,6 +4632,7 @@ async fn run_join(
         ..
     } = open_zone_manager(
         &common,
+        open_local_node(&common)?,
         None,
         ZoneLoadPolicy::OnDemand,
         ListenerBind::Advertised,
@@ -5334,26 +5383,20 @@ fn wire_durable_metastore(
     }
 }
 
-#[cfg(unix)]
-async fn wait_for_shutdown() {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => tracing::info!("Received Ctrl+C"),
-        _ = sigterm.recv() => tracing::info!("Received SIGTERM"),
-    }
+/// Start listening for the request to stop this daemon.
+///
+/// Each serving path calls this once its boot waits for nothing more, before
+/// it installs its drivers or marks its data plane ready. A daemon that logs
+/// either is one that hears the request to stop; one still joining or
+/// converging ends as the platform ends a process.
+fn listen_for_stop() -> Result<nexus_raft::stop_request::StopRequest> {
+    nexus_raft::stop_request::listen().context("listen for a stop request")
 }
 
-#[cfg(not(unix))]
-async fn wait_for_shutdown() {
-    // An Err here means the Ctrl+C handler could not be installed — and this
-    // future is what holds the daemon open, so returning would shut a healthy
-    // node down for no reason anyone could see. Say why it is going down.
-    if let Err(e) = tokio::signal::ctrl_c().await {
-        tracing::error!(error = %e, "Ctrl+C handler failed; shutting down");
-        return;
-    }
-    tracing::info!("Received Ctrl+C");
+/// Holds the daemon open until it is asked to stop.
+async fn stop_requested(request: nexus_raft::stop_request::StopRequest) {
+    let received = request.received().await;
+    tracing::info!("Received {received}");
 }
 
 // -- `auth` subcommand: the useradd / passwd side ---------------------
@@ -5363,11 +5406,12 @@ async fn wait_for_shutdown() {
 // bootstrap problem no system solves that way. `useradd` writes a file; this
 // proposes a raft command against a stopped daemon's data directory.
 
-/// Open the root zone's credential store against a stopped daemon's data dir.
+/// Open this transport's credential plane against a stopped daemon's data dir:
+/// the key store in its home zone ([`control_home`]) and the secret that keys
+/// it ([`effective_api_key_secret`]) — the same pair the daemon's start binds.
 ///
-/// The root zone always exists (the kernel owns it -- see
-/// `BootAction::needs_root_zone`), but on a fresh data directory it has not
-/// been founded yet, so this founds it the way boot would.
+/// On a fresh data directory the home zone has yet to be founded, so this
+/// founds it the way boot would.
 // Synchronous by design: it builds a `ZoneManager` (which owns a nested tokio
 // runtime), so it must run on the blocking pool, never on an async worker of
 // the outer `#[tokio::main]` — see `run_auth`. Callers reach it through
@@ -5379,29 +5423,37 @@ fn open_auth_store(
     std::sync::Arc<dyn kernel::hal::auth_key_store::AuthKeyStore>,
     String,
 )> {
-    // Resolve the cluster API-key secret from the SAME SSOT the daemon uses
-    // (`effective_api_key_secret`): the persisted `tls/api-key-secret` if present
-    // (written by enrollment on a joiner), else `NEXUS_API_KEY_SECRET`. So a node
-    // that has enrolled can mint with NO env at all — closing the last
-    // secret-coordination gap (the daemon already needs none). The key is looked
-    // up by its HMAC under this secret, so it MUST match the cluster's.
-    let secret = effective_api_key_secret(&common.data_dir.join("tls")).ok_or_else(|| {
-        anyhow::anyhow!(
-            "no cluster API-key secret found: set NEXUS_API_KEY_SECRET, or run this on a \
-             node that has enrolled (enrollment writes tls/api-key-secret). A key is \
-             looked up by its HMAC under that secret, so a mismatch mints a key the \
-             daemon will never recognise"
-        )
+    // The secret comes from the function the daemon's start resolves it with
+    // (`effective_api_key_secret`), for the same transport: under TLS the
+    // persisted `tls/api-key-secret` (written by a founder's first start, or by
+    // enrollment), with `NEXUS_API_KEY_SECRET` standing in on a home that has
+    // yet to start; under `--no-tls` `NEXUS_API_KEY_SECRET`. A key is looked up
+    // by its HMAC under this secret, so the command and the daemon agree on it
+    // by construction.
+    let secret = effective_api_key_secret(common).ok_or_else(|| {
+        if common.no_tls {
+            anyhow::anyhow!(
+                "no API-key secret for this --no-tls home: set NEXUS_API_KEY_SECRET to the \
+                 value its daemon starts with. A --no-tls start takes its secret from that \
+                 variable alone, and a key is looked up by its HMAC under it"
+            )
+        } else {
+            anyhow::anyhow!(
+                "no cluster API-key secret found: set NEXUS_API_KEY_SECRET, or start this \
+                 node's daemon once (a founder's first start writes tls/api-key-secret). A \
+                 key is looked up by its HMAC under that secret, so a mismatch mints a key \
+                 the daemon will never recognise"
+            )
+        }
     })?;
 
-    // Which zone holds the credential store depends on the posture, and it must
-    // match what the daemon binds (B2):
-    //   * auth-on  → the replicated CONTROL zone, founder-founded sole-voter. An
+    // Which zone holds the credential store follows the transport, exactly as
+    // the daemon binds it (B2, `control_home`):
+    //   * TLS → the replicated CONTROL zone, founder-founded sole-voter. An
     //     offline mint here is the FOUNDER cold-start / DR path — safe because
     //     the founder is the zone's only voter (no concurrent voter to diverge
     //     against).
-    //   * auth-off → per-node `root` (no cluster, nothing to replicate); the
-    //     daemon binds root too under `--no-tls`.
+    //   * `--no-tls` → per-node `root` (no cluster, nothing to replicate).
     // We open ONLY that one zone: loading the federated shares would spin each up
     // as a lone node and mutate its term/vote so the real daemon resumes DIVERGED
     // (the #24 hazard). See `ZoneLoadPolicy`.
@@ -5411,7 +5463,7 @@ fn open_auth_store(
     // node founding a control zone offline would split-brain the cluster's auth
     // state, so it must forward to the live daemon instead. This is the SAME
     // signal the `run_auth` intercept uses. A CA holder (`ca-key.pem` present)
-    // AND a fresh founder-to-be dir (neither file — `open_zone_manager`
+    // AND a fresh founder-to-be dir (neither file — `open_local_node`
     // bootstraps its CA below) are BOTH allowed: the latter is a founder's
     // legitimate cold-start (`auth mint` before the first daemon boot).
     if !common.no_tls {
@@ -5431,6 +5483,7 @@ fn open_auth_store(
 
     let ZoneManagerBundle { zm, .. } = open_zone_manager(
         common,
+        open_local_node(common)?,
         None,
         ZoneLoadPolicy::Only(vec![auth_zone.to_string()]),
         // Solo zone, one command, no peer that needs to reach us — see
@@ -6692,7 +6745,7 @@ async fn run_auth(common: CommonArgs, action: AuthCmd) -> Result<()> {
     // Only an ENROLLED node (has a cluster-issued `node.pem`) can present the
     // node identity the mint gate requires, so a fresh/unenrolled dir (no
     // node.pem) and an auth-off (`--no-tls`) node fall through to the offline
-    // path, where `open_zone_manager` bootstraps this node's own CA as a
+    // path, where `open_local_node` bootstraps this node's own CA as a
     // founder-to-be. `ca-key.pem` is no longer a routing input — it only decides
     // whether an UNREACHABLE forward may fall back to an offline cold-start sign
     // (legal solely for the CA holder, and only while no daemon is up).
@@ -7108,55 +7161,75 @@ fn print_key_records(records: Vec<(String, Vec<u8>)>) {
     }
 }
 
-/// The effective cluster API-key HMAC secret, from the single SSOT
-/// `<tls_dir>/api-key-secret`.
+/// The API-key HMAC secret of this start's credential plane.
 ///
-/// Precedence: the **persisted file wins** when present — keys minted under it
-/// must keep resolving, exactly as the persisted CA is authoritative over any
-/// env. Otherwise `NEXUS_API_KEY_SECRET` bootstraps it first-time and is
-/// persisted (0600) so the enroll handler can serve it and a restart stays
-/// stable without re-exporting the env. `None` ⇒ auth-off.
+/// A credential plane is a key store plus the secret that keys it, and each
+/// transport has its own:
 ///
-/// A joiner never sets the env: `join_cluster_and_provision_tls` writes this
-/// file from the founder's enroll response (over the token-gated channel, like
-/// the CA), and this reads it back — so the joiner authenticates cluster-minted
-/// `sk-` keys with zero local auth config. Read-only: safe to call from the
-/// enrollment-listener setup and from `auth_posture` — it never writes.
-fn effective_api_key_secret(tls_dir: &std::path::Path) -> Option<String> {
-    resolve_api_key_secret(tls_dir, std::env::var("NEXUS_API_KEY_SECRET").ok())
+/// | transport  | key store ([`control_home`]) | secret                 |
+/// |------------|------------------------------|------------------------|
+/// | TLS        | control zone                 | `tls/api-key-secret`   |
+/// | `--no-tls` | per-node `root`              | `NEXUS_API_KEY_SECRET` |
+///
+/// A key authenticates in the plane that minted it: its record lives in that
+/// plane's store, under its HMAC by that plane's secret. The daemon's start and
+/// the offline `auth` commands both take the secret from here, so the two sides
+/// of a plane agree on it.
+///
+/// `None` ⇒ this start has no `sk-` plane, and [`auth_posture::decide`] picks
+/// the posture from the bind and the transport.
+fn effective_api_key_secret(common: &CommonArgs) -> Option<String> {
+    resolve_api_key_secret(
+        &common.data_dir.join("tls"),
+        common.no_tls,
+        std::env::var("NEXUS_API_KEY_SECRET").ok(),
+    )
 }
 
 /// Pure decision behind [`effective_api_key_secret`]: `env_secret` is passed in
-/// (not read here) so the (persisted-file, env) resolution is unit-testable
-/// without mutating process env — mirroring `auth_posture::decide`.
+/// so the resolution is unit-testable without mutating process env — mirroring
+/// `auth_posture::decide`.
 ///
-/// READ-ONLY by contract. A persisted `tls/api-key-secret` (written by the
-/// enrollment client on a joiner — see `join_cluster_and_provision_tls`) wins
-/// for stability, like the persisted CA; else the env. It deliberately does NOT
-/// write: the daemon serves the resolved value directly and the joiner's file is
-/// enrollment-owned, so persisting here is both unneeded and harmful — an offline
-/// `auth mint` passes a throwaway `NEXUS_API_KEY_SECRET`, and stamping that into
-/// the node's SSOT would flip a later daemon boot from auth-off to auth-on under
-/// the wrong secret (regression guarded by `federation_survives_joiner_restart`).
-fn resolve_api_key_secret(tls_dir: &std::path::Path, env_secret: Option<String>) -> Option<String> {
-    let path = tls_dir.join("api-key-secret");
-    if let Ok(s) = std::fs::read_to_string(&path) {
-        let s = s.trim();
-        if !s.is_empty() {
-            return Some(s.to_string());
+/// Under TLS the persisted `<tls_dir>/api-key-secret` is the secret: the CA
+/// holder's start provisions it ([`provision_api_key_secret`]) and the
+/// enrollment client writes it on a joiner (`join_cluster_and_provision_tls`),
+/// so keys minted under it keep resolving across restarts, exactly as the
+/// persisted CA is authoritative over any env. A TLS home that holds no file
+/// takes `env_secret`. Under `--no-tls` the secret is `env_secret` and the file
+/// stays unread.
+///
+/// Read-only: the file's writers are the daemon's start on a CA holder
+/// ([`provision_api_key_secret`]) and enrollment on a joiner, so an offline
+/// `auth mint` that passes a throwaway `NEXUS_API_KEY_SECRET` leaves the home's
+/// secret as it found it.
+fn resolve_api_key_secret(
+    tls_dir: &std::path::Path,
+    no_tls: bool,
+    env_secret: Option<String>,
+) -> Option<String> {
+    if !no_tls {
+        if let Ok(s) = std::fs::read_to_string(tls_dir.join("api-key-secret")) {
+            let s = s.trim();
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
         }
     }
     env_secret.filter(|s| !s.is_empty())
 }
 
-/// Project the CLI onto the pure decision in [`auth_posture`].
+/// Project the CLI and this start's secret onto the pure decision in
+/// [`auth_posture`].
 ///
 /// The rule itself lives in that module and is a pure function of these four
 /// inputs, so it is testable without a daemon and cannot drift with boot order.
-fn auth_posture(common: &CommonArgs) -> Result<AuthPosture> {
+/// `api_key_secret` is the value [`effective_api_key_secret`] resolved for this
+/// start; the caller resolves it once and hands the same value to every
+/// consumer.
+fn auth_posture(common: &CommonArgs, api_key_secret: Option<String>) -> Result<AuthPosture> {
     auth_posture::decide(&AuthPostureInputs {
         bind_addr: common.effective_bind_addr(),
-        api_key_secret: effective_api_key_secret(&common.data_dir.join("tls")),
+        api_key_secret,
         tls_enabled: !common.no_tls,
         insecure_no_auth: common.insecure_no_auth,
     })
@@ -7192,25 +7265,25 @@ fn generate_api_key_secret() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Idempotent: persist the durable cluster api-key HMAC secret. Called ONLY on
-/// the daemon boot path (never the shared `open_zone_manager`, so an offline
-/// `auth mint` / `share` / `join` cannot trigger it and stamp a throwaway env
-/// into the node SSOT — the regression #186 guarded). `is_founder` (the CA
-/// holder: `--cluster-init` on first boot or a persisted `ca-key.pem` on resume)
-/// gates it; a joiner inherits the secret over the enroll plane instead. A no-op
-/// when a secret already exists (resume) or on a non-founder. `env_secret` wins
-/// (BYO / vault); else a random 128-bit secret is minted. Returns whether it
-/// wrote one. Distinct from `resolve_api_key_secret`, which stays read-only.
+/// Idempotent: persist the TLS plane's durable API-key HMAC secret on the node
+/// that holds the cluster CA key (`<tls_dir>/ca-key.pem`); a joiner inherits the
+/// secret over the enroll plane instead. The daemon boot calls it once the
+/// node's TLS bundle is loaded ([`open_local_node`]) — the step where a node
+/// founding its own cluster comes to hold the CA — so a first start and a
+/// restart act on the same fact. The daemon boot is its one caller: the offline
+/// `auth mint` / `share` / `join` commands leave the file as they found it, so a
+/// throwaway env stays out of the node SSOT (the regression #186 guarded). A
+/// no-op when a secret already exists (resume) or on a node without the CA key.
+/// `env_secret` wins (BYO / vault); else a random 128-bit secret is minted.
+/// Returns whether it wrote one. `resolve_api_key_secret` is the read-only side.
 fn provision_api_key_secret(
     tls_dir: &std::path::Path,
-    is_founder: bool,
     env_secret: Option<String>,
 ) -> std::io::Result<bool> {
     let secret_path = tls_dir.join("api-key-secret");
-    if !is_founder || secret_path.exists() {
+    if secret_path.exists() || !tls_dir.join("ca-key.pem").exists() {
         return Ok(false);
     }
-    std::fs::create_dir_all(tls_dir)?;
     let secret = env_secret
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(generate_api_key_secret);
@@ -7440,25 +7513,26 @@ mod tests {
         );
     }
 
-    /// `resolve_api_key_secret` precedence — the (persisted-file, env) SSOT
-    /// decision. File WINS (stability, like the persisted CA); else env, used
-    /// READ-ONLY (never persisted); neither ⇒ auth-off (None). Env passed as a
-    /// param, so no process-env mutation (no parallel-test flakiness).
+    /// `resolve_api_key_secret` under TLS — the (persisted-file, env) decision.
+    /// The file is the secret (stability, like the persisted CA); a home that
+    /// holds no file takes the env, used READ-ONLY; neither ⇒ `None`. Env
+    /// passed as a param, so no process-env mutation (no parallel-test
+    /// flakiness).
     #[test]
-    fn resolve_api_key_secret_precedence() {
+    fn resolve_api_key_secret_tls_plane() {
         let dir = tempfile::tempdir().expect("tempdir");
         let p = dir.path();
         let secret_file = p.join("api-key-secret");
 
-        // 1. Neither file nor env ⇒ None (auth-off), and nothing is written.
-        assert_eq!(resolve_api_key_secret(p, None), None);
+        // 1. Neither file nor env ⇒ None, and nothing is written.
+        assert_eq!(resolve_api_key_secret(p, false, None), None);
         assert!(!secret_file.exists(), "None case must not create the file");
 
         // 2. No file + env ⇒ returns env, and is READ-ONLY: nothing is written.
         //    An offline `auth mint` passes a throwaway secret; persisting it would
         //    flip a later daemon boot's auth posture (the joiner-restart regress).
         assert_eq!(
-            resolve_api_key_secret(p, Some("from-env".into())).as_deref(),
+            resolve_api_key_secret(p, false, Some("from-env".into())).as_deref(),
             Some("from-env")
         );
         assert!(
@@ -7468,18 +7542,66 @@ mod tests {
 
         // 3. File present ⇒ file WINS even if env differs — keys minted under the
         //    persisted secret must keep resolving; env cannot silently rotate it.
-        //    In production the file is enrollment-written; seed it directly here.
+        //    In production the CA holder's start or enrollment writes the file;
+        //    seed it directly here.
         std::fs::write(&secret_file, "from-file\n").expect("seed persisted secret");
         assert_eq!(
-            resolve_api_key_secret(p, Some("different-env".into())).as_deref(),
+            resolve_api_key_secret(p, false, Some("different-env".into())).as_deref(),
             Some("from-file")
         );
 
         // 4. Empty env is treated as unset.
         let empty = tempfile::tempdir().expect("tempdir");
         assert_eq!(
-            resolve_api_key_secret(empty.path(), Some(String::new())),
+            resolve_api_key_secret(empty.path(), false, Some(String::new())),
             None
+        );
+    }
+
+    /// `resolve_api_key_secret` under `--no-tls` — the secret is the env and
+    /// nothing else. A home that also ran with TLS holds that plane's
+    /// `api-key-secret`; a plaintext start resolves exactly as a home without
+    /// the file does, so it serves open without the env and authenticates
+    /// under the env's value with it.
+    #[test]
+    fn resolve_api_key_secret_no_tls_plane() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path();
+        let secret_file = p.join("api-key-secret");
+        std::fs::write(&secret_file, "tls-plane-secret\n").expect("seed the TLS plane's secret");
+
+        // 1. The TLS plane's file alone ⇒ None: this start has no `sk-` plane.
+        assert_eq!(resolve_api_key_secret(p, true, None), None);
+
+        // 2. Env ⇒ the env's value, whatever the TLS plane's file holds.
+        assert_eq!(
+            resolve_api_key_secret(p, true, Some("from-env".into())).as_deref(),
+            Some("from-env")
+        );
+
+        // 3. Empty env is treated as unset.
+        assert_eq!(resolve_api_key_secret(p, true, Some(String::new())), None);
+
+        // 4. A home that holds no TLS directory resolves the same way.
+        let fresh = tempfile::tempdir().expect("tempdir");
+        let absent = fresh.path().join("tls");
+        assert_eq!(resolve_api_key_secret(&absent, true, None), None);
+        assert_eq!(
+            resolve_api_key_secret(&absent, true, Some("from-env".into())).as_deref(),
+            Some("from-env")
+        );
+
+        // 5. The file stays the TLS plane's secret: the same directory resolves
+        //    to it once the transport is TLS, and to the env's value under
+        //    `--no-tls`, so the two planes hold separate secrets side by side.
+        assert_eq!(
+            resolve_api_key_secret(p, false, Some("from-env".into())).as_deref(),
+            Some("tls-plane-secret")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&secret_file).expect("read the TLS plane's secret"),
+            "tls-plane-secret\n",
+            "a plaintext resolution leaves the TLS plane's file as it found it"
         );
     }
 
@@ -8135,25 +8257,39 @@ mod tests {
         assert!(minter.revoke_cert(None, &victim_pem).await.is_err());
     }
 
-    /// The founder self-provisions the durable api-key secret on the daemon boot;
-    /// a non-founder does not, resume is a no-op, an operator env is persisted
-    /// verbatim, and the tls dir is created if absent. Mirrors the daemon gate.
+    /// The node that holds the cluster CA key provisions the durable api-key
+    /// secret; a node without the key leaves the dir as it found it, resume is
+    /// a no-op, and an operator env is persisted verbatim. The gate is the
+    /// `ca-key.pem` beside the secret, so each case seeds the dir the way the
+    /// TLS bootstrap or an enrollment leaves it.
     #[test]
-    fn provision_api_key_secret_founder_only() {
-        // Non-founder ⇒ skip; nothing written.
+    fn provision_api_key_secret_follows_the_ca_key() {
+        // An enrolled joiner holds `ca.pem` and its node cert ⇒ skip; nothing
+        // written.
         let joiner = tempfile::tempdir().expect("tempdir");
+        std::fs::write(joiner.path().join("ca.pem"), "ca").expect("seed ca.pem");
+        std::fs::write(joiner.path().join("node.pem"), "node").expect("seed node.pem");
         assert!(
-            !provision_api_key_secret(joiner.path(), false, None).expect("provision"),
-            "a non-founder must not self-generate"
+            !provision_api_key_secret(joiner.path(), None).expect("provision"),
+            "a node without the CA key inherits the secret over enrollment"
         );
         assert!(!joiner.path().join("api-key-secret").exists());
 
-        // Founder + no env ⇒ mint a random 128-bit secret, creating the tls dir.
-        let fdir = tempfile::tempdir().expect("tempdir");
-        let ftls = fdir.path().join("tls");
+        // A dir the TLS bootstrap has yet to fill ⇒ skip; nothing created.
+        let unopened = tempfile::tempdir().expect("tempdir");
+        let absent = unopened.path().join("tls");
         assert!(
-            provision_api_key_secret(&ftls, true, None).expect("provision"),
-            "founder with no secret must mint one"
+            !provision_api_key_secret(&absent, Some("operator-secret".into())).expect("provision")
+        );
+        assert!(!absent.exists());
+
+        // CA holder + no env ⇒ mint a random 128-bit secret.
+        let fdir = tempfile::tempdir().expect("tempdir");
+        let ftls = fdir.path();
+        std::fs::write(ftls.join("ca-key.pem"), "ca-key").expect("seed ca-key.pem");
+        assert!(
+            provision_api_key_secret(ftls, None).expect("provision"),
+            "the CA holder with no secret must mint one"
         );
         let minted = std::fs::read_to_string(ftls.join("api-key-secret")).expect("read");
         assert_eq!(minted.len(), 32, "random secret is 32 hex chars (128 bits)");
@@ -8161,7 +8297,7 @@ mod tests {
 
         // Resume: a secret already exists ⇒ no-op; value preserved, env ignored.
         assert!(
-            !provision_api_key_secret(&ftls, true, Some("different".into())).expect("provision"),
+            !provision_api_key_secret(ftls, Some("different".into())).expect("provision"),
             "existing secret must be preserved on resume"
         );
         assert_eq!(
@@ -8169,17 +8305,24 @@ mod tests {
             minted
         );
 
-        // BYO: founder + env, no prior secret ⇒ env value persisted verbatim.
+        // BYO: CA holder + env, no prior secret ⇒ env value persisted verbatim.
         let bdir = tempfile::tempdir().expect("tempdir");
-        let btls = bdir.path().join("tls");
-        assert!(
-            provision_api_key_secret(&btls, true, Some("operator-secret".into()))
-                .expect("provision")
-        );
+        let btls = bdir.path();
+        std::fs::write(btls.join("ca-key.pem"), "ca-key").expect("seed ca-key.pem");
+        assert!(provision_api_key_secret(btls, Some("operator-secret".into())).expect("provision"));
         assert_eq!(
             std::fs::read_to_string(btls.join("api-key-secret")).expect("read"),
             "operator-secret"
         );
+
+        // What a CA holder provisions is what its TLS starts resolve, whatever
+        // the env holds afterwards — and a plaintext start of the same home
+        // resolves from the env alone.
+        assert_eq!(
+            resolve_api_key_secret(btls, false, None).as_deref(),
+            Some("operator-secret")
+        );
+        assert_eq!(resolve_api_key_secret(btls, true, None), None);
     }
 
     /// The transport-observer's relay data-privacy caution is a WARN under the
