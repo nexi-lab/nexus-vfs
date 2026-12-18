@@ -2,11 +2,19 @@
 //! original replica. The TLS founder uses either a boot-declared flat target
 //! or one founded through ZoneCreate. Neither target has a parent mount. The
 //! founder and the learner each run this build or the released daemon.
+//! A Raft message that still names the zone then reaches each node, the
+//! founder after a restart of its own, and neither brings up a replica.
+//! While a learner on this build returns, the old leader's heartbeats for the
+//! zone arrive from the moment it listens, and none reaches a replica.
 
 mod common;
 
 use std::time::Duration;
 
+use common::raft_peer::{
+    assert_deleted_zone_refuses, heartbeats_accepted_during, member_channel, member_endpoint,
+    node_id,
+};
 use common::{free_port, free_port_pair, Daemon, ZoneRuntime, LOG_FILTER};
 use kernel::kernel::vfs_proto::zone_status_response::Presence;
 use tonic::Code;
@@ -153,6 +161,9 @@ async fn check_returning_learner(founder_kind: Founder, publisher: &str, learner
             .unwrap();
         assert_eq!(receipt.outcome, "CREATED");
     }
+    // Each node's Raft id, as its peer addresses it.
+    let founder_id = node_id(&member_channel(fport, &ca, &jcert, &jkey).await).await;
+    let joiner_id = node_id(&member_channel(jport, &ca, &fcert, &fkey).await).await;
 
     // The joiner joins the victim explicitly (no mount involved): a live
     // replica exists on the joiner.
@@ -193,10 +204,44 @@ async fn check_returning_learner(founder_kind: Founder, publisher: &str, learner
     );
 
     let mut joiner2 = Daemon::spawn_binary(learner[1], &["--bind-addr", &jadv], &joiner_env);
-    joiner2
-        .wait_for_log("ZoneRuntimeService live", BUDGET)
-        .await
-        .unwrap();
+    if learner[1] == common::bin() {
+        // A leader keeps sending to a member it could not reach, so the
+        // zone's heartbeats arrive from the moment the learner listens, ahead
+        // of its read of what was deleted while it was down.
+        let (accepted, serving) = heartbeats_accepted_during(
+            joiner2.wait_for_log("ZoneRuntimeService live", BUDGET),
+            member_endpoint(jport, &ca, &fcert, &fkey),
+            ZONE,
+            founder_id,
+            joiner_id,
+        )
+        .await;
+        serving.expect("the restarted learner serves again");
+        assert_eq!(
+            accepted, 0,
+            "a heartbeat for the deleted zone reached a replica the learner had brought up"
+        );
+        // A learner on this build learns what was deleted while it was down
+        // before it acts on its disk: the replica stays closed, and the
+        // sweep ahead of every boot action removes it.
+        let log = joiner2.drain();
+        assert!(
+            !log.contains(&format!("Zone '{ZONE}' registered")),
+            "the restarted learner brought the deleted zone's replica up:\n{log}"
+        );
+        let found = log
+            .find("predates a recorded deletion")
+            .expect("the boot sweep removes the stale replica");
+        assert!(
+            found < log.find("ZoneRuntimeService live").unwrap(),
+            "the boot sweep finds the stale replica before the node serves"
+        );
+    } else {
+        joiner2
+            .wait_for_log("ZoneRuntimeService live", BUDGET)
+            .await
+            .expect("the restarted learner serves again");
+    }
     let mut j_rt = ZoneRuntime::dial_tls(jport, &ca, &jcert, &jkey, BUDGET).await;
     tokio::time::timeout(BUDGET, async {
         while victim_dir.join("raft").exists() {
@@ -228,4 +273,28 @@ async fn check_returning_learner(founder_kind: Founder, publisher: &str, learner
         "the join path refuses too — no resurrection via rejoin: {}",
         err.message()
     );
+
+    // ── Nor can a Raft message that still names the zone ──
+    // A leader keeps sending to a member it could not reach, and those sends
+    // outlive the zone. Each node is asked while it runs this build; the
+    // released daemon answers such a message by joining the zone.
+    let to_joiner = member_channel(jport, &ca, &fcert, &fkey).await;
+    if learner[1] == common::bin() {
+        // The boot sweep removed this replica a moment ago; the refusal
+        // names the recorded deletion, not that removal.
+        assert_deleted_zone_refuses(&to_joiner, ZONE, founder_id, joiner_id, &jdata).await;
+    }
+    if publisher == common::bin() {
+        // The founder removed a running replica and remembers that for a
+        // while. A restart clears the memory, and the recorded deletion
+        // still refuses.
+        drop((f_rt, founder));
+        let mut founder = Daemon::spawn(&["--bind-addr", &fadv], &founder_env);
+        founder
+            .wait_for_log("ZoneRuntimeService live", BUDGET)
+            .await
+            .expect("the restarted founder serves again");
+        let to_founder = member_channel(fport, &ca, &jcert, &jkey).await;
+        assert_deleted_zone_refuses(&to_founder, ZONE, joiner_id, founder_id, &fdata).await;
+    }
 }
