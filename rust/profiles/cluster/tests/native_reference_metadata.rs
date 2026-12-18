@@ -280,9 +280,11 @@ async fn point_batch_and_listing_observe_changes_to_the_referenced_file() {
             .expect("the prior VFS write committed a file row")
     };
     {
-        let _daemon = host.boot().await;
+        let daemon = host.boot().await;
         let mut fs = Vfs::dial_ready(host.port, BUDGET).await;
         fs.write_file(path, b"before", "").await.unwrap();
+        drop(fs);
+        daemon.stop().await;
     }
     let written_row = stored_row();
     let daemon = host.boot().await;
@@ -368,7 +370,7 @@ async fn point_batch_and_listing_observe_changes_to_the_referenced_file() {
     }
     drop(rpc);
     drop(fs);
-    drop(daemon);
+    daemon.stop().await;
     assert_eq!(
         stored_row(),
         written_row,
@@ -471,7 +473,7 @@ async fn inspect_cold_mount_authority_across_an_external_disk_swap() {
             std::fs::rename(&saved, &host.disk).unwrap();
         }
         {
-            let _daemon = host.boot().await;
+            let daemon = host.boot().await;
             let mut fs = Vfs::dial_ready(host.port, BUDGET).await;
             let file = "/agents/files/ledger";
             if boot == 0 {
@@ -479,6 +481,8 @@ async fn inspect_cold_mount_authority_across_an_external_disk_swap() {
             }
             let bytes = fs.read_file(file, "").await.unwrap();
             assert_eq!(bytes, std::fs::read(host.disk.join("ledger")).unwrap());
+            drop(fs);
+            daemon.stop().await;
         }
         let mut image = Vec::new();
         for (zone, key) in [

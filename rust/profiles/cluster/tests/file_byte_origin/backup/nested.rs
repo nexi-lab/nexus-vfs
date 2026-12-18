@@ -45,7 +45,7 @@ async fn both_zone_backups_preserve_their_version_of_one_nested_filename() {
         assert!(files.read_file(first_path, "").await.unwrap() == parent_body);
     }
     {
-        let (_daemon, _operator, mut files) = open_node(&prior, &original, port).await;
+        let (daemon, operator, mut files) = open_node(&prior, &original, port).await;
         files
             .write_file(second_path, &target_body, "")
             .await
@@ -67,6 +67,8 @@ async fn both_zone_backups_preserve_their_version_of_one_nested_filename() {
         row.created_at = "2020-04-11T01:02:03Z".into();
         let updated = catalog.put_metadata(row).await.unwrap();
         assert!(updated.success, "{updated:?}");
+        drop((catalog, files, operator));
+        daemon.stop().await;
     }
 
     let copy = temp.path().join("copy");
@@ -143,7 +145,7 @@ async fn both_zone_backups_preserve_their_version_of_one_nested_filename() {
     }
     fs::rename(restored.join("disk"), restored.join("external-backup")).unwrap();
     {
-        let (_daemon, mut operator, mut files) = open_node(common::bin(), &restored, port).await;
+        let (daemon, mut operator, mut files) = open_node(common::bin(), &restored, port).await;
         for path in [first_path, second_path] {
             assert!(files.read_file(path, "").await.unwrap() == target_body);
         }
@@ -166,6 +168,8 @@ async fn both_zone_backups_preserve_their_version_of_one_nested_filename() {
             "recovery-required"
         );
         assert!(files.read_file(first_path, "").await.unwrap() == target_body);
+        drop((files, operator));
+        daemon.stop().await;
     }
     let restored_rows = json_output(inspect(&restored.join("data"), "catalog", &["--mounts"]));
     assert_eq!(restored_rows["published_mounts"], original_rows);

@@ -196,7 +196,7 @@ fn upgrade_member(voter: bool) {
         verify_activation_after_election(&mut members, &rolling, &config);
     } else {
         activate(&leader, &leader_url, &peer_url, &config);
-        drop(current);
+        rt.block_on(current.stop());
         leader.shutdown();
     }
     let store = RaftStorage::open(rolling.data.join(ZONE).join("raft")).unwrap();
@@ -379,7 +379,7 @@ fn verify_activation_after_election(
         let daemon = rolling.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
         let mut reader = client(&rolling.endpoint(), config).await;
         await_local_marker(&mut reader, "after-activation").await;
-        drop(daemon);
+        daemon.stop().await;
     });
     for (_, manager) in members.iter() {
         manager.shutdown();
