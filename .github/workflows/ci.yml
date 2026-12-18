@@ -16,7 +16,8 @@ jobs:
   native-suites:
     name: Native functional suites / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    # Covers a build from an empty cache and every suite on the slowest runner.
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
