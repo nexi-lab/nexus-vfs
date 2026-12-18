@@ -25,6 +25,11 @@ use tempfile::TempDir;
 pub const ZONE: &str = "sharedzone";
 pub const BUDGET: Duration = Duration::from_secs(30);
 
+/// Print what the members log. The test harness shows it for a failing test.
+fn show_member_logs() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+}
+
 fn random_node_id() -> u64 {
     loop {
         let id = rand::random::<u64>();
@@ -65,6 +70,7 @@ impl Node {
     /// Start (or restart) this node. `seeds` are the operator `--peers`. A
     /// previous run released the data dir when its `shutdown` returned.
     pub async fn start(&self, seeds: Vec<String>) -> Arc<ZoneManager> {
+        show_member_logs();
         wait_until_bindable(&self.bind).await;
         ZoneManager::with_node_id(
             "zone-cluster",
@@ -140,6 +146,7 @@ impl Witness {
     }
 
     async fn serve(&self, registry: WitnessZoneRegistry) -> RunningWitness {
+        show_member_logs();
         wait_until_bindable(&self.bind).await;
         let registry = Arc::new(registry);
         let server = RaftWitnessServer::new(
