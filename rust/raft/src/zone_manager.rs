@@ -620,7 +620,9 @@ impl PreparedZoneManager {
         // all: `root`, whose DT_MOUNT entries define the namespace, and — for
         // offline tooling — exactly the zone it was told to touch.
         let eager: Vec<String> = match &load_policy {
-            ZoneLoadPolicy::OnDemand => vec![contracts::ROOT_ZONE_ID.to_string()],
+            ZoneLoadPolicy::OnDemand | ZoneLoadPolicy::OnDemandAfterDeletions => {
+                vec![contracts::ROOT_ZONE_ID.to_string()]
+            }
             ZoneLoadPolicy::Only(zone_ids) => zone_ids.clone(),
         };
         registry
