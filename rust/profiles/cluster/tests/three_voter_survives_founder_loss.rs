@@ -90,6 +90,31 @@ async fn await_voting_majority(all: [&str; 3], online: &[&str]) -> BTreeMap<Stri
     }
 }
 
+/// An election is in the log of each member that went through it: one
+/// survivor reports that it leads the zone, the other that it follows it.
+async fn await_named_election(survivors: [(&Daemon, &str); 2], membership: &BTreeMap<String, u64>) {
+    let line = |role: &str, leader: u64| {
+        format!("raft leadership changed zone={ZONE} role={role} leader={leader} ")
+    };
+    let [first, second] = survivors.map(|(daemon, address)| {
+        let id = membership[&format!("http://{address}")];
+        (daemon, id)
+    });
+    let named = |(leader, id): (&Daemon, u64), (follower, _): (&Daemon, u64)| {
+        leader.log_contains(&line("Leader", id)) && follower.log_contains(&line("Follower", id))
+    };
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    while !(named(first, second) || named(second, first)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "neither survivor's log names the other's election:\n{}\n{}",
+            first.0.drain(),
+            second.0.drain()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn await_entry(client: &mut Vfs, mailbox: &str, offset: u64, data: &[u8]) {
     let deadline = tokio::time::Instant::now() + BUDGET;
     loop {
@@ -268,6 +293,7 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
     drop(founder);
 
     assert_eq!(await_voting_majority(all, &pair).await, membership);
+    await_named_election([(&j1, &j1adv), (&j2, &j2adv)], &membership).await;
     let renewal = j1c.try_lock(&seat, &holder, ttl_ms).await.unwrap();
     assert_eq!(
         renewal.as_ref(),

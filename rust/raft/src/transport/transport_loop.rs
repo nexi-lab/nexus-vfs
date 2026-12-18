@@ -25,6 +25,8 @@
 //!                                              └──────────────────┘
 //! ```
 
+mod round_report;
+
 use super::client::{ClientConfig, RaftClient, RaftClientPool};
 use super::proto::nexus::raft::EcReplicationEntry;
 use super::snapshot_transfer::{Pacing, Route, SnapshotTransfers};
@@ -630,6 +632,7 @@ pub struct TransportLoop<S: StateMachine + 'static> {
     /// Per-peer send-failure tracking behind the quorum-at-risk WARN.
     /// Ephemeral diagnostic state — never persisted, never feeds raft.
     quorum_health: QuorumHealth,
+    slow_rounds: round_report::SlowRounds,
     /// Members whose last message had no route, warned about once. An id
     /// leaves the set when it routes again, so losing a route warns once per
     /// loss rather than once per message. Ephemeral diagnostic state.
@@ -685,6 +688,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             ec_completion_tx,
             ec_completion_rx,
             quorum_health: QuorumHealth::default(),
+            slow_rounds: Default::default(),
             unrouted: HashSet::new(),
             held_back: HashMap::new(),
             appends: HashMap::new(),
@@ -887,6 +891,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             // 2. Advance raft state + apply entries + get outgoing messages
             match self.driver.advance().await {
                 Ok(messages) => {
+                    self.report_round();
                     self.refresh_append_progress();
                     if !messages.is_empty() {
                         self.send_messages_fire_and_forget(messages);
@@ -911,6 +916,37 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
         // The driver — owner of the raft storage and the state machine — drops
         // with `self`; a snapshot reader still running is the last other holder.
         self.snapshot_readers.shutdown().await;
+    }
+
+    /// Log the leadership the latest round came to see, and rounds slow
+    /// enough to cost this zone an election.
+    fn report_round(&mut self) {
+        let round = *self.driver.round();
+        if let Some(seen) = round.leadership {
+            tracing::info!(
+                zone = %self.zone_id,
+                role = ?seen.role,
+                leader = seen.leader,
+                term = seen.term,
+                "raft leadership changed"
+            );
+        }
+        let limit = self.driver.config().shortest_election_timeout();
+        if let Some(report) = self.slow_rounds.observe(&round, limit, Instant::now()) {
+            let slowest = report.slowest;
+            tracing::warn!(
+                zone = %self.zone_id,
+                rounds = report.rounds,
+                election_timeout_ms = limit.as_millis() as u64,
+                slowest_ms = slowest.total.as_millis() as u64,
+                append_ms = slowest.append.as_millis() as u64,
+                hard_state_ms = slowest.hard_state.as_millis() as u64,
+                apply_ms = slowest.apply.as_millis() as u64,
+                applied = slowest.applied,
+                compaction_ms = slowest.compaction.as_millis() as u64,
+                "raft rounds outlasted the shortest election timeout"
+            );
+        }
     }
 
     /// Select routes for this zone's current Raft members. Learned or retained
