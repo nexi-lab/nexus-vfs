@@ -134,6 +134,9 @@ pub use zone_op_journal::ZoneOpJournal;
 #[cfg(all(feature = "grpc", has_protos))]
 pub use zone_runtime::{ZoneRuntimeBackend, ZoneRuntimeError};
 
+#[cfg(feature = "grpc")]
+pub mod stop_request;
+
 /// gRPC transport layer (requires `grpc` feature).
 ///
 /// This module provides network transport for Raft messages using gRPC.
