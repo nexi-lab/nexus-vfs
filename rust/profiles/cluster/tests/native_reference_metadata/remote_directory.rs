@@ -1,7 +1,30 @@
 use super::{common, observe_external_changes, start_host, wait_for_writer, DiskHost, Vfs, BUDGET};
 use common::{free_port_pair, Daemon};
-use kernel::kernel::vfs_proto::{nexus_vfs_service_client::NexusVfsServiceClient, ReaddirRequest};
+use kernel::kernel::vfs_proto::{
+    nexus_vfs_service_client::NexusVfsServiceClient, ReadRequest, ReaddirRequest,
+};
 use tonic::transport::Channel;
+
+fn error_code(payload: &[u8]) -> i64 {
+    let envelope: serde_json::Value = serde_json::from_slice(payload).unwrap();
+    envelope["code"].as_i64().unwrap()
+}
+
+async fn read_error_code(rpc: &mut NexusVfsServiceClient<Channel>, path: &str) -> i64 {
+    let response = rpc
+        .read(ReadRequest {
+            path: path.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        response.is_error && response.content.is_empty(),
+        "{path}: {response:?}"
+    );
+    error_code(&response.error_payload)
+}
 
 async fn listing_error_code(rpc: &mut NexusVfsServiceClient<Channel>, path: &str) -> i64 {
     let response = rpc
@@ -16,8 +39,7 @@ async fn listing_error_code(rpc: &mut NexusVfsServiceClient<Channel>, path: &str
         response.is_error && response.entries.is_empty(),
         "{path}: {response:?}"
     );
-    let envelope: serde_json::Value = serde_json::from_slice(&response.error_payload).unwrap();
-    envelope["code"].as_i64().unwrap()
+    error_code(&response.error_payload)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -101,8 +123,8 @@ async fn a_remote_directory_requires_a_response_from_its_filesystem() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "qualifies the peer-shared directory with two signed native exports"]
-async fn both_exporters_can_list_and_read_distinct_files_at_the_same_mount() {
+#[ignore = "requires a signed local connector on both exporters"]
+async fn exporters_without_a_registered_disk_share_authored_files_and_serve_only_their_own() {
     let first = DiskHost::new();
     let second = DiskHost::new();
     let _provider = first.boot().await;
@@ -114,62 +136,68 @@ async fn both_exporters_can_list_and_read_distinct_files_at_the_same_mount() {
         .unwrap();
     let mut left = Vfs::dial_ready(first.port, BUDGET).await;
     let mut right = Vfs::dial_ready(second.port, BUDGET).await;
-    let mut rpc = NexusVfsServiceClient::connect(second.endpoint())
+    let mut left_rpc = NexusVfsServiceClient::connect(first.endpoint())
         .await
         .unwrap();
+    let mut right_rpc = NexusVfsServiceClient::connect(second.endpoint())
+        .await
+        .unwrap();
+    // A file written through VFS is a row of the zone both members replicate.
     let control = "/agents/files/control";
     left.write_file(control, b"joined", "").await.unwrap();
-    wait_for_writer(&mut rpc, control, &origin).await;
+    wait_for_writer(&mut right_rpc, control, &origin).await;
+    assert_eq!(left.read_file(control, "").await.unwrap(), b"joined");
     assert_eq!(right.read_file(control, "").await.unwrap(), b"joined");
 
+    // A file created on one exporter's disk is known to that exporter alone:
+    // these nodes keep the released format, in which no disk is registered
+    // with the zone, so each answers from the zone's rows and its own disk.
     let root = "/agents/files";
     let left_dir = "/agents/files/left";
     let right_dir = "/agents/files/right";
     let left_file = format!("{left_dir}/note");
     let right_file = format!("{right_dir}/note");
-    let left_bytes = b"left source";
-    let right_bytes = b"right source";
-    for (host, client, directory, path, bytes) in [
-        (&first, &mut left, "left", left_dir, left_bytes.as_slice()),
+    std::fs::create_dir(first.disk.join("left")).unwrap();
+    std::fs::write(first.disk.join("left/note"), b"left source").unwrap();
+    std::fs::create_dir(second.disk.join("right")).unwrap();
+    std::fs::write(second.disk.join("right/note"), b"right source").unwrap();
+    let missing = i64::from(contracts::constants::RPC_FILE_NOT_FOUND);
+    for (client, rpc, own_dir, own_file, own_bytes, other_file) in [
         (
-            &second,
+            &mut left,
+            &mut left_rpc,
+            left_dir,
+            &left_file,
+            b"left source".as_slice(),
+            &right_file,
+        ),
+        (
             &mut right,
-            "right",
+            &mut right_rpc,
             right_dir,
-            right_bytes.as_slice(),
+            &right_file,
+            b"right source".as_slice(),
+            &left_file,
         ),
     ] {
-        let native = host.disk.join(directory);
-        std::fs::create_dir(&native).unwrap();
-        std::fs::write(native.join("note"), bytes).unwrap();
-        assert!(client
-            .readdir_names(root, "")
-            .await
-            .unwrap()
-            .iter()
-            .any(|name| name == path));
+        let mut listed = client.readdir_names(root, "").await.unwrap();
+        listed.sort();
+        assert_eq!(listed, [control, own_dir]);
         assert_eq!(
-            client.readdir_names(path, "").await.unwrap(),
-            vec![format!("{path}/note")]
+            client.readdir_names(own_dir, "").await.unwrap(),
+            [own_file.as_str()]
         );
-    }
+        assert_eq!(client.read_file(own_file, "").await.unwrap(), own_bytes);
 
-    read_both_disks(
-        &mut left,
-        &mut right,
-        root,
-        [left_dir, right_dir],
-        [
-            (&left_file, left_bytes.as_slice()),
-            (&right_file, right_bytes.as_slice()),
-        ],
-    )
-    .await
-    .unwrap();
-    assert!(!first.disk.join("right/note").exists());
-    assert!(!second.disk.join("left/note").exists());
+        assert_eq!(read_error_code(rpc, other_file).await, missing);
+        let other = client.stat(other_file, "").await.unwrap();
+        assert!(!other.found && !other.is_error, "{other:?}");
+    }
+    assert!(!first.disk.join("right").exists());
+    assert!(!second.disk.join("left").exists());
 }
 
+#[cfg(feature = "http-api")]
 pub(super) async fn read_both_disks(
     left: &mut Vfs,
     right: &mut Vfs,
