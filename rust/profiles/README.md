@@ -151,11 +151,6 @@ the same bytes. Every new revision still builds and measures all four native
 artifacts in source CI. Caps are fixed at 103% of these observations, rounded up
 to 64 KiB. The workflow limits above remain the SSOT.
 
-The shared release builder removes private Mach-O and ELF symbols before the
-workflow measures and packages each macOS or Linux binary. It compares external
-symbol names and types, plus the dynamic symbol table on ELF, before replacing
-the build output.
-
 On Windows x86_64, enabling the authenticated managed-child startup increased
 the pinned-toolchain artifact from 21,480,960 bytes on `23c46f9a0` to 21,565,952
 bytes on `d0c524b9a`. The candidate exceeded the previous cap by 4,608 bytes.
@@ -164,6 +159,24 @@ Windows workflow reapplies the existing 103% policy with 64 KiB rounding and
 still qualifies the resulting executable.
 [Protected main build](https://github.com/nexi-lab/nexus-vfs/actions/runs/49382468669/job/151984545513) ·
 [Measured candidate build](https://github.com/nexi-lab/nexus-vfs/actions/runs/49486160471/job/152341284672)
+
+### Stripped release binaries
+
+The release profile strips the cluster package's binaries: `strip = "symbols"`
+in `[profile.release.package.nexus-cluster]` of the workspace `Cargo.toml`. The
+executable Cargo links is the one the workflow measures and packages. The
+workflow holds the profile to it on both platforms that carry a symbol table:
+the Linux binary has no `.symtab` section, and the Linux and macOS caps are 103%
+of the stripped measurements, rounded up to 64 KiB.
+
+| Target | Stripped bytes | Cap bytes |
+| --- | ---: | ---: |
+| Linux x86_64 | 18,028,480 | 18,612,224 |
+| macOS ARM64 | 14,544,160 | 15,007,744 |
+| macOS x86_64 | 16,451,568 | 16,973,824 |
+
+The measured source is `5e233d98f` ([run 50273810464](https://github.com/nexi-lab/nexus-vfs/actions/runs/50273810464)).
+The Windows cap is the managed-child measurement above.
 
 ## Adding a new dependency
 
