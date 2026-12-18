@@ -103,7 +103,8 @@ async fn exercise_original_enrollment(identified: bool) {
             .unwrap();
         assert!(result.success, "{result:?}");
         previous = Some(stage);
-        drop((library, operator, daemon));
+        drop((library, operator));
+        daemon.stop().await;
         if identified && stage == "upgrade" {
             let working = image(&founder.data, "library");
             let doc = home.path().join("before-rollback.json");
@@ -215,7 +216,8 @@ async fn exercise_original_enrollment(identified: bool) {
     } else {
         None
     };
-    drop((operator, daemon));
+    drop(operator);
+    daemon.stop().await;
 
     let target = image(&founder.data, "library");
     let evidence = home.path().join("target.json");

@@ -65,7 +65,8 @@ async fn a_restored_parent_serves_only_its_original_target_history() {
             files.stream_read_at(path, 0, "").await.unwrap().data,
             edition.as_bytes()
         );
-        drop((files, rt, daemon));
+        drop((files, rt));
+        daemon.stop().await;
 
         let root = stopped_mounts(&data, &env, "root");
         let row = root["published_mounts"]

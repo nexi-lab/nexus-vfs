@@ -384,7 +384,7 @@ async fn stopped_mount_inventory_requires_the_committed_parent_namespace() {
     .await
     .unwrap();
     drop(client);
-    drop(daemon);
+    daemon.stop().await;
     std::fs::copy(&sm, &earlier).unwrap();
 
     let mut daemon = Daemon::spawn(&args, &env);
@@ -399,7 +399,7 @@ async fn stopped_mount_inventory_requires_the_committed_parent_namespace() {
     .unwrap();
     release_after_election(&mut client, "parent", "/old", "remove-old").await;
     drop(client);
-    drop(daemon);
+    daemon.stop().await;
     let current = stopped_mounts(&data, &env, "parent");
     let expected = &current["published_mounts"];
     assert_eq!(expected.as_array().unwrap().len(), 1);
@@ -442,7 +442,7 @@ async fn stopped_mount_inventory_requires_the_committed_parent_namespace() {
         .await
         .unwrap();
     drop(client);
-    drop(daemon);
+    daemon.stop().await;
     assert_eq!(
         stopped_mounts(&data, &env, "parent")["published_mounts"],
         *expected
@@ -521,7 +521,7 @@ async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
         "{out} {err}"
     );
     drop(rt);
-    drop(founder);
+    founder.stop().await;
 
     let retained = tmp.path().join("stopped-books");
     std::fs::rename(data.join("books"), &retained).unwrap();
@@ -704,6 +704,7 @@ async fn ordinary_reads_check_a_restored_parents_current_grant() {
             .await
             .unwrap();
         assert!(!daemon.log_contains("VFS data plane ready"));
+        daemon.stop().await;
     }
     let held = stopped_mounts(&data, &e, "books");
     assert!(held["published_mounts"]
@@ -780,7 +781,7 @@ async fn upgrade_preserves_a_released_nested_mount_on_an_offline_parent() {
         .unwrap();
     assert_eq!(original.mount.unwrap().i_links_count, 1);
     drop(rt);
-    drop(founder);
+    founder.stop().await;
 
     let books = tmp.path().join("stopped-books");
     std::fs::rename(data.join("books"), &books).unwrap();

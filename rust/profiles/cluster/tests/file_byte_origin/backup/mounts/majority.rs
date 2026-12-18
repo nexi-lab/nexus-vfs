@@ -53,7 +53,8 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
     files.write_file(public, &original, "").await.unwrap();
     let version = file_version(&mut files, public).await;
     assert!(files.read_file(public, "").await.unwrap() == original);
-    drop((files, daemon));
+    drop(files);
+    daemon.stop().await;
 
     // Two valid cuts with identical file heads but different Raft histories.
     let older = home.path().join("older");
@@ -66,7 +67,8 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
     }
     let mut files = a.files(BUDGET).await;
     assert_eq!(file_version(&mut files, public).await, version);
-    drop((files, daemon));
+    drop(files);
+    daemon.stop().await;
 
     let parent = image(&a.data, "catalog");
     let target = image(&a.data, "library");
