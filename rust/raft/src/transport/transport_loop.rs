@@ -2050,15 +2050,12 @@ pub(super) mod tests {
         assert_eq!(recipients(&transport), vec![2]);
         assert!(handle.is_replication_member(2));
         transport.ec_peer_state.insert(2, mk_peer_state(7));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !handle.is_leader() {
-                transport.driver.process_messages();
-                transport.driver.advance().await.unwrap();
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("single voter becomes leader");
+        // The zone's only voter leads from construction. Its opening rounds
+        // run here and send nothing.
+        assert!(handle.is_leader());
+        while transport.driver.has_ready() {
+            transport.driver.advance().await.unwrap();
+        }
         let caller = handle.clone();
         let change = tokio::spawn(async move {
             caller
@@ -2161,13 +2158,10 @@ pub(super) mod tests {
         // The learner never answers: with no window it is given up at once
         // and compacted past.
         transport.driver.set_progress_window(Duration::ZERO);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !handle.is_leader() {
-                drive(&mut transport).await;
-            }
-        })
-        .await
-        .expect("single voter becomes leader");
+        assert!(handle.is_leader());
+        while transport.driver.has_ready() {
+            drive(&mut transport).await;
+        }
         for i in 0..12 {
             handle
                 .propose_ec(Command::SetMetadata {
@@ -2543,16 +2537,12 @@ pub(super) mod tests {
             2,
             NodeAddress::new(2, format!("http://{}", silent.local_addr().unwrap())),
         );
-        // Elected without sending anything: the tests send what they mean to.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !handle.is_leader() {
-                transport.driver.process_messages();
-                transport.driver.advance().await.unwrap();
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("single voter becomes leader");
+        // The zone's only voter leads from construction. Its opening rounds
+        // run here and send nothing: the tests send what they mean to.
+        assert!(handle.is_leader());
+        while transport.driver.has_ready() {
+            transport.driver.advance().await.unwrap();
+        }
         assert!(transport.driver.last_log_index() >= 1);
         (directory, handle, transport, silent)
     }

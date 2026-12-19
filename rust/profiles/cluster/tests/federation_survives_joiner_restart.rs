@@ -17,6 +17,10 @@
 //! client verifies the REAL read path (stat + read content), not just a log.
 
 mod common;
+#[path = "federation_survives_joiner_restart/quorum.rs"]
+mod quorum;
+#[path = "common/raft_member.rs"]
+mod raft_member;
 
 use std::time::Duration;
 
@@ -26,6 +30,8 @@ const ZONE: &str = "sharedzone";
 const MOUNT: &str = "/agents";
 const MINT_SECRET: &str = "joiner-restart-probe-secret";
 const BUDGET: Duration = Duration::from_secs(90);
+/// What a node logs for each zone it waits on before it announces readiness.
+const HOLDING: &str = "holding the data plane closed";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn declared_learner_projects_only_its_zones_across_restart() {
@@ -365,8 +371,8 @@ async fn replication_survives_a_joiner_dropped_before_the_mount_is_durable() {
 
 /// A learner restarted while the only voter of its zone is away recovers its
 /// mounts from another learner and finds them where it applied them, as the
-/// released daemon does. It waits for the voter and serves again once the
-/// voter is back.
+/// released daemon does. It waits for the voter and serves again as soon as
+/// it hears the voter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_learner_restarted_without_the_zone_voter_waits_and_serves_when_it_returns() {
     use nexus_raft::identity::{load, persist_peers, persist_zone_intent, IdentityZoneRole};
@@ -430,13 +436,21 @@ async fn a_learner_restarted_without_the_zone_voter_waits_and_serves_when_it_ret
         .await
         .expect("the learner mounts the zone its peer reports while the voter is away");
     restarted
-        .wait_for_log("holding the data plane closed", BUDGET)
+        .wait_for_log(HOLDING, BUDGET)
         .await
         .expect("a learner whose zone has no voter waits for one");
     assert!(
         !restarted.log_contains("VFS data plane ready"),
         "a zone without a voter admits no write, so the learner is not ready"
     );
+
+    // The learner says what it waits for once every 10 s. The voter returns
+    // right after one report, with that interval ahead.
+    let reports = restarted.drain().matches(HOLDING).count();
+    restarted
+        .wait_for_log_count(HOLDING, reports + 1, BUDGET)
+        .await
+        .expect("the learner keeps reporting the zone it waits for");
 
     // The voter returns, and the same learner process serves the zone again.
     let mut founder = Daemon::spawn(&["--bind-addr", &fadv], &fenv);
@@ -448,6 +462,17 @@ async fn a_learner_restarted_without_the_zone_voter_waits_and_serves_when_it_ret
         .wait_ready(BUDGET)
         .await
         .expect("the waiting learner serves once its voter is back");
+    // The learner looks for the leader ten times a second, so its readiness
+    // follows the leader it hears and does not wait for its next report.
+    let heard = format!("raft leadership changed zone={ZONE} role=Follower leader=");
+    let waited = restarted
+        .logged_between(&heard, "VFS data plane ready")
+        .expect("the learner logged the leader it heard and its readiness");
+    assert!(
+        waited < 5.0,
+        "the learner announced readiness {waited:.3} s after it heard the zone's leader:\n{}",
+        restarted.drain()
+    );
     let mut a = Vfs::dial_ready(aport, BUDGET).await;
     assert_eq!(a.read_file(&before, "").await.unwrap(), b"before");
     let after = format!("{MOUNT}/after.txt");

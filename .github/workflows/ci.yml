@@ -64,6 +64,8 @@ jobs:
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: |
           .github/scripts/named-tests.sh first_mount:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin -- --test-threads=1
+      - name: Recover a joined mount after losing its target quorum
+        run: '.github/scripts/named-tests.sh quorum:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test federation_survives_joiner_restart'
       - name: Recover membership without the gRPC transport
         if: runner.os == 'Linux'
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --no-default-features --features consensus --test test_membership_recovery

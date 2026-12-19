@@ -310,6 +310,34 @@ async fn old_daemon_cannot_downgrade_a_qualified_mount_to_a_name() {
     assert_eq!(release.outcome, "UNMOUNTED");
 }
 
+/// The readers a member records its own store of `library` as prepared for.
+/// A learner lays its replica down when the leader first reaches it, which
+/// its admission does not wait for; this read does.
+async fn prepared_readers(member: &Member, budget: Duration) -> Vec<i32> {
+    use nexus_raft::transport::{ClientConfig, RaftApiClient, TransportError};
+    let config = ClientConfig {
+        tls: lib::transport_primitives::SharedTlsConfig::new(Some(member.tls.clone())),
+        ..Default::default()
+    };
+    let mut replica = RaftApiClient::connect(&member.endpoint(), config)
+        .await
+        .unwrap()
+        .with_zone_id("library".into());
+    tokio::time::timeout(budget, async {
+        loop {
+            match replica.get_cluster_info().await {
+                Ok(info) => return info.storage_readers.unwrap().prepared,
+                Err(TransportError::Status(absent)) if absent.code() == tonic::Code::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    })
+    .await
+    .expect("the member holds its replica")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
 async fn first_grant_waits_for_the_released_target_learner_before_publication() {
@@ -405,20 +433,8 @@ async fn first_grant_waits_for_a_target_learner_that_may_not_upgrade() {
     let row = parent.get_metadata(SLOT, "sharedzone", true).await.unwrap();
     assert!(matches!(row.result.and_then(|r| r.result),
         Some(QueryValue::GetMetadataResult(row)) if row.metadata.is_none()));
-    let config = nexus_raft::transport::ClientConfig {
-        tls: lib::transport_primitives::SharedTlsConfig::new(Some(keeping.tls.clone())),
-        ..Default::default()
-    };
-    let readers = nexus_raft::transport::RaftApiClient::connect(&keeping.endpoint(), config)
-        .await
-        .unwrap()
-        .with_zone_id("library".into())
-        .get_cluster_info()
-        .await
-        .unwrap()
-        .storage_readers
-        .unwrap();
-    assert!(readers.prepared.is_empty(), "{readers:?}");
+    let prepared = prepared_readers(&keeping, BUDGET).await;
+    assert!(prepared.is_empty(), "{prepared:?}");
 
     drop(kept);
     keeping.env.pop();
@@ -444,7 +460,7 @@ async fn first_grant_waits_for_a_target_learner_that_may_not_upgrade() {
 #[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
 async fn a_member_in_the_released_format_cannot_delete_a_zone_another_member_took_out_of_it() {
     use kernel::kernel::vfs_proto::zone_status_response::Presence;
-    use nexus_raft::transport::{proto::StorageReader, ClientConfig, RaftApiClient};
+    use nexus_raft::transport::proto::StorageReader;
     const BUDGET: Duration = Duration::from_secs(60);
     const SLOT: &str = "/agents/qualified-library";
     const OP: &str = "publish-library";
@@ -475,29 +491,15 @@ async fn a_member_in_the_released_format_cannot_delete_a_zone_another_member_too
         .await
         .is_err());
     assert!(target.get_mount_target().await.unwrap().is_none());
-    let readers = async |member: &Member| {
-        let config = ClientConfig {
-            tls: lib::transport_primitives::SharedTlsConfig::new(Some(member.tls.clone())),
-            ..Default::default()
-        };
-        RaftApiClient::connect(&member.endpoint(), config)
-            .await
-            .unwrap()
-            .with_zone_id("library".into())
-            .get_cluster_info()
-            .await
-            .unwrap()
-            .storage_readers
-            .unwrap()
-            .prepared
-    };
     let mount_reader = StorageReader::ManagedMountTargetV1 as i32;
-    assert!(readers(&prepared).await.contains(&mount_reader));
+    assert!(prepared_readers(&prepared, BUDGET)
+        .await
+        .contains(&mount_reader));
 
     drop(old);
     rolling.env.push((common::STORAGE_UPGRADE, "false".into()));
     let kept = rolling.start(bin, "discovery", BUDGET).await;
-    assert!(readers(&rolling).await.is_empty());
+    assert!(prepared_readers(&rolling, BUDGET).await.is_empty());
     let mut member = rolling.operator(BUDGET).await;
     let refused = common::after_election(BUDGET, async || {
         member.zone_deprovision("library", DELETE, "").await
