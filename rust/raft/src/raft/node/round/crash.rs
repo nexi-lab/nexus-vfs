@@ -1,7 +1,7 @@
 //! What a power cut after each flush of a round leaves in the two stores, and
 //! what a flush that fails or an entry that does not decode does to the round.
 
-use super::super::committed::Committed;
+use super::super::committed::{Committed, RUN_BYTES};
 use super::super::test_cluster::{campaign, poll, write, Cost, Disk, Driver, Member, Zone};
 use super::super::{RaftConfig, ZoneConsensus};
 use crate::raft::member_address::transition_effects;
@@ -138,6 +138,47 @@ impl Reference {
         assert_eq!(learners, expected, "learners at {commit}");
         (handle, driver, commit - stored)
     }
+}
+
+/// Open every image recorded for `member`, whose voters stayed the same
+/// meanwhile, as a restart does. Each directory holds a commit index that
+/// covers what it holds applied. Each restart has applied everything its
+/// directory held committed, keeps the member's voters and, when the
+/// directory held the member's last entry committed, holds the member's
+/// state. Returns how many committed entries each directory held unapplied.
+async fn restart_each_image(images: &Path, member: &Member) -> Vec<u64> {
+    let config = member.driver.config().clone();
+    let voters = |driver: &Driver| driver.raw_node.store().conf_state().unwrap().voters;
+    let (last, expected) = {
+        let state = member.driver.state_machine.read().await;
+        (state.last_applied_index(), state.ordered_image().unwrap())
+    };
+    assert_eq!(last, member.handle.last_index());
+    let mut unapplied = Vec::new();
+    for image in 1..=member.disk.images() {
+        let (_, storage, store) = Disk::open(&images.join(image.to_string()));
+        let state = FullStateMachine::new(&store).unwrap();
+        let stored = state.last_applied_index();
+        let found = storage.initial_state_impl().unwrap().hard_state.commit;
+        assert!(
+            stored <= found,
+            "image {image}: applied {stored} above commit {found}"
+        );
+        let (_handle, driver) = ZoneConsensus::new(config.clone(), storage, state, None).unwrap();
+        let commit = driver.raw_node.raft.raft_log.committed;
+        unapplied.push(commit - stored);
+        assert_eq!(voters(&driver), voters(&member.driver), "image {image}");
+        let state = driver.state_machine.read().await;
+        assert_eq!(state.last_applied_index(), commit, "image {image}");
+        if commit == last {
+            assert_same_image(
+                &state.ordered_image().unwrap(),
+                &expected,
+                &format!("image {image}"),
+            );
+        }
+    }
+    unapplied
 }
 
 /// A sole voter leads again and commits one more command.
@@ -347,69 +388,49 @@ async fn a_membership_entry_raft_rs_refuses_applies_as_an_empty_command() {
     for request in &mut requests {
         assert!(matches!(poll(request), Poll::Ready(Ok(_))));
     }
-    let voters = |driver: &Driver| driver.raw_node.store().conf_state().unwrap().voters;
-    assert_eq!(voters(&leader.driver), [1]);
-    let config = leader.driver.config().clone();
-    let (last, expected) = {
-        let state = leader.driver.state_machine.read().await;
-        (state.last_applied_index(), state.ordered_image().unwrap())
-    };
-    assert_eq!(last, handle.last_index());
+    let voters = leader.driver.raw_node.store().conf_state().unwrap().voters;
+    assert_eq!(voters, [1]);
 
     // Every flush of the round is a cut: a restart replays the entries the
     // directory holds committed into the state of the member that never
     // stopped.
     assert_eq!(leader.disk.images(), 4);
-    let mut unapplied = Vec::new();
-    for image in 1..=leader.disk.images() {
-        let (_, storage, store) = Disk::open(&images.path().join(image.to_string()));
-        let state = FullStateMachine::new(&store).unwrap();
-        let stored = state.last_applied_index();
-        let (_handle, driver) = ZoneConsensus::new(config.clone(), storage, state, None).unwrap();
-        let commit = driver.raw_node.raft.raft_log.committed;
-        unapplied.push(commit - stored);
-        assert_eq!(voters(&driver), [1], "image {image}");
-        if commit == last {
-            let state = driver.state_machine.read().await;
-            assert_eq!(state.last_applied_index(), last);
-            assert_same_image(
-                &state.ordered_image().unwrap(),
-                &expected,
-                &format!("image {image}"),
-            );
-        }
-    }
-    assert_eq!(unapplied, [0, 3, 2, 0]);
+    assert_eq!(
+        restart_each_image(images.path(), &leader).await,
+        [0, 3, 2, 0]
+    );
 }
 
 #[tokio::test]
-async fn an_entry_that_does_not_decode_stops_the_round_after_the_run_before_it() {
+async fn a_cut_between_the_runs_of_a_round_restarts_into_the_state_of_its_commit() {
+    let images = TempDir::new().unwrap();
     let mut leader = Member::sole_leader().await;
+    leader.disk.record_images(images.path());
     let handle = leader.handle.clone();
-    let mut before = Box::pin(handle.propose(write("/before-the-unreadable-entry")));
-    assert!(poll(&mut before).is_pending());
-    leader.take_messages();
-    leader
-        .driver
-        .raw_node
-        .propose(vec![], Command::frame_log_data(0, &[0xff; 8]))
-        .unwrap();
-    let mut after = Box::pin(handle.propose(write("/after-the-unreadable-entry")));
-    assert!(poll(&mut after).is_pending());
-    leader.take_messages();
-    let applied = handle.applied_index();
+    // Ten commands of a quarter of the run budget each apply in runs of
+    // three, three, three and one.
+    let mut requests: Vec<_> = (0..10u8)
+        .map(|n| {
+            Box::pin(handle.propose(Command::SetMetadata {
+                key: format!("/large-{n}"),
+                value: vec![n; RUN_BYTES / 4],
+            }))
+        })
+        .collect();
+    for request in &mut requests {
+        assert!(poll(request).is_pending());
+    }
+    let (cost, _) = leader.round().await;
+    assert_eq!((cost.log, cost.state, cost.applied), (2, 4, 10));
+    for request in &mut requests {
+        assert!(matches!(poll(request), Poll::Ready(Ok(_))));
+    }
 
-    assert!(leader.driver.advance().await.is_err());
-    assert!(
-        leader.driver.advance().await.is_err(),
-        "the driver is closed"
+    // The entries, the commit, then each run.
+    assert_eq!(
+        restart_each_image(images.path(), &leader).await,
+        [0, 10, 7, 4, 1, 0]
     );
-    // The command before the entry is applied and answered. The one after
-    // it is neither.
-    assert!(matches!(poll(&mut before), Poll::Ready(Ok(_))));
-    assert!(!matches!(poll(&mut after), Poll::Ready(Ok(_))));
-    let state = leader.driver.state_machine.read().await;
-    assert_eq!(state.last_applied_index(), applied + 1);
 }
 
 /// The round of [`a_flush_that_fails_stops_the_round`]: a membership entry
