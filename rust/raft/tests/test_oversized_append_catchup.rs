@@ -141,16 +141,39 @@ async fn a_learner_behind_appends_beyond_four_mib_catches_up_and_an_over_bound_e
 
     // ── The learner falls behind a backlog of large entries. ──
     link.set(STARVE);
+    let started = Instant::now();
     for i in 0..3 {
         leader
             .propose(set(&format!("/big/{i}"), 6 * 1024 * 1024))
             .await
             .expect("6 MiB entry");
     }
-    leader
+    eprintln!(
+        "the leader answered three 6 MiB entries in {:?}",
+        started.elapsed()
+    );
+    // A proposal waits 10 s for its commit whatever its size. Where writing
+    // 64 MiB takes longer (an unoptimised build, a slow disk) the wait ends
+    // first and the entry commits after it: admitted means applied.
+    let proposed = Instant::now();
+    match leader
         .propose(entry_of("/at-the-bound", MAX_ENTRY_BYTES))
         .await
-        .expect("an entry exactly at the bound is admitted");
+    {
+        Ok(_) | Err(RaftError::Timeout(_)) => {}
+        other => panic!("an entry exactly at the bound is admitted, got {other:?}"),
+    }
+    while value_len(&leader, "/at-the-bound").await.is_none() {
+        assert!(
+            proposed.elapsed() < BUDGET,
+            "the leader applies the entry at the bound within {BUDGET:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    eprintln!(
+        "the leader applied the entry at the bound {:?} after its proposal",
+        proposed.elapsed()
+    );
 
     // One byte more can never be replicated: refused before the log, on the
     // leader and on the learner (which must not forward it).

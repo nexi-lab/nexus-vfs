@@ -22,6 +22,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 
+/// How far a busy link may trail its byte clock and still catch up. A sleep
+/// that ends late (a Windows timer step is 15.6 ms, and a loaded host adds to
+/// it) is made up by the pieces after it, so the link carries its configured
+/// rate; a link that stood idle starts with at most this much of it in hand.
+const LATENESS_CREDIT: Duration = Duration::from_millis(100);
+
 /// The link, as seen by the test that owns it.
 pub struct ThrottledLink {
     address: SocketAddr,
@@ -179,12 +185,13 @@ async fn forward(inbound: TcpStream, shared: Arc<Shared>, mut pause: Option<Paus
             if rate > 0 {
                 let crossed_at = {
                     let mut free_at = shared.free_at.lock().await;
-                    // Keep the byte clock across reads. Restarting at `now`
-                    // charges timer rounding and scheduling overhead for every
-                    // 2 KiB, making a Windows link substantially slower than
-                    // its configured rate. Cap idle credit at one buffer.
+                    // Keep the byte clock across reads: a piece starts where
+                    // the one before it ended, so the time a sleep overran is
+                    // charged to the link once. The clock trails `now` by
+                    // `LATENESS_CREDIT`, or by one buffer where that is longer.
                     let now = tokio::time::Instant::now();
-                    let credit = Duration::from_secs_f64(buffer.len() as f64 / rate as f64);
+                    let credit = LATENESS_CREDIT
+                        .max(Duration::from_secs_f64(buffer.len() as f64 / rate as f64));
                     let start = (*free_at).max(now - credit);
                     *free_at = start + Duration::from_secs_f64(read as f64 / rate as f64);
                     *free_at

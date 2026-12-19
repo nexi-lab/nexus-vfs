@@ -1,0 +1,28 @@
+name: Workflow Files
+
+# GitHub starts no job from a workflow file it cannot read, and the pull
+# request then shows the checks of the remaining workflows, all green. This
+# gate reads every workflow file with actionlint and fails on one GitHub
+# refuses.
+#
+# It is its own workflow so that an unreadable ci.yml still has a job that
+# says so. ci.yml runs the same action, which covers this file in turn.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# A new push to a pull request cancels the runs of its previous head.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  workflow-files:
+    name: Workflow files are accepted
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/workflow-lint
