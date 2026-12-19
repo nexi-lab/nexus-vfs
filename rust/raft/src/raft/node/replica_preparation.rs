@@ -33,6 +33,9 @@ pub enum ReplicaPreparationError {
 impl ReplicaPreparationError {
     pub(super) fn before_storage_submission(self) -> RaftError {
         match self {
+            // A read no leader confirmed reaches the caller as that read's
+            // timeout, the answer a caller waits out.
+            Self::Consensus(RaftError::ReadBarrierTimeout) => RaftError::ReadBarrierTimeout,
             Self::Consensus(error) => error.before_storage_submission(),
             Self::Member { .. } => RaftError::ProposalRejected(self.to_string()),
         }

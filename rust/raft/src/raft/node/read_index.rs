@@ -1,6 +1,6 @@
 //! Admission of linearizable reads into the driver's Raft ReadIndex protocol.
 
-use super::{RaftError, Result, StateMachine, ZoneConsensusDriver, READ_ROUNDS_BUDGET};
+use super::{RaftError, Result, StateMachine, TermLeader, ZoneConsensusDriver, READ_ROUNDS_BUDGET};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -43,6 +43,9 @@ pub(super) enum ReadReply {
     /// Resolve with the read index itself — the leader's commit index,
     /// confirmed — for a caller that waits for its own target.
     Index(oneshot::Sender<Result<u64>>),
+    /// Resolve with the term and leader the driver holds when the round is
+    /// answered: the leadership a quorum confirmed.
+    Leader(oneshot::Sender<Result<TermLeader>>),
 }
 
 impl ReadReply {
@@ -50,6 +53,7 @@ impl ReadReply {
         match self {
             Self::Applied(tx) => tx.is_closed(),
             Self::Index(tx) => tx.is_closed(),
+            Self::Leader(tx) => tx.is_closed(),
         }
     }
 }
@@ -77,6 +81,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     let _ = tx.send(Err(exhausted()));
                 }
                 ReadReply::Index(tx) => {
+                    let _ = tx.send(Err(exhausted()));
+                }
+                ReadReply::Leader(tx) => {
                     let _ = tx.send(Err(exhausted()));
                 }
             }
@@ -127,6 +134,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             return;
         }
         let applied = self.state_machine.read().await.last_applied_index();
+        let leader = self.term_leader();
         for state in states {
             let Ok(id) = ReadContext::try_from(state.request_ctx.as_slice()) else {
                 tracing::warn!(
@@ -158,6 +166,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 match request.reply {
                     ReadReply::Index(tx) => {
                         let _ = tx.send(Ok(state.index));
+                    }
+                    ReadReply::Leader(tx) => {
+                        let _ = tx.send(Ok(leader));
                     }
                     ReadReply::Applied(tx) if applied >= state.index => {
                         let _ = tx.send(Ok(()));
