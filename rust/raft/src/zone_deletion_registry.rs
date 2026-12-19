@@ -11,11 +11,16 @@
 //! `ZoneRaftRegistry` consults without depending on the control store's
 //! implementation (high cohesion: the registry knows epochs, not stores).
 //!
-//! Current decisions carry the committed target incarnation and retirement
-//! operation. Older records identify a replica by its local creation epoch.
-//! Their comparison depends on synchronized host clocks. The epoch is selected
-//! from the previous quorum read and the current clock, so concurrent writers
-//! cannot use it as a globally ordered sequence.
+//! The decision for an enrolled mount target carries the committed target
+//! incarnation and retirement operation. The decision for a zone whose stores
+//! are in the format of the previous release is that release's record, which
+//! identifies a replica by its local creation epoch. A replica that was
+//! founded or joined in the ordinary way carries epoch 0, so every such
+//! record outranks it on every node. A re-found dates its replica by the
+//! clock of the node it runs on, and for that replica the comparison depends
+//! on synchronized host clocks. The record's epoch is selected from the
+//! previous quorum read and the current clock, so concurrent writers cannot
+//! use it as a globally ordered sequence.
 
 use contracts::CONTROL_NS_ZONE_REGISTRY;
 
@@ -84,12 +89,15 @@ impl ZoneDeletionRegistry {
         }
     }
 
-    /// Publish the accepted retirement for this exact target and operation.
-    pub(crate) fn publish_retirement(
+    /// Publish the deletion of `zone_id` for this exact operation. With an
+    /// accepted `retirement` the record covers that mount target alone.
+    /// Without one it is the record the previous release writes, which
+    /// covers every replica created before its epoch.
+    pub(crate) fn publish_deletion(
         &self,
         zone_id: &str,
         operation_id: &str,
-        retirement: MountRetirement,
+        retirement: Option<MountRetirement>,
     ) -> Result<DeletedZoneInfo, String> {
         let previous = self
             .committed_record(zone_id)?
@@ -101,14 +109,27 @@ impl ZoneDeletionRegistry {
             deleted_at_ms: now,
             initiated_by_node: self.node_id,
             operation_id: Some(operation_id.to_owned()),
-            mount_retirement: Some(retirement),
+            mount_retirement: retirement,
         };
         let bytes =
             serde_json::to_vec(&record).map_err(|e| format!("deletion record encode: {e}"))?;
         self.store
             .put(&Self::key(zone_id), &bytes)
-            .map_err(|e| format!("publish retirement of {zone_id}: {e}"))?;
+            .map_err(|e| format!("publish deletion of {zone_id}: {e}"))?;
         Ok(record.info())
+    }
+
+    /// Wait until this node's replica holds every deletion recorded before
+    /// the call, through one Raft ReadIndex.
+    pub fn catch_up(&self) -> Result<(), String> {
+        self.store.read_barrier()
+    }
+
+    /// Take over the deletions of the registry this node kept before this
+    /// one, returning how many were copied. A zone both registries record
+    /// keeps this registry's record.
+    pub(crate) fn adopt(&self, earlier: &ZoneDeletionRegistry) -> Result<usize, String> {
+        Ok(self.store.adopt_missing(&earlier.store)?.copied)
     }
 
     /// Recover the committed decision for an exact operation at one quorum read point.
@@ -134,6 +155,16 @@ impl ZoneDeletionRegistry {
             .read_linearizable(move |sm| sm.get_control_state(CONTROL_NS_ZONE_REGISTRY, &key))?
             .map_err(|e| e.to_string())?;
         decode_record(zone_id, bytes)
+    }
+
+    /// Read the replica identity covered by the committed deletion, if any.
+    pub fn confirmed_replica_deletion(
+        &self,
+        zone_id: &str,
+    ) -> Result<Option<ReplicaDeletion>, String> {
+        Ok(self
+            .committed_record(zone_id)?
+            .map(|record| record.info().replica_deletion()))
     }
 
     /// The recorded deletion (epoch + timestamp), if the zone was

@@ -1,4 +1,5 @@
 use super::*;
+use kernel::kernel::vfs_proto::zone_mount_request::Target::TargetZoneId;
 
 #[test]
 fn runtime_mounts_share_grants_with_operator_release_across_restart() {
@@ -59,8 +60,8 @@ fn runtime_mounts_share_grants_with_operator_release_across_restart() {
         zone.runtime_handle()
             .block_on(zone.consensus_node().confirmed_read(|sm| {
                 Ok((
-                    sm.has_mount_grant(parent, all)?,
-                    sm.has_mount_grant(parent, generation)?,
+                    sm.has_mount_grant(parent, all, None)?,
+                    sm.has_mount_grant(parent, generation, None)?,
                     crate::zone_manager::read_links_count(sm)?,
                 ))
             }))
@@ -71,7 +72,7 @@ fn runtime_mounts_share_grants_with_operator_release_across_restart() {
     drop(backend);
     let backend = open();
     let release = ZoneUnmountRequest {
-        parent_zone_id: PARENT.into(),
+        parent: Some(PARENT.into()),
         mount_path: "/east".into(),
         mutation: Some(ZoneMutationHeader {
             operation_id: "release-runtime-east".into(),
@@ -143,9 +144,9 @@ fn check_original_alias(layout: NewZone) {
             operation_id: "new-alias".into(),
             ..Default::default()
         }),
-        parent_zone_id: parent_zone.into(),
+        parent: Some(parent_zone.into()),
         mount_path: "/new".into(),
-        target_zone_id: NEW.into(),
+        target: Some(TargetZoneId(NEW.into())),
         ..Default::default()
     };
     let unmount = ZoneUnmountRequest {
@@ -153,7 +154,7 @@ fn check_original_alias(layout: NewZone) {
             operation_id: "old-alias".into(),
             ..Default::default()
         }),
-        parent_zone_id: parent_zone.into(),
+        parent: Some(parent_zone.into()),
         mount_path: "/original".into(),
         ..Default::default()
     };

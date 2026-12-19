@@ -81,6 +81,26 @@ impl PermissionProvider for ClusterPermissionProvider {
         }
         Ok(())
     }
+
+    fn check_published_read(
+        &self,
+        path: &str,
+        owner_zone: &str,
+        ctx: &OperationContext,
+    ) -> Result<(), KernelError> {
+        a2a::foreign_containment::ForeignAgentMailboxOnly.check(
+            path,
+            None,
+            Permission::Read,
+            ctx,
+        )?;
+        #[cfg(feature = "rebac")]
+        if let Some(relationships) = &self.relationships {
+            relationships.check_published_read(path, owner_zone, ctx)?;
+        }
+        let _ = owner_zone;
+        Ok(())
+    }
 }
 
 pub(super) fn validate(common: &CommonArgs) -> Result<()> {

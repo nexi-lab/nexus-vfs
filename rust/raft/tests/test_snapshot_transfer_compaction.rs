@@ -15,9 +15,9 @@
 //! Topology: a founder (sole voter, leader) and a learner that joins after
 //! the log was compacted, so it needs a snapshot. The learner advertises a
 //! [`ThrottledLink`] — a rate-capped TCP forwarder — in front of a
-//! [`LossyLink`] that passes everything and counts the snapshot transfers
-//! completed through it. Everything the leader sends the learner, heartbeats
-//! included, crosses both.
+//! [`LossyLink`] that holds snapshot completion and subsequent data appends
+//! until the leader has written the required backlog. Heartbeats cross both
+//! links throughout the test.
 
 #![cfg(all(feature = "grpc", has_protos))]
 
@@ -32,7 +32,7 @@ mod zone_cluster;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use lossy_link::LossyLink;
+use lossy_link::{LossyLink, HOLD_LOG_ENTRIES, HOLD_SNAPSHOT_COMPLETION, PASS};
 use nexus_raft::prelude::Command;
 use nexus_raft::raft::{PeerReplication, RaftStorage, ReplicationState};
 use nexus_raft::ZoneManager;
@@ -83,6 +83,7 @@ async fn compaction_during_a_snapshot_transfer_does_not_strand_the_peer() {
     let learner_node = Node::new();
     let counting_addr = common::node_bind_socket_addr();
     let counting = LossyLink::start(counting_addr, &learner_node.bind).await;
+    counting.set(HOLD_SNAPSHOT_COMPLETION);
     let link = ThrottledLink::start(&counting_addr.to_string(), RATE).await;
     let learner = ZoneManager::with_node_id(
         "learner",
@@ -130,8 +131,10 @@ async fn compaction_during_a_snapshot_transfer_does_not_strand_the_peer() {
 
     // The snapshot lands. The learner is three thresholds behind it and
     // catching up by appends while the leader writes and compacts on.
+    counting.set(HOLD_LOG_ENTRIES);
     eventually("the learner installs the snapshot", || async {
-        counting.snapshots_forwarded.load(Ordering::SeqCst) == 1
+        let transferred = counting.last_snapshot_index.load(Ordering::SeqCst);
+        transferred > 0 && consensus(&learner).applied_index() >= transferred
     })
     .await;
     for i in 0..(2 * SNAPSHOT_THRESHOLD) {
@@ -145,6 +148,7 @@ async fn compaction_during_a_snapshot_transfer_does_not_strand_the_peer() {
         "the leader compacted again with the learner {behind} entries behind"
     );
 
+    counting.set(PASS);
     eventually("the learner catches up", || async {
         consensus(&learner).applied_index() >= consensus(&leader).commit_index()
     })

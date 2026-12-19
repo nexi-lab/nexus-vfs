@@ -130,7 +130,6 @@ mod tests {
         let node = registry
             .create_zone("root", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
         let store = RaftForeignCaStore::new(node, runtime);
         // The store has no get()-by-fingerprint (the verifier lists to build its
         // trust set); verify state through list(), the read a real caller uses.
@@ -207,7 +206,6 @@ mod tests {
         let node = registry
             .create_zone("root", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
 
         crate::control_state_store::ControlStateStore::new(
             node.clone(),

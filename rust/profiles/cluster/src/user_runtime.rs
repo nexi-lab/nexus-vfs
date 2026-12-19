@@ -225,6 +225,7 @@ pub(super) async fn serve(
 ) -> Result<()> {
     super::refuse_retired_env_vars()?;
     validate_options(&common)?;
+    let allow_storage_upgrade = common.allow_storage_upgrade;
     let backends = super::runtime_backends::RuntimeBackends::load(backend_config.as_deref())?;
     let scope = RuntimeScope::new(owner.clone(), [])?;
     let initial = AgentCredential::load(&credential_path).map_err(anyhow::Error::msg)?;
@@ -325,9 +326,17 @@ pub(super) async fn serve(
         use nexus_raft::zone_manager::ZoneManager;
         match prepared_zones {
             Some(prepared) => prepared
+                .allowing_storage_upgrade(allow_storage_upgrade)
                 .open(&data_dir, Some(routes))
                 .map(|zones| (zones, None)),
-            None => ZoneManager::isolated(&data_dir).map(|zones| (zones, Some(routes))),
+            // No peer reaches an isolated root, so nothing can ask its store
+            // for a newer format before this is applied.
+            None => ZoneManager::isolated(&data_dir).map(|zones| {
+                if allow_storage_upgrade {
+                    zones.allow_storage_upgrade();
+                }
+                (zones, Some(routes))
+            }),
         }
     })
     .await
@@ -406,6 +415,7 @@ pub(super) async fn serve(
     // Fetch the first list before serving, so an ordinary start has no window
     // of refusals; without one every request is refused until a list arrives.
     log_revocation_refresh(revocation.refresh(&crl).await);
+    let stop_request = super::listen_for_stop()?;
     let revocation_refresh = tokio::spawn(async move {
         let mut interval = tokio::time::interval(revocation::REFRESH);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -471,18 +481,42 @@ pub(super) async fn serve(
     });
     let result = match (local_listener, local_routes) {
         (Some((tls_listener, listener)), Some(routes)) => {
-            lib::transport_primitives::apply_server_limits(tonic::transport::Server::builder())
-                .timeout(Duration::from_secs(60))
-                .add_routes(routes)
-                .serve_with_incoming_shutdown(
-                    tls_listener.incoming(listener),
-                    super::wait_for_shutdown(),
-                )
-                .await
-                .context("user runtime server")
+            let stop_serving = tokio::sync::Notify::new();
+            let serving =
+                lib::transport_primitives::apply_server_limits(tonic::transport::Server::builder())
+                    .timeout(Duration::from_secs(60))
+                    .add_routes(routes)
+                    .serve_with_incoming_shutdown(
+                        tls_listener.incoming(listener),
+                        stop_serving.notified(),
+                    );
+            tokio::pin!(serving);
+            let served = tokio::select! {
+                served = &mut serving => Some(served),
+                () = super::stop_requested(stop_request) => {
+                    // Asked to stop, the server accepts no more and waits for
+                    // its open connections. The grace period bounds that
+                    // wait: a client that holds a stream, or no longer
+                    // answers, does not keep the zones from closing.
+                    stop_serving.notify_one();
+                    tokio::time::timeout(super::SHUTDOWN_GRACE, serving)
+                        .await
+                        .ok()
+                }
+            };
+            match served {
+                Some(served) => served.context("user runtime server"),
+                None => {
+                    tracing::warn!(
+                        grace = ?super::SHUTDOWN_GRACE,
+                        "user runtime stops with client connections still open"
+                    );
+                    Ok(())
+                }
+            }
         }
         (None, None) => {
-            super::wait_for_shutdown().await;
+            super::stop_requested(stop_request).await;
             Ok(())
         }
         _ => unreachable!("runtime listener and routes belong to the same transport"),

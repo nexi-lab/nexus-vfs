@@ -85,12 +85,6 @@ async fn test_ec_drain_1v1l_learner_receives_propose_ec_local() {
     let zone_owner = zm_owner
         .create_zone("sharedzone")
         .expect("create sharedzone on owner");
-    for _ in 0..100 {
-        if zone_owner.is_leader() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     assert!(
         zone_owner.is_leader(),
         "owner must self-elect on 1-voter create"

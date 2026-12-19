@@ -124,6 +124,7 @@ async fn required_wire_prepares_witness_and_refuses_legacy_traffic() {
         7,
         Some(tls.clone()),
     ));
+    registry.allow_storage_upgrade();
     let node = registry
         .auto_join_zone("root", &tokio::runtime::Handle::current())
         .unwrap();
@@ -190,11 +191,9 @@ impl RunningNode {
             id,
             Some(tls.clone()),
         ));
+        registry.allow_storage_upgrade();
         registry
             .create_zone("root", &tokio::runtime::Handle::current())
-            .unwrap()
-            .campaign()
-            .await
             .unwrap();
         let address = common::node_bind_addr();
         registry.set_self_address(address.clone());
@@ -247,7 +246,6 @@ async fn original_transport_loop_uses_required_wire_for_new_learner_and_replicat
         .registry
         .create_zone(zone, &tokio::runtime::Handle::current())
         .unwrap();
-    leader.campaign().await.unwrap();
     leader.prepare_replica_control_reader().await.unwrap();
     // Only the original leader has prepared. The actual production send loop
     // must select the new RPC and its receiver must prepare the new learner.

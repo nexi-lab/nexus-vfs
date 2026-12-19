@@ -1,6 +1,7 @@
 //! Route native filesystem observations to enrolled data-zone members.
 mod file;
 mod members;
+mod published;
 mod source;
 use std::sync::{Arc, OnceLock, Weak};
 

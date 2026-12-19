@@ -1,6 +1,5 @@
 //! A parent keeps serving its own namespace when a separate target loses quorum.
 use super::*;
-use nexus_raft::raft::mount_references::{Decision, Operation};
 
 const PARENT: &str = "mount-parent";
 const ALIAS: &str = "/shared-library";
@@ -51,21 +50,7 @@ fn exercise_publication(binary: &str, managed_target: bool) {
         ..Default::default()
     };
     if managed_target {
-        let manager = founder.open_manager();
-        let target = manager.create_zone(ZONE).unwrap();
-        assert!(target.wait_for_leader(TIMEOUT));
-        let node = target.consensus_node();
-        let found = target
-            .runtime_handle()
-            .block_on(node.commit_mount_reference(Operation::Found { target: [31; 16] }))
-            .unwrap();
-        assert_eq!(found.decision, Decision::Accepted);
-        drop((target, node));
-        manager.shutdown();
-
-        let joining = peer.open_manager();
-        joining.join_zone(ZONE, true).unwrap();
-        joining.shutdown();
+        super::managed_mount_target::found_target(&founder, &peer, [31; 16]);
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -174,11 +159,15 @@ fn exercise_publication(binary: &str, managed_target: bool) {
         let row = read_alias(&mut observer).await.unwrap();
         assert_eq!(row.entry_type, i32::from(kernel::meta_store::DT_MOUNT));
         assert_eq!(row.target_zone_id, ZONE);
-        let refused = operator
+        // The member that leads a mounted target decides its retirement, and
+        // either voter may lead after both restarted.
+        let (leader, ..) = elected(&[&founder, &peer], &config).await;
+        let refused = super::managed_mount_target::public_api(leader)
+            .await
             .zone_deprovision(ZONE, "protect-mounted-target", "")
             .await
             .unwrap_err();
-        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
         let released = operator.zone_unmount(PARENT, ALIAS, "release-first-generation", "").await.unwrap();
         assert_eq!(released.outcome, "UNMOUNTED");
         assert_eq!(released.mount.as_ref().unwrap().i_links_count, 0);
@@ -202,11 +191,19 @@ async fn a_prior_reader_cannot_reopen_a_parent_with_committed_public_receipts() 
     let previous = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
     let directory = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
-    let founder = Member::new(directory.path(), 41, &ca, &key);
+    let mut founder = Member::new(directory.path(), 41, &ca, &key);
     let config = ClientConfig {
         tls: lib::transport_primitives::SharedTlsConfig::new(Some(founder.tls.clone())),
         ..Default::default()
     };
+    // The home is founded before its operator allows the storage upgrade. A
+    // founder that may upgrade owns its startup mounts, which takes `root` and
+    // the boot zone out of the released format, and the earlier daemon then
+    // serves nothing. Founded without the option, those mounts are flat and
+    // stay flat, so only the parent and its target leave that format below.
+    founder.env.push((common::STORAGE_UPGRADE, "false".into()));
+    drop(super::managed_mount_target::reopen_public_api(&founder, common::bin()).await);
+    founder.env.pop();
     let original = {
         let (_daemon, mut operator) =
             super::managed_mount_target::reopen_public_api(&founder, common::bin()).await;
@@ -487,4 +484,62 @@ fn mount_from_learner(role: LearnerZone) {
             &read_parent_alias(&mut reader, parent_zone).await
         ));
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the previous release executable in NEXUS_FILE_PRIOR_BINARY"]
+async fn flat_mount_refusal_survives_a_released_publisher_reusing_the_path() {
+    use super::managed_mount_target::reopen_public_api;
+    const REMOVE: &str = "remove-before-reuse";
+    let previous = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let member = Member::new(dir.path(), 41, &ca, &key);
+
+    let (process, mut api) = reopen_public_api(&member, &previous).await;
+    api.zone_create(ZONE, "create-library", "").await.unwrap();
+    api.zone_mount("root", "/sibling", ZONE, "publish-sibling", "")
+        .await
+        .unwrap();
+    drop((api, process));
+
+    let (process, mut api) = reopen_public_api(&member, common::bin()).await;
+    let refusal = api
+        .zone_unmount("root", ALIAS, REMOVE, "")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+    let original = api.get_zone_operation(REMOVE, "").await.unwrap();
+    assert_eq!(original.status, "REJECTED");
+    drop((api, process));
+
+    let (process, mut api) = reopen_public_api(&member, &previous).await;
+    assert_eq!(api.get_zone_operation(REMOVE, "").await.unwrap(), original);
+    let mounted = api
+        .zone_mount("root", ALIAS, ZONE, "publish-later", "")
+        .await
+        .unwrap();
+    assert_eq!(mounted.mount.unwrap().i_links_count, 2);
+    drop((api, process));
+
+    let (_process, mut api) = reopen_public_api(&member, common::bin()).await;
+    let replay = api
+        .zone_unmount("root", ALIAS, REMOVE, "")
+        .await
+        .unwrap_err();
+    assert_eq!(replay.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(api.get_zone_operation(REMOVE, "").await.unwrap(), original);
+    let config = ClientConfig {
+        tls: lib::transport_primitives::SharedTlsConfig::new(Some(member.tls.clone())),
+        ..Default::default()
+    };
+    let mut reader = RaftApiClient::connect(&member.endpoint(), config)
+        .await
+        .unwrap()
+        .with_zone_id("root".into());
+    let row = read_parent_alias(&mut reader, "root")
+        .await
+        .expect("the released publisher's mount remains in its original parent");
+    assert_eq!(row.target_zone_id, ZONE);
+    assert_eq!(row.entry_type, i32::from(kernel::meta_store::DT_MOUNT));
 }

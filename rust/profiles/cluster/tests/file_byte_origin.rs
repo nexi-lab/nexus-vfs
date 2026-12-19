@@ -1,7 +1,74 @@
 //! Byte ownership on ordinary zone mounts and content-addressed stores.
+#[path = "file_byte_origin/backup.rs"]
+mod backup;
 mod common;
+#[path = "file_byte_origin/first_mount.rs"]
+mod first_mount;
+#[path = "common/raft_member.rs"]
+mod raft_member;
+#[path = "common/voting.rs"]
+mod voting;
 
-use std::time::Duration;
+use kernel::kernel::vfs_proto::StatResponse;
+use nexus_raft::transport::TlsConfig;
+use std::{fs, path::Path, time::Duration};
+
+const BUDGET: Duration = Duration::from_secs(60);
+
+fn node_tls(data: &Path) -> TlsConfig {
+    let tls = data.join("tls");
+    TlsConfig {
+        ca_pem: fs::read(tls.join("ca.pem")).unwrap(),
+        cert_pem: fs::read(tls.join("node.pem")).unwrap(),
+        key_pem: fs::read(tls.join("node-key.pem")).unwrap(),
+    }
+}
+
+/// Expose a test volume while the newly joined shared group elects its leader.
+async fn expose_agent_zone(operator: &mut common::ZoneRuntime, zone: &str) {
+    let path = format!("/agents/{zone}");
+    let operation = format!("expose-{zone}");
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            match operator
+                .zone_mount("sharedzone", &path, zone, &operation, "")
+                .await
+            {
+                Err(status) if status.code() == tonic::Code::Unavailable => {
+                    eprintln!("Waiting for {path} with operation {operation}: {status}");
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                response => {
+                    assert_eq!(response.unwrap().outcome, "MOUNTED");
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("shared mount did not settle within the setup deadline");
+}
+
+async fn elected_zone(data: &Path, port: u16, zone: &str) -> nexus_raft::transport::RaftApiClient {
+    use lib::transport_primitives::SharedTlsConfig;
+    use nexus_raft::transport::{ClientConfig, RaftApiClient};
+    let config = ClientConfig {
+        tls: SharedTlsConfig::new(Some(node_tls(data))),
+        ..Default::default()
+    };
+    let mut client = RaftApiClient::connect(&format!("https://127.0.0.1:{port}"), config)
+        .await
+        .unwrap()
+        .with_zone_id(zone.into());
+    tokio::time::timeout(BUDGET, async {
+        while !client.get_cluster_info().await.unwrap().is_leader {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("zone elects its sole voter");
+    client
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_zone_backed_by_each_nodes_root_reads_from_the_last_writer() {
@@ -100,6 +167,96 @@ async fn a_zone_backed_by_each_nodes_root_reads_from_the_last_writer() {
     assert!(!response.results[0].is_error);
     assert_eq!(response.results[0].content, body[1..4]);
     assert_eq!(std::fs::read(copy).unwrap(), namesake);
+    let mut group = nexus_raft::transport::RaftApiClient::connect(
+        &format!("http://{founder_addr}"),
+        nexus_raft::transport::ClientConfig::default(),
+    )
+    .await
+    .unwrap()
+    .with_zone_id("library".into());
+    let physical = group
+        .mount_identity(nexus_raft::transport::MountAuthority::Target, None)
+        .await
+        .unwrap()
+        .expect("the newly founded volume has a physical identity");
+    drop((writer, reader, rpc, group, peer));
+    founder.stop().await;
+    assert_flat_inventory(&state.path().join("founder/data"), &row, Some(physical));
+}
+
+fn assert_flat_inventory(data: &Path, row: &StatResponse, physical: Option<uuid::Uuid>) {
+    let (ok, out, err) = common::cli(
+        &[],
+        &[
+            "doctor",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--zone",
+            "library",
+            "--file-records",
+        ],
+    );
+    assert!(ok, "{err}");
+    let image: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        image["source"]["physical_target"],
+        serde_json::json!(physical)
+    );
+    assert!(image["source"]["publication"].is_null());
+    let records = image["files"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["path"], "/ledger");
+    assert_eq!(records[0]["size"], row.size);
+    assert_eq!(records[0]["content_id"], row.content_id);
+    assert_eq!(records[0]["gen"], row.gen);
+    assert_eq!(records[0]["version"], row.version);
+    assert_eq!(records[0]["last_writer_address"], row.last_writer_address);
+}
+
+#[tokio::test]
+#[ignore = "requires the released daemon in NEXUS_FILE_PRIOR_BINARY"]
+async fn a_stopped_flat_zone_from_the_previous_release_reports_its_original_file_head() {
+    let binary = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let identity = root.path().join("identity");
+    let disk = root.path().join("files");
+    let port = common::free_port_pair();
+    let address = format!("127.0.0.1:{port}");
+    let budget = Duration::from_secs(60);
+    let mut daemon = common::Daemon::spawn_binary(
+        &binary,
+        &[
+            "--bind-addr",
+            &address,
+            "--root-path",
+            disk.to_str().unwrap(),
+            "--cluster-init",
+            "library",
+            "--cluster-init-mount",
+            "/shared=library",
+        ],
+        &[
+            ("NEXUS_DATA_DIR", data.to_str().unwrap()),
+            ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
+            ("NEXUS_ADVERTISE_ADDR", &address),
+            ("NEXUS_NO_TLS", "true"),
+            ("NEXUS_INSECURE_NO_AUTH", "true"),
+            ("RUST_LOG", common::LOG_FILTER),
+        ],
+    );
+    daemon.wait_ready(budget).await.unwrap();
+    let mut client = common::Vfs::dial_ready(port, budget).await;
+    client
+        .write_file("/shared/ledger", b"archived edition", "")
+        .await
+        .unwrap();
+    let head = client.stat("/shared/ledger", "").await.unwrap();
+    assert!(head.found && !head.is_error);
+    assert_eq!(head.zone_id, "library");
+    drop(client);
+    daemon.stop().await;
+    assert_flat_inventory(&data, &head, None);
 }
 
 #[cfg(feature = "driver-cas-local")]

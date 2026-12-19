@@ -103,12 +103,6 @@ async fn test_ec_snapshot_catchup_late_learner_behind_compacted_wal() {
     let zone_founder = zm_founder
         .create_zone("sharedzone")
         .expect("create sharedzone");
-    for _ in 0..100 {
-        if zone_founder.is_leader() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     assert!(zone_founder.is_leader(), "founder must self-elect");
 
     let endpoint_founder = format!("http://{bind_founder}");

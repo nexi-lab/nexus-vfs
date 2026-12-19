@@ -100,15 +100,36 @@ message ZoneStatusRequest {
 message ZoneMountRequest {
   string auth_token = 1;
   ZoneMutationHeader mutation = 2;
-  string parent_zone_id = 3;
+  oneof parent {
+    string parent_zone_id = 3;
+    PhysicalMountParent parent_namespace = 7;
+  }
   string mount_path = 4;
-  string target_zone_id = 5;
+  oneof target {
+    string target_zone_id = 5;
+    PhysicalMountTarget target_volume = 6;
+  }
+}
+
+// An enrolled physical volume observed through a quorum-confirmed mount-target query.
+message PhysicalMountTarget {
+  string zone_id = 1;
+  string target_id = 2; // UUID
+}
+
+// The namespace observed at a quorum of the original parent.
+message PhysicalMountParent {
+  string zone_id = 1;
+  string parent_id = 2; // UUID
 }
 
 message ZoneUnmountRequest {
   string auth_token = 1;
   ZoneMutationHeader mutation = 2;
-  string parent_zone_id = 3;
+  oneof parent {
+    string parent_zone_id = 3;
+    PhysicalMountParent parent_namespace = 5;
+  }
   string mount_path = 4;
 }
 
@@ -231,8 +252,7 @@ message ZoneReceipt {
 }
 
 message ZoneStatusResponse {
-  // Mirrors the local presence ladder; DELETED is the registry's global
-  // deletion state (epoch > 0).
+  // Local presence unless the registry's deletion covers this replica or the absent zone.
   enum Presence {
     PRESENCE_UNKNOWN = 0;
     // This node hosts the zone AND its raft runtime is resident.
@@ -241,7 +261,7 @@ message ZoneStatusResponse {
     HOSTED_NOT_RESIDENT = 2;
     // No local knowledge of the zone at all.
     LOCAL_NOT_FOUND = 3;
-    // A deletion epoch is recorded — the zone is gone cluster-wide.
+    // A name-wide deletion or the retirement of this physical target applies.
     DELETED = 4;
   }
   string zone_id = 1;

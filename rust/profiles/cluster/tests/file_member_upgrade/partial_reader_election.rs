@@ -121,7 +121,7 @@ fn repeat_admission_after_election(history: Qualification) {
         let old = if complete_preparation {
             drop(old);
             let original = directory.path().join("original-learner");
-            super::mount_reference_readers::copy_stopped_data(&previous_member.data, &original);
+            common::copy_stopped_data(&previous_member.data, &original);
             let upgraded = previous_member
                 .start(common::bin(), BOOT_ZONE, TIMEOUT)
                 .await;
@@ -247,7 +247,7 @@ fn repeat_admission_after_election(history: Qualification) {
                 previous_member.id,
             );
         }
-        drop(old);
+        old.stop().await;
         if let Some(selected) = selection_index {
             let store =
                 nexus_raft::storage::RedbStore::open(previous_member.data.join(ZONE).join("sm"))

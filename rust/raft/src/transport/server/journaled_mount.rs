@@ -1,11 +1,12 @@
 //! Parent leaders resolve an original control-journal request against the target's retained receipt.
-use super::mount_transfer::{parent_queue_matches, unavailable};
+use super::mount_transfer::{parent_queue_matches, require_target, unavailable};
 use super::{get_zone_node, ZoneRaftRegistry};
 use crate::raft::{
     mount_parent::{Id, Status as MountStatus},
     mount_references::Operation,
     RaftError,
 };
+use crate::transport::proto::QueuedMountConfirmation;
 use crate::transport::proto::{JournaledMountRequest, MountTargetObservation, QueuedMountTransfer};
 use crate::zone_op_journal::{ZoneOpJournal, STATUS_PENDING};
 use contracts::{validate_zone_id_for, ZoneIdUse};
@@ -15,7 +16,7 @@ pub(super) async fn advance_journaled_mount(
     registry: &ZoneRaftRegistry,
     peer: u64,
     request: JournaledMountRequest,
-) -> Result<bool, Status> {
+) -> Result<QueuedMountConfirmation, Status> {
     validate_zone_id_for(ZoneIdUse::ExistingRef, &request.parent_zone)
         .map_err(|_| Status::invalid_argument("invalid parent zone"))?;
     contracts::validate_operation_id(&request.operation_id)
@@ -28,9 +29,12 @@ pub(super) async fn advance_journaled_mount(
     let group = get_zone_node(registry, &request.parent_zone)?;
     let view = group.storage_activation_view().await.map_err(unavailable)?;
     if !view.member_ids().contains(&peer) {
-        return Err(Status::permission_denied(
-            "requester is not a current parent member",
-        ));
+        if !registry.hosts(contracts::CONTROL_ZONE_ID) {
+            return Err(Status::permission_denied(
+                "requester is not an admitted mount coordinator",
+            ));
+        }
+        super::super::mount_authority::control_members(registry, peer).await?;
     }
     let control = get_zone_node(registry, contracts::CONTROL_ZONE_ID)?;
     let record = control
@@ -55,38 +59,27 @@ pub(super) async fn advance_journaled_mount(
             Status::failed_precondition("operation has a different namespace binding")
         })?;
     if record.status != STATUS_PENDING {
-        return Ok(false);
+        return Ok(QueuedMountConfirmation::default());
     }
     let handle = crate::ZoneHandle::new(
         group.clone(),
         tokio::runtime::Handle::current(),
         binding.zone.clone(),
     );
+    let id = request.operation_id.as_str();
     let result = handle
-        .advance_journaled_mount(
-            &request.operation_id,
-            binding,
-            Some(&view),
-            |zone, transfer| async move {
-                // A locally elected target can confirm its receipt directly.
-                if let Some(local) = registry
-                    .try_get_node(&zone)
-                    .map_err(|e| RaftError::Transport(e.to_string()))?
-                {
-                    if local.is_leader() {
-                        return local
-                            .resolve_public_mount(&binding.zone, &zone, transfer)
-                            .await;
-                    }
-                }
-                group
-                    .resolve_mount_on_peer(peer, &binding.zone, &zone, transfer)
-                    .await
-            },
-        )
+        .drive_journaled_mount(registry, id, binding, Some(&view))
         .await
         .map_err(unavailable)?;
-    Ok(result.status != MountStatus::Pending)
+    if result.status == MountStatus::Pending {
+        return Ok(QueuedMountConfirmation::default());
+    }
+    Ok(QueuedMountConfirmation {
+        confirmed: true,
+        recorded_mount: Some(
+            bincode::serialize(&result).map_err(|e| Status::internal(e.to_string()))?,
+        ),
+    })
 }
 
 pub(super) async fn resolve_mount_target(
@@ -95,6 +88,9 @@ pub(super) async fn resolve_mount_target(
     work: QueuedMountTransfer,
 ) -> Result<MountTargetObservation, Status> {
     let (target, change) = work.transfer()?;
+    if let Some(id) = &work.journal_operation_id {
+        return super::journaled_transfer::resolve(registry, peer, id, &work, target, change).await;
+    }
     let parent = get_zone_node(registry, &work.parent_zone)?;
     if !parent
         .membership()
@@ -122,6 +118,7 @@ pub(super) async fn resolve_mount_target(
             "resolver is not a current target member",
         ));
     }
+    require_target(&group, target).await?;
     let (receipt, links) = group
         .resolve_public_mount(
             &work.parent_zone,

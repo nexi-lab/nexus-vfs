@@ -70,11 +70,12 @@ pub enum AuthKeysError {
     #[error("mint request rejected: {0}")]
     BadRequest(String),
 
-    /// The daemon was booted `--no-tls` and there is no sk- HMAC
-    /// secret to sign a new key with.  Maps to 503 — a valid request
-    /// against a valid endpoint, but the plane is not up.  Matches
-    /// the gRPC `MintKey` posture ("returns success=false").
-    #[error("mint unavailable: this daemon was booted without API-key auth (--no-tls)")]
+    /// The daemon's start resolved no sk- HMAC secret to sign a new
+    /// key with (it serves open or certificate-only).  Maps to 503 —
+    /// a valid request against a valid endpoint, but the plane is
+    /// not up.  Matches the gRPC `MintKey` posture ("returns
+    /// success=false").
+    #[error("mint unavailable: this daemon started without an API-key secret")]
     Unavailable,
 }
 

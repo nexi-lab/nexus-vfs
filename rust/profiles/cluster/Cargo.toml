@@ -92,6 +92,7 @@ egress-gate-presidio = ["egress-gate", "egress-gate/presidio"]
 libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
+same-file = "1"
 nexus-rebac = { path = "../../rebac", optional = true }
 nexus-http-api = { path = "../../http-api", optional = true }
 nexus-search-common = { path = "../../search-common" }
@@ -139,7 +140,7 @@ egress-gate = { workspace = true, optional = true }
 # injects the in-process provider without creating a kernel dependency cycle.
 managed-agent = { workspace = true, features = ["subprocess-host"] }
 rand = "0.10"
-uuid = { version = "1", features = ["v7"] }
+uuid = { version = "1", features = ["serde", "v7"] }
 
 tonic = { workspace = true }
 anyhow = "1"
@@ -155,7 +156,7 @@ gethostname = "1.1"
 lib = { workspace = true, features = ["transport"] }
 pem = "3"
 ring = "0.17"
-hex = "0.4"
+hex = { version = "0.4", features = ["serde"] }
 tempfile = "3"
 sha2 = { version = "0.11", optional = true }
 x509-parser = "0.18"

@@ -16,6 +16,13 @@ Rust VFS kernel workspace extracted from the [nexus](https://github.com/nexi-lab
 
 ## Build
 
+The [cluster releases](https://github.com/nexi-lab/nexus-vfs/releases) include
+`nexusd-cluster`, `nexus-agent-enroll`, the [founder and joiner entrypoints](scripts/cluster/README.md)
+and the matching gRPC schemas under `proto/`. Extract the archive for the host
+OS and architecture and run the entrypoints from its top-level directory.
+Use the same data and identity directories when changing the executable on
+an existing node.
+
 ```bash
 cargo check --workspace
 cargo test --workspace
