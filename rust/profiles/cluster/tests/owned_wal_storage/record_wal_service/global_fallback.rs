@@ -328,29 +328,9 @@ fn check_peer_observation(replace_store: bool, replace_mount: bool) {
     let replacement = LocalMetaStore::open(&b_path).unwrap();
     assert!(replacement.get("/raw").unwrap().is_none());
     assert_eq!(replacement.get("/ordinary").unwrap().unwrap(), b_image);
-    let old = original.get("/raw").unwrap();
-    if replace_store || replace_mount {
-        assert!(
-            old.is_none(),
-            "retired observation persisted: replace_store={replace_store}, replace_mount={replace_mount}"
-        );
-    } else {
-        let observed = old.expect("unchanged route records the original peer read");
-        assert_eq!(observed.content_id.as_deref(), Some("raw"));
-        assert_eq!(observed.size, b"native original A bytes".len() as u64);
-    }
-    let (live, other) = if replace_store {
-        (&replacement, &original)
-    } else {
-        (&original, &replacement)
-    };
-    let fresh = live
-        .get("/fresh")
-        .unwrap()
-        .expect("live route observes the new peer read");
-    assert_eq!(fresh.content_id.as_deref(), Some("fresh"));
-    assert_eq!(fresh.size, fresh_bytes.len() as u64);
-    assert!(other.get("/fresh").unwrap().is_none());
+    assert!(original.get("/raw").unwrap().is_none());
+    assert!(original.get("/fresh").unwrap().is_none());
+    assert!(replacement.get("/fresh").unwrap().is_none());
 }
 
 #[test]

@@ -115,12 +115,6 @@ async fn revocation_on_the_founder_propagates_to_the_joiner() {
     let zone_founder = zm_founder
         .create_zone("sharedzone")
         .expect("create sharedzone on founder");
-    for _ in 0..100 {
-        if zone_founder.is_leader() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     assert!(
         zone_founder.is_leader(),
         "founder must self-elect on 1-voter create"

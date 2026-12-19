@@ -6,6 +6,11 @@
 
 #![cfg(all(feature = "grpc", has_protos))]
 
+mod journaled_mount;
+mod parent_mount;
+pub(crate) use parent_mount::{mount_needs_store_upgrade, DeclarationMode};
+pub(crate) mod withdrawal;
+
 use std::sync::Arc;
 
 use crate::raft::{
@@ -136,6 +141,81 @@ impl ZoneHandle {
         }
     }
 
+    /// Confirm the directory at a boot or mount root, creating it only on absence.
+    pub(crate) async fn ensure_directory(&self, path: &str) -> Result<bool> {
+        // Decided before the directory is looked for, so the released write
+        // follows the read that found it absent as closely as it always has.
+        let create_only = self.node.takes_up_create_only().await;
+        let (exists, parent) = self
+            .node
+            .confirmed_unless_released(|sm| {
+                let exists = sm.namespace_view()?.directory_exists(path)?;
+                let parent = if !exists && path == contracts::VFS_ROOT {
+                    sm.mount_parent_identity()?
+                } else {
+                    None
+                };
+                Ok((exists, parent))
+            })
+            .await?;
+        if exists {
+            return Ok(true);
+        }
+        if let Some(parent) = parent {
+            use crate::raft::mount_parent::{Operation, Status};
+            let result = self
+                .node
+                .commit_parent_mount(Operation::EnableDeclarations { parent: parent.id })
+                .await?;
+            return Ok(result.status == Status::Founded);
+        }
+
+        let value = crate::zone_manager::encode_file_metadata(
+            path,
+            crate::zone_manager::DT_DIR,
+            self.zone_id(),
+            "",
+        );
+        let directory_exists = || {
+            self.node
+                .confirmed_read(|sm| sm.namespace_view()?.directory_exists(path))
+        };
+        if create_only {
+            let created = self
+                .node
+                .propose(Command::CreateMetadata {
+                    key: path.into(),
+                    value: value.clone(),
+                })
+                .await;
+            match created {
+                Ok(result) => {
+                    if Self::comparison_result(result)?.0 {
+                        return Ok(true);
+                    }
+                    return directory_exists().await;
+                }
+                // The group kept the released format after all, and nothing
+                // entered its log. The released write follows a fresh look.
+                Err(RaftError::ProposalRejected(_)) if self.node.keeps_released_creates() => {
+                    if directory_exists().await? {
+                        return Ok(true);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // The previous release has no create-only command. It writes the
+        // directory it just found absent, and so does this.
+        self.node
+            .propose(Command::SetMetadata {
+                key: path.into(),
+                value,
+            })
+            .await?;
+        Ok(true)
+    }
+
     pub fn cas_set_metadata(
         &self,
         path: &str,
@@ -148,13 +228,18 @@ impl ZoneHandle {
             value,
             expected_version,
         };
-        match self.propose_raw(cmd)? {
+        Self::comparison_result(self.propose_raw(cmd)?)
+    }
+
+    fn comparison_result(result: CommandResult) -> Result<(bool, u32)> {
+        match result {
             CommandResult::CasResult {
                 success,
                 current_version,
             } => Ok((success, current_version)),
-            _ => Err(RaftError::InvalidState(
-                "Unexpected CAS result type".to_string(),
+            CommandResult::Error(reason) => Err(RaftError::InvalidState(reason)),
+            _ => Err(RaftError::ProposalOutcomeUnknown(
+                "metadata comparison reply omitted the applied version".into(),
             )),
         }
     }
@@ -310,6 +395,9 @@ impl ZoneHandle {
             CommandResult::LockResult(state) => Ok(state.acquired),
             CommandResult::CasResult { success, .. } => Ok(success),
             CommandResult::Value(_) => Ok(true),
+            CommandResult::ParentMount(_) => Err(RaftError::InvalidState(
+                "mount operations require a typed result".into(),
+            )),
             CommandResult::ConditionalMetadata { .. }
             | CommandResult::ProtectedMetadata { .. }
             | CommandResult::ConditionalMetadataUnsupported => Err(RaftError::InvalidState(
@@ -322,5 +410,19 @@ impl ZoneHandle {
         let node = self.node.clone();
         self.runtime_handle
             .block_on(async move { node.propose(cmd).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unversioned_comparison_reply_cannot_confirm_a_retry_is_safe() {
+        let missing = ZoneHandle::comparison_result(CommandResult::Success).unwrap_err();
+        assert!(missing.proposal_outcome_unknown());
+        let refused =
+            ZoneHandle::comparison_result(CommandResult::Error("CAS conflict".into())).unwrap_err();
+        assert!(!refused.proposal_outcome_unknown());
     }
 }

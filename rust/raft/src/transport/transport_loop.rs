@@ -25,8 +25,11 @@
 //!                                              └──────────────────┘
 //! ```
 
-use super::client::{ClientConfig, RaftClient, RaftClientPool};
+mod round_report;
+
+use super::client::{ClientConfig, RaftClient, RaftClientPool, StepMethod};
 use super::proto::nexus::raft::EcReplicationEntry;
+use super::replication_replies::{self, ReplicationReplies};
 use super::snapshot_transfer::{Pacing, Route, SnapshotTransfers};
 use super::{NodeAddress, SharedPeerMap};
 use crate::raft::message_bound::{MAX_RAFT_MESSAGE_BYTES, MAX_RAFT_PAYLOAD_BYTES};
@@ -69,7 +72,7 @@ pub(super) struct SendReport {
     pub(super) payload: Payload,
     /// `None` when the message was held back without being sent (see
     /// [`HeldBack`]): raft-rs is still told, the peer's send health is not.
-    pub(super) outcome: Option<Result<(), SendFailure>>,
+    pub(super) outcome: Option<Result<Option<ReplicationReplies>, SendFailure>>,
 }
 
 /// Why a message did not reach its peer — each kind is handled differently.
@@ -630,6 +633,7 @@ pub struct TransportLoop<S: StateMachine + 'static> {
     /// Per-peer send-failure tracking behind the quorum-at-risk WARN.
     /// Ephemeral diagnostic state — never persisted, never feeds raft.
     quorum_health: QuorumHealth,
+    slow_rounds: round_report::SlowRounds,
     /// Members whose last message had no route, warned about once. An id
     /// leaves the set when it routes again, so losing a route warns once per
     /// loss rather than once per message. Ephemeral diagnostic state.
@@ -685,6 +689,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             ec_completion_tx,
             ec_completion_rx,
             quorum_health: QuorumHealth::default(),
+            slow_rounds: Default::default(),
             unrouted: HashSet::new(),
             held_back: HashMap::new(),
             appends: HashMap::new(),
@@ -887,6 +892,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             // 2. Advance raft state + apply entries + get outgoing messages
             match self.driver.advance().await {
                 Ok(messages) => {
+                    self.report_round();
                     self.refresh_append_progress();
                     if !messages.is_empty() {
                         self.send_messages_fire_and_forget(messages);
@@ -911,6 +917,37 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
         // The driver — owner of the raft storage and the state machine — drops
         // with `self`; a snapshot reader still running is the last other holder.
         self.snapshot_readers.shutdown().await;
+    }
+
+    /// Log the leadership the latest round came to see, and rounds slow
+    /// enough to cost this zone an election.
+    fn report_round(&mut self) {
+        let round = *self.driver.round();
+        if let Some(seen) = round.leadership {
+            tracing::info!(
+                zone = %self.zone_id,
+                role = ?seen.role,
+                leader = seen.leader,
+                term = seen.term,
+                "raft leadership changed"
+            );
+        }
+        let limit = self.driver.config().shortest_election_timeout();
+        if let Some(report) = self.slow_rounds.observe(&round, limit, Instant::now()) {
+            let slowest = report.slowest;
+            tracing::warn!(
+                zone = %self.zone_id,
+                rounds = report.rounds,
+                election_timeout_ms = limit.as_millis() as u64,
+                slowest_ms = slowest.total.as_millis() as u64,
+                append_ms = slowest.append.as_millis() as u64,
+                hard_state_ms = slowest.hard_state.as_millis() as u64,
+                apply_ms = slowest.apply.as_millis() as u64,
+                applied = slowest.applied,
+                compaction_ms = slowest.compaction.as_millis() as u64,
+                "raft rounds outlasted the shortest election timeout"
+            );
+        }
     }
 
     /// Select routes for this zone's current Raft members. Learned or retained
@@ -1051,6 +1088,9 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
     ) {
         let target_id = msg.to;
         let protocol = self.driver.raft_message_protocol();
+        let guarded_append = self.driver.requires_checked_append()
+            && msg.get_msg_type() == raft::eraftpb::MessageType::MsgAppend
+            && !msg.entries.is_empty();
         let client_pool = self.client_pool.clone();
         let zone_id = self.zone_id.clone();
         let self_address = self.self_address.clone();
@@ -1059,7 +1099,15 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
         tokio::spawn(async move {
             let outcome = match tokio::time::timeout(
                 deadline,
-                send_raft_message(&client_pool, &addr, msg, zone_id, self_address, protocol),
+                send_raft_message(
+                    &client_pool,
+                    &addr,
+                    msg,
+                    zone_id,
+                    self_address,
+                    protocol,
+                    guarded_append,
+                ),
             )
             .await
             {
@@ -1098,6 +1146,16 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             payload,
             outcome,
         } = report;
+        let outcome = outcome.map(|result| {
+            result.map(|replies| {
+                if let Some(replies) = replies {
+                    for reply in replies.messages {
+                        self.driver
+                            .accept_replication_reply(reply, replies.protocol);
+                    }
+                }
+            })
+        });
         if payload.msg_type == MessageType::MsgAppend {
             if let Some(appends) = self.appends.get_mut(&peer_id) {
                 appends.in_flight.remove(&payload);
@@ -1213,22 +1271,25 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             let peers = peers.read().unwrap();
             messages
                 .into_iter()
-                .filter_map(|msg| match peers.route(msg.to) {
+                .filter_map(|mut msg| match peers.route(msg.to) {
                     Some(address) => {
                         if !self.unrouted.is_empty() {
                             self.unrouted.remove(&msg.to);
                         }
                         Some((address.clone(), msg))
                     }
+                    None if self.driver.hold_replication_reply(&mut msg) => None,
                     None => {
                         if self.unrouted.insert(msg.to) {
                             tracing::warn!(
                                 zone = %self.zone_id,
+                                local_node_id = self.node_id,
                                 peer_node_id = msg.to,
                                 msg_type = ?msg.get_msg_type(),
-                                "member has no registered or observed address — its \
-                                 messages are dropped until it registers its address \
-                                 or reaches this node",
+                                registered_address = peers.registered.contains_key(&msg.to),
+                                observed_address = peers.observed.contains_key(&msg.to),
+                                membership_permits_route = peers.membership.as_ref().is_none_or(|view| view.read().permits_route(msg.to)),
+                                "no eligible route for outgoing Raft message",
                             );
                         }
                         unsent.push(SendReport {
@@ -1664,20 +1725,46 @@ async fn send_raft_message(
     zone_id: String,
     self_address: String,
     protocol: RaftMessageProtocol,
-) -> std::result::Result<(), SendFailure> {
+    guarded_append: bool,
+) -> std::result::Result<Option<ReplicationReplies>, SendFailure> {
     let bytes = msg
         .write_to_bytes()
         .map_err(|e| SendFailure::Refused(format!("serialize: {e}")))?;
     let mut client = protocol_client(client_pool, addr, protocol).await?;
-    match protocol {
-        RaftMessageProtocol::Legacy => client.step_message(bytes, zone_id, self_address).await,
+    let replies = match protocol {
+        RaftMessageProtocol::Legacy if guarded_append => {
+            let answer = client.exchange_step(StepMethod::StorageV1, bytes, zone_id.clone(), self_address.clone()).await;
+            // Nodes predating the checked Step method can still receive ordinary
+            // traffic during a partial upgrade. Decode only on that compatibility path.
+            if matches!(&answer, Err(super::TransportError::Status(status)) if status.code() == tonic::Code::Unimplemented)
+                && permits_legacy_append(&msg)
+            {
+                let bytes = msg.write_to_bytes().map_err(|e| SendFailure::Refused(e.to_string()))?;
+                client.exchange_step(StepMethod::Legacy, bytes, zone_id, self_address).await
+            } else {
+                answer
+            }
+        }
+        RaftMessageProtocol::Legacy => client.exchange_step(StepMethod::Legacy, bytes, zone_id, self_address).await,
         RaftMessageProtocol::ReplicaControlV1 => {
             client
-                .step_replica_control_v1(bytes, zone_id, self_address)
+                .exchange_step(StepMethod::ReplicaControlV1, bytes, zone_id, self_address)
                 .await
         }
     }
-    .map_err(SendFailure::of)
+    .map_err(SendFailure::of)?;
+    replication_replies::decode(&msg, addr.id, protocol, replies)
+}
+
+fn permits_legacy_append(message: &raft::eraftpb::Message) -> bool {
+    use crate::raft::Command;
+    use raft::eraftpb::EntryType;
+    message.entries.iter().all(|entry| {
+        entry.get_entry_type() != EntryType::EntryNormal
+            || entry.data.is_empty()
+            || Command::from_log_data(&entry.data)
+                .is_ok_and(|(_, command)| command.storage_protocol().is_none())
+    })
 }
 
 /// Await an EC send future under `timeout` and report the outcome back on the
@@ -1906,7 +1993,7 @@ pub(super) mod tests {
                 .expect("transport report");
             assert_eq!(report.payload, expected);
             assert!(
-                matches!(report.outcome, Some(Ok(()))),
+                matches!(report.outcome, Some(Ok(_))),
                 "{:?}",
                 report.outcome
             );
@@ -1917,7 +2004,7 @@ pub(super) mod tests {
             crate::transport::snapshot_transfer::tests::outcome(&mut transport.snapshot_transfers)
                 .await;
         assert!(
-            matches!(report.outcome, Some(Ok(()))),
+            matches!(report.outcome, Some(Ok(_))),
             "{:?}",
             report.outcome
         );
@@ -1963,15 +2050,12 @@ pub(super) mod tests {
         assert_eq!(recipients(&transport), vec![2]);
         assert!(handle.is_replication_member(2));
         transport.ec_peer_state.insert(2, mk_peer_state(7));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !handle.is_leader() {
-                transport.driver.process_messages();
-                transport.driver.advance().await.unwrap();
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("single voter becomes leader");
+        // The zone's only voter leads from construction. Its opening rounds
+        // run here and send nothing.
+        assert!(handle.is_leader());
+        while transport.driver.has_ready() {
+            transport.driver.advance().await.unwrap();
+        }
         let caller = handle.clone();
         let change = tokio::spawn(async move {
             caller
@@ -2074,13 +2158,10 @@ pub(super) mod tests {
         // The learner never answers: with no window it is given up at once
         // and compacted past.
         transport.driver.set_progress_window(Duration::ZERO);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !handle.is_leader() {
-                drive(&mut transport).await;
-            }
-        })
-        .await
-        .expect("single voter becomes leader");
+        assert!(handle.is_leader());
+        while transport.driver.has_ready() {
+            drive(&mut transport).await;
+        }
         for i in 0..12 {
             handle
                 .propose_ec(Command::SetMetadata {
@@ -2414,7 +2495,7 @@ pub(super) mod tests {
             SendReport {
                 peer_id: 2,
                 payload: Payload::of(&heartbeat),
-                outcome: Some(Ok(())),
+                outcome: Some(Ok(None)),
             },
             now,
         );
@@ -2427,7 +2508,7 @@ pub(super) mod tests {
             SendReport {
                 peer_id: 2,
                 payload: Payload::of(&append(7)),
-                outcome: Some(Ok(())),
+                outcome: Some(Ok(None)),
             },
             now,
         );
@@ -2456,16 +2537,12 @@ pub(super) mod tests {
             2,
             NodeAddress::new(2, format!("http://{}", silent.local_addr().unwrap())),
         );
-        // Elected without sending anything: the tests send what they mean to.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !handle.is_leader() {
-                transport.driver.process_messages();
-                transport.driver.advance().await.unwrap();
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("single voter becomes leader");
+        // The zone's only voter leads from construction. Its opening rounds
+        // run here and send nothing: the tests send what they mean to.
+        assert!(handle.is_leader());
+        while transport.driver.has_ready() {
+            transport.driver.advance().await.unwrap();
+        }
         assert!(transport.driver.last_log_index() >= 1);
         (directory, handle, transport, silent)
     }
@@ -2478,6 +2555,31 @@ pub(super) mod tests {
         message.term = term;
         message.index = index;
         message
+    }
+
+    #[test]
+    fn storage_append_fallback_requires_every_command_to_be_ordinary() {
+        use crate::raft::{mount_references::Operation, Command};
+        use raft::eraftpb::Entry;
+
+        let entry = |command: &Command| {
+            let mut bytes = 1u64.to_be_bytes().to_vec();
+            bincode::serialize_into(&mut bytes, command).unwrap();
+            Entry {
+                data: bytes.into(),
+                ..Default::default()
+            }
+        };
+        let mut batch = Message::default();
+        batch.set_msg_type(MessageType::MsgAppend);
+        batch.mut_entries().push(entry(&Command::Noop));
+        assert!(permits_legacy_append(&batch));
+        batch
+            .mut_entries()
+            .push(entry(&Command::MountReference(Operation::Found {
+                target: [9; 16],
+            })));
+        assert!(!permits_legacy_append(&batch));
     }
 
     /// An append to peer 2 after `index`, carrying `entries` entries.
@@ -2529,7 +2631,7 @@ pub(super) mod tests {
         SendReport {
             peer_id: message.to,
             payload: Payload::of(message),
-            outcome: Some(outcome),
+            outcome: Some(outcome.map(|()| None)),
         }
     }
 
@@ -2909,7 +3011,7 @@ pub(super) mod tests {
             SendReport {
                 peer_id: 2,
                 payload: probe[0],
-                outcome: Some(Ok(())),
+                outcome: Some(Ok(None)),
             },
             Instant::now(),
         );
@@ -2950,7 +3052,7 @@ pub(super) mod tests {
                 SendReport {
                     peer_id: 2,
                     payload: crossing,
-                    outcome: Some(Ok(())),
+                    outcome: Some(Ok(None)),
                 },
                 Instant::now(),
             );

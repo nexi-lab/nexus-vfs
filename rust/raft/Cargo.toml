@@ -33,6 +33,7 @@ kernel = { workspace = true }
 # Issue #1330: Replaced sled 0.34 with redb for reliability + maintenance.
 redb = "4"
 tempfile = "3"
+same-file = "1"
 lib = { workspace = true, features = ["redb-storage"] }
 
 # Raft consensus (tikv/raft-rs)
@@ -59,7 +60,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = tr
 # ZoneRuntime request_hash — canonical blake3 over the mutation's business
 # fields (zone-level idempotency, SW-20260915-002 R8). Workspace-pinned.
 blake3 = { workspace = true }
-uuid = { version = "1", features = ["v7"] }
+uuid = { version = "1", features = ["serde", "v7"] }
 
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros", "signal"], optional = true }

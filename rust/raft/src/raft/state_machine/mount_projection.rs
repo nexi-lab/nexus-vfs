@@ -1,28 +1,33 @@
-use super::{Command, CommandResult, FullStateMachine, GuardedRecordMutation, MountDecl, Snapshot};
+use super::{Command, CommandResult, FullStateMachine, GuardedRecordMutation, SnapshotView};
 use crate::raft::Result;
 use crate::transport::proto::nexus::core::FileMetadata;
+use kernel::vfs_router::AppliedMount;
 use prost::Message;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(crate) enum MountUpdate<'a> {
-    Image(BTreeMap<String, MountDecl>),
+    Image(BTreeMap<String, AppliedMount>),
     Row {
         path: &'a str,
-        target: Option<MountDecl>,
+        target: Option<AppliedMount>,
     },
 }
 
 pub(crate) type MountSink = Arc<dyn Fn(MountUpdate<'_>) + Send + Sync>;
 
-pub(super) fn decode(value: &[u8]) -> std::result::Result<Option<MountDecl>, prost::DecodeError> {
+pub(super) fn is_declaration(row: &FileMetadata) -> bool {
+    row.entry_type == i32::from(kernel::meta_store::DT_MOUNT) && !row.target_zone_id.is_empty()
+}
+
+pub(super) fn decode(
+    value: &[u8],
+) -> std::result::Result<Option<AppliedMount>, prost::DecodeError> {
     let row = FileMetadata::decode(value)?;
-    Ok((row.entry_type == i32::from(kernel::meta_store::DT_MOUNT)
-        && !row.target_zone_id.is_empty())
-    .then(|| MountDecl {
-        zone: row.target_zone_id,
-        subtree: crate::zone_meta_store::subtree_or_whole_zone(&row.target_subtree),
-    }))
+    Ok(
+        is_declaration(&row)
+            .then(|| AppliedMount::from_row(row.target_zone_id, row.target_subtree)),
+    )
 }
 
 /// The path and bytes actually written by a successful metadata mutation.
@@ -31,9 +36,11 @@ fn applied_row<'a>(
     result: &'a CommandResult,
 ) -> Option<(&'a str, Option<&'a [u8]>)> {
     match (command, result) {
+        (Command::ParentMount(_), CommandResult::ParentMount(outcome)) => outcome.applied_row(),
+
         (Command::SetMetadata { key, value }, CommandResult::Success)
         | (
-            Command::CasSetMetadata { key, value, .. },
+            Command::CasSetMetadata { key, value, .. } | Command::CreateMetadata { key, value },
             CommandResult::CasResult { success: true, .. },
         ) => Some((key, Some(value))),
         (Command::DeleteMetadata { key }, CommandResult::Success)
@@ -72,13 +79,26 @@ pub(super) fn notify(sink: &MountSink, update: MountUpdate<'_>) {
 
 impl FullStateMachine {
     pub(crate) fn install_mount_sink(&self, sink: MountSink) -> Result<()> {
-        let image = self.mount_declarations()?;
-        sink(MountUpdate::Image(image));
-        *self.mount_sink.write() = Some(sink);
+        let mut installed = self.mount_sink.write();
+        let sink = installed.insert(sink);
+        sink(MountUpdate::Image(self.mount_declarations()?));
         Ok(())
     }
 
-    pub(super) fn mount_declarations(&self) -> Result<BTreeMap<String, MountDecl>> {
+    /// Ordinary readers share the state machine's read guard. Serialize their
+    /// initial scans with observer installation and recheck after taking the lock.
+    pub(crate) fn recover_mount_image(&self, needs_image: impl FnOnce() -> bool) -> Result<()> {
+        let installed = self.mount_sink.write();
+        if needs_image() {
+            let sink = installed.as_ref().ok_or_else(|| {
+                crate::raft::RaftError::InvalidState("mount observer is not installed".into())
+            })?;
+            sink(MountUpdate::Image(self.mount_declarations()?));
+        }
+        Ok(())
+    }
+
+    pub(super) fn mount_declarations(&self) -> Result<BTreeMap<String, AppliedMount>> {
         let mut found = BTreeMap::new();
         self.metadata.for_each_prefix(b"/", |key, value| {
             if let (Ok(key), Ok(Some(decl))) = (std::str::from_utf8(key), decode(value)) {
@@ -89,7 +109,7 @@ impl FullStateMachine {
         Ok(found)
     }
 
-    pub(super) fn snapshot_mounts(snapshot: &Snapshot) -> BTreeMap<String, MountDecl> {
+    pub(super) fn snapshot_mounts(snapshot: &SnapshotView<'_>) -> BTreeMap<String, AppliedMount> {
         snapshot
             .metadata
             .iter()

@@ -79,21 +79,16 @@ async fn zone_manager_create_and_apply_topology_under_tokio_main() {
     )
     .expect("ZoneManager::new");
 
-    // Single-voter zone — raft-rs election timer (default ~150-300ms)
-    // will self-elect once `tick()` runs in the spawned transport_loop.
-    zm.create_zone("root")
+    // Single-voter zone: this node leads it from its creation, so the
+    // raft-IPC ops below (apply_topology drives propose) land at once.
+    let root = zm
+        .create_zone("root")
         .expect("create_zone must not panic on tokio worker");
-
-    // Wait briefly for the election timer to fire so subsequent
-    // raft-IPC ops (apply_topology drives propose) can land. raft-rs's
-    // default election_tick is 10 ticks at 10ms = 100ms; give a small
-    // margin for the driver to settle.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(root.is_leader());
 
     // apply_topology drives ensure_root_entry → propose root "/" entry
     // through the raft pipeline. With no pending mounts, returns true
-    // once the root entry lands (or false if the leader hasn't elected
-    // yet, in which case we just verify it didn't panic).
+    // once the root entry lands.
     let _ = zm
         .apply_topology("root")
         .expect("apply_topology must not panic on tokio worker");
@@ -119,16 +114,15 @@ async fn one_voter_propose_converges_without_self_forward_loop() {
     // warning, then the `apply_topology` retry loop in the cluster
     // binary would paper over it by re-proposing every TOPOLOGY_TICK
     // until convergence — measured ~10 s on local hardware.  After the
-    // fix the very first `apply_topology` propose lands cleanly within
-    // a few election ticks.
+    // fix the very first `apply_topology` propose lands cleanly.
     //
     // This test pins both invariants:
-    //   1. `apply_topology` must return Ok on a 1-voter zone whose
-    //      election has had time to fire.
+    //   1. `apply_topology` must return Ok on a 1-voter zone from the
+    //      moment the zone exists: its only voter leads it from creation.
     //   2. It must do so well under the apply_topology-retry-loop
-    //      timescale — 2 s is comfortably above the ~100 ms election
-    //      timer + propose pipeline budget and comfortably below the
-    //      pre-fix ~10 s convergence floor.
+    //      timescale — 2 s is comfortably above the propose pipeline
+    //      budget and comfortably below the pre-fix ~10 s convergence
+    //      floor.
     let tmp = TempDir::new().unwrap();
     let bind = ephemeral_bind_addr();
     let zm = ZoneManager::new(
@@ -140,11 +134,8 @@ async fn one_voter_propose_converges_without_self_forward_loop() {
     )
     .expect("ZoneManager::new");
 
-    zm.create_zone("root").expect("create_zone");
-
-    // Election timer ~150 ms; give the driver a small margin to settle
-    // cached_leader_id post-self-vote.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let root = zm.create_zone("root").expect("create_zone");
+    assert!(root.is_leader());
 
     // `apply_topology` drives `ensure_root_entry` → `propose_set_metadata`
     // through `bridge_block_on(node.propose(...))`.  On a 1-voter zone

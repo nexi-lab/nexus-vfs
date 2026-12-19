@@ -1,8 +1,8 @@
 use super::{
-    forward_propose, generate_node_cert, generate_zone_ca, ClientConfig, NodeAddress,
-    RaftApiClient, RaftClientPool, RaftGrpcServer, ServerConfig, TlsConfig,
+    forward_propose, generate_node_cert, generate_zone_ca, ClientConfig, ForwardClient,
+    NodeAddress, RaftApiClient, RaftClientPool, RaftGrpcServer, ServerConfig, TlsConfig,
 };
-use crate::raft::{Command, ZoneRaftRegistry};
+use crate::raft::{Command, RaftError, ZoneRaftRegistry};
 use std::{sync::Arc, time::Duration};
 
 #[path = "../../tests/common/mod.rs"]
@@ -24,17 +24,19 @@ impl Peer {
             7,
             Some(tls.clone()),
         ));
-        let root = registry
+        registry
             .create_zone("root", &tokio::runtime::Handle::current())
             .unwrap();
-        root.campaign().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !root.is_leader() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the real root must elect its leader");
+        Self::serve(directory, registry, tls).await
+    }
+
+    /// Serve `registry`, which holds `root`, once this node leads it.
+    async fn serve(
+        directory: tempfile::TempDir,
+        registry: Arc<ZoneRaftRegistry>,
+        tls: TlsConfig,
+    ) -> Self {
+        leads(&registry.get_node("root").unwrap());
         let address = common::node_bind_socket_addr();
         let server = RaftGrpcServer::new(
             registry.clone(),
@@ -89,6 +91,13 @@ impl Peer {
         drop(self.registry);
         drop(self.directory);
     }
+}
+
+fn leads(zone: &crate::raft::ZoneConsensus<crate::raft::FullStateMachine>) {
+    assert!(
+        zone.is_leader(),
+        "a zone's only voter leads from construction"
+    );
 }
 
 fn node_tls(id: u64, ca: &[u8], key: &[u8]) -> TlsConfig {
@@ -356,5 +365,228 @@ async fn proposal_client_refuses_a_completed_dial_from_the_previous_credentials(
     drop(current);
     proxy.abort();
     let _ = proxy.await;
+    peer.shutdown().await;
+}
+
+/// A follower that has forwarded to its leader keeps that connection. Once
+/// the leader has stopped, the next forward finds the connection ended and
+/// cannot open another, so it reports a request that never left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forward_that_cannot_reopen_its_connection_was_not_submitted() {
+    use tokio::time::Instant;
+
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let peer = Peer::start(node_tls(7, &ca, &key)).await;
+    let pool = RaftClientPool::with_config(ClientConfig {
+        tls: lib::transport_primitives::SharedTlsConfig::new(Some(node_tls(2, &ca, &key))),
+        ..Default::default()
+    });
+    // The forward path and this handle share one channel.
+    let mut channel = RaftApiClient::connect(&peer.address.endpoint, pool.config().clone())
+        .await
+        .unwrap()
+        .with_zone_id("root".into());
+    let cache = tokio::sync::Mutex::new(Some(ForwardClient::new(channel.clone())));
+    let write = |name: &str| Command::SetMetadata {
+        key: name.into(),
+        value: b"ok".to_vec(),
+    };
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    forward_propose(
+        &pool,
+        &peer.address,
+        &write("/warm"),
+        "root",
+        deadline(),
+        &cache,
+    )
+    .await
+    .unwrap();
+    assert_eq!(peer.read("/warm").await, Some(b"ok".to_vec()));
+
+    let leader = peer.address.clone();
+    peer.shutdown().await;
+    // A read that fails on the shared channel establishes that the channel
+    // has seen its connection end, whichever way that read failed.
+    channel.get_cluster_info().await.unwrap_err();
+
+    let unsent = forward_propose(&pool, &leader, &write("/after"), "root", deadline(), &cache)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&unsent, RaftError::NotSubmitted { endpoint, .. } if *endpoint == leader.endpoint),
+        "{unsent:?}"
+    );
+    assert!(!unsent.proposal_outcome_unknown());
+    drop((cache, channel, pool));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_forward_reply_allows_a_new_call_to_reconnect_without_replaying_the_write() {
+    use tokio::{io, net::TcpListener, net::TcpStream, sync::oneshot, time::Instant};
+
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let peer = Peer::start(node_tls(7, &ca, &key)).await;
+    let pool = RaftClientPool::with_config(ClientConfig {
+        tls: lib::transport_primitives::SharedTlsConfig::new(Some(node_tls(2, &ca, &key))),
+        ..Default::default()
+    });
+    let cache = tokio::sync::Mutex::new(None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = NodeAddress::new(7, format!("http://{}", listener.local_addr().unwrap()));
+    let backend = peer
+        .address
+        .endpoint
+        .strip_prefix("http://")
+        .unwrap()
+        .to_owned();
+    let (pause, paused) = oneshot::channel();
+    let (ready, held) = oneshot::channel();
+    let proxy = tokio::spawn(async move {
+        let (first, _) = listener.accept().await.unwrap();
+        let upstream = TcpStream::connect(&backend).await.unwrap();
+        let (mut from_client, mut to_client) = first.into_split();
+        let (mut from_leader, mut to_leader) = upstream.into_split();
+        let hold_responses = async move {
+            tokio::select! {
+                _ = io::copy(&mut from_leader, &mut to_client) => panic!("warm channel closed"),
+                _ = paused => {}
+            }
+            ready.send(()).unwrap();
+            let _held_streams = (from_leader, to_client);
+            std::future::pending::<()>().await;
+        };
+        let replacement = async {
+            let (mut incoming, _) = listener.accept().await.unwrap();
+            let mut outgoing = TcpStream::connect(&backend).await.unwrap();
+            io::copy_bidirectional(&mut incoming, &mut outgoing).await
+        };
+        let original = async {
+            tokio::select! {
+                _ = hold_responses => {}
+                _ = io::copy(&mut from_client, &mut to_leader) => {}
+            }
+        };
+        let _ = tokio::join!(original, replacement);
+    });
+    let write = |name: &str| Command::SetMetadata {
+        key: name.into(),
+        value: b"ok".to_vec(),
+    };
+    let deadline = || Instant::now() + Duration::from_secs(5);
+    forward_propose(&pool, &address, &write("/warm"), "root", deadline(), &cache)
+        .await
+        .unwrap();
+    pause.send(()).unwrap();
+    held.await.unwrap();
+
+    let earlier = write("/concurrent");
+    let mut earlier_call = Box::pin(forward_propose(
+        &pool,
+        &address,
+        &earlier,
+        "root",
+        deadline(),
+        &cache,
+    ));
+    tokio::select! {
+        result = &mut earlier_call => panic!("the concurrent reply was held: {result:?}"),
+        applied = tokio::time::timeout(Duration::from_secs(4), async {
+            while peer.read("/concurrent").await.is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }) => applied.expect("the leader must have applied the other unanswered call")
+    }
+    let increment = Command::AdjustCounter {
+        key: "/once".into(),
+        delta: 1,
+    };
+    let expires = Instant::now() + Duration::from_millis(750);
+    let attempt = forward_propose(&pool, &address, &increment, "root", expires, &cache);
+    if let Ok(outcome) = tokio::time::timeout_at(expires, attempt).await {
+        assert!(outcome
+            .expect_err("the reply was held")
+            .proposal_outcome_unknown());
+    }
+    assert_eq!(
+        peer.read("/once").await.as_deref(),
+        Some(1i64.to_be_bytes().as_slice())
+    );
+    forward_propose(&pool, &address, &write("/next"), "root", deadline(), &cache)
+        .await
+        .expect("the next independent call must reach the available leader");
+    assert_eq!(peer.read("/next").await, Some(b"ok".to_vec()));
+    // Dropping another call from the first connection after the replacement
+    // has answered must leave the replacement usable. The proxy accepts two.
+    drop(earlier_call);
+    forward_propose(&pool, &address, &write("/last"), "root", deadline(), &cache)
+        .await
+        .unwrap();
+    assert_eq!(
+        peer.read("/once").await.as_deref(),
+        Some(1i64.to_be_bytes().as_slice())
+    );
+    proxy.abort();
+    let _ = proxy.await;
+    drop((cache, pool));
+    peer.shutdown().await;
+}
+
+/// A member answers for the mount reader of its own replica. A member that
+/// holds no replica has no reader, one that cannot open its replica gives no
+/// report, and one that is not listening is never asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_reports_the_mount_reader_of_its_own_replica() {
+    use crate::raft::{MemberReader, RaftError, ZoneLoadPolicy, ZonePersistence};
+    use lib::transport_primitives::SharedTlsConfig;
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().to_path_buf();
+    let handle = tokio::runtime::Handle::current();
+    let earlier = ZoneRaftRegistry::new(home.clone(), 7);
+    for zone in ["root", "torn"] {
+        earlier.create_zone(zone, &handle).unwrap();
+    }
+    earlier.shutdown().released().await;
+    drop(earlier);
+
+    let tls = node_tls(7, &ca, &key);
+    let registry = Arc::new(ZoneRaftRegistry::with_tls(
+        home.clone(),
+        7,
+        Some(tls.clone()),
+    ));
+    assert_eq!(registry.index_persisted_zones().unwrap(), 2);
+    registry.arm_materialization(handle.clone(), ZoneLoadPolicy::OnDemand);
+    // A removal that did not finish: the replica is catalogued and does not open.
+    ZonePersistence::open(&home, "torn")
+        .unwrap()
+        .write_tombstone()
+        .unwrap();
+    registry.allow_storage_upgrade();
+    let shelf = registry.create_zone("shelf", &handle).unwrap();
+    leads(&shelf);
+    shelf
+        .prepare_reader_store(MemberReader::MountReferences, true)
+        .await
+        .unwrap();
+    let peer = Peer::serve(directory, registry, tls).await;
+
+    let config = ClientConfig {
+        tls: SharedTlsConfig::new(Some(node_tls(2, &ca, &key))),
+        ..Default::default()
+    };
+    let ask = |zone| super::mount_reader_prepared_at(&config, &peer.address.endpoint, zone);
+    assert!(ask("shelf").await.unwrap());
+    assert!(!ask("root").await.unwrap());
+    assert!(!ask("absent").await.unwrap());
+    let torn = ask("torn").await;
+    assert!(matches!(torn, Err(RaftError::Transport(_))), "{torn:?}");
+    let silent = format!("http://{}", common::node_bind_socket_addr());
+    let unasked = super::mount_reader_prepared_at(&config, &silent, "root").await;
+    assert!(
+        matches!(unasked, Err(RaftError::NotSubmitted { .. })),
+        "{unasked:?}"
+    );
     peer.shutdown().await;
 }

@@ -10,6 +10,7 @@ pub mod agent_pid;
 pub mod constants;
 pub mod credential_intent;
 pub mod crl_control;
+pub mod file_range;
 pub mod local_host;
 pub mod lock_state;
 pub mod metadata_visibility;
@@ -31,14 +32,14 @@ pub use agent_context::{resolve_agent_owner, resolve_agent_zone, AgentContextErr
 pub use agent_pid::{decode_agent_pid, encode_agent_pid};
 pub use constants::{
     env, is_managed_content_path, is_system_path, recommended_worker_threads,
-    AUTH_KEYS_PATH_PREFIX, BLAKE3_EMPTY, CONTROL_NS_AUTH, CONTROL_NS_BOOT_SYNC,
-    CONTROL_NS_FOREIGN_CA, CONTROL_NS_SESSION_MINT_ALLOW, CONTROL_NS_ZONE_OPS,
-    CONTROL_NS_ZONE_REGISTRY, CONTROL_ZONE_ID, LOCKS_PATH_PREFIX, MANAGED_CONTENT_ROOT,
-    MAX_GRPC_MESSAGE_BYTES, MIN_SERVER_RUNTIME_WORKERS, RESERVED_ZONE_IDS, ROOT_ZONE_ID,
-    SESSIONS_BASE, SHARE_REGISTRY_PREFIX, SYSTEM_PATH_PREFIX, USER_RUNTIME_MAX_VALIDITY_SECS,
-    VFS_ROOT, ZONES_PATH_PREFIX,
+    AUTH_KEYS_PATH_PREFIX, BLAKE3_EMPTY, CONTROL_NS_AUTH, CONTROL_NS_FOREIGN_CA,
+    CONTROL_NS_SESSION_MINT_ALLOW, CONTROL_NS_ZONE_OPS, CONTROL_NS_ZONE_REGISTRY, CONTROL_ZONE_ID,
+    LOCKS_PATH_PREFIX, MANAGED_CONTENT_ROOT, MAX_GRPC_MESSAGE_BYTES, MIN_SERVER_RUNTIME_WORKERS,
+    RESERVED_ZONE_IDS, ROOT_ZONE_ID, SESSIONS_BASE, SHARE_REGISTRY_PREFIX, SYSTEM_PATH_PREFIX,
+    USER_RUNTIME_MAX_VALIDITY_SECS, VFS_ROOT, ZONES_PATH_PREFIX,
 };
 pub use credential_intent::{AgentCertificateIntent, SignedAgentCertificate};
+pub use file_range::FileRange;
 pub use lock_state::{HolderInfo, LockAcquireResult, LockEntry, LockInfo, LockState, Locks};
 pub use operation_context::OperationContext;
 pub use operation_id::{validate_operation_id, OperationIdError};

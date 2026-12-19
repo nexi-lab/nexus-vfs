@@ -40,13 +40,15 @@ impl FullStateMachine {
         activation: &FileActivation,
     ) -> Result<CommandResult> {
         if let Some(previous) = objects.get(ZONE_PUBLICATION).map_err(failed)? {
-            let previous: FileActivation =
-                bincode::deserialize(previous.value()).map_err(failed)?;
+            let previous = FileActivation::decode(previous.value())?;
             return Ok(if previous.manifest == activation.manifest {
                 CommandResult::Success
             } else {
                 refuse("publication already selects another manifest")
             });
+        }
+        if super::native_export::has_attachment(objects)? {
+            return Ok(refuse("native exports are still attached"));
         }
         let namespace = txn
             .open_table(TableDefinition::<&[u8], &[u8]>::new(self.metadata.name()))
@@ -102,7 +104,7 @@ fn inspect_manifest(
             ));
         };
         if (path == "/" && !super::namespace::can_have_children(file.entry_type))
-            || !super::namespace::can_traverse(namespace, path, &previous)?
+            || !super::namespace::can_traverse(namespace, path, &previous, |_, _| true)?
         {
             return Ok(ManifestInspection::Incomplete(
                 "a leaf occupies a directory in the namespace",

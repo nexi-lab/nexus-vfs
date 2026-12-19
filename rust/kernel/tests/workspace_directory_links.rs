@@ -292,3 +292,147 @@ fn a_batch_write_cannot_materialize_an_alias_descendant_as_a_different_file() {
         Some(b"batch bytes".as_slice())
     );
 }
+
+#[test]
+fn a_batch_range_through_a_directory_link_uses_the_target_and_its_budget() {
+    use kernel::kernel::ReadRequest;
+    let (kernel, ctx) = boot();
+    for (path, contents) in [
+        ("/old/file", b"x".as_slice()),
+        ("/actual/file", b"target bytes".as_slice()),
+    ] {
+        assert!(
+            KernelSyscall::sys_write(&kernel, path, &ctx, contents, 0)
+                .unwrap()
+                .hit
+        );
+    }
+    link(&kernel, &ctx, "/old", "/actual");
+    let reads = ["/old/file", "/actual/file"].map(|path| ReadRequest {
+        path: path.into(),
+        offset: 1,
+        len: Some(2),
+        timeout_ms: 0,
+    });
+    for row in kernel.sys_read(&reads, &ctx) {
+        assert_eq!(row.unwrap().data.as_deref(), Some(b"ar".as_slice()));
+    }
+    kernel.set_read_batch_max_aggregate_bytes(64);
+    let rows = kernel.sys_read(&reads, &ctx);
+    assert!(
+        matches!(&rows[0], Err(KernelError::IOError(message)) if message.contains("pre-bound"))
+    );
+    assert_eq!(
+        rows[1].as_ref().unwrap().data.as_deref(),
+        Some(b"ar".as_slice())
+    );
+}
+
+#[test]
+fn a_read_checks_directory_links_in_the_selected_volume_instance() {
+    use kernel::meta_store::{FileMetadata, LocalMetaStore, MetaStore, DT_LINK};
+    use kernel::vfs_router::{
+        AppliedMount, MountDeclarations, MountNamespace, MountedStorage, ZoneImage, ZoneLookup,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let kernel = Arc::new(Kernel::new());
+    common::mount_mem_root(&kernel);
+    let ctx = OperationContext::new("alice", "root", false, Some("alice"), false);
+    let path = "/shelf/deep/nested/alias";
+    let root = Arc::new(MountDeclarations::default());
+    root.replace(BTreeMap::from(["/shelf", "/alias/shelf"].map(|slot| {
+        (
+            slot.into(),
+            AppliedMount::from_row("library".into(), "/editions".into()),
+        )
+    })));
+    link(&kernel, &ctx, "/alias", "/elsewhere");
+    KernelSyscall::sys_write(
+        kernel.as_ref(),
+        "/elsewhere/shelf/page",
+        &ctx,
+        b"outer link",
+        0,
+    )
+    .unwrap();
+    let images = ["/first", "/second"].map(|target| {
+        KernelSyscall::sys_write(
+            kernel.as_ref(),
+            &format!("{target}/page"),
+            &ctx,
+            target.as_bytes(),
+            0,
+        )
+        .unwrap();
+        let metadata = Arc::new(LocalMetaStore::in_memory().unwrap());
+        metadata
+            .put(
+                path,
+                FileMetadata {
+                    path: path.into(),
+                    entry_type: DT_LINK,
+                    link_target: Some(target.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let image = Arc::new(MountDeclarations::for_store(
+            Default::default(),
+            None,
+            Box::new(move |surface, subtree| {
+                assert!(matches!(surface, "/shelf" | "/alias/shelf"));
+                assert_eq!(subtree, "/editions");
+                Ok(MountedStorage {
+                    metadata: metadata.clone(),
+                    publisher: None,
+                })
+            }),
+        ));
+        image.replace(BTreeMap::new());
+        image
+    });
+    let selections = Arc::new(AtomicUsize::new(0));
+    let count = selections.clone();
+    let namespace = MountNamespace::new(
+        Default::default(),
+        Box::new(move |name, lookup| match (name, lookup) {
+            ("root", ZoneLookup::Open) => Ok(ZoneImage::Ready(root.clone())),
+            ("library", ZoneLookup::Through(_)) => {
+                let next = count.fetch_add(1, Ordering::SeqCst);
+                Ok(ZoneImage::Ready(images[next.min(1)].clone()))
+            }
+            _ => panic!("unexpected zone lookup for {name}"),
+        }),
+    );
+    assert!(kernel
+        .vfs_router_arc()
+        .mount_namespace
+        .set(Arc::new(namespace))
+        .is_ok());
+    let read = || KernelSyscall::sys_read(kernel.as_ref(), &format!("{path}/page"), &ctx, 0, 0);
+    assert_eq!(read().unwrap().data.as_deref(), Some(b"/first".as_slice()));
+    assert_eq!(selections.load(Ordering::SeqCst), 1);
+    assert_eq!(read().unwrap().data.as_deref(), Some(b"/second".as_slice()));
+    assert_eq!(selections.load(Ordering::SeqCst), 2);
+    let requests = [0, 1].map(|offset| kernel::kernel::ReadRequest {
+        path: format!("{path}/page"),
+        offset,
+        len: Some(2),
+        timeout_ms: 0,
+    });
+    let batch = kernel.prepare_shared_batch_reads(&requests, &ctx);
+    for (read, expected) in batch.into_iter().zip([b"/s", b"se"]) {
+        let kernel::kernel::PreparedRead::Ready(row) = read.unwrap() else {
+            panic!("the link target is on the root volume")
+        };
+        assert_eq!(row.data.as_deref(), Some(expected.as_slice()));
+    }
+    assert_eq!(selections.load(Ordering::SeqCst), 4);
+    kernel.set_permission_provider(Arc::new(Box::new(DenyPath("/second"))));
+    assert!(matches!(read(), Err(KernelError::PermissionDenied(_))));
+    assert_eq!(selections.load(Ordering::SeqCst), 5);
+    let outer = KernelSyscall::sys_read(kernel.as_ref(), "/alias/shelf/page", &ctx, 0, 0).unwrap();
+    assert_eq!(outer.data.as_deref(), Some(b"outer link".as_slice()));
+}

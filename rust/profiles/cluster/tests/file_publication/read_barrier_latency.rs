@@ -1,80 +1,114 @@
 //! Run a single opt-in cohort with `cargo test --locked -p nexus-cluster
 //! --test file_publication read_barrier_latency::three_voter_follower --
 //! --exact --ignored --nocapture`. All members use independent stores on
-//! this host. The split probe alternates with normal mounted Stat and times
-//! the fresh ReadIndex request, including local driver queueing and I/O.
+//! this host. Samples rotate through mounted Stat, a timed ReadIndex and
+//! the public file-history view while a different file is being overwritten.
 
 use super::overwrite_latency::{timed_overwrites, BYTES, INTERVAL, SMALL, WRITES};
 use super::*;
-use nexus_raft::raft::{FullStateMachine, ZoneConsensus};
+use nexus_raft::raft::{FileHistory, VersionSide};
 use nexus_raft::transport::proto::nexus::core::FileMetadata;
+use nexus_raft::ZoneHandle;
 use prost::Message;
 use std::sync::Barrier;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Stat,
+    Split,
+    History,
+}
+
+const PROBES: [Probe; 3] = [Probe::Stat, Probe::Split, Probe::History];
+
+impl Probe {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stat => "stat",
+            Self::Split => "split",
+            Self::History => "history",
+        }
+    }
+}
+
 struct Sample {
     start: Instant,
-    method: &'static str,
+    method: Probe,
     total: Duration,
     // Quorum confirmation, wait for local application, open view, read and decode row.
     phases: [Duration; 4],
     through: Option<u64>,
+    versions: Vec<String>,
     error: Option<String>,
 }
 
 struct Reader {
     fs: Arc<Kernel>,
-    node: ZoneConsensus<FullStateMachine>,
-    runtime: tokio::runtime::Handle,
+    zone: Arc<ZoneHandle>,
     content_id: String,
 }
 
 impl Reader {
-    fn sample(&self, split: bool) -> Sample {
+    fn sample(&self, sequence: usize) -> Sample {
         let start = Instant::now();
         let mut sample = Sample {
             start,
-            method: if split { "split" } else { "stat" },
+            method: PROBES[sequence % PROBES.len()],
             total: Duration::ZERO,
             phases: [Duration::ZERO; 4],
             through: None,
+            versions: Vec::new(),
             error: None,
         };
-        let result = if split {
-            self.runtime.block_on(self.split_read(&mut sample))
-        } else {
-            self.fs
+        let mut history = None;
+        let result = match sample.method {
+            Probe::Stat => self
+                .fs
                 .try_stat("/probe/small", "root")
                 .map(|row| {
                     let row = row.expect("the probe file disappeared");
                     assert_eq!(row.size, SMALL.len() as u64);
                     assert_eq!(row.content_id.as_deref(), Some(self.content_id.as_str()));
                 })
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string()),
+            Probe::Split => self
+                .zone
+                .runtime_handle()
+                .block_on(self.split_read(&mut sample)),
+            Probe::History => self
+                .zone
+                .runtime_handle()
+                .block_on(self.zone.file_history())
+                .map(|view| history = Some(view.expect("active file history")))
+                .map_err(|error| error.to_string()),
         };
         sample.total = start.elapsed();
         sample.error = result.err();
+        if let Some(view) = history {
+            sample.versions = published_versions(view);
+        }
         sample
     }
 
     // Exercise the same read guarantee with individually observable boundaries.
-    // Both clients use a new quorum round and a fresh immutable view for every sample.
+    // Each probe opens a fresh quorum-confirmed view.
     async fn split_read(&self, sample: &mut Sample) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let result = tokio::time::timeout_at(deadline, self.node.leader_commit_index()).await;
+        let node = self.zone.consensus_node();
+        let result = tokio::time::timeout_at(deadline, node.leader_commit_index()).await;
         let confirmed = Instant::now();
         sample.phases[0] = confirmed - sample.start;
         let index = result
             .map_err(|_| "quorum deadline".to_owned())?
             .map_err(|e| e.to_string())?;
         sample.through = Some(index);
-        let applied = self.node.await_applied(index, deadline).await;
+        let applied = node.await_applied(index, deadline).await;
         let visible = Instant::now();
         sample.phases[1] = visible - confirmed;
         applied.map_err(|at| format!("local apply {at} below {index}"))?;
         let view = tokio::time::timeout_at(
             deadline,
-            self.node
-                .with_state_machine(|state| state.published_file_view()),
+            node.with_state_machine(|state| state.published_file_view()),
         )
         .await;
         let pinned = Instant::now();
@@ -96,18 +130,41 @@ impl Reader {
     }
 }
 
+// Validate the pinned view after timing the public open, even when a newer write has finished.
+fn published_versions(view: FileHistory) -> Vec<String> {
+    let changes = view.changes_after(None, std::num::NonZeroU8::MAX).unwrap();
+    let (position, first) = changes.first().expect("probe creation in history");
+    assert_eq!(first.path, "/archive/small");
+    let bytes = view
+        .body(&first.path, position, VersionSide::After, 0, None)
+        .unwrap();
+    assert_eq!(bytes.as_deref(), Some(SMALL));
+    changes
+        .iter()
+        .skip(1)
+        .map(|(_, change)| {
+            assert_eq!(change.path, "/archive/large");
+            let image = change.after.as_ref().expect("published overwrite");
+            FileMetadata::decode(&image[..]).unwrap().content_id
+        })
+        .collect()
+}
+
 fn report(label: &str, samples: &[Sample]) {
-    for method in ["stat", "split"] {
-        let selected: Vec<_> = samples.iter().filter(|s| s.method == method).collect();
+    for probe in PROBES {
+        let method = probe.label();
+        let selected: Vec<_> = samples.iter().filter(|s| s.method == probe).collect();
         let mut elapsed: Vec<_> = selected
             .iter()
             .filter(|s| s.error.is_none())
             .map(|s| s.total)
             .collect();
         elapsed.sort_unstable();
-        if !elapsed.is_empty() {
+        let refused = selected.len() - elapsed.len();
+        if elapsed.is_empty() {
+            println!("READ_SUMMARY phase={label} method={method} successful=0 refused={refused}");
+        } else {
             let p95 = elapsed[(elapsed.len() * 95).div_ceil(100) - 1].as_micros();
-            let refused = selected.len() - elapsed.len();
             println!("READ_SUMMARY phase={label} method={method} successful={} refused={refused} p95_us={p95}", elapsed.len());
         }
         for sample in &selected {
@@ -161,25 +218,24 @@ fn measure(voters: usize, follower: bool) {
         .unwrap();
     let reader = Reader {
         fs: kernels[at].clone(),
-        node: consensus[at].clone(),
-        runtime: nodes[at].runtime_handle(),
+        zone: nodes[at].get_zone(zone).unwrap(),
         content_id: probe.content_id.unwrap(),
     };
     println!(
         "READ_COHORT voters={voters} leader={} reader={}",
         consensus[lead].id(),
-        reader.node.id()
+        consensus[at].id()
     );
     let idle = |label| {
-        let samples: Vec<_> = (0..40)
+        let samples: Vec<_> = (0..20 * PROBES.len())
             .map(|n| {
-                let sample = reader.sample(n % 2 == 1);
+                let sample = reader.sample(n);
                 std::thread::sleep(INTERVAL);
                 sample
             })
             .collect();
         report(label, &samples);
-        samples.iter().all(|s| s.error.is_none())
+        samples
     };
     let idle_before = idle("before");
     let baseline = roles("before_overwrites");
@@ -192,7 +248,7 @@ fn measure(voters: usize, follower: bool) {
         barrier.wait();
         let mut samples = Vec::new();
         while !writer.is_finished() {
-            samples.push(reader.sample(samples.len() % 2 == 1));
+            samples.push(reader.sample(samples.len()));
             std::thread::sleep(INTERVAL);
         }
         (writer.join().unwrap(), samples)
@@ -229,15 +285,49 @@ fn measure(voters: usize, follower: bool) {
     for node in nodes {
         node.shutdown();
     }
-    for method in ["stat", "split"] {
+    for probe in PROBES {
+        let method = probe.label();
         assert!(
             samples
                 .iter()
-                .any(|s| s.method == method && s.error.is_none()),
+                .any(|s| s.method == probe && s.error.is_none()),
             "no successful {method} sample during overwrites"
         );
     }
-    assert!(idle_before && idle_after, "idle read refused");
+    let versions: Vec<_> = first
+        .content_id
+        .iter()
+        .chain(windows.iter().map(|w| &w.content_id))
+        .collect();
+    assert_eq!(versions.len(), 1 + WRITES);
+    for sample in idle_before
+        .iter()
+        .chain(&samples)
+        .chain(&idle_after)
+        .filter(|s| s.method == Probe::History && s.error.is_none())
+    {
+        let acknowledged = windows.iter().filter(|w| w.end <= sample.start).count();
+        let issued = windows
+            .iter()
+            .filter(|w| w.start <= sample.start + sample.total)
+            .count();
+        assert!((1 + acknowledged..=1 + issued).contains(&sample.versions.len()),
+            "history at open returned {} versions with {acknowledged} overwrites confirmed and {issued} issued", sample.versions.len());
+        assert!(
+            sample
+                .versions
+                .iter()
+                .eq(versions.iter().copied().take(sample.versions.len())),
+            "history differs from the ordered write receipts"
+        );
+    }
+    assert!(
+        idle_before
+            .iter()
+            .chain(&idle_after)
+            .all(|s| s.error.is_none()),
+        "idle read refused"
+    );
     let writer_role = (baseline[lead].0, Some(consensus[lead].id()));
     assert!(
         baseline.iter().all(|role| *role == writer_role),

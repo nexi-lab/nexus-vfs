@@ -71,11 +71,12 @@ pub(super) fn recover<S: StateMachine>(
         let records = state.recover_snapshot(
             &image,
             config.membership_policy,
-            storage.replica_control_reader_required()?,
+            crate::raft::StorageReaders::for_member(
+                storage.replica_control_reader_required()?,
+                storage.member_reader_mask()?,
+            ),
         )?;
-        if config.is_witness && state.last_applied_index() < base {
-            state.apply(base, &Command::Noop)?;
-        }
+        apply_witness_snapshot_cut(config.is_witness, state, base)?;
         if state.last_applied_index() < base {
             return Err(RaftError::InvalidState(format!(
                 "snapshot did not restore application index {base}"
@@ -144,6 +145,18 @@ pub(super) fn recover<S: StateMachine>(
         storage.set_hard_state(&hard)?;
     }
     Ok(commit)
+}
+
+/// A witness acknowledges the snapshot cut without materializing its application data.
+pub(super) fn apply_witness_snapshot_cut<S: StateMachine>(
+    is_witness: bool,
+    state: &mut S,
+    index: u64,
+) -> Result<()> {
+    if is_witness && state.last_applied_index() < index {
+        state.apply(index, &Command::Noop)?;
+    }
+    Ok(())
 }
 
 /// Older leaders could apply LightReady after flushing the entries and their

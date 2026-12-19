@@ -122,7 +122,6 @@ mod tests {
         let node = registry
             .create_zone(contracts::CONTROL_ZONE_ID, &runtime)
             .unwrap();
-        node.campaign().await.unwrap();
         ready(&node).await;
         let store = Arc::new(RaftSpacePolicyStore::new(node, runtime.clone()));
         assert_eq!(store.current(SPACE), Err(PolicyError::NotFound));
@@ -160,7 +159,6 @@ mod tests {
         let node = registry
             .open_persisted_zone(contracts::CONTROL_ZONE_ID, &runtime)
             .unwrap();
-        node.campaign().await.unwrap();
         ready(&node).await;
         let store = RaftSpacePolicyStore::new(node, runtime);
         assert_eq!(store.current(SPACE), Err(PolicyError::Revoked));

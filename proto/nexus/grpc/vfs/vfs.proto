@@ -42,6 +42,10 @@ service NexusVFSService {
   // per-item; outer Status is reserved for transport-level failures.
   rpc BatchRead(BatchReadRequest) returns (BatchReadResponse);
 
+  // Read native files exported by a single enrolled device. Each path uses
+  // the caller's ordinary mount and grants. Results follow the input order.
+  rpc ReadFromDevice(ReadFromDeviceRequest) returns (BatchReadResponse);
+
   // Vectored batch write — native bytes (no base64 tax) + per-item
   // error isolation. Replaces the generic `write_batch` Call.
   rpc BatchWrite(BatchWriteRequest) returns (BatchWriteResponse);
@@ -56,6 +60,22 @@ service NexusVFSService {
 
   // Typed directory listing — metastore + backend merge, procfs intercepts.
   rpc Readdir(ReaddirRequest) returns (ReaddirResponse);
+
+  // A data-zone Node relays an authenticated agent's one-level native lookup.
+  // The recipient validates the caller and the selected disk for this lookup.
+  rpc ObserveNativeDirectory(NativeSourceRequest) returns (ReaddirResponse);
+  // Point lookup on one specified disk. A successful reply confirms the requested
+  // installation and revision. found=false requires a reachable source root.
+  rpc StatNativeFile(NativeSourceRequest) returns (StatResponse);
+
+  // A parent member relays the original agent to the selected physical volume.
+  // Resolve a terminal policy zone without observing the file. The subsequent
+  // observation must use the same policy zone on its captured storage route.
+  rpc ResolveMountedFileOwner(MountedPathRequest) returns (MountedFileOwner);
+  rpc StatMountedFile(MountedPathRequest) returns (StatResponse);
+  rpc ReadMountedFile(MountedFileReadRequest) returns (MountedFileReadResponse);
+  // Read one finite byte interval from the selected live disk in one operation.
+  rpc ReadNativeFile(NativeFileReadRequest) returns (NativeFileReadResponse);
 
   // Vectored stat — single redb txn on the optimized KernelConvenience
   // override. Per-path not-found is in-band (`found = false`).
@@ -317,6 +337,12 @@ message BatchReadRequest {
   repeated BatchReadItemRequest items = 2;
 }
 
+message ReadFromDeviceRequest {
+  string auth_token = 1;
+  uint64 device_id = 2; // Data-zone member ID of the exporting Node.
+  repeated BatchReadItemRequest items = 3;
+}
+
 message BatchReadItemRequest {
   string path = 1;
   uint64 offset = 2;
@@ -429,6 +455,73 @@ message ReaddirRequest {
   // path-sorted, so a limit takes the lexicographically-first N
   // deterministically. Maps to `ReaddirOpts::limit`.
   uint32 limit = 6;
+
+  // In a peer lookup, request a disk observation for this exact suffix of the
+  // selected export. An explicitly empty suffix selects its root. Older servers
+  // omit the observation. New servers return an error when the disk cannot
+  // confirm the requested path. Callers must require a matching receipt.
+  optional string native_relative_path = 7;
+}
+
+message NativeSourceRequest {
+  string zone = 1;
+  string zone_path = 2;
+  bytes installation = 3;
+  uint64 revision = 4;
+  string relative_path = 5;
+  bytes agent_certificate_der = 6;
+}
+
+message MountedPathRequest {
+  string parent_zone = 1;
+  string slot = 2;
+  bytes parent_id = 3;
+  uint64 generation = 4;
+  string target_zone = 5;
+  bytes target_id = 6;
+  string surface = 7;
+  string relative = 8;
+  bytes agent_certificate_der = 9;
+  string expected_owner_zone = 10;
+  repeated PublishedMountSlot visited = 11;
+  // ResolveMountedFileOwner may include Stat for expected_owner_zone within this
+  // encoded reply budget. Zero requests only the owner.
+  uint64 stat_reply_budget = 13;
+}
+
+message PublishedMountSlot {
+  bytes parent_id = 1;
+  string slot = 2;
+}
+
+message MountedFileOwner {
+  string zone = 1;
+  optional StatResponse stat = 2;
+}
+
+message MountedFileReadRequest {
+  MountedPathRequest source = 1;
+  uint64 offset = 2;
+  optional uint64 length = 3;
+  uint64 response_budget = 4;
+}
+
+message MountedFileReadResponse {
+  oneof result {
+    ReadResponse file = 1;
+    string link = 2;
+  }
+}
+
+message NativeFileReadRequest {
+  NativeSourceRequest source = 1;
+  uint64 offset = 2;
+  uint32 length = 3;
+}
+
+message NativeFileReadResponse {
+  bytes content = 1;
+  uint64 file_size = 2; // Observed on the open file for this read.
 }
 
 message ReaddirEntry {
@@ -436,10 +529,22 @@ message ReaddirEntry {
   uint32 entry_type = 2;     // DT_* code (u8 widened)
 }
 
+// The local disk observed by a one-level peer listing. Receivers must compare
+// the installation and revision with the selected export for the authenticated
+// member. The serving disk matched the request's relative path. Entries in the
+// response also include authorized names from VFS metadata. The observation
+// describes the directory itself. It does not identify the origin of each entry.
+message NativeDirectoryObservation {
+  bytes installation = 1;  // 16-byte ID of the committed attachment
+  uint64 revision = 2;
+  bool present = 3;  // false only after the live disk confirmed a missing child
+}
+
 message ReaddirResponse {
   repeated ReaddirEntry entries = 1;
   bool is_error = 2;
-  bytes error_payload = 3;   // JSON error dict — auth failures only
+  bytes error_payload = 3;
+  NativeDirectoryObservation native_directory = 4;  // absent if no registered disk was observed
 }
 
 // --- Vectored stat (replaces the `stat_batch` Call) ---

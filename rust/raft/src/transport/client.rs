@@ -167,6 +167,8 @@ struct CachedClient {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PeerRole {
     Replication,
+    StorageLearner,
+    Owner,
     Node,
 }
 
@@ -224,6 +226,109 @@ impl RaftClientPool {
         self.get_for_role(addr, PeerRole::Node).await
     }
 
+    pub(crate) async fn get_owner(&self, addr: &NodeAddress) -> Result<RaftClient> {
+        self.get_for_role(addr, PeerRole::Owner).await
+    }
+
+    /// An exact mTLS recipient for a local disk preparation. A data learner
+    /// may present its signed replication identity. Node control keeps its own channel.
+    pub(crate) async fn storage_recipient(
+        &self,
+        address: &NodeAddress,
+        data_learner: bool,
+    ) -> Result<RaftClient> {
+        let role = if data_learner {
+            PeerRole::StorageLearner
+        } else {
+            PeerRole::Node
+        };
+        self.get_for_role(address, role).await
+    }
+
+    /// Whether the member at `address` may take its store for `zone` out of
+    /// the format the previous release reads. A member that may not offers no
+    /// newer log codec, and a member running that release has no answer.
+    pub(crate) async fn may_leave_released_format(
+        &self,
+        address: &NodeAddress,
+        zone: &str,
+    ) -> Result<bool> {
+        let offer = self
+            .get(address)
+            .await?
+            .log_codec_offer(
+                address.id,
+                zone,
+                crate::raft::MemberReader::MetadataPresence,
+            )
+            .await?;
+        Ok(offer == Some(true))
+    }
+
+    /// Ask the member, over the channel its storage is prepared on, whether
+    /// it may take its store for `zone` out of the released format: `None`
+    /// when it runs the previous release and has no answer. A leader that is
+    /// about to prepare the member asks this way, so it dials each member
+    /// once.
+    pub(crate) async fn recipient_may_leave_released_format(
+        &self,
+        address: &NodeAddress,
+        zone: &str,
+        data_learner: bool,
+    ) -> Result<Option<bool>> {
+        self.log_reader_recipient(address, data_learner)
+            .await?
+            .log_codec_offer(
+                address.id,
+                zone,
+                crate::raft::MemberReader::MetadataPresence,
+            )
+            .await
+    }
+
+    /// The channel a member's log codecs are asked on.
+    async fn log_reader_recipient(
+        &self,
+        address: &NodeAddress,
+        data_learner: bool,
+    ) -> Result<RaftClient> {
+        if self.config.tls.snapshot().uses_tls() {
+            self.storage_recipient(address, data_learner).await
+        } else {
+            self.get(address).await
+        }
+    }
+
+    pub(crate) async fn qualify_log_reader(
+        &self,
+        address: &NodeAddress,
+        zone: &str,
+        reader: crate::raft::MemberReader,
+        data_learner: bool,
+        joining: Option<super::proto::JoiningStorageMember>,
+    ) -> Result<()> {
+        if reader == crate::raft::MemberReader::MetadataPresence {
+            // A member on the previous release answers with its own refusal,
+            // which the caller reports as it always has.
+            let offered = self
+                .log_reader_recipient(address, data_learner)
+                .await?
+                .log_codec_reply(address.id, zone, reader)
+                .await??;
+            if !offered {
+                return Err(TransportError::Rpc(format!(
+                    "member {} did not confirm the {reader:?} log codec",
+                    address.id
+                )));
+            }
+            return Ok(());
+        }
+        self.storage_recipient(address, data_learner)
+            .await?
+            .prepare_local_reader_for(zone, reader, joining)
+            .await
+    }
+
     async fn get_for_role(&self, addr: &NodeAddress, role: PeerRole) -> Result<RaftClient> {
         let key = (addr.id, role);
         // Reuse a still-fresh cached client. Otherwise record whether we are
@@ -256,7 +361,7 @@ impl RaftClientPool {
         }
 
         // Create new client (may replace a stale one).
-        let expected = if tls_snapshot.uses_tls() || role == PeerRole::Node {
+        let expected = if tls_snapshot.uses_tls() || role != PeerRole::Replication {
             Some((
                 std::num::NonZeroU64::new(addr.id).ok_or_else(|| {
                     TransportError::Connection(
@@ -350,7 +455,8 @@ pub struct RaftClient {
     config: ClientConfig,
     tls_snapshot: TlsSnapshot,
     inner: ZoneTransportServiceClient<Channel>,
-    is_node_channel: bool,
+    authenticated_peer: Option<(std::num::NonZeroU64, PeerRole)>,
+    node_channel: Option<Channel>,
 }
 
 fn require_current_credentials(config: &ClientConfig, snapshot: &TlsSnapshot) -> Result<()> {
@@ -363,7 +469,13 @@ fn require_current_credentials(config: &ClientConfig, snapshot: &TlsSnapshot) ->
     }
 }
 
-fn decode_step_response(response: StepMessageResponse) -> Result<()> {
+pub(super) enum StepMethod {
+    Legacy,
+    StorageV1,
+    ReplicaControlV1,
+}
+
+fn decode_step_response(response: StepMessageResponse) -> Result<Vec<Vec<u8>>> {
     if !response.success {
         return Err(TransportError::Rpc(
             response
@@ -371,13 +483,50 @@ fn decode_step_response(response: StepMessageResponse) -> Result<()> {
                 .unwrap_or_else(|| "step_message failed".to_string()),
         ));
     }
-    Ok(())
+    Ok(response.replication_replies)
 }
 
 impl RaftClient {
     fn inner_mut(&mut self) -> Result<&mut ZoneTransportServiceClient<Channel>> {
         require_current_credentials(&self.config, &self.tls_snapshot)?;
         Ok(&mut self.inner)
+    }
+
+    /// Ask member `id` whether it offers `reader`'s log codec for `zone`. A
+    /// member on the previous release has no such query, and its status is
+    /// the answer.
+    async fn log_codec_reply(
+        &mut self,
+        id: u64,
+        zone: &str,
+        reader: crate::raft::MemberReader,
+    ) -> Result<std::result::Result<bool, tonic::Status>> {
+        let request = super::proto::GetLogCodecsRequest {
+            zone_id: zone.to_owned(),
+        };
+        let reply = self.inner_mut()?.get_log_codecs(request).await;
+        Ok(reply.map(|codecs| {
+            let codecs = codecs.into_inner();
+            codecs.node_id == id
+                && codecs
+                    .readers
+                    .contains(&(super::proto::StorageReader::from(reader) as i32))
+        }))
+    }
+
+    /// Whether member `id` offers the codec: `None` when it runs the previous
+    /// release and so has no answer.
+    async fn log_codec_offer(
+        &mut self,
+        id: u64,
+        zone: &str,
+        reader: crate::raft::MemberReader,
+    ) -> Result<Option<bool>> {
+        match self.log_codec_reply(id, zone, reader).await? {
+            Ok(offered) => Ok(Some(offered)),
+            Err(status) if status.code() == tonic::Code::Unimplemented => Ok(None),
+            Err(status) => Err(status.into()),
+        }
     }
 
     /// Connect to a Raft node.
@@ -407,8 +556,12 @@ impl RaftClient {
             .cloned();
         let channel_config = channel_config(&config, tls);
         let channel = match expected {
-            Some((expected, PeerRole::Replication)) => {
+            Some((expected, PeerRole::Replication | PeerRole::StorageLearner)) => {
                 lib::transport_primitives::create_peer_channel(endpoint, &channel_config, expected)
+                    .await?
+            }
+            Some((expected, PeerRole::Owner)) => {
+                lib::transport_primitives::create_owner_channel(endpoint, &channel_config, expected)
                     .await?
             }
             Some((expected, PeerRole::Node)) => {
@@ -417,6 +570,7 @@ impl RaftClient {
             }
             None => lib::transport_primitives::create_channel(endpoint, &channel_config).await?,
         };
+        let node_channel = matches!(expected, Some((_, PeerRole::Node))).then(|| channel.clone());
         let inner = bounded!(ZoneTransportServiceClient::new(channel));
         if !config.tls.is_current(&tls_snapshot) {
             return Err(TransportError::Connection(
@@ -429,27 +583,240 @@ impl RaftClient {
             config,
             tls_snapshot,
             inner,
-            is_node_channel: matches!(expected, Some((_, PeerRole::Node))),
+            authenticated_peer: expected,
+            node_channel,
         })
     }
 
-    pub async fn prepare_file_reader(&mut self, zone_id: &str) -> Result<()> {
-        if !self.is_node_channel {
+    fn is_node_channel(&self) -> bool {
+        matches!(self.authenticated_peer, Some((_, PeerRole::Node)))
+    }
+
+    pub(super) fn into_mount_api(self, zone_id: String) -> Result<RaftApiClient> {
+        let channel = self.node_channel.ok_or_else(|| {
+            TransportError::Connection(
+                "mount discovery requires an exact cluster Node channel".into(),
+            )
+        })?;
+        require_current_credentials(&self.config, &self.tls_snapshot)?;
+        Ok(RaftApiClient {
+            endpoint: self.endpoint,
+            config: self.config,
+            tls_snapshot: self.tls_snapshot,
+            inner: zone_api_client(channel),
+            zone_id,
+        })
+    }
+
+    fn mount_channel(&mut self) -> Result<&mut ZoneTransportServiceClient<Channel>> {
+        if !self.is_node_channel() {
             return Err(TransportError::Connection(
-                "file reader preparation requires an exact cluster Node channel".into(),
+                "mount transfer requires an exact cluster Node channel".into(),
             ));
         }
+        self.inner_mut()
+    }
+
+    pub(crate) async fn withdraw_mount(
+        &mut self,
+        work: super::proto::MountWithdrawalCall,
+    ) -> Result<bool> {
+        Ok(self
+            .mount_channel()?
+            .withdraw_mount(work)
+            .await?
+            .into_inner()
+            .confirmed)
+    }
+
+    pub(crate) async fn get_mount_withdrawal(
+        &mut self,
+        work: super::proto::MountWithdrawalCall,
+    ) -> Result<super::proto::MountWithdrawalSelection> {
+        Ok(self
+            .mount_channel()?
+            .get_mount_withdrawal(work)
+            .await?
+            .into_inner())
+    }
+
+    pub(crate) async fn establish_mount_parent(&mut self, zone: &str) -> Result<[u8; 16]> {
         let reply = self
-            .inner_mut()?
-            .prepare_file_reader_v4(super::proto::PrepareFileReaderRequest {
-                zone_id: zone_id.to_owned(),
+            .mount_channel()?
+            .establish_mount_parent(super::proto::EstablishMountParentRequest {
+                zone_id: zone.into(),
             })
             .await?
             .into_inner();
-        if !reply.prepared {
-            return Err(TransportError::Rpc(
-                "peer did not acknowledge the file reader".into(),
+        reply
+            .parent_id
+            .and_then(|id| <[u8; 16]>::try_from(id).ok())
+            .filter(|id| *id != [0; 16])
+            .ok_or_else(|| {
+                TransportError::Connection(
+                    "parent leader returned an invalid namespace identity".into(),
+                )
+            })
+    }
+
+    pub(crate) async fn advance_journaled_mount(
+        &mut self,
+        work: super::proto::JournaledMountRequest,
+    ) -> Result<super::proto::QueuedMountConfirmation> {
+        Ok(self
+            .mount_channel()?
+            .advance_journaled_mount(work)
+            .await?
+            .into_inner())
+    }
+
+    pub(crate) async fn resolve_mount_target(
+        &mut self,
+        work: super::proto::QueuedMountTransfer,
+    ) -> Result<super::proto::MountTargetObservation> {
+        Ok(self
+            .mount_channel()?
+            .resolve_mount_target(work)
+            .await?
+            .into_inner())
+    }
+
+    pub(crate) async fn confirm_queued_mount(
+        &mut self,
+        work: super::proto::QueuedMountTransfer,
+    ) -> Result<bool> {
+        if !self.is_node_channel() && !matches!(self.authenticated_peer, Some((_, PeerRole::Owner)))
+        {
+            return Err(TransportError::Connection(
+                "mount confirmation requires the exact originating peer".into(),
             ));
+        }
+        Ok(self
+            .inner_mut()?
+            .confirm_queued_mount(work)
+            .await?
+            .into_inner()
+            .confirmed)
+    }
+
+    pub(crate) async fn apply_queued_mount(
+        &mut self,
+        work: super::proto::QueuedMountTransfer,
+    ) -> Result<bool> {
+        Ok(self
+            .mount_channel()?
+            .apply_queued_mount(work)
+            .await?
+            .into_inner()
+            .confirmed)
+    }
+
+    pub(crate) async fn apply_private_root_mount(
+        &mut self,
+        work: super::proto::QueuedMountTransfer,
+    ) -> Result<bool> {
+        Ok(self
+            .mount_channel()?
+            .apply_private_root_mount(work)
+            .await?
+            .into_inner()
+            .confirmed)
+    }
+
+    pub async fn prepare_mount_reference_reader(&mut self, zone_id: &str) -> Result<()> {
+        self.prepare_member_reader(zone_id, crate::raft::MemberReader::MountReferences)
+            .await
+    }
+
+    pub async fn prepare_file_reader(&mut self, zone_id: &str) -> Result<()> {
+        self.prepare_member_reader(zone_id, crate::raft::MemberReader::Files)
+            .await
+    }
+
+    pub(crate) async fn prepare_member_reader(
+        &mut self,
+        zone_id: &str,
+        reader: crate::raft::MemberReader,
+    ) -> Result<()> {
+        self.prepare_reader_for(zone_id, reader, None).await
+    }
+
+    pub(crate) async fn prepare_local_reader_for(
+        &mut self,
+        zone_id: &str,
+        reader: crate::raft::MemberReader,
+        joining: Option<super::proto::JoiningStorageMember>,
+    ) -> Result<()> {
+        let selected_learner = self.authenticated_peer.is_some_and(|(id, role)| {
+            role == PeerRole::StorageLearner
+                && contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, zone_id)
+                    .is_ok()
+                && joining
+                    .as_ref()
+                    .is_none_or(|j| j.learner && j.member_id == id.get())
+        });
+        if !self.is_node_channel() && !selected_learner {
+            return Err(TransportError::Connection(
+                "local reader preparation requires an authenticated storage recipient".into(),
+            ));
+        }
+        let requested = super::proto::StorageReader::from(reader) as i32;
+        let reply = self
+            .inner_mut()?
+            .prepare_local_storage_reader(super::proto::PrepareStorageReaderRequest {
+                zone_id: zone_id.to_owned(),
+                reader: requested,
+                joining,
+            })
+            .await?
+            .into_inner();
+        if reply.prepared != requested {
+            return Err(TransportError::Rpc(format!(
+                "peer did not acknowledge the requested {reader:?} reader"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn prepare_reader_for(
+        &mut self,
+        zone_id: &str,
+        reader: crate::raft::MemberReader,
+        joining: Option<super::proto::JoiningStorageMember>,
+    ) -> Result<()> {
+        if !self.is_node_channel() {
+            return Err(TransportError::Connection(
+                "reader preparation requires an exact cluster Node channel".into(),
+            ));
+        }
+        use super::proto::StorageReader;
+        use crate::raft::MemberReader;
+        let acknowledged = if reader != MemberReader::Files {
+            let requested = StorageReader::from(reader);
+            self.inner_mut()?
+                .prepare_storage_reader(super::proto::PrepareStorageReaderRequest {
+                    zone_id: zone_id.to_owned(),
+                    reader: requested as i32,
+                    joining,
+                })
+                .await?
+                .into_inner()
+                .prepared
+                == requested as i32
+        } else {
+            self.inner_mut()?
+                .prepare_file_reader_v7(super::proto::PrepareFileReaderRequest {
+                    zone_id: zone_id.to_owned(),
+                    joining,
+                })
+                .await?
+                .into_inner()
+                .prepared
+        };
+        if !acknowledged {
+            return Err(TransportError::Rpc(format!(
+                "peer did not acknowledge the requested {reader:?} reader"
+            )));
         }
         Ok(())
     }
@@ -486,7 +853,7 @@ impl RaftClient {
         &mut self,
         zone_id: &str,
     ) -> Result<PrepareReplicaControlReaderResponse> {
-        if !self.is_node_channel {
+        if !self.is_node_channel() {
             return Err(TransportError::Connection(
                 "storage reader preparation requires an exact cluster Node channel".into(),
             ));
@@ -516,14 +883,9 @@ impl RaftClient {
         zone_id: String,
         sender_address: String,
     ) -> Result<()> {
-        let request = tonic::Request::new(StepMessageRequest {
-            message: message_bytes,
-            zone_id,
-            sender_address,
-        });
-
-        let response = self.inner_mut()?.step_message(request).await?;
-        decode_step_response(response.into_inner())
+        self.exchange_step(StepMethod::Legacy, message_bytes, zone_id, sender_address)
+            .await
+            .map(drop)
     }
 
     /// Send through the storage-v1 reader boundary on every exchange.
@@ -535,13 +897,14 @@ impl RaftClient {
         zone_id: String,
         sender_address: String,
     ) -> Result<()> {
-        let request = tonic::Request::new(StepMessageRequest {
-            message: message_bytes,
+        self.exchange_step(
+            StepMethod::StorageV1,
+            message_bytes,
             zone_id,
             sender_address,
-        });
-        let response = self.inner_mut()?.step_storage_v1(request).await?;
-        decode_step_response(response.into_inner())
+        )
+        .await
+        .map(drop)
     }
 
     /// Send a required replica-control exchange on the exact Node channel.
@@ -552,19 +915,40 @@ impl RaftClient {
         zone_id: String,
         sender_address: String,
     ) -> Result<()> {
-        if !self.is_node_channel {
-            return Err(TransportError::Connection(
-                "replica-control transport requires an exact cluster Node channel".into(),
-            ));
-        }
-        let response = self
-            .inner_mut()?
-            .step_replica_control_v1(StepMessageRequest {
-                message: message_bytes,
-                zone_id,
-                sender_address,
-            })
-            .await?;
+        self.exchange_step(
+            StepMethod::ReplicaControlV1,
+            message_bytes,
+            zone_id,
+            sender_address,
+        )
+        .await
+        .map(drop)
+    }
+
+    pub(super) async fn exchange_step(
+        &mut self,
+        method: StepMethod,
+        message: Vec<u8>,
+        zone_id: String,
+        sender_address: String,
+    ) -> Result<Vec<Vec<u8>>> {
+        let request = StepMessageRequest {
+            message,
+            zone_id,
+            sender_address,
+        };
+        let response = match method {
+            StepMethod::Legacy => self.inner_mut()?.step_message(request).await?,
+            StepMethod::StorageV1 => self.inner_mut()?.step_storage_v1(request).await?,
+            StepMethod::ReplicaControlV1 => {
+                if !self.is_node_channel() {
+                    return Err(TransportError::Connection(
+                        "replica-control transport requires an exact cluster Node channel".into(),
+                    ));
+                }
+                self.inner_mut()?.step_replica_control_v1(request).await?
+            }
+        };
         decode_step_response(response.into_inner())
     }
 
@@ -573,7 +957,7 @@ impl RaftClient {
     /// replica-control boundary uses the exact Node channel, as
     /// [`Self::step_replica_control_v1`] does.
     pub async fn snapshot_chunk(&mut self, request: SnapshotChunkRequest) -> Result<u64> {
-        if request.boundary == StepBoundary::ReplicaControlV1 as i32 && !self.is_node_channel {
+        if request.boundary == StepBoundary::ReplicaControlV1 as i32 && !self.is_node_channel() {
             return Err(TransportError::Connection(
                 "replica-control transport requires an exact cluster Node channel".into(),
             ));
@@ -647,6 +1031,23 @@ impl RaftClient {
 // =============================================================================
 // Client-Facing API Client (for Python/CLI)
 // =============================================================================
+
+fn optional_uuid(bytes: Option<Vec<u8>>, name: &str) -> Result<Option<uuid::Uuid>> {
+    bytes
+        .map(|bytes| {
+            uuid::Uuid::from_slice(&bytes)
+                .map_err(|error| TransportError::Rpc(format!("invalid {name}: {error}")))
+        })
+        .transpose()
+}
+
+pub(super) fn mount_uuid(bytes: Option<Vec<u8>>, name: &str) -> Result<Option<uuid::Uuid>> {
+    let id = optional_uuid(bytes, name)?;
+    if id.is_some_and(|id| id.is_nil()) {
+        return Err(TransportError::Rpc(format!("invalid nil {name}")));
+    }
+    Ok(id)
+}
 
 /// A client for the Raft cluster's client-facing API.
 ///
@@ -813,6 +1214,7 @@ impl RaftApiClient {
             zone_id: self.zone_id.clone(),
             raw_command: Vec::new(),
             forwarded: false,
+            zone_operation: None,
         });
 
         let response = self.inner_mut()?.propose(request).await?;
@@ -865,6 +1267,68 @@ impl RaftApiClient {
         self.query(query, read_from_leader).await
     }
 
+    /// Read the current file publication through the addressed zone's quorum.
+    pub async fn get_file_publication(&mut self) -> Result<Option<uuid::Uuid>> {
+        use super::proto::nexus::raft::raft_query_response::Result as Value;
+        match self
+            .confirmed_query(
+                ProtoQueryVariant::GetFilePublication(Default::default()),
+                false,
+            )
+            .await?
+        {
+            Value::FilePublication(reply) => {
+                optional_uuid(reply.lineage, "file publication lineage")
+            }
+            _ => Err(TransportError::Rpc(
+                "missing file publication result".into(),
+            )),
+        }
+    }
+
+    /// Read the physical target that currently accepts grants through this zone's quorum.
+    pub async fn get_mount_target(&mut self) -> Result<Option<uuid::Uuid>> {
+        self.mount_identity(super::MountAuthority::GrantLedger, None)
+            .await
+    }
+
+    /// Read the physical mount namespace through the addressed zone's quorum.
+    pub async fn get_mount_parent(&mut self) -> Result<Option<uuid::Uuid>> {
+        self.mount_identity(super::MountAuthority::Parent, None)
+            .await
+    }
+
+    pub(super) async fn confirmed_query(
+        &mut self,
+        operation: ProtoQueryVariant,
+        leader_only: bool,
+    ) -> Result<super::proto::nexus::raft::raft_query_response::Result> {
+        let query = RaftQuery {
+            query: Some(operation),
+        };
+        // Identity queries take ReadIndex in the addressed group, including at
+        // a follower. A routing hint alone cannot identify the same physical group.
+        let reply = self.query(query, leader_only).await?;
+        if !reply.success {
+            return Err(TransportError::Rpc(
+                reply
+                    .error
+                    .unwrap_or_else(|| "zone quorum did not confirm the query".into()),
+            ));
+        }
+        let result = reply
+            .result
+            .ok_or_else(|| TransportError::Rpc("missing confirmed query response".into()))?;
+        if !result.success {
+            return Err(TransportError::Rpc(
+                result.error.unwrap_or_else(|| "zone query failed".into()),
+            ));
+        }
+        result
+            .result
+            .ok_or_else(|| TransportError::Rpc("missing confirmed query result".into()))
+    }
+
     /// Get lock information.
     pub async fn get_lock_info(
         &mut self,
@@ -881,7 +1345,6 @@ impl RaftApiClient {
         self.query(query, read_from_leader).await
     }
 
-    /// Generic query method.
     async fn query(&mut self, query: RaftQuery, read_from_leader: bool) -> Result<QueryResult> {
         let request = tonic::Request::new(QueryRequest {
             query: Some(query),
@@ -918,6 +1381,7 @@ impl RaftApiClient {
             is_leader: resp.is_leader,
             leader_address: resp.leader_address,
             config: resp.config,
+            storage_readers: resp.storage_readers,
         })
     }
 }
@@ -965,6 +1429,8 @@ pub struct ClusterInfoResult {
     /// Authoritative local membership, including learners. This does not
     /// certify reachability or support for a particular feature.
     pub config: Option<super::proto::nexus::raft::ClusterConfig>,
+    /// Durable data readers of this node's store. An older server omits the observation.
+    pub storage_readers: Option<super::proto::MemberStorageReaders>,
 }
 
 // =============================================================================
@@ -1315,8 +1781,7 @@ pub async fn call_discover_zones_rpc(
     let mut client = connect_zone_api(peer_addr, tls, timeout_secs, "DiscoverZones").await?;
     let response = client
         .discover_zones(DiscoverZonesRequest {})
-        .await
-        .map_err(|e| TransportError::Rpc(format!("DiscoverZones RPC failed: {e}")))?
+        .await?
         .into_inner();
 
     Ok(response
@@ -1327,7 +1792,8 @@ pub async fn call_discover_zones_rpc(
             mount_path: z.mount_path,
             // Empty is what a founder running a build without subtrees sends,
             // and it means the whole zone.
-            target_subtree: crate::zone_meta_store::subtree_or_whole_zone(&z.target_subtree),
+            target_subtree: crate::zone_meta_store::subtree_or_whole_zone(&z.target_subtree)
+                .to_owned(),
         })
         .collect())
 }
@@ -1910,6 +2376,25 @@ pub async fn call_list_foreign_cas_rpc(
 mod tests {
     use super::*;
 
+    #[test]
+    fn file_publication_has_distinct_wire_tags_from_released_lock_occupancy() {
+        use crate::transport::proto::nexus::raft::{
+            raft_query_response::Result as QueryValue, RaftQueryResponse,
+        };
+        use prost::Message;
+
+        // rc.23 uses query 4 and result 6 for lock occupancy.
+        let query = RaftQuery {
+            query: Some(ProtoQueryVariant::GetFilePublication(Default::default())),
+        };
+        let reply = RaftQueryResponse {
+            result: Some(QueryValue::FilePublication(Default::default())),
+            ..Default::default()
+        };
+        assert_eq!(query.encode_to_vec(), [0x2a, 0]); // query 5
+        assert_eq!(reply.encode_to_vec(), [0x3a, 0]); // result 7
+    }
+
     #[tokio::test]
     async fn test_client_pool() {
         let pool = RaftClientPool::new();
@@ -2059,7 +2544,8 @@ mod tests {
             tls_snapshot: config.tls.snapshot(),
             config,
             inner: bounded!(ZoneTransportServiceClient::new(channel)),
-            is_node_channel: false,
+            authenticated_peer: None,
+            node_channel: None,
         }
     }
 }

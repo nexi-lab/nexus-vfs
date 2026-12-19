@@ -46,6 +46,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
+    // The daemon's --allow-storage-upgrade. The step cannot be taken back, so
+    // a value that is neither a yes nor a no stops the witness.
+    let allow_storage_upgrade = match env::var("NEXUS_ALLOW_STORAGE_UPGRADE") {
+        Err(_) => false,
+        Ok(value) => match value.to_ascii_lowercase().as_str() {
+            "1" | "y" | "yes" | "t" | "true" | "on" => true,
+            "" | "0" | "n" | "no" | "f" | "false" | "off" => false,
+            _ => {
+                return Err(
+                    format!("NEXUS_ALLOW_STORAGE_UPGRADE is neither yes nor no: {value:?}").into(),
+                )
+            }
+        },
+    };
+
     let hostname = env::var("NEXUS_HOSTNAME")
         .unwrap_or_else(|_| gethostname::gethostname().to_string_lossy().into_owned());
     let node_id = nexus_raft::transport::hostname_to_node_id(&hostname);
@@ -122,6 +137,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // outbound StepMessage.sender_address and registered as this
         // witness's member address in every zone it joins.
         let mut registry = WitnessZoneRegistry::new(data_path.clone(), node_id, tls_config.clone());
+        if allow_storage_upgrade {
+            registry.allow_storage_upgrade();
+        }
         registry.set_peers(peers.clone());
         let self_advertise = peers
             .iter()
@@ -176,6 +194,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        // Listening before the server accepts: a request to stop that arrives
+        // once the witness is reachable is one it hears.
+        let stop_request = nexus_raft::stop_request::listen()?;
         tracing::info!("Witness server starting on {}", bind_addr);
 
         // Named federation zones join independently. A previously held root
@@ -184,10 +205,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let shutdown_registry = registry.clone();
         let shutdown = async move {
-            tokio::signal::ctrl_c()
-                .await
-                .expect("Failed to install Ctrl+C handler");
-            tracing::info!("Shutdown signal received");
+            let received = stop_request.received().await;
+            tracing::info!("Received {received}");
             shutdown_registry.shutdown().released().await;
         };
 

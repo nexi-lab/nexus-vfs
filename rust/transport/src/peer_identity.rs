@@ -99,7 +99,7 @@ fn current_certificate(der: &[u8]) -> Option<x509_parser::certificate::X509Certi
 /// path (every VFS RPC calls it) — the DER is borrowed, never cloned. Keyed on
 /// `Extensions` (not the request type) and generic only in the closure result, so
 /// the extraction is not monomorphized per request type either.
-fn with_leaf_der<R>(ext: &tonic::Extensions, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+pub(crate) fn with_leaf_der<R>(ext: &tonic::Extensions, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     let tls = ext.get::<TlsConnectInfo<TcpConnectInfo>>()?;
     let certs = tls.peer_certs()?;
     let leaf = certs.first()?;

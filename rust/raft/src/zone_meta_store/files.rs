@@ -258,9 +258,14 @@ impl FileReadView for PublishedView {
             .map_err(err)
     }
 
-    fn content(&self, path: &str, id: &str) -> Result<Vec<u8>, StorageError> {
+    fn content(
+        &self,
+        path: &str,
+        id: &str,
+        range: contracts::FileRange,
+    ) -> Result<Vec<u8>, StorageError> {
         self.view
-            .head_body(&self.mount.to_zone_key(path), id)
+            .head_body(&self.mount.to_zone_key(path), id, range)
             .map_err(|error| StorageError::IOError(std::io::Error::other(error)))
     }
 }

@@ -58,7 +58,7 @@ mod node_authority;
 pub use lib::transport_primitives::{
     current_local_node_certificate, local_node_identity, LocalNodeCertificate,
 };
-pub(crate) use node_authority::prepared_local_replication_id;
+pub(crate) use node_authority::{local_mount_replica, prepared_local_replication_id};
 
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) mod certgen;
@@ -112,7 +112,15 @@ mod client;
 mod server;
 pub(crate) use server::PreparedRaftListener;
 #[cfg(all(feature = "grpc", has_protos))]
+mod mount_authority;
+#[cfg(all(feature = "grpc", has_protos))]
+mod remote_mount;
+#[cfg(all(feature = "grpc", has_protos))]
+mod replication_replies;
+#[cfg(all(feature = "grpc", has_protos))]
 mod snapshot_transfer;
+#[cfg(all(feature = "grpc", has_protos))]
+pub use mount_authority::{MountAuthority, PublishedMountSource};
 #[cfg(all(feature = "grpc", has_protos))]
 mod transport_loop;
 
@@ -136,80 +144,10 @@ pub use server::{
 #[cfg(all(feature = "grpc", has_protos))]
 pub use transport_loop::TransportLoop;
 
-/// Forward a Raft proposal to a leader node via gRPC Propose RPC.
-///
-/// Used by `ZoneConsensus::propose()` when the local node is a follower.
-/// Serializes the command with bincode and sends as `raw_command` bytes
-/// in `ProposeRequest` — avoids double serialization (bincode→proto→bincode).
-///
-/// `cached_client` holds ONE client per leader endpoint, shared by every
-/// concurrent forward: a tonic channel multiplexes calls and reconnects on
-/// its own. Only a broken channel (`Unavailable`) is dropped; an answer the
-/// leader refused, or a call that ran out of time, leaves it in place.
-///
-/// What a failure says about the proposal follows from where it happened. A
-/// failed dial is [`RaftError::NotSubmitted`]: the dial sends no request. Any
-/// failure of the call itself is [`RaftError::Transport`], an unknown outcome.
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) async fn forward_propose(
-    client_pool: &RaftClientPool,
-    leader_addr: &NodeAddress,
-    command: &crate::raft::Command,
-    zone_id: &str,
-    deadline: tokio::time::Instant,
-    cached_client: &tokio::sync::Mutex<Option<(String, RaftApiClient)>>,
-) -> crate::raft::Result<crate::raft::proposal::Committed> {
-    use crate::raft::RaftError;
-
-    let request = propose_request(command, zone_id, true, deadline)?;
-    let mut api_client = {
-        let mut cached = cached_client.lock().await;
-        match cached.as_ref() {
-            Some((endpoint, client))
-                if *endpoint == leader_addr.endpoint
-                    && client.uses_current_credentials(client_pool.config()) =>
-            {
-                client.clone()
-            }
-            // Dialed under the lock: overlapping forwards share the one dial.
-            _ => {
-                *cached = None;
-                let client =
-                    connect_api_client(client_pool.config(), &leader_addr.endpoint).await?;
-                *cached = Some((leader_addr.endpoint.clone(), client.clone()));
-                client
-            }
-        }
-    };
-    match api_client
-        .inner_mut()
-        .map_err(|e| RaftError::NotSubmitted {
-            endpoint: leader_addr.endpoint.clone(),
-            reason: e.to_string(),
-        })?
-        .propose(request)
-        .await
-    {
-        Ok(response) => decode_propose_response(response.into_inner()),
-        Err(status) => {
-            // `Unavailable` here is not proof that nothing was sent. The channel
-            // reconnects on its own, and the same code reports a reconnect that
-            // failed before this request was written and a connection that broke
-            // (an HTTP/2 keep-alive timeout, a reset) after it was. Only the
-            // explicit dial above can prove the leader received nothing.
-            if status.code() == tonic::Code::Unavailable {
-                let mut cached = cached_client.lock().await;
-                if cached
-                    .as_ref()
-                    .is_some_and(|(endpoint, _)| *endpoint == leader_addr.endpoint)
-                {
-                    *cached = None;
-                }
-            }
-            Err(RaftError::Transport(status.to_string()))
-        }
-    }
-}
+mod proposal_client;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use proposal_client::{forward_propose, forward_zone_operation, ForwardClient};
 
 /// Submit `command` to the node at `endpoint` as an original request
 /// (`forwarded=false`): that node admits it as coming from this node and may
@@ -255,6 +193,7 @@ fn propose_request(
         zone_id: zone_id.to_string(),
         raw_command,
         forwarded,
+        zone_operation: None,
     });
     request.set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
     Ok(request)
@@ -291,6 +230,39 @@ pub(crate) async fn member_addresses_at(
         .collect())
 }
 
+/// Whether the replica of `zone_id` at `endpoint` has its mount reader
+/// prepared, as that node's `GetClusterInfo` reports its own store. A node on
+/// the previous release reports no readers and has none, and a node that
+/// holds no replica of the zone has none either.
+///
+/// A node that could not be connected to fails with
+/// [`crate::raft::RaftError::NotSubmitted`]; any other failure is an answer
+/// that says nothing about the store.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) async fn mount_reader_prepared_at(
+    config: &ClientConfig,
+    endpoint: &str,
+    zone_id: &str,
+) -> crate::raft::Result<bool> {
+    let answer = connect_api_client(config, endpoint)
+        .await?
+        .with_zone_id(zone_id.to_string())
+        .get_cluster_info()
+        .await;
+    let info = match answer {
+        Ok(info) => info,
+        Err(TransportError::Status(status)) if status.code() == tonic::Code::NotFound => {
+            return Ok(false)
+        }
+        Err(error) => return Err(crate::raft::RaftError::Transport(error.to_string())),
+    };
+    let mount_reader =
+        proto::StorageReader::from(crate::raft::MemberReader::MountReferences) as i32;
+    Ok(info
+        .storage_readers
+        .is_some_and(|readers| readers.prepared.contains(&mount_reader)))
+}
+
 /// Connect an API client with short timeouts — fail fast on an unreachable
 /// node.
 ///
@@ -316,6 +288,10 @@ async fn connect_api_client(
 
 #[cfg(all(feature = "grpc", has_protos))]
 pub(super) const NOT_LEADER_ERROR: &str = "Not the leader";
+
+/// The refusal of a request in which the receiver found no command.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(super) const NO_COMMAND_ERROR: &str = "No command provided";
 
 #[cfg(all(feature = "grpc", has_protos))]
 fn proposal_refusal(reason: String) -> proto::nexus::raft::ProposeResponse {
@@ -389,14 +365,15 @@ fn proto_result_to_command_result(
     let Some(resp) = result else {
         return CommandResult::Success;
     };
-    if !resp.success {
-        return CommandResult::Error(
+    match resp.result {
+        Some(ProtoVariant::CasVersion(current_version)) => CommandResult::CasResult {
+            success: resp.success,
+            current_version,
+        },
+        _ if !resp.success => CommandResult::Error(
             resp.error
                 .unwrap_or_else(|| "raft command refused".to_string()),
-        );
-    }
-
-    match resp.result {
+        ),
         Some(ProtoVariant::LockResult(lr)) => {
             let holders = if lr.acquired {
                 vec![HolderInfo {
@@ -433,22 +410,53 @@ pub use lib::transport_primitives::{
 #[cfg(feature = "grpc")]
 pub type Result<T> = lib::transport_primitives::Result<T>;
 
-/// Open a zone's state-machine store, in the transport layer's error vocabulary.
-///
-/// Every zone opening — data node and witness alike — goes through here, so "another
-/// process holds this data dir" keeps its own error variant instead of collapsing into
-/// a generic connection failure at one call site and not the other. The conversion
-/// lives with the vocabulary it produces: storage classifies
-/// ([`crate::storage::StorageError::is_data_dir_locked`]), transport names.
-#[cfg(feature = "grpc")]
-pub(crate) fn open_zone_store(sm_path: std::path::PathBuf) -> Result<crate::storage::RedbStore> {
-    crate::storage::RedbStore::open(&sm_path).map_err(|e| {
-        if e.is_data_dir_locked() {
-            TransportError::DataDirLocked(sm_path.display().to_string())
+#[cfg(all(feature = "grpc", has_protos))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplicaOpen {
+    Existing,
+    CreateIfVacant,
+}
+
+/// Open the consensus history before the state machine on both full replicas and
+/// witnesses. An allocated replica must resume its original consensus history.
+/// `upgrade` says whether the history may leave the format the previous
+/// release reads.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) fn open_zone_stores(
+    zone_dir: &std::path::Path,
+    mode: ReplicaOpen,
+    upgrade: crate::raft::StorageUpgrade,
+) -> Result<(crate::raft::RaftStorage, crate::storage::RedbStore)> {
+    use crate::{raft::RaftStorage, storage::RedbStore};
+    let open_error = |path: &std::path::Path, error: crate::storage::StorageError| {
+        if error.is_data_dir_locked() {
+            TransportError::DataDirLocked(path.display().to_string())
         } else {
-            TransportError::Connection(format!("Failed to open store: {e}"))
+            TransportError::Connection(format!("cannot open {}: {error}", path.display()))
         }
-    })
+    };
+    let history = RaftStorage::database_path(&zone_dir.join("raft"));
+    let sm_path = zone_dir.join("sm");
+    let inspect_error = |error| {
+        TransportError::Connection(format!(
+            "cannot inspect replica {}: {error}",
+            zone_dir.display()
+        ))
+    };
+    let existing = mode == ReplicaOpen::Existing
+        || crate::raft::ZonePersistence::has_replica_record(zone_dir).map_err(inspect_error)?
+        || sm_path.try_exists().map_err(inspect_error)?;
+    let db = if existing {
+        RedbStore::open_existing(&history)
+    } else {
+        RedbStore::open(&history)
+    }
+    .map_err(|error| open_error(&history, error))?;
+    let raft = RaftStorage::new(db).map_err(|error| {
+        TransportError::Connection(format!("cannot open Raft history: {error}"))
+    })?;
+    let machine = RedbStore::open(&sm_path).map_err(|error| open_error(&sm_path, error))?;
+    Ok((raft.governed_by(upgrade), machine))
 }
 
 /// A started zone: its route book and the tasks that run it.
@@ -463,6 +471,7 @@ pub(crate) struct StartedZone {
 /// when the member registers — its member-address registration.
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) struct ZoneTasks {
+    lifetime: tokio::sync::watch::Sender<bool>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     transport: tokio::task::JoinHandle<()>,
     registration: Option<tokio::task::JoinHandle<()>>,
@@ -471,6 +480,20 @@ pub(crate) struct ZoneTasks {
 
 #[cfg(all(feature = "grpc", has_protos))]
 impl ZoneTasks {
+    /// Register work that must release its database handles before zone removal.
+    pub(crate) fn spawn<F: std::future::Future<Output = ()> + Send + 'static>(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        run: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> F,
+    ) -> tokio::task::JoinHandle<()> {
+        let lifetime = self.lifetime.clone();
+        let work = run(self.shutdown_tx.subscribe());
+        runtime.spawn(async move {
+            let _lifetime = lifetime;
+            work.await;
+        })
+    }
+
     /// Observe task lifetimes before extracting a zone for removal.
     pub(crate) fn completion(&self) -> tokio::sync::watch::Receiver<bool> {
         self.completion.clone()
@@ -579,13 +602,15 @@ pub(crate) fn start_zone<S: crate::raft::StateMachine + 'static>(
             registration.await;
         })
     });
+    let transport_lifetime = task_lifetime.clone();
     let transport_handle = runtime_handle.spawn(async move {
-        let _lifetime = task_lifetime;
+        let _lifetime = transport_lifetime;
         transport_loop.run(shutdown_rx).await;
     });
     StartedZone {
         peers,
         tasks: ZoneTasks {
+            lifetime: task_lifetime,
             shutdown_tx,
             transport: transport_handle,
             registration,
@@ -664,6 +689,13 @@ impl PeerMap {
             return None;
         }
         self.cached_route(id)
+    }
+
+    /// The selected member supplies the TLS identity; the route supplies its endpoint.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn member_address(&self, member: u64) -> Option<NodeAddress> {
+        self.route(member)
+            .map(|route| NodeAddress::new(member, route.endpoint.clone()))
     }
 
     fn cached_route(&self, id: u64) -> Option<&NodeAddress> {
@@ -796,6 +828,28 @@ pub mod proto {
     // Re-export for convenience
     pub use nexus::core::*;
     pub use nexus::raft::*;
+
+    impl From<crate::raft::MemberReader> for StorageReader {
+        fn from(reader: crate::raft::MemberReader) -> Self {
+            use crate::raft::MemberReader;
+            match reader {
+                MemberReader::Files => Self::FileBodiesV7,
+                MemberReader::MountReferences => Self::ManagedMountTargetV1,
+                MemberReader::ParentMounts => Self::ManagedMountParentV1,
+                MemberReader::MountReceipts => Self::MountReceipts,
+                MemberReader::MountDeclarations => Self::MountDeclarations,
+                MemberReader::MountWithdrawals => Self::MountWithdrawals,
+                MemberReader::PrivateMounts => Self::PrivateMounts,
+                MemberReader::OriginalMountTarget => Self::OriginalMountTarget,
+                MemberReader::OriginalMountAdoption => Self::OriginalMountAdoption,
+                MemberReader::OriginalMountReconciliation => Self::OriginalMountReconciliation,
+                MemberReader::FoundingMountGrants => Self::FoundingMountGrants,
+                MemberReader::MountUnlink => Self::MountUnlink,
+                MemberReader::MountReplacement => Self::MountReplacement,
+                MemberReader::MetadataPresence => Self::MetadataPresence,
+            }
+        }
+    }
 }
 
 // Tests for PeerAddress, NodeAddress, hostname_to_node_id now live in transport.

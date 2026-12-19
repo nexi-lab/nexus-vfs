@@ -203,6 +203,10 @@ codegen-units = 1
 opt-level = 3
 strip = "symbols"
 
+# The CLI parser runs during command startup.
+[profile.release.package.clap_builder]
+opt-level = "z"
+
 # Cluster binary ships standalone for sudowork; size matters more than
 # raw throughput. opt-level="z" picks the cluster code path that
 # minimizes object size. Per-target budgets and measurements live in
@@ -211,8 +215,16 @@ strip = "symbols"
 # nightly build-std with panic_immediate_abort — tracked separately).
 [profile.release.package.nexus-cluster]
 opt-level = "z"
+# The pinned Cargo resets strip when applying a package profile override.
+strip = "symbols"
+
+[profile.release.package.kernel]
+opt-level = "s"
+
+[profile.release.package.transport]
+opt-level = "s"
 
 # Size-optimize the Nexus Raft integration linked into the release daemons.
 # The registry's consensus engine is a separate package.
 [profile.release.package."raft@0.1.0"]
-opt-level = "s"
+opt-level = "z"

@@ -33,7 +33,7 @@ fn published_file(route: &RouteResult, path: &str) -> Result<Option<Vec<u8>>, St
         .as_deref()
         .filter(|id| !id.is_empty())
         .ok_or(UNAVAILABLE)?;
-    view.content(path, object)
+    view.content(path, object, contracts::FileRange::WHOLE)
         .map(Some)
         .map_err(|_| UNAVAILABLE.to_owned())
 }
@@ -106,21 +106,15 @@ impl Kernel {
         } else {
             return Ok(None);
         };
-        let Ok(bytes) = backend.read_content(object, ctx) else {
+        let Some(bytes) = super::native_lookup::optional(
+            route.namespace_backend(),
+            path,
+            Some(backend.read_content(object, ctx)),
+        )
+        .map_err(|error| error.to_string())?
+        else {
             return Ok(None);
         };
-        if row.is_none() && ctx.propagates_cross_node() {
-            if let Some(store) = store {
-                self.observe_backend_content_in_store(
-                    path,
-                    bytes.len() as u64,
-                    None,
-                    &route,
-                    ctx,
-                    store,
-                );
-            }
-        }
         Ok(Some(bytes))
     }
 
@@ -216,21 +210,8 @@ impl Kernel {
                     .flatten()
             })
             .ok_or(UNAVAILABLE)?;
-        let bytes = backend
+        backend
             .read_content(&object, &ctx)
-            .map_err(|_| UNAVAILABLE)?;
-        if segment.is_none() && metadata.is_none() {
-            let mut observed = ctx;
-            observed.propagates_cross_node = true;
-            self.observe_backend_content_in_store(
-                &visible,
-                bytes.len() as u64,
-                Some(object),
-                &route,
-                &observed,
-                store.as_ref(),
-            );
-        }
-        Ok(bytes)
+            .map_err(|_| UNAVAILABLE.to_owned())
     }
 }
