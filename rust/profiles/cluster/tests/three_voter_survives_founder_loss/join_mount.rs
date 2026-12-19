@@ -4,6 +4,10 @@ use super::{
 use nexus_raft::transport::call_discover_zones_rpc;
 use std::path::Path;
 
+/// What a member logs when a mount's row is written and the count of its
+/// link returned an error.
+const UNANSWERED_LINK: &str = "mount row is written and counting its link returned an error";
+
 struct Member {
     data: String,
     identity: String,
@@ -106,6 +110,10 @@ async fn verify_mounts_after_founder_loss(wait_until_serving: bool) {
     ];
     let survivors = &all[1..];
     let expected = i64::try_from(3 * paths).unwrap();
+    // A mount's link is counted by a second write, after its row. A member
+    // whose count ends without an answer names the mount in a WARN, and that
+    // link is counted or it is uncounted. Every other link is counted once.
+    let mut unanswered = 0;
     let mut first_boot_error = None;
     for restart in [false, true] {
         if let Err(error) = third.wait_ready(BUDGET).await {
@@ -132,11 +140,17 @@ async fn verify_mounts_after_founder_loss(wait_until_serving: bool) {
         assert!(!record.is_error && record.data == b"joined after election");
         assert_eq!(files.stat_zone(&mailbox, "").await.as_deref(), Some(ZONE));
         drop(files);
-        drop(third);
+        let log = third.stop().await;
+        unanswered += i64::try_from(log.matches(UNANSWERED_LINK).count()).unwrap();
+        assert!(
+            !wait_until_serving || unanswered == 0,
+            "a serving voter had counted its links before the founder stopped:\n{log}"
+        );
         let count = tokio::task::block_in_place(|| joining.stopped_links());
-        assert_eq!(
-            count, expected,
-            "one reference per published path on each root"
+        assert!(
+            (expected - unanswered..=expected).contains(&count),
+            "{count} references where each of {expected} published paths has one, \
+             {unanswered} of them unanswered; the voter logged:\n{log}"
         );
         if restart {
             break;
