@@ -181,7 +181,64 @@ enum PeerRole {
 pub struct RaftClientPool {
     config: ClientConfig,
     clients: Arc<RwLock<HashMap<(u64, PeerRole), CachedClient>>>,
+    /// The dial a caller is making to a peer in a role at an endpoint, with
+    /// the credentials it began under. A caller that would make the same dial
+    /// waits for this one and takes its outcome.
+    dials: Arc<Dials>,
     client_ttl: Duration,
+}
+
+type Dials = parking_lot::Mutex<HashMap<DialKey, (TlsSnapshot, Dial)>>;
+
+/// Peer, role and endpoint.
+type DialKey = (u64, PeerRole, String);
+
+/// A dial and, once it has ended, its outcome.
+type Dial = Arc<tokio::sync::OnceCell<Result<RaftClient>>>;
+
+/// Takes a dial off the pool's list when the caller making it is done with
+/// it, however that comes about: the next caller makes its own.
+struct Dialing<'a> {
+    dials: &'a Dials,
+    key: &'a DialKey,
+    dial: &'a Dial,
+}
+
+impl Drop for Dialing<'_> {
+    fn drop(&mut self) {
+        let mut dials = self.dials.lock();
+        if dials
+            .get(self.key)
+            .is_some_and(|(_, listed)| Arc::ptr_eq(listed, self.dial))
+        {
+            dials.remove(self.key);
+        }
+    }
+}
+
+/// A dial's failure, for each caller that waited for it.
+fn repeated(error: &TransportError) -> TransportError {
+    match error {
+        TransportError::Connection(why) => TransportError::Connection(why.clone()),
+        TransportError::DataDirLocked(path) => TransportError::DataDirLocked(path.clone()),
+        TransportError::Rpc(why) => TransportError::Rpc(why.clone()),
+        TransportError::InvalidAddress(why) => TransportError::InvalidAddress(why.clone()),
+        TransportError::Timeout(after) => TransportError::Timeout(*after),
+        TransportError::ServerNotRunning => TransportError::ServerNotRunning,
+        TransportError::Status(status) => TransportError::Status(status.clone()),
+        // The channel's own error is repeated as its text, with the causes
+        // a holder of the error itself could ask it for.
+        TransportError::Tonic(channel) => {
+            use std::fmt::Write as _;
+            let mut text = error.to_string();
+            let mut cause = std::error::Error::source(channel);
+            while let Some(next) = cause {
+                let _ = write!(text, ": {next}");
+                cause = next.source();
+            }
+            TransportError::Connection(text)
+        }
+    }
 }
 
 impl RaftClientPool {
@@ -192,11 +249,7 @@ impl RaftClientPool {
 
     /// Create a new client pool with custom configuration.
     pub fn with_config(config: ClientConfig) -> Self {
-        Self {
-            config,
-            clients: Arc::new(RwLock::new(HashMap::new())),
-            client_ttl: DEFAULT_CLIENT_TTL,
-        }
+        Self::with_config_and_ttl(config, DEFAULT_CLIENT_TTL)
     }
 
     /// Get the client configuration.
@@ -209,6 +262,7 @@ impl RaftClientPool {
         Self {
             config,
             clients: Arc::new(RwLock::new(HashMap::new())),
+            dials: Arc::default(),
             client_ttl: ttl,
         }
     }
@@ -330,37 +384,81 @@ impl RaftClientPool {
     }
 
     async fn get_for_role(&self, addr: &NodeAddress, role: PeerRole) -> Result<RaftClient> {
-        let key = (addr.id, role);
-        // Reuse a still-fresh cached client. Otherwise record whether we are
-        // refreshing a stale entry (routine, TTL-driven) or connecting with no
-        // prior entry, so the lifecycle event below logs at the right level
-        // instead of an ambiguous reconnect line.
-        let (stale_age_secs, tls_snapshot, cached) = {
-            let clients = self.clients.read().await;
-            self.config.tls.read(|tls| -> Result<_> {
-                tls.config()
-                    .map_err(|e| TransportError::Connection(e.into()))?;
-                let age = match clients.get(&key) {
-                    Some(cached)
-                        if cached.created_at.elapsed() < self.client_ttl
-                            && cached.client.endpoint() == addr.endpoint
-                            && cached.client.tls_snapshot.same_installation(tls) =>
-                    {
-                        return Ok((None, tls.clone(), Some(cached.client.clone())));
-                    }
-                    Some(cached) if cached.created_at.elapsed() >= self.client_ttl => {
-                        Some(cached.created_at.elapsed().as_secs())
-                    }
-                    _ => None,
-                };
-                Ok((age, tls.clone(), None))
-            })?
+        let (_, tls, cached) = self.cached(addr, role).await?;
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        let key = (addr.id, role, addr.endpoint.clone());
+        let dial = {
+            let mut dials = self.dials.lock();
+            match dials.get(&key) {
+                Some((began_under, dial)) if began_under.same_installation(&tls) => {
+                    Arc::clone(dial)
+                }
+                _ => {
+                    let dial = Dial::default();
+                    dials.insert(key.clone(), (tls, Arc::clone(&dial)));
+                    dial
+                }
+            }
         };
+        // The first caller makes the dial and the others wait for it. When
+        // that caller is dropped part-way, one of those waiting makes it.
+        let outcome = dial
+            .get_or_init(|| async {
+                let _dialing = Dialing {
+                    dials: &self.dials,
+                    key: &key,
+                    dial: &dial,
+                };
+                self.dial(addr, role).await
+            })
+            .await;
+        match outcome {
+            Ok(client) => Ok(client.clone()),
+            Err(error) => Err(repeated(error)),
+        }
+    }
+
+    /// The cached client for `addr` and `role` while it is fresh, with the
+    /// credentials a dial would use. Otherwise the age of a cached client
+    /// past its TTL: its replacement is a routine refresh, and a dial with
+    /// no such entry is a new connection.
+    async fn cached(
+        &self,
+        addr: &NodeAddress,
+        role: PeerRole,
+    ) -> Result<(Option<u64>, TlsSnapshot, Option<RaftClient>)> {
+        let clients = self.clients.read().await;
+        self.config.tls.read(|tls| -> Result<_> {
+            tls.config()
+                .map_err(|e| TransportError::Connection(e.into()))?;
+            let age = match clients.get(&(addr.id, role)) {
+                Some(cached)
+                    if cached.created_at.elapsed() < self.client_ttl
+                        && cached.client.endpoint() == addr.endpoint
+                        && cached.client.tls_snapshot.same_installation(tls) =>
+                {
+                    return Ok((None, tls.clone(), Some(cached.client.clone())));
+                }
+                Some(cached) if cached.created_at.elapsed() >= self.client_ttl => {
+                    Some(cached.created_at.elapsed().as_secs())
+                }
+                _ => None,
+            };
+            Ok((age, tls.clone(), None))
+        })
+    }
+
+    /// Connect to `addr` as `role` and cache the client. A dial that ended
+    /// just before this one began has cached it already.
+    async fn dial(&self, addr: &NodeAddress, role: PeerRole) -> Result<RaftClient> {
+        let key = (addr.id, role);
+        let (stale_age_secs, tls_snapshot, cached) = self.cached(addr, role).await?;
         if let Some(cached) = cached {
             return Ok(cached);
         }
 
-        // Create new client (may replace a stale one).
         let expected = if tls_snapshot.uses_tls() || role != PeerRole::Replication {
             Some((
                 std::num::NonZeroU64::new(addr.id).ok_or_else(|| {
@@ -2393,6 +2491,32 @@ mod tests {
         };
         assert_eq!(query.encode_to_vec(), [0x2a, 0]); // query 5
         assert_eq!(reply.encode_to_vec(), [0x3a, 0]); // result 7
+    }
+
+    #[tokio::test]
+    async fn a_repeated_channel_failure_carries_its_causes() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let failure = TransportError::Tonic(
+            tonic::transport::Endpoint::from_shared(format!("http://{closed}"))
+                .unwrap()
+                .connect()
+                .await
+                .unwrap_err(),
+        );
+        let cause = std::error::Error::source(&failure)
+            .and_then(|channel| channel.source())
+            .expect("a refused connection names its cause")
+            .to_string();
+        let TransportError::Connection(text) = repeated(&failure) else {
+            panic!("a channel failure repeats as a connection failure");
+        };
+        assert!(
+            text.starts_with(&failure.to_string()) && text.contains(&cause),
+            "{text}"
+        );
     }
 
     #[tokio::test]

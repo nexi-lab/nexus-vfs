@@ -65,8 +65,10 @@ impl ThrottledLink {
         Self::listen(target, bytes_per_sec, None).await
     }
 
-    /// Stop the first upstream connection after it has forwarded a prefix.
-    /// Other connections use the same byte clock while the first is held.
+    /// Stop the first upstream connection once it has forwarded `after_bytes`
+    /// toward the target: at zero the target hears nothing of it, so a TLS
+    /// handshake on it stays open. Other connections use the same byte clock
+    /// while the first is held.
     pub async fn hold_first(
         target: &str,
         bytes_per_sec: u64,
@@ -177,6 +179,14 @@ async fn forward(inbound: TcpStream, shared: Arc<Shared>, mut pause: Option<Paus
         let mut buffer = [0u8; 2048];
         let mut forwarded = 0;
         loop {
+            if pause
+                .as_ref()
+                .is_some_and(|gate| forwarded >= gate.after_bytes)
+            {
+                let gate = pause.take().unwrap();
+                let _ = gate.reached.send(());
+                let _ = gate.release.await;
+            }
             let read = match from_dialer.read(&mut buffer).await {
                 Ok(0) | Err(_) => return,
                 Ok(read) => read,
@@ -206,14 +216,7 @@ async fn forward(inbound: TcpStream, shared: Arc<Shared>, mut pause: Option<Paus
             shared
                 .toward_target
                 .fetch_add(read as u64, Ordering::SeqCst);
-            if let Some(gate) = &pause {
-                forwarded += read as u64;
-                if forwarded >= gate.after_bytes {
-                    let gate = pause.take().unwrap();
-                    let _ = gate.reached.send(());
-                    let _ = gate.release.await;
-                }
-            }
+            forwarded += read as u64;
         }
     };
     let back = async {
