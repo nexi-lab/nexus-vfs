@@ -1,22 +1,10 @@
-use super::{common, ClientConfig, Member, RaftApiClient, BUDGET, ZONE};
+use super::{common, view, Member, RaftApiClient, BUDGET, ZONE};
 use kernel::{abc::meta_store::DT_DIR, kernel::vfs_proto::zone_status_response::Presence};
-use lib::transport_primitives::SharedTlsConfig;
 use nexus_raft::transport::{
     generate_zone_ca,
     proto::nexus::{core::FileMetadata, raft::raft_query_response},
 };
 use std::time::Duration;
-
-async fn client(member: &Member) -> RaftApiClient {
-    let config = ClientConfig {
-        tls: SharedTlsConfig::new(Some(member.tls.clone())),
-        ..Default::default()
-    };
-    RaftApiClient::connect(&member.endpoint(), config)
-        .await
-        .unwrap()
-        .with_zone_id(ZONE.into())
-}
 
 fn directory(path: &str) -> FileMetadata {
     FileMetadata {
@@ -66,10 +54,10 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
         }
     }
     let initial = directory("/before");
-    let mut owner = client(founder).await;
+    let mut owner = view(founder, ZONE).await;
     assert!(owner.put_metadata(initial.clone()).await.unwrap().success);
     for member in &members {
-        let mut api = client(member).await;
+        let mut api = view(member, ZONE).await;
         tokio::time::timeout(BUDGET, async {
             loop {
                 let info = api.get_cluster_info().await.unwrap().config.unwrap();
@@ -96,7 +84,7 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
         Presence::HostedNotResident as i32
     );
 
-    let api = client(learner).await;
+    let api = view(learner, ZONE).await;
     let mut attempts = tokio::task::JoinSet::new();
     for n in 0..12 {
         let mut api = api.clone();
@@ -121,7 +109,7 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
     let reply = api.put_metadata(accepted.clone()).await.unwrap();
     assert!(reply.success && reply.applied_index.is_some(), "{reply:?}");
     for member in [second, third, learner] {
-        let mut peer = client(member).await;
+        let mut peer = view(member, ZONE).await;
         let on_leader = peer.get_cluster_info().await.unwrap().is_leader;
         tokio::time::timeout(BUDGET, async {
             while read_directory(&mut peer, "/after", on_leader).await != Some(accepted.clone()) {
