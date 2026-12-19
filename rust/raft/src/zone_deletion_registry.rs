@@ -255,7 +255,9 @@ impl DeletionEpochSource for ZoneDeletionRegistry {
     }
 }
 
-fn now_ms() -> u64 {
+/// The wall clock in milliseconds: the unit of a deletion epoch and of the
+/// creation epoch a re-found gives its replica.
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
