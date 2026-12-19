@@ -433,6 +433,36 @@ async fn a_cut_between_the_runs_of_a_round_restarts_into_the_state_of_its_commit
     );
 }
 
+#[tokio::test]
+async fn an_entry_that_does_not_decode_stops_the_round_after_the_run_before_it() {
+    let mut leader = Member::sole_leader().await;
+    let handle = leader.handle.clone();
+    let mut before = Box::pin(handle.propose(write("/before-the-unreadable-entry")));
+    assert!(poll(&mut before).is_pending());
+    leader.take_messages();
+    leader
+        .driver
+        .raw_node
+        .propose(vec![], Command::frame_log_data(0, &[0xff; 8]))
+        .unwrap();
+    let mut after = Box::pin(handle.propose(write("/after-the-unreadable-entry")));
+    assert!(poll(&mut after).is_pending());
+    leader.take_messages();
+    let applied = handle.applied_index();
+
+    assert!(leader.driver.advance().await.is_err());
+    assert!(
+        leader.driver.advance().await.is_err(),
+        "the driver is closed"
+    );
+    // The command before the entry is applied and answered. The one after
+    // it is neither.
+    assert!(matches!(poll(&mut before), Poll::Ready(Ok(_))));
+    assert!(!matches!(poll(&mut after), Poll::Ready(Ok(_))));
+    let state = leader.driver.state_machine.read().await;
+    assert_eq!(state.last_applied_index(), applied + 1);
+}
+
 /// The round of [`a_flush_that_fails_stops_the_round`]: a membership entry
 /// between commands, in a log long enough to compact.
 const FLUSHES: [&str; 7] = [
