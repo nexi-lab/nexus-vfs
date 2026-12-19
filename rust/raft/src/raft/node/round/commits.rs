@@ -210,6 +210,38 @@ async fn observers_hear_of_a_command_before_anything_after_its_transaction_appli
     );
 }
 
+#[cfg(all(feature = "grpc", has_protos))]
+#[tokio::test]
+async fn a_command_the_driver_reads_back_ends_its_run() {
+    let mut leader = Member::sole_leader().await;
+    let handle = leader.handle.clone();
+    let mut requests = vec![Box::pin(handle.propose(write("before-the-format")))];
+    assert!(poll(&mut requests[0]).is_pending());
+    leader.take_messages();
+    let enable = bincode::serialize(&Command::EnableFileFormat).unwrap();
+    leader
+        .driver
+        .raw_node
+        .propose(vec![], Command::frame_log_data(0, &enable))
+        .unwrap();
+    requests.push(Box::pin(handle.propose(write("after-the-format"))));
+    assert!(poll(&mut requests[1]).is_pending());
+    let active = |leader: &Member| {
+        leader
+            .driver
+            .file_format_active
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    assert!(!active(&leader));
+    // The command with the one before it, then the one after it.
+    let (cost, _) = leader.round().await;
+    assert_eq!((cost.state, cost.applied), (2, 3));
+    assert!(active(&leader));
+    for request in &mut requests {
+        assert!(matches!(poll(request), Poll::Ready(Ok(_))));
+    }
+}
+
 #[tokio::test]
 async fn a_heartbeat_round_flushes_nothing() {
     let mut zone = Zone::elected().await;
