@@ -671,7 +671,8 @@ pub trait StateMachine: Send + Sync {
             || super::member_address::is_record_command(command))
     }
 
-    /// Apply a run of committed commands, in log order, as one durable step.
+    /// Apply a run of committed commands, in log order, with as few durable
+    /// steps as keep what a reader finds applied a prefix of the log.
     ///
     /// `run` holds `(log index, command)` pairs with rising indices, each
     /// committed (replicated to a quorum). The implementation must be
@@ -693,8 +694,9 @@ pub trait StateMachine: Send + Sync {
             .ok_or_else(|| super::RaftError::InvalidState("an applied entry has no result".into()))
     }
 
-    /// Transactions this state machine has committed to its store since it
-    /// was opened. A state machine that applies without a store reports none.
+    /// Apply transactions this state machine has committed to its store
+    /// since it was opened. A state machine that applies without a store
+    /// reports none.
     fn store_commits(&self) -> u64 {
         0
     }
@@ -2808,6 +2810,25 @@ impl FullStateMachine {
         }
     }
 
+    /// The replicated state with its rows in key order: equal for two
+    /// replicas that applied the same entries. A snapshot holds the same
+    /// rows in the order of its maps.
+    #[cfg(test)]
+    pub(crate) fn ordered_image(&self) -> Result<Vec<u8>> {
+        let rows = |tree: &RedbTree| tree.iter().collect::<std::result::Result<Vec<_>, _>>();
+        let mut metadata = rows(&self.metadata)?;
+        metadata.retain(|(key, _)| key.as_slice() != KEY_LAST_APPLIED);
+        bincode::serialize(&(
+            metadata,
+            rows(&self.stream_entries)?,
+            rows(&self.control_state)?,
+            rows(&self.file_versions)?,
+            &*self.advisory.lock(),
+            self.last_applied.load(Ordering::Relaxed),
+        ))
+        .map_err(|error| super::RaftError::Serialization(error.to_string()))
+    }
+
     /// Open the transaction of an apply step.
     ///
     /// Storage errors while applying a committed entry are non-deterministic
@@ -3250,17 +3271,12 @@ impl StateMachine for FullStateMachine {
     }
 
     fn apply_run(&mut self, run: &[(u64, &Command)]) -> (Vec<CommandResult>, Result<()>) {
-        // Metadata entries at or below the durable applied index are in the
-        // store already. Skipping them protects `AdjustCounter` and similar
-        // non-idempotent commands from a second application on restart.
-        let durable = self.last_applied.load(Ordering::Relaxed);
         let mut results = Vec::with_capacity(run.len());
-        // Position and mount pre-image of every command that executed in the
+        // Position and mount pre-image of every command that executed in a
         // transaction, for its observers.
         let mut executed = Vec::new();
-        let mut txn = None;
-        let mut applied = durable;
-        let mut locked = durable;
+        // The open transaction and the index of the last command it holds.
+        let mut open: Option<(redb::WriteTransaction, u64)> = None;
         let mut outcome = Ok(());
         for &(index, command) in run {
             #[cfg(not(all(feature = "grpc", has_protos)))]
@@ -3275,6 +3291,12 @@ impl StateMachine for FullStateMachine {
             // from now_secs in the command), so they skip the replay guard,
             // which lets a restart rebuild the map from the log.
             if command.is_lock_command() {
+                // A lock shows in the map as soon as it applies. The stored
+                // commands before it commit first, so what a reader finds
+                // applied is a prefix of the log.
+                if let Some((txn, applied)) = open.take() {
+                    self.finish_apply(txn, applied);
+                }
                 match self.apply_lock(command) {
                     Ok(result) => results.push(result),
                     Err(error) => {
@@ -3282,29 +3304,31 @@ impl StateMachine for FullStateMachine {
                         break;
                     }
                 }
-                locked = locked.max(index);
+                // A lock command moves the published index only: the store
+                // keeps the index of the last entry it holds.
+                if index > self.last_applied.load(Ordering::Relaxed) {
+                    self.last_applied.store(index, Ordering::Release);
+                }
                 continue;
             }
-            if index <= durable {
+            // Stored entries at or below the applied index are in the store
+            // already. Skipping them protects `AdjustCounter` and similar
+            // non-idempotent commands from a second application on restart.
+            if index <= self.last_applied.load(Ordering::Relaxed) {
                 results.push(CommandResult::Success);
                 continue;
             }
-            let txn = txn.get_or_insert_with(|| self.begin_apply(index));
+            let (txn, applied) = open.get_or_insert_with(|| (self.begin_apply(index), index));
             #[cfg(feature = "grpc")]
             let removed_mount = self.removed_mount_key(txn, command);
             #[cfg(not(feature = "grpc"))]
             let removed_mount: Option<String> = None;
             executed.push((results.len(), removed_mount));
             results.push(self.execute_committed(txn, index, command));
-            applied = index;
+            *applied = index;
         }
-        if let Some(txn) = txn {
+        if let Some((txn, applied)) = open {
             self.finish_apply(txn, applied);
-        }
-        // A lock command past the last stored entry moves the published
-        // index only: the store keeps the index of the last entry it holds.
-        if locked > self.last_applied.load(Ordering::Relaxed) {
-            self.last_applied.store(locked, Ordering::Release);
         }
 
         // Observers hear of each command after the commit that made it

@@ -4,7 +4,7 @@
 use super::*;
 
 fn storage_error(error: impl std::fmt::Display) -> RaftError {
-    RaftError::Storage(format!("append Raft log: {error}"))
+    RaftError::Storage(format!("write Raft log store: {error}"))
 }
 
 fn encode(message: &impl protobuf::Message) -> Result<Vec<u8>> {

@@ -1,10 +1,12 @@
 use super::{RaftConfig, RaftMsg, ZoneConsensus, ZoneConsensusDriver};
 use crate::raft::state_machine::FullStateMachine;
 use crate::raft::storage::{LogWrite, RaftStorage, StorageUpgrade};
+use crate::raft::Command;
 use crate::storage::RedbStore;
-use raft::eraftpb::{ConfState, Message};
+use raft::eraftpb::{ConfState, Entry, Message};
 use redb::backends::FileBackend;
 use redb::StorageBackend;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -304,5 +306,143 @@ impl Cluster {
             .drivers
             .iter()
             .all(|driver| driver.raw_node.raft.commit_to_current_term()));
+    }
+}
+
+/// What one round cost a member and did for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Cost {
+    /// Flushes of the log store.
+    pub(super) log: usize,
+    /// Flushes of the state-machine store.
+    pub(super) state: usize,
+    /// Entries the round added to the log.
+    pub(super) appended: u64,
+    /// Entries the round applied.
+    pub(super) applied: usize,
+}
+
+pub(super) const IDLE: Cost = Cost {
+    log: 0,
+    state: 0,
+    appended: 0,
+    applied: 0,
+};
+
+/// A node over files that count their flushes.
+pub(super) struct Member {
+    pub(super) handle: ZoneConsensus<FullStateMachine>,
+    pub(super) driver: Driver,
+    pub(super) disk: Disk,
+    /// Every entry the member's log was given, by index.
+    pub(super) history: BTreeMap<u64, Entry>,
+    pub(super) directory: TempDir,
+}
+
+impl Member {
+    pub(super) fn new(id: u64, voters: &[u64]) -> Self {
+        let directory = TempDir::new().unwrap();
+        let (handle, driver, disk) = counted_node(id, voters, directory.path());
+        Self {
+            handle,
+            driver,
+            disk,
+            history: BTreeMap::new(),
+            directory,
+        }
+    }
+
+    /// A member that is its own quorum, elected and with nothing left to do.
+    pub(super) async fn sole_leader() -> Self {
+        let mut member = Self::new(1, &[1]);
+        campaign(&member.handle, &mut member.driver);
+        for _ in 0..8 {
+            member.round().await;
+        }
+        assert!(member.handle.is_leader());
+        assert_eq!(member.round().await.0, IDLE);
+        member
+    }
+
+    /// One round: what it cost at the files, which is what the round
+    /// reports of itself, and the messages it sends.
+    pub(super) async fn round(&mut self) -> (Cost, Vec<Message>) {
+        self.take_messages();
+        let flushed = self.disk.flushes();
+        let last = self.handle.last_index();
+        let messages = self.driver.advance().await.unwrap();
+        let now = self.disk.flushes();
+        let report = self.driver.round();
+        let cost = Cost {
+            log: now.0 - flushed.0,
+            state: now.1 - flushed.1,
+            appended: self.handle.last_index() - last,
+            applied: report.applied,
+        };
+        assert_eq!(
+            (report.log_commits, report.state_commits),
+            (cost.log as u64, cost.state as u64),
+            "the round reports the commits of each store"
+        );
+        (cost, messages)
+    }
+
+    /// Hand the driver what was sent to it and note the entries that gives
+    /// its log.
+    pub(super) fn take_messages(&mut self) {
+        self.driver.process_messages();
+        for entry in self.driver.raw_node.raft.raft_log.unstable_entries() {
+            self.history.insert(entry.index, entry.clone());
+        }
+    }
+}
+
+/// Three members that exchange what they send.
+pub(super) struct Zone {
+    pub(super) members: Vec<Member>,
+}
+
+impl Zone {
+    /// Three voters, the first of them elected, with nothing left to do.
+    pub(super) async fn elected() -> Self {
+        let mut zone = Self {
+            members: (1..=3).map(|id| Member::new(id, &[1, 2, 3])).collect(),
+        };
+        let leader = &mut zone.members[0];
+        campaign(&leader.handle, &mut leader.driver);
+        for _ in 0..12 {
+            zone.round(|_| true).await;
+        }
+        assert!(zone.members[0].handle.is_leader());
+        assert_eq!(zone.round(|_| true).await, [IDLE; 3]);
+        zone
+    }
+
+    /// One round of every member, then the delivery of what they sent.
+    pub(super) async fn round(&mut self, mut deliver: impl FnMut(&Message) -> bool) -> Vec<Cost> {
+        let mut costs = Vec::new();
+        let mut outgoing = Vec::new();
+        for member in &mut self.members {
+            let (cost, messages) = member.round().await;
+            costs.push(cost);
+            outgoing.extend(messages);
+        }
+        for msg in outgoing {
+            if deliver(&msg) {
+                self.members[msg.to as usize - 1]
+                    .handle
+                    .msg_tx
+                    .try_send(RaftMsg::Step { msg })
+                    .unwrap();
+            }
+        }
+        costs
+    }
+}
+
+pub(super) fn write(key: &str) -> Command {
+    Command::SetMetadata {
+        key: key.into(),
+        value: key.as_bytes().to_vec(),
     }
 }
