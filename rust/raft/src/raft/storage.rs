@@ -128,10 +128,13 @@ fn entry_term(encoded: &[u8]) -> Result<u64> {
     let mut input = protobuf::CodedInputStream::from_bytes(encoded);
     while !input.eof().map_err(malformed)? {
         let (field, wire_type) = input.read_tag_unpack().map_err(malformed)?;
-        if field == TERM && wire_type == WireType::WireTypeVarint {
+        if field != TERM {
+            input.skip_field(wire_type).map_err(malformed)?;
+        } else if wire_type == WireType::WireTypeVarint {
             return input.read_uint64().map_err(malformed);
+        } else {
+            return Err(malformed(protobuf::rt::unexpected_wire_type(wire_type)));
         }
-        input.skip_field(wire_type).map_err(malformed)?;
     }
     Ok(0)
 }
@@ -821,8 +824,10 @@ mod tests {
 
     #[test]
     fn a_term_cut_short_is_an_error() {
-        // The term's tag without its value, and a field that ends early.
-        for bytes in [vec![0x10], vec![0x22, 3, b'a']] {
+        // The term's tag without its value, a field that ends early, and a
+        // term that is not a varint.
+        for bytes in [vec![0x10], vec![0x22, 3, b'a'], vec![0x12, 1, 9]] {
+            assert!(<Entry as protobuf::Message>::parse_from_bytes(&bytes).is_err());
             assert!(
                 matches!(entry_term(&bytes), Err(RaftError::Serialization(_))),
                 "{bytes:?}"
