@@ -56,39 +56,41 @@ struct Shared {
     cut: watch::Sender<u64>,
     toward_target: AtomicU64,
     connections: AtomicU64,
+    /// The hold the next connection accepted takes with it.
+    next_hold: std::sync::Mutex<Option<Pause>>,
 }
 
 impl ThrottledLink {
-    /// Listen on a loopback port and forward to `target` (`host:port`) at
-    /// `bytes_per_sec` toward it (zero: unlimited).
-    pub async fn start(target: &str, bytes_per_sec: u64) -> Self {
-        Self::listen(target, bytes_per_sec, None).await
-    }
-
-    /// Stop the first upstream connection once it has forwarded `after_bytes`
-    /// toward the target: at zero the target hears nothing of it, so a TLS
-    /// handshake on it stays open. Other connections use the same byte clock
-    /// while the first is held.
+    /// A link whose first connection is [held](Self::hold_next).
     pub async fn hold_first(
         target: &str,
         bytes_per_sec: u64,
         after_bytes: u64,
     ) -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let link = Self::start(target, bytes_per_sec).await;
+        let (held, resume) = link.hold_next(after_bytes);
+        (link, held, resume)
+    }
+
+    /// Stop the next connection accepted once it has forwarded `after_bytes`
+    /// toward the target: at zero the target hears nothing of it, so a TLS
+    /// handshake on it stays open. The receiver reports that it is held and
+    /// the sender lets it go on. Other connections use the same byte clock
+    /// while it is held.
+    pub fn hold_next(&self, after_bytes: u64) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (reached, held) = oneshot::channel();
         let (resume, release) = oneshot::channel();
-        let pause = Pause {
+        *self.shared.next_hold.lock().unwrap() = Some(Pause {
             after_bytes,
             reached,
             release,
-        };
-        (
-            Self::listen(target, bytes_per_sec, Some(pause)).await,
-            held,
-            resume,
-        )
+        });
+        (held, resume)
     }
 
-    async fn listen(target: &str, bytes_per_sec: u64, mut pause: Option<Pause>) -> Self {
+    /// Listen on a loopback port and forward to `target` (`host:port`) at
+    /// `bytes_per_sec` toward it (zero: unlimited).
+    pub async fn start(target: &str, bytes_per_sec: u64) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind link");
         let address = listener.local_addr().expect("link address");
         let shared = Arc::new(Shared {
@@ -99,6 +101,7 @@ impl ThrottledLink {
             cut: watch::channel(0).0,
             toward_target: AtomicU64::new(0),
             connections: AtomicU64::new(0),
+            next_hold: std::sync::Mutex::new(None),
         });
         let accept = tokio::spawn({
             let shared = Arc::clone(&shared);
@@ -108,7 +111,8 @@ impl ThrottledLink {
                         continue;
                     }
                     shared.connections.fetch_add(1, Ordering::SeqCst);
-                    tokio::spawn(forward(inbound, Arc::clone(&shared), pause.take()));
+                    let pause = shared.next_hold.lock().unwrap().take();
+                    tokio::spawn(forward(inbound, Arc::clone(&shared), pause));
                 }
             }
         });

@@ -123,17 +123,24 @@ async fn a_failed_dial_fails_each_call_that_waited_and_the_next_call_dials() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_call_that_waited_makes_the_dial_its_dropped_maker_left() {
+async fn a_dropped_maker_leaves_one_dial_to_the_calls_that_wait_and_that_arrive() {
     let peer = HeldPeer::start().await;
     let mut calls = Vec::new();
     for _ in 0..4 {
         calls.push(peer.call().await);
     }
     peer.held.await.unwrap();
+    let (held_again, resume) = peer.link.hold_next(0);
     drop(calls.remove(0));
-    for outcome in ended(calls).await {
+    let waited = tokio::spawn(ended(calls));
+    // One of the calls that waited is making the dial now.
+    held_again.await.unwrap();
+    let arrived = begun(&peer.pool, &peer.address).await;
+    resume.send(()).unwrap();
+    for outcome in waited.await.unwrap() {
         outcome.unwrap();
     }
+    arrived.await.unwrap();
     assert_eq!(peer.link.connections(), 2);
     assert_eq!(peer.pool.connection_count().await, 1);
     peer.node.stop().await;

@@ -181,14 +181,13 @@ enum PeerRole {
 pub struct RaftClientPool {
     config: ClientConfig,
     clients: Arc<RwLock<HashMap<(u64, PeerRole), CachedClient>>>,
-    /// The dial a caller is making to a peer in a role at an endpoint, with
-    /// the credentials it began under. A caller that would make the same dial
-    /// waits for this one and takes its outcome.
+    /// The dials that callers hold and that have not ended. A caller that
+    /// would make a dial listed here waits for that one and takes its outcome.
     dials: Arc<Dials>,
     client_ttl: Duration,
 }
 
-type Dials = parking_lot::Mutex<HashMap<DialKey, (TlsSnapshot, Dial)>>;
+type Dials = parking_lot::Mutex<HashMap<DialKey, Listed>>;
 
 /// Peer, role and endpoint.
 type DialKey = (u64, PeerRole, String);
@@ -196,22 +195,34 @@ type DialKey = (u64, PeerRole, String);
 /// A dial and, once it has ended, its outcome.
 type Dial = Arc<tokio::sync::OnceCell<Result<RaftClient>>>;
 
-/// Takes a dial off the pool's list when the caller making it is done with
-/// it, however that comes about: the next caller makes its own.
-struct Dialing<'a> {
-    dials: &'a Dials,
-    key: &'a DialKey,
-    dial: &'a Dial,
+/// A listed dial, with the credentials it began under and the number of
+/// callers that hold it.
+struct Listed {
+    began_under: TlsSnapshot,
+    dial: Dial,
+    callers: usize,
 }
 
-impl Drop for Dialing<'_> {
+/// One caller's hold on a listed dial. A caller that leaves a dial that has
+/// ended, or leaves it as its last caller, takes it off the list.
+struct Hold<'a> {
+    dials: &'a Dials,
+    key: DialKey,
+    dial: Dial,
+}
+
+impl Drop for Hold<'_> {
     fn drop(&mut self) {
         let mut dials = self.dials.lock();
-        if dials
-            .get(self.key)
-            .is_some_and(|(_, listed)| Arc::ptr_eq(listed, self.dial))
-        {
-            dials.remove(self.key);
+        let Some(listed) = dials
+            .get_mut(&self.key)
+            .filter(|listed| Arc::ptr_eq(&listed.dial, &self.dial))
+        else {
+            return;
+        };
+        listed.callers -= 1;
+        if listed.callers == 0 || self.dial.initialized() {
+            dials.remove(&self.key);
         }
     }
 }
@@ -363,33 +374,43 @@ impl RaftClientPool {
         if let Some(cached) = cached {
             return Ok(cached);
         }
-        let key = (addr.id, role, addr.endpoint.clone());
-        let dial = {
-            let mut dials = self.dials.lock();
-            match dials.get(&key) {
-                Some((began_under, dial)) if began_under.same_installation(&tls) => {
-                    Arc::clone(dial)
-                }
-                _ => {
-                    let dial = Dial::default();
-                    dials.insert(key.clone(), (tls, Arc::clone(&dial)));
-                    dial
-                }
+        // The first caller to hold a dial makes it and the others wait for
+        // it. When that caller is dropped part-way, one of those waiting
+        // makes it.
+        let held = self.hold((addr.id, role, addr.endpoint.clone()), tls);
+        let outcome = held.dial.get_or_init(|| self.dial(addr, role)).await;
+        outcome.clone()
+    }
+
+    /// Hold the dial listed for `key` that began under `tls`, listing one
+    /// when there is none.
+    fn hold(&self, key: DialKey, tls: TlsSnapshot) -> Hold<'_> {
+        let mut dials = self.dials.lock();
+        let dial = match dials.get_mut(&key) {
+            Some(listed)
+                if listed.began_under.same_installation(&tls) && !listed.dial.initialized() =>
+            {
+                listed.callers += 1;
+                Arc::clone(&listed.dial)
+            }
+            _ => {
+                let dial = Dial::default();
+                dials.insert(
+                    key.clone(),
+                    Listed {
+                        began_under: tls,
+                        dial: Arc::clone(&dial),
+                        callers: 1,
+                    },
+                );
+                dial
             }
         };
-        // The first caller makes the dial and the others wait for it. When
-        // that caller is dropped part-way, one of those waiting makes it.
-        let outcome = dial
-            .get_or_init(|| async {
-                let _dialing = Dialing {
-                    dials: &self.dials,
-                    key: &key,
-                    dial: &dial,
-                };
-                self.dial(addr, role).await
-            })
-            .await;
-        outcome.clone()
+        Hold {
+            dials: &self.dials,
+            key,
+            dial,
+        }
     }
 
     /// The cached client for `addr` and `role` while it is fresh, with the
@@ -2463,6 +2484,67 @@ mod tests {
         };
         assert_eq!(query.encode_to_vec(), [0x2a, 0]); // query 5
         assert_eq!(reply.encode_to_vec(), [0x3a, 0]); // result 7
+    }
+
+    /// The dial `held` holds, when it is the one listed for `key`.
+    fn listed(pool: &RaftClientPool, key: &DialKey, held: &Hold<'_>) -> Option<usize> {
+        let dials = pool.dials.lock();
+        let listed = dials.get(key)?;
+        Arc::ptr_eq(&listed.dial, &held.dial).then_some(listed.callers)
+    }
+
+    #[test]
+    fn a_dial_is_listed_while_a_caller_holds_it_and_it_has_not_ended() {
+        let pool = RaftClientPool::new();
+        let tls = pool.config.tls.snapshot();
+        let key: DialKey = (7, PeerRole::Node, "http://127.0.0.1:1".into());
+
+        // Callers under the same credentials hold one dial; the last to
+        // leave takes it off the list.
+        let first = pool.hold(key.clone(), tls.clone());
+        let second = pool.hold(key.clone(), tls.clone());
+        assert!(Arc::ptr_eq(&first.dial, &second.dial));
+        assert_eq!(listed(&pool, &key, &first), Some(2));
+        drop(first);
+        assert_eq!(listed(&pool, &key, &second), Some(1));
+        drop(second);
+        assert!(pool.dials.lock().is_empty());
+
+        // The first caller to leave a dial that has ended takes it off the
+        // list, with a caller still holding it.
+        let ended = pool.hold(key.clone(), tls.clone());
+        let waiting = pool.hold(key.clone(), tls.clone());
+        assert!(ended
+            .dial
+            .set(Err(TransportError::ServerNotRunning))
+            .is_ok());
+        drop(ended);
+        assert!(pool.dials.lock().is_empty());
+        drop(waiting);
+        assert!(pool.dials.lock().is_empty());
+
+        // A dial that has ended and is still listed is not joined.
+        let ended = pool.hold(key.clone(), tls.clone());
+        assert!(ended
+            .dial
+            .set(Err(TransportError::ServerNotRunning))
+            .is_ok());
+        let next = pool.hold(key.clone(), tls.clone());
+        assert!(!Arc::ptr_eq(&ended.dial, &next.dial));
+        drop(ended);
+        assert_eq!(listed(&pool, &key, &next), Some(1));
+
+        // A caller under replaced credentials lists its own dial, and the
+        // callers of the one before leave that listing as it is.
+        pool.config
+            .tls
+            .replace(lib::transport_primitives::TlsPolicy::Plaintext);
+        let replaced = pool.hold(key.clone(), pool.config.tls.snapshot());
+        assert!(!Arc::ptr_eq(&next.dial, &replaced.dial));
+        drop(next);
+        assert_eq!(listed(&pool, &key, &replaced), Some(1));
+        drop(replaced);
+        assert!(pool.dials.lock().is_empty());
     }
 
     #[tokio::test]
