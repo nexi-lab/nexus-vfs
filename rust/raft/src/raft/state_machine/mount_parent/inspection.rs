@@ -229,8 +229,8 @@ pub fn inspect_original_mount_backup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raft::RaftStorage;
     use crate::raft::{Command, CommandResult, FullStateMachine, StateMachine};
+    use crate::raft::{LogWrite, RaftStorage};
     use crate::storage::RedbStore;
     use raft::eraftpb::{Entry, HardState};
 
@@ -252,12 +252,12 @@ mod tests {
             })
             .collect();
         entries[2].data = Command::frame_log_data(3, &bincode::serialize(&pending).unwrap()).into();
-        log.append(&entries).unwrap();
-        log.set_hard_state(&HardState {
+        log.write(LogWrite::entries(&entries)).unwrap();
+        log.write(LogWrite::hard_state(&HardState {
             term: 1,
             commit: 1,
             ..Default::default()
-        })
+        }))
         .unwrap();
         drop(log);
         let apply = |index: u64, key: &str, value: Vec<u8>| {
@@ -295,11 +295,11 @@ mod tests {
             blake3::hash(&image).to_hex().as_str()
         );
         let log = RaftStorage::open(group.raft_path()).unwrap();
-        log.set_hard_state(&HardState {
+        log.write(LogWrite::hard_state(&HardState {
             term: 1,
             commit: 2,
             ..Default::default()
-        })
+        }))
         .unwrap();
         drop(log);
         let err = inspect_published_mounts(&group).err().unwrap();
@@ -322,11 +322,11 @@ mod tests {
         let err = inspect_published_mounts(&group).err().unwrap();
         assert!(err.to_string().contains("parent:/broken"), "{err}");
         let log = RaftStorage::open(group.raft_path()).unwrap();
-        log.set_hard_state(&HardState {
+        log.write(LogWrite::hard_state(&HardState {
             term: 1,
             commit: 4,
             ..Default::default()
-        })
+        }))
         .unwrap();
         drop(log);
         let err = inspect_published_mounts(&group).err().unwrap();

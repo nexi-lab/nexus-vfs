@@ -95,23 +95,24 @@ pub(super) fn recover<S: StateMachine>(
 
     let rebuild_locks = state.advisory_handle().is_some();
     if base < commit {
+        // Pending commands replay as the round applies them: in runs, each
+        // one state-machine transaction, with membership entries between.
+        fn replay<S: StateMachine>(run: &mut Run<()>, state: &mut S) -> Result<()> {
+            run.apply(state).1
+        }
+        let mut run = Run::default();
         storage.visit_entries(base + 1, commit, |entry| {
             let pending = entry.index > applied;
-            match entry.get_entry_type() {
-                EntryType::EntryNormal | EntryType::EntryConfChange if entry.data.is_empty() => {
-                    if pending {
-                        state.apply(entry.index, &Command::Noop)?;
-                    }
-                }
-                EntryType::EntryNormal => {
-                    let (_, command) = Command::from_log_data(&entry.data)?;
-                    if pending || (rebuild_locks && command.is_lock_command()) {
-                        state.apply(entry.index, &command)?;
-                    }
+            let command = match Committed::decode(entry)? {
+                Committed::Empty => pending.then_some(Command::Noop),
+                Committed::Command(command) => {
                     super::super::member_address::replay_record(&mut addresses, &command);
+                    (pending || (rebuild_locks && command.is_lock_command())).then_some(command)
                 }
-                EntryType::EntryConfChange | EntryType::EntryConfChangeV2 => {
-                    let change = configuration_change(entry)?;
+                Committed::Membership(change) => {
+                    if pending {
+                        replay(&mut run, state)?;
+                    }
                     if projection.apply_conf_change(&change).is_ok() {
                         let effects = super::super::member_address::transition_effects(&change);
                         for effect in &effects {
@@ -120,13 +121,22 @@ pub(super) fn recover<S: StateMachine>(
                         if pending {
                             state.apply_membership(entry.index, &effects)?;
                         }
-                    } else if pending {
-                        state.apply(entry.index, &Command::Noop)?;
+                        None
+                    } else {
+                        pending.then_some(Command::Noop)
                     }
                 }
+            };
+            if let Some(command) = command {
+                let bytes = entry.data.len();
+                if run.is_full_for(bytes) {
+                    replay(&mut run, state)?;
+                }
+                run.push(entry.index, command, bytes, ());
             }
             Ok(())
         })?;
+        replay(&mut run, state)?;
     }
     let applied = state.last_applied_index();
     if applied != commit {
@@ -136,14 +146,13 @@ pub(super) fn recover<S: StateMachine>(
     }
     state.recover_member_addresses(addresses)?;
     let recovered = projection.raft.prs().conf().to_conf_state();
-    if !conf_state_eq(&disk.conf_state, &recovered) {
-        storage.set_conf_state(&recovered)?;
-    }
-    if commit > persisted_commit {
-        let mut hard = disk.hard_state;
-        hard.commit = commit;
-        storage.set_hard_state(&hard)?;
-    }
+    let mut hard = disk.hard_state;
+    hard.commit = commit;
+    storage.write(LogWrite {
+        entries: &[],
+        hard_state: (commit > persisted_commit).then_some(&hard),
+        conf_state: (!conf_state_eq(&disk.conf_state, &recovered)).then_some(&recovered),
+    })?;
     Ok(commit)
 }
 

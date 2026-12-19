@@ -58,7 +58,7 @@ use tokio::sync::{mpsc, oneshot, RwLock, RwLockReadGuard};
 
 use super::replication_log::ReplicationLog;
 use super::state_machine::StateMachine;
-use super::storage::RaftStorage;
+use super::storage::{LogWrite, RaftStorage};
 use super::storage_protocol::StorageProtocol;
 use super::PROPOSAL_TIMEOUT_SECS;
 use super::{Command, CommandResult, RaftError, Result};
@@ -73,12 +73,14 @@ pub(crate) use member_registration::MemberRegistration;
 mod member_readback;
 #[cfg(all(feature = "grpc", has_protos))]
 use member_readback::MemberAddressView;
+mod committed;
 mod proposal_receipt;
 #[cfg(test)]
 mod proposal_receipt_tests;
 mod recovery;
 mod replication_replies;
 mod round;
+use committed::{Committed, Pending, ReadBack, Run};
 mod snapshot_install;
 #[cfg(all(feature = "grpc", has_protos))]
 mod zone_journal;
@@ -3017,8 +3019,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     async fn advance_ready(&mut self) -> Result<Vec<Message>> {
         let mut messages = vec![];
         let started = Instant::now();
-        let mut round = Round::default();
-        self.round = round;
+        self.round = Round::default();
         if !self.held_for_term_opening.is_empty() {
             self.settle_held_requests(self.last_tick);
         }
@@ -3046,7 +3047,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             }
         }
         let (mut ready, transport_reports) = self.take_installed_ready().await?;
-        round.leadership = ready.ss().map(|seen| Leadership {
+        self.round.leadership = ready.ss().map(|seen| Leadership {
             role: seen.raft_state,
             leader: seen.leader_id,
             term: self.raw_node.raft.term,
@@ -3093,25 +3094,15 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             self.release_applied_waiters();
         }
 
-        // 2. Persist entries and hard state
+        // 2. Persist entries and hard state, in one transaction
         if !ready.entries().is_empty() {
-            let step = Instant::now();
             self.prepare_metadata_log(ready.entries())?;
-            self.raw_node
-                .mut_store()
-                .append(ready.entries())
-                .map_err(|e| RaftError::Storage(e.to_string()))?;
-            round.append = step.elapsed();
         }
-
-        if let Some(hs) = ready.hs() {
-            let step = Instant::now();
-            self.raw_node
-                .mut_store()
-                .set_hard_state(hs)
-                .map_err(|e| RaftError::Storage(e.to_string()))?;
-            round.hard_state = step.elapsed();
-        }
+        self.write_log(LogWrite {
+            entries: ready.entries(),
+            hard_state: ready.hs(),
+            conf_state: None,
+        })?;
 
         // 3. Acknowledge apply only after every committed entry succeeds.
         // On failure advance() closes this driver; reopening reconstructs the
@@ -3119,10 +3110,8 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         let committed = ready.take_committed_entries();
         if !committed.is_empty() {
             tracing::debug!(count = committed.len(), "raft.apply");
-            let step = Instant::now();
-            round.applied = committed.len();
+            self.round.applied = committed.len();
             self.apply_entries(committed).await?;
-            round.apply = step.elapsed();
             self.release_applied_waiters();
         }
 
@@ -3132,10 +3121,8 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         // Persist the commit made visible by advance() before its application
         // effects, as required by raft-rs's LightReady contract.
         if light_rd.commit_index().is_some() {
-            let step = Instant::now();
             let hard_state = self.raw_node.raft.hard_state();
-            self.raw_node.mut_store().set_hard_state(&hard_state)?;
-            round.hard_state += step.elapsed();
+            self.write_log(LogWrite::hard_state(&hard_state))?;
         }
 
         // Handle light ready
@@ -3145,10 +3132,8 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
 
         if !light_rd.committed_entries().is_empty() {
             let committed = light_rd.take_committed_entries();
-            let step = Instant::now();
-            round.applied += committed.len();
+            self.round.applied += committed.len();
             self.apply_entries(committed).await?;
-            round.apply += step.elapsed();
             self.release_applied_waiters();
         }
 
@@ -3174,9 +3159,8 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 "raft SC snapshot+compact failed; log stays, retried next ready"
             );
         }
-        round.compaction = step.elapsed();
-        round.total = started.elapsed();
-        self.round = round;
+        self.round.compaction = step.elapsed();
+        self.round.total = started.elapsed();
 
         // Layer 2: Witness campaign suppression (TiKV pattern).
         if self.config.is_witness {
@@ -3296,19 +3280,13 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         }
         snapshot.data = data.into();
 
-        // Persist the snapshot (advances HardState.commit/term to cover it) THEN
-        // compact. Storage keeps `term(first_index - 1)` answerable across the
-        // compaction, so the leader stays appendable and a peer whose next
-        // entry is `first_index` is fed by appends.
+        // Persist the snapshot (advances HardState.commit/term to cover it) and
+        // compact, in one transaction. Storage keeps `term(first_index - 1)`
+        // answerable across the compaction, so the leader stays appendable and
+        // a peer whose next entry is `first_index` is fed by appends.
         let keep_from = self.compaction_start(applied, first, threshold);
-        self.raw_node
-            .mut_store()
-            .store_snapshot(&snapshot)
-            .map_err(|e| RaftError::Storage(format!("store_snapshot: {e}")))?;
-        self.raw_node
-            .mut_store()
-            .compact(keep_from)
-            .map_err(|e| RaftError::Storage(format!("compact: {e}")))?;
+        self.raw_node.store().compact(&snapshot, keep_from)?;
+        self.round.log_commits += 1;
         // The fresh snapshot now reflects the current membership; reset the
         // cheap gate to measure the next window from here.
         self.membership_changed_since_snapshot = false;
@@ -3371,92 +3349,184 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         start.max(bound).max(first)
     }
 
-    /// Apply committed entries to the state machine.
-    async fn apply_entries(&mut self, entries: Vec<Entry>) -> Result<()> {
-        let mut sm = self.state_machine.write().await;
+    /// Commit `write` to the log store, if it holds anything.
+    fn write_log(&mut self, write: LogWrite<'_>) -> Result<()> {
+        if write.is_empty() {
+            return Ok(());
+        }
+        let step = Instant::now();
+        self.raw_node.store().write(write)?;
+        self.round.log += step.elapsed();
+        self.round.log_commits += 1;
+        Ok(())
+    }
 
+    /// Apply committed entries to the state machine, holding it for the
+    /// whole pass.
+    async fn apply_entries(&mut self, entries: Vec<Entry>) -> Result<()> {
+        let step = Instant::now();
+        let logged = self.round.log;
+        let state_machine = Arc::clone(&self.state_machine);
+        let mut sm = state_machine.write().await;
+        let commits = sm.store_commits();
+        let outcome = self.apply_committed(&mut sm, entries);
+        self.round.state_commits += sm.store_commits() - commits;
+        self.round.apply += step.elapsed().saturating_sub(self.round.log - logged);
+        outcome?;
+        self.publish_applied_progress(|| sm.last_applied_index());
+        Ok(())
+    }
+
+    /// Apply `entries` in log order: runs of commands, each one state-machine
+    /// transaction, and membership entries one at a time between them. A run
+    /// ends before a membership entry, before an entry that does not decode,
+    /// at [`committed::RUN_BYTES`], and after a command whose effect the
+    /// driver reads back.
+    fn apply_committed(&mut self, sm: &mut S, entries: Vec<Entry>) -> Result<()> {
+        let mut run = Run::default();
         for entry in entries {
-            let waiting = self.receipts.committed(entry.index, entry.term);
-            match entry.get_entry_type() {
-                // A leader's empty entry, and a V1 entry raft-rs never writes
-                // empty, have no command to apply.
-                EntryType::EntryNormal | EntryType::EntryConfChange if entry.data.is_empty() => {
-                    sm.apply(entry.index, &Command::Noop)?;
-                    if let Some(reply) = waiting {
-                        reply.fail(RaftError::Raft("proposal committed as a no-op".into()));
-                    }
+            let reply = self.receipts.committed(entry.index, entry.term);
+            let committed = match Committed::decode(&entry) {
+                Ok(committed) => committed,
+                Err(error) => {
+                    self.apply_run(sm, &mut run)?;
+                    return Err(error);
                 }
-                EntryType::EntryNormal => {
-                    let (_, command) = Command::from_log_data(&entry.data)?;
-                    let result = sm.apply(entry.index, &command)?;
-                    if matches!(&command, Command::MountReference(op) if op.initializes_ledger()) {
-                        self.mount_target_active = sm.mount_target_initialized()?;
-                    }
-                    if command.selects_member_reader() {
-                        self.required_member_readers
-                            .fetch_or(sm.required_member_readers()?, Ordering::Release);
-                    }
-                    if matches!(command, Command::EnableFileFormat) {
-                        self.file_format_active
-                            .store(sm.file_format_enabled()?, Ordering::Release);
-                    }
-                    if command.requires_activation_qualification() {
-                        self.replica_control_active = sm.replica_control_activation()?.is_some();
-                    }
+            };
+            let (command, pending) = match committed {
+                Committed::Empty => (
+                    Command::Noop,
+                    Pending {
+                        reply,
+                        refusal: Some(RaftError::Raft("proposal committed as a no-op".into())),
+                        read_back: ReadBack::default(),
+                    },
+                ),
+                Committed::Command(command) => {
                     #[cfg(all(feature = "grpc", has_protos))]
                     if super::member_address::is_record_command(&command) {
                         self.routes_stale = true;
                     }
-
-                    if let Some(ProposalReply::Command(tx)) = waiting {
-                        let _ = tx.send(Ok(result));
-                    }
+                    let read_back = ReadBack::after(&command);
+                    (
+                        command,
+                        Pending {
+                            reply,
+                            refusal: None,
+                            read_back,
+                        },
+                    )
                 }
-                EntryType::EntryConfChange | EntryType::EntryConfChangeV2 => {
-                    let change = configuration_change(&entry)?;
-                    let cs = match self.raw_node.apply_conf_change(&change) {
-                        Ok(cs) => cs,
-                        Err(e) => {
-                            tracing::warn!(index = entry.index, error = %e, "raft.conf_change.rejected");
-                            sm.apply(entry.index, &Command::Noop)?;
-                            if let Some(reply) = waiting {
-                                reply.fail(RaftError::Raft(e.to_string()));
-                            }
+                Committed::Membership(change) => {
+                    self.apply_run(sm, &mut run)?;
+                    match self.raw_node.apply_conf_change(&change) {
+                        Ok(cs) => {
+                            self.apply_membership(sm, &entry, &change, cs, reply)?;
                             continue;
                         }
-                    };
-                    self.raw_node.mut_store().set_conf_state(&cs)?;
-                    sm.apply_membership(
-                        entry.index,
-                        &super::member_address::transition_effects(&change),
-                    )?;
-                    self.membership_changed_since_snapshot = true;
-                    self.membership_epoch =
-                        self.membership_epoch.and_then(|epoch| epoch.checked_add(1));
-                    #[cfg(all(feature = "grpc", has_protos))]
-                    {
-                        self.routes_stale = true;
-                    }
-                    if entry.get_entry_type() == EntryType::EntryConfChange {
-                        let member = &change.changes[0];
-                        tracing::info!(index = entry.index, change_type = ?member.get_change_type(),
-                            peer_node_id = member.node_id, voters = ?cs.voters,
-                            voter_count = cs.voters.len(), "raft.conf_change.applied");
-                    } else {
-                        tracing::info!(index = entry.index, num_changes = change.changes.len(),
-                            voters = ?cs.voters, voter_count = cs.voters.len(), "raft.conf_change.applied");
-                        tracing::info!(index = entry.index, num_changes = change.changes.len(),
-                            voters = ?cs.voters, "raft.conf_change_v2.applied");
-                    }
-                    self.update_cached_status();
-                    if let Some(ProposalReply::Membership(tx)) = waiting {
-                        let _ = tx.send(Ok(cs));
+                        Err(e) => {
+                            tracing::warn!(index = entry.index, error = %e, "raft.conf_change.rejected");
+                            (
+                                Command::Noop,
+                                Pending {
+                                    reply,
+                                    refusal: Some(RaftError::Raft(e.to_string())),
+                                    read_back: ReadBack::default(),
+                                },
+                            )
+                        }
                     }
                 }
+            };
+            let bytes = entry.data.len();
+            if run.is_full_for(bytes) {
+                self.apply_run(sm, &mut run)?;
+            }
+            let ends_run = pending.read_back.any();
+            run.push(entry.index, command, bytes, pending);
+            if ends_run {
+                self.apply_run(sm, &mut run)?;
             }
         }
+        self.apply_run(sm, &mut run)
+    }
 
-        self.publish_applied_progress(|| sm.last_applied_index());
+    /// Apply `run` as one state-machine transaction, then read back what its
+    /// commands changed and answer their proposers, in entry order.
+    fn apply_run(&mut self, sm: &mut S, run: &mut Run<Pending>) -> Result<()> {
+        if run.is_empty() {
+            return Ok(());
+        }
+        let (applied, outcome) = run.apply(sm);
+        for entry in applied {
+            self.read_back(entry.kept.read_back, sm)?;
+            match (entry.kept.refusal, entry.kept.reply) {
+                (Some(error), Some(reply)) => reply.fail(error),
+                (None, Some(ProposalReply::Command(tx))) => {
+                    let _ = tx.send(Ok(entry.result));
+                }
+                _ => {}
+            }
+        }
+        outcome
+    }
+
+    /// Read back the driver state a just-applied command can have changed.
+    fn read_back(&mut self, changed: ReadBack, sm: &S) -> Result<()> {
+        if changed.mount_target {
+            self.mount_target_active = sm.mount_target_initialized()?;
+        }
+        if changed.member_readers {
+            self.required_member_readers
+                .fetch_or(sm.required_member_readers()?, Ordering::Release);
+        }
+        if changed.file_format {
+            self.file_format_active
+                .store(sm.file_format_enabled()?, Ordering::Release);
+        }
+        if changed.replica_control {
+            self.replica_control_active = sm.replica_control_activation()?.is_some();
+        }
+        Ok(())
+    }
+
+    /// Apply a membership entry raft-rs accepted: its configuration state
+    /// commits to the log store, then its address effects commit in the
+    /// state machine.
+    fn apply_membership(
+        &mut self,
+        sm: &mut S,
+        entry: &Entry,
+        change: &ConfChangeV2,
+        cs: ConfState,
+        reply: Option<ProposalReply>,
+    ) -> Result<()> {
+        self.write_log(LogWrite::conf_state(&cs))?;
+        sm.apply_membership(
+            entry.index,
+            &super::member_address::transition_effects(change),
+        )?;
+        self.membership_changed_since_snapshot = true;
+        self.membership_epoch = self.membership_epoch.and_then(|epoch| epoch.checked_add(1));
+        #[cfg(all(feature = "grpc", has_protos))]
+        {
+            self.routes_stale = true;
+        }
+        if entry.get_entry_type() == EntryType::EntryConfChange {
+            let member = &change.changes[0];
+            tracing::info!(index = entry.index, change_type = ?member.get_change_type(),
+                peer_node_id = member.node_id, voters = ?cs.voters,
+                voter_count = cs.voters.len(), "raft.conf_change.applied");
+        } else {
+            tracing::info!(index = entry.index, num_changes = change.changes.len(),
+                voters = ?cs.voters, voter_count = cs.voters.len(), "raft.conf_change.applied");
+            tracing::info!(index = entry.index, num_changes = change.changes.len(),
+                voters = ?cs.voters, "raft.conf_change_v2.applied");
+        }
+        self.update_cached_status();
+        if let Some(ProposalReply::Membership(tx)) = reply {
+            let _ = tx.send(Ok(cs));
+        }
         Ok(())
     }
 
@@ -3898,10 +3968,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let storage = RaftStorage::open(dir.path()).unwrap();
         storage
-            .set_conf_state(&ConfState {
+            .write(LogWrite::conf_state(&ConfState {
                 voters: vec![1],
                 ..Default::default()
-            })
+            }))
             .unwrap();
         let store = RedbStore::open(dir.path().join("witness")).unwrap();
         let state_machine = WitnessStateMachine::new(&store).unwrap();
@@ -3934,7 +4004,7 @@ mod tests {
             voters: vec![1],
             ..Default::default()
         };
-        storage.set_conf_state(&cs).unwrap();
+        storage.write(LogWrite::conf_state(&cs)).unwrap();
         let store = RedbStore::open(dir.path().join("sm")).unwrap();
         let state_machine = FullStateMachine::new(&store).unwrap();
 
@@ -4235,7 +4305,7 @@ mod tests {
             voters: vec![1],
             ..Default::default()
         };
-        storage.set_conf_state(&cs).unwrap();
+        storage.write(LogWrite::conf_state(&cs)).unwrap();
         let store = RedbStore::open(dir.path().join("sm")).unwrap();
         let state_machine = FullStateMachine::new(&store).unwrap();
         let config = RaftConfig {
@@ -4365,7 +4435,7 @@ mod tests {
         // A previous runtime could persist this earlier configuration while redelivering
         // the AddLearner entry. Its committed log and the application's durable index
         // already include the subsequent promotion.
-        storage.set_conf_state(&historical).unwrap();
+        storage.write(LogWrite::conf_state(&historical)).unwrap();
         drop(storage);
 
         let storage = RaftStorage::open(dir.path()).unwrap();
@@ -4406,17 +4476,33 @@ mod tests {
         // Stop between the durable ConfState and the address transaction for the same entry.
         let ready = driver.raw_node.ready();
         let index = ready.entries().last().unwrap().index;
-        driver.raw_node.mut_store().append(ready.entries()).unwrap();
+        driver
+            .raw_node
+            .mut_store()
+            .write(LogWrite::entries(ready.entries()))
+            .unwrap();
         if let Some(hard) = ready.hs() {
-            driver.raw_node.mut_store().set_hard_state(hard).unwrap();
+            driver
+                .raw_node
+                .mut_store()
+                .write(LogWrite::hard_state(hard))
+                .unwrap();
         }
         let _light = driver.raw_node.advance_append(ready);
         let hard = driver.raw_node.raft.hard_state();
         assert_eq!(hard.commit, index);
-        driver.raw_node.mut_store().set_hard_state(&hard).unwrap();
+        driver
+            .raw_node
+            .mut_store()
+            .write(LogWrite::hard_state(&hard))
+            .unwrap();
         let joint = driver.raw_node.apply_conf_change(&change).unwrap();
         assert_eq!(joint.voters_outgoing, [1]);
-        driver.raw_node.mut_store().set_conf_state(&joint).unwrap();
+        driver
+            .raw_node
+            .mut_store()
+            .write(LogWrite::conf_state(&joint))
+            .unwrap();
         assert_eq!(handle.applied_index(), before);
         assert!(before < index);
         let config = driver.config().clone();
@@ -4653,7 +4739,7 @@ mod tests {
             voters: vec![1],
             ..Default::default()
         };
-        storage.set_conf_state(&cs).unwrap();
+        storage.write(LogWrite::conf_state(&cs)).unwrap();
         let store = RedbStore::open(dir.path().join("sm")).unwrap();
         let state_machine = FullStateMachine::new(&store).unwrap();
 
@@ -4774,7 +4860,7 @@ mod tests {
                 voters: vec![1, 2, 3],
                 ..Default::default()
             };
-            storage.set_conf_state(&cs).unwrap();
+            storage.write(LogWrite::conf_state(&cs)).unwrap();
 
             let store = RedbStore::open(dir.path().join("sm")).unwrap();
             let state_machine = FullStateMachine::new(&store).unwrap();

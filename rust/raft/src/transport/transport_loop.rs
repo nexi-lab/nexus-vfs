@@ -940,9 +940,10 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
                 rounds = report.rounds,
                 election_timeout_ms = limit.as_millis() as u64,
                 slowest_ms = slowest.total.as_millis() as u64,
-                append_ms = slowest.append.as_millis() as u64,
-                hard_state_ms = slowest.hard_state.as_millis() as u64,
+                log_ms = slowest.log.as_millis() as u64,
+                log_commits = slowest.log_commits,
                 apply_ms = slowest.apply.as_millis() as u64,
+                state_commits = slowest.state_commits,
                 applied = slowest.applied,
                 compaction_ms = slowest.compaction.as_millis() as u64,
                 "raft rounds outlasted the shortest election timeout"
@@ -1919,7 +1920,9 @@ fn ec_compact_floor(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::raft::{FullStateMachine, RaftConfig, RaftStorage, ReplicationLog, ZoneConsensus};
+    use crate::raft::{
+        FullStateMachine, LogWrite, RaftConfig, RaftStorage, ReplicationLog, ZoneConsensus,
+    };
     use crate::storage::RedbStore;
     use raft::eraftpb::{ConfChangeType, ConfState};
 
@@ -1932,7 +1935,7 @@ pub(super) mod tests {
     ) {
         let directory = tempfile::tempdir().unwrap();
         let storage = RaftStorage::open(directory.path()).unwrap();
-        storage.set_conf_state(&membership).unwrap();
+        storage.write(LogWrite::conf_state(&membership)).unwrap();
         let store = RedbStore::open(directory.path().join("state")).unwrap();
         let config = RaftConfig {
             id: 1,

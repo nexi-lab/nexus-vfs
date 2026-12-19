@@ -4,8 +4,8 @@
 
 use nexus_raft::{
     raft::{
-        Command, CommandResult, FullStateMachine, MembershipPolicy, RaftConfig, RaftError,
-        RaftStorage, Result, StateMachine, ZoneConsensus, ZoneConsensusDriver,
+        Command, CommandResult, FullStateMachine, LogWrite, MembershipPolicy, RaftConfig,
+        RaftError, RaftStorage, Result, StateMachine, ZoneConsensus, ZoneConsensusDriver,
     },
     storage::RedbStore,
     transport::{PeerMap, RaftClientPool, TransportLoop},
@@ -24,11 +24,18 @@ struct ApplyFault {
 }
 
 impl StateMachine for ApplyFault {
-    fn apply(&mut self, index: u64, command: &Command) -> Result<CommandResult> {
-        if self.fail && matches!(command, Command::SetMetadata { key, .. } if key == "/failure") {
-            return Err(RaftError::Storage("injected durable apply failure".into()));
-        }
-        self.inner.apply(index, command)
+    fn apply_run(&mut self, run: &[(u64, &Command)]) -> (Vec<CommandResult>, Result<()>) {
+        let fault = run.iter().position(|(_, command)| {
+            self.fail && matches!(command, Command::SetMetadata { key, .. } if key == "/failure")
+        });
+        let (results, outcome) = self.inner.apply_run(&run[..fault.unwrap_or(run.len())]);
+        let injected = fault.map_or(Ok(()), |_| {
+            Err(RaftError::Storage("injected durable apply failure".into()))
+        });
+        (results, outcome.and(injected))
+    }
+    fn store_commits(&self) -> u64 {
+        self.inner.store_commits()
     }
     fn snapshot(&self) -> Result<Vec<u8>> {
         self.inner.snapshot()
@@ -180,6 +187,81 @@ async fn failed_apply_keeps_the_committed_suffix_for_cold_replay() {
 }
 
 #[tokio::test]
+async fn a_fault_inside_a_run_keeps_the_entries_before_it() {
+    const RUN: usize = 5;
+    // The first, a middle and the last entry of the run.
+    for fault in [0, 2, RUN - 1] {
+        let key = |entry: usize| {
+            if entry == fault {
+                "/failure".to_string()
+            } else {
+                format!("/run-{entry}")
+            }
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let before;
+        {
+            let (node, mut driver) = open(directory.path(), true);
+            ready(&node, &mut driver).await;
+            before = node.applied_index();
+            let mut requests = Vec::new();
+            for entry in 0..RUN {
+                let caller = node.clone();
+                let command = write(&key(entry));
+                requests.push(tokio::spawn(async move { caller.propose(command).await }));
+                assert!(driver.recv_and_handle().await);
+            }
+            let error = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match driver.advance().await {
+                        Err(error) => break error,
+                        Ok(_) => tokio::task::yield_now().await,
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(error.to_string().contains("injected durable apply failure"));
+            assert_eq!(
+                node.applied_index(),
+                before + fault as u64,
+                "fault at {fault}"
+            );
+            for (entry, request) in requests.into_iter().enumerate() {
+                let answer = tokio::time::timeout(Duration::from_secs(5), request)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    answer.is_ok(),
+                    entry < fault,
+                    "entry {entry}, fault at {fault}"
+                );
+                let stored = node
+                    .with_state_machine(move |s| s.inner.get_metadata(&key(entry)).unwrap())
+                    .await;
+                assert_eq!(
+                    stored.is_some(),
+                    entry < fault,
+                    "entry {entry}, fault at {fault}"
+                );
+            }
+        }
+        let (node, mut driver) = open(directory.path(), false);
+        ready(&node, &mut driver).await;
+        for entry in 0..RUN {
+            let path = key(entry);
+            assert_eq!(
+                node.with_state_machine(move |s| s.inner.get_metadata(&key(entry)).unwrap())
+                    .await,
+                Some(path.into_bytes())
+            );
+        }
+        assert!(node.applied_index() >= before + RUN as u64);
+    }
+}
+
+#[tokio::test]
 async fn transport_loop_terminates_and_releases_requests_after_apply_failure() {
     let directory = tempfile::tempdir().unwrap();
     let (node, mut driver) = open(directory.path(), true);
@@ -218,10 +300,10 @@ fn both_membership_policies_refuse_malformed_normal_history_before_starting() {
             let directory = tempfile::tempdir().unwrap();
             let storage = RaftStorage::open(directory.path().join("raft")).unwrap();
             storage
-                .set_conf_state(&raft::eraftpb::ConfState {
+                .write(LogWrite::conf_state(&raft::eraftpb::ConfState {
                     voters: vec![1],
                     ..Default::default()
-                })
+                }))
                 .unwrap();
             let original = Entry {
                 index: 1,
@@ -229,7 +311,9 @@ fn both_membership_policies_refuse_malformed_normal_history_before_starting() {
                 data: bytes.into(),
                 ..Default::default()
             };
-            storage.append(std::slice::from_ref(&original)).unwrap();
+            storage
+                .write(LogWrite::entries(std::slice::from_ref(&original)))
+                .unwrap();
             let store = RedbStore::open(directory.path().join("state")).unwrap();
             let state = FullStateMachine::new(&store).unwrap();
             assert!(ZoneConsensus::new(

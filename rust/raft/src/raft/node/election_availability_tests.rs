@@ -3,7 +3,7 @@ use super::{
     Command, CommandResult, RaftConfig, RaftMsg, ZoneConsensus,
 };
 use crate::raft::state_machine::FullStateMachine;
-use crate::raft::storage::RaftStorage;
+use crate::raft::storage::{LogWrite, RaftStorage};
 use crate::storage::RedbStore;
 use raft::eraftpb::{ConfState, Message, MessageType};
 use raft::StateRole;
@@ -145,10 +145,10 @@ async fn a_member_late_for_its_round_counts_one_tick_after_what_it_was_sent() {
     let dir = tempfile::TempDir::new().unwrap();
     let storage = RaftStorage::open(dir.path()).unwrap();
     storage
-        .set_conf_state(&ConfState {
+        .write(LogWrite::conf_state(&ConfState {
             voters: vec![1, 2],
             ..Default::default()
-        })
+        }))
         .unwrap();
     let store = RedbStore::open(dir.path().join("sm")).unwrap();
     let config = RaftConfig {
