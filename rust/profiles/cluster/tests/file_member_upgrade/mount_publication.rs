@@ -159,11 +159,15 @@ fn exercise_publication(binary: &str, managed_target: bool) {
         let row = read_alias(&mut observer).await.unwrap();
         assert_eq!(row.entry_type, i32::from(kernel::meta_store::DT_MOUNT));
         assert_eq!(row.target_zone_id, ZONE);
-        let refused = operator
+        // The member that leads a mounted target decides its retirement, and
+        // either voter may lead after both restarted.
+        let (leader, ..) = elected(&[&founder, &peer], &config).await;
+        let refused = super::managed_mount_target::public_api(leader)
+            .await
             .zone_deprovision(ZONE, "protect-mounted-target", "")
             .await
             .unwrap_err();
-        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
         let released = operator.zone_unmount(PARENT, ALIAS, "release-first-generation", "").await.unwrap();
         assert_eq!(released.outcome, "UNMOUNTED");
         assert_eq!(released.mount.as_ref().unwrap().i_links_count, 0);
