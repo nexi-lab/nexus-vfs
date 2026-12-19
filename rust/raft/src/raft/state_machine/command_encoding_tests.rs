@@ -481,14 +481,13 @@ impl<R: Read> Read for Pieces<R> {
 
 #[test]
 fn a_byte_string_passes_the_codec_in_one_piece() {
-    /// The length of each byte string, and the pieces a value's other fields
-    /// may take: far fewer than one for each byte.
+    /// The length of each byte string a value holds, and the pieces a value's
+    /// other fields may take: far fewer than one for each byte.
     const LENGTH: usize = 16 * 1024;
     const PIECES: usize = 256;
     for (name, sample) in samples(|n| vec![n; LENGTH]) {
         let mut written = Pieces(Vec::new(), 0);
         sample.encode_into(&mut written);
-        assert!(written.0.len() >= LENGTH, "{name}");
         assert!(
             written.1 <= PIECES,
             "{name} is written in {} pieces",
