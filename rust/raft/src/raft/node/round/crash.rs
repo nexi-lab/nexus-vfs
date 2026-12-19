@@ -1,5 +1,5 @@
 //! What a power cut after each flush of a round leaves in the two stores, and
-//! what a flush that fails does to the round.
+//! what a flush that fails or an entry that does not decode does to the round.
 
 use super::super::committed::Committed;
 use super::super::test_cluster::{campaign, poll, write, Cost, Disk, Driver, Member, Zone};
@@ -380,6 +380,36 @@ async fn a_membership_entry_raft_rs_refuses_applies_as_an_empty_command() {
         }
     }
     assert_eq!(unapplied, [0, 3, 2, 0]);
+}
+
+#[tokio::test]
+async fn an_entry_that_does_not_decode_stops_the_round_after_the_run_before_it() {
+    let mut leader = Member::sole_leader().await;
+    let handle = leader.handle.clone();
+    let mut before = Box::pin(handle.propose(write("/before-the-unreadable-entry")));
+    assert!(poll(&mut before).is_pending());
+    leader.take_messages();
+    leader
+        .driver
+        .raw_node
+        .propose(vec![], Command::frame_log_data(0, &[0xff; 8]))
+        .unwrap();
+    let mut after = Box::pin(handle.propose(write("/after-the-unreadable-entry")));
+    assert!(poll(&mut after).is_pending());
+    leader.take_messages();
+    let applied = handle.applied_index();
+
+    assert!(leader.driver.advance().await.is_err());
+    assert!(
+        leader.driver.advance().await.is_err(),
+        "the driver is closed"
+    );
+    // The command before the entry is applied and answered. The one after
+    // it is neither.
+    assert!(matches!(poll(&mut before), Poll::Ready(Ok(_))));
+    assert!(!matches!(poll(&mut after), Poll::Ready(Ok(_))));
+    let state = leader.driver.state_machine.read().await;
+    assert_eq!(state.last_applied_index(), applied + 1);
 }
 
 /// The round of [`a_flush_that_fails_stops_the_round`]: a membership entry
