@@ -16,6 +16,17 @@ Rust VFS kernel workspace extracted from the [nexus](https://github.com/nexi-lab
 
 ## Build
 
+For a source build without historical build artifacts, start with a shallow clone.
+
+```bash
+git clone --depth=1 https://github.com/nexi-lab/nexus-vfs.git
+cd nexus-vfs
+```
+
+Use `git fetch --unshallow` later if you need the full history. Keep Cargo
+`target/` directories out of every commit. A later deletion still leaves the
+build output in Git history.
+
 The [cluster releases](https://github.com/nexi-lab/nexus-vfs/releases) include
 `nexusd-cluster`, `nexus-agent-enroll`, the [founder and joiner entrypoints](scripts/cluster/README.md)
 and the matching gRPC schemas under `proto/`. Extract the archive for the host
