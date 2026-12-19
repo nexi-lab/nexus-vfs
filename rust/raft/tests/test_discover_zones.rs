@@ -199,12 +199,6 @@ async fn discover_zones_returns_dt_mount_entries_from_root_state_machine() {
 
     // Bootstrap root as 1-voter SOLO.
     let root_handle = zm.create_zone("root").expect("create root");
-    for _ in 0..100 {
-        if root_handle.is_leader() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     assert!(root_handle.is_leader());
 
     let mut mounts = BTreeMap::new();
@@ -316,12 +310,6 @@ async fn discover_zones_picks_up_dt_mount_entries_added_at_runtime() {
     let (zm, bind) = make_node(id, dir.path()).await;
 
     let root_handle = zm.create_zone("root").expect("create root");
-    for _ in 0..100 {
-        if root_handle.is_leader() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     assert!(root_handle.is_leader());
 
     // Install a first federation zone + mount via bootstrap_static.
@@ -352,12 +340,7 @@ async fn discover_zones_picks_up_dt_mount_entries_added_at_runtime() {
     // mount it under root — the same code path `share_subtree_core`
     // triggers.
     let extra_handle = zm.create_zone("corp-eng").expect("create corp-eng");
-    for _ in 0..100 {
-        if extra_handle.is_leader() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert!(extra_handle.is_leader());
     zm.mount_async("root", "/corp/eng", "corp-eng", true)
         .await
         .expect("mount_async");

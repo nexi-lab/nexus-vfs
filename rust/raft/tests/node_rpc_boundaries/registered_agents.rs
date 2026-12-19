@@ -13,7 +13,6 @@ async fn registrations_require_a_current_control_zone_snapshot() {
             &tokio::runtime::Handle::current(),
         )
         .unwrap();
-    control.campaign().await.unwrap();
     let endpoint = server.endpoint.strip_prefix("http://").unwrap();
     let tls = node_tls(&ca, &key, 2);
     let mut client =

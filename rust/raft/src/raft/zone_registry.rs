@@ -799,11 +799,8 @@ impl ZoneRaftRegistry {
     /// from both `#[tokio::main]` async callers (e.g. `nexusd-cluster`)
     /// and bare-sync callers (e.g. cluster binary boot).
     ///
-    /// raft contract: leader election is owned by raft-rs's `tick()`
-    /// loop. For single-voter clusters, the election timer fires once
-    /// and the sole voter self-elects. For multi-voter, the standard
-    /// randomized timeout + MsgVote dance picks one. We do not call
-    /// `campaign()` externally; the loop converges on its own.
+    /// The zone's only voter is this node, which leads it from construction
+    /// ([`ZoneConsensus::new`]).
     ///
     /// # Arguments
     /// * `zone_id` — Unique zone identifier.
@@ -1449,17 +1446,10 @@ impl ZoneRaftRegistry {
             runtime_handle,
         );
 
-        // Leader election is owned by raft-rs's tick loop inside the
-        // spawned transport task. We do NOT call `campaign()` here —
-        // that was an optimisation to short-circuit the election timer
-        // for single-voter zones, but it forced setup_zone to be async
-        // (and via the `nexusd-cluster` `#[tokio::main]` async path
-        // that produced a nested-runtime `block_on` panic at startup).
-        // Letting raft-rs handle election keeps the protocol contract
-        // pure: single-voter self-elects on the first election timeout,
-        // multi-voter runs the standard randomized MsgVote dance.
-        // Callers that need leader-confirmed semantics should poll via
-        // `ZoneConsensus::is_leader` / `leader_id` after returning.
+        // A zone whose only voter is this node leads from its construction.
+        // The voters of any other zone elect through raft-rs's tick loop in
+        // the spawned transport task; a caller that needs their leader polls
+        // `ZoneConsensus::is_leader` / `leader_id` after this returns.
 
         tracing::info!(
             "Zone '{}' registered (local_node_id={}, peers={})",

@@ -62,15 +62,13 @@ async fn make_node(node_id: u64, dir: &std::path::Path) -> (std::sync::Arc<ZoneM
     (zm, bind_str)
 }
 
-async fn wait_leader(zm: &std::sync::Arc<ZoneManager>, zone_id: &str) {
-    let zone = zm.get_zone(zone_id).expect("zone loaded");
-    for _ in 0..100 {
-        if zone.is_leader() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("zone {zone_id} did not elect within timeout");
+/// Found `zone_id` on `zm`, its only voter, which leads it from its creation.
+fn found(zm: &std::sync::Arc<ZoneManager>, zone_id: &str) {
+    let zone = zm.create_zone(zone_id).expect("create zone");
+    assert!(
+        zone.is_leader(),
+        "a zone's only voter leads from its creation"
+    );
 }
 
 /// Is `id` a current member (voter or learner) of `zone_id`, per the raft
@@ -110,10 +108,7 @@ async fn remove_voter_prunes_learner_from_conf_state() {
     let (zm_owner, bind_owner) = make_node(id_owner, dir_owner.path()).await;
     let (zm_joiner, bind_joiner) = make_node(id_joiner, dir_joiner.path()).await;
 
-    zm_owner
-        .create_zone("sharedzone")
-        .expect("create sharedzone");
-    wait_leader(&zm_owner, "sharedzone").await;
+    found(&zm_owner, "sharedzone");
 
     let endpoint_owner = format!("http://{bind_owner}");
     let endpoint_joiner = format!("http://{bind_joiner}");
@@ -208,8 +203,7 @@ async fn remove_voter_is_idempotent_on_unknown_id() {
     let id_owner = mint_random_id();
     write_node_id(dir_owner.path(), id_owner);
     let (zm_owner, bind_owner) = make_node(id_owner, dir_owner.path()).await;
-    zm_owner.create_zone("sharedzone").expect("create");
-    wait_leader(&zm_owner, "sharedzone").await;
+    found(&zm_owner, "sharedzone");
 
     let endpoint = format!("http://{bind_owner}");
     let never_existed_id: u64 = 424242;
@@ -238,8 +232,7 @@ async fn remove_voter_on_follower_returns_leader_address() {
     let (zm_owner, bind_owner) = make_node(id_owner, dir_owner.path()).await;
     let (zm_joiner, bind_joiner) = make_node(id_joiner, dir_joiner.path()).await;
 
-    zm_owner.create_zone("sharedzone").expect("create");
-    wait_leader(&zm_owner, "sharedzone").await;
+    found(&zm_owner, "sharedzone");
 
     let endpoint_owner = format!("http://{bind_owner}");
     let endpoint_joiner = format!("http://{bind_joiner}");

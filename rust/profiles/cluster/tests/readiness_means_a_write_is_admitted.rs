@@ -19,7 +19,8 @@
 //! The gap needs convergence WITHOUT leadership, and the two are usually simultaneous.
 //! Declaring an absent peer is refused outright (`--cluster-init` and `--peers` are
 //! mutually exclusive — founding and joining are different jobs, and doing both is the
-//! split-brain). A solo node elects in milliseconds, so there is no window to observe.
+//! split-brain). A solo node leads its zones from their opening, so there is no window
+//! to observe; the second test here holds it to that.
 //!
 //! So: enroll a real joiner, which makes the zone two voters, then stop the founder and
 //! restart the joiner. Its topology is ALREADY applied from the first boot, so
@@ -144,4 +145,53 @@ async fn a_zone_that_cannot_elect_keeps_the_data_plane_shut() {
         waiting.contains("zone=") && waiting.contains("voters="),
         "the wait message must name the zone and how many voters it needs; got: {waiting}"
     );
+}
+
+/// A node that is the only voter of every zone it hosts leads each of them from its
+/// opening. Its restart reaches the leadership check with a leader in every zone and
+/// announces readiness without a wait for an election.
+#[tokio::test]
+async fn a_restarted_solo_node_is_ready_without_waiting_for_an_election() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data").to_string_lossy().into_owned();
+    let id = tmp.path().join("id").to_string_lossy().into_owned();
+    let addr = format!("127.0.0.1:{}", free_port());
+    let mounts = format!("{MOUNT}={ZONE}");
+    let env = [
+        ("NEXUS_DATA_DIR", data.as_str()),
+        ("NEXUS_IDENTITY_DIR", id.as_str()),
+        ("NEXUS_ADVERTISE_ADDR", addr.as_str()),
+        ("NEXUS_NO_TLS", "true"),
+        ("NEXUS_INSECURE_NO_AUTH", "true"),
+        ("NEXUS_CLUSTER_INIT", ZONE),
+        ("NEXUS_CLUSTER_INIT_MOUNTS", mounts.as_str()),
+        ("RUST_LOG", LOG_FILTER),
+    ];
+    let mut founder = Daemon::spawn(&["--bind-addr", &addr], &env);
+    founder
+        .wait_ready(BUDGET)
+        .await
+        .expect("a solo founder becomes ready");
+    founder.stop().await;
+
+    let mut restarted = Daemon::spawn(&["--bind-addr", &addr], &env);
+    restarted
+        .wait_ready(BUDGET)
+        .await
+        .expect("a restarted solo node becomes ready");
+    let log = restarted.drain();
+    assert!(
+        !log.contains("holding the data plane closed"),
+        "a node that is every zone's only voter waited for a leader:\n{log}"
+    );
+    assert!(
+        log.contains("raft leadership changed") && log.contains("role=Leader"),
+        "the restarted node reports the zones it leads:\n{log}"
+    );
+    for waiting in ["role=Follower", "role=PreCandidate", "role=Candidate"] {
+        assert!(
+            !log.contains(waiting),
+            "a zone's only voter was seen as {waiting}:\n{log}"
+        );
+    }
 }
