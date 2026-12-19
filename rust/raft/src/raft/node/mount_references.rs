@@ -70,9 +70,14 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         let result = match submission {
             Ok(applied) => applied,
             Err(error) => {
-                if matches!(error, RaftError::NotLeader { .. }) {
-                    // A fresh operation can immediately follow the leader hint. A local
-                    // hit only selects the readback path; ReadIndex decides its result.
+                if matches!(
+                    error,
+                    RaftError::NotLeader { .. } | RaftError::ProposalSuperseded { .. }
+                ) {
+                    // This submission was not applied. A fresh operation returns at
+                    // once: its caller follows the leader hint, or asks the zone's
+                    // next leader. A local hit is the receipt of an earlier attempt
+                    // and only selects the readback path; ReadIndex decides its result.
                     if let Ok(state) = self.state_machine.try_read() {
                         if matches!(state.mount_reference_receipt(operation), Ok(None)) {
                             return Err(error);
