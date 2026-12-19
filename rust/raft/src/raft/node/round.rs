@@ -31,6 +31,9 @@ pub struct Leadership {
 }
 
 #[cfg(test)]
+mod commits;
+
+#[cfg(test)]
 mod tests {
     use super::super::test_cluster::{node, poll};
     use super::*;

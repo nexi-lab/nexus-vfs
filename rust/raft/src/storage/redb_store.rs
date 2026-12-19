@@ -138,10 +138,12 @@ impl RedbStore {
         Self::open_with(path, |path, builder| builder.open(path))
     }
 
-    #[cfg(all(feature = "grpc", has_protos))]
+    /// Open or create the database held by `backend`, the storage of the
+    /// file at `path`.
+    #[cfg(any(test, all(feature = "grpc", has_protos)))]
     pub(crate) fn from_locked_backend(
         path: &Path,
-        backend: redb::backends::FileBackend,
+        backend: impl redb::StorageBackend,
     ) -> Result<Self> {
         Self::open_with(path, |_, builder| builder.create_with_backend(backend))
     }

@@ -3,11 +3,19 @@ use crate::raft::state_machine::FullStateMachine;
 use crate::raft::storage::{RaftStorage, StorageUpgrade};
 use crate::storage::RedbStore;
 use raft::eraftpb::{ConfState, Message};
+use redb::backends::FileBackend;
+use redb::StorageBackend;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tempfile::TempDir;
+
+/// File of the state-machine store inside a node's directory.
+const STATE_FILE: &str = "sm";
 
 pub(super) type Driver = ZoneConsensusDriver<FullStateMachine>;
 
@@ -39,6 +47,16 @@ pub(super) fn open_governed(
     upgrade: StorageUpgrade,
 ) -> (ZoneConsensus<FullStateMachine>, Driver) {
     let storage = RaftStorage::open(directory).unwrap().governed_by(upgrade);
+    let store = RedbStore::open(directory.join(STATE_FILE)).unwrap();
+    start(id, voters, storage, &store)
+}
+
+fn start(
+    id: u64,
+    voters: &[u64],
+    storage: RaftStorage,
+    store: &RedbStore,
+) -> (ZoneConsensus<FullStateMachine>, Driver) {
     if !voters.is_empty() {
         storage
             .set_conf_state(&ConfState {
@@ -47,8 +65,7 @@ pub(super) fn open_governed(
             })
             .unwrap();
     }
-    let store = RedbStore::open(directory.join("sm")).unwrap();
-    let state_machine = FullStateMachine::new(&store).unwrap();
+    let state_machine = FullStateMachine::new(store).unwrap();
     let config = RaftConfig {
         id,
         skip_bootstrap: !voters.is_empty(),
@@ -57,6 +74,174 @@ pub(super) fn open_governed(
         ..Default::default()
     };
     ZoneConsensus::new(config, storage, state_machine, None).unwrap()
+}
+
+/// A node as [`open_node`] opens it, over files that count their flushes.
+pub(super) fn counted_node(
+    id: u64,
+    voters: &[u64],
+    directory: &Path,
+) -> (ZoneConsensus<FullStateMachine>, Driver, Disk) {
+    let (disk, storage, store) = Disk::open(directory);
+    let (handle, driver) = start(id, voters, storage, &store);
+    (handle, driver, disk)
+}
+
+/// The two files of one node as redb reaches them: the flushes each
+/// completed, a flush made to fail, and an image of both files after every
+/// flush, which is what a power cut at that moment leaves.
+#[derive(Clone, Default)]
+pub(super) struct Disk(Arc<DiskState>);
+
+#[derive(Default)]
+struct DiskState {
+    files: Mutex<Vec<(PathBuf, Weak<FileBackend>)>>,
+    flushed: [AtomicUsize; 2],
+    asked: AtomicUsize,
+    failing: AtomicUsize,
+    images: Mutex<Option<(PathBuf, usize)>>,
+}
+
+impl Disk {
+    /// Open the log store and the state-machine store of `directory`.
+    pub(super) fn open(directory: &Path) -> (Self, RaftStorage, RedbStore) {
+        let disk = Self::default();
+        let paths = [
+            RaftStorage::database_path(directory),
+            directory.join(STATE_FILE),
+        ];
+        let [log, state] = [0, 1].map(|store| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&paths[store])
+                .unwrap();
+            let file = Arc::new(FileBackend::new(file).unwrap());
+            let name = PathBuf::from(paths[store].file_name().unwrap());
+            disk.0
+                .files
+                .lock()
+                .unwrap()
+                .push((name, Arc::downgrade(&file)));
+            let counted = Counted {
+                file,
+                store,
+                disk: disk.clone(),
+            };
+            RedbStore::from_locked_backend(&paths[store], counted).unwrap()
+        });
+        (disk, RaftStorage::new(log).unwrap(), state)
+    }
+
+    /// Flushes completed so far by the log store and by the state-machine
+    /// store.
+    pub(super) fn flushes(&self) -> (usize, usize) {
+        (
+            self.0.flushed[0].load(Ordering::SeqCst),
+            self.0.flushed[1].load(Ordering::SeqCst),
+        )
+    }
+
+    /// Fail the flush that is the `nth` from now, counted from one across
+    /// both stores.
+    pub(super) fn fail_flush(&self, nth: usize) {
+        let asked = self.0.asked.load(Ordering::SeqCst);
+        self.0.failing.store(asked + nth, Ordering::SeqCst);
+    }
+
+    /// From now on, copy both files into `directory/<n>` after the `n`th
+    /// completed flush, counted from one. Each copy opens as a node directory.
+    pub(super) fn record_images(&self, directory: &Path) {
+        *self.0.images.lock().unwrap() = Some((directory.to_owned(), 0));
+    }
+
+    /// Images recorded so far.
+    pub(super) fn images(&self) -> usize {
+        self.0
+            .images
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |(_, taken)| *taken)
+    }
+
+    fn image(&self) {
+        let mut images = self.0.images.lock().unwrap();
+        let Some((directory, taken)) = images.as_mut() else {
+            return;
+        };
+        // A store being closed flushes once more; a node has an image only
+        // while both of its files are open.
+        let files: Option<Vec<_>> = self
+            .0
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, file)| file.upgrade().map(|file| (name.clone(), file)))
+            .collect();
+        let Some(files) = files else {
+            return;
+        };
+        *taken += 1;
+        let target = directory.join(taken.to_string());
+        std::fs::create_dir_all(&target).unwrap();
+        for (name, file) in files {
+            let mut bytes = vec![0; usize::try_from(file.len().unwrap()).unwrap()];
+            file.read(0, &mut bytes).unwrap();
+            std::fs::write(target.join(name), bytes).unwrap();
+        }
+    }
+}
+
+struct Counted {
+    file: Arc<FileBackend>,
+    store: usize,
+    disk: Disk,
+}
+
+impl std::fmt::Debug for Counted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Counted")
+            .field("store", &self.store)
+            .finish()
+    }
+}
+
+impl StorageBackend for Counted {
+    fn len(&self) -> std::io::Result<u64> {
+        self.file.len()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        self.file.read(offset, out)
+    }
+
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        self.file.set_len(len)
+    }
+
+    fn sync_data(&self) -> std::io::Result<()> {
+        let state = &self.disk.0;
+        let asked = state.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        if state.failing.load(Ordering::SeqCst) == asked {
+            return Err(std::io::Error::other("injected flush failure"));
+        }
+        self.file.sync_data()?;
+        state.flushed[self.store].fetch_add(1, Ordering::SeqCst);
+        self.disk.image();
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.file.write(offset, data)
+    }
+
+    fn close(&self) -> std::io::Result<()> {
+        self.file.close()
+    }
 }
 
 pub(super) fn campaign(handle: &ZoneConsensus<FullStateMachine>, driver: &mut Driver) {
