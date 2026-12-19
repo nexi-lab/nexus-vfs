@@ -235,10 +235,6 @@ impl RaftStorage {
         self.update_log_boundary(None, reader as u16)
     }
 
-    pub(super) fn set_first_index(&self, index: u64) -> Result<()> {
-        self.update_log_boundary(Some(index), 0)
-    }
-
     pub(super) fn update_log_boundary(&self, index: Option<u64>, upgrade: u16) -> Result<()> {
         self.write_boundary(index, upgrade, false)
     }

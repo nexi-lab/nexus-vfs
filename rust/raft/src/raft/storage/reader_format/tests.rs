@@ -27,17 +27,19 @@ fn rows(tree: &RedbTree) -> Vec<(Vec<u8>, Vec<u8>)> {
 fn upgrade_and_reopen_preserve_log_membership_and_hard_state() {
     let directory = tempfile::tempdir().unwrap();
     let storage = RaftStorage::open(directory.path()).unwrap();
-    storage.append(&entries(1, 4)).unwrap();
+    storage.write(LogWrite::entries(&entries(1, 4))).unwrap();
     storage
-        .set_hard_state(&HardState {
+        .write(LogWrite::hard_state(&HardState {
             term: 2,
             vote: 1,
             commit: 2,
             ..Default::default()
-        })
+        }))
         .unwrap();
     storage
-        .set_conf_state(&snapshot(2).take_metadata().take_conf_state())
+        .write(LogWrite::conf_state(
+            &snapshot(2).take_metadata().take_conf_state(),
+        ))
         .unwrap();
     let original_state = storage.initial_state_impl().unwrap();
     let original_log = rows(&storage.entries);
@@ -72,19 +74,18 @@ fn replacement_compaction_and_snapshots_preserve_reader_requirement() {
     let directory = tempfile::tempdir().unwrap();
     let storage = RaftStorage::open(directory.path()).unwrap();
     storage.prepare_replica_control_reader().unwrap();
-    storage.append(&entries(1, 7)).unwrap();
+    storage.write(LogWrite::entries(&entries(1, 7))).unwrap();
     storage
-        .set_hard_state(&HardState {
+        .write(LogWrite::hard_state(&HardState {
             term: 2,
             vote: 1,
             commit: 3,
             ..Default::default()
-        })
+        }))
         .unwrap();
-    storage.append(&entries(4, 6)).unwrap();
+    storage.write(LogWrite::entries(&entries(4, 6))).unwrap();
     assert_eq!(storage.last_index_impl().unwrap(), 5);
-    storage.store_snapshot(&snapshot(3)).unwrap();
-    storage.compact(4).unwrap();
+    storage.compact(&snapshot(3), 4).unwrap();
     assert!(storage.replica_control_reader_required().unwrap());
     assert_eq!(storage.first_index_impl().unwrap(), 4);
     assert_eq!(
@@ -94,7 +95,7 @@ fn replacement_compaction_and_snapshots_preserve_reader_requirement() {
         entries(4, 6)
     );
     storage.apply_snapshot(&snapshot(8)).unwrap();
-    storage.append(&entries(9, 11)).unwrap();
+    storage.write(LogWrite::entries(&entries(9, 11))).unwrap();
     assert_eq!(storage.first_index_impl().unwrap(), 9);
     assert_eq!(storage.last_index_impl().unwrap(), 10);
     let expected_state = storage.initial_state_impl().unwrap();
@@ -115,9 +116,8 @@ fn replacement_compaction_and_snapshots_preserve_reader_requirement() {
 fn ordinary_snapshot_and_compaction_keep_the_original_index_encoding() {
     let directory = tempfile::tempdir().unwrap();
     let storage = RaftStorage::open(directory.path()).unwrap();
-    storage.append(&entries(1, 4)).unwrap();
-    storage.store_snapshot(&snapshot(2)).unwrap();
-    storage.compact(3).unwrap();
+    storage.write(LogWrite::entries(&entries(1, 4))).unwrap();
+    storage.compact(&snapshot(2), 3).unwrap();
     assert_eq!(
         storage.state.get(KEY_FIRST_INDEX).unwrap().unwrap(),
         3u64.to_be_bytes()
@@ -144,14 +144,14 @@ fn unknown_reader_format_cannot_be_reopened_or_replaced_by_snapshot() {
     ] {
         let directory = tempfile::tempdir().unwrap();
         let storage = RaftStorage::open(directory.path()).unwrap();
-        storage.append(&entries(1, 4)).unwrap();
+        storage.write(LogWrite::entries(&entries(1, 4))).unwrap();
         storage.state.set(KEY_FIRST_INDEX, &unknown).unwrap();
         let before = (rows(&storage.state), rows(&storage.entries));
         for result in [
             storage.prepare_replica_control_reader(),
             storage.prepare_file_reader(),
             storage.apply_snapshot(&snapshot(8)),
-            storage.compact(3),
+            storage.compact(&snapshot(2), 3),
         ] {
             assert!(result
                 .unwrap_err()
@@ -183,7 +183,7 @@ fn file_floor_is_independent_and_survives_compaction_snapshot_and_reopen() {
     for control_first in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let storage = RaftStorage::open(directory.path()).unwrap();
-        storage.append(&entries(1, 7)).unwrap();
+        storage.write(LogWrite::entries(&entries(1, 7))).unwrap();
         if control_first {
             storage.prepare_replica_control_reader().unwrap();
         }
@@ -205,7 +205,7 @@ fn file_floor_is_independent_and_survives_compaction_snapshot_and_reopen() {
         }
         storage.prepare_file_reader().unwrap();
         assert_floor(&storage, BOTH);
-        storage.compact(3).unwrap();
+        storage.compact(&snapshot(2), 3).unwrap();
         assert_floor(&storage, BOTH);
         storage.apply_snapshot(&snapshot(8)).unwrap();
         assert_floor(&storage, BOTH);
@@ -221,7 +221,7 @@ fn mount_reader_floor_survives_compaction_snapshot_and_reopen_in_every_combinati
         for mount_first in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let storage = RaftStorage::open(directory.path()).unwrap();
-            storage.append(&entries(1, 5)).unwrap();
+            storage.write(LogWrite::entries(&entries(1, 5))).unwrap();
             if mount_first {
                 storage
                     .prepare_member_reader(MemberReader::MountReferences)
@@ -236,8 +236,7 @@ fn mount_reader_floor_survives_compaction_snapshot_and_reopen_in_every_combinati
             storage
                 .prepare_member_reader(MemberReader::MountReferences)
                 .unwrap();
-            storage.store_snapshot(&snapshot(3)).unwrap();
-            storage.compact(4).unwrap();
+            storage.compact(&snapshot(3), 4).unwrap();
             storage.apply_snapshot(&snapshot(8)).unwrap();
             drop(storage);
             let reopened = RaftStorage::open(directory.path()).unwrap();
@@ -298,9 +297,8 @@ fn local_reader_preparation_preserves_prior_membership_floors_through_compaction
     storage
         .prepare_local_reader(MemberReader::MountReferences)
         .unwrap();
-    storage.append(&entries(1, 5)).unwrap();
-    storage.store_snapshot(&snapshot(2)).unwrap();
-    storage.compact(3).unwrap();
+    storage.write(LogWrite::entries(&entries(1, 5))).unwrap();
+    storage.compact(&snapshot(2), 3).unwrap();
     assert_eq!(storage.first_index_impl().unwrap(), 3);
     storage.apply_snapshot(&snapshot(4)).unwrap();
     drop(storage);
@@ -363,7 +361,7 @@ fn a_governed_store_keeps_the_released_format_until_its_node_allows_the_upgrade(
     let storage = RaftStorage::open(directory.path())
         .unwrap()
         .governed_by(upgrade.clone());
-    storage.append(&entries(1, 4)).unwrap();
+    storage.write(LogWrite::entries(&entries(1, 4))).unwrap();
 
     // The released reader knows replica control, so that is no upgrade.
     storage.prepare_replica_control_reader().unwrap();
@@ -383,7 +381,7 @@ fn a_governed_store_keeps_the_released_format_until_its_node_allows_the_upgrade(
     assert_eq!(storage.member_reader_mask().unwrap(), 0);
     assert!(released_reader_accepts(&storage));
     // Compaction rewrites the record and keeps it readable.
-    storage.compact(3).unwrap();
+    storage.compact(&snapshot(2), 3).unwrap();
     assert!(released_reader_accepts(&storage));
 
     upgrade.allow();

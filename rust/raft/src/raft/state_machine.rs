@@ -671,19 +671,33 @@ pub trait StateMachine: Send + Sync {
             || super::member_address::is_record_command(command))
     }
 
-    /// Apply a committed command to the state machine.
+    /// Apply a run of committed commands, in log order, as one durable step.
     ///
-    /// This is called when a log entry is committed (replicated to a quorum).
-    /// The implementation must be deterministic - given the same sequence of
-    /// commands, all nodes must reach the same state.
+    /// `run` holds `(log index, command)` pairs with rising indices, each
+    /// committed (replicated to a quorum). The implementation must be
+    /// deterministic: given the same sequence of commands, all nodes reach
+    /// the same state.
     ///
-    /// # Arguments
-    /// * `index` - Log index of the entry being applied
-    /// * `command` - The command to apply
-    ///
-    /// # Returns
-    /// Result of applying the command
-    fn apply(&mut self, index: u64, command: &Command) -> Result<CommandResult>;
+    /// Returns one result for each entry of the prefix that is applied when
+    /// the call returns, and the error that kept the rest of the run from
+    /// applying. The prefix is durable together with its applied index; the
+    /// entries after it are untouched.
+    fn apply_run(&mut self, run: &[(u64, &Command)]) -> (Vec<CommandResult>, Result<()>);
+
+    /// Apply one committed command: a run of one.
+    fn apply(&mut self, index: u64, command: &Command) -> Result<CommandResult> {
+        let (mut results, outcome) = self.apply_run(&[(index, command)]);
+        outcome?;
+        results
+            .pop()
+            .ok_or_else(|| super::RaftError::InvalidState("an applied entry has no result".into()))
+    }
+
+    /// Transactions this state machine has committed to its store since it
+    /// was opened. A state machine that applies without a store reports none.
+    fn store_commits(&self) -> u64 {
+        0
+    }
 
     /// Create a snapshot of the current state.
     ///
@@ -954,9 +968,11 @@ impl StateMachine for WitnessStateMachineInMemory {
         )
     }
 
-    fn apply(&mut self, index: u64, _command: &Command) -> Result<CommandResult> {
-        self.last_applied = index;
-        Ok(CommandResult::Success)
+    fn apply_run(&mut self, run: &[(u64, &Command)]) -> (Vec<CommandResult>, Result<()>) {
+        if let Some((index, _)) = run.last() {
+            self.last_applied = *index;
+        }
+        (vec![CommandResult::Success; run.len()], Ok(()))
     }
 
     fn snapshot(&self) -> Result<Vec<u8>> {
@@ -1075,10 +1091,12 @@ impl StateMachine for WitnessStateMachine {
         )
     }
 
-    fn apply(&mut self, index: u64, _command: &Command) -> Result<CommandResult> {
+    fn apply_run(&mut self, run: &[(u64, &Command)]) -> (Vec<CommandResult>, Result<()>) {
         // Witness nodes don't apply commands - they just track the index
-        self.last_applied = index;
-        Ok(CommandResult::Success)
+        if let Some((index, _)) = run.last() {
+            self.last_applied = *index;
+        }
+        (vec![CommandResult::Success; run.len()], Ok(()))
     }
 
     fn snapshot(&self) -> Result<Vec<u8>> {
@@ -1391,6 +1409,8 @@ pub struct FullStateMachine {
     /// on re-install. Runtime subscriptions remove their anonymous entry
     /// when the owning mount is dropped.
     apply_observers: Arc<parking_lot::RwLock<Vec<ApplyObserver>>>,
+    /// Apply transactions committed since this state machine was opened.
+    store_commits: AtomicU64,
 }
 
 /// What a mount POINTS AT: a zone, and which subtree of it to expose.
@@ -1477,6 +1497,7 @@ impl FullStateMachine {
             #[cfg(feature = "grpc")]
             mount_sink: Default::default(),
             apply_observers: Arc::new(parking_lot::RwLock::new(Vec::new())),
+            store_commits: AtomicU64::new(0),
         })
     }
 
@@ -1510,32 +1531,29 @@ impl FullStateMachine {
         Ok(CommandResult::Success)
     }
 
-    /// Peek at a key's current committed value and decide whether it's
-    /// a DT_MOUNT entry. Used by ``apply`` as a pre-read before the
-    /// write txn to capture the pre-delete payload-classification for
-    /// ``DeleteMetadata`` commands.
-    ///
-    /// Apply is serial, so no concurrent writer can mutate ``key``
-    /// between this pre-read and the write txn that performs the
-    /// delete. The read happens in its own short read txn.
-    ///
-    /// Returns ``true`` iff the current value decodes as a
-    /// ``FileMetadata`` with ``entry_type == DT_MOUNT``. Decode failure
-    /// or missing key both return ``false`` — those cases aren't
-    /// DT_MOUNT and don't need a Delete event.
+    /// The key whose mount row `command` deletes or replaces with a row of
+    /// another type, read through `txn` before the command executes. A
+    /// missing or undecodable row is no mount.
     #[cfg(feature = "grpc")]
-    fn peek_is_dt_mount(&self, key: &str) -> bool {
+    fn removed_mount_key(&self, txn: &redb::WriteTransaction, command: &Command) -> Option<String> {
         use crate::transport::proto::nexus::core::FileMetadata as ProtoFileMetadata;
         use prost::Message as ProstMessage;
 
         const DT_MOUNT: i32 = 2;
-        let Ok(Some(bytes)) = self.metadata.get(key.as_bytes()) else {
-            return false;
+        let is_mount =
+            |row: &[u8]| ProtoFileMetadata::decode(row).is_ok_and(|row| row.entry_type == DT_MOUNT);
+        let (key, replacement) = match command {
+            Command::DeleteMetadata { key } => (key, None),
+            Command::SetMetadata { key, value } => (key, Some(value.as_slice())),
+            _ => return None,
         };
-        match ProtoFileMetadata::decode(bytes.as_slice()) {
-            Ok(p) => p.entry_type == DT_MOUNT,
-            Err(_) => false,
-        }
+        let table = txn
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                self.metadata.name(),
+            ))
+            .ok()?;
+        let held = table.get(key.as_bytes()).ok()??;
+        (is_mount(held.value()) && !replacement.is_some_and(is_mount)).then(|| key.clone())
     }
 
     /// Fire the unified apply-side observers for a committed command.
@@ -2790,26 +2808,14 @@ impl FullStateMachine {
         }
     }
 
-    /// Run `execute` and persist `index` as applied in ONE redb write
-    /// transaction, then publish the new applied index. This matches etcd
-    /// (boltdb txn), CockroachDB (Pebble WriteBatch) and TiKV (RocksDB
-    /// WriteBatch): without atomicity, a crash between the mutation and the
-    /// marker would replay non-idempotent commands on restart and silently
-    /// diverge from other replicas.
+    /// Open the transaction of an apply step.
     ///
     /// Storage errors while applying a committed entry are non-deterministic
     /// and unrecoverable — if this replica fails but others succeed, state has
     /// diverged. Following etcd/CockroachDB, they panic (the node must be
     /// restored from a snapshot).
-    fn commit_applied<R>(
-        &self,
-        index: u64,
-        execute: impl FnOnce(&redb::WriteTransaction) -> R,
-    ) -> R {
-        let db = self.metadata.raw_db();
-        let meta_def = redb::TableDefinition::<&[u8], &[u8]>::new(self.metadata.name());
-
-        let write_txn = match db.begin_write() {
+    fn begin_apply(&self, index: u64) -> redb::WriteTransaction {
+        match self.metadata.raw_db().begin_write() {
             Ok(txn) => txn,
             Err(e) => {
                 panic!(
@@ -2818,19 +2824,23 @@ impl FullStateMachine {
                     index, e
                 );
             }
-        };
+        }
+    }
 
-        let outcome = execute(&write_txn);
-
-        // Persist last_applied in the SAME transaction — atomic with the
-        // command mutations. On crash, either both are persisted or neither.
-        match write_txn.open_table(meta_def) {
+    /// Persist `applied` as the applied index in `txn`, commit, and publish
+    /// it. The commands executed in `txn` and the index become durable
+    /// together, as in etcd (boltdb txn), CockroachDB (Pebble WriteBatch) and
+    /// TiKV (RocksDB WriteBatch): a crash on either side of the commit leaves
+    /// nothing for a restart to apply twice or to skip.
+    fn finish_apply(&self, txn: redb::WriteTransaction, applied: u64) {
+        let meta_def = redb::TableDefinition::<&[u8], &[u8]>::new(self.metadata.name());
+        match txn.open_table(meta_def) {
             Ok(mut table) => {
-                if let Err(e) = table.insert(KEY_LAST_APPLIED, index.to_be_bytes().as_slice()) {
+                if let Err(e) = table.insert(KEY_LAST_APPLIED, applied.to_be_bytes().as_slice()) {
                     panic!(
                         "Fatal: failed to write last_applied in apply txn at index {}: {}. \
                          Node must be restored from snapshot to recover.",
-                        index, e
+                        applied, e
                     );
                 }
             }
@@ -2838,29 +2848,61 @@ impl FullStateMachine {
                 panic!(
                     "Fatal: failed to open metadata table for last_applied at index {}: {}. \
                      Node must be restored from snapshot to recover.",
-                    index, e
+                    applied, e
                 );
             }
         }
 
-        if let Err(e) = write_txn.commit() {
+        if let Err(e) = txn.commit() {
             panic!(
                 "Fatal: failed to commit apply transaction at index {}: {}. \
                  Node must be restored from snapshot to recover.",
-                index, e
+                applied, e
             );
         }
+        self.store_commits.fetch_add(1, Ordering::Relaxed);
 
         // Update in-memory state only after successful commit. Release
         // ordering pairs with Acquire loads in sync readers (e.g. the
         // gRPC gate helper) so a reader observing a new last_applied
         // value also sees the metadata write that preceded it.
-        self.last_applied.store(index, Ordering::Release);
-        outcome
+        self.last_applied.store(applied, Ordering::Release);
+    }
+
+    /// Apply a lock command to the advisory map under its own mutex.
+    fn apply_lock(&self, command: &Command) -> Result<CommandResult> {
+        match command {
+            Command::AcquireLock {
+                path,
+                lock_id,
+                max_holders,
+                ttl_secs,
+                holder_info,
+                now_secs,
+            } => self.apply_acquire_lock(
+                path,
+                lock_id,
+                *max_holders,
+                *ttl_secs,
+                holder_info,
+                *now_secs,
+            ),
+            Command::ReleaseLock { path, lock_id } => self.apply_release_lock(path, lock_id),
+            Command::ForceReleaseLock { path } => self.apply_force_release_lock(path),
+            Command::ExtendLock {
+                path,
+                lock_id,
+                new_ttl_secs,
+                now_secs,
+            } => self.apply_extend_lock(path, lock_id, *new_ttl_secs, *now_secs),
+            _ => Err(super::RaftError::InvalidState(
+                "apply_lock called with a metadata command".into(),
+            )),
+        }
     }
 
     /// Execute one committed command inside the apply transaction; a storage
-    /// error is fatal (see [`Self::commit_applied`]).
+    /// error is fatal (see [`Self::begin_apply`]).
     fn execute_committed(
         &self,
         txn: &redb::WriteTransaction,
@@ -3207,104 +3249,77 @@ impl StateMachine for FullStateMachine {
             .collect())
     }
 
-    fn apply(&mut self, index: u64, command: &Command) -> Result<CommandResult> {
-        #[cfg(not(all(feature = "grpc", has_protos)))]
-        if command.storage_protocol() == Some(super::storage_protocol::StorageProtocol::Files) {
-            return Err(file_format::unsupported_file_codec());
-        }
-        // Lock commands: mutate the in-memory advisory map under its
-        // own mutex. They are idempotent under full log replay
-        // (acquire/release cycles cancel out, TTL expiry is
-        // deterministic from now_secs in the command), so they skip
-        // the `last_applied` idempotency guard. This is what lets a
-        // follower rebuild its BTreeMap from the log on restart even
-        // when `last_applied` has been persisted — the metadata side
-        // still uses the guard, but the advisory side needs every
-        // committed entry replayed.
-        if command.is_lock_command() {
-            let result = match command {
-                Command::AcquireLock {
-                    path,
-                    lock_id,
-                    max_holders,
-                    ttl_secs,
-                    holder_info,
-                    now_secs,
-                } => self.apply_acquire_lock(
-                    path,
-                    lock_id,
-                    *max_holders,
-                    *ttl_secs,
-                    holder_info,
-                    *now_secs,
-                )?,
-                Command::ReleaseLock { path, lock_id } => self.apply_release_lock(path, lock_id)?,
-                Command::ForceReleaseLock { path } => self.apply_force_release_lock(path)?,
-                Command::ExtendLock {
-                    path,
-                    lock_id,
-                    new_ttl_secs,
-                    now_secs,
-                } => self.apply_extend_lock(path, lock_id, *new_ttl_secs, *now_secs)?,
-                _ => unreachable!("is_lock_command filtered non-lock variants"),
-            };
-            // Track high-water mark in memory for monitoring; we don't
-            // persist it for lock-only entries because the idempotency
-            // check doesn't apply to them and because their persistent
-            // record lives in the raft log + snapshot, not redb.
-            let cur = self.last_applied.load(Ordering::Relaxed);
-            if index > cur {
-                self.last_applied.store(index, Ordering::Release);
+    fn apply_run(&mut self, run: &[(u64, &Command)]) -> (Vec<CommandResult>, Result<()>) {
+        // Metadata entries at or below the durable applied index are in the
+        // store already. Skipping them protects `AdjustCounter` and similar
+        // non-idempotent commands from a second application on restart.
+        let durable = self.last_applied.load(Ordering::Relaxed);
+        let mut results = Vec::with_capacity(run.len());
+        // Position and mount pre-image of every command that executed in the
+        // transaction, for its observers.
+        let mut executed = Vec::new();
+        let mut txn = None;
+        let mut applied = durable;
+        let mut locked = durable;
+        let mut outcome = Ok(());
+        for &(index, command) in run {
+            #[cfg(not(all(feature = "grpc", has_protos)))]
+            if command.storage_protocol() == Some(super::storage_protocol::StorageProtocol::Files) {
+                outcome = Err(file_format::unsupported_file_codec());
+                break;
             }
-            return Ok(result);
-        }
-
-        // Metadata path: skip if we've already applied this index.
-        // Protects `AdjustCounter` and similar non-idempotent
-        // commands from double-replay on restart.
-        if index <= self.last_applied.load(Ordering::Relaxed) {
-            return Ok(CommandResult::Success);
-        }
-
-        // Retain the previous mount key in the public applied-entry notification
-        // when ordinary replacement or deletion removes an existing mount.
-        #[cfg(feature = "grpc")]
-        let delete_mount_key: Option<String> = match command {
-            Command::DeleteMetadata { key } if self.peek_is_dt_mount(key) => Some(key.clone()),
-            Command::SetMetadata { key, value } if self.peek_is_dt_mount(key) => {
-                use crate::transport::proto::nexus::core::FileMetadata as ProtoFileMetadata;
-                use prost::Message as ProstMessage;
-                const DT_MOUNT: i32 = 2;
-                let overwrite_is_mount = match ProtoFileMetadata::decode(value.as_slice()) {
-                    Ok(p) => p.entry_type == DT_MOUNT,
-                    Err(_) => false,
-                };
-                if overwrite_is_mount {
-                    None
-                } else {
-                    Some(key.clone())
+            // Lock commands change the in-memory advisory map and write
+            // nothing to the store: their durable record is the raft log and
+            // the snapshot. They are idempotent under full log replay
+            // (acquire/release cycles cancel out, TTL expiry is deterministic
+            // from now_secs in the command), so they skip the replay guard,
+            // which lets a restart rebuild the map from the log.
+            if command.is_lock_command() {
+                match self.apply_lock(command) {
+                    Ok(result) => results.push(result),
+                    Err(error) => {
+                        outcome = Err(error);
+                        break;
+                    }
                 }
+                locked = locked.max(index);
+                continue;
             }
-            _ => None,
-        };
+            if index <= durable {
+                results.push(CommandResult::Success);
+                continue;
+            }
+            let txn = txn.get_or_insert_with(|| self.begin_apply(index));
+            #[cfg(feature = "grpc")]
+            let removed_mount = self.removed_mount_key(txn, command);
+            #[cfg(not(feature = "grpc"))]
+            let removed_mount: Option<String> = None;
+            executed.push((results.len(), removed_mount));
+            results.push(self.execute_committed(txn, index, command));
+            applied = index;
+        }
+        if let Some(txn) = txn {
+            self.finish_apply(txn, applied);
+        }
+        // A lock command past the last stored entry moves the published
+        // index only: the store keeps the index of the last entry it holds.
+        if locked > self.last_applied.load(Ordering::Relaxed) {
+            self.last_applied.store(locked, Ordering::Release);
+        }
 
-        let result = self.commit_applied(index, |txn| self.execute_committed(txn, index, command));
+        // Observers hear of each command after the commit that made it
+        // durable — one spine for federation-mount wiring and cache
+        // invalidation. They are side effects only and run under
+        // catch_unwind, so none of them can fail the apply.
+        for (position, removed_mount) in executed {
+            let (index, command) = run[position];
+            self.emit_apply_observers(index, command, &results[position], removed_mount.as_deref());
+        }
+        (results, outcome)
+    }
 
-        // Fire the unified apply-side observers *after* commit — one
-        // spine for federation-mount wiring, DCache invalidation, and
-        // (future) A2A / auth-cache eviction. Every observer runs under
-        // catch_unwind; returning Err from apply would poison the state
-        // machine per raft's "apply must not fail" invariant, and the
-        // observers are strictly side-effects. ``removed_mount_key`` is
-        // the DT_MOUNT pre-image captured before the write txn (grpc
-        // only — the pre-read is behind the same cfg).
-        #[cfg(feature = "grpc")]
-        let removed_mount_key = delete_mount_key.as_deref();
-        #[cfg(not(feature = "grpc"))]
-        let removed_mount_key: Option<&str> = None;
-        self.emit_apply_observers(index, command, &result, removed_mount_key);
-
-        Ok(result)
+    fn store_commits(&self) -> u64 {
+        self.store_commits.load(Ordering::Relaxed)
     }
 
     fn apply_membership(&mut self, index: u64, commands: &[Command]) -> Result<()> {
@@ -3324,12 +3339,12 @@ impl StateMachine for FullStateMachine {
         } else {
             commands
         };
-        let results: Vec<CommandResult> = self.commit_applied(index, |txn| {
-            commands
-                .iter()
-                .map(|command| self.execute_committed(txn, index, command))
-                .collect()
-        });
+        let txn = self.begin_apply(index);
+        let results: Vec<CommandResult> = commands
+            .iter()
+            .map(|command| self.execute_committed(&txn, index, command))
+            .collect();
+        self.finish_apply(txn, index);
         for (command, result) in commands.iter().zip(&results) {
             self.emit_apply_observers(index, command, result, None);
         }

@@ -21,7 +21,7 @@
 
 #[cfg(all(feature = "grpc", has_protos))]
 mod grpc_cluster {
-    use nexus_raft::raft::{RaftStorage, ZoneRaftRegistry};
+    use nexus_raft::raft::{LogWrite, RaftStorage, ZoneRaftRegistry};
     use nexus_raft::transport::{
         ClientConfig, NodeAddress, RaftApiClient, RaftGrpcServer, ServerConfig,
     };
@@ -45,7 +45,9 @@ mod grpc_cluster {
             voters: voters.to_vec(),
             ..Default::default()
         };
-        storage.set_conf_state(&cs).expect("set conf state");
+        storage
+            .write(LogWrite::conf_state(&cs))
+            .expect("set conf state");
     }
 
     /// Connect a RaftApiClient with zone_id = "default".
