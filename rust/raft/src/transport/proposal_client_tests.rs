@@ -36,7 +36,7 @@ impl Peer {
         registry: Arc<ZoneRaftRegistry>,
         tls: TlsConfig,
     ) -> Self {
-        lead(&registry.get_node("root").unwrap()).await;
+        leads(&registry.get_node("root").unwrap());
         let address = common::node_bind_socket_addr();
         let server = RaftGrpcServer::new(
             registry.clone(),
@@ -93,15 +93,11 @@ impl Peer {
     }
 }
 
-async fn lead(zone: &crate::raft::ZoneConsensus<crate::raft::FullStateMachine>) {
-    zone.campaign().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !zone.is_leader() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("a sole voter must elect itself");
+fn leads(zone: &crate::raft::ZoneConsensus<crate::raft::FullStateMachine>) {
+    assert!(
+        zone.is_leader(),
+        "a zone's only voter leads from construction"
+    );
 }
 
 fn node_tls(id: u64, ca: &[u8], key: &[u8]) -> TlsConfig {
@@ -569,7 +565,7 @@ async fn a_member_reports_the_mount_reader_of_its_own_replica() {
         .unwrap();
     registry.allow_storage_upgrade();
     let shelf = registry.create_zone("shelf", &handle).unwrap();
-    lead(&shelf).await;
+    leads(&shelf);
     shelf
         .prepare_reader_store(MemberReader::MountReferences, true)
         .await

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nexus_raft::prelude::Command;
-use nexus_raft::raft::{RaftStorage, StateMachine, WitnessStateMachine, ZoneConsensus};
+use nexus_raft::raft::{RaftConfig, RaftStorage, StateMachine, WitnessStateMachine, ZoneConsensus};
 use nexus_raft::transport::{
     call_join_zone_rpc, ClientConfig, NodeAddress, RaftApiClient, RaftWitnessServer, ServerConfig,
     WitnessZoneRegistry,
@@ -24,6 +24,12 @@ use tempfile::TempDir;
 
 pub const ZONE: &str = "sharedzone";
 pub const BUDGET: Duration = Duration::from_secs(30);
+
+/// Twice the longest election timeout: a member that hears no leader has
+/// campaigned by then, and a quorum it can reach has answered.
+pub fn election_window() -> Duration {
+    4 * RaftConfig::default().shortest_election_timeout()
+}
 
 /// Print what the members log. The test harness shows it for a failing test.
 fn show_member_logs() {
@@ -294,8 +300,12 @@ pub async fn write(manager: &ZoneManager, key: &str) {
 
 pub async fn found(node: &Node, seeds: Vec<String>) -> Arc<ZoneManager> {
     let manager = node.start(seeds).await;
-    manager.create_zone(ZONE).expect("create zone");
-    await_leader(&manager, node.id).await;
+    let zone = manager.create_zone(ZONE).expect("create zone");
+    assert_eq!(
+        zone.leader_id(),
+        Some(node.id),
+        "a zone's only voter leads from its creation"
+    );
     manager
 }
 

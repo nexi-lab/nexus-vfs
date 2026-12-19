@@ -162,10 +162,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let manager = crate::ZoneManager::isolated(directory.path().to_str().unwrap()).unwrap();
         let zone = manager.create_zone("root").unwrap();
-        manager
-            .runtime_handle()
-            .block_on(zone.consensus_node().campaign())
-            .unwrap();
         let reader = ZoneMetaStore::new_with_subtree(
             zone.consensus_node().clone(),
             manager.runtime_handle(),
