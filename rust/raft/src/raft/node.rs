@@ -141,8 +141,20 @@ const DEFAULT_SC_SNAPSHOT_THRESHOLD: u64 = 8192;
 /// backlog while the zone commits 18 entries a second.
 pub const RETAINED_LOG_THRESHOLDS: u64 = 8;
 
-/// Budget for a replica to establish the observation required by a metadata read.
-pub(crate) const REPLICA_READ_BUDGET: Duration = Duration::from_secs(2);
+/// The default pace of a zone's Raft clock: the least time between two ticks,
+/// and the ticks a member waits for a leader before it starts an election.
+/// raft-rs draws each member's wait from `ELECTION_TICK..2 * ELECTION_TICK`.
+const TICK_INTERVAL: Duration = Duration::from_millis(10);
+const ELECTION_TICK: usize = 100;
+
+/// The longest a voter waits for a leader before it campaigns, at the least
+/// tick interval.
+pub(crate) const LONGEST_ELECTION_WAIT: Duration =
+    TICK_INTERVAL.saturating_mul(2 * ELECTION_TICK as u32);
+
+/// Budget for a replica to establish the observation required by a metadata
+/// read: the election of a leader to ask, and the read's own rounds.
+pub(crate) const REPLICA_READ_BUDGET: Duration = LONGEST_ELECTION_WAIT.saturating_mul(2);
 
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) async fn bounded_replica_read<T>(
@@ -217,12 +229,12 @@ impl Default for RaftConfig {
             // At the 10 ms tick a member hears from its leader every 30 ms
             // and waits 1 to 2 s for it, so a round that a slow disk stretches
             // to hundreds of milliseconds costs the zone no election.
-            election_tick: 100,
+            election_tick: ELECTION_TICK,
             heartbeat_tick: 3,
             max_size_per_msg: super::message_bound::CALL_PAYLOAD_BYTES as u64,
             max_inflight_msgs: 256,
             is_witness: false,
-            tick_interval: Duration::from_millis(10),
+            tick_interval: TICK_INTERVAL,
             skip_bootstrap: false,
             membership_policy: super::MembershipPolicy::Managed,
         }
