@@ -78,7 +78,7 @@ async fn witness_and_learner_prepare_the_original_store_without_leadership() {
                 ..Default::default()
             }
         };
-        storage.set_conf_state(&membership).unwrap();
+        storage.write(LogWrite::conf_state(&membership)).unwrap();
         let store = RedbStore::open(directory.path().join("state")).unwrap();
         let state = WitnessStateMachine::new(&store).unwrap();
         let config = RaftConfig {

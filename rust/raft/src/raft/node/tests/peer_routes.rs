@@ -85,7 +85,7 @@ fn witness_with_membership(
     let directory = TempDir::new().unwrap();
     {
         let storage = RaftStorage::open(directory.path()).unwrap();
-        storage.set_conf_state(&membership).unwrap();
+        storage.write(LogWrite::conf_state(&membership)).unwrap();
     }
     let storage = RaftStorage::open(directory.path()).unwrap();
     let store = RedbStore::open(directory.path().join("witness")).unwrap();
