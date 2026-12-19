@@ -271,3 +271,36 @@ async fn managed_membership_does_not_implicitly_enable_any_storage_protocol() {
         CommandResult::Success
     ));
 }
+
+/// The storage completion reports a replacement committed at its entry's
+/// index as what it is: the entry was not applied, and the zone changed its
+/// leader.
+#[tokio::test]
+async fn a_superseded_storage_proposal_is_reported_as_not_applied() {
+    let put = |path: &str| Command::SetMetadata {
+        key: path.into(),
+        value: path.as_bytes().to_vec(),
+    };
+    let mut cluster = super::test_cluster::Cluster::new();
+    cluster.elect(0).await;
+    let first = cluster.handles[0]
+        .submit_to_channel(&put("/first"))
+        .unwrap();
+    cluster.round(|m| m.from != 1 && m.to != 1).await;
+    cluster.elect(1).await;
+    let second = cluster.handles[1]
+        .submit_to_channel(&put("/second"))
+        .unwrap();
+    for _ in 0..12 {
+        cluster.round(|_| true).await;
+    }
+    assert!(matches!(second.await, Ok(Ok(CommandResult::Success))));
+    let error = super::storage_activation::await_storage_commit(first)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, RaftError::ProposalSuperseded { .. }),
+        "{error}"
+    );
+    assert!(error.met_no_leader() && !error.proposal_outcome_unknown());
+}
