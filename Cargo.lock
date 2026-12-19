@@ -2300,7 +2300,6 @@ dependencies = [
  "blake3",
  "contracts",
  "crc32fast",
- "dashmap",
  "getrandom 0.4.2",
  "globset",
  "http-body",
