@@ -1,128 +1,13 @@
 //! Flushes one round asks of each store, counted where redb reaches the file.
 
-use super::super::test_cluster::{campaign, counted_node, poll, Disk, Driver};
-use super::super::{RaftMsg, ZoneConsensus};
+use super::super::committed::RUN_BYTES;
+use super::super::test_cluster::{poll, write, Cost, Disk, Member, Zone, IDLE};
+use super::super::ZoneConsensus;
 use crate::raft::state_machine::{FullStateMachine, StateMachine};
 use crate::raft::{Command, LogWrite};
-use raft::eraftpb::{ConfChange, ConfChangeType, ConfState, Message};
+use raft::eraftpb::{ConfChange, ConfChangeType, ConfState};
 use std::task::Poll;
 use tempfile::TempDir;
-
-/// What one round cost a member and did for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Cost {
-    /// Flushes of the log store.
-    log: usize,
-    /// Flushes of the state-machine store.
-    state: usize,
-    /// Entries the round added to the log.
-    appended: u64,
-    /// Entries the round applied.
-    applied: usize,
-}
-
-const IDLE: Cost = Cost {
-    log: 0,
-    state: 0,
-    appended: 0,
-    applied: 0,
-};
-
-struct Member {
-    handle: ZoneConsensus<FullStateMachine>,
-    driver: Driver,
-    disk: Disk,
-    _directory: TempDir,
-}
-
-impl Member {
-    fn new(id: u64, voters: &[u64]) -> Self {
-        let directory = TempDir::new().unwrap();
-        let (handle, driver, disk) = counted_node(id, voters, directory.path());
-        Self {
-            handle,
-            driver,
-            disk,
-            _directory: directory,
-        }
-    }
-
-    /// A member that is its own quorum, elected and with nothing left to do.
-    async fn sole_leader() -> Self {
-        let mut member = Self::new(1, &[1]);
-        campaign(&member.handle, &mut member.driver);
-        for _ in 0..8 {
-            member.round().await;
-        }
-        assert!(member.handle.is_leader());
-        assert_eq!(member.round().await.0, IDLE);
-        member
-    }
-
-    async fn round(&mut self) -> (Cost, Vec<Message>) {
-        self.driver.process_messages();
-        let flushed = self.disk.flushes();
-        let last = self.handle.last_index();
-        let messages = self.driver.advance().await.unwrap();
-        let now = self.disk.flushes();
-        let cost = Cost {
-            log: now.0 - flushed.0,
-            state: now.1 - flushed.1,
-            appended: self.handle.last_index() - last,
-            applied: self.driver.round().applied,
-        };
-        (cost, messages)
-    }
-}
-
-struct Zone {
-    members: Vec<Member>,
-}
-
-impl Zone {
-    /// Three voters, the first of them elected, with nothing left to do.
-    async fn elected() -> Self {
-        let mut zone = Self {
-            members: (1..=3).map(|id| Member::new(id, &[1, 2, 3])).collect(),
-        };
-        let leader = &mut zone.members[0];
-        campaign(&leader.handle, &mut leader.driver);
-        for _ in 0..12 {
-            zone.round(|_| true).await;
-        }
-        assert!(zone.members[0].handle.is_leader());
-        assert_eq!(zone.round(|_| true).await, [IDLE; 3]);
-        zone
-    }
-
-    /// One round of every member, then the delivery of what they sent.
-    async fn round(&mut self, mut deliver: impl FnMut(&Message) -> bool) -> Vec<Cost> {
-        let mut costs = Vec::new();
-        let mut outgoing = Vec::new();
-        for member in &mut self.members {
-            let (cost, messages) = member.round().await;
-            costs.push(cost);
-            outgoing.extend(messages);
-        }
-        for msg in outgoing {
-            if deliver(&msg) {
-                self.members[msg.to as usize - 1]
-                    .handle
-                    .msg_tx
-                    .try_send(RaftMsg::Step { msg })
-                    .unwrap();
-            }
-        }
-        costs
-    }
-}
-
-fn write(key: &str) -> Command {
-    Command::SetMetadata {
-        key: key.into(),
-        value: key.as_bytes().to_vec(),
-    }
-}
 
 #[tokio::test]
 async fn one_commit_is_one_flush() {
@@ -224,6 +109,49 @@ async fn a_round_of_lock_commands_leaves_the_state_store_alone() {
             applied: 2,
         }
     );
+}
+
+#[tokio::test]
+async fn stored_commands_commit_before_a_lock_command_that_follows_them() {
+    let acquire = |holder: &str| Command::AcquireLock {
+        path: "/locked".into(),
+        lock_id: holder.into(),
+        max_holders: 4,
+        ttl_secs: 60,
+        holder_info: String::new(),
+        now_secs: 0,
+    };
+    // (commands of one round, state flushes)
+    let rounds = [
+        (vec![acquire("first"), write("/a"), write("/b")], 1),
+        (vec![write("/c"), write("/d"), acquire("second")], 1),
+        (vec![write("/e"), acquire("third"), write("/f")], 2),
+    ];
+    let mut leader = Member::sole_leader().await;
+    let handle = leader.handle.clone();
+    for (commands, state) in rounds {
+        let applied = commands.len();
+        let mut requests: Vec<_> = commands
+            .into_iter()
+            .map(|command| Box::pin(handle.propose(command)))
+            .collect();
+        for request in &mut requests {
+            assert!(poll(request).is_pending());
+        }
+        let (cost, _) = leader.round().await;
+        assert_eq!(
+            cost,
+            Cost {
+                log: 2,
+                state,
+                appended: applied as u64,
+                applied,
+            }
+        );
+        for request in &mut requests {
+            assert!(matches!(poll(request), Poll::Ready(Ok(_))));
+        }
+    }
 }
 
 #[tokio::test]
@@ -334,6 +262,51 @@ async fn applying_what_a_quorum_acknowledged_costs_one_flush_per_store() {
     };
     for costs in applying {
         assert_eq!(costs, [acknowledged]);
+    }
+}
+
+#[tokio::test]
+async fn a_round_past_the_run_budget_costs_one_state_flush_per_run() {
+    const COMMANDS: usize = 10;
+    let mut leader = Member::sole_leader().await;
+    let handle = leader.handle.clone();
+    let mut writes: Vec<_> = (0..COMMANDS)
+        .map(|n| {
+            Box::pin(handle.propose(Command::SetMetadata {
+                key: format!("/large-{n}"),
+                value: vec![n as u8; RUN_BYTES / 4],
+            }))
+        })
+        .collect();
+    for write in &mut writes {
+        assert!(poll(write).is_pending());
+    }
+    let (cost, _) = leader.round().await;
+
+    // An entry joins the run it fits in; the next run starts with the entry
+    // that would take the run past the budget.
+    let mut runs = 0;
+    let mut held = 0;
+    let appended = leader.history.len() - COMMANDS;
+    for entry in leader.history.values().skip(appended) {
+        if held == 0 || held + entry.data.len() > RUN_BYTES {
+            runs += 1;
+            held = 0;
+        }
+        held += entry.data.len();
+    }
+    assert_eq!(runs, 4);
+    assert_eq!(
+        cost,
+        Cost {
+            log: 2,
+            state: runs,
+            appended: COMMANDS as u64,
+            applied: COMMANDS,
+        }
+    );
+    for write in &mut writes {
+        assert!(matches!(poll(write), Poll::Ready(Ok(_))));
     }
 }
 

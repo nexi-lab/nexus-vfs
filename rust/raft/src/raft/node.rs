@@ -3388,8 +3388,8 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// transaction, and membership entries one at a time between them. A run
     /// ends before a membership entry, before an entry that does not decode,
     /// at [`committed::RUN_BYTES`], and after a command whose effect the
-    /// driver reads back. The log store holds everything owed to it before
-    /// the state machine commits.
+    /// driver reads back. Each step settles the log store before the state
+    /// machine commits.
     fn apply_committed(&mut self, sm: &mut S, entries: Vec<Entry>) -> Result<()> {
         let mut run = Run::default();
         for entry in entries {
@@ -3456,8 +3456,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 self.apply_run(sm, &mut run)?;
             }
         }
-        self.apply_run(sm, &mut run)?;
-        self.settle_log()
+        self.apply_run(sm, &mut run)
     }
 
     /// Settle the log store, apply `run` as one state-machine transaction,

@@ -8,11 +8,11 @@ use std::time::Duration;
 pub struct Round {
     /// Writing entries, hard state and configuration state to the log store.
     pub log: Duration,
-    /// Transactions committed to the log store, compaction included.
+    /// Log-store transactions of the round's writes and of its compaction.
     pub log_commits: u64,
     /// Applying committed entries to the state machine.
     pub apply: Duration,
-    /// Transactions committed to the state-machine store.
+    /// State-machine transactions of the entries the round applied.
     pub state_commits: u64,
     /// Entries applied.
     pub applied: usize,
@@ -34,6 +34,8 @@ pub struct Leadership {
 
 #[cfg(test)]
 mod commits;
+#[cfg(test)]
+mod crash;
 
 #[cfg(test)]
 mod tests {
