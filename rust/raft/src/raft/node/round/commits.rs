@@ -158,7 +158,7 @@ async fn stored_commands_commit_before_a_lock_command_that_follows_them() {
 }
 
 #[tokio::test]
-async fn observers_hear_of_a_command_before_anything_after_its_transaction_applies() {
+async fn observers_hear_of_a_command_once_it_is_durable_and_before_it_shows_as_applied() {
     let mut leader = Member::sole_leader().await;
     let handle = leader.handle.clone();
     // (command, applied index, state flushes) at each notification.
@@ -198,16 +198,19 @@ async fn observers_hear_of_a_command_before_anything_after_its_transaction_appli
     }
     let (cost, _) = leader.round().await;
     assert_eq!((cost.state, cost.applied), (2, 4));
-    // The command before the lock is heard of while it is the last one
-    // applied: the lock and the transaction after it have yet to apply.
+    // Each command is heard of after the flush of its transaction and while
+    // the applied index is still the one before that transaction: the lock
+    // and the transaction after it have yet to apply when the command before
+    // the lock is heard of.
     assert_eq!(
         *heard.lock().unwrap(),
         [
-            (first, first, flushed + 1),
-            (first + 2, first + 3, flushed + 2),
-            (first + 3, first + 3, flushed + 2),
+            (first, first - 1, flushed + 1),
+            (first + 2, first + 1, flushed + 2),
+            (first + 3, first + 1, flushed + 2),
         ]
     );
+    assert_eq!(handle.applied_index(), first + 3);
 }
 
 #[cfg(all(feature = "grpc", has_protos))]

@@ -2857,12 +2857,16 @@ impl FullStateMachine {
         }
     }
 
-    /// Persist `applied` as the applied index in `txn`, commit, and publish
-    /// it. The commands executed in `txn` and the index become durable
-    /// together, as in etcd (boltdb txn), CockroachDB (Pebble WriteBatch) and
-    /// TiKV (RocksDB WriteBatch): a crash on either side of the commit leaves
-    /// nothing for a restart to apply twice or to skip.
-    fn finish_apply(&self, txn: redb::WriteTransaction, applied: u64) {
+    /// Persist `applied` as the applied index in `txn` and commit, run
+    /// `observers`, then publish the index. The commands executed in `txn`
+    /// and the index become durable together, as in etcd (boltdb txn),
+    /// CockroachDB (Pebble WriteBatch) and TiKV (RocksDB WriteBatch): a crash
+    /// on either side of the commit leaves nothing for a restart to apply
+    /// twice or to skip. The observers of those commands run between the
+    /// commit and the publication: a reader that finds the index applied
+    /// finds the rows stored and every cache and route an observer keeps
+    /// changed.
+    fn finish_apply(&self, txn: redb::WriteTransaction, applied: u64, observers: impl FnOnce()) {
         let meta_def = redb::TableDefinition::<&[u8], &[u8]>::new(self.metadata.name());
         match txn.open_table(meta_def) {
             Ok(mut table) => {
@@ -2891,6 +2895,7 @@ impl FullStateMachine {
             );
         }
         self.store_commits.fetch_add(1, Ordering::Relaxed);
+        observers();
 
         // Update in-memory state only after successful commit. Release
         // ordering pairs with Acquire loads in sync readers (e.g. the
@@ -2899,18 +2904,23 @@ impl FullStateMachine {
         self.last_applied.store(applied, Ordering::Release);
     }
 
-    /// Commit `open` with its applied index, then tell the observers of each
-    /// command it holds — one spine for federation-mount wiring and cache
-    /// invalidation. They hear of a command after the commit that made it
-    /// durable and before anything later in the log applies. They are side
-    /// effects only and run under catch_unwind, so none of them can fail the
-    /// apply.
+    /// Commit `open` and tell the observers of each command it holds — one
+    /// spine for federation-mount wiring and cache invalidation. They hear
+    /// of a command after the commit that made it durable and before
+    /// anything later in the log applies. They are side effects only and run
+    /// under catch_unwind, so none of them can fail the apply.
     fn commit_apply(&self, open: OpenApply, run: &[(u64, &Command)], results: &[CommandResult]) {
-        self.finish_apply(open.txn, open.applied);
-        for (position, removed_mount) in open.executed {
-            let (index, command) = run[position];
-            self.emit_apply_observers(index, command, &results[position], removed_mount.as_deref());
-        }
+        self.finish_apply(open.txn, open.applied, || {
+            for (position, removed_mount) in open.executed {
+                let (index, command) = run[position];
+                self.emit_apply_observers(
+                    index,
+                    command,
+                    &results[position],
+                    removed_mount.as_deref(),
+                );
+            }
+        });
     }
 
     /// Apply a lock command to the advisory map under its own mutex.
@@ -3382,10 +3392,11 @@ impl StateMachine for FullStateMachine {
             .iter()
             .map(|command| self.execute_committed(&txn, index, command))
             .collect();
-        self.finish_apply(txn, index);
-        for (command, result) in commands.iter().zip(&results) {
-            self.emit_apply_observers(index, command, result, None);
-        }
+        self.finish_apply(txn, index, || {
+            for (command, result) in commands.iter().zip(&results) {
+                self.emit_apply_observers(index, command, result, None);
+            }
+        });
         Ok(())
     }
 
