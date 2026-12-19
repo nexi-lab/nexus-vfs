@@ -80,7 +80,7 @@ mod proposal_receipt_tests;
 mod recovery;
 mod replication_replies;
 mod round;
-use committed::{Committed, Owed, Pending, ReadBack, Run};
+use committed::{Committed, Pending, ReadBack, Run};
 mod snapshot_install;
 #[cfg(all(feature = "grpc", has_protos))]
 mod zone_journal;
@@ -782,8 +782,6 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     last_tick: Instant,
     /// The latest round, for the transport loop to report.
     round: Round,
-    /// What the round in progress still owes the log store.
-    owed: Owed,
     /// A failed persistence/apply cut requires reopening the durable log.
     failed: bool,
     /// Bounded channel receiver — messages from the handle.
@@ -1037,7 +1035,6 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             zone_decision_prefix: None,
             last_waiter_cleanup: Instant::now(),
             round: Round::default(),
-            owed: Owed::default(),
             pending_reads_by_ctx: BTreeMap::new(),
             applied_waiters: Vec::new(),
             held_for_term_opening: Vec::new(),
@@ -3114,11 +3111,11 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         // Advance the ready — NO TOCTOU: we never dropped ownership
         let mut light_rd = self.raw_node.advance(ready);
 
-        // The commit made visible by advance() is durable before its
-        // application effects, as required by raft-rs's LightReady contract.
-        // It is owed to the log store and commits with the next thing owed.
+        // Persist the commit made visible by advance() before its application
+        // effects, as required by raft-rs's LightReady contract.
         if light_rd.commit_index().is_some() {
-            self.owed.hard_state = Some(self.raw_node.raft.hard_state());
+            let hard_state = self.raw_node.raft.hard_state();
+            self.write_log(LogWrite::hard_state(&hard_state))?;
         }
 
         // Handle light ready
@@ -3132,7 +3129,6 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             self.apply_entries(committed).await?;
             self.release_applied_waiters();
         }
-        self.settle_log()?;
 
         self.raw_node.advance_apply();
         for report in transport_reports {
@@ -3358,16 +3354,6 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         Ok(())
     }
 
-    /// Commit what the round owes the log store.
-    fn settle_log(&mut self) -> Result<()> {
-        let owed = std::mem::take(&mut self.owed);
-        self.write_log(LogWrite {
-            entries: &[],
-            hard_state: owed.hard_state.as_ref(),
-            conf_state: owed.conf_state.as_ref(),
-        })
-    }
-
     /// Apply committed entries to the state machine, holding it for the
     /// whole pass.
     async fn apply_entries(&mut self, entries: Vec<Entry>) -> Result<()> {
@@ -3388,8 +3374,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// transaction, and membership entries one at a time between them. A run
     /// ends before a membership entry, before an entry that does not decode,
     /// at [`committed::RUN_BYTES`], and after a command whose effect the
-    /// driver reads back. Each step settles the log store before the state
-    /// machine commits.
+    /// driver reads back.
     fn apply_committed(&mut self, sm: &mut S, entries: Vec<Entry>) -> Result<()> {
         let mut run = Run::default();
         for entry in entries {
@@ -3459,14 +3444,12 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         self.apply_run(sm, &mut run)
     }
 
-    /// Settle the log store, apply `run` as one state-machine transaction,
-    /// then read back what its commands changed and answer their proposers,
-    /// in entry order.
+    /// Apply `run` as one state-machine transaction, then read back what its
+    /// commands changed and answer their proposers, in entry order.
     fn apply_run(&mut self, sm: &mut S, run: &mut Run<Pending>) -> Result<()> {
         if run.is_empty() {
             return Ok(());
         }
-        self.settle_log()?;
         let (applied, outcome) = run.apply(sm);
         for entry in applied {
             self.read_back(entry.kept.read_back, sm)?;
@@ -3501,8 +3484,8 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     }
 
     /// Apply a membership entry raft-rs accepted: its configuration state
-    /// commits to the log store with whatever else is owed there, then its
-    /// address effects commit in the state machine.
+    /// commits to the log store, then its address effects commit in the
+    /// state machine.
     fn apply_membership(
         &mut self,
         sm: &mut S,
@@ -3511,8 +3494,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         cs: ConfState,
         reply: Option<ProposalReply>,
     ) -> Result<()> {
-        self.owed.conf_state = Some(cs.clone());
-        self.settle_log()?;
+        self.write_log(LogWrite::conf_state(&cs))?;
         sm.apply_membership(
             entry.index,
             &super::member_address::transition_effects(change),

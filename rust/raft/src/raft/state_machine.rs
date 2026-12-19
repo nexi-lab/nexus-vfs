@@ -1271,7 +1271,7 @@ fn control_key(namespace: &str, key: &str) -> Vec<u8> {
 // under the same mutex, and there is no two-phase window between a
 // BTreeMap mirror and a redb row where a crash could leave them
 // divergent. On startup the BTreeMap is rebuilt from a snapshot
-// (`restore_snapshot`) plus log replay; see `FullStateMachine::apply`
+// (`restore_snapshot`) plus log replay; see `FullStateMachine::apply_run`
 // for the replay semantics.
 
 // ---------------------------------------------------------------------------
@@ -1413,6 +1413,15 @@ pub struct FullStateMachine {
     apply_observers: Arc<parking_lot::RwLock<Vec<ApplyObserver>>>,
     /// Apply transactions committed since this state machine was opened.
     store_commits: AtomicU64,
+}
+
+/// An apply transaction that is still open.
+struct OpenApply {
+    txn: redb::WriteTransaction,
+    /// Index of the last command the transaction holds.
+    applied: u64,
+    /// Position in the run and mount pre-image of each command it holds.
+    executed: Vec<(usize, Option<String>)>,
 }
 
 /// What a mount POINTS AT: a zone, and which subtree of it to expose.
@@ -2890,6 +2899,20 @@ impl FullStateMachine {
         self.last_applied.store(applied, Ordering::Release);
     }
 
+    /// Commit `open` with its applied index, then tell the observers of each
+    /// command it holds — one spine for federation-mount wiring and cache
+    /// invalidation. They hear of a command after the commit that made it
+    /// durable and before anything later in the log applies. They are side
+    /// effects only and run under catch_unwind, so none of them can fail the
+    /// apply.
+    fn commit_apply(&self, open: OpenApply, run: &[(u64, &Command)], results: &[CommandResult]) {
+        self.finish_apply(open.txn, open.applied);
+        for (position, removed_mount) in open.executed {
+            let (index, command) = run[position];
+            self.emit_apply_observers(index, command, &results[position], removed_mount.as_deref());
+        }
+    }
+
     /// Apply a lock command to the advisory map under its own mutex.
     fn apply_lock(&self, command: &Command) -> Result<CommandResult> {
         match command {
@@ -3272,11 +3295,7 @@ impl StateMachine for FullStateMachine {
 
     fn apply_run(&mut self, run: &[(u64, &Command)]) -> (Vec<CommandResult>, Result<()>) {
         let mut results = Vec::with_capacity(run.len());
-        // Position and mount pre-image of every command that executed in a
-        // transaction, for its observers.
-        let mut executed = Vec::new();
-        // The open transaction and the index of the last command it holds.
-        let mut open: Option<(redb::WriteTransaction, u64)> = None;
+        let mut open: Option<OpenApply> = None;
         let mut outcome = Ok(());
         for &(index, command) in run {
             #[cfg(not(all(feature = "grpc", has_protos)))]
@@ -3294,8 +3313,8 @@ impl StateMachine for FullStateMachine {
                 // A lock shows in the map as soon as it applies. The stored
                 // commands before it commit first, so what a reader finds
                 // applied is a prefix of the log.
-                if let Some((txn, applied)) = open.take() {
-                    self.finish_apply(txn, applied);
+                if let Some(open) = open.take() {
+                    self.commit_apply(open, run, &results);
                 }
                 match self.apply_lock(command) {
                     Ok(result) => results.push(result),
@@ -3318,26 +3337,21 @@ impl StateMachine for FullStateMachine {
                 results.push(CommandResult::Success);
                 continue;
             }
-            let (txn, applied) = open.get_or_insert_with(|| (self.begin_apply(index), index));
+            let open = open.get_or_insert_with(|| OpenApply {
+                txn: self.begin_apply(index),
+                applied: index,
+                executed: Vec::new(),
+            });
             #[cfg(feature = "grpc")]
-            let removed_mount = self.removed_mount_key(txn, command);
+            let removed_mount = self.removed_mount_key(&open.txn, command);
             #[cfg(not(feature = "grpc"))]
             let removed_mount: Option<String> = None;
-            executed.push((results.len(), removed_mount));
-            results.push(self.execute_committed(txn, index, command));
-            *applied = index;
+            open.executed.push((results.len(), removed_mount));
+            results.push(self.execute_committed(&open.txn, index, command));
+            open.applied = index;
         }
-        if let Some((txn, applied)) = open {
-            self.finish_apply(txn, applied);
-        }
-
-        // Observers hear of each command after the commit that made it
-        // durable — one spine for federation-mount wiring and cache
-        // invalidation. They are side effects only and run under
-        // catch_unwind, so none of them can fail the apply.
-        for (position, removed_mount) in executed {
-            let (index, command) = run[position];
-            self.emit_apply_observers(index, command, &results[position], removed_mount.as_deref());
+        if let Some(open) = open {
+            self.commit_apply(open, run, &results);
         }
         (results, outcome)
     }

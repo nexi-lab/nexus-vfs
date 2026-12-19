@@ -6,6 +6,7 @@ use super::super::ZoneConsensus;
 use crate::raft::state_machine::{FullStateMachine, StateMachine};
 use crate::raft::{Command, LogWrite};
 use raft::eraftpb::{ConfChange, ConfChangeType, ConfState};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use tempfile::TempDir;
 
@@ -55,7 +56,7 @@ async fn a_sole_voter_round_costs_three_flushes_however_many_commands_it_carries
 }
 
 #[tokio::test]
-async fn a_sole_voter_membership_round_costs_three_flushes() {
+async fn a_sole_voter_membership_round_costs_four_flushes() {
     let mut leader = Member::sole_leader().await;
     let mut learner = ConfChange::default();
     learner.set_change_type(ConfChangeType::AddLearnerNode);
@@ -66,10 +67,12 @@ async fn a_sole_voter_membership_round_costs_three_flushes() {
         .propose_conf_change(vec![], learner)
         .unwrap();
     let (cost, _) = leader.round().await;
+    // The entry and the hard state, the commit raft-rs shows once they are
+    // durable, the configuration state; then the entry's effects.
     assert_eq!(
         cost,
         Cost {
-            log: 2,
+            log: 3,
             state: 1,
             appended: 1,
             applied: 1,
@@ -152,6 +155,59 @@ async fn stored_commands_commit_before_a_lock_command_that_follows_them() {
             assert!(matches!(poll(request), Poll::Ready(Ok(_))));
         }
     }
+}
+
+#[tokio::test]
+async fn observers_hear_of_a_command_before_anything_after_its_transaction_applies() {
+    let mut leader = Member::sole_leader().await;
+    let handle = leader.handle.clone();
+    // (command, applied index, state flushes) at each notification.
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let _subscription = {
+        let (node, disk, heard) = (handle.clone(), leader.disk.clone(), Arc::clone(&heard));
+        handle
+            .subscribe_apply_observer(move |entry| {
+                heard
+                    .lock()
+                    .unwrap()
+                    .push((entry.index, node.applied_index(), disk.flushes().1));
+            })
+            .unwrap()
+    };
+    let first = handle.last_index() + 1;
+    let flushed = leader.disk.flushes().1;
+    let commands = [
+        write("/before-the-lock"),
+        Command::AcquireLock {
+            path: "/locked".into(),
+            lock_id: "holder".into(),
+            max_holders: 1,
+            ttl_secs: 60,
+            holder_info: String::new(),
+            now_secs: 0,
+        },
+        write("/after-the-lock"),
+        write("/last"),
+    ];
+    let mut requests: Vec<_> = commands
+        .into_iter()
+        .map(|command| Box::pin(handle.propose(command)))
+        .collect();
+    for request in &mut requests {
+        assert!(poll(request).is_pending());
+    }
+    let (cost, _) = leader.round().await;
+    assert_eq!((cost.state, cost.applied), (2, 4));
+    // The command before the lock is heard of while it is the last one
+    // applied: the lock and the transaction after it have yet to apply.
+    assert_eq!(
+        *heard.lock().unwrap(),
+        [
+            (first, first, flushed + 1),
+            (first + 2, first + 3, flushed + 2),
+            (first + 3, first + 3, flushed + 2),
+        ]
+    );
 }
 
 #[tokio::test]
