@@ -6,7 +6,7 @@ use crate::common::{
     free_port, suite_upgrades_storage, write_tls_bundle, Daemon, LOG_FILTER, STORAGE_UPGRADE,
 };
 use lib::transport_primitives::SharedTlsConfig;
-use nexus_raft::transport::{join_zone_round, JoinRound, TlsConfig};
+use nexus_raft::transport::{join_zone_round, ClientConfig, JoinRound, RaftClient, TlsConfig};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -81,6 +81,35 @@ impl Member {
 
     pub fn port(&self) -> u16 {
         self.address.parse::<std::net::SocketAddr>().unwrap().port()
+    }
+
+    /// Dial another member as this member's Node.
+    pub fn client_config(&self) -> ClientConfig {
+        ClientConfig {
+            tls: SharedTlsConfig::new(Some(self.tls.clone())),
+            ..Default::default()
+        }
+    }
+
+    /// Ask `leader` to hand its term in `zone` to this member.
+    pub async fn ask_for_lead(&self, zone: &str, leader: &Self) {
+        use protobuf::Message as _;
+        use raft_proto::eraftpb::{Message, MessageType};
+
+        let mut transfer = Message::default();
+        transfer.set_msg_type(MessageType::MsgTransferLeader);
+        transfer.from = self.id;
+        transfer.to = leader.id;
+        RaftClient::connect(&leader.endpoint(), self.client_config())
+            .await
+            .unwrap()
+            .step_storage_v1(
+                transfer.write_to_bytes().unwrap(),
+                zone.into(),
+                self.endpoint(),
+            )
+            .await
+            .unwrap();
     }
 
     pub async fn files(&self, budget: Duration) -> crate::common::Vfs {
@@ -203,6 +232,16 @@ impl Member {
             .await
             .unwrap();
         daemon
+    }
+
+    /// Start a joiner before its namespace is ready, so a test can interrupt boot.
+    pub fn spawn_discovering(&self, binary: &str, seeds: &[&Self]) -> Daemon {
+        let peers = seeds
+            .iter()
+            .map(|member| member.address.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        self.spawn(binary, ("NEXUS_PEERS", &peers))
     }
 
     pub fn spawn(&self, binary: &str, topology: (&str, &str)) -> Daemon {
