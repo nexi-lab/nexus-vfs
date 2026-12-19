@@ -85,7 +85,10 @@ pub struct AuthPostureInputs {
     /// `--bind-addr` as given. Parsed here; an unparseable value is treated as
     /// non-loopback (fail closed — we cannot prove it is safe).
     pub bind_addr: String,
-    /// `NEXUS_API_KEY_SECRET`. `None` or empty ⇒ no credential policy.
+    /// The API-key secret this start resolved for its transport:
+    /// `tls/api-key-secret` under TLS, `NEXUS_API_KEY_SECRET` under `--no-tls`
+    /// and on a TLS home that holds no file. `None` or empty ⇒ no credential
+    /// policy.
     pub api_key_secret: Option<String>,
     /// mTLS is enforced (i.e. `--no-tls` was NOT passed). A verified client
     /// certificate is itself an authentication, so a TLS daemon on a reachable

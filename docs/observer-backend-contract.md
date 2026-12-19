@@ -14,6 +14,8 @@ The cluster composition root calls `Kernel::arm_metadata_sync` for native connec
 
 Registration identifies a place to query. It stores no replica of the native file contents. A file held only by an unavailable source can therefore be unavailable to its peers.
 
+Registration begins when the zone's file format is enabled. A member joins such a zone over TLS, where the leader prepares its store for the format. In a zone whose file format is not enabled, each exporter answers a query from the zone's rows and its own filesystem: a file created directly on one exporter's disk is listed and read at that exporter, and a member without a disk of its own lists the directory through the exporter.
+
 ## Verification
 
 From a clean checkout, run the kernel tests and the cluster integration suites with the filesystem features enabled.

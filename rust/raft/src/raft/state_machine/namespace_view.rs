@@ -1,9 +1,12 @@
 //! A single applied image of namespace rows and their physical mount selections.
-use super::super::{mount_rows::failed, FullStateMachine, TREE_METADATA};
-use super::SelectedMount;
+use super::{FullStateMachine, TREE_METADATA};
 use crate::raft::{RaftError, Result};
-use crate::zone_manager::{decode_file_metadata, encode_mount_metadata, DT_MOUNT};
+use crate::zone_manager::{decode_file_metadata, DT_DIR, DT_MOUNT};
 use redb::{ReadOnlyTable, ReadTransaction, ReadableDatabase, TableDefinition};
+
+fn failed(error: impl std::fmt::Display) -> RaftError {
+    RaftError::Storage(format!("read namespace: {error}"))
+}
 
 pub(crate) struct NamespaceView {
     txn: ReadTransaction,
@@ -29,12 +32,22 @@ impl NamespaceView {
         &self.txn
     }
 
+    pub(crate) fn directory_exists(&self, path: &str) -> Result<bool> {
+        let Some(bytes) = self.metadata.get(path.as_bytes()).map_err(failed)? else {
+            return Ok(false);
+        };
+        let row = decode_file_metadata(bytes.value()).map_err(failed)?;
+        if !matches!(row.entry_type, DT_DIR | DT_MOUNT) {
+            return Err(RaftError::InvalidState(format!(
+                "namespace path '{path}' is not a directory"
+            )));
+        }
+        Ok(true)
+    }
+
     pub(super) fn applied_index(&self) -> Result<u64> {
-        let value = self
-            .metadata
-            .get(super::super::KEY_LAST_APPLIED)
-            .map_err(failed)?;
-        super::super::decode_last_applied(value.as_ref().map(|v| v.value()))
+        let value = self.metadata.get(super::KEY_LAST_APPLIED).map_err(failed)?;
+        super::decode_last_applied(value.as_ref().map(|v| v.value()))
     }
     /// Visit the root and its descendants at one applied index. An empty prefix
     /// selects all absolute paths, including the zone root.
@@ -66,27 +79,44 @@ impl NamespaceView {
         Ok(())
     }
 
-    pub(crate) fn published_slot(
+    pub(crate) fn mount_at(&self, path: &str) -> Result<Option<kernel::vfs_router::AppliedMount>> {
+        let Some(bytes) = self.metadata.get(path.as_bytes()).map_err(failed)? else {
+            return Ok(None);
+        };
+        let row = decode_file_metadata(bytes.value()).map_err(failed)?;
+        Ok((row.entry_type == DT_MOUNT).then(|| {
+            kernel::vfs_router::AppliedMount::from_row(row.target_zone_id, row.target_subtree)
+        }))
+    }
+
+    pub(crate) fn has_children(&self, path: &str) -> Result<bool> {
+        super::table_has_prefix(
+            &self.metadata,
+            format!("{}/", path.trim_end_matches('/')).as_bytes(),
+        )
+    }
+
+    pub(crate) fn routed_slot(
         &self,
         zone: &str,
         path: &str,
-        target: &str,
-        image: &[u8],
-    ) -> Result<Option<SelectedMount>> {
-        if target.is_empty() {
-            return Err(RaftError::InvalidState(format!(
-                "mount '{zone}:{path}' has no target"
-            )));
+        expected: Option<(&str, &str)>,
+    ) -> Result<Option<super::mount_parent::SelectedMount>> {
+        let changed = || RaftError::InvalidState(format!("mount '{zone}:{path}' changed"));
+        let bytes = self
+            .metadata
+            .get(path.as_bytes())
+            .map_err(failed)?
+            .ok_or_else(changed)?;
+        let current = super::mount_projection::decode(bytes.value())
+            .map_err(failed)?
+            .ok_or_else(changed)?;
+        if expected
+            .is_some_and(|(zone, subtree)| current.zone != zone || current.subtree() != subtree)
+        {
+            return Err(changed());
         }
-        let selected = FullStateMachine::selected_mount_in(&self.txn, zone, path, Some(target))?;
-        if let Some(slot) = &selected {
-            if image != encode_mount_metadata(path, zone, &slot.target.zone, &slot.target.subtree) {
-                return Err(RaftError::InvalidState(format!(
-                    "mount '{zone}:{path}' differs from its selected routing image"
-                )));
-            }
-        }
-        Ok(selected)
+        self.published_slot(zone, path, &current.zone, bytes.value())
     }
 
     pub(crate) fn needs_copy(&self, path: &str, bytes: &[u8]) -> Result<bool> {

@@ -119,7 +119,7 @@ fn peer_read_across_change(cross_zone: bool, change: Change) {
         let parent = image();
         let data = image();
         let zone = if cross_zone { "library" } else { "root" };
-        let declaration = MountDecl::whole_zone(zone);
+        let declaration = AppliedMount::from_row(zone.into(), String::new());
         parent.replace(BTreeMap::from([(SURFACE.into(), declaration.clone())]));
         data.replace(Default::default());
         let site = DriverSite {
@@ -203,7 +203,10 @@ fn peer_read_across_change(cross_zone: bool, change: Change) {
 #[test]
 fn a_snapshot_with_an_identical_row_requires_a_new_driver_open() {
     let image = Arc::new(MountDeclarations::default());
-    let rows = BTreeMap::from([(SURFACE.into(), MountDecl::whole_zone("root"))]);
+    let rows = BTreeMap::from([(
+        SURFACE.into(),
+        AppliedMount::from_row("root".into(), String::new()),
+    )]);
     image.replace(rows.clone());
     let host = MountNamespace::new(Default::default(), Box::new(|_, _| unreachable!()));
     let open = || {

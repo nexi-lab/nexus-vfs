@@ -15,6 +15,9 @@
 //!     a readiness probe treats as retry. Both are "not ready yet" — this
 //!     test pins the hold-then-answer behavior (deterministic) with many
 //!     declared zones to widen the window.
+//!
+//! And one property across starts: a node that founds its own cluster under
+//! TLS declares the same posture on its first start as on every later one.
 
 mod common;
 
@@ -88,13 +91,14 @@ async fn tls_armed_posture_declares_the_real_plane() {
     let data = tmp.path().join("data").to_string_lossy().into_owned();
     let id = tmp.path().join("id").to_string_lossy().into_owned();
     let port = free_port();
-    // Bind non-loopback: the posture invariant holds that a LOOPBACK bind
-    // with no credential policy is the legal Open posture; an armed test
-    // must be the reachable-bind case where mTLS is the identity plane.
+    // Bind non-loopback: a reachable TLS bind is armed whichever plane answers
+    // — the `sk-` secret a founder provisions for itself, or certificates
+    // alone on a node that holds none.
     let bind = format!("0.0.0.0:{port}");
     let adv = format!("127.0.0.1:{port}");
 
-    // TLS founder (cert-identity plane — no sk- secret needed).
+    // TLS founder: it holds its CA, so it provisions its own `sk-` secret and
+    // the environment carries none.
     let env = vec![
         ("NEXUS_DATA_DIR", data.as_str()),
         ("NEXUS_IDENTITY_DIR", id.as_str()),
@@ -124,6 +128,69 @@ async fn tls_armed_posture_declares_the_real_plane() {
     let zr = caps.zone_runtime.expect("zone-runtime capability");
     assert_eq!(zr.journal_zone, contracts::CONTROL_ZONE_ID);
     assert!(zr.deletion_protection);
+}
+
+/// A node that founds its own cluster holds the cluster CA from its first
+/// start, and the CA holder provisions the TLS plane's `sk-` secret. So the
+/// first start of a fresh home and its restart declare one posture, keyed by
+/// one secret.
+///
+/// On loopback, because that is the bind where the declared posture follows
+/// the secret alone: armed with it, open without it. The home is given
+/// nothing but its directories — no `--cluster-init`, no enrollment, no
+/// secret in the environment — which is the shape `nexusd-cluster` founds a
+/// cluster in when started bare.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_self_founding_tls_node_declares_one_posture_on_every_start() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data").to_string_lossy().into_owned();
+    let id = tmp.path().join("id").to_string_lossy().into_owned();
+    let port = free_port();
+    let adv = format!("127.0.0.1:{port}");
+    let env = vec![
+        ("NEXUS_DATA_DIR", data.as_str()),
+        ("NEXUS_IDENTITY_DIR", id.as_str()),
+        ("NEXUS_ADVERTISE_ADDR", adv.as_str()),
+        ("RUST_LOG", LOG_FILTER),
+    ];
+    let tls = std::path::Path::new(&data).join("tls");
+
+    // (armed, mode, tls/api-key-secret) as each start presents them.
+    let mut starts = Vec::new();
+    for start in ["first", "second"] {
+        let mut d = Daemon::spawn(&["--bind-addr", &adv], &env);
+        d.wait_for_log("ZoneRuntimeService live", BUDGET)
+            .await
+            .unwrap_or_else(|e| panic!("the {start} start boots the typed surface: {e}"));
+        let ca = std::fs::read(tls.join("ca.pem")).expect("ca");
+        let cert = std::fs::read(tls.join("node.pem")).expect("node cert");
+        let key = std::fs::read(tls.join("node-key.pem")).expect("node key");
+        let mut rt = ZoneRuntime::dial_tls(port, &ca, &cert, &key, BUDGET).await;
+        let auth = rt
+            .get_runtime_capabilities("")
+            .await
+            .expect("caps")
+            .auth
+            .expect("auth capability");
+        let secret = std::fs::read_to_string(tls.join("api-key-secret")).ok();
+        starts.push((auth.armed, auth.mode, secret));
+    }
+
+    assert_eq!(
+        starts[0], starts[1],
+        "the first start and the restart must declare the same posture under the same secret"
+    );
+    let (armed, mode, secret) = &starts[0];
+    assert!(*armed, "the founder's own sk- plane is armed");
+    assert_eq!(
+        mode.as_str(),
+        "api-key",
+        "the provider's own mode declaration"
+    );
+    assert!(
+        secret.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        "the CA holder provisions tls/api-key-secret"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

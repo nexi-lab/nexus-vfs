@@ -12,7 +12,17 @@
 //!      same operation_id, retried once the leader is reachable, joins —
 //!      exactly once.
 
+#[path = "zone_runtime_idempotency/adoption.rs"]
+mod adoption;
 mod common;
+#[path = "zone_runtime_idempotency/enrollment.rs"]
+mod enrollment;
+#[path = "zone_runtime_idempotency/membership.rs"]
+mod membership;
+#[path = "common/raft_member.rs"]
+mod raft_member;
+#[path = "zone_runtime_idempotency/rollback.rs"]
+mod rollback;
 
 use std::time::Duration;
 
@@ -25,6 +35,53 @@ const ZONE: &str = "idem-zone";
 const BUDGET: Duration = Duration::from_secs(120);
 const OP: &str = "op-idem-0001";
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_on_an_existing_minority_remains_pending_until_its_quorum_returns() {
+    use nexus_raft::transport::generate_zone_ca;
+    use raft_member::Member;
+    let home = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [a, b] = [41, 42].map(|id| Member::new(home.path(), id, &ca, &key));
+    std::fs::remove_file(b.data.join("tls/ca-key.pem")).unwrap();
+    let _founder = a.start(common::bin(), "discovery", BUDGET).await;
+    let mut operator = a.operator(BUDGET).await;
+    let created = operator.zone_create(ZONE, OP, "").await.unwrap();
+    let peer = b.discover(common::bin(), &a, BUDGET).await;
+    let joined = b
+        .operator(BUDGET)
+        .await
+        .zone_join(ZONE, false, "admit-voter", "")
+        .await
+        .unwrap();
+    assert_eq!(joined.cluster.unwrap().voter_count, 2);
+    drop(peer);
+
+    let retry = "verify-existing";
+    assert_eq!(
+        operator
+            .zone_create(ZONE, retry, "")
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unavailable
+    );
+    assert_eq!(
+        operator.get_zone_operation(retry, "").await.unwrap().status,
+        "PENDING"
+    );
+    let mut replay = operator.zone_create(ZONE, OP, "").await.unwrap();
+    assert!(replay.replayed);
+    replay.replayed = false;
+    assert_eq!(replay, created);
+
+    let _peer = b.discover(common::bin(), &a, BUDGET).await;
+    let verified = operator.zone_create(ZONE, retry, "").await.unwrap();
+    assert_eq!(verified.outcome, "ALREADY_PRESENT");
+    assert_eq!(verified.cluster.as_ref().unwrap().voter_count, 2);
+    let retained = operator.get_zone_operation(retry, "").await.unwrap();
+    assert_eq!(retained.receipt.as_ref(), Some(&verified));
+}
+
 fn env<'a>(data: &'a str, id: &'a str, adv: &'a str) -> Vec<(&'a str, &'a str)> {
     vec![
         ("NEXUS_DATA_DIR", data),
@@ -34,6 +91,18 @@ fn env<'a>(data: &'a str, id: &'a str, adv: &'a str) -> Vec<(&'a str, &'a str)> 
         ("NEXUS_INSECURE_NO_AUTH", "true"),
         ("RUST_LOG", LOG_FILTER),
     ]
+}
+
+async fn tls_operator(port: u16, data: &std::path::Path) -> ZoneRuntime {
+    let tls = data.join("tls");
+    ZoneRuntime::dial_tls(
+        port,
+        &std::fs::read(tls.join("ca.pem")).unwrap(),
+        &std::fs::read(tls.join("node.pem")).unwrap(),
+        &std::fs::read(tls.join("node-key.pem")).unwrap(),
+        BUDGET,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -52,6 +121,11 @@ async fn a_lost_response_never_creates_a_second_zone() {
     let first = rt.zone_create(ZONE, OP, "").await.expect("first create");
     assert_eq!(first.outcome, "CREATED");
     assert!(!first.replayed);
+    let facts = first.cluster.as_ref().unwrap();
+    assert!(
+        facts.applied_index >= 2 && facts.commit_index >= facts.applied_index,
+        "create acknowledged the zone before its founding entry was applied: {facts:?}"
+    );
 
     let retry = rt
         .zone_create(ZONE, OP, "")
@@ -149,6 +223,58 @@ async fn a_lost_response_never_creates_a_second_zone() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_replica_history_cannot_complete_a_create_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let settings = env(data.to_str().unwrap(), identity.to_str().unwrap(), &addr);
+    let args = ["--bind-addr", addr.as_str(), "--no-tls"];
+    let founder = Daemon::spawn(&args, &settings);
+    let mut client = ZoneRuntime::dial_ready(port, BUDGET).await;
+    let creation = client.zone_create(ZONE, OP, "").await.unwrap();
+    assert_eq!(creation.outcome, "CREATED");
+    drop(client);
+    drop(founder);
+
+    let history = data.join(ZONE).join("raft").join("raft.redb");
+    let machine = data.join(ZONE).join("sm");
+    let original_history = tmp.path().join("original-history");
+    let original_machine = tmp.path().join("original-machine");
+    std::fs::rename(&history, &original_history).unwrap();
+    std::fs::rename(&machine, &original_machine).unwrap();
+
+    let _founder = Daemon::spawn(&args, &settings);
+    let mut client = ZoneRuntime::dial_ready(port, BUDGET).await;
+    let retry = "op-recover-original-replica";
+    let error = client.zone_create(ZONE, retry, "").await.unwrap_err();
+    assert!(
+        matches!(error.code(), Code::Unavailable | Code::Internal),
+        "{error}"
+    );
+    assert_eq!(
+        client.get_zone_operation(retry, "").await.unwrap().status,
+        "PENDING"
+    );
+    assert!(!history.exists());
+    assert!(!machine.exists());
+
+    std::fs::rename(original_history, history).unwrap();
+    std::fs::rename(original_machine, machine).unwrap();
+    let resumed = client.zone_create(ZONE, retry, "").await.unwrap();
+    assert_eq!(resumed.outcome, "ALREADY_PRESENT");
+    let facts = resumed.cluster.unwrap();
+    assert_eq!(facts.voter_count, 1);
+    assert!(facts.commit_index >= creation.cluster.unwrap().commit_index);
+    assert_eq!(
+        client.get_zone_operation(retry, "").await.unwrap().status,
+        "COMPLETED"
+    );
+    assert!(client.zone_create(ZONE, retry, "").await.unwrap().replayed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_join_retried_after_its_leader_appears_joins_exactly_once() {
     const JOIN_OP: &str = "op-idem-join-0001";
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -174,10 +300,41 @@ async fn a_join_retried_after_its_leader_appears_joins_exactly_once() {
         .expect("the joiner serves its typed surface without its seed");
     let mut j_rt = ZoneRuntime::dial_ready(jport, BUDGET).await;
 
-    let refused = j_rt
-        .zone_join(ZONE, false, JOIN_OP, "")
+    let mut joining_client = ZoneRuntime::dial_ready(jport, BUDGET).await;
+    let join =
+        tokio::spawn(async move { joining_client.zone_join(ZONE, false, JOIN_OP, "").await });
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let status = j_rt
+                .zone_status(ZONE, "")
+                .await
+                .expect("joining replica status");
+            if status.cluster.is_some_and(|facts| {
+                facts.has_store && facts.commit_index == 0 && facts.voter_count == 0
+            }) {
+                break;
+            }
+            assert!(
+                !join.is_finished(),
+                "join ended before an unadmitted replica was observed"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("join staged an unadmitted replica");
+    let create_id = "op-create-while-joining";
+    let create = j_rt
+        .zone_create(ZONE, create_id, "")
         .await
-        .expect_err("no leader is reachable");
+        .expect_err("an unadmitted replica has no group to confirm");
+    assert_eq!(create.code(), Code::Unavailable);
+    assert_eq!(
+        j_rt.get_zone_operation(create_id, "").await.unwrap().status,
+        "PENDING"
+    );
+
+    let refused = join.await.unwrap().expect_err("no leader is reachable");
     assert_eq!(refused.code(), Code::Unavailable, "{}", refused.message());
     let status = j_rt.zone_status(ZONE, "").await.expect("joiner status");
     assert_eq!(
@@ -208,6 +365,19 @@ async fn a_join_retried_after_its_leader_appears_joins_exactly_once() {
         .expect("the same operation id joins once its leader is reachable");
     assert_eq!(joined.outcome, "JOINED");
     assert!(!joined.replayed, "the retry drove the join: {joined:?}");
+    let created = j_rt
+        .zone_create(ZONE, create_id, "")
+        .await
+        .expect("same operation confirms the existing group after admission");
+    assert_eq!(created.outcome, "ALREADY_PRESENT");
+    let membership = created.cluster.unwrap();
+    assert!(membership.commit_index > 0 && membership.voter_count >= 1);
+    assert!(
+        j_rt.zone_create(ZONE, create_id, "")
+            .await
+            .unwrap()
+            .replayed
+    );
     let again = j_rt
         .zone_join(ZONE, false, JOIN_OP, "")
         .await

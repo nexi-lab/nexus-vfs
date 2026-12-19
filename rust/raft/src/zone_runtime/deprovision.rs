@@ -5,14 +5,17 @@ use crate::zone_manager::read_links_count;
 use crate::zone_op_journal::MountRetirement;
 use lib::rt::block_on_via;
 
-struct RetirementTarget {
+struct DeprovisionView {
     node: ZoneConsensus<FullStateMachine>,
-    binding: MountRetirement,
+    /// The enrolled target this deletion retires. A node that keeps the
+    /// zone's store in the released format has none, and deletes the zone as
+    /// the previous release does.
+    binding: Option<MountRetirement>,
     links: i64,
 }
 
 impl ZoneRuntimeBackend {
-    fn deprovision_view(&self, zone: &str) -> Result<RetirementTarget, ZoneRuntimeError> {
+    fn deprovision_view(&self, zone: &str) -> Result<DeprovisionView, ZoneRuntimeError> {
         let node = self.zm.try_get_node(zone)
             .map_err(|error| ZoneRuntimeError::Unavailable(error.to_string()))?
             .ok_or_else(|| {
@@ -22,7 +25,7 @@ impl ZoneRuntimeBackend {
             })?;
         let (links, target) = block_on_via(
             &self.zm.runtime_handle(),
-            node.confirmed_read(|sm| Ok((read_links_count(sm)?, sm.mount_reference_target()?))),
+            node.confirmed_read(|sm| Ok((read_links_count(sm)?, sm.grant_target()?))),
         )
         .map_err(|error| match error {
             RaftError::ReadBarrierTimeout
@@ -41,17 +44,44 @@ impl ZoneRuntimeBackend {
         }
         let Some(target) = target else {
             require_no_links(zone, links)?;
+            // Retiring a target is a command the previous release cannot
+            // read, and it needs an enrolled target. A node that may not take
+            // this store out of the released format can provide neither.
+            if !node.storage_upgradable() {
+                // That release's record removes no replica whose mount
+                // reader is prepared, so it would delete this zone in part.
+                let kept =
+                    block_on_via(&self.zm.runtime_handle(), node.members_with_mount_reader())
+                        .map_err(|error| {
+                            ZoneRuntimeError::Unavailable(format!(
+                                "cannot confirm the store format of every member of '{zone}': \
+                                 {error}"
+                            ))
+                        })?;
+                if !kept.is_empty() {
+                    return Err(ZoneRuntimeError::RecoveryRequired(format!(
+                        "zone '{zone}' is held by member(s) {kept:?} in a store prepared for \
+                         owned mounts; such a zone is deleted by retiring its mount target, \
+                         which requires that every member may upgrade its store"
+                    )));
+                }
+                return Ok(DeprovisionView {
+                    node,
+                    links,
+                    binding: None,
+                });
+            }
             return Err(ZoneRuntimeError::RecoveryRequired(format!(
                 "zone '{zone}' requires enrollment of its existing mount references before retirement"
             )));
         };
-        Ok(RetirementTarget {
+        Ok(DeprovisionView {
             node,
             links,
-            binding: MountRetirement {
+            binding: Some(MountRetirement {
                 target,
                 operation: *uuid::Uuid::now_v7().as_bytes(),
-            },
+            }),
         })
     }
 
@@ -69,7 +99,7 @@ impl ZoneRuntimeBackend {
         }
         self.resume_operation(id, zone, record)?.ok_or_else(|| {
             ZoneRuntimeError::RecoveryRequired(format!(
-                "operation '{id}' needs its original retirement decision"
+                "operation '{id}' has no recorded deletion to replay"
             ))
         })
     }
@@ -108,9 +138,9 @@ impl ZoneRuntimeBackend {
             }
             result => result,
         };
-        let claim = match &view {
-            Ok(target) => crate::zone_op_journal::ClaimBinding::Retirement(target.binding),
-            Err(_) => crate::zone_op_journal::ClaimBinding::Ordinary,
+        let claim = match view.as_ref().map(|view| view.binding) {
+            Ok(Some(binding)) => crate::zone_op_journal::OperationClaim::Retirement(binding),
+            Ok(None) | Err(_) => crate::zone_op_journal::OperationClaim::Ordinary,
         };
         if let BeginOutcome::AlreadyInProgress(record) = self
             .journal
@@ -128,9 +158,12 @@ impl ZoneRuntimeBackend {
 
         let admission = view.and_then(|view| {
             require_no_links(&req.zone_id, view.links)?;
+            let Some(binding) = view.binding else {
+                return Ok(None);
+            };
             let operation = Operation::Retire {
-                target: view.binding.target,
-                operation: view.binding.operation,
+                target: binding.target,
+                operation: binding.operation,
             };
             let receipt = block_on_via(
                 &self.zm.runtime_handle(),
@@ -142,7 +175,10 @@ impl ZoneRuntimeBackend {
                 ))
             })?;
             match receipt.decision {
-                Decision::Accepted => Ok(view.binding),
+                Decision::Accepted => Ok(Some(binding)),
+                Decision::OriginalReferencesUnresolved => Err(ZoneRuntimeError::RecoveryRequired(format!(
+                    "zone '{}' retains original mounts whose parent references require reconciliation", req.zone_id
+                ))),
                 Decision::InUse => Err(ZoneRuntimeError::Conflict(format!(
                     "zone '{}' has outstanding mount grants",
                     req.zone_id
@@ -163,21 +199,24 @@ impl ZoneRuntimeBackend {
         // Record the deletion FIRST: the epoch must exist in the replicated
         // registry before any replica tears down, so a process crash
         // still leaves the anti-resurrection authority in place.
-        let decision =
-            match deletions.publish_retirement(&req.zone_id, &header.operation_id, binding) {
-                Ok(decision) => decision,
-                Err(e) => {
-                    return self.fail(
-                        &header.operation_id,
-                        ZoneRuntimeError::Internal(e),
-                        "deprovision",
-                        &req.zone_id,
-                    )
-                }
-            };
-        let removed = self
-            .zm
-            .remove_retired_replica(&req.zone_id, decision.replica_deletion());
+        let decision = match deletions.publish_deletion(&req.zone_id, &header.operation_id, binding)
+        {
+            Ok(decision) => decision,
+            Err(e) => {
+                return self.fail(
+                    &header.operation_id,
+                    ZoneRuntimeError::Internal(e),
+                    "deprovision",
+                    &req.zone_id,
+                )
+            }
+        };
+        let removed = match binding {
+            Some(_) => self
+                .zm
+                .remove_retired_replica(&req.zone_id, decision.replica_deletion()),
+            None => self.zm.remove_deleted_zone(&req.zone_id),
+        };
         if let Err(error) = removed {
             tracing::warn!(zone = %req.zone_id, epoch = decision.deletion_epoch, %error,
                 "zone deprovision: local teardown pending");

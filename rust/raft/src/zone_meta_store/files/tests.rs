@@ -59,6 +59,7 @@ fn import_ordinary_file_fixture() {
         None,
         None,
         ZoneLoadPolicy::Only(names.iter().cloned().collect()),
+        true,
     )
     .unwrap();
     let rt = manager.runtime_handle();
@@ -356,6 +357,7 @@ fn ordinary_offset_and_batch_write_preserve_versions_across_mount_aliases() {
         None,
         None,
         crate::raft::ZoneLoadPolicy::Only(vec!["files".into()]),
+        true,
     )
     .unwrap();
     let zone = manager.create_zone("files").unwrap();
@@ -431,18 +433,30 @@ fn ordinary_offset_and_batch_write_preserve_versions_across_mount_aliases() {
     assert_eq!(before.metadata(file).unwrap().unwrap(), first_meta);
     assert_eq!(
         before
-            .content(&first_meta.path, first_meta.content_id.as_deref().unwrap())
+            .content(
+                &first_meta.path,
+                first_meta.content_id.as_deref().unwrap(),
+                contracts::FileRange::WHOLE
+            )
             .unwrap(),
         original
     );
     let after_meta = after.metadata(file).unwrap().unwrap();
     assert_eq!(after_meta.content_id, modified.content_id);
     assert!(before
-        .content(&after_meta.path, after_meta.content_id.as_deref().unwrap())
+        .content(
+            &after_meta.path,
+            after_meta.content_id.as_deref().unwrap(),
+            contracts::FileRange::WHOLE
+        )
         .is_err());
     assert_eq!(
         after
-            .content(&after_meta.path, after_meta.content_id.as_deref().unwrap())
+            .content(
+                &after_meta.path,
+                after_meta.content_id.as_deref().unwrap(),
+                contracts::FileRange::WHOLE
+            )
             .unwrap(),
         expected
     );

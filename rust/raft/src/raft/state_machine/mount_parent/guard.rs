@@ -30,16 +30,22 @@ pub(super) fn overlaps_slot(
 pub(crate) struct MountInventory(ReadOnlyTable<&'static [u8], &'static [u8]>);
 
 impl MountInventory {
-    pub(crate) fn first_mount_path(&self, selected: Option<&str>) -> Result<Option<String>> {
-        if let Some(path) = selected {
-            if let Some(value) = self.0.get(path.as_bytes()).map_err(failed)? {
-                let row =
-                    crate::zone_manager::decode_file_metadata(value.value()).map_err(failed)?;
-                if row.entry_type == crate::zone_manager::DT_MOUNT {
-                    return Ok(Some(path.to_string()));
-                }
-            }
-        }
+    pub(super) fn open(txn: &redb::ReadTransaction) -> Result<Self> {
+        let rows = txn
+            .open_table(TableDefinition::new(super::super::TREE_METADATA))
+            .map_err(failed)?;
+        Ok(Self(rows))
+    }
+
+    pub(crate) fn is_mount_at(&self, path: &str) -> Result<bool> {
+        let Some(value) = self.0.get(path.as_bytes()).map_err(failed)? else {
+            return Ok(false);
+        };
+        let row = crate::zone_manager::decode_file_metadata(value.value()).map_err(failed)?;
+        Ok(row.entry_type == crate::zone_manager::DT_MOUNT)
+    }
+
+    pub(crate) fn first_mount_path(&self) -> Result<Option<String>> {
         Ok(first_mount(&self.0)?.map(|key| String::from_utf8_lossy(key.value()).into_owned()))
     }
 }
@@ -150,10 +156,7 @@ impl FullStateMachine {
 
     pub(crate) fn mount_inventory(&self) -> Result<MountInventory> {
         let txn = self.metadata.raw_db().begin_read().map_err(failed)?;
-        let rows = txn
-            .open_table(TableDefinition::new(self.metadata.name()))
-            .map_err(failed)?;
-        Ok(MountInventory(rows))
+        MountInventory::open(&txn)
     }
 
     pub(in crate::raft::state_machine) fn refuses_parent_namespace_write(

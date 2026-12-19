@@ -91,7 +91,8 @@ fn require_metadata_success(
         CommandResult::Error(error) => Err(MetaStoreError::IOError(format!(
             "{operation} rejected: {error}"
         ))),
-        _ => Err(MetaStoreError::IOError(format!(
+        // The entry committed, and this answer does not say what it did.
+        _ => Err(MetaStoreError::OutcomeUnknown(format!(
             "{operation}: unexpected apply result"
         ))),
     }
@@ -201,6 +202,7 @@ fn register_cache_invalidator(
                 None => return,
             },
             Command::SetMetadata { key, .. }
+            | Command::CreateMetadata { key, .. }
             | Command::CasSetMetadata { key, .. }
             | Command::DeleteMetadata { key }
             | Command::WriteVersionedMetadata { key, .. }
@@ -518,11 +520,11 @@ impl ZoneMetaStore {
 /// `/`" written four times is four chances to write something else. An empty
 /// value is what a record or a peer predating subtrees sends, and what every
 /// non-DT_MOUNT entry carries.
-pub(crate) fn subtree_or_whole_zone(raw: &str) -> String {
+pub(crate) fn subtree_or_whole_zone(raw: &str) -> &str {
     if raw.is_empty() {
-        VFS_ROOT.to_string()
+        VFS_ROOT
     } else {
-        raw.to_string()
+        raw
     }
 }
 
@@ -1546,7 +1548,6 @@ mod tests {
         let node = registry
             .create_zone("corp", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
         let store = ZoneMetaStore::new(node, runtime, "/corp".to_string());
         let path = "/corp/doc.txt";
         let meta = KernelFileMetadata {

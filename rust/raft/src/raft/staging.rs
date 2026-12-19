@@ -12,6 +12,30 @@ pub(super) struct Staging {
 }
 
 impl Staging {
+    /// Publish a complete child of this slot. Both names are durable when this returns.
+    pub(super) fn install(&self, prepared: &Path, destination: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        lib::file_durability::sync_directory(prepared)?;
+        lib::file_durability::install_new_directory(prepared, destination)?;
+        #[cfg(unix)]
+        lib::file_durability::sync_directory(&self.data)
+            .and_then(|()| {
+                lib::file_durability::sync_directory(
+                    destination.parent().expect("installation parent"),
+                )
+            })
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "installed at '{}', parent synchronization failed: {error}",
+                        destination.display()
+                    ),
+                )
+            })?;
+        Ok(())
+    }
+
     pub(super) fn acquire(parent: &Path, destination: &Path) -> io::Result<Self> {
         let workspace = parent.join(".nexus-founder-work");
         if destination

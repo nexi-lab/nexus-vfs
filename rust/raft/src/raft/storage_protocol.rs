@@ -14,6 +14,7 @@ pub(crate) enum StorageProtocol {
     MountReferences,
     ParentMounts,
     MemberReaders,
+    MetadataPresence,
 }
 
 /// Reader floors that must be prepared on every full member joining a managed group.
@@ -27,10 +28,17 @@ pub enum MemberReader {
     MountDeclarations = 32,
     MountWithdrawals = 64,
     PrivateMounts = 256,
+    OriginalMountTarget = 512,
+    OriginalMountAdoption = 1024,
+    OriginalMountReconciliation = 2048,
+    FoundingMountGrants = 4096,
+    MountUnlink = 8192,
+    MountReplacement = 16384,
+    MetadataPresence = 32768,
 }
 
 impl MemberReader {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 14] = [
         Self::Files,
         Self::MountReferences,
         Self::ParentMounts,
@@ -38,6 +46,13 @@ impl MemberReader {
         Self::MountDeclarations,
         Self::MountWithdrawals,
         Self::PrivateMounts,
+        Self::OriginalMountTarget,
+        Self::OriginalMountAdoption,
+        Self::OriginalMountReconciliation,
+        Self::FoundingMountGrants,
+        Self::MountUnlink,
+        Self::MountReplacement,
+        Self::MetadataPresence,
     ];
 
     pub(crate) fn in_mask(mask: u16) -> impl Iterator<Item = Self> {
@@ -55,9 +70,8 @@ impl Command {
     #[cfg(feature = "consensus")]
     pub(crate) fn selects_member_reader(&self) -> bool {
         match self {
-            Self::RequireMemberReader(_)
-            | Self::EnableFileFormat
-            | Self::MountReference(super::mount_references::Operation::Found { .. }) => true,
+            Self::RequireMemberReader(_) | Self::EnableFileFormat => true,
+            Self::MountReference(op) => op.initializes_ledger(),
             Self::ParentMount(op) => op.activates_reader(),
             _ => false,
         }
@@ -81,6 +95,7 @@ impl Command {
             | Self::ReserveNodeIdentity(_)
             | Self::ApplyReplicaIssuance(_)
             | Self::ActivateReplicaControl { .. } => Some(StorageProtocol::ReplicaControl),
+            Self::CreateMetadata { .. } => Some(StorageProtocol::MetadataPresence),
             Self::RequireMemberReader(_) => Some(StorageProtocol::MemberReaders),
             Self::ParentMount(_) => Some(StorageProtocol::ParentMounts),
             Self::MountReference(_) => Some(StorageProtocol::MountReferences),

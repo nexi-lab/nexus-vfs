@@ -15,6 +15,8 @@ use crate::storage::{RedbStore, RedbTree};
 
 use super::{RaftError, Result};
 
+use super::VolumeIdentity;
+
 // Storage tree names
 const RAFT_DB_FILE: &str = "raft.redb";
 const TREE_ENTRIES: &str = "raft_entries";
@@ -53,6 +55,8 @@ const KEY_LOG_BOUNDARY_TERM: &[u8] = b"log_boundary_term";
 ///     └── first_index -> u64
 /// ```
 ///
+/// Cloned handles refer to the same redb database and tables.
+#[derive(Clone)]
 pub struct RaftStorage {
     /// Underlying redb store.
     store: RedbStore,
@@ -60,6 +64,36 @@ pub struct RaftStorage {
     entries: RedbTree,
     /// Tree for raft state.
     state: RedbTree,
+    upgrade: StorageUpgrade,
+}
+
+/// Whether a node's stores may leave the format the previous release reads.
+///
+/// That release refuses a store whose reader floor was raised, so a raise
+/// ends the way back to it. A node's registry shares one of these with every
+/// store it opens. A store that has already left the released format may be
+/// raised further without it.
+#[derive(Clone, Debug)]
+pub struct StorageUpgrade(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl StorageUpgrade {
+    pub fn refused() -> Self {
+        Self(Default::default())
+    }
+
+    pub fn allowed() -> Self {
+        let upgrade = Self::refused();
+        upgrade.allow();
+        upgrade
+    }
+
+    pub fn allow(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_allowed(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// The local durable state and log bounds of a stopped Raft replica.
@@ -96,7 +130,8 @@ fn last_entry_index(first: u64, last_key: Option<&[u8]>) -> Result<u64> {
 }
 
 impl RaftStorage {
-    /// Create a new Raft storage instance.
+    /// Create a new Raft storage instance. Nothing governs its format until
+    /// its node attaches a policy with [`Self::governed_by`].
     ///
     /// # Arguments
     /// * `store` - The redb store to use for persistence
@@ -108,6 +143,7 @@ impl RaftStorage {
             store,
             entries,
             state,
+            upgrade: StorageUpgrade::allowed(),
         };
 
         // Existing stores need only a read. Initialization checks the current
@@ -126,38 +162,54 @@ impl RaftStorage {
     /// Appends `raft.redb` to the path so callers can pass a directory
     /// (sled used the path as a directory; redb uses it as a file).
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let store = RedbStore::open(path.as_ref().join(RAFT_DB_FILE))?;
+        let store = RedbStore::open(Self::database_path(path.as_ref()))?;
         Self::new(store)
+    }
+
+    /// Let `upgrade` decide whether this store may leave the released format.
+    pub fn governed_by(mut self, upgrade: StorageUpgrade) -> Self {
+        self.upgrade = upgrade;
+        self
+    }
+
+    pub(crate) fn upgrade_policy(&self) -> StorageUpgrade {
+        self.upgrade.clone()
+    }
+
+    /// Database file containing this replica's Raft log and HardState.
+    pub fn database_path(directory: &std::path::Path) -> std::path::PathBuf {
+        directory.join(RAFT_DB_FILE)
     }
 
     /// Read one durable image without initializing or repairing the source.
     #[cfg(all(feature = "grpc", has_protos))]
     pub fn inspect(path: &std::path::Path) -> Result<StoppedRaftState> {
-        super::zone_persistence::ColdRead::Audit.read(&path.join(RAFT_DB_FILE), |txn| {
-            let db_error = |err: redb::StorageError| RaftError::Storage(err.to_string());
-            let open = |name| {
-                txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(name))
-                    .map_err(|err| RaftError::Storage(err.to_string()))
-            };
-            let state = open(TREE_STATE)?;
-            let entries = open(TREE_ENTRIES)?;
-            let hard = state.get(KEY_HARD_STATE).map_err(db_error)?;
-            let conf = state.get(KEY_CONF_STATE).map_err(db_error)?;
-            let first = state.get(KEY_FIRST_INDEX).map_err(db_error)?;
-            let first_index =
-                reader_format::LogBoundary::decode(first.as_ref().map(|v| v.value()))?.index;
-            let last = entries.last().map_err(db_error)?;
-            Ok(StoppedRaftState {
-                state: decode_raft_state(
-                    hard.as_ref().map(|v| v.value()),
-                    conf.as_ref().map(|v| v.value()),
-                )?,
-                first_index,
-                last_index: last_entry_index(
-                    first_index,
-                    last.as_ref().map(|(key, _)| key.value()),
-                )?,
-            })
+        super::zone_persistence::ColdRead::Audit
+            .read(&Self::database_path(path), Self::inspect_transaction)
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn inspect_transaction(txn: redb::ReadTransaction) -> Result<StoppedRaftState> {
+        let db_error = |err: redb::StorageError| RaftError::Storage(err.to_string());
+        let open = |name| {
+            txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(name))
+                .map_err(|err| RaftError::Storage(err.to_string()))
+        };
+        let state = open(TREE_STATE)?;
+        let entries = open(TREE_ENTRIES)?;
+        let hard = state.get(KEY_HARD_STATE).map_err(db_error)?;
+        let conf = state.get(KEY_CONF_STATE).map_err(db_error)?;
+        let first = state.get(KEY_FIRST_INDEX).map_err(db_error)?;
+        let first_index =
+            reader_format::LogBoundary::decode(first.as_ref().map(|v| v.value()))?.index;
+        let last = entries.last().map_err(db_error)?;
+        Ok(StoppedRaftState {
+            state: decode_raft_state(
+                hard.as_ref().map(|v| v.value()),
+                conf.as_ref().map(|v| v.value()),
+            )?,
+            first_index,
+            last_index: last_entry_index(first_index, last.as_ref().map(|(key, _)| key.value()))?,
         })
     }
 
@@ -712,15 +764,43 @@ mod tests {
     }
 
     #[test]
+    fn founding_namespace_metadata_is_staged_once_and_committed_by_election() {
+        use crate::raft::Command;
+        let (store, directory) = create_test_storage();
+        let root = |image: &[u8]| Some(("/".to_owned(), image.to_vec()));
+        let volume = VolumeIdentity::Identified([17; 16]);
+        store
+            .bootstrap_empty_store(41, Some(volume), root(b"original"))
+            .unwrap();
+        drop(store);
+        let store = RaftStorage::open(directory.path()).unwrap();
+        store
+            .bootstrap_empty_store(42, None, root(b"replacement"))
+            .unwrap();
+        let state = store.initial_state().unwrap();
+        assert_eq!(state.hard_state.commit, 1);
+        assert_eq!(state.conf_state.voters, [41]);
+        assert_eq!(store.last_index().unwrap(), 3);
+        let entry = store.get_entry(3).unwrap().unwrap();
+        assert!(matches!(Command::from_log_data(&entry.data).unwrap().1,
+            Command::SetMetadata { key, value } if key == "/" && value == b"original"));
+        assert_eq!(store.member_reader_mask().unwrap(), 0);
+    }
+
+    #[test]
     fn only_a_fresh_founder_can_stage_a_mount_identity_before_election() {
         use crate::raft::{mount_references::Operation, Command};
         let (store, directory) = create_test_storage();
         let original = [13; 16];
-        store.bootstrap_empty_store(41, Some(original)).unwrap();
+        store
+            .bootstrap_empty_store(41, Some(VolumeIdentity::MountTarget(original)), None)
+            .unwrap();
         drop(store);
 
         let store = RaftStorage::open(directory.path()).unwrap();
-        store.bootstrap_empty_store(42, Some([27; 16])).unwrap();
+        store
+            .bootstrap_empty_store(42, Some(VolumeIdentity::MountTarget([27; 16])), None)
+            .unwrap();
         let state = store.initial_state().unwrap();
         assert_eq!(state.hard_state.commit, 1);
         assert_eq!(state.conf_state.voters, vec![41]);
@@ -732,8 +812,10 @@ mod tests {
             Command::MountReference(Operation::Found { target }) if target == original));
 
         let (legacy, _directory) = create_test_storage();
-        legacy.bootstrap_empty_store(41, None).unwrap();
-        legacy.bootstrap_empty_store(41, Some(original)).unwrap();
+        legacy.bootstrap_empty_store(41, None, None).unwrap();
+        legacy
+            .bootstrap_empty_store(41, Some(VolumeIdentity::MountTarget(original)), None)
+            .unwrap();
         assert_eq!(legacy.last_index().unwrap(), 1);
         assert!(!legacy.mount_reference_reader_required().unwrap());
     }

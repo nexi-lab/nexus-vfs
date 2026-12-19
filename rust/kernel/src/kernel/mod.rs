@@ -80,6 +80,31 @@ impl<T: ?Sized> RwLockExt<T> for RwLock<T> {
 /// generated module surface is shared.
 pub mod vfs_proto {
     tonic::include_proto!("nexus.grpc.vfs");
+
+    macro_rules! mount_parent_selector {
+        ($request:ident, $wire:ident) => {
+            impl From<&str> for $wire::Parent {
+                fn from(zone: &str) -> Self {
+                    Self::ParentZoneId(zone.to_owned())
+                }
+            }
+
+            impl $request {
+                /// Logical zone for path authorization and optional expected namespace.
+                pub fn mount_parent(&self) -> (&str, Option<&str>) {
+                    match &self.parent {
+                        Some($wire::Parent::ParentZoneId(zone)) => (zone, None),
+                        Some($wire::Parent::ParentNamespace(parent)) => {
+                            (&parent.zone_id, Some(&parent.parent_id))
+                        }
+                        None => ("", None),
+                    }
+                }
+            }
+        };
+    }
+    mount_parent_selector!(ZoneMountRequest, zone_mount_request);
+    mount_parent_selector!(ZoneUnmountRequest, zone_unmount_request);
 }
 
 // ── Per-syscall-family submodules ──────────────────────────────────
@@ -104,6 +129,7 @@ mod stream_address;
 pub use stream_address::IoTarget;
 pub(crate) use stream_address::StreamAddress;
 mod file_mount;
+pub use file_mount::{PublishedFileLocation, PublishedFileRoute};
 mod locks;
 mod mount;
 mod native_lookup;
@@ -111,12 +137,13 @@ pub use native_lookup::NativeSourcePath;
 mod observability;
 mod peer_content;
 mod plugins;
+mod pre_image;
 mod readdir;
 pub use readdir::{NativeDirectoryObservation, PeerDirectory, SelectedDirectory};
 mod rename_drain;
 mod stat;
 pub use stat::PreparedStat;
-pub use syscall_impl::PreparedRead;
+pub use syscall_impl::{MountedFileRead, PreparedRead};
 pub mod syscall;
 pub mod syscall_async;
 mod syscall_impl;
@@ -136,6 +163,7 @@ pub enum KernelError {
     InvalidPath(String),
     FileNotFound(String),
     FileExists(String),
+    AmbiguousPath(String),
     IOError(String),
     TrieError(String),
     // IPC error variants
@@ -219,6 +247,7 @@ impl std::fmt::Display for KernelError {
             Self::InvalidPath(m) => write!(f, "invalid path: {m}"),
             Self::FileNotFound(p) => write!(f, "file not found: {p}"),
             Self::FileExists(p) => write!(f, "file exists: {p}"),
+            Self::AmbiguousPath(p) => write!(f, "multiple sources claim {p}"),
             Self::IOError(m) => write!(f, "{m}"),
             Self::TrieError(m) => write!(f, "path trie error: {m}"),
             Self::PipeFull(m) => write!(f, "pipe full: {m}"),
@@ -1358,12 +1387,20 @@ impl Kernel {
         path: &str,
         zone_id: &str,
     ) -> Result<Option<String>, KernelError> {
-        for (end, _) in path.match_indices('/').skip(1) {
-            let ancestor = &path[..end];
-            let route = self.vfs_router.try_route(ancestor, zone_id).map_err(|e| {
+        self.routed_directory_link_target(path, zone_id, None)
+    }
+
+    fn routed_directory_link_target(
+        &self,
+        path: &str,
+        zone_id: &str,
+        route: Option<&crate::vfs_router::RouteResult>,
+    ) -> Result<Option<String>, KernelError> {
+        Self::first_directory_link(path, 0, route, |ancestor| {
+            let selected = self.vfs_router.try_route(ancestor, zone_id).map_err(|e| {
                 KernelError::from_metastore(&e, format!("route ancestor {ancestor}: {e}"))
             })?;
-            let entry = match route {
+            Ok(match selected {
                 Some(route) => self
                     .with_metastore_route(&route, |ms| ms.get(ancestor))
                     .transpose()
@@ -1372,6 +1409,39 @@ impl Kernel {
                     })?
                     .flatten(),
                 None => self.metastore_get(ancestor)?,
+            })
+        })
+    }
+
+    fn first_directory_link(
+        path: &str,
+        surface_len: usize,
+        route: Option<&crate::vfs_router::RouteResult>,
+        mut read: impl FnMut(&str) -> Result<Option<crate::meta_store::FileMetadata>, KernelError>,
+    ) -> Result<Option<String>, KernelError> {
+        // The applied namespace selected the deepest mount on this spelling.
+        // Its captured adapter maps every remaining prefix in the same surface.
+        let captured = route.and_then(|route| {
+            let surface = route.visible_mount_point().trim_end_matches('/');
+            let suffix = path.strip_prefix(surface)?;
+            suffix
+                .starts_with('/')
+                .then_some((surface.len(), route.metastore.as_deref()))
+        });
+        for (end, _) in path
+            .match_indices('/')
+            .filter(|(end, _)| *end > surface_len)
+        {
+            let ancestor = &path[..end];
+            let entry = match captured {
+                Some((floor, store)) if end >= floor => store
+                    .map(|s| s.get(ancestor))
+                    .transpose()
+                    .map_err(|e| {
+                        KernelError::from_metastore(&e, format!("read link at {ancestor}: {e}"))
+                    })?
+                    .flatten(),
+                _ => read(ancestor)?,
             };
             if let Some(entry) = entry {
                 if let Some(target) = Self::dt_link_target(ancestor, &entry)? {

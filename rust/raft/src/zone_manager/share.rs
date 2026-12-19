@@ -1,7 +1,8 @@
 //! Copy namespace entries and publish nested mounts in the destination zone.
 use super::*;
 use crate::raft::metadata_image::overlay_fields;
-use crate::raft::mount_parent::{NamespaceView, SelectedMount, Status};
+use crate::raft::mount_parent::{SelectedMount, Status};
+use crate::raft::NamespaceView;
 
 struct CopiedMount {
     path: String,
@@ -115,8 +116,13 @@ impl ZoneManager {
         }
         let prefix = normalize_subtree_prefix(prefix)?;
         let rt = self.rt().handle();
+        // The copy skips what the destination already holds and then writes
+        // to it, so the destination is read at a quorum-confirmed point.
         let copy = SubtreeCopy::from_views(
-            bridge_block_on(rt, source.confirmed_read(FullStateMachine::namespace_view))?,
+            bridge_block_on(
+                rt,
+                source.confirmed_unless_released(FullStateMachine::namespace_view),
+            )?,
             bridge_block_on(rt, node.confirmed_read(FullStateMachine::namespace_view))?,
             parent_zone_id,
             new_zone_id,

@@ -93,6 +93,7 @@ impl StorageError {
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
+type ByteRange = redb::Range<'static, &'static [u8], &'static [u8]>;
 
 /// Compute the successor of a byte prefix for range scans.
 ///
@@ -129,17 +130,33 @@ impl RedbStore {
     ///
     /// Creates parent directories if they don't exist (matching sled behavior).
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref();
+        Self::open_with(path.as_ref(), lib::redb_storage::open_or_create)
+    }
+
+    #[cfg(feature = "grpc")]
+    pub(crate) fn open_existing(path: &Path) -> Result<Self> {
+        Self::open_with(path, |path, builder| builder.open(path))
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn from_locked_backend(
+        path: &Path,
+        backend: redb::backends::FileBackend,
+    ) -> Result<Self> {
+        Self::open_with(path, |_, builder| builder.create_with_backend(backend))
+    }
+
+    fn open_with(
+        path: &Path,
+        open: impl FnOnce(&Path, &redb::Builder) -> std::result::Result<Database, redb::DatabaseError>,
+    ) -> Result<Self> {
         let cache_bytes = std::env::var("NEXUS_REDB_CACHE_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(64)
             * 1024
             * 1024;
-        let db = lib::redb_storage::open_or_create(
-            path,
-            Database::builder().set_cache_size(cache_bytes),
-        )?;
+        let db = open(path, Database::builder().set_cache_size(cache_bytes))?;
         Ok(Self {
             db: Arc::new(db),
             #[cfg(all(feature = "grpc", has_protos))]
@@ -620,46 +637,44 @@ impl RedbTree {
         self.collect_prefix(prefix).into_iter()
     }
 
-    /// Internal: collect prefix scan entries.
+    /// Open an ordered prefix range pinned to one redb read transaction.
+    /// The range can be consumed after releasing the Raft state-machine lock.
+    pub(crate) fn prefix_snapshot(&self, prefix: &[u8]) -> Result<Option<ByteRange>> {
+        Self::prefix_snapshot_in(&self.db.begin_read()?, self.name(), prefix)
+    }
+
+    fn prefix_snapshot_in(
+        txn: &redb::ReadTransaction,
+        name: &str,
+        prefix: &[u8],
+    ) -> Result<Option<ByteRange>> {
+        let table = match txn.open_table(TableDefinition::<&[u8], &[u8]>::new(name)) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let entries = match prefix_upper_bound(prefix) {
+            Some(upper) => table.range::<&[u8]>(prefix..upper.as_slice()),
+            None => table.range::<&[u8]>(prefix..),
+        };
+        Ok(Some(entries?))
+    }
+
     fn collect_prefix(&self, prefix: &[u8]) -> Vec<Result<(Vec<u8>, Vec<u8>)>> {
-        let read_txn = match self.db.begin_read() {
-            Ok(txn) => txn,
-            Err(e) => return vec![Err(e.into())],
-        };
-        let table = match read_txn.open_table(self.table_def()) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return vec![],
-            Err(e) => return vec![Err(e.into())],
-        };
-
-        // Compute range: [prefix, prefix_upper_bound)
-        let result = if let Some(upper) = prefix_upper_bound(prefix) {
-            table.range::<&[u8]>(prefix..upper.as_slice())
-        } else {
-            // Prefix is all 0xFF — scan from prefix to end
-            table.range::<&[u8]>(prefix..)
-        };
-
-        match result {
-            Ok(iter) => iter
-                .map(|result| match result {
-                    Ok(entry) => {
-                        let (k, v) = entry;
-                        Ok((k.value().to_vec(), v.value().to_vec()))
-                    }
-                    Err(e) => Err(StorageError::Storage(e)),
+        match self.prefix_snapshot(prefix) {
+            Ok(range) => range
+                .into_iter()
+                .flatten()
+                .map(|entry| {
+                    let (key, value) = entry?;
+                    Ok((key.value().to_vec(), value.value().to_vec()))
                 })
                 .collect(),
-            Err(e) => vec![Err(StorageError::Storage(e))],
+            Err(error) => vec![Err(error)],
         }
     }
 
-    /// Process entries matching a prefix within a transaction scope (zero-copy).
-    ///
-    /// Unlike `scan_prefix()` which materializes all results, this processes
-    /// entries in-place without copying key/value bytes. Use for performance-
-    /// sensitive operations like compaction where results don't need to outlive
-    /// the transaction.
+    /// Process entries matching a prefix inside one read transaction, without copying.
     pub fn for_each_prefix<F>(&self, prefix: &[u8], f: F) -> Result<()>
     where
         F: FnMut(&[u8], &[u8]) -> Result<bool>,
@@ -676,32 +691,16 @@ impl RedbTree {
     where
         F: FnMut(&[u8], &[u8]) -> Result<bool>,
     {
-        let table = match txn.open_table(TableDefinition::<&[u8], &[u8]>::new(name)) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-
-        let result = if let Some(upper) = prefix_upper_bound(prefix) {
-            table.range::<&[u8]>(prefix..upper.as_slice())
-        } else {
-            table.range::<&[u8]>(prefix..)
-        };
-
-        match result {
-            Ok(iter) => {
-                for entry_result in iter {
-                    let entry = entry_result.map_err(StorageError::Storage)?;
-                    let (k, v) = entry;
-                    let should_continue = f(k.value(), v.value())?;
-                    if !should_continue {
-                        break;
-                    }
-                }
-                Ok(())
+        for entry in Self::prefix_snapshot_in(txn, name, prefix)?
+            .into_iter()
+            .flatten()
+        {
+            let (key, value) = entry?;
+            if !f(key.value(), value.value())? {
+                break;
             }
-            Err(e) => Err(StorageError::Storage(e)),
         }
+        Ok(())
     }
 
     /// Process all entries within a transaction scope (zero-copy).
@@ -1221,6 +1220,25 @@ mod tests {
         .unwrap();
 
         assert_eq!(collected.len(), 3);
+    }
+
+    #[test]
+    fn prefix_snapshot_remains_at_its_original_revision_while_writes_continue() {
+        let store = RedbStore::open_temporary().unwrap();
+        let tree = store.tree("registrations").unwrap();
+        tree.set(b"agent:one", b"first").unwrap();
+        tree.set(b"other:one", b"outside").unwrap();
+        let snapshot = tree.prefix_snapshot(b"agent:").unwrap().unwrap();
+
+        tree.set(b"agent:one", b"updated").unwrap();
+        tree.set(b"agent:two", b"second").unwrap();
+        let entries: Vec<_> = snapshot
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value().to_vec(), value.value().to_vec())
+            })
+            .collect();
+        assert_eq!(entries, [(b"agent:one".to_vec(), b"first".to_vec())]);
     }
 
     #[test]

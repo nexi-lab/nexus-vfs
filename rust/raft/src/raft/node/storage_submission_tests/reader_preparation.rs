@@ -20,7 +20,7 @@ async fn prepare<S: StateMachine + 'static>(
 
 #[tokio::test]
 async fn follower_preparation_is_durable_without_a_log_or_activation_change() {
-    let (handle, mut driver, directory) = node(MembershipPolicy::Managed);
+    let (handle, mut driver, directory) = stepped_down(MembershipPolicy::Managed).await;
     assert!(!handle.is_leader());
     assert!(!driver
         .raw_node

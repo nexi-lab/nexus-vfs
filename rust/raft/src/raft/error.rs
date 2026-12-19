@@ -84,6 +84,14 @@ pub enum RaftError {
     #[error("unsupported operation: {0}")]
     UnsupportedOperation(&'static str),
 
+    /// The store is in the format the previous release reads, and its node
+    /// was not allowed to take it out of that format.
+    #[error(
+        "storage upgrade not allowed: the previous release could no longer open this store \
+         (pass --allow-storage-upgrade to permit it)"
+    )]
+    StorageUpgradeNotAllowed,
+
     /// The actor channel was closed (driver dropped).
     #[error("raft actor channel closed")]
     ChannelClosed,
@@ -167,6 +175,18 @@ impl RaftError {
         match self {
             Self::NotLeader { .. } | Self::ProposalRejected(_) => self,
             error => Self::ProposalRejected(error.to_string()),
+        }
+    }
+
+    /// Preserve storage admission failures across eager, lazy and join opens.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn zone_open(
+        error: crate::transport::TransportError,
+        context: impl std::fmt::Display,
+    ) -> Self {
+        match error {
+            crate::transport::TransportError::DataDirLocked(path) => Self::DataDirLocked(path),
+            other => Self::Raft(format!("{context}: {other}")),
         }
     }
 

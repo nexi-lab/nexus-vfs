@@ -122,13 +122,13 @@ impl FileView {
         Self::read_bound(&rows, id, root, offset, length)
     }
 
-    pub fn head_body(&self, path: &str, id: &str) -> Result<Vec<u8>> {
+    pub fn head_body(&self, path: &str, id: &str, range: contracts::FileRange) -> Result<Vec<u8>> {
         let rows = self
             .txn
             .open_table(TableDefinition::<&[u8], &[u8]>::new(&self.table_name))
             .map_err(failed)?;
         let root = bound(&rows, path)?;
-        Self::read_bound(&rows, id, root.as_ref(), 0, None)
+        Self::read_bound(&rows, id, root.as_ref(), range.offset, range.length)
     }
 
     pub(super) fn read_bound(
@@ -155,8 +155,9 @@ impl FileView {
         let Object::Published { size, stage, .. } = descriptor else {
             return Err(failed("import incomplete"));
         };
-        let mut cursor = offset.min(size);
-        let end = length.map_or(size, |len| cursor.saturating_add(len).min(size));
+        let span = contracts::FileRange { offset, length }.within(size);
+        let mut cursor = span.start;
+        let end = span.end;
         let mut data = Vec::new();
         data.try_reserve_exact(usize::try_from(end - cursor).map_err(failed)?)
             .map_err(failed)?;

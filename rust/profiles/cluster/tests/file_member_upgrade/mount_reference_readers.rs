@@ -1,6 +1,5 @@
 //! The same configured learner and Node certificate return from both sides of an upgrade.
 use super::*;
-use common::copy_stopped_data;
 use nexus_raft::{raft::ReplicaPreparationError, transport::call_join_zone_rpc};
 
 #[test]
@@ -52,7 +51,7 @@ fn mount_reference_reader_rechecks_a_returning_learner_on_its_original_network_i
         await_local_marker(&mut learner, "offline-write").await;
         drop(learner);
         drop(resumed);
-        copy_stopped_data(&rolling.data, &old_disk);
+        common::copy_stopped_data(&rolling.data, &old_disk);
 
         let current = rolling.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
         let mut learner = client(&learner_url, &config).await;
@@ -119,7 +118,8 @@ fn mount_reference_reader_rechecks_a_returning_learner_on_its_original_network_i
             await_local_marker(&mut reader, "surviving-majority").await;
         }
     });
-    drop((recovered, additional));
+    runtime.block_on(recovered.stop());
+    drop(additional);
     let disk = RaftStorage::open(rolling.data.join(ZONE).join("raft")).unwrap();
     assert!(disk.mount_reference_reader_required().unwrap());
     assert!(!disk.file_reader_required().unwrap());
