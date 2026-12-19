@@ -234,6 +234,16 @@ impl Member {
         daemon
     }
 
+    /// Start a joiner before its namespace is ready, so a test can interrupt boot.
+    pub fn spawn_discovering(&self, binary: &str, seeds: &[&Self]) -> Daemon {
+        let peers = seeds
+            .iter()
+            .map(|member| member.address.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        self.spawn(binary, ("NEXUS_PEERS", &peers))
+    }
+
     pub fn spawn(&self, binary: &str, topology: (&str, &str)) -> Daemon {
         let host = nexus_raft::node_storage::host_directory(&self.data).unwrap();
         let flag = if host == self.data {
