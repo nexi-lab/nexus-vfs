@@ -75,13 +75,6 @@ async fn test_async_bootstrap_1voter_then_join() {
     // Node A: create 1-voter root zone.  Self-elects as leader by
     // construction (quorum=1).
     let zone_a = zm_a.create_zone("root").expect("create root on A");
-    // Wait for self-campaign to land.
-    for _ in 0..100 {
-        if zone_a.is_leader() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     assert!(zone_a.is_leader(), "A must self-elect on 1-voter create");
 
     // Step 1: B registers root locally (skip_bootstrap=true) so its
@@ -180,12 +173,6 @@ async fn test_share_join_learner_survives_joiner_wipe_rejoin() {
     let zone_owner = zm_owner
         .create_zone("sharedzone")
         .expect("create sharedzone on owner");
-    for _ in 0..100 {
-        if zone_owner.is_leader() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     assert!(
         zone_owner.is_leader(),
         "owner must self-elect on 1-voter create"

@@ -1,6 +1,7 @@
 //! Actual replica transport carries only the zone admitted by the controller.
 
 use super::*;
+use kernel::kernel::vfs_proto::zone_mount_request::Target::TargetZoneId;
 use lib::transport_primitives::{create_peer_channel, ClientConfig, SharedTlsConfig, TlsConfig};
 use nexus_raft::transport::proto::JoinZoneRequest;
 use nexus_raft::transport::{generate_node_cert, generate_user_replica_cert, generate_zone_ca};
@@ -37,6 +38,7 @@ fn start_with_peers(
         Some(format!("https://{address}")),
         None,
     )
+    .inspect(|manager| manager.allow_storage_upgrade())
 }
 
 async fn api(
@@ -246,9 +248,9 @@ async fn check_owner_replica_mount(managed_founder: bool) {
     let worker = Arc::clone(&backend);
     let mount = ZoneMountRequest {
         mutation: header("local-mount"),
-        parent_zone_id: contracts::ROOT_ZONE_ID.into(),
+        parent: Some(contracts::ROOT_ZONE_ID.into()),
         mount_path: "/shared".into(),
-        target_zone_id: AGENT_ZONE.into(),
+        target: Some(TargetZoneId(AGENT_ZONE.into())),
         ..Default::default()
     };
     let source = if managed_founder {
@@ -294,7 +296,7 @@ async fn check_owner_replica_mount(managed_founder: bool) {
     let worker = Arc::clone(&backend);
     let unmount = ZoneUnmountRequest {
         mutation: header("local-unmount"),
-        parent_zone_id: contracts::ROOT_ZONE_ID.into(),
+        parent: Some(contracts::ROOT_ZONE_ID.into()),
         mount_path: "/shared".into(),
         ..Default::default()
     };

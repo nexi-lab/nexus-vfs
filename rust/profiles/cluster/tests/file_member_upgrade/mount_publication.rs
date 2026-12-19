@@ -1,6 +1,5 @@
 //! A parent keeps serving its own namespace when a separate target loses quorum.
 use super::*;
-use nexus_raft::raft::mount_references::{Decision, Operation};
 
 const PARENT: &str = "mount-parent";
 const ALIAS: &str = "/shared-library";
@@ -51,21 +50,7 @@ fn exercise_publication(binary: &str, managed_target: bool) {
         ..Default::default()
     };
     if managed_target {
-        let manager = founder.open_manager();
-        let target = manager.create_zone(ZONE).unwrap();
-        assert!(target.wait_for_leader(TIMEOUT));
-        let node = target.consensus_node();
-        let found = target
-            .runtime_handle()
-            .block_on(node.commit_mount_reference(Operation::Found { target: [31; 16] }))
-            .unwrap();
-        assert_eq!(found.decision, Decision::Accepted);
-        drop((target, node));
-        manager.shutdown();
-
-        let joining = peer.open_manager();
-        joining.join_zone(ZONE, true).unwrap();
-        joining.shutdown();
+        super::managed_mount_target::found_target(&founder, &peer, [31; 16]);
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -174,11 +159,15 @@ fn exercise_publication(binary: &str, managed_target: bool) {
         let row = read_alias(&mut observer).await.unwrap();
         assert_eq!(row.entry_type, i32::from(kernel::meta_store::DT_MOUNT));
         assert_eq!(row.target_zone_id, ZONE);
-        let refused = operator
+        // The member that leads a mounted target decides its retirement, and
+        // either voter may lead after both restarted.
+        let (leader, ..) = elected(&[&founder, &peer], &config).await;
+        let refused = super::managed_mount_target::public_api(leader)
+            .await
             .zone_deprovision(ZONE, "protect-mounted-target", "")
             .await
             .unwrap_err();
-        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
         let released = operator.zone_unmount(PARENT, ALIAS, "release-first-generation", "").await.unwrap();
         assert_eq!(released.outcome, "UNMOUNTED");
         assert_eq!(released.mount.as_ref().unwrap().i_links_count, 0);
@@ -202,11 +191,19 @@ async fn a_prior_reader_cannot_reopen_a_parent_with_committed_public_receipts() 
     let previous = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
     let directory = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
-    let founder = Member::new(directory.path(), 41, &ca, &key);
+    let mut founder = Member::new(directory.path(), 41, &ca, &key);
     let config = ClientConfig {
         tls: lib::transport_primitives::SharedTlsConfig::new(Some(founder.tls.clone())),
         ..Default::default()
     };
+    // The home is founded before its operator allows the storage upgrade. A
+    // founder that may upgrade owns its startup mounts, which takes `root` and
+    // the boot zone out of the released format, and the earlier daemon then
+    // serves nothing. Founded without the option, those mounts are flat and
+    // stay flat, so only the parent and its target leave that format below.
+    founder.env.push((common::STORAGE_UPGRADE, "false".into()));
+    drop(super::managed_mount_target::reopen_public_api(&founder, common::bin()).await);
+    founder.env.pop();
     let original = {
         let (_daemon, mut operator) =
             super::managed_mount_target::reopen_public_api(&founder, common::bin()).await;

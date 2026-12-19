@@ -1,8 +1,46 @@
 //! Isolate the lookup cost in a single stored read view after repeated source imports.
-use super::super::{page, FullStateMachine, ImportPage, Object, PAGE};
+use super::super::{object, page, FullStateMachine, ImportPage, Object, PAGE};
 use super::{binding, imported};
 use crate::storage::RedbStore;
 use std::time::Instant;
+
+#[test]
+fn a_head_range_only_requires_the_extents_it_intersects() {
+    let db = RedbStore::open_temporary().unwrap();
+    let state = FullStateMachine::new(&db).unwrap();
+    let txn = db.raw().begin_write().unwrap();
+    {
+        let mut rows = txn
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                state.file_versions.name(),
+            ))
+            .unwrap();
+        let descriptor = Object::Published {
+            size: 2 * PAGE as u64 + 1,
+            stage: 3,
+        };
+        rows.insert(
+            object("book").as_slice(),
+            descriptor.encode().unwrap().as_slice(),
+        )
+        .unwrap();
+        // Leave the first extent absent so a whole-file fetch cannot satisfy the read.
+        rows.insert(page(3, PAGE as u64).as_slice(), vec![7; PAGE].as_slice())
+            .unwrap();
+        rows.insert(page(3, 2 * PAGE as u64).as_slice(), &[9][..])
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    let view = state.file_view().unwrap();
+    let range = contracts::FileRange {
+        offset: 2 * PAGE as u64 - 1,
+        length: Some(2),
+    };
+    assert_eq!(view.head_body("/book", "book", range).unwrap(), [7, 9]);
+    assert!(view
+        .head_body("/book", "book", contracts::FileRange::WHOLE)
+        .is_err());
+}
 
 #[test]
 #[ignore = "measure imported body lookups on an idle host"]
@@ -71,7 +109,7 @@ fn lookup_with_interrupted_revisions() {
                 let read = if method == 0 {
                     view.file_body(handle, 0, None)
                 } else {
-                    view.head_body(path, handle)
+                    view.head_body(path, handle, contracts::FileRange::WHOLE)
                 }
                 .unwrap();
                 let elapsed = start.elapsed();

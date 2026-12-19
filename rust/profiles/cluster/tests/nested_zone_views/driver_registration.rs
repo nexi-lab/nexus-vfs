@@ -55,19 +55,24 @@ impl ObjectStore for OpeningDisk {
     }
 }
 
-#[test]
-fn a_delayed_driver_open_cannot_replace_a_recreated_mount() {
-    open_across_recreation("/shelf");
+in_each_store_format!(
+    a_delayed_driver_open_cannot_replace_a_recreated_mount,
+    an_unrelated_recreated_mount_preserves_a_delayed_driver_open,
+    an_export_open_cannot_attach_through_a_withdrawn_and_recreated_alias,
+    an_opening_export_allows_a_disk_in_an_independent_zone_to_attach,
+);
+
+fn a_delayed_driver_open_cannot_replace_a_recreated_mount(storage_upgrade: bool) {
+    open_across_recreation("/shelf", storage_upgrade);
 }
 
-#[test]
-fn an_unrelated_recreated_mount_preserves_a_delayed_driver_open() {
-    open_across_recreation("/other");
+fn an_unrelated_recreated_mount_preserves_a_delayed_driver_open(storage_upgrade: bool) {
+    open_across_recreation("/other", storage_upgrade);
 }
 
-fn open_across_recreation(recreated: &str) {
+fn open_across_recreation(recreated: &str, storage_upgrade: bool) {
     let state = tempfile::tempdir().unwrap();
-    let (manager, kernel) = mounted_library(state.path());
+    let (manager, kernel) = mounted_library(state.path(), storage_upgrade);
     let ctx = OperationContext::new("owner", "root", true, None, true);
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
@@ -126,10 +131,9 @@ fn open_across_recreation(recreated: &str) {
     manager.shutdown();
 }
 
-#[test]
-fn an_export_open_cannot_attach_through_a_withdrawn_and_recreated_alias() {
+fn an_export_open_cannot_attach_through_a_withdrawn_and_recreated_alias(storage_upgrade: bool) {
     let state = tempfile::tempdir().unwrap();
-    let (manager, kernel) = mounted_library(state.path());
+    let (manager, kernel) = mounted_library(state.path(), storage_upgrade);
     let ctx = OperationContext::new("owner", "root", true, None, true);
     let disk = tempfile::tempdir().unwrap();
     std::fs::write(disk.path().join("ledger"), b"local export").unwrap();
@@ -169,10 +173,9 @@ fn an_export_open_cannot_attach_through_a_withdrawn_and_recreated_alias() {
     manager.shutdown();
 }
 
-#[test]
-fn an_opening_export_allows_a_disk_in_an_independent_zone_to_attach() {
+fn an_opening_export_allows_a_disk_in_an_independent_zone_to_attach(storage_upgrade: bool) {
     let state = tempfile::tempdir().unwrap();
-    let (manager, kernel) = mounted_library(state.path());
+    let (manager, kernel) = mounted_library(state.path(), storage_upgrade);
     let ctx = OperationContext::new("owner", "root", true, None, true);
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();

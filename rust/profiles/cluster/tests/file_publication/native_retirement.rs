@@ -5,10 +5,31 @@ use nexus_raft::blob_fetcher::BlobFetcher;
 use nexus_raft::blob_fetcher_handler::KernelBlobFetcher;
 use std::sync::{mpsc, Mutex};
 
+#[path = "native_retirement/inflight_write.rs"]
+mod inflight_write;
+
+#[derive(Clone, Copy, PartialEq)]
+enum DiskOperation {
+    Read,
+    Write,
+}
+
 struct PausedDisk {
+    pause_after: DiskOperation,
     disk: PathLocalBackend,
     finished: mpsc::Sender<()>,
     resume: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl PausedDisk {
+    fn pause(&self, completed: DiskOperation) {
+        if self.pause_after == completed {
+            if let Some(resume) = self.resume.lock().unwrap().take() {
+                self.finished.send(()).unwrap();
+                resume.recv_timeout(DEADLINE).unwrap();
+            }
+        }
+    }
 }
 
 impl ObjectStore for PausedDisk {
@@ -18,10 +39,7 @@ impl ObjectStore for PausedDisk {
 
     fn read_content(&self, name: &str, ctx: &OperationContext) -> Result<Vec<u8>, StorageError> {
         let bytes = self.disk.read_content(name, ctx)?;
-        if let Some(resume) = self.resume.lock().unwrap().take() {
-            self.finished.send(()).unwrap();
-            resume.recv_timeout(DEADLINE).unwrap();
-        }
+        self.pause(DiskOperation::Read);
         Ok(bytes)
     }
 
@@ -32,7 +50,9 @@ impl ObjectStore for PausedDisk {
         ctx: &OperationContext,
         offset: u64,
     ) -> Result<WriteResult, StorageError> {
-        self.disk.write_content(bytes, name, ctx, offset)
+        let result = self.disk.write_content(bytes, name, ctx, offset)?;
+        self.pause(DiskOperation::Write);
+        Ok(result)
     }
 }
 
@@ -62,6 +82,7 @@ fn native_read_crossing_activation_cannot_register_an_unimported_file() {
             .with_zone("library")
             .with_metastore(parent.metastore.unwrap())
             .with_backend(Arc::new(PausedDisk {
+                pause_after: DiskOperation::Read,
                 disk: PathLocalBackend::new(disk.path(), true).unwrap(),
                 finished,
                 resume: Mutex::new(Some(resume)),
@@ -268,7 +289,12 @@ fn a_logical_mount_follows_a_recreated_zone_while_its_open_view_keeps_the_origin
             let written = kernel.write(path, &ctx, second, 0).unwrap();
             assert!(written.hit && written.is_new);
             assert!(publisher.unlink(path).is_err());
-            assert_eq!(original.content(path, &old_id).unwrap(), b"first volume");
+            assert_eq!(
+                original
+                    .content(path, &old_id, contracts::FileRange::WHOLE)
+                    .unwrap(),
+                b"first volume"
+            );
             kernel
         } else {
             mount_kernel(&manager, address, None)

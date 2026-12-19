@@ -1,13 +1,13 @@
-//! Confirm the same three voters, term and elected leader on every online replica.
+//! Confirm the expected voters, term and elected leader on every online replica.
 use nexus_raft::transport::{ClientConfig, ClusterInfoResult, RaftApiClient};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
 };
 
-fn voters(info: &ClusterInfoResult) -> Option<BTreeMap<String, u64>> {
+fn voters(info: &ClusterInfoResult, count: usize) -> Option<BTreeMap<String, u64>> {
     let config = info.config.as_ref()?;
-    if config.voters.len() != 3 || !config.learners.is_empty() || !config.witnesses.is_empty() {
+    if config.voters.len() != count || !config.learners.is_empty() || !config.witnesses.is_empty() {
         return None;
     }
     Some(
@@ -32,13 +32,13 @@ fn agreed_membership(
     let (_, leader) = views
         .iter()
         .find(|(_, i)| i.is_leader && i.leader_id == i.node_id && i.node_id != 0)?;
-    let membership = voters(leader)?;
+    let membership = voters(leader, expected.len())?;
     let agrees = membership.keys().eq(expected.iter())
         && views.iter().all(|(address, info)| {
             info.term == leader.term
                 && info.leader_id == leader.node_id
                 && membership.get(address) == Some(&info.node_id)
-                && voters(info).as_ref() == Some(&membership)
+                && voters(info, expected.len()).as_ref() == Some(&membership)
         });
     agrees.then_some(Election {
         members: membership,
@@ -54,7 +54,7 @@ pub(crate) async fn await_endpoints(
     online: Vec<String>,
     config: ClientConfig,
 ) -> Election {
-    assert_eq!(expected.len(), 3);
+    assert!(!expected.is_empty());
     let deadline = tokio::time::Instant::now() + budget;
     let mut clients = Vec::new();
     for endpoint in &online {

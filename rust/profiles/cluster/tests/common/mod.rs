@@ -10,6 +10,7 @@
 #![allow(dead_code)] // each test file uses a different subset
 
 pub mod plugins;
+pub mod raft_peer;
 pub mod search_plugin;
 
 use std::process::{Child, Command, Stdio};
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kernel::kernel::vfs_proto::{
-    nexus_vfs_service_client::NexusVfsServiceClient,
+    nexus_vfs_service_client::NexusVfsServiceClient, zone_mount_request::Target as MountTarget,
     zone_runtime_service_client::ZoneRuntimeServiceClient, CallRequest, DeleteRequest,
     GetRuntimeCapabilitiesRequest, GetZoneOperationRequest, IpcPathRequest, MkdirRequest,
     PingRequest, ReadRequest, ReaddirRequest, SetattrRequest, SetattrResponse, StatRequest,
@@ -35,6 +36,42 @@ pub const DT_STREAM: i32 = 4;
 /// gRPC-stack crates pinned to warn. Pass via the daemon env (overrides the
 /// spawn default). A caller can still override with `NEXUS_E2E_INHERIT_LOGS`.
 pub const LOG_FILTER: &str = "info,h2=warn,hyper=warn,tower=warn,tonic=warn";
+
+/// The daemon's `--allow-storage-upgrade`.
+pub const STORAGE_UPGRADE: &str = "NEXUS_ALLOW_STORAGE_UPGRADE";
+
+/// Suites that exercise storage formats the previous release cannot read from
+/// start to end. The processes they start may take their stores out of the
+/// released format, with the exceptions [`process_upgrades_storage`] names.
+/// Every other suite runs as an operator who has not allowed the upgrade runs
+/// a node, and names the exceptions where it starts them.
+const UPGRADING_SUITES: [&str; 3] = [
+    "file_byte_origin",
+    "file_member_upgrade",
+    "native_reference_metadata",
+];
+
+/// Whether this test binary is one of the [`UPGRADING_SUITES`].
+pub fn suite_upgrades_storage() -> bool {
+    UPGRADING_SUITES.contains(&env!("CARGO_CRATE_NAME"))
+}
+
+/// Whether a process started with `env` gets its suite's permission. A node
+/// without TLS keeps the released format, because a zone that has left it
+/// admits no member there. A test can also keep one daemon in the released
+/// format by setting the variable to `false` in `env`.
+fn process_upgrades_storage(env: &[(&str, &str)]) -> bool {
+    suite_upgrades_storage() && !env.contains(&("NEXUS_NO_TLS", "true"))
+}
+
+/// This build's command line, with the suite's storage permission.
+pub fn nexusd() -> Command {
+    let mut command = Command::new(bin());
+    if suite_upgrades_storage() {
+        command.env(STORAGE_UPGRADE, "true");
+    }
+    command
+}
 
 /// Path to the built binary — Cargo sets this for the crate's integration tests.
 pub fn bin() -> &'static str {
@@ -69,7 +106,14 @@ pub fn copy_stopped_data(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// A spawned `nexusd-cluster`, killed on drop. Reader threads capture
+#[path = "../../../../raft/tests/common/stop_request.rs"]
+mod stop_request;
+
+/// The daemon drains for up to ten seconds once it is asked to stop.
+const STOP_BUDGET: Duration = Duration::from_secs(30);
+
+/// A spawned `nexusd-cluster`, killed on drop wherever it happens to be;
+/// [`Daemon::stop`] asks it to stop first. Reader threads capture
 /// stdout+stderr into a shared buffer, so `drain()` can read a refusal's prose
 /// and `wait_for_log()` can gate on a readiness line — the only RELIABLE
 /// "the zone is registered / ready" signal, since `readdir`/`stat` on a mount
@@ -78,6 +122,10 @@ pub fn copy_stopped_data(from: &std::path::Path, to: &std::path::Path) {
 /// a mount point).
 pub struct Daemon {
     child: Child,
+    /// Whether the process runs this build. [`Daemon::stop`] depends on it:
+    /// this build answers each request the harness can address to one
+    /// process, and a released daemon on Windows answers none of them.
+    this_build: bool,
     log: Arc<Mutex<String>>,
     /// Handles of the two pipe-reader threads, so a caller that has seen the
     /// child exit can wait for them to finish draining — see [`Daemon::drain_settled`].
@@ -220,7 +268,7 @@ impl Daemon {
         cmd.args(args)
             .env_remove("NEXUS_API_KEY_SECRET")
             .env_remove("NEXUS_INSECURE_NO_AUTH")
-            .env_remove("NEXUS_FORCE_DELETED_ZONE_RECREATE")
+            .env_remove(contracts::env::FORCE_DELETED_ZONE_RECREATE)
             .env_remove("RUST_LOG");
         if let Some(filter) = filter {
             cmd.env("RUST_LOG", filter);
@@ -230,13 +278,23 @@ impl Daemon {
         } else {
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         }
+        // A permission exported in the shell must not reach a daemon that a
+        // test starts without one.
+        cmd.env_remove(STORAGE_UPGRADE);
+        if process_upgrades_storage(env) {
+            cmd.env(STORAGE_UPGRADE, "true");
+        }
         for (k, v) in env {
             cmd.env(k, v);
         }
-        Self::from_child(cmd.spawn().expect("spawn nexusd-cluster"))
+        Self::start(&mut cmd)
     }
 
-    pub fn from_child(mut child: Child) -> Self {
+    /// Start `command` as a daemon this harness can ask to stop.
+    pub fn start(command: &mut Command) -> Self {
+        stop_request::own_process_group(command);
+        let this_build = command.get_program() == std::ffi::OsStr::new(bin());
+        let mut child = command.spawn().expect("spawn nexusd-cluster");
         let log = Arc::new(Mutex::new(String::new()));
         let pumps = [
             pump(child.stdout.take(), Arc::clone(&log)),
@@ -245,7 +303,12 @@ impl Daemon {
         .into_iter()
         .flatten()
         .collect();
-        Daemon { child, log, pumps }
+        Daemon {
+            child,
+            this_build,
+            log,
+            pumps,
+        }
     }
 
     /// Poll until the TCP `port` accepts a connection (came up) or the process
@@ -294,6 +357,20 @@ impl Daemon {
     /// True if the captured logs so far contain `pat`.
     pub fn log_contains(&self, pat: &str) -> bool {
         self.log.lock().unwrap().contains(pat)
+    }
+
+    /// Seconds from the daemon's first line that contains `earlier` to its
+    /// first line that contains `later`, by the timestamps it wrote; negative
+    /// when it wrote `later` first. `None` until the log holds both.
+    pub fn logged_between(&self, earlier: &str, later: &str) -> Option<f64> {
+        let log = self.log.lock().unwrap();
+        let at = |pat: &str| {
+            log.lines()
+                .find(|line| line.contains(pat))
+                .map(clock_seconds)
+        };
+        // A day has 86 400 s, and the two lines are less than half of one apart.
+        Some((at(later)? - at(earlier)? + 43_200.0).rem_euclid(86_400.0) - 43_200.0)
     }
 
     /// Poll until the captured logs contain `pat` (a readiness line), or the
@@ -385,6 +462,42 @@ impl Daemon {
         self.drain()
     }
 
+    /// Ask a ready daemon to stop the way its operator does and wait for it
+    /// to exit. It has then drained and released its data directory, and its
+    /// replicas have applied what they committed: what a test needs before it
+    /// reads that directory itself. Returns everything it logged.
+    ///
+    /// A daemon of this build must end the stop cleanly. A released daemon is
+    /// asked the same way on Unix and its exit is its own; on Windows it hears
+    /// Ctrl+C alone, which reaches a console and not a process, so there it
+    /// is ended as a drop ends it.
+    pub async fn stop(mut self) -> String {
+        if cfg!(windows) && !self.this_build {
+            self.end();
+            return self.drain_settled();
+        }
+        let Some(status) = stop_request::stop(&mut self.child, STOP_BUDGET).await else {
+            panic!(
+                "daemon {} still runs {STOP_BUDGET:?} after it was asked to stop:\n{}",
+                self.pid(),
+                self.drain()
+            )
+        };
+        let log = self.drain_settled();
+        assert!(
+            status.success() || !self.this_build,
+            "daemon {} ended its stop with {status}:\n{log}",
+            self.pid()
+        );
+        log
+    }
+
+    /// End the process wherever it is and wait until it is gone.
+    fn end(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     /// The daemon's OS process id — for tests that measure the process itself
     /// (e.g. how much CPU it burns while idle) rather than its wire behaviour.
     pub fn pid(&self) -> u32 {
@@ -412,10 +525,22 @@ impl Daemon {
     }
 }
 
+/// The time of day in the UTC timestamp that begins a daemon's log line, in
+/// seconds.
+fn clock_seconds(line: &str) -> f64 {
+    let (_, time) = line
+        .split_once('T')
+        .expect("a log line begins with its timestamp");
+    let (clock, _) = time.split_once('Z').expect("a log timestamp is in UTC");
+    clock
+        .split(':')
+        .map(|field| field.parse::<f64>().expect("a clock field is a number"))
+        .fold(0.0, |seconds, field| seconds * 60.0 + field)
+}
+
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.end();
         if std::thread::panicking() {
             let logs = self.drain_settled();
             eprintln!("daemon {} logs at test failure:\n{logs}", self.pid());
@@ -540,6 +665,10 @@ pub fn cli_with_binary(
 ) -> (bool, String, String) {
     let mut cmd = Command::new(binary);
     cmd.args(args);
+    cmd.env_remove(STORAGE_UPGRADE);
+    if process_upgrades_storage(env) {
+        cmd.env(STORAGE_UPGRADE, "true");
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -1169,6 +1298,23 @@ pub async fn await_replicated(v: &mut Vfs, path: &str, token: &str, budget: Dura
     panic!("{path} never replicated within budget");
 }
 
+/// Repeat `request` while its zone answers `Unavailable`, as a zone does
+/// until it has opened and elected a leader.
+pub async fn after_election<T>(
+    budget: Duration,
+    mut request: impl AsyncFnMut() -> Result<T, tonic::Status>,
+) -> Result<T, tonic::Status> {
+    let deadline = Instant::now() + budget;
+    loop {
+        match request().await {
+            Err(error) if error.code() == tonic::Code::Unavailable && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Thin typed wrapper over the `ZoneRuntimeService` gRPC client — the
 /// typed zone-lifecycle surface (create/join/status/mount/... with
 /// receipts + idempotency). Same dial semantics as [`Vfs`]: one channel,
@@ -1273,6 +1419,24 @@ impl ZoneRuntime {
         operation_id: &str,
         token: &str,
     ) -> Result<kernel::kernel::vfs_proto::ZoneReceipt, tonic::Status> {
+        self.zone_mount_target(
+            parent_zone_id,
+            mount_path,
+            MountTarget::TargetZoneId(target_zone_id.to_owned()),
+            operation_id,
+            token,
+        )
+        .await
+    }
+
+    pub async fn zone_mount_target(
+        &mut self,
+        parent: impl Into<kernel::kernel::vfs_proto::zone_mount_request::Parent>,
+        mount_path: &str,
+        target: MountTarget,
+        operation_id: &str,
+        token: &str,
+    ) -> Result<kernel::kernel::vfs_proto::ZoneReceipt, tonic::Status> {
         Ok(self
             .c
             .zone_mount(ZoneMountRequest {
@@ -1281,9 +1445,9 @@ impl ZoneRuntime {
                     operation_id: operation_id.to_string(),
                     request_hash: 0,
                 }),
-                parent_zone_id: parent_zone_id.to_string(),
+                parent: Some(parent.into()),
                 mount_path: mount_path.to_string(),
-                target_zone_id: target_zone_id.to_string(),
+                target: Some(target),
             })
             .await?
             .into_inner())
@@ -1333,7 +1497,7 @@ impl ZoneRuntime {
 
     pub async fn zone_unmount(
         &mut self,
-        parent_zone_id: &str,
+        parent: impl Into<kernel::kernel::vfs_proto::zone_unmount_request::Parent>,
         mount_path: &str,
         operation_id: &str,
         token: &str,
@@ -1346,7 +1510,7 @@ impl ZoneRuntime {
                     operation_id: operation_id.to_string(),
                     request_hash: 0,
                 }),
-                parent_zone_id: parent_zone_id.to_string(),
+                parent: Some(parent.into()),
                 mount_path: mount_path.to_string(),
             })
             .await?

@@ -120,12 +120,6 @@ async fn joiner_zone_setup_records_role_intent_that_drives_rejoin() {
     let zone_owner = zm_owner
         .create_zone("sharedzone")
         .expect("create sharedzone on owner");
-    for _ in 0..100 {
-        if zone_owner.is_leader() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     assert!(zone_owner.is_leader(), "owner must self-elect");
 
     // Joiner registers locally as learner, then JoinZone RPC.
@@ -200,12 +194,7 @@ async fn zone_setup_records_nothing_when_identity_dir_unset() {
     let (zm_owner, _bind_owner) = make_node(id_owner, dir_owner_data.path(), None).await;
 
     let zone_owner = zm_owner.create_zone("sharedzone").expect("create");
-    for _ in 0..50 {
-        if zone_owner.is_leader() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert!(zone_owner.is_leader(), "owner must self-elect");
 
     // Wait a beat for anything that might write.
     tokio::time::sleep(Duration::from_millis(200)).await;

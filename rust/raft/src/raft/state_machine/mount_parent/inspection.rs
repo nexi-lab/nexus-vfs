@@ -1,20 +1,26 @@
 //! Published routes observed on one stopped parent replica.
 use super::{identity_key, Parent};
-use crate::raft::state_machine::{inspection, mount_rows};
+use crate::raft::state_machine::{inspection, mount_references, mount_rows, volume_identity};
 use crate::raft::{RaftError, Result, ZonePersistence};
 use crate::zone_manager::DT_MOUNT;
 use serde::Serialize;
 use uuid::Uuid;
 
-mod verified_replica;
-pub use verified_replica::VerifiedMountReplica;
+pub use inspection::replica::ReplicaImage as VerifiedMountReplica;
 
 #[derive(Serialize)]
 pub struct PublishedMounts {
     #[serde(flatten)]
     position: inspection::Position,
     parent_id: Option<String>,
+    volume: Option<PhysicalVolume>,
     published_mounts: Vec<PublishedMount>,
+}
+
+#[derive(Serialize)]
+struct PhysicalVolume {
+    id: Uuid,
+    retired: bool,
 }
 
 #[derive(Serialize)]
@@ -58,19 +64,32 @@ fn published_mounts(
             "stored parent identity differs from '{zone}'"
         )));
     }
+    let original = mount_rows::read::<[u8; 32]>(rows, &super::original_backup_key())?;
+    if original.is_some() && parent.is_none() {
+        return Err(RaftError::Storage(format!(
+            "original mount backup without a parent in '{zone}'"
+        )));
+    }
     let mut mounts = Vec::new();
     inspection::visit_entries(zone, view, |path, bytes, row| {
         if row.entry_type != DT_MOUNT {
             return Ok(());
         }
-        let grant = view
-            .published_slot(zone, path, &row.target_zone_id, bytes)?
-            .map(|slot| PublishedGrant {
-                generation: slot.generation,
-                target_id: id(slot.target.target),
-                publication_id: slot.target.publication.map(id),
-                release_pending: slot.pending,
-            });
+        // Adoption owns only the selected paths. A sibling from the same
+        // original parent can still have its routing row and no reservation.
+        let selected = if original.is_some()
+            && mount_rows::read::<u64>(rows, &super::slot_key(path))?.is_none()
+        {
+            None
+        } else {
+            view.published_slot(zone, path, &row.target_zone_id, bytes)?
+        };
+        let grant = selected.map(|slot| PublishedGrant {
+            generation: slot.generation,
+            target_id: id(slot.target.target),
+            publication_id: slot.target.publication.map(id),
+            release_pending: slot.pending.is_some(),
+        });
         let route =
             kernel::vfs_router::AppliedMount::from_row(row.target_zone_id, row.target_subtree);
         let driver_declaration = route.is_driver_in(zone);
@@ -88,66 +107,123 @@ fn published_mounts(
     Ok(PublishedMounts {
         position,
         parent_id: parent.map(|parent| id(parent.id)),
+        volume: volume_identity::physical_state_in(rows)?.map(|(id, open)| PhysicalVolume {
+            id: Uuid::from_bytes(id),
+            retired: !open,
+        }),
         published_mounts: mounts,
     })
 }
 
-/// Observe the mounted paths on byte-verified copies from a trusted backup set.
+/// Independent observations of the stopped groups named by the custodian.
+#[derive(Serialize)]
+pub struct OriginalMountBackup {
+    parent: PublishedMounts,
+    target: OriginalMountTarget,
+}
+
+#[derive(Serialize)]
+pub struct OriginalMountTarget {
+    #[serde(flatten)]
+    position: inspection::Position,
+    pub physical_target: Option<Uuid>,
+    reference_count: i64,
+    #[serde(skip)]
+    original_reference_count: i64,
+}
+
+impl OriginalMountBackup {
+    pub fn require_recorded_references(&self) -> Result<()> {
+        let routes = self.parent.published_mounts.len();
+        if i64::try_from(routes).map_or(true, |count| count > self.target.original_reference_count)
+        {
+            return Err(RaftError::InvalidState(format!(
+                "backup includes {routes} original routes from '{}' to '{}', but the target records {} mount references",
+                self.parent.position.zone, self.target.position.zone, self.target.original_reference_count
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Authenticate the selected routes independently of the target's historical scalar count.
+pub fn read_original_mount_backup(
+    parent: &VerifiedMountReplica,
+    target: &VerifiedMountReplica,
+    paths: &std::collections::BTreeSet<String>,
+) -> Result<OriginalMountBackup> {
+    let target = target.original_mount_target()?;
+    let parent = parent.original_mounts_to(&target.position.zone, paths)?;
+    Ok(OriginalMountBackup { parent, target })
+}
+
+impl VerifiedMountReplica {
+    /// Inspect the target at the committed position of this original image.
+    pub fn original_mount_target(&self) -> Result<OriginalMountTarget> {
+        self.inspect(|position, view, rows| {
+            position.require_local_commit()?;
+            if position.local_commit_index == 0 {
+                return Err(RaftError::InvalidState(
+                    "target has no committed history".into(),
+                ));
+            }
+            let physical = volume_identity::physical_state_in(rows)?;
+            if physical.is_some_and(|(_, open)| !open) {
+                return Err(RaftError::InvalidState("the target was retired".into()));
+            }
+            Ok(OriginalMountTarget {
+                position,
+                physical_target: physical.map(|(target, _)| target).map(Uuid::from_bytes),
+                reference_count: mount_references::link_count_in(view.transaction(), rows)?,
+                original_reference_count: mount_references::original_link_count_in(
+                    view.transaction(),
+                )?,
+            })
+        })
+    }
+
+    /// Verify each selected original route in this parent at its committed position.
+    pub fn original_mounts_to(
+        &self,
+        target_zone: &str,
+        paths: &std::collections::BTreeSet<String>,
+    ) -> Result<PublishedMounts> {
+        let mut parent = self.inspect(published_mounts)?;
+        if parent.parent_id.is_some() {
+            return Err(RaftError::InvalidState(
+                "parent namespace already established: use the original parent backup".into(),
+            ));
+        }
+        parent
+            .published_mounts
+            .retain(|mount| paths.contains(&mount.path));
+        if paths.is_empty() || paths.len() != parent.published_mounts.len() {
+            return Err(RaftError::InvalidState(
+                "original mount missing from the parent backup".into(),
+            ));
+        }
+        for mount in &parent.published_mounts {
+            if mount.driver_declaration || mount.grant.is_some() || mount.target_zone != target_zone
+            {
+                return Err(RaftError::InvalidState(format!(
+                    "mount '{}' is not an unenrolled route to '{}'",
+                    mount.path, target_zone
+                )));
+            }
+        }
+        Ok(parent)
+    }
+}
+
+/// Verify the stopped target recorded enough references for these original routes.
 pub fn inspect_original_mount_backup(
     parent: &VerifiedMountReplica,
     target: &VerifiedMountReplica,
     paths: &std::collections::BTreeSet<String>,
 ) -> Result<impl Serialize> {
-    #[derive(Serialize)]
-    struct Target {
-        #[serde(flatten)]
-        position: inspection::Position,
-        physical_target: Option<String>,
-    }
-
-    #[derive(Serialize)]
-    struct Pair {
-        parent: PublishedMounts,
-        target: Target,
-    }
-
-    let target = target.inspect(|position, _, rows| {
-        position.require_local_commit()?;
-        if position.local_commit_index == 0 {
-            return Err(RaftError::InvalidState(
-                "target has no committed history".into(),
-            ));
-        }
-        let physical = super::super::mount_references::target_state_in(rows)?;
-        if physical.is_some_and(|(_, open)| !open) {
-            return Err(RaftError::InvalidState("the target was retired".into()));
-        }
-        Ok(Target {
-            position,
-            physical_target: physical.map(|(target, _)| id(target)),
-        })
-    })?;
-    let mut parent = parent.inspect(published_mounts)?;
-    parent
-        .published_mounts
-        .retain(|mount| paths.contains(&mount.path));
-    if paths.is_empty() || paths.len() != parent.published_mounts.len() {
-        return Err(RaftError::InvalidState(
-            "original mount missing from the parent backup".into(),
-        ));
-    }
-    for mount in &parent.published_mounts {
-        if mount.driver_declaration
-            || mount.grant.is_some()
-            || mount.target_zone != target.position.zone
-        {
-            return Err(RaftError::InvalidState(format!(
-                "mount '{}' is not an unenrolled route to '{}'",
-                mount.path, target.position.zone
-            )));
-        }
-    }
-    Ok(Pair { parent, target })
+    let pair = read_original_mount_backup(parent, target, paths)?;
+    pair.require_recorded_references()?;
+    Ok(pair)
 }
 
 #[cfg(test)]

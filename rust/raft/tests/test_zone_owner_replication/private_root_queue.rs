@@ -108,6 +108,7 @@ async fn restored_private_roots_keep_separate_grants_after_owner_renewal() {
         owners.push((manager, root, peer, endpoint));
     }
     let work = QueuedMountTransfer {
+        journal_operation_id: None,
         parent_zone: parent.zone.clone(),
         target_zone: AGENT_ZONE.into(),
         parent_id: parent.id.into(),

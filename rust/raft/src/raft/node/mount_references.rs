@@ -17,9 +17,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 "original transfer requires a parent reservation",
             ));
         }
-        if matches!(operation, Operation::EnrollOriginal { .. }) {
+        if operation.enrollment_reader().is_some() {
             return Err(RaftError::UnsupportedOperation(
-                "original enrollment requires the verified target stores",
+                "mount enrollment requires its dedicated qualification",
             ));
         }
         if matches!(operation, Operation::PrivateTransfer { .. }) {
@@ -27,9 +27,11 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 "private transfer requires confirmation from its owner",
             ));
         }
-        let configuration = if self.config.membership_policy == MembershipPolicy::Managed
-            && matches!(operation, Operation::Found { .. })
-            && !self.state_machine.read().await.mount_target_initialized()?
+        let configuration = if matches!(operation, Operation::Found { .. })
+            && self
+                .confirmed_read(StateMachine::needs_mount_founding)
+                .await?
+            && self.config.membership_policy == MembershipPolicy::Managed
         {
             Some(
                 self.prepare_full_member_readers(MemberReader::MountReferences)
@@ -51,32 +53,6 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 .map_err(super::ReplicaPreparationError::before_storage_submission)?;
         }
         Ok(())
-    }
-
-    #[cfg(all(feature = "grpc", has_protos))]
-    pub(crate) async fn commit_queued_transfer(
-        &self,
-        transfer: Operation,
-        view: Option<super::StorageActivationView>,
-    ) -> Result<Receipt> {
-        if transfer.adopts_original() {
-            self.config.membership_policy.require_managed()?;
-            if !self.is_leader() {
-                return Err(RaftError::NotLeader { leader_hint: None });
-            }
-            let active = self.state_machine.read().await.required_member_readers()?;
-            if !MemberReader::OriginalMountTarget.included(active) {
-                return Err(RaftError::InvalidState(
-                    "target has no original enrollment".into(),
-                ));
-            }
-            if !MemberReader::OriginalMountAdoption.included(active) {
-                self.select_member_reader(MemberReader::OriginalMountAdoption)
-                    .await
-                    .map_err(super::ReplicaPreparationError::before_storage_submission)?;
-            }
-        }
-        self.submit_mount_reference(transfer, view).await
     }
 
     async fn submit_mount_reference(
@@ -136,15 +112,138 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
 
 #[cfg(all(feature = "grpc", has_protos))]
 impl ZoneConsensus<crate::raft::FullStateMachine> {
+    pub(crate) async fn commit_queued_transfer(
+        &self,
+        transfer: Operation,
+        view: Option<super::StorageActivationView>,
+    ) -> Result<Receipt> {
+        if let Operation::Transfer { target, change }
+        | Operation::PrivateTransfer { target, change, .. } = transfer
+        {
+            if matches!(
+                change.effect,
+                crate::raft::mount_references::Effect::Grant { .. }
+            ) && self.is_leader()
+            {
+                self.enable_founding_grants(target, view.as_ref()).await?;
+            }
+        }
+        if transfer.adopts_original() {
+            self.config.membership_policy.require_managed()?;
+            if !self.is_leader() {
+                return Err(RaftError::NotLeader { leader_hint: None });
+            }
+            let active = self.state_machine.read().await.required_member_readers()?;
+            if !MemberReader::OriginalMountTarget.included(active) {
+                return Err(RaftError::InvalidState(
+                    "target has no original enrollment".into(),
+                ));
+            }
+            for reader in [
+                MemberReader::OriginalMountAdoption,
+                MemberReader::OriginalMountReconciliation,
+            ] {
+                if !reader.included(active) {
+                    self.select_member_reader(reader)
+                        .await
+                        .map_err(super::ReplicaPreparationError::before_storage_submission)?;
+                }
+            }
+        }
+        self.submit_mount_reference(transfer, view).await
+    }
+
+    async fn enable_founding_grants(
+        &self,
+        target: [u8; 16],
+        observed: Option<&super::StorageActivationView>,
+    ) -> Result<()> {
+        {
+            let state = self.state_machine.read().await;
+            if state.grant_target()?.is_some()
+                || state.volume_identity()? != Some(crate::raft::VolumeIdentity::Identified(target))
+            {
+                return Ok(());
+            }
+        }
+        let ledger = self
+            .prepare_full_member_readers(MemberReader::MountReferences)
+            .await?;
+        let founding = self
+            .prepare_full_member_readers(MemberReader::FoundingMountGrants)
+            .await?;
+        founding.confirm(&ledger)?;
+        if let Some(original) = observed {
+            founding.confirm(original)?;
+        }
+        let receipt = self
+            .submit_mount_reference(Operation::EnableFoundingGrants { target }, Some(founding))
+            .await?;
+        if receipt.decision != crate::raft::mount_references::Decision::Accepted {
+            return Err(RaftError::InvalidState(format!(
+                "founding volume grant qualification: {:?}",
+                receipt.decision
+            )));
+        }
+        Ok(())
+    }
+
+    /// A freshly recovered voter holds the local proof needed for a new original
+    /// enrollment. Ask Raft to hand leadership to that voter before proposing.
+    /// The current leader controls the transfer and catches the voter up first.
+    pub(in crate::raft) async fn lead_original_recovery(&self) -> Result<()> {
+        if self.is_leader() {
+            return Ok(());
+        }
+        let refused = || RaftError::NotLeader {
+            leader_hint: self.leader_hint_addr(),
+        };
+        if self.is_witness()
+            || self.leader_id().is_none()
+            || !self.membership().await?.voters.contains(&self.id())
+        {
+            return Err(refused());
+        }
+        let mut request = raft::eraftpb::Message::default();
+        request.set_msg_type(raft::eraftpb::MessageType::MsgTransferLeader);
+        request.from = self.id();
+        self.step(request).await?;
+        let local = self.clone();
+        let elected = tokio::task::spawn_blocking(move || {
+            local.wait_for_leader(std::time::Duration::from_secs(30))
+        })
+        .await
+        .map_err(|error| RaftError::InvalidState(error.to_string()))?;
+        if elected {
+            Ok(())
+        } else {
+            Err(refused())
+        }
+    }
+
     pub(in crate::raft) async fn enroll_original_target(
         &self,
         target: [u8; 16],
         backup: [u8; 32],
     ) -> Result<Receipt> {
         let op = Operation::EnrollOriginal { target, backup };
-        if let Some(receipt) = self.read_mount_reference_receipt(op).await? {
+        let prior = self
+            .confirmed_read(|sm| {
+                if sm
+                    .volume_identity()?
+                    .is_some_and(|physical| physical.id() != target)
+                {
+                    return Err(RaftError::InvalidState(
+                        "original target identity differs from the requested enrollment".into(),
+                    ));
+                }
+                sm.mount_reference_receipt(op)
+            })
+            .await?;
+        if let Some(receipt) = prior {
             return Ok(receipt);
         }
+        self.lead_original_recovery().await?;
         let original = self
             .prepare_full_member_readers(MemberReader::OriginalMountTarget)
             .await?;

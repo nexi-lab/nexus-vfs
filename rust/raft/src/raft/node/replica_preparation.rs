@@ -66,6 +66,107 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         .await
     }
 
+    /// Whether every member's store may leave the format the previous release
+    /// reads. A create takes up the create-only command only then, and until
+    /// then it keeps to what that release does.
+    ///
+    /// Each member answers for its own store. The answer guides a caller's
+    /// choice and qualifies nothing: selecting a reader still prepares and
+    /// confirms every member.
+    pub(crate) async fn group_storage_upgradable(&self) -> Result<bool> {
+        if !self.storage_upgradable() {
+            return Ok(false);
+        }
+        // A reader the group has committed to is on every member's store.
+        if self.state_machine.read().await.required_member_readers()? != 0 {
+            return Ok(true);
+        }
+        let Some(context) = &self.forward_ctx else {
+            return Ok(true);
+        };
+        let members = {
+            let membership = self.cached_membership.read();
+            // A replica that has not seen its group's membership cannot speak for it.
+            if !membership.initialized {
+                return Ok(false);
+            }
+            membership.members.clone()
+        };
+        for member in members.into_iter().filter(|member| *member != self.id()) {
+            let address = context
+                .peers
+                .read()
+                .map_err(|_| RaftError::Config("zone peer routes are unavailable".into()))?
+                .member_address(member)
+                .ok_or_else(|| {
+                    RaftError::Config(format!("configured member {member} has no route"))
+                })?;
+            let may = context
+                .client_pool
+                .may_leave_released_format(&address, &context.zone_id)
+                .await
+                .map_err(|error| {
+                    RaftError::ProposalRejected(format!(
+                        "cannot ask member {member} whether its store may be upgraded: {error}"
+                    ))
+                })?;
+            if !may {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The other members whose replica has the mount reader prepared, as each
+    /// reports its own store. Such a replica answers only to a retirement of
+    /// its mount target, so the deletion record of the previous release
+    /// leaves it in place.
+    ///
+    /// A member that cannot be reached is not counted: that release's
+    /// deletion does not wait for a member that is down either. A member that
+    /// is reached and does not report its store fails the question, because
+    /// its replica may be a prepared one.
+    pub(crate) async fn members_with_mount_reader(&self) -> Result<Vec<u64>> {
+        let Some(context) = &self.forward_ctx else {
+            return Ok(Vec::new());
+        };
+        let members = {
+            let membership = self.cached_membership.read();
+            // A replica that has not seen its group's membership cannot speak for it.
+            if !membership.initialized {
+                return Err(RaftError::NotInitialized);
+            }
+            membership.members.clone()
+        };
+        let mut prepared = Vec::new();
+        for member in members.into_iter().filter(|member| *member != self.id()) {
+            let route = context
+                .peers
+                .read()
+                .map_err(|_| RaftError::Config("zone peer routes are unavailable".into()))?
+                .member_address(member);
+            let Some(address) = route else {
+                continue;
+            };
+            let answer = crate::transport::mount_reader_prepared_at(
+                context.client_pool.config(),
+                &address.endpoint,
+                &context.zone_id,
+            )
+            .await;
+            match answer {
+                Ok(true) => prepared.push(member),
+                Ok(false) | Err(RaftError::NotSubmitted { .. }) => {}
+                Err(error) => {
+                    return Err(RaftError::Transport(format!(
+                        "member {member} did not report its store: {error}"
+                    )))
+                }
+            }
+        }
+        Ok(prepared)
+    }
+
     /// Prepare all members from one driver-owned configuration observation.
     ///
     /// Routes and exact Node channels come from this handle's existing zone
@@ -180,27 +281,60 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 })?;
             remote.push(address);
         }
+        if let ReaderPreparation::FullMember(reader) = reader {
+            // Ask before any disk changes: a member of this release that has
+            // to keep the released format would refuse after others had left
+            // it. A member on the previous release has no answer here; its
+            // own refusal follows below, as it always has.
+            if !self.storage_upgradable() {
+                return Err(RaftError::StorageUpgradeNotAllowed.into());
+            }
+            if let (Some(context), true) = (
+                &self.forward_ctx,
+                reader != crate::raft::MemberReader::MetadataPresence,
+            ) {
+                for address in &remote {
+                    // A member that may not leave the released format offers
+                    // no newer codec at all.
+                    let may = context
+                        .client_pool
+                        .recipient_may_leave_released_format(
+                            address,
+                            &context.zone_id,
+                            observed.data_learner(&context.zone_id, address.id, None),
+                        )
+                        .await
+                        .map_err(|error| ReplicaPreparationError::Member {
+                            member: address.id,
+                            error: Box::new(error),
+                        })?;
+                    if may == Some(false) {
+                        return Err(RaftError::ProposalRejected(format!(
+                            "member {} keeps its store of '{}' in the released format; the \
+                             zone leaves it once every member runs this release with \
+                             --allow-storage-upgrade",
+                            address.id, context.zone_id,
+                        ))
+                        .into());
+                    }
+                }
+            }
+        }
         if let Some(context) = &self.forward_ctx {
             for address in remote {
                 let data_learner = matches!(reader, ReaderPreparation::FullMember(_))
                     && observed.data_learner(&context.zone_id, address.id, None);
-                let mut client = context
-                    .client_pool
-                    .storage_recipient(&address, data_learner)
-                    .await
-                    .map_err(|error| ReplicaPreparationError::Member {
-                        member: address.id,
-                        error: Box::new(error),
-                    })?;
+                let pool = &context.client_pool;
+                let zone = &context.zone_id;
                 match reader {
                     ReaderPreparation::ReplicaControl => {
-                        client
-                            .prepare_replica_control_transport(&context.zone_id)
-                            .await
+                        match pool.storage_recipient(&address, false).await {
+                            Ok(mut client) => client.prepare_replica_control_transport(zone).await,
+                            Err(error) => Err(error),
+                        }
                     }
                     ReaderPreparation::FullMember(domain) => {
-                        client
-                            .prepare_local_reader_for(&context.zone_id, domain, None)
+                        pool.qualify_log_reader(&address, zone, domain, data_learner, None)
                             .await
                     }
                 }

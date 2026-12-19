@@ -22,8 +22,18 @@ pub(in crate::raft) enum BackupRole {
     Target,
 }
 
+/// Exact custodian images must have a fully applied cut. A verified working
+/// replica can have a committed suffix from an interrupted Raft application.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::raft) enum BackupImage {
+    Original(MountBackup),
+    Working(MountBackup),
+}
+
 mod parent;
+mod staging;
 pub use parent::{MountEnrollment, VerifiedMountParent};
+pub use staging::{require_outside_backup, stage_original_mounts, PreparedMountReplica};
 
 impl MountBackup {
     pub fn commitment(&self, zone: &str) -> [u8; 32] {
@@ -35,7 +45,9 @@ impl MountBackup {
             .finalize()
             .into()
     }
+}
 
+impl BackupImage {
     pub(in crate::raft) fn open_stores(
         self,
         replica: &ZonePersistence,
@@ -48,8 +60,9 @@ impl MountBackup {
         let state_path = replica.sm_path();
         // Both hashes must match before redb can repair either file. The same locked
         // backends then pass into the running group without a reopen by pathname.
-        let log = verified_backend(&history, &self.raft_sha256)?;
-        let state = verified_backend(&state_path, &self.state_sha256)?;
+        let (Self::Original(bytes) | Self::Working(bytes)) = self;
+        let log = verified_backend(&history, &bytes.raft_sha256)?;
+        let state = verified_backend(&state_path, &bytes.state_sha256)?;
         let log = RedbStore::from_locked_backend(&history, log).map_err(storage)?;
         let state = RedbStore::from_locked_backend(&state_path, state).map_err(storage)?;
         let disk = RaftStorage::inspect_transaction(log.raw().begin_read().map_err(storage)?)?;
@@ -63,7 +76,9 @@ impl MountBackup {
             state.raw().begin_read().map_err(storage)?,
             &disk,
             |position, _, rows| {
-                position.require_local_commit()?;
+                if matches!(self, Self::Original(_)) {
+                    position.require_local_commit()?;
+                }
                 let lifecycle = target_state_in(rows)?;
                 if position.local_commit_index == 0
                     || match role {
@@ -172,13 +187,26 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn original_target_enrollment_uses_the_verified_voter_and_survives_restart() {
+        exercise_original_target(crate::raft::NewZone::Plain).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identified_backup_refuses_another_id_before_selecting_readers() {
+        exercise_original_target(crate::raft::NewZone::Identified).await;
+    }
+
+    async fn exercise_original_target(origin: crate::raft::NewZone) {
         let home = tempfile::tempdir().unwrap();
         let root = home.path();
-        let registry = || ZoneRaftRegistry::new(root.into(), 7);
+        let registry = || {
+            let registry = ZoneRaftRegistry::new(root.into(), 7);
+            registry.allow_storage_upgrade();
+            registry
+        };
         let zone = contracts::ROOT_ZONE_ID;
         let rt = tokio::runtime::Handle::current();
         let previous = registry();
-        let member = previous.create_zone(zone, &rt).unwrap();
+        let member = previous.create_zone_with(zone, &rt, origin).unwrap();
         elect(&member).await;
         member
             .propose(Command::SetMetadata {
@@ -215,7 +243,18 @@ mod tests {
             assert_eq!(hash(&log), backup.raft_sha256);
             assert_eq!(hash(&disk.sm_path()), backup.state_sha256);
         }
-        let target = Uuid::now_v7();
+        let source = super::super::inspection::replica::ReplicaImage::read(
+            &disk,
+            backup.raft_sha256,
+            backup.state_sha256,
+        )
+        .unwrap();
+        let founding = source.original_mount_target().unwrap().physical_target;
+        assert_eq!(
+            founding.is_some(),
+            origin == crate::raft::NewZone::Identified
+        );
+        let target = founding.unwrap_or_else(Uuid::now_v7);
         let original = Operation::EnrollOriginal {
             target: *target.as_bytes(),
             backup: backup.commitment(zone),
@@ -229,6 +268,28 @@ mod tests {
             .open_verified_mount_target(zone, backup, &rt)
             .is_err());
         assert!(live.commit_mount_reference(original).await.is_err());
+        if founding.is_some() {
+            let before = live.last_index();
+            let request = Operation::Found {
+                target: *target.as_bytes(),
+            };
+            let outcome = live.commit_mount_reference(request).await;
+            assert!(
+                outcome.is_err(),
+                "a founding UUID cannot certify an empty mount ledger: {outcome:?}"
+            );
+            assert_eq!(live.last_index(), before);
+            assert!(!live.mount_reference_reader_prepared());
+            let wrong = verified.enroll(Uuid::now_v7()).await.unwrap_err();
+            assert!(
+                wrong
+                    .to_string()
+                    .contains("original target identity differs"),
+                "{wrong}"
+            );
+            assert_eq!(live.last_index(), before);
+            assert!(!live.mount_reference_reader_prepared());
+        }
         let receipt = verified.enroll(target).await.unwrap();
         assert_eq!(receipt.operation, original);
         assert_eq!(receipt.decision, Decision::Accepted);

@@ -118,7 +118,8 @@ fn mount_reference_reader_rechecks_a_returning_learner_on_its_original_network_i
             await_local_marker(&mut reader, "surviving-majority").await;
         }
     });
-    drop((recovered, additional));
+    runtime.block_on(recovered.stop());
+    drop(additional);
     let disk = RaftStorage::open(rolling.data.join(ZONE).join("raft")).unwrap();
     assert!(disk.mount_reference_reader_required().unwrap());
     assert!(!disk.file_reader_required().unwrap());

@@ -100,6 +100,10 @@ message RaftQuery {
     GetLockInfo get_lock_info = 3;
     GetLockOccupancy get_lock_occupancy = 4;
     GetFilePublication get_file_publication = 5;
+    GetMountTarget get_mount_target = 6;
+    GetMountParent get_mount_parent = 7;
+    InspectMountSlot inspect_mount_slot = 8;
+    GetPublishedMount get_published_mount = 9;
   }
 }
 
@@ -112,10 +116,57 @@ message FilePublicationResult {
   optional bytes lineage = 1;
 }
 
+// Read the physical target selected by this zone through its quorum.
+message GetMountTarget {
+  // Allow a control Node to locate this exact identity when the zone is not hosted here.
+  optional bytes expected_id = 1;
+  // Include a founding volume before it has accepted its first grant.
+  bool include_founding = 2;
+}
+
+// Namespace identity selected by a quorum of the addressed parent.
+message GetMountParent {
+  // Allow a control Node to locate this exact identity when the zone is not hosted here.
+  optional bytes expected_id = 1;
+}
+message MountParentResult {
+  optional bytes parent_id = 1;
+}
+
+message MountTargetResult {
+  // Absent when the responding zone has not established a physical target.
+  optional bytes target_id = 1;
+}
+
 // GetMetadata queries metadata for a single file.
 message GetMetadata {
   string path = 1;
   string zone_id = 2;
+}
+
+// Preflight an operator request against one original physical namespace.
+message InspectMountSlot {
+  bytes parent_id = 1;
+  optional string release_path = 2;
+}
+message MountSlotResult {
+  bytes parent_id = 1;
+  bool missing = 2;
+  optional uint64 generation = 3;
+}
+
+// Resolve a previously observed slot at the addressed physical parent.
+// Requires control membership and a quorum read of the parent.
+message GetPublishedMount {
+  bytes parent_id = 1;
+  string path = 2;
+  uint64 generation = 3;
+  bytes target_id = 4;
+}
+message PublishedMountResult {
+  string target_zone = 1;
+  string subtree = 2;
+  optional bytes publication_id = 3;
 }
 
 // ListMetadata queries metadata for files matching a prefix.
@@ -151,6 +202,10 @@ message RaftQueryResponse {
     LockInfoResult lock_info_result = 5;
     LockOccupancyResult lock_occupancy_result = 6;
     FilePublicationResult file_publication = 7;
+    MountTargetResult mount_target = 8;
+    MountParentResult mount_parent = 9;
+    MountSlotResult mount_slot = 10;
+    PublishedMountResult published_mount = 11;
   }
 }
 

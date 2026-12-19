@@ -47,3 +47,50 @@ Receipts contain public identity/hash/path/state information. They never carry
 the private key, raw pending document, credentials or synthetic model history.
 The feature remains separate from collaboration grants, trust installation,
 native runtime identity binding and the final domain join.
+
+## Launching a managed ACP child
+
+An authenticated cluster node can load one operator-owned launch profile from
+`NEXUS_MANAGED_CHILD_PROFILE`. Set the profile path in the daemon configuration.
+Keep the file, executable and credential directory writable only by the trusted
+host operator. The credential directory must contain the published bundle for
+the selected child Agent. The controller uses a separate owner-delegated bundle.
+
+```json
+{
+  "agent": "device-ops",
+  "owner": "device-owner",
+  "zone": "root",
+  "model": "gpt-6.2-sol",
+  "connection": {
+    "endpoint": "https://127.0.0.1:2126",
+    "credentialDirectory": "/private/runtime/agent-credential"
+  },
+  "launch": {
+    "cmd": "/private/runtime/bin/scode",
+    "args": ["acp", "managed"],
+    "cwd": "/private/runtime/workspace",
+    "env": { "SCODE_GLOBAL_CONFIG_DIR": "/private/runtime/scode-config" }
+  }
+}
+```
+
+The authorized controller calls `managed_agent.start_session_v1` with
+`agent_id`, `model` and `managed_child: true`. The signed controller identity
+resolves the owner and zone. The host compares the request to the profile, writes
+the original descriptor and workspace to the child's private stdin, and waits
+for the child's bounded ready reply. It then exposes the usual ACP session
+endpoint. Resume uses `resume_session_id` and the corresponding ACP
+`session/load` request. The daemon issues no credential during this handshake.
+
+The authorized `managed_agent.get_session_v1` projection returns
+`prepared_resume_session_id` while the original child's resume target is
+selected and its first load is still unsent. The host's ACP pipe accepts only
+that selected ID. A successful load is reported separately as
+`durable_session_id` and a ready session. Controllers must establish the
+original owner and channel binding and apply their ordinary admission checks
+before submitting that load.
+
+With this profile loaded, daemon-owned subprocesses use its fixed launch
+specification. Calls with a raw `spawn_spec` are refused on that node. An older
+`spawn_spec` deployment can keep its existing configuration.

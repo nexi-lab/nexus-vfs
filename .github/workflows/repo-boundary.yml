@@ -23,6 +23,11 @@ on:
   push:
     branches: [main]
 
+# A new push to a pull request cancels the runs of its previous head.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   forbid-service-tier-paths:
     runs-on: ubuntu-latest
