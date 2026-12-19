@@ -84,9 +84,8 @@ async fn value_len(node: &ZoneConsensus<FullStateMachine>, key: &str) -> Option<
 /// Propose a write of `key` on `leader` and return how long the leader took
 /// to apply it. A proposal waits 10 s for its commit whatever its rounds
 /// cost. Where they cost more (an unoptimised build, a slow disk, 64 MiB to
-/// write, or 64 MiB at the end of the log, which every term lookup reads)
-/// the wait ends first and the entry commits after it: admitted means
-/// applied.
+/// write or to read back from the end of the log) the wait ends first and
+/// the entry commits after it: admitted means applied.
 async fn admitted(
     leader: &ZoneConsensus<FullStateMachine>,
     key: &str,
