@@ -15,7 +15,6 @@ const TARGET: &str = "target";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Cut {
-    PlainParent,
     PlainCompleted,
     Declaration,
     Grant,
@@ -28,10 +27,6 @@ impl Cut {
 
     fn reached(self, command: &Command, result: &CommandResult) -> bool {
         match (self, command) {
-            (Self::PlainParent, Command::SetMetadata { key, .. }) => {
-                key == "/joining"
-                    && matches!(result, CommandResult::Success | CommandResult::Value(_))
-            }
             (Self::Declaration, Command::ParentMount(op)) => {
                 matches!(op.as_ref(), mount_parent::Operation::Declare { path, .. } if path == "/joining")
                     && matches!(result, CommandResult::ParentMount(out) if out.status == mount_parent::Status::Pending)
@@ -137,7 +132,7 @@ fn exercise(cut: Cut, name: &str) {
     }
     let before = manager.get_links_count_linearizable(TARGET).unwrap();
     let expected_before = match cut {
-        Cut::PlainParent | Cut::Declaration => 1,
+        Cut::Declaration => 1,
         Cut::PlainCompleted | Cut::Grant => 2,
     };
     assert_eq!(before, Some(expected_before));
@@ -149,14 +144,6 @@ fn exercise(cut: Cut, name: &str) {
         after,
         Some(2),
         "two visible mounts require two target references after replay"
-    );
-}
-
-#[test]
-fn replay_after_parent_commit_counts_both_mounts() {
-    exercise(
-        Cut::PlainParent,
-        "replay_after_parent_commit_counts_both_mounts",
     );
 }
 

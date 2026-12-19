@@ -163,6 +163,14 @@ struct Voters {
     election: super::voting::Election,
 }
 
+/// A member that joins a zone of regular files, whose format is one the
+/// previous release cannot read.
+fn file_member(root: &std::path::Path, id: u64, ca: &[u8], key: &[u8]) -> Member {
+    let mut member = Member::new(root, id, ca, key);
+    member.allow_storage_upgrade();
+    member
+}
+
 async fn voters() -> Voters {
     let tmp = tempfile::tempdir().unwrap();
     let binary =
@@ -189,12 +197,7 @@ async fn voters() -> Voters {
     assert_eq!(receipt["node_id"], node_id.to_string());
     let lineage = uuid::Uuid::parse_str(receipt["publication"].as_str().unwrap()).unwrap();
     let a = Member::with_data(tmp.path(), data, node_id, &ca, &key);
-    // The regular-file format is one the previous release cannot read.
-    let [b, c] = [2, 3].map(|id| {
-        let mut member = Member::new(tmp.path(), id, &ca, &key);
-        member.allow_storage_upgrade();
-        member
-    });
+    let [b, c] = [2, 3].map(|id| file_member(tmp.path(), id, &ca, &key));
     for member in [&b, &c] {
         common::declare_voter(&member.identity, ZONE);
     }
@@ -533,7 +536,7 @@ async fn an_admitted_voter_recovers_its_file_mount_after_the_founder_stops() {
         .unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
     let a = Member::with_data(tmp.path(), data, id, &ca, &key);
-    let [b, c] = [2, 3].map(|id| Member::new(tmp.path(), id, &ca, &key));
+    let [b, c] = [2, 3].map(|id| file_member(tmp.path(), id, &ca, &key));
     for member in [&b, &c] {
         common::declare_voter(&member.identity, ZONE);
     }
