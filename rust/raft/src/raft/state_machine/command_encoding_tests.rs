@@ -457,3 +457,47 @@ fn a_byte_string_of_any_length_is_its_length_and_then_its_bytes() {
         }
     }
 }
+
+/// Counts the pieces a codec moves its bytes in.
+struct Pieces<T>(T, usize);
+
+impl<W: Write> Write for Pieces<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.1 += 1;
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl<R: Read> Read for Pieces<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.1 += 1;
+        self.0.read(bytes)
+    }
+}
+
+#[test]
+fn a_byte_string_passes_the_codec_in_one_piece() {
+    /// The length of each byte string, and the pieces a value's other fields
+    /// may take: far fewer than one for each byte.
+    const LENGTH: usize = 16 * 1024;
+    const PIECES: usize = 256;
+    for (name, sample) in samples(|n| vec![n; LENGTH]) {
+        let mut written = Pieces(Vec::new(), 0);
+        sample.encode_into(&mut written);
+        assert!(written.0.len() >= LENGTH, "{name}");
+        assert!(
+            written.1 <= PIECES,
+            "{name} is written in {} pieces",
+            written.1
+        );
+
+        let mut read = Pieces(written.0.as_slice(), 0);
+        let decoded = sample.decode_from(&mut read);
+        assert_eq!(decoded.encode(), written.0, "{name}");
+        assert!(read.1 <= PIECES, "{name} is read in {} pieces", read.1);
+    }
+}

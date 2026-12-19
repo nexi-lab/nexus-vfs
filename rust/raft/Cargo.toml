@@ -46,6 +46,7 @@ slog = { version = "2.8", optional = true }  # Required by raft-rs for logging
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 bincode = "1.3"  # Fast binary serialization for Raft log entries
+serde_bytes = "0.11"  # A byte string encoded in one piece: the same bytes as a sequence of u8
 
 # Shared in-memory mutex for the advisory-lock SSOT that the kernel
 # and raft state machine both hold via Arc<Mutex<LockState>>.

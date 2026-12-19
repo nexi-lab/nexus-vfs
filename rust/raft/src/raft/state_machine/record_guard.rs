@@ -18,12 +18,15 @@ const RETIRED_PREFIX: &str = "retired-guard:";
 pub enum GuardedRecordMutation {
     ReplaceMetadata {
         key: String,
+        #[serde(with = "serde_bytes")]
         value: Vec<u8>,
+        #[serde(with = "serde_bytes")]
         expected: Option<Vec<u8>>,
         incarnation: [u8; 16],
     },
     Append {
         stream_prefix: String,
+        #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
     Seal {

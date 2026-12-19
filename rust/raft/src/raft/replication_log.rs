@@ -48,6 +48,7 @@ const KEY_EARLIEST_SEQ: &[u8] = b"__earliest_seq__";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplicationEntry {
     /// Serialized `Command` bytes.
+    #[serde(with = "serde_bytes")]
     pub command: Vec<u8>,
     /// Wall clock timestamp (Unix seconds) for LWW conflict resolution.
     pub timestamp: u64,
