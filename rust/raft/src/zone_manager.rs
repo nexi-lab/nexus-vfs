@@ -2045,10 +2045,25 @@ impl ZoneManager {
             }
         }
 
+        if increment_links {
+            // A later ask reads the row as a mount that is made, so the row
+            // is written once the zone that counts its link has a leader.
+            bridge_block_on(&handle, target_node.confirmed_term_leader())?;
+        }
         propose_set_metadata(&handle, &parent_node, mount_path, mount_bytes)?;
 
         if increment_links {
-            propose_adjust_counter(&handle, &target_node, I_LINKS_COUNT_KEY, 1)?;
+            if let Err(error) = propose_adjust_counter(&handle, &target_node, I_LINKS_COUNT_KEY, 1)
+            {
+                tracing::warn!(
+                    parent_zone = parent.zone_id(),
+                    mount_path,
+                    target_zone = target.zone_id(),
+                    %error,
+                    "mount row is written and counting its link returned an error"
+                );
+                return Err(error);
+            }
         }
 
         Ok(())

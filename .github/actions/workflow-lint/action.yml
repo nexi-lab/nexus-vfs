@@ -1,0 +1,41 @@
+name: Lint workflow files
+description: Read every workflow file of the repository with actionlint and fail on one GitHub refuses. Runs on Linux x86-64 runners.
+runs:
+  using: composite
+  steps:
+    - name: Lint the workflow files
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS-$RUNNER_ARCH" != Linux-X64 ]; then
+          echo "::error::the workflow lint runs on Linux x86-64 runners; this one is $RUNNER_OS-$RUNNER_ARCH"
+          exit 1
+        fi
+        version=1.7.12
+        archive="actionlint_${version}_linux_amd64.tar.gz"
+        directory="$(mktemp -d)"
+        curl -fsSL --retry 3 "https://github.com/rhysd/actionlint/releases/download/v${version}/${archive}" -o "$directory/$archive"
+        echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $directory/$archive" | sha256sum --check --strict
+        tar -xzf "$directory/$archive" -C "$directory" actionlint
+        # The scripts inside the steps belong to their own checks. Without the
+        # two external linters the result depends on the workflow files and
+        # this version of actionlint alone.
+        lint=("$directory/actionlint" -shellcheck= -pyflakes=)
+
+        # A step whose plain scalar holds ": " is a file GitHub starts no job
+        # from. The lint has to refuse it before its verdict on the real files
+        # counts.
+        refused="$directory/refused.yml"
+        printf '%s\n' \
+          'on: push' \
+          'jobs:' \
+          '  example:' \
+          '    runs-on: ubuntu-latest' \
+          '    steps:' \
+          '      - run: echo quorum:: -- cargo test' > "$refused"
+        if "${lint[@]}" "$refused" > /dev/null; then
+          echo "::error::actionlint accepted a workflow file that does not parse"
+          exit 1
+        fi
+
+        "${lint[@]}"

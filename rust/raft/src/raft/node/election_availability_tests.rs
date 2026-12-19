@@ -115,6 +115,10 @@ async fn a_follower_campaigns_when_its_wait_for_the_leader_runs_out() {
     cluster.elect(0).await;
     let term = cluster.handles[0].term();
     let election_tick = RaftConfig::default().election_tick;
+    // The wait counts from the last thing the follower heard. A follower asks
+    // its leader for the commit index once a second by the wall clock, and the
+    // leader answers with a heartbeat round, so one may be waiting here.
+    cluster.drivers[1].process_messages();
     let follower = &mut cluster.drivers[1].raw_node;
     let wait = follower.raft.randomized_election_timeout();
     assert!((election_tick..2 * election_tick).contains(&wait));
