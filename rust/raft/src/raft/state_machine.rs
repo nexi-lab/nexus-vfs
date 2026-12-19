@@ -28,15 +28,21 @@ mod file_namespace_guard;
 #[cfg(all(feature = "grpc", has_protos))]
 pub mod file_versions;
 #[cfg(all(feature = "grpc", has_protos))]
-mod metadata_image;
+pub(super) mod inspection;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) mod metadata_image;
 mod metadata_rename;
 #[cfg(feature = "grpc")]
 mod mount_projection;
 #[cfg(feature = "grpc")]
 pub(crate) use mount_projection::MountUpdate;
+#[cfg(all(feature = "grpc", has_protos))]
+pub mod mount_backup;
 pub mod mount_parent;
 pub mod mount_references;
 mod mount_rows;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) mod namespace_view;
 mod node_identity;
 mod protected_metadata;
 mod record_guard;
@@ -47,6 +53,9 @@ mod snapshot_image;
 #[cfg(feature = "consensus")]
 pub(crate) use snapshot_image::file_snapshot_image;
 mod storage_admission;
+#[cfg(feature = "consensus")]
+pub(crate) use storage_admission::snapshot_selects_metadata_presence;
+pub(crate) mod volume_identity;
 pub use conditional_metadata::VersionedMetadata;
 pub use record_guard::GuardedRecordMutation;
 #[cfg(all(feature = "grpc", has_protos))]
@@ -110,9 +119,7 @@ pub enum Command {
         ttl_secs: u32,
         /// Information about the holder (e.g., "agent:xxx").
         holder_info: String,
-        /// Wall-clock timestamp captured at proposal time (Unix secs).
-        /// All replicas use this value instead of local clocks to ensure
-        /// deterministic state machine application.
+        /// Unix seconds at grant admission. Replicas replay this value verbatim.
         now_secs: u64,
     },
 
@@ -132,9 +139,7 @@ pub enum Command {
         lock_id: String,
         /// New TTL in seconds (from now).
         new_ttl_secs: u32,
-        /// Wall-clock timestamp captured at proposal time (Unix secs).
-        /// All replicas use this value instead of local clocks to ensure
-        /// deterministic state machine application (Issue #3029 / Bug 1).
+        /// Unix seconds at renewal admission. Replicas replay this value verbatim.
         now_secs: u64,
     },
 
@@ -371,9 +376,86 @@ pub enum Command {
     ParentMount(Box<mount_parent::Operation>),
     /// Commit the minimum reader a member must offer for zone admission.
     RequireMemberReader(super::MemberReader),
+    /// Insert only if the metadata row is absent at the applied Raft index.
+    CreateMetadata {
+        key: String,
+        value: Vec<u8>,
+    },
+}
+
+enum MetadataCondition {
+    Absent,
+    Version(u32),
+}
+
+impl MetadataCondition {
+    fn matches(self, observed: Option<u32>) -> bool {
+        match self {
+            Self::Absent => observed.is_none(),
+            Self::Version(version) => observed.unwrap_or(0) == version,
+        }
+    }
 }
 
 impl Command {
+    pub(crate) fn is_create_only(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateMetadata { .. }
+                | Self::CasSetMetadata {
+                    expected_version: 0,
+                    ..
+                }
+        )
+    }
+
+    pub(crate) fn zone_journal_write(&self) -> bool {
+        matches!(self, Self::PutControlState { namespace, .. } | Self::DeleteControlState { namespace, .. } if namespace == contracts::CONTROL_NS_ZONE_OPS)
+    }
+
+    #[cfg(feature = "consensus")]
+    pub(crate) fn unchecked_zone_decision(&self) -> bool {
+        self.zone_journal_write()
+            && !matches!(
+                self,
+                Self::PutControlState {
+                    if_absent: true,
+                    ..
+                }
+            )
+    }
+
+    /// Advisory ownership can only be reported from an applied Raft decision.
+    #[cfg(feature = "consensus")]
+    pub(super) fn validate_ec_submission(&self) -> Result<()> {
+        if volume_identity::writes(self) {
+            return Err(super::RaftError::UnsupportedOperation(
+                "volume identity is assigned at founding",
+            ));
+        }
+        if matches!(self, Command::FileVersion(_)) {
+            return Err(super::RaftError::UnsupportedOperation(
+                "file operations require strong submission",
+            ));
+        }
+        if self.zone_journal_write() {
+            return Err(super::RaftError::UnsupportedOperation(
+                "zone operation journal requires a committed Raft decision",
+            ));
+        }
+        if self.is_create_only() {
+            return Err(super::RaftError::UnsupportedOperation(
+                "create-only metadata requires strong submission",
+            ));
+        }
+        if self.is_lock_command() {
+            return Err(super::RaftError::UnsupportedOperation(
+                "advisory lock mutations require a committed Raft result",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn is_lock_command(&self) -> bool {
         matches!(
             self,
@@ -390,6 +472,7 @@ impl Command {
             Self::FileVersion(operation) => operation.metadata_key(),
             Self::SetMetadata { key, .. }
             | Self::DeleteMetadata { key }
+            | Self::CreateMetadata { key, .. }
             | Self::CasSetMetadata { key, .. }
             | Self::AdjustCounter { key, .. } => Some(key),
             _ => None,
@@ -488,6 +571,11 @@ pub trait StateMachine: Send + Sync {
         Ok(false)
     }
 
+    #[cfg(feature = "consensus")]
+    fn needs_mount_founding(&self) -> Result<bool> {
+        Ok(!self.mount_target_initialized()?)
+    }
+
     fn mount_reference_receipt(
         &self,
         _operation: mount_references::Operation,
@@ -576,7 +664,9 @@ pub trait StateMachine: Send + Sync {
 
     /// Admission shared by EC origin, ingress and state-machine apply.
     fn requires_strong_consistency(&self, command: &Command) -> Result<bool> {
-        Ok(command.requires_conditional_sc()
+        Ok(volume_identity::writes(command)
+            || command.zone_journal_write()
+            || command.requires_conditional_sc()
             || command.requires_replica_sc()
             || super::member_address::is_record_command(command))
     }
@@ -694,17 +784,10 @@ pub trait StateMachine: Send + Sync {
     /// Used to determine which log entries need to be applied after restart.
     fn last_applied_index(&self) -> u64;
 
-    /// Return a shared atomic counter reflecting ``last_applied_index``.
-    ///
-    /// Implementors that need to expose applied progress to sync readers
-    /// outside the state-machine's async RwLock return an ``Arc`` clone
-    /// of the atomic they own internally. Default is ``None`` — callers
-    /// that need the signal must then fall back to ``last_applied_index``
-    /// under the async lock.
-    ///
-    /// Only ``FullStateMachine`` implements this; witness / in-memory
-    /// test state machines return ``None`` because nothing outside
-    /// raft reads their applied progress.
+    /// Optionally publish the applied index directly to synchronous readers.
+    /// Return the same atomic that advances after successful state changes.
+    /// With the default, the driver samples `last_applied_index` under the
+    /// state-machine lock after each completed batch and snapshot install.
     fn last_applied_shared(&self) -> Option<Arc<AtomicU64>> {
         None
     }
@@ -853,11 +936,22 @@ impl StateMachine for WitnessStateMachineInMemory {
         policy: super::MembershipPolicy,
         readers: super::StorageReaders,
     ) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let snapshot = Snapshot::decode(data)?;
-        storage_admission::validate_snapshot_reader(&snapshot, policy, readers)
+        storage_admission::validate_witness_image(data, policy, readers, None)
+    }
+
+    #[cfg(feature = "consensus")]
+    fn validate_raft_snapshot(
+        &self,
+        image: &raft::eraftpb::Snapshot,
+        policy: super::MembershipPolicy,
+        readers: super::StorageReaders,
+    ) -> Result<()> {
+        storage_admission::validate_witness_image(
+            &image.data,
+            policy,
+            readers,
+            Some(image.get_metadata().index),
+        )
     }
 
     fn apply(&mut self, index: u64, _command: &Command) -> Result<CommandResult> {
@@ -888,7 +982,8 @@ const KEY_WITNESS_LAST_INDEX: &[u8] = b"__witness_last_index__";
 /// This is used for production witness nodes.
 pub struct WitnessStateMachine {
     log_tree: RedbTree,
-    last_index: u64,
+    last_stored_index: u64,
+    last_applied: u64,
 }
 
 impl WitnessStateMachine {
@@ -926,7 +1021,8 @@ impl WitnessStateMachine {
 
         Ok(Self {
             log_tree,
-            last_index,
+            last_stored_index: last_index,
+            last_applied: 0,
         })
     }
 
@@ -938,11 +1034,11 @@ impl WitnessStateMachine {
         let key = format!("log:{:020}", index);
         self.log_tree.set(key.as_bytes(), data)?;
 
-        if index > self.last_index {
-            self.last_index = index;
+        if index > self.last_stored_index {
             // Always write big-endian (consistent with rest of codebase)
             self.log_tree
                 .set(KEY_WITNESS_LAST_INDEX, &index.to_be_bytes())?;
+            self.last_stored_index = index;
         }
         Ok(())
     }
@@ -961,16 +1057,27 @@ impl StateMachine for WitnessStateMachine {
         policy: super::MembershipPolicy,
         readers: super::StorageReaders,
     ) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let snapshot = Snapshot::decode(data)?;
-        storage_admission::validate_snapshot_reader(&snapshot, policy, readers)
+        storage_admission::validate_witness_image(data, policy, readers, None)
+    }
+
+    #[cfg(feature = "consensus")]
+    fn validate_raft_snapshot(
+        &self,
+        image: &raft::eraftpb::Snapshot,
+        policy: super::MembershipPolicy,
+        readers: super::StorageReaders,
+    ) -> Result<()> {
+        storage_admission::validate_witness_image(
+            &image.data,
+            policy,
+            readers,
+            Some(image.get_metadata().index),
+        )
     }
 
     fn apply(&mut self, index: u64, _command: &Command) -> Result<CommandResult> {
         // Witness nodes don't apply commands - they just track the index
-        self.last_index = index;
+        self.last_applied = index;
         Ok(CommandResult::Success)
     }
 
@@ -985,7 +1092,7 @@ impl StateMachine for WitnessStateMachine {
     }
 
     fn last_applied_index(&self) -> u64 {
-        self.last_index
+        self.last_applied
     }
 }
 
@@ -1112,6 +1219,18 @@ fn decode_segment_record(bytes: &[u8]) -> Option<SegmentRecord> {
 /// namespace owner's serialized record.
 const TREE_CONTROL_STATE: &str = "sm_control_state";
 const KEY_LAST_APPLIED: &[u8] = b"__last_applied__";
+
+fn decode_last_applied(bytes: Option<&[u8]>) -> Result<u64> {
+    bytes
+        .map(|value| {
+            value
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| super::RaftError::Storage("invalid last_applied".into()))
+        })
+        .transpose()
+        .map(|index| index.unwrap_or(0))
+}
 
 /// Composite storage key for [`TREE_CONTROL_STATE`]: ``namespace \0 key``.
 /// Namespaces (`contracts::CONTROL_NS_*`) and keys (hex hashes, `agent:<name>`,
@@ -1333,15 +1452,7 @@ impl FullStateMachine {
         let file_versions = store.tree(file_format::TABLE)?;
 
         // Load last_applied from metadata tree.
-        let last_applied = match metadata.get(KEY_LAST_APPLIED)? {
-            Some(bytes) => {
-                let arr: [u8; 8] = bytes
-                    .try_into()
-                    .map_err(|_| super::RaftError::Storage("invalid last_applied".into()))?;
-                u64::from_be_bytes(arr)
-            }
-            None => 0,
-        };
+        let last_applied = decode_last_applied(metadata.get(KEY_LAST_APPLIED)?.as_deref())?;
 
         Ok(Self {
             #[cfg(all(feature = "grpc", has_protos))]
@@ -1451,7 +1562,8 @@ impl FullStateMachine {
             }
         }
         #[cfg(all(feature = "grpc", has_protos))]
-        if matches!(command, Command::ParentMount(op) if matches!(**op, mount_parent::Operation::Withdraw { .. }))
+        if matches!(command, Command::ParentMount(op) if matches!(**op,
+            mount_parent::Operation::Withdraw { .. } | mount_parent::Operation::Unlink { .. } | mount_parent::Operation::ReconcileDeclaration(_)))
             && matches!(result, CommandResult::ParentMount(out) if out.status == mount_parent::Status::Pending)
         {
             self.mount_withdrawal_wakeup.notify_one();
@@ -1500,59 +1612,58 @@ impl FullStateMachine {
         Ok(CommandResult::Value(new_val.to_be_bytes().to_vec()))
     }
 
-    /// Apply CasSetMetadata command — atomic compare-and-swap on version.
-    ///
-    /// Reads the current value and conditionally writes within a **single
-    /// redb WriteTransaction**. This prevents TOCTOU races: no concurrent
-    /// writer can observe the same version and succeed.
+    fn compare_metadata_in_txn(
+        &self,
+        txn: &redb::WriteTransaction,
+        key: &str,
+        value: &[u8],
+        condition: MetadataCondition,
+    ) -> Result<CommandResult> {
+        let failed = |error: redb::StorageError| {
+            super::RaftError::Storage(format!("compare metadata: {error}"))
+        };
+        let mut rows = txn
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                self.metadata.name(),
+            ))
+            .map_err(|e| super::RaftError::Storage(format!("open metadata: {e}")))?;
+        let observed = rows
+            .get(key.as_bytes())
+            .map_err(failed)?
+            .map(|bytes| Self::extract_version(bytes.value()));
+        let version = observed.unwrap_or(0);
+        if !condition.matches(observed) {
+            return Ok(CommandResult::CasResult {
+                success: false,
+                current_version: version,
+            });
+        }
+        self.refresh_tracked_version(txn, key)?;
+        rows.insert(key.as_bytes(), value).map_err(failed)?;
+        Ok(CommandResult::CasResult {
+            success: true,
+            current_version: version + 1,
+        })
+    }
+
     fn apply_cas_set_metadata(
         &self,
         key: &str,
         value: &[u8],
         expected_version: u32,
     ) -> Result<CommandResult> {
-        let db = self.metadata.raw_db();
-        let table_def = redb::TableDefinition::<&[u8], &[u8]>::new(self.metadata.name());
-        let write_txn = db
+        let txn = self
+            .metadata
+            .raw_db()
             .begin_write()
             .map_err(|e| super::RaftError::Storage(e.to_string()))?;
-
-        let result;
-        {
-            let mut table = write_txn
-                .open_table(table_def)
-                .map_err(|e| super::RaftError::Storage(e.to_string()))?;
-
-            let current_version = match table
-                .get(key.as_bytes())
-                .map_err(|e: redb::StorageError| super::RaftError::Storage(e.to_string()))?
-            {
-                Some(guard) => Self::extract_version(guard.value()),
-                None => 0,
-            };
-
-            if current_version != expected_version {
-                result = CommandResult::CasResult {
-                    success: false,
-                    current_version,
-                };
-            } else {
-                table
-                    .insert(key.as_bytes(), value)
-                    .map_err(|e| super::RaftError::Storage(e.to_string()))?;
-
-                // The new version is embedded in `value` (serialized by Python).
-                // Return expected_version + 1 as a hint, but the authoritative
-                // version is in the serialized bytes.
-                result = CommandResult::CasResult {
-                    success: true,
-                    current_version: expected_version + 1,
-                };
-            }
-        }
-
-        write_txn
-            .commit()
+        let result = self.compare_metadata_in_txn(
+            &txn,
+            key,
+            value,
+            MetadataCondition::Version(expected_version),
+        )?;
+        txn.commit()
             .map_err(|e| super::RaftError::Storage(e.to_string()))?;
         Ok(result)
     }
@@ -1560,7 +1671,7 @@ impl FullStateMachine {
     /// Extract the version field from serialized FileMetadata.
     ///
     /// Supports both protobuf (field 9, varint) and JSON formats.
-    /// Returns 0 if extraction fails (treat as "never written").
+    /// Returns 0 when the row has no recognizable version.
     fn extract_version(bytes: &[u8]) -> u32 {
         // Try protobuf first: field 9 = tag (9 << 3 | 0) = 72 = 0x48
         // Scan for tag byte 0x48 followed by a varint
@@ -1743,6 +1854,11 @@ impl FullStateMachine {
         has_metadata_children_in(&txn, self.metadata.name(), path)
     }
 
+    #[cfg(all(test, feature = "grpc", has_protos))]
+    pub(crate) fn metadata_tree_for_test(&self) -> RedbTree {
+        self.metadata.clone()
+    }
+
     /// List all metadata with prefix.
     pub fn list_metadata(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let txn = self
@@ -1782,7 +1898,11 @@ impl FullStateMachine {
     /// or have an empty target_zone_id.
     #[cfg(feature = "grpc")]
     pub fn iter_dt_mount_entries(&self) -> Result<Vec<(String, MountDecl)>> {
-        Ok(self.mount_declarations()?.into_iter().collect())
+        Ok(self
+            .mount_declarations()?
+            .into_iter()
+            .map(|(path, row)| (path, row.into_target()))
+            .collect())
     }
 
     /// Get a stream entry by key (R19.1b').
@@ -1980,6 +2100,43 @@ impl FullStateMachine {
         self.list_control_state(contracts::CONTROL_NS_AUTH)
     }
 
+    /// Pin the permanent name index. Iteration copies names only, outside Raft apply.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn registered_agent_names(
+        &self,
+    ) -> Result<impl Iterator<Item = Result<String>> + Send + 'static> {
+        let prefix = control_key(
+            contracts::CONTROL_NS_AUTH,
+            contracts::constants::REGISTERED_AGENT_KEY_PREFIX,
+        );
+        let entries = self.control_state.prefix_snapshot(&prefix)?;
+        let start = prefix.len();
+        Ok(entries.into_iter().flatten().map(move |entry| {
+            let (key, _) = entry.map_err(crate::storage::StorageError::from)?;
+            let name = std::str::from_utf8(&key.value()[start..]).map_err(|_| {
+                super::RaftError::Storage("invalid UTF-8 in registered agent name".into())
+            })?;
+            if name.is_empty() {
+                return Err(super::RaftError::Storage(
+                    "empty registered agent name".into(),
+                ));
+            }
+            Ok(name.to_owned())
+        }))
+    }
+
+    /// Sample all requested keys with one clock reading while holding the advisory map.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn lock_occupancy(&self, keys: &[String]) -> (u64, Vec<u32>) {
+        let state = self.advisory.lock();
+        let now = Self::now();
+        let counts = keys
+            .iter()
+            .map(|key| state.unexpired_holders(key, now))
+            .collect();
+        (now, counts)
+    }
+
     /// Get lock info by path (reads the shared advisory map).
     pub fn get_lock(&self, path: &str) -> Result<Option<LockInfo>> {
         Ok(self.advisory.lock().get_lock(path))
@@ -1991,44 +2148,48 @@ impl FullStateMachine {
     }
 }
 
-/// Snapshot format for FullStateMachine.
-///
-/// ``stream_entries`` is serialized with a ``#[serde(default)]`` so
-/// snapshots produced before R19.1b' (no stream table) still restore —
-/// absent entries become an empty map on the target replica.
+/// Full replica state at one applied Raft index. Bincode stores fields in declaration order.
 #[derive(Debug, Serialize, Deserialize)]
-struct Snapshot {
+struct Snapshot<V> {
     /// All metadata entries.
-    metadata: HashMap<String, Vec<u8>>,
-    /// All stream entries (R19.1b').
+    metadata: HashMap<String, V>,
+    /// All stream entries.
     #[serde(default)]
-    stream_entries: HashMap<String, Vec<u8>>,
+    stream_entries: HashMap<String, V>,
     /// All cluster-control records, keyed by the composite ``namespace\0key``
     /// (NUL is valid UTF-8, so it round-trips through the `String` map).
-    /// ``serde(default)`` so pre-control-store snapshots still restore (empty).
     #[serde(default)]
-    control_state: HashMap<String, Vec<u8>>,
+    control_state: HashMap<String, V>,
     #[serde(skip)]
-    file_versions: snapshot_image::Rows,
+    file_versions: snapshot_image::Rows<V>,
     /// Advisory lock SSOT at snapshot time (clone of the BTreeMap).
     advisory: LockState,
     /// Last applied index.
     last_applied: u64,
 }
 
-#[cfg(all(test, feature = "grpc", has_protos))]
-pub(crate) fn assert_snapshots_equal(left: &[u8], right: &[u8]) {
-    let left = Snapshot::decode(left).unwrap();
-    let right = Snapshot::decode(right).unwrap();
-    assert_eq!(left.file_versions, right.file_versions);
-    assert_eq!(left.metadata, right.metadata);
-    assert_eq!(left.stream_entries, right.stream_entries);
-    assert_eq!(left.control_state, right.control_state);
-    assert_eq!(left.advisory.locks, right.advisory.locks);
-    assert_eq!(left.last_applied, right.last_applied);
+impl<V> Snapshot<V> {
+    fn validate_raft_cut(&self, index: u64) -> Result<()> {
+        if self.last_applied != index {
+            return Err(super::RaftError::InvalidState(format!(
+                "snapshot application index {} differs from Raft index {index}",
+                self.last_applied
+            )));
+        }
+        Ok(())
+    }
 }
 
-fn snapshot_rows(tree: &RedbTree, excluded_key: Option<&[u8]>) -> Result<HashMap<String, Vec<u8>>> {
+// Bincode represents a byte sequence as its length followed by its contents.
+// Borrowing the contiguous payload lets admission and restore use the original image.
+type SnapshotView<'a> = Snapshot<&'a [u8]>;
+
+struct SnapshotValue(Vec<u8>);
+
+fn snapshot_rows(
+    tree: &RedbTree,
+    excluded_key: Option<&[u8]>,
+) -> Result<HashMap<String, SnapshotValue>> {
     let mut rows = HashMap::new();
     for row in tree.iter() {
         let (key, value) = row?;
@@ -2042,9 +2203,30 @@ fn snapshot_rows(tree: &RedbTree, excluded_key: Option<&[u8]>) -> Result<HashMap
                 error.utf8_error()
             ))
         })?;
-        rows.insert(key, value);
+        rows.insert(key, SnapshotValue(value));
     }
     Ok(rows)
+}
+
+impl Serialize for SnapshotValue {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+#[cfg(all(test, feature = "grpc", has_protos))]
+pub(crate) fn assert_snapshots_equal(left: &[u8], right: &[u8]) {
+    let left = SnapshotView::decode(left).unwrap();
+    let right = SnapshotView::decode(right).unwrap();
+    assert_eq!(left.file_versions, right.file_versions);
+    assert_eq!(left.metadata, right.metadata);
+    assert_eq!(left.stream_entries, right.stream_entries);
+    assert_eq!(left.control_state, right.control_state);
+    assert_eq!(left.advisory.locks, right.advisory.locks);
+    assert_eq!(left.last_applied, right.last_applied);
 }
 
 impl FullStateMachine {
@@ -2058,7 +2240,7 @@ impl FullStateMachine {
     fn execute(&self, command: &Command) -> Result<CommandResult> {
         match command {
             Command::ParentMount(_) => Err(super::RaftError::InvalidState("parent mounts require consensus".into())),
-            Command::RequireMemberReader(_) | Command::MountReference(_) => Err(super::RaftError::InvalidState("member and mount formats require consensus".into())),
+            Command::CreateMetadata { .. } | Command::RequireMemberReader(_) | Command::MountReference(_) => Err(super::RaftError::InvalidState("member and mount formats require consensus".into())),
             Command::FileVersion(_) | Command::EnableFileFormat => Err(super::RaftError::InvalidState("file publication requires consensus".into())),
             Command::SetMetadata { key, value } => self.apply_set_metadata(key, value),
             Command::CasSetMetadata {
@@ -2156,6 +2338,11 @@ impl FullStateMachine {
         txn: &redb::WriteTransaction,
         command: &Command,
     ) -> Result<CommandResult> {
+        if volume_identity::writes(command) && !volume_identity::is_founder_entry(index, command) {
+            return Ok(CommandResult::Error(
+                "volume identity is assigned at founding".into(),
+            ));
+        }
         #[cfg(not(all(feature = "grpc", has_protos)))]
         let _ = index;
         #[cfg(all(feature = "grpc", has_protos))]
@@ -2218,6 +2405,14 @@ impl FullStateMachine {
             Command::ParentMount(_) => Err(super::RaftError::UnsupportedOperation(
                 "parent mount codec unavailable",
             )),
+            Command::RequireMemberReader(super::MemberReader::FoundingMountGrants) => {
+                Ok(CommandResult::Error(
+                    "founding volume grants require the recorded volume ID".into(),
+                ))
+            }
+            Command::RequireMemberReader(super::MemberReader::OriginalMountTarget) => Ok(
+                CommandResult::Error("original mount readers are selected by enrollment".into()),
+            ),
             Command::RequireMemberReader(reader) => self.require_membership_reader(txn, *reader),
             Command::MountReference(operation) => self.apply_mount_reference(txn, operation),
             #[cfg(all(feature = "grpc", has_protos))]
@@ -2237,37 +2432,19 @@ impl FullStateMachine {
                 Ok(CommandResult::Success)
             }
 
+            Command::CreateMetadata { key, value } => {
+                self.compare_metadata_in_txn(txn, key, value, MetadataCondition::Absent)
+            }
             Command::CasSetMetadata {
                 key,
                 value,
                 expected_version,
-            } => {
-                let mut table = txn
-                    .open_table(meta_def)
-                    .map_err(|e| super::RaftError::Storage(format!("open metadata: {e}")))?;
-                let current = table
-                    .get(key.as_bytes())
-                    .map_err(|e| super::RaftError::Storage(format!("get metadata: {e}")))?
-                    .map(|v| v.value().to_vec());
-                let current_version = match &current {
-                    Some(bytes) => Self::extract_version(bytes),
-                    None => 0,
-                };
-                if current_version != *expected_version {
-                    return Ok(CommandResult::CasResult {
-                        success: false,
-                        current_version,
-                    });
-                }
-                self.refresh_tracked_version(txn, key)?;
-                table
-                    .insert(key.as_bytes(), value.as_slice())
-                    .map_err(|e| super::RaftError::Storage(format!("insert metadata: {e}")))?;
-                Ok(CommandResult::CasResult {
-                    success: true,
-                    current_version: expected_version + 1,
-                })
-            }
+            } => self.compare_metadata_in_txn(
+                txn,
+                key,
+                value,
+                MetadataCondition::Version(*expected_version),
+            ),
 
             Command::DeleteMetadata { key } => {
                 self.refresh_tracked_version(txn, key)?;
@@ -2715,7 +2892,17 @@ impl StateMachine for FullStateMachine {
     }
 
     fn mount_target_initialized(&self) -> Result<bool> {
-        Ok(self.mount_reference_target()?.is_some())
+        Ok(self.grant_target()?.is_some())
+    }
+
+    #[cfg(feature = "consensus")]
+    fn needs_mount_founding(&self) -> Result<bool> {
+        if self.founding_volume()?.is_some() {
+            return Err(super::RaftError::UnsupportedOperation(
+                "the existing volume requires original mount enrollment",
+            ));
+        }
+        Ok(!self.mount_target_initialized()?)
     }
 
     fn mount_reference_receipt(
@@ -2743,7 +2930,7 @@ impl StateMachine for FullStateMachine {
         policy: super::MembershipPolicy,
         readers: super::StorageReaders,
     ) -> Result<()> {
-        let snapshot = Snapshot::decode(data)?;
+        let snapshot = SnapshotView::decode(data)?;
         self.validate_owned_snapshot_reader(&snapshot, policy, readers)
     }
 
@@ -2783,7 +2970,7 @@ impl StateMachine for FullStateMachine {
                     return None;
                 }
                 let id = super::member_address::node_id(key)?;
-                Some((id, value.clone()))
+                Some((id, value.to_vec()))
             })
             .collect();
         if self.last_applied_index() < snapshot.last_applied {
@@ -2843,7 +3030,7 @@ impl StateMachine for FullStateMachine {
         data: &[u8],
         policy: super::MembershipPolicy,
     ) -> Result<()> {
-        let snapshot = Snapshot::decode(data)?;
+        let snapshot = SnapshotView::decode(data)?;
         self.validate_owned_snapshot_policy(&snapshot, policy)
     }
 
@@ -2852,7 +3039,9 @@ impl StateMachine for FullStateMachine {
         if self.ec_requires_mount_parent(command)? {
             return Ok(true);
         }
-        Ok(command.requires_conditional_sc()
+        Ok(volume_identity::writes(command)
+            || command.zone_journal_write()
+            || command.requires_conditional_sc()
             || command.requires_replica_sc()
             || super::member_address::is_record_command(command)
             || self.ordinary_write_is_protected(command)?
@@ -3181,6 +3370,7 @@ impl StateMachine for FullStateMachine {
             file_versions: self
                 .file_versions
                 .iter()
+                .map(|row| row.map(|(key, value)| (key, SnapshotValue(value))))
                 .collect::<std::result::Result<_, _>>()?,
             last_applied: self.last_applied.load(Ordering::Relaxed),
         };
@@ -3202,7 +3392,7 @@ impl StateMachine for FullStateMachine {
         policy: super::MembershipPolicy,
         readers: super::StorageReaders,
     ) -> Result<()> {
-        let snapshot = Snapshot::decode(data)?;
+        let snapshot = SnapshotView::decode(data)?;
         self.validate_owned_snapshot_reader(&snapshot, policy, readers)?;
         if self.snapshot_predates_protected_history(snapshot.last_applied)? {
             return Err(super::RaftError::InvalidState(
@@ -3235,25 +3425,20 @@ impl StateMachine for FullStateMachine {
 
 impl FullStateMachine {
     #[cfg(feature = "consensus")]
-    fn admit_raft_snapshot(
+    fn admit_raft_snapshot<'image>(
         &self,
-        image: &raft::eraftpb::Snapshot,
+        image: &'image raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
         readers: super::StorageReaders,
-    ) -> Result<Snapshot> {
+    ) -> Result<SnapshotView<'image>> {
         let index = image.get_metadata().index;
         if index == 0 || image.data.is_empty() {
             return Err(super::RaftError::InvalidState(format!(
                 "missing full-member snapshot image or index (index {index})"
             )));
         }
-        let snapshot = Snapshot::decode(&image.data)?;
-        if snapshot.last_applied != index {
-            return Err(super::RaftError::InvalidState(format!(
-                "snapshot application index {} differs from Raft index {index}",
-                snapshot.last_applied
-            )));
-        }
+        let snapshot = SnapshotView::decode(&image.data)?;
+        snapshot.validate_raft_cut(index)?;
         self.validate_owned_snapshot_reader(&snapshot, policy, readers)?;
         Ok(snapshot)
     }
@@ -3272,7 +3457,7 @@ impl FullStateMachine {
             });
     }
 
-    fn replace_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
+    fn replace_snapshot(&mut self, snapshot: SnapshotView<'_>) -> Result<()> {
         #[cfg(feature = "grpc")]
         let mount_changes = {
             let sink = self.mount_sink.read().clone();
@@ -3301,7 +3486,7 @@ impl FullStateMachine {
                 .map_err(|e| super::RaftError::Storage(format!("open metadata table: {e}")))?;
             for (path, value) in &snapshot.metadata {
                 meta_table
-                    .insert(path.as_bytes(), value.as_slice())
+                    .insert(path.as_bytes(), *value)
                     .map_err(|e| super::RaftError::Storage(format!("insert metadata: {e}")))?;
             }
             // Persist last_applied inside the same transaction
@@ -3326,7 +3511,7 @@ impl FullStateMachine {
             })?;
             for (key, value) in &snapshot.stream_entries {
                 stream_table
-                    .insert(key.as_bytes(), value.as_slice())
+                    .insert(key.as_bytes(), *value)
                     .map_err(|e| super::RaftError::Storage(format!("insert stream_entry: {e}")))?;
             }
 
@@ -3341,7 +3526,7 @@ impl FullStateMachine {
                 .map_err(|e| super::RaftError::Storage(format!("open control_state table: {e}")))?;
             for (key, value) in &snapshot.control_state {
                 control_table
-                    .insert(key.as_bytes(), value.as_slice())
+                    .insert(key.as_bytes(), *value)
                     .map_err(|e| super::RaftError::Storage(format!("insert control_state: {e}")))?;
             }
         }
@@ -3356,7 +3541,7 @@ impl FullStateMachine {
                 .map_err(snapshot_image::storage_error)?;
             for (key, value) in &snapshot.file_versions {
                 files
-                    .insert(key.as_slice(), value.as_slice())
+                    .insert(key.as_slice(), *value)
                     .map_err(snapshot_image::storage_error)?;
             }
         }
@@ -3394,6 +3579,41 @@ impl FullStateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_row_encoding_preserves_the_existing_image_and_restores_all_tables() {
+        // Bincode encodes struct fields in order. One row per table makes the
+        // historical Vec<u8> representation independent of hash iteration order.
+        let bytes = bincode::serialize(&(
+            HashMap::from([("/file".to_owned(), vec![0u8, 128, 255])]),
+            HashMap::from([("empty-stream-entry".to_owned(), Vec::<u8>::new())]),
+            HashMap::from([("example\0receipt".to_owned(), vec![255u8, 0])]),
+            LockState::new(),
+            42u64,
+        ))
+        .unwrap();
+        let store = RedbStore::open_temporary().unwrap();
+        {
+            let mut state = FullStateMachine::new(&store).unwrap();
+            state.restore_snapshot(&bytes).unwrap();
+            assert_eq!(state.snapshot().unwrap(), bytes);
+        }
+        drop(bytes);
+        let reopened = FullStateMachine::new(&store).unwrap();
+        assert_eq!(reopened.last_applied_index(), 42);
+        assert_eq!(
+            reopened.get_metadata("/file").unwrap(),
+            Some(vec![0, 128, 255])
+        );
+        assert_eq!(
+            reopened.get_stream_entry("empty-stream-entry").unwrap(),
+            Some(vec![])
+        );
+        assert_eq!(
+            reopened.get_control_state("example", "receipt").unwrap(),
+            Some(vec![255, 0])
+        );
+    }
 
     #[test]
     fn test_witness_state_machine() {
@@ -3486,7 +3706,7 @@ mod tests {
             MountUpdate::Image(rows) => declarations.replace(rows),
             MountUpdate::Row { path, target } if declarations.update(path, target.as_ref()) => {
                 let key = path.to_owned();
-                let event = match target {
+                let event = match target.map(|row| row.into_target()) {
                     Some(decl) => MountApplyEvent::Set {
                         key,
                         target_zone_id: decl.zone,
@@ -3911,8 +4131,8 @@ mod tests {
         // Snapshots must be logically identical (HashMap serialization order may vary).
         let snap1 = sm1.snapshot().unwrap();
         let snap2 = sm2.snapshot().unwrap();
-        let decoded1: Snapshot = bincode::deserialize(&snap1).unwrap();
-        let decoded2: Snapshot = bincode::deserialize(&snap2).unwrap();
+        let decoded1: SnapshotView<'_> = bincode::deserialize(&snap1).unwrap();
+        let decoded2: SnapshotView<'_> = bincode::deserialize(&snap2).unwrap();
         assert_eq!(decoded1.metadata, decoded2.metadata, "Metadata diverged");
         assert_eq!(
             decoded1.advisory.locks, decoded2.advisory.locks,
@@ -4112,6 +4332,69 @@ mod tests {
             assert_eq!(state.current_holders, 3);
         } else {
             panic!("Expected LockResult");
+        }
+    }
+
+    #[test]
+    fn snapshot_preserves_hidden_metadata_and_the_counter_replay_boundary() {
+        let source_store = RedbStore::open_temporary().unwrap();
+        let mut source = FullStateMachine::new(&source_store).unwrap();
+        let key = "__i_links_count__";
+        let increment = Command::AdjustCounter {
+            key: key.into(),
+            delta: 1,
+        };
+        source.apply(1, &increment).unwrap();
+        source
+            .apply(
+                2,
+                &Command::SetMetadata {
+                    key: "__hidden_fact__".into(),
+                    value: b"original".to_vec(),
+                },
+            )
+            .unwrap();
+        assert!(source.list_metadata("").unwrap().is_empty());
+
+        let image = source.snapshot().unwrap();
+        let view: SnapshotView<'_> = bincode::deserialize(&image).unwrap();
+        assert_eq!(view.last_applied, 2);
+        assert!(!view
+            .metadata
+            .contains_key(std::str::from_utf8(KEY_LAST_APPLIED).unwrap()));
+        let target_store = RedbStore::open_temporary().unwrap();
+        let mut target = FullStateMachine::new(&target_store).unwrap();
+        target.restore_snapshot(&image).unwrap();
+        assert_eq!(
+            target.get_metadata(key).unwrap(),
+            Some(1_i64.to_be_bytes().to_vec())
+        );
+        target.apply(1, &increment).unwrap();
+        assert_eq!(
+            target.get_metadata("__hidden_fact__").unwrap().unwrap(),
+            b"original"
+        );
+        target.apply(3, &increment).unwrap();
+        assert_eq!(
+            target.get_metadata(key).unwrap(),
+            Some(2_i64.to_be_bytes().to_vec())
+        );
+        assert!(target.list_metadata("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn snapshot_refuses_an_unrepresentable_row_in_each_string_keyed_table() {
+        let store = RedbStore::open_temporary().unwrap();
+        let source = FullStateMachine::new(&store).unwrap();
+        for table in [
+            &source.metadata,
+            &source.stream_entries,
+            &source.control_state,
+        ] {
+            table.set(&[0xff], b"stored value").unwrap();
+            let image = source.snapshot();
+            assert!(matches!(image, Err(super::super::RaftError::Storage(_))));
+            assert!(table.delete(&[0xff]).unwrap().is_some());
         }
     }
 
@@ -4440,6 +4723,74 @@ mod tests {
         let lock = sm2.get_lock("/rw/f").unwrap().unwrap();
         assert_eq!(lock.holders[0].lock_id, "r1");
         assert_eq!(lock.max_holders, 3);
+    }
+
+    #[test]
+    fn create_only_preserves_presence_and_replays_historical_zero_comparisons() {
+        // Released bincode encoding of CasSetMetadata("/x", b"old", 0).
+        let history = [
+            5, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, b'/', b'x', 3, 0, 0, 0, 0, 0, 0, 0, b'o', b'l',
+            b'd', 0, 0, 0, 0,
+        ];
+        let historical: Command = bincode::deserialize(&history).unwrap();
+        let store = RedbStore::open_temporary().unwrap();
+        let mut sm = FullStateMachine::new(&store).unwrap();
+        sm.apply(
+            1,
+            &Command::SetMetadata {
+                key: "/x".into(),
+                value: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            sm.apply(2, &historical).unwrap(),
+            CommandResult::CasResult {
+                success: true,
+                current_version: 1
+            }
+        ));
+        assert_eq!(
+            sm.get_metadata("/x").unwrap().as_deref(),
+            Some(b"old".as_slice())
+        );
+
+        for (index, value) in [
+            Vec::new(),
+            vec![0x48, 0],
+            br#"{"version":0}"#.to_vec(),
+            Vec::from("no version"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("/present-{index}");
+            sm.apply(3 + index as u64, &Command::SetMetadata { key, value })
+                .unwrap();
+        }
+        let snapshot = sm.snapshot().unwrap();
+        let restored_store = RedbStore::open_temporary().unwrap();
+        let mut restored = FullStateMachine::new(&restored_store).unwrap();
+        restored.restore_snapshot(&snapshot).unwrap();
+        for index in 0..4 {
+            let key = format!("/present-{index}");
+            let original = sm.get_metadata(&key).unwrap().unwrap();
+            let create = Command::CreateMetadata {
+                key: key.clone(),
+                value: b"new".to_vec(),
+            };
+            for state in [&mut sm, &mut restored] {
+                assert!(matches!(
+                    state.apply(7 + index, &create).unwrap(),
+                    CommandResult::CasResult {
+                        success: false,
+                        current_version: 0
+                    }
+                ));
+                assert_eq!(state.get_metadata(&key).unwrap().as_ref(), Some(&original));
+                assert!(state.apply_local(&create).is_err());
+            }
+        }
     }
 
     #[test]
@@ -5115,7 +5466,7 @@ mod tests {
         // self-consistent map — holders only on entries whose
         // `max_holders > 0`.
         for bytes in snapshots.lock().unwrap().iter() {
-            let snap: Snapshot = bincode::deserialize(bytes).unwrap();
+            let snap: SnapshotView<'_> = bincode::deserialize(bytes).unwrap();
             for entry in snap.advisory.locks.values() {
                 if !entry.holders.is_empty() {
                     assert!(entry.max_holders > 0);

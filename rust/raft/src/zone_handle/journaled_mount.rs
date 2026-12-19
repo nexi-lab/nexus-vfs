@@ -26,6 +26,21 @@ impl ZoneHandle {
             .await
     }
 
+    pub(crate) async fn drive_journaled_mount(
+        &self,
+        registry: &crate::raft::ZoneRaftRegistry,
+        id: &str,
+        binding: &NamespaceMount,
+        authority: Option<&StorageActivationView>,
+    ) -> Result<RecordedMount> {
+        self.advance_journaled_mount(id, binding, authority, |zone, transfer| async move {
+            registry
+                .resolve_journaled_transfer(id, &binding.zone, &zone, transfer)
+                .await
+        })
+        .await
+    }
+
     pub(crate) async fn advance_journaled_mount<F, Fut>(
         &self,
         id: &str,

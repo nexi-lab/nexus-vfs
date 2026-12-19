@@ -1,10 +1,12 @@
 //! Withdraw the original physical generation through its elected parent.
 use super::ZoneHandle;
 use crate::raft::{
-    mount_parent::{Id, MountWithdrawal, Operation, Outcome, Status},
+    mount_parent::{Disposition, Id, Operation, Outcome, SelectedMount, Status},
     FullStateMachine, RaftError, Result, StorageActivationView, ZoneConsensus, ZoneRaftRegistry,
 };
-use crate::transport::proto::{MountWithdrawalCall, MountWithdrawalSelection};
+use crate::transport::proto::{
+    mount_withdrawal_selection::Action, MountWithdrawalCall, MountWithdrawalSelection,
+};
 use parking_lot::Mutex;
 use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
@@ -52,7 +54,8 @@ impl ZoneHandle {
         registry: &ZoneRaftRegistry,
         leader: u64,
         path: &str,
-        selected: &MountWithdrawal,
+        selected: &SelectedMount,
+        disposition: Disposition,
     ) -> Result<()> {
         let calls = WithdrawalCalls::for_parent(registry, self.zone_id(), &self.node)?;
         let call = ActiveCall {
@@ -64,7 +67,10 @@ impl ZoneHandle {
             MountWithdrawalSelection {
                 parent_id: selected.parent.to_vec(),
                 path: path.into(),
-                generation: selected.generation,
+                action: Some(match disposition {
+                    Disposition::RestoreDirectory => Action::Generation(selected.generation),
+                    Disposition::Unlink => Action::UnlinkGeneration(selected.generation),
+                }),
             },
         );
         let request = MountWithdrawalCall {
@@ -86,7 +92,9 @@ impl ZoneHandle {
         // Either side can lose the reply after the target and parent committed.
         if self
             .node
-            .confirmed_read(|sm| sm.mount_release_settled(selected.parent, selected.generation))
+            .confirmed_read(|sm| {
+                sm.mount_release_settled(selected.parent, selected.generation, disposition)
+            })
             .await?
         {
             return Ok(());
@@ -103,7 +111,8 @@ impl ZoneHandle {
         &self,
         registry: &Arc<ZoneRaftRegistry>,
         path: &str,
-        selected: &MountWithdrawal,
+        selected: &SelectedMount,
+        disposition: Disposition,
         authority: Option<&StorageActivationView>,
         origin: Option<u64>,
     ) -> Result<()> {
@@ -111,9 +120,14 @@ impl ZoneHandle {
         let generation = selected.generation;
         let settled = || {
             self.node
-                .confirmed_read(|sm| sm.mount_release_settled(owner, generation))
+                .confirmed_read(|sm| sm.mount_release_settled(owner, generation, disposition))
         };
-        if !selected.pending {
+        if selected.pending.is_some_and(|kind| kind != disposition) {
+            return Err(RaftError::ProposalRejected(
+                "another mount removal is pending".into(),
+            ));
+        }
+        if selected.pending.is_none() {
             if !selected.enabled {
                 let activation = self
                     .node
@@ -132,10 +146,17 @@ impl ZoneHandle {
             let accepted = self
                 .node
                 .commit_parent_mount_in(
-                    Operation::Withdraw {
-                        parent: owner,
-                        path: path.into(),
-                        generation,
+                    match disposition {
+                        Disposition::RestoreDirectory => Operation::Withdraw {
+                            parent: owner,
+                            path: path.into(),
+                            generation,
+                        },
+                        Disposition::Unlink => Operation::Unlink {
+                            parent: owner,
+                            path: path.into(),
+                            generation,
+                        },
                     },
                     authority,
                 )
@@ -192,11 +213,13 @@ impl ZoneHandle {
             .map_err(|e| RaftError::Storage(e.to_string()))?
             .map_err(|e| RaftError::Transport(e.to_string()))?;
         if let Some(local) = local {
-            return self
-                .settle_mount_with(target, zone, authority, |transfer, reported| {
-                    local.commit_queued_mount(self.zone_id(), zone, transfer, reported)
-                })
-                .await;
+            if local.hosts_mount_target(target).await? {
+                return self
+                    .settle_mount_with(target, zone, authority, |transfer, reported| {
+                        local.commit_queued_mount(self.zone_id(), zone, transfer, reported)
+                    })
+                    .await;
+            }
         }
 
         // An in-flight caller supplies its current membership view. After a restart

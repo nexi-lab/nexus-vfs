@@ -33,6 +33,13 @@ pub struct HolderInfo {
     pub expires_at: u64,
 }
 
+impl HolderInfo {
+    /// The expiry second itself is already available to a new holder.
+    pub fn is_unexpired_at(&self, now_secs: u64) -> bool {
+        self.expires_at > now_secs
+    }
+}
+
 /// Persistent lock record — transport type for `get_lock` / `list_locks`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LockInfo {
@@ -123,7 +130,7 @@ impl LockState {
     /// Used by apply paths to keep the map compact.
     fn prune_expired(&mut self, now_secs: u64) {
         self.locks.retain(|_, entry| {
-            entry.holders.retain(|h| h.expires_at > now_secs);
+            entry.holders.retain(|h| h.is_unexpired_at(now_secs));
             !entry.is_empty()
         });
     }
@@ -190,7 +197,7 @@ impl LockState {
         let entry = self.locks.entry(path.to_string()).or_default();
 
         // Prune expired holders before checking capacity.
-        entry.holders.retain(|h| h.expires_at > now_secs);
+        entry.holders.retain(|h| h.is_unexpired_at(now_secs));
 
         // Idempotent re-acquire by same lock_id — bump TTL.
         if let Some(h) = entry.holders.iter_mut().find(|h| h.lock_id == lock_id) {
@@ -249,7 +256,7 @@ impl LockState {
     ) -> bool {
         let new_expires = now_secs.saturating_add(new_ttl_secs as u64);
         if let Some(entry) = self.locks.get_mut(path) {
-            entry.holders.retain(|h| h.expires_at > now_secs);
+            entry.holders.retain(|h| h.is_unexpired_at(now_secs));
             if let Some(h) = entry.holders.iter_mut().find(|h| h.lock_id == lock_id) {
                 h.expires_at = new_expires;
                 return true;
@@ -273,6 +280,17 @@ impl LockState {
     // a perf hit and a SSOT divergence (``LocalLocks::get_lock``
     // skipped the sweep, the federation-side impl did it on every
     // call).
+
+    /// Read occupancy at a supplied instant without renewing or pruning holders.
+    pub fn unexpired_holders(&self, path: &str, now_secs: u64) -> u32 {
+        self.locks.get(path).map_or(0, |entry| {
+            entry
+                .holders
+                .iter()
+                .filter(|holder| holder.is_unexpired_at(now_secs))
+                .count() as u32
+        })
+    }
 
     pub fn get_lock(&self, path: &str) -> Option<LockInfo> {
         self.locks.get(path).and_then(|entry| {
@@ -392,6 +410,25 @@ mod tests {
 
     fn acq(state: &mut LockState, path: &str, id: &str, max: u32, ttl: u32) -> LockAcquireResult {
         state.apply_acquire(path, id, max, ttl, "agent", 1000)
+    }
+
+    #[test]
+    fn occupancy_uses_the_same_expiry_second_as_acquisition() {
+        let mut state = LockState::new();
+        assert!(
+            state
+                .apply_acquire("/seat", "first", 1, 2, "first", 100)
+                .acquired
+        );
+        assert_eq!(state.unexpired_holders("/seat", 101), 1);
+        assert_eq!(state.unexpired_holders("/seat", 102), 0);
+        assert!(state.get_lock("/seat").is_some());
+        assert!(
+            state
+                .apply_acquire("/seat", "next", 1, 2, "next", 102)
+                .acquired
+        );
+        assert_eq!(state.unexpired_holders("/seat", 102), 1);
     }
 
     #[test]

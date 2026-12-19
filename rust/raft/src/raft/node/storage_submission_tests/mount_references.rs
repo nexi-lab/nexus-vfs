@@ -23,15 +23,13 @@ async fn committed_order_decides_competing_grant_and_retirement() {
         CommandResult::Value(bytes) => bincode::deserialize::<Receipt>(&bytes).unwrap().decision,
         other => panic!("unexpected commit: {other:?}"),
     };
-    let (managed, mut driver, _dir) = node(MembershipPolicy::Managed);
-    finish(&mut driver, managed.campaign()).await.unwrap();
+    let (managed, _driver, _dir) = node(MembershipPolicy::Managed);
     assert!(managed
         .submit_storage_command(found.clone(), domain)
         .await
         .is_err());
     for retire_first in [false, true] {
         let (handle, mut driver, _dir) = node(MembershipPolicy::FixedLocal);
-        finish(&mut driver, handle.campaign()).await.unwrap();
         assert!(handle.propose(found.clone()).await.is_err());
         let receipt = finish(
             &mut driver,
@@ -80,6 +78,7 @@ fn mount_reference_fixtures_for_previous_reader() {
         std::fs::create_dir_all(&path).unwrap();
         {
             let manager = ZoneManager::isolated(path.to_str().unwrap()).unwrap();
+            manager.allow_storage_upgrade();
             let root = manager.create_zone("root").unwrap();
             assert!(root.wait_for_leader(Duration::from_secs(5)));
             // The snapshot must advance a released learner beyond its enrollment prefix.
@@ -152,7 +151,6 @@ fn mount_reference_fixtures_for_previous_reader() {
 async fn managed_mount_target_founding_rechecks_the_original_configuration() {
     use super::member_preparation::drive;
     let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     let observed = drive(&mut driver, handle.storage_activation_view())
         .await
         .unwrap();
@@ -197,6 +195,114 @@ async fn managed_mount_target_founding_rechecks_the_original_configuration() {
     );
 }
 
+#[cfg(all(feature = "grpc", has_protos))]
+#[tokio::test]
+async fn mount_genesis_append_requires_the_receiving_disk_to_be_prepared() {
+    use super::member_preparation::drive;
+    let target = [4; 16];
+    let open = |directory: &TempDir, config| {
+        let store = RedbStore::open(directory.path().join("state")).unwrap();
+        ZoneConsensus::new(
+            config,
+            RaftStorage::open(directory.path()).unwrap(),
+            FullStateMachine::new(&store).unwrap(),
+            None,
+        )
+        .unwrap()
+    };
+    let founder = TempDir::new().unwrap();
+    RaftStorage::open(founder.path())
+        .unwrap()
+        .bootstrap_empty_store(
+            1,
+            Some(crate::raft::VolumeIdentity::MountTarget(target)),
+            None,
+        )
+        .unwrap();
+    let (leader, mut source) = open(
+        &founder,
+        RaftConfig {
+            id: 1,
+            ..Default::default()
+        },
+    );
+    settle(&mut source).await;
+    let commit = leader.commit_index();
+    assert!(commit >= 2);
+    let mut append = Message {
+        msg_type: raft::eraftpb::MessageType::MsgAppend,
+        from: leader.id(),
+        to: 2,
+        term: leader.term(),
+        commit,
+        ..Default::default()
+    };
+    for index in 1..=commit {
+        append
+            .entries
+            .push(source.raw_node.store().get_entry(index).unwrap().unwrap());
+    }
+
+    let joining = RaftConfig {
+        id: 2,
+        skip_bootstrap: true,
+        ..Default::default()
+    };
+    let original = TempDir::new().unwrap();
+    let replacement = TempDir::new().unwrap();
+    let reject_unprepared = async |disk: &TempDir| {
+        let (member, mut receiver) = open(disk, joining.clone());
+        let error = drive(
+            &mut receiver,
+            member.step_transport(append.clone(), RaftMessageProtocol::Legacy),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, RaftError::Config(ref reason) if reason.contains("mount-reference log")),
+            "{error}"
+        );
+        assert_eq!(receiver.raw_node.store().last_index_impl().unwrap(), 0);
+        assert_eq!(receiver.raw_node.store().member_reader_mask().unwrap(), 0);
+        assert_eq!(member.applied_index(), 0);
+    };
+    reject_unprepared(&original).await;
+    let (member, mut receiver) = open(&original, joining.clone());
+    drive(
+        &mut receiver,
+        member.prepare_reader_store(MemberReader::MountReferences, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(member.required_member_readers.load(Ordering::Acquire), 0);
+    drop((member, receiver));
+
+    let (member, mut receiver) = open(&original, joining.clone());
+    assert_eq!(member.required_member_readers.load(Ordering::Acquire), 0);
+    drive(
+        &mut receiver,
+        member.step_transport(append.clone(), RaftMessageProtocol::Legacy),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receiver.raw_node.store().last_index_impl().unwrap(), commit);
+    assert_eq!(member.applied_index(), commit);
+    assert_eq!(
+        member
+            .state_machine
+            .read()
+            .await
+            .mount_reference_target()
+            .unwrap(),
+        Some(target)
+    );
+    assert!(MemberReader::MountReferences
+        .included(member.required_member_readers.load(Ordering::Acquire)));
+
+    // Reusing the replica ID does not transfer the prepared reader to a fresh disk.
+    reject_unprepared(&replacement).await;
+}
+
 #[tokio::test]
 async fn managed_mount_target_snapshot_needs_its_own_reader_and_restores_its_grant() {
     use super::member_preparation::drive;
@@ -204,7 +310,6 @@ async fn managed_mount_target_snapshot_needs_its_own_reader_and_restores_its_gra
     let target = [4; 16];
     let (handle, mut source, _source_dir) = node(MembershipPolicy::Managed);
     source.set_snapshot_threshold(1);
-    drive(&mut source, handle.campaign()).await.unwrap();
     for op in [
         Operation::Found { target },
         Operation::Transfer {
@@ -288,7 +393,6 @@ async fn managed_mount_target_snapshot_needs_its_own_reader_and_restores_its_gra
             continue;
         }
         let (cold, mut driver) = opened.unwrap();
-        drive(&mut driver, cold.campaign()).await.unwrap();
         let receipt = drive(
             &mut driver,
             cold.commit_mount_reference(Operation::Retire {
@@ -308,7 +412,6 @@ async fn preparing_one_parent_reader_cannot_append_a_declaration_before_activati
     use super::member_preparation::drive;
     use crate::raft::mount_parent::{Operation as ParentOp, Parent, Selection, Status};
     let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     let parent = [1; 16];
     drive(
         &mut driver,
@@ -365,7 +468,6 @@ async fn prepared_withdrawal_reader_requires_committed_activation_before_append(
     use super::member_preparation::drive;
     use crate::raft::mount_parent::{Operation as ParentOp, Parent, Status};
     let (node, mut driver, _dir) = node(MembershipPolicy::Managed);
-    drive(&mut driver, node.campaign()).await.unwrap();
     let parent = [1; 16];
     drive(
         &mut driver,

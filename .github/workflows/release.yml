@@ -36,35 +36,23 @@ jobs:
         include:
           - name: linux-x86_64
             os: ubuntu-22.04
-            bin: nexusd-cluster
             package_dir: nexusd-cluster-linux-x86_64
-            archive_name: nexusd-cluster-linux-x86_64.tar.gz
           - name: linux-aarch64
             os: ubuntu-22.04-arm
-            bin: nexusd-cluster
             package_dir: nexusd-cluster-linux-aarch64
-            archive_name: nexusd-cluster-linux-aarch64.tar.gz
           - name: macos-aarch64
             os: macos-15
-            bin: nexusd-cluster
             package_dir: nexusd-cluster-macos-aarch64
-            archive_name: nexusd-cluster-macos-aarch64.tar.gz
           - name: macos-x86_64
             os: macos-15
-            bin: nexusd-cluster
             target: x86_64-apple-darwin
             package_dir: nexusd-cluster-macos-x86_64
-            archive_name: nexusd-cluster-macos-x86_64.tar.gz
           - name: windows-x86_64
             os: windows-2022
-            bin: nexusd-cluster.exe
             package_dir: nexusd-cluster-windows-x86_64
-            archive_name: nexusd-cluster-windows-x86_64.zip
           - name: windows-aarch64
             os: windows-11-arm
-            bin: nexusd-cluster.exe
             package_dir: nexusd-cluster-windows-aarch64
-            archive_name: nexusd-cluster-windows-aarch64.zip
 
     steps:
       - name: Checkout code
@@ -102,8 +90,8 @@ jobs:
           # version rather than claiming a tag it is not.
           NEXUSD_BUILD_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
         run: |
-          cargo build --locked --release -p nexus-cluster --bin nexusd-cluster ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
-          cargo build --locked --release -p nexus-cluster --bin nexus-agent-enroll --features operator-agent-enrollment ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+          python scripts/ci/build_cluster_release.py --package nexus-cluster --bin nexusd-cluster ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+          python scripts/ci/build_cluster_release.py --package nexus-cluster --bin nexus-agent-enroll --features operator-agent-enrollment ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
       - name: Qualify the optimized binary before publication
         if: matrix.name == 'linux-x86_64'
@@ -117,45 +105,18 @@ jobs:
           path: ${{ runner.temp }}/release-enrollment
           if-no-files-found: error
 
-      - name: Stage release payload
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "dist/${{ matrix.package_dir }}"
-          BIN_DIR="target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release"
-          cp "$BIN_DIR/${{ matrix.bin }}" "dist/${{ matrix.package_dir }}/${{ matrix.bin }}"
-          operator_binary="nexus-agent-enroll"
-          if [ "$RUNNER_OS" = "Windows" ]; then operator_binary="$operator_binary.exe"; fi
-          cp "$BIN_DIR/$operator_binary" "dist/${{ matrix.package_dir }}/$operator_binary"
-          if [ -f README.md ]; then
-            cp README.md "dist/${{ matrix.package_dir }}/README.md"
-          fi
-          if [[ "${{ runner.os }}" != "Windows" ]]; then
-            chmod +x "dist/${{ matrix.package_dir }}/${{ matrix.bin }}"
-            chmod +x "dist/${{ matrix.package_dir }}/$operator_binary"
-          fi
-
-      - name: Archive release payload (tar.gz)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          tar -C dist -czf "dist/${{ matrix.archive_name }}" "${{ matrix.package_dir }}"
-
-      - name: Archive release payload (zip)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Compress-Archive `
-            -Path "dist/${{ matrix.package_dir }}" `
-            -DestinationPath "dist/${{ matrix.archive_name }}" `
-            -Force
+      - name: Package and verify the cluster release
+        id: package
+        uses: ./.github/actions/package-cluster
+        with:
+          binary-dir: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
+          package-dir: ${{ matrix.package_dir }}
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.package_dir }}
-          path: dist/${{ matrix.archive_name }}
+          path: ${{ steps.package.outputs.archive }}
           if-no-files-found: error
 
   publish-github-release:

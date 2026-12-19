@@ -1,11 +1,11 @@
 //! Applied membership and address observations for an existing member's join.
 
 use super::{
-    channel_try_send_err, oneshot, read_membership, Membership, RaftError, RaftMsg, Result,
-    StateMachine, ZoneConsensus, ZoneConsensusDriver,
+    channel_try_send_err, oneshot, Membership, RaftError, RaftMsg, Result, StateMachine,
+    ZoneConsensus, ZoneConsensusDriver,
 };
 
-/// One actor observation after the existing Raft read barrier.
+/// Roles and member addresses from the same applied configuration.
 pub struct MemberAddressView {
     pub(crate) membership: Membership,
     pub(crate) addresses: Vec<(u64, String)>,
@@ -14,6 +14,10 @@ pub struct MemberAddressView {
 impl<S: StateMachine + 'static> ZoneConsensus<S> {
     pub(crate) async fn read_member_addresses(&self) -> Result<MemberAddressView> {
         self.read_linearizable(|_| ()).await?;
+        self.applied_member_addresses().await
+    }
+
+    pub(crate) async fn applied_member_addresses(&self) -> Result<MemberAddressView> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx
             .try_send(RaftMsg::MemberAddressView { tx })
@@ -34,7 +38,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             .try_read()
             .map_err(|_| RaftError::InvalidState("member address state is being updated".into()))?;
         Ok(MemberAddressView {
-            membership: read_membership(&self.raw_node),
+            membership: self.read_membership(),
             addresses: state.member_addresses()?.ok_or_else(|| {
                 RaftError::InvalidState("member address store is unavailable".into())
             })?,
@@ -139,10 +143,6 @@ mod tests {
     #[tokio::test]
     async fn member_readback_completes_after_current_term_commit_and_apply() {
         let (handle, mut driver, _directory) = node(&[]);
-        let mut campaign = Box::pin(handle.campaign());
-        assert!(poll(&mut campaign).is_pending());
-        driver.process_messages();
-        assert!(matches!(poll(&mut campaign), Poll::Ready(Ok(()))));
         let mut read = Box::pin(handle.read_member_addresses());
         assert!(poll(&mut read).is_pending());
         for _ in 0..8 {

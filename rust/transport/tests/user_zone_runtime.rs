@@ -313,7 +313,7 @@ impl Listener {
 }
 fn request(id: &str) -> ZoneUnmountRequest {
     ZoneUnmountRequest {
-        parent_zone_id: "root".into(),
+        parent: Some("root".into()),
         mount_path: "/missing".into(),
         mutation: Some(ZoneMutationHeader {
             operation_id: id.into(),
@@ -605,8 +605,14 @@ fn owner_revocation_during_mount_permission_wait_prevents_journal_effects() {
             .set_permission_provider(Arc::new(Box::new(PermissionCut(Arc::clone(&cut)))));
         let server = fixture.serve().await;
         let (mut alice, cert) = fixture.client(&server, "alice").await;
-        let pending =
-            tokio::spawn(async move { alice.zone_unmount(request("permission-wait")).await });
+        let mut qualified = request("permission-wait");
+        qualified.parent = Some(zone_unmount_request::Parent::ParentNamespace(
+            PhysicalMountParent {
+                zone_id: "root".into(),
+                parent_id: "22c69fd9-3e95-4d6d-846a-2b4f179980f1".into(),
+            },
+        ));
+        let pending = tokio::spawn(async move { alice.zone_unmount(qualified).await });
         cut.entered().await;
         let der = lib::transport_primitives::first_certificate_der(&cert, "fixture").unwrap();
         let serial = transport::peer_identity::from_der(&der).unwrap().serial;

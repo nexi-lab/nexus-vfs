@@ -17,6 +17,7 @@ impl QueuedMountTransfer {
         change: Change,
     ) -> Self {
         Self {
+            journal_operation_id: None,
             parent_zone: parent_zone.into(),
             target_zone: target_zone.into(),
             parent_id: change.parent.into(),
@@ -27,6 +28,7 @@ impl QueuedMountTransfer {
                 Effect::Grant { publication } => queued_mount_transfer::Effect::Grant(
                     publication.map(|id| id.to_vec()).unwrap_or_default(),
                 ),
+                Effect::Adopt => queued_mount_transfer::Effect::Adopt(true),
                 Effect::Release => queued_mount_transfer::Effect::Release(true),
             }),
         }
@@ -50,10 +52,11 @@ impl QueuedMountTransfer {
                     Some(identity(bytes)?)
                 },
             },
+            Some(queued_mount_transfer::Effect::Adopt(true)) => Effect::Adopt,
             Some(queued_mount_transfer::Effect::Release(true)) => Effect::Release,
             _ => {
                 return Err(Status::invalid_argument(
-                    "expected a mount grant or release",
+                    "expected a grant, release or original mount adoption",
                 ))
             }
         };
@@ -78,9 +81,12 @@ pub(super) fn unavailable(error: impl std::fmt::Display) -> Status {
     Status::unavailable(error.to_string())
 }
 
-async fn require_target(node: &ZoneConsensus<FullStateMachine>, id: Id) -> Result<(), Status> {
+pub(super) async fn require_target(
+    node: &ZoneConsensus<FullStateMachine>,
+    id: Id,
+) -> Result<(), Status> {
     if node
-        .confirmed_read(|sm| sm.mount_reference_target())
+        .confirmed_read(|sm| sm.physical_volume_id())
         .await
         .map_err(unavailable)?
         != Some(id)
@@ -96,6 +102,9 @@ pub(super) async fn confirm_queued_mount(
     work: QueuedMountTransfer,
 ) -> Result<bool, Status> {
     let (target, change) = work.transfer()?;
+    if let Some(id) = &work.journal_operation_id {
+        return super::journaled_transfer::confirm(registry, peer, id, &work, target, change).await;
+    }
     let group = get_zone_node(registry, &work.target_zone)?;
     let members = group.membership().await.map_err(unavailable)?;
     if !members.voters.contains(&peer) {
@@ -129,11 +138,20 @@ pub(super) async fn parent_queue_matches(
             {
                 return Ok(false);
             }
-            Ok(sm.pending_mount_transfer(target, &work.target_zone)?
-                == Some(Operation::Transfer { target, change }))
+            queue_head_matches(sm, work, target, change)
         })
         .await
         .map_err(unavailable)
+}
+
+pub(super) fn queue_head_matches(
+    sm: &FullStateMachine,
+    work: &QueuedMountTransfer,
+    target: Id,
+    change: Change,
+) -> crate::raft::Result<bool> {
+    Ok(sm.pending_mount_transfer(target, &work.target_zone)?
+        == Some(Operation::Transfer { target, change }))
 }
 
 pub(super) async fn apply_queued_mount(
@@ -190,7 +208,7 @@ pub(super) async fn apply_queued_mount(
         None => Operation::Transfer { target, change },
     };
     group
-        .commit_confirmed_transfer(transfer, view)
+        .commit_queued_transfer(transfer, Some(view))
         .await
         .map_err(unavailable)?;
     Ok(true)

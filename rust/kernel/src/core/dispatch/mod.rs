@@ -420,6 +420,19 @@ pub trait PermissionProvider: Send + Sync {
         permission: Permission,
         ctx: &crate::kernel::OperationContext,
     ) -> Result<(), crate::kernel::KernelError>;
+
+    /// Authorize a read whose terminal storage route belongs to a different member.
+    /// Only a provider which can decide from the confirmed owning zone may allow it.
+    fn check_published_read(
+        &self,
+        path: &str,
+        _owner_zone: &str,
+        _ctx: &crate::kernel::OperationContext,
+    ) -> Result<(), crate::kernel::KernelError> {
+        Err(crate::kernel::KernelError::PermissionDenied(format!(
+            "policy requires a local storage route for {path}"
+        )))
+    }
 }
 
 // ── INTERCEPT hook context structs (§11) ─────────────────────────────

@@ -14,9 +14,13 @@ use kernel::core::agents::registry::{AgentDescriptor, AgentInstance, AgentRegist
 use kernel::kernel::{Kernel, OperationContext};
 use subprocess::local_host::PreparedLocalHost;
 use subprocess::{HostedSubprocess, ProcessExit};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
+use super::bootstrap::{
+    read_reply, write_bootstrap, BootstrapKind, BootstrapReply, ManagedBootstrap, MAX_FRAME_BYTES,
+};
+use super::child_profile::ManagedChildProfile;
 use super::durable_session::DurableSession;
 use super::{
     store_host_handle, HostedSessions, PreparedRawSpawn, ProcessLaunch, RawSpawn, SpawnHandle,
@@ -26,6 +30,7 @@ use super::{
 struct SubprocessHandle {
     transport: SessionTransport,
     durable: Arc<SessionBinding>,
+    managed_child: bool,
     cancel: parking_lot::Mutex<Option<oneshot::Sender<()>>>,
 }
 
@@ -41,6 +46,15 @@ impl SpawnHandle for SubprocessHandle {
     fn durable_session_id(&self) -> Option<String> {
         self.durable.id()
     }
+
+    fn prepared_resume_session_id(&self) -> Option<String> {
+        match self.durable.as_ref() {
+            SessionBinding::Acp(binding) if self.managed_child => {
+                binding.prepared_resume().map(str::to_owned)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -48,6 +62,7 @@ pub(crate) struct KernelRawSpawn {
     kernel: Arc<Kernel>,
     agent_registry: Arc<AgentRegistry>,
     spawn_handles: HostedSessions,
+    child_profile: Option<ManagedChildProfile>,
 }
 
 impl KernelRawSpawn {
@@ -55,11 +70,13 @@ impl KernelRawSpawn {
         kernel: Arc<Kernel>,
         agent_registry: Arc<AgentRegistry>,
         spawn_handles: HostedSessions,
+        child_profile: Option<ManagedChildProfile>,
     ) -> Self {
         Self {
             kernel,
             agent_registry,
             spawn_handles,
+            child_profile,
         }
     }
 }
@@ -75,15 +92,42 @@ impl RawSpawn for KernelRawSpawn {
         // One executor entry for either placement. Keep resource preparation
         // inside the same future rather than instantiating block_on per backend.
         let durable = Arc::new(match &spec {
-            ProcessLaunch::Daemon(_) => SessionBinding::Acp(DurableSession::new(resume_session_id)),
+            ProcessLaunch::Daemon(_) | ProcessLaunch::Managed { .. } => {
+                SessionBinding::Acp(DurableSession::new(resume_session_id))
+            }
             ProcessLaunch::Local(_) => SessionBinding::Native(parking_lot::Mutex::new(None)),
         });
-        let execution = runtime.block_on(PreparedExecution::prepare(spec))?;
+        let (launch, bootstrap) = match spec {
+            ProcessLaunch::Daemon(_) if self.child_profile.is_some() => {
+                return Err("this node only launches its configured managed child".into());
+            }
+            ProcessLaunch::Managed {
+                agent,
+                owner,
+                zone,
+                model,
+            } => {
+                let profile = self
+                    .child_profile
+                    .as_ref()
+                    .filter(|profile| profile.authorizes(&agent, &owner, &zone, &model))
+                    .ok_or(
+                        "no managed child profile for the authenticated owner, agent, zone and model",
+                    )?;
+                (
+                    ProcessLaunch::Daemon(profile.launch.clone()),
+                    Some(profile.clone()),
+                )
+            }
+            other => (other, None),
+        };
+        let execution = runtime.block_on(PreparedExecution::prepare(launch))?;
         Ok(Box::new(PreparedSubprocess {
             spawner: self.clone(),
             execution,
             runtime,
             durable,
+            bootstrap,
         }))
     }
 }
@@ -115,6 +159,7 @@ impl PreparedExecution {
                 }
                 Ok(Self::Owned(Box::new(child)))
             }
+            ProcessLaunch::Managed { .. } => Err("managed launch profile was not resolved".into()),
             ProcessLaunch::Local(offer) => PreparedLocalHost::connect(&offer)
                 .await
                 .map(Self::Local)
@@ -128,6 +173,7 @@ struct PreparedSubprocess {
     execution: PreparedExecution,
     runtime: tokio::runtime::Handle,
     durable: Arc<SessionBinding>,
+    bootstrap: Option<ManagedChildProfile>,
 }
 
 impl PreparedRawSpawn for PreparedSubprocess {
@@ -149,6 +195,7 @@ impl PreparedRawSpawn for PreparedSubprocess {
             execution,
             runtime,
             durable,
+            bootstrap,
         } = *self;
         spawner.attach(
             desc,
@@ -159,6 +206,7 @@ impl PreparedRawSpawn for PreparedSubprocess {
                 runtime,
                 durable,
                 observer,
+                bootstrap,
             },
         )
     }
@@ -229,6 +277,7 @@ struct Attachment {
     runtime: tokio::runtime::Handle,
     durable: Arc<SessionBinding>,
     observer: StateObserver,
+    bootstrap: Option<ManagedChildProfile>,
 }
 
 struct HostControl {
@@ -276,9 +325,18 @@ impl ProcessControl {
             Self::Local { .. } => std::future::pending().await,
         }
     }
-    async fn stop_and_wait(&mut self) -> Option<ProcessExit> {
+    async fn stop_and_wait(&mut self, managed_child: bool) -> Option<ProcessExit> {
         match self {
             Self::Owned(child) => {
+                if managed_child {
+                    // Its private stdin has closed. Let the native runtime
+                    // finish cancelling tools and releasing its writer lease.
+                    if let Ok(exit) =
+                        tokio::time::timeout(Duration::from_secs(15), child.wait()).await
+                    {
+                        return Some(exit);
+                    }
+                }
                 child.kill().await;
                 Some(child.wait().await)
             }
@@ -305,7 +363,9 @@ impl KernelRawSpawn {
             runtime,
             durable,
             observer,
+            bootstrap,
         } = attachment;
+        let managed_child = bootstrap.is_some();
         let ctx = OperationContext::new(
             &desc.owner_id,
             &desc.zone_id,
@@ -323,13 +383,42 @@ impl KernelRawSpawn {
             host_closed,
         } = match execution {
             PreparedExecution::Owned(mut child) => {
-                let (stdin, stdout, stderr) = child
+                let os_pid = child.os_pid();
+                let (mut stdin, stdout, stderr) = child
                     .take_stdio_for_connection()
                     .map_err(|error| format!("take subprocess stdio: {error}"))?;
+                let stdout: Reader = if let Some(profile) = bootstrap {
+                    let frame = ManagedBootstrap {
+                        kind: BootstrapKind::V1,
+                        descriptor: desc.clone(),
+                        child_os_pid: os_pid.ok_or("managed child has no OS PID")?,
+                        workspace_vfs_root: format!("/proc/{}/workspace", desc.pid),
+                        shell_root: Some(profile.shell_root()),
+                        connection: profile.connection,
+                        authenticated_senders: true,
+                    };
+                    let mut stdout = BufReader::new(stdout);
+                    let result = runtime.block_on(async {
+                        let result = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            bootstrap_child(&mut stdin, &mut stdout, &frame),
+                        )
+                        .await
+                        .unwrap_or_else(|_| Err("managed child bootstrap timed out".into()));
+                        if result.is_err() {
+                            child.kill().await;
+                        }
+                        result
+                    });
+                    result?;
+                    Box::new(stdout)
+                } else {
+                    Box::new(stdout)
+                };
                 ProcessIo {
                     process: ProcessControl::Owned(child),
                     stdin: Box::new(stdin),
-                    stdout: Box::new(stdout),
+                    stdout,
                     stderr: Some(Box::new(stderr)),
                     host_closed: None,
                 }
@@ -375,6 +464,7 @@ impl KernelRawSpawn {
             Box::new(SubprocessHandle {
                 transport: transport.clone(),
                 durable: Arc::clone(&durable),
+                managed_child,
                 cancel: parking_lot::Mutex::new(Some(cancel_tx)),
             }),
             None,
@@ -493,7 +583,7 @@ impl KernelRawSpawn {
                 let _ = input.await;
                 let exit = match natural_exit {
                     Some(exit) => Some(exit),
-                    None => process.stop_and_wait().await,
+                    None => process.stop_and_wait(managed_child).await,
                 };
                 // Drain terminal responses before closure. Bound grandchildren
                 // retaining stdout so they cannot hold session teardown forever.
@@ -526,6 +616,44 @@ impl KernelRawSpawn {
             }),
         );
         Ok(())
+    }
+}
+
+// Finish the private prelude before starting either mailbox pump. Keep the
+// same buffered reader so a coalesced ACP line is not lost to read-ahead.
+async fn bootstrap_child<W, R>(
+    stdin: &mut W,
+    stdout: &mut BufReader<R>,
+    frame: &ManagedBootstrap,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    let mut prelude = Vec::new();
+    write_bootstrap(&mut prelude, frame)
+        .map_err(|e| format!("encode managed child bootstrap: {e}"))?;
+    stdin
+        .write_all(&prelude)
+        .await
+        .map_err(|e| format!("write managed child bootstrap: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("flush managed child bootstrap: {e}"))?;
+    let mut line = Vec::new();
+    stdout
+        .take(MAX_FRAME_BYTES as u64)
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|e| format!("read managed child bootstrap: {e}"))?;
+    match read_reply(&mut line.as_slice())
+        .map_err(|e| format!("invalid managed child bootstrap reply: {e}"))?
+    {
+        BootstrapReply::Ready => Ok(()),
+        BootstrapReply::Error { message } => {
+            Err(format!("managed child bootstrap refused: {message:?}"))
+        }
     }
 }
 
@@ -638,4 +766,59 @@ async fn send_payload(
     tokio::task::spawn_blocking(move || mailbox.send(payload))
         .await
         .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod bootstrap_tests {
+    use super::*;
+    use crate::bootstrap::{read_bootstrap, BootstrapConnection};
+    use kernel::core::agents::registry::AgentKind;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn private_bootstrap_preserves_the_first_acp_line() {
+        let frame = ManagedBootstrap {
+            kind: BootstrapKind::V1,
+            descriptor: AgentDescriptor {
+                pid: "child.42".into(),
+                name: "worker".into(),
+                owner_id: "owner".into(),
+                zone_id: "root".into(),
+                kind: AgentKind::Managed,
+                state: AgentState::WarmingUp,
+                ..Default::default()
+            },
+            child_os_pid: 42,
+            connection: BootstrapConnection {
+                endpoint: "https://127.0.0.1:2126".into(),
+                credential_directory: std::env::temp_dir(),
+            },
+            workspace_vfs_root: "/proc/child.42/workspace".into(),
+            shell_root: None,
+            authenticated_senders: true,
+        };
+        let mut written = Vec::new();
+        let mut buffered = BufReader::new(Cursor::new(
+            b"{\"status\":\"ready\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"event\"}\n",
+        ));
+        bootstrap_child(&mut written, &mut buffered, &frame)
+            .await
+            .unwrap();
+        let received = read_bootstrap(&mut Cursor::new(written), 42).unwrap();
+        assert_eq!(received.descriptor.name, "worker");
+        assert_eq!(received.workspace_vfs_root, frame.workspace_vfs_root);
+        let mut acp = String::new();
+        buffered.read_line(&mut acp).await.unwrap();
+        assert_eq!(acp, "{\"jsonrpc\":\"2.0\",\"method\":\"event\"}\n");
+
+        let mut refused = BufReader::new(Cursor::new(
+            b"{\"status\":\"error\",\"message\":\"credential_refused\"}\n",
+        ));
+        assert_eq!(
+            bootstrap_child(&mut Vec::new(), &mut refused, &frame)
+                .await
+                .unwrap_err(),
+            "managed child bootstrap refused: CredentialRefused"
+        );
+    }
 }

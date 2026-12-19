@@ -9,31 +9,9 @@
 //! `operation_id` wins the insert and becomes the executor; every other
 //! attempt (concurrent or a later retry) reads back the winner's record.
 //!
-//! The record then walks `PENDING → COMPLETED` (or `REJECTED`) via a
-//! read-judge-write. `ControlStateStore` has no CAS primitive, so this
-//! walk is guarded by a single-executor design plus a takeover grace:
-//!
-//! * The winner of `begin`'s insert is the executor; a concurrent or
-//!   immediate retry replays its record instead of executing.
-//! * A PENDING record whose `updated_at_ms` is older than the takeover
-//!   grace (see the zone runtime, which owns the constant) may be TAKEN
-//!   OVER by a retryer with the same request hash when its execution can
-//!   be repeated. A published deletion decision can complete its original
-//!   receipt. Unbound namespace and replica removals require reconciliation.
-//!   A membership executor re-stamps the pending record on takeover.
-//! * Two writers can therefore overlap only in the crash-recovery corner
-//!   (the original executor alive but stuck past the grace). The
-//!   transition's read-judge-write re-reads before its unconditional
-//!   `put`, so a late writer abandons rather than overwriting a record
-//!   that went terminal mid-write; the residual window is the
-//!   microseconds between that re-read and the `put`.
-//!
-//! Storage rides the control zone via `Command::PutControlState` — opaque
-//! bytes the state machine never parses, zero new raft `Command` variants
-//! (D7/D8: zone-level mutations only; journal availability = control-zone
-//! availability, accepted). Values are serde-encoded [`JournalRecord`]s;
-//! the embedded receipt is the prost-encoded `ZoneReceipt` wire message,
-//! opaque to the journal itself.
+//! The leader evaluates completion, refusal and takeover at a quorum read.
+//! Its observed applied prefix must cover the inherited log and every earlier
+//! admitted journal replacement. Each replica persists the row and its applied index.
 
 use contracts::CONTROL_NS_ZONE_OPS;
 use serde::{Deserialize, Serialize};
@@ -62,10 +40,28 @@ pub struct NamespaceMount {
     pub intent: crate::raft::mount_parent::Intent,
 }
 
-pub(crate) enum ClaimBinding {
+/// The physical member chosen before a create or join can change local storage.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct PendingMembership {
+    pub member: u64,
+    request_hash: u64,
+}
+
+impl PendingMembership {
+    fn addressed_hash(self) -> u64 {
+        request_hash(
+            b"member-operation",
+            &[&self.member.to_string(), &self.request_hash.to_string()],
+        )
+    }
+}
+
+pub(crate) enum OperationClaim {
     Ordinary,
+    Membership(u64),
     Retirement(MountRetirement),
     Namespace(NamespaceMount),
+    Rejected(String),
 }
 
 /// One journal entry under `zone-ops/{operation_id}`.
@@ -87,21 +83,121 @@ pub struct JournalRecord {
     pub mount_retirement: Option<MountRetirement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace_mount: Option<Box<NamespaceMount>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_membership: Option<PendingMembership>,
 }
 
 impl JournalRecord {
+    pub(crate) fn require_membership_executor(
+        &self,
+        caller: Option<u64>,
+    ) -> crate::raft::Result<()> {
+        if let Some(target) = self.pending_membership {
+            if self.status != STATUS_PENDING
+                || !matches!(self.kind.as_str(), "create" | "join")
+                || target.member == 0
+                || self.request_hash != target.addressed_hash()
+                || caller.is_some_and(|member| member != target.member)
+            {
+                return Err(crate::raft::RaftError::ProposalRejected(
+                    "invalid executor for the pending membership operation".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn payload_hash(&self) -> u64 {
+        self.pending_membership
+            .map_or(self.request_hash, |target| target.request_hash)
+    }
+
     pub(crate) fn matches(&self, id: &str, kind: &str, zone: &str, hash: u64) -> bool {
         self.operation_id == id
             && self.kind == kind
             && self.zone_id == zone
-            && self.request_hash == hash
+            && self.payload_hash() == hash
     }
+
+    pub(crate) fn confirm_terminal(&self, update: JournalUpdate<'_>) -> Result<(), String> {
+        match (self.status.as_str(), update) {
+            (STATUS_COMPLETED, JournalUpdate::Complete(bytes))
+                if self.receipt.as_deref() == Some(bytes) =>
+            {
+                Ok(())
+            }
+            (STATUS_REJECTED, JournalUpdate::Reject(reason))
+                if self.error.as_deref() == Some(reason) =>
+            {
+                Ok(())
+            }
+            _ => Err(format!(
+                "operation '{}' already has a different recorded outcome ({})",
+                self.operation_id, self.status
+            )),
+        }
+    }
+
+    pub(crate) fn apply_decision(
+        &mut self,
+        change: JournalUpdate<'_>,
+    ) -> crate::raft::Result<bool> {
+        match self.status.as_str() {
+            STATUS_COMPLETED | STATUS_REJECTED => return Ok(false),
+            STATUS_PENDING => {}
+            other => {
+                return Err(crate::raft::RaftError::InvalidState(format!(
+                    "unknown zone operation status '{other}'"
+                )))
+            }
+        }
+        let mut at = now_ms().max(self.updated_at_ms);
+        match change {
+            JournalUpdate::Claim(_) => {
+                return Err(crate::raft::RaftError::InvalidState(
+                    "existing operation cannot be claimed twice".into(),
+                ))
+            }
+            JournalUpdate::Complete(receipt) => {
+                self.receipt = Some(receipt.to_vec());
+                self.status = STATUS_COMPLETED.into();
+            }
+            JournalUpdate::Reject(reason) => {
+                self.error = Some(reason.into());
+                self.status = STATUS_REJECTED.into();
+            }
+            JournalUpdate::Refresh(observed) => {
+                if observed != self.updated_at_ms {
+                    return Ok(false);
+                }
+                at = at.max(observed.checked_add(1).ok_or_else(|| {
+                    crate::raft::RaftError::InvalidState(
+                        "zone operation timestamp exhausted".into(),
+                    )
+                })?);
+            }
+        }
+        if self.status != STATUS_PENDING {
+            if let Some(target) = self.pending_membership.take() {
+                self.request_hash = target.request_hash;
+            }
+        }
+        self.updated_at_ms = at;
+        Ok(true)
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(crate) enum JournalUpdate<'a> {
+    Claim(&'a [u8]),
+    Complete(&'a [u8]),
+    Reject(&'a str),
+    Refresh(i64),
 }
 
 /// What `begin` found for an `operation_id`.
 pub enum BeginOutcome {
-    /// No prior record — this caller is the single executor. A PENDING
-    /// record is durably in place; proceed with the mutation.
+    /// This caller inserted the initial record.
     Begin,
     /// The operation ID already has a record. `begin` verifies its request
     /// identity. Callers of `claim` must verify it before using the record.
@@ -149,7 +245,7 @@ impl ZoneOpJournal {
             request_hash,
             kind,
             zone_id,
-            ClaimBinding::Ordinary,
+            OperationClaim::Ordinary,
         )?;
         if let BeginOutcome::AlreadyInProgress(record) = &outcome {
             if !record.matches(operation_id, kind, zone_id, request_hash) {
@@ -169,78 +265,157 @@ impl ZoneOpJournal {
         request_hash: u64,
         kind: &str,
         zone_id: &str,
-        binding: ClaimBinding,
+        claim: OperationClaim,
     ) -> Result<BeginOutcome, JournalError> {
-        let pending = JournalRecord {
+        let (retirement, namespace, pending_membership, refusal) = match claim {
+            OperationClaim::Ordinary => (None, None, None, None),
+            OperationClaim::Membership(member) => (
+                None,
+                None,
+                Some(PendingMembership {
+                    member,
+                    request_hash,
+                }),
+                None,
+            ),
+            OperationClaim::Retirement(target) => (Some(target), None, None, None),
+            OperationClaim::Namespace(owner) => (None, Some(Box::new(owner)), None, None),
+            OperationClaim::Rejected(reason) => (None, None, None, Some(reason)),
+        };
+        let record = JournalRecord {
             operation_id: operation_id.to_string(),
-            request_hash,
+            // Earlier executors compare this field before taking over an expired request.
+            // Keep the member in the fingerprint until the physical operation is settled.
+            request_hash: pending_membership
+                .map_or(request_hash, PendingMembership::addressed_hash),
+            pending_membership,
             kind: kind.to_string(),
             zone_id: zone_id.to_string(),
-            status: STATUS_PENDING.to_string(),
+            status: if refusal.is_some() {
+                STATUS_REJECTED
+            } else {
+                STATUS_PENDING
+            }
+            .into(),
             receipt: None,
-            error: None,
+            error: refusal,
             updated_at_ms: now_ms(),
-            mount_retirement: match &binding {
-                ClaimBinding::Retirement(id) => Some(*id),
-                _ => None,
-            },
-            namespace_mount: match binding {
-                ClaimBinding::Namespace(owner) => Some(Box::new(owner)),
-                _ => None,
-            },
+            mount_retirement: retirement,
+            namespace_mount: namespace,
         };
-        let bytes = serde_json::to_vec(&pending)
+        let bytes = serde_json::to_vec(&record)
             .map_err(|e| JournalError::Store(format!("journal encode: {e}")))?;
-        if self
+        match self
             .store
-            .put_if_absent(operation_id, &bytes)
+            .decide_zone_operation(operation_id, JournalUpdate::Claim(&bytes))
             .map_err(JournalError::Store)?
         {
-            return Ok(BeginOutcome::Begin);
+            crate::raft::CommandResult::Success => Ok(BeginOutcome::Begin),
+            crate::raft::CommandResult::Value(bytes) => {
+                let record = serde_json::from_slice(&bytes).map_err(|e| {
+                    JournalError::Store(format!("journal decode '{operation_id}': {e}"))
+                })?;
+                Ok(BeginOutcome::AlreadyInProgress(record))
+            }
+            crate::raft::CommandResult::Error(reason) => Err(JournalError::Store(reason)),
+            _ => Err(JournalError::Store(
+                "unexpected zone operation claim result".into(),
+            )),
         }
-        let existing = self
-            .get(operation_id)
-            .map_err(JournalError::Store)?
-            .ok_or_else(|| {
-                JournalError::Store(format!(
-                    "journal record '{operation_id}' vanished mid-begin"
-                ))
-            })?;
-        Ok(BeginOutcome::AlreadyInProgress(Box::new(existing)))
     }
 
-    /// Mark COMPLETED with the receipt (read-judge-write: only overwrites a
-    /// record still PENDING — a stale concurrent writer cannot regress a
-    /// finished record).
+    /// Submit a completion or confirm that the same receipt was already recorded.
     pub fn complete(&self, operation_id: &str, receipt: &[u8]) -> Result<(), String> {
-        self.transition(operation_id, "complete", |mut rec| {
-            rec.status = STATUS_COMPLETED.to_string();
-            rec.receipt = Some(receipt.to_vec());
-            rec.error = None;
-            rec.updated_at_ms = now_ms();
-            rec
-        })
+        self.record_terminal(operation_id, JournalUpdate::Complete(receipt))
     }
 
-    /// Mark REJECTED with the refusal reason (same one-way guard).
+    /// Submit a refusal or confirm that the same reason was already recorded.
     pub fn reject(&self, operation_id: &str, error: &str) -> Result<(), String> {
-        self.transition(operation_id, "reject", |mut rec| {
-            rec.status = STATUS_REJECTED.to_string();
-            rec.error = Some(error.to_string());
-            rec.updated_at_ms = now_ms();
-            rec
-        })
+        self.record_terminal(operation_id, JournalUpdate::Reject(error))
     }
 
-    /// Re-stamp a PENDING record's `updated_at_ms` (no other field changes).
-    /// Called by a takeover executor: the grace window restarts from the
-    /// takeover point, so a later retryer cannot immediately take over the
-    /// taker-over. No-op on a record that is terminal or absent.
-    pub(crate) fn refresh(&self, operation_id: &str) -> Result<(), String> {
-        self.transition(operation_id, "refresh", |mut rec| {
-            rec.updated_at_ms = now_ms();
-            rec
-        })
+    fn record_terminal(&self, operation_id: &str, update: JournalUpdate<'_>) -> Result<(), String> {
+        let Some(retained) = self.transition(operation_id, update)? else {
+            return Ok(());
+        };
+        retained.confirm_terminal(update)
+    }
+
+    /// Renew the takeover window or return a terminal record for replay.
+    pub(crate) fn refresh(&self, record: &JournalRecord) -> Result<Option<JournalRecord>, String> {
+        self.transition(
+            &record.operation_id,
+            JournalUpdate::Refresh(record.updated_at_ms),
+        )
+    }
+
+    /// Take over the records of the journal this node kept before this one,
+    /// returning how many records changed here. An operation both journals
+    /// hold keeps this journal's record, except that a pending record this
+    /// node may settle takes a completion the earlier journal recorded for
+    /// the same request.
+    ///
+    /// A refusal is not taken. The earlier journal may have recorded it for
+    /// an attempt that could not see this journal's pending operation, whose
+    /// effect may already be in place; this journal settles that operation
+    /// from its own evidence.
+    pub(crate) fn adopt(&self, earlier: &ZoneOpJournal) -> Result<usize, String> {
+        let adoption = self.store.adopt_missing(&earlier.store)?;
+        let mut adopted = adoption.copied;
+        for record in adoption.divergent {
+            let (Ok(theirs), Ok(ours)) = (
+                serde_json::from_slice::<JournalRecord>(&record.source),
+                serde_json::from_slice::<JournalRecord>(&record.kept),
+            ) else {
+                tracing::error!(
+                    operation_id = %record.key,
+                    "a journal record of this operation cannot be decoded; this journal's \
+                     record stands"
+                );
+                continue;
+            };
+            if !ours.matches(
+                &theirs.operation_id,
+                &theirs.kind,
+                &theirs.zone_id,
+                theirs.payload_hash(),
+            ) {
+                tracing::error!(
+                    operation_id = %record.key,
+                    "the earlier journal holds a different request under this operation ID; \
+                     this journal's record stands and a retry of the earlier request is refused"
+                );
+                continue;
+            }
+            let (STATUS_PENDING, STATUS_COMPLETED, Some(receipt)) = (
+                ours.status.as_str(),
+                theirs.status.as_str(),
+                &theirs.receipt,
+            ) else {
+                continue;
+            };
+            // A pending create or join is settled by the member it names. One
+            // that names another member, or none, stays for that member.
+            let membership = matches!(ours.kind.as_str(), "create" | "join");
+            if membership
+                && ours.pending_membership.map(|target| target.member) != Some(self.store.member())
+            {
+                continue;
+            }
+            // Pending is a safe state and every start tries again, so a
+            // completion that cannot be recorded now does not stop the node.
+            match self.transition(&record.key, JournalUpdate::Complete(receipt)) {
+                Ok(None) => adopted += 1,
+                Ok(Some(_)) => {}
+                Err(error) => tracing::warn!(
+                    operation_id = %record.key,
+                    %error,
+                    "the earlier journal's completion was not recorded; the operation \
+                     stays pending"
+                ),
+            }
+        }
+        Ok(adopted)
     }
 
     /// Read local state after this node's own writes are visible.
@@ -274,55 +449,18 @@ impl ZoneOpJournal {
             .transpose()
     }
 
-    /// Shared read-judge-write for the PENDING → terminal transition. A
-    /// record already terminal (or absent) is left untouched. This is NOT
-    /// a cross-writer CAS — the store's `put` is an unconditional upsert,
-    /// so a writer that judged PENDING can still land after a concurrent
-    /// terminal write; the pre-put re-read below narrows that overwrite
-    /// window to the microseconds between the re-read and the `put` (the
-    /// single-executor design plus the takeover grace make a genuine
-    /// two-writer overlap a crash-recovery corner — see the module doc).
-    fn transition(
+    /// A competing decision returns the row confirmed by the leader.
+    pub(crate) fn transition(
         &self,
         operation_id: &str,
-        intent: &str,
-        f: impl FnOnce(JournalRecord) -> JournalRecord,
-    ) -> Result<(), String> {
-        let Some(current) = self.get(operation_id)? else {
-            return Err(format!(
-                "journal record '{operation_id}' vanished before transition"
-            ));
-        };
-        if current.status != STATUS_PENDING {
-            // Lost the race to a terminal state (or replayed an old call) —
-            // the durable record already says something at least as final.
-            tracing::warn!(
-                operation_id,
-                status = %current.status,
-                "journal transition '{intent}' skipped: record already terminal"
-            );
-            return Ok(());
+        change: JournalUpdate<'_>,
+    ) -> Result<Option<JournalRecord>, String> {
+        match self.store.decide_zone_operation(operation_id, change)? {
+            crate::raft::CommandResult::Success => Ok(None),
+            crate::raft::CommandResult::Value(bytes) => Self::decode(operation_id, Some(bytes)),
+            crate::raft::CommandResult::Error(reason) => Err(reason),
+            _ => Err("unexpected zone operation response".into()),
         }
-        let next = f(current);
-        // Pre-put re-read: write only while the record is STILL pending, so
-        // a writer that judged PENDING earlier cannot overwrite a terminal
-        // state that landed mid-write (nor can a takeover `refresh` revert
-        // one).
-        let Some(reread) = self.get(operation_id)? else {
-            return Err(format!(
-                "journal record '{operation_id}' vanished before transition"
-            ));
-        };
-        if reread.status != STATUS_PENDING {
-            tracing::warn!(
-                operation_id,
-                status = %reread.status,
-                "journal transition '{intent}' abandoned: record went terminal mid-write"
-            );
-            return Ok(());
-        }
-        let bytes = serde_json::to_vec(&next).map_err(|e| format!("journal encode: {e}"))?;
-        self.store.put(operation_id, &bytes)
     }
 }
 
@@ -331,4 +469,22 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Canonical request hash (blake3, low 64 bits) over the business fields
+/// of a mutation — everything EXCEPT `auth_token` and the header itself.
+/// Recomputed server-side; a replayed operation id whose hash disagrees
+/// with the journal is refused.
+pub(crate) fn request_hash(kind: &[u8], fields: &[&str]) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(kind);
+    for f in fields {
+        hasher.update(&f.len().to_le_bytes());
+        hasher.update(f.as_bytes());
+    }
+    u64::from_le_bytes(
+        hasher.finalize().as_bytes()[..8]
+            .try_into()
+            .expect("8 bytes"),
+    )
 }

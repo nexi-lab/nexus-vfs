@@ -39,15 +39,16 @@ use kernel::kernel::vfs_proto::{
     DeleteResponse, GetXattrBulkItem, GetXattrBulkRequest, GetXattrBulkResponse, GetXattrRequest,
     GetXattrResponse, InspectTargetRequest, InspectTargetResponse, IpcAck, IpcEmpty,
     IpcHasResponse, IpcPathRequest, LockRequest, LockResponse, MkdirRequest, MkdirResponse,
-    PingRequest, PingResponse, ReadGuardedRequest, ReadRequest, ReadResponse, ReadVersionedRequest,
-    ReadVersionedResponse, ReaddirEntry, ReaddirRequest, ReaddirResponse, RenameRequest,
-    RenameResponse, SetXattrRequest, SetXattrResponse, SetattrRequest, SetattrResponse,
-    StatRequest, StatResponse, StreamCollectAllResponse, StreamReadAtRequest, StreamReadAtResponse,
-    StreamWriteRequest, StreamWriteResponse, UnlockRequest, UnlockResponse, WatchRequest,
-    WatchResponse, WriteGuardedRequest, WriteIfVersionRequest, WriteIfVersionResponse,
-    WriteRequest, WriteResponse,
+    PingRequest, PingResponse, ReadFromDeviceRequest, ReadGuardedRequest, ReadRequest,
+    ReadResponse, ReadVersionedRequest, ReadVersionedResponse, ReaddirEntry, ReaddirRequest,
+    ReaddirResponse, RenameRequest, RenameResponse, SetXattrRequest, SetXattrResponse,
+    SetattrRequest, SetattrResponse, StatRequest, StatResponse, StreamCollectAllResponse,
+    StreamReadAtRequest, StreamReadAtResponse, StreamWriteRequest, StreamWriteResponse,
+    UnlockRequest, UnlockResponse, WatchRequest, WatchResponse, WriteGuardedRequest,
+    WriteIfVersionRequest, WriteIfVersionResponse, WriteRequest, WriteResponse,
 };
 use kernel::kernel::vfs_proto::{
+    MountedFileOwner, MountedFileReadRequest, MountedFileReadResponse, MountedPathRequest,
     NativeFileReadRequest, NativeFileReadResponse, NativeSourceRequest,
 };
 use kernel::kernel::{Kernel, KernelError, OperationContext};
@@ -242,6 +243,7 @@ macro_rules! impl_authed_request {
 }
 
 impl_authed_request!(
+    ReadFromDeviceRequest,
     BatchReadRequest,
     BatchStatRequest,
     BatchWriteRequest,
@@ -374,6 +376,70 @@ pub(crate) fn resolve_request_identity(
 }
 
 impl VfsServiceImpl {
+    async fn read_batch_for(
+        &self,
+        req: Request<BatchReadRequest>,
+        device: Option<std::num::NonZeroU64>,
+    ) -> Result<Response<BatchReadResponse>, Status> {
+        let ctx = self.request_context(&req).await?;
+        let mut req = req;
+        let rust_reqs: Vec<_> = std::mem::take(&mut req.get_mut().items)
+            .into_iter()
+            .map(|it| kernel::kernel::ReadRequest {
+                path: it.path,
+                offset: it.offset,
+                len: it.length,
+                timeout_ms: 5000,
+            })
+            .collect();
+        let results = if self.peer_mounts.get().is_some() {
+            self.shared_batch_reads(&req, rust_reqs, &ctx, device)
+                .await?
+        } else if device.is_some() {
+            return Err(Status::failed_precondition(
+                "registered device reads are unavailable",
+            ));
+        } else {
+            let kernel = self.kernel.clone();
+            run_blocking(move || kernel.sys_read(&rust_reqs, &ctx)).await?
+        };
+
+        let max_agg = self.kernel.read_batch_max_aggregate_bytes();
+        let mut total = 0usize;
+        for r in results.iter().filter_map(|r| r.as_ref().ok()) {
+            total = total.saturating_add(r.data.as_ref().map(|b| b.len()).unwrap_or(0));
+            if total > max_agg {
+                return Err(Status::resource_exhausted(format!(
+                    "batch read response {} bytes exceeds {} MB",
+                    total,
+                    max_agg / (1024 * 1024)
+                )));
+            }
+        }
+
+        let mapped: Vec<BatchReadItemResponse> = results
+            .into_iter()
+            .map(|r| match r {
+                Ok(r) => BatchReadItemResponse {
+                    content: r.data.unwrap_or_default(),
+                    is_error: false,
+                    error_payload: Vec::new(),
+                    content_id: r.content_id.unwrap_or_default(),
+                    gen: r.gen,
+                },
+                Err(e) => BatchReadItemResponse {
+                    content: Vec::new(),
+                    is_error: true,
+                    error_payload: encode_kernel_error(&e),
+                    content_id: String::new(),
+                    gen: 0,
+                },
+            })
+            .collect();
+
+        Ok(Response::new(BatchReadResponse { results: mapped }))
+    }
+
     /// Authenticate a request and unwrap it.
     ///
     /// The peer certificate must be read off the `Request` envelope
@@ -727,20 +793,7 @@ impl NexusVfsService for VfsServiceImpl {
                 .await?
         };
         match read_res {
-            Ok(result) => {
-                let bytes = result.data.unwrap_or_default();
-                Ok(Response::new(ReadResponse {
-                    size: bytes.len() as i64,
-                    content: bytes,
-                    content_id: result.content_id.unwrap_or_default(),
-                    gen: result.gen,
-                    is_error: false,
-                    error_payload: Vec::new(),
-                    entry_type: result.entry_type as i32,
-                    stream_next_offset: result.stream_next_offset.map(|v| v as u64),
-                    post_hook_needed: result.post_hook_needed,
-                }))
-            }
+            Ok(result) => Ok(Response::new(read_response(result))),
             Err(err) => Ok(Response::new(ReadResponse {
                 content: Vec::new(),
                 content_id: String::new(),
@@ -866,8 +919,10 @@ impl NexusVfsService for VfsServiceImpl {
         if !body.zone_id.is_empty() {
             ctx.zone_id.clone_from(&body.zone_id);
         }
-        if let Err(status) = self.authorize_path(&body.path, Permission::Read, &ctx) {
-            return Ok(Response::new(error_stat(status)));
+        if peer_probe || self.peer_mounts.get().is_none() {
+            if let Err(status) = self.authorize_path(&body.path, Permission::Read, &ctx) {
+                return Ok(Response::new(error_stat(status)));
+            }
         }
         let observation = if peer_probe {
             if ctx.subject_type != "node" && !ctx.is_system {
@@ -981,6 +1036,27 @@ impl NexusVfsService for VfsServiceImpl {
             ));
         }
         Ok(Response::new(response))
+    }
+
+    async fn resolve_mounted_file_owner(
+        &self,
+        req: Request<MountedPathRequest>,
+    ) -> Result<Response<MountedFileOwner>, Status> {
+        self.published_file_owner(req).await.map(Response::new)
+    }
+
+    async fn read_mounted_file(
+        &self,
+        req: Request<MountedFileReadRequest>,
+    ) -> Result<Response<MountedFileReadResponse>, Status> {
+        self.read_published_mount(req).await.map(Response::new)
+    }
+
+    async fn stat_mounted_file(
+        &self,
+        req: Request<MountedPathRequest>,
+    ) -> Result<Response<StatResponse>, Status> {
+        self.stat_published_mount(req).await.map(Response::new)
     }
 
     async fn stat_native_file(
@@ -1633,58 +1709,20 @@ impl NexusVfsService for VfsServiceImpl {
         &self,
         req: Request<BatchReadRequest>,
     ) -> Result<Response<BatchReadResponse>, Status> {
-        let ctx = self.request_context(&req).await?;
-        let mut req = req;
-        let rust_reqs: Vec<_> = std::mem::take(&mut req.get_mut().items)
-            .into_iter()
-            .map(|it| kernel::kernel::ReadRequest {
-                path: it.path,
-                offset: it.offset,
-                len: it.length,
-                timeout_ms: 5000,
-            })
-            .collect();
-        let results = if self.peer_mounts.get().is_some() {
-            self.shared_batch_reads(&req, rust_reqs, &ctx).await?
-        } else {
-            let kernel = self.kernel.clone();
-            run_blocking(move || kernel.sys_read(&rust_reqs, &ctx)).await?
-        };
+        self.read_batch_for(req, None).await
+    }
 
-        let max_agg = self.kernel.read_batch_max_aggregate_bytes();
-        let mut total = 0usize;
-        for r in results.iter().filter_map(|r| r.as_ref().ok()) {
-            total = total.saturating_add(r.data.as_ref().map(|b| b.len()).unwrap_or(0));
-            if total > max_agg {
-                return Err(Status::resource_exhausted(format!(
-                    "batch read response {} bytes exceeds {} MB",
-                    total,
-                    max_agg / (1024 * 1024)
-                )));
-            }
-        }
-
-        let mapped: Vec<BatchReadItemResponse> = results
-            .into_iter()
-            .map(|r| match r {
-                Ok(r) => BatchReadItemResponse {
-                    content: r.data.unwrap_or_default(),
-                    is_error: false,
-                    error_payload: Vec::new(),
-                    content_id: r.content_id.unwrap_or_default(),
-                    gen: r.gen,
-                },
-                Err(e) => BatchReadItemResponse {
-                    content: Vec::new(),
-                    is_error: true,
-                    error_payload: encode_kernel_error(&e),
-                    content_id: String::new(),
-                    gen: 0,
-                },
-            })
-            .collect();
-
-        Ok(Response::new(BatchReadResponse { results: mapped }))
+    async fn read_from_device(
+        &self,
+        req: Request<ReadFromDeviceRequest>,
+    ) -> Result<Response<BatchReadResponse>, Status> {
+        let device = std::num::NonZeroU64::new(req.get_ref().device_id)
+            .ok_or_else(|| Status::invalid_argument("device ID must be nonzero"))?;
+        let req = req.map(|body| BatchReadRequest {
+            auth_token: body.auth_token,
+            items: body.items,
+        });
+        self.read_batch_for(req, Some(device)).await
     }
 
     async fn batch_stat(
@@ -1696,14 +1734,14 @@ impl NexusVfsService for VfsServiceImpl {
         if !body.zone_id.is_empty() {
             ctx.zone_id.clone_from(&body.zone_id);
         }
-        for path in &body.paths {
-            self.authorize_path(path, Permission::Read, &ctx)?;
-        }
         let results = if self.peer_mounts.get().is_some() {
             self.shared_stats(&req, &body.paths, &ctx)
                 .await
                 .map_err(stat_status)?
         } else {
+            for path in &body.paths {
+                self.authorize_path(path, Permission::Read, &ctx)?;
+            }
             self.kernel
                 .try_stat_batch(&body.paths, &ctx.zone_id)
                 .map_err(stat_status)?
@@ -2002,6 +2040,21 @@ fn vfs_routes<T: NexusVfsService>(svc: T, max_message_bytes: usize) -> tonic::se
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
+pub(crate) fn read_response(result: kernel::kernel::SysReadResult) -> ReadResponse {
+    let bytes = result.data.unwrap_or_default();
+    ReadResponse {
+        size: bytes.len() as i64,
+        content: bytes,
+        content_id: result.content_id.unwrap_or_default(),
+        gen: result.gen,
+        is_error: false,
+        error_payload: Vec::new(),
+        entry_type: result.entry_type as i32,
+        stream_next_offset: result.stream_next_offset.map(|v| v as u64),
+        post_hook_needed: result.post_hook_needed,
+    }
+}
+
 pub(crate) fn stat_response(stat: Option<kernel::kernel::StatResult>) -> StatResponse {
     match stat {
         Some(s) => StatResponse {
@@ -2046,6 +2099,7 @@ pub(crate) fn stat_status(error: KernelError) -> Status {
         KernelError::WouldBlock(msg) => Status::unavailable(msg),
         KernelError::PermissionDenied(msg) => Status::permission_denied(msg),
         KernelError::InvalidPath(msg) => Status::invalid_argument(msg),
+        error @ KernelError::AmbiguousPath(_) => Status::failed_precondition(error.to_string()),
         other => Status::internal(other.to_string()),
     }
 }
@@ -2057,6 +2111,7 @@ fn kernel_err_code(err: &KernelError) -> RpcErrorCode {
         KernelError::FileNotFound(_) => RpcErrorCode::FileNotFound,
         KernelError::PermissionDenied(_) => RpcErrorCode::PermissionError,
         KernelError::InvalidPath(_) => RpcErrorCode::InvalidPath,
+        KernelError::AmbiguousPath(_) => RpcErrorCode::Conflict,
         // A backend's own refusal wording is the only signal available for
         // whether a storage failure was really an authorization one.
         KernelError::BackendError(m) => {
@@ -2471,6 +2526,27 @@ pub(crate) mod tests {
             Err(Status::unimplemented("test hub has no native mounts"))
         }
 
+        async fn resolve_mounted_file_owner(
+            &self,
+            _: Request<MountedPathRequest>,
+        ) -> Result<Response<MountedFileOwner>, Status> {
+            Err(Status::unimplemented("test hub has no mounted files"))
+        }
+
+        async fn read_mounted_file(
+            &self,
+            _: Request<MountedFileReadRequest>,
+        ) -> Result<Response<MountedFileReadResponse>, Status> {
+            Err(Status::unimplemented("test hub has no mounted files"))
+        }
+
+        async fn stat_mounted_file(
+            &self,
+            _: Request<MountedPathRequest>,
+        ) -> Result<Response<StatResponse>, Status> {
+            Err(Status::unimplemented("test hub has no mounted files"))
+        }
+
         async fn stat_native_file(
             &self,
             _: Request<NativeSourceRequest>,
@@ -2621,6 +2697,12 @@ pub(crate) mod tests {
         // RemoteBackend never invokes these against the hub; stub them out.
         async fn write(&self, _: Request<WriteRequest>) -> Result<Response<WriteResponse>, Status> {
             Err(Status::unimplemented("hub stub"))
+        }
+        async fn read_from_device(
+            &self,
+            _: Request<ReadFromDeviceRequest>,
+        ) -> Result<Response<BatchReadResponse>, Status> {
+            Err(Status::unimplemented("test hub has no native mounts"))
         }
         async fn batch_read(
             &self,
@@ -3878,7 +3960,6 @@ pub(crate) mod tests {
                     "directory authority offline".into(),
                 ))
             }),
-            Box::new(|_, _, _| unreachable!()),
         );
         assert!(kernel
             .vfs_router_arc()

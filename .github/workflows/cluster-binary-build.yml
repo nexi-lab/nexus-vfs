@@ -21,8 +21,9 @@ jobs:
       # pin, `stable` resolved differently per runner inside a single run, so
       # these numbers decided merges by coin flip.
       #
-      # Measurements include the runtime observation contract and the managed-agent
-      # cleanup latch and bootstrap on 1.99.0.
+      # Measurements are of the packaged artifacts on 1.99.0: the release profile's
+      # stripped Linux and macOS binaries and the Windows executable, with the
+      # runtime observation contract and the managed-agent cleanup latch and bootstrap.
       # Same-toolchain protected-main/feature measurements and source revisions
       # live in rust/profiles/README.md. Caps restore ~3% measured headroom;
       # source CI still measures every native artifact against its fixed cap.
@@ -44,18 +45,19 @@ jobs:
             binary: nexusd-cluster
             operator_binary: nexus-agent-enroll
             operator_artifact_name: nexus-agent-enroll-linux-x86_64-operator-agent-enrollment
-            max_size_bytes: 22347776  # 21.3125 MiB; ~3% over the measured
-                                      # managed-agent cleanup candidate. See rust/profiles/README.md.
+            max_size_bytes: 18612224  # 17.75 MiB; ~3% over the measured
+                                      # stripped candidate. See rust/profiles/README.md.
           - os: macos-15
             artifact_name: nexusd-cluster-macos-arm64
+            package_dir: nexusd-cluster-macos-aarch64
             package: nexus-cluster
             features: ''
             bin: nexusd-cluster
             binary: nexusd-cluster
             operator_binary: nexus-agent-enroll
             operator_artifact_name: nexus-agent-enroll-macos-arm64-operator-agent-enrollment
-            max_size_bytes: 19267584  # 18.375 MiB; ~3% over the measured
-                                      # managed-agent cleanup candidate. See rust/profiles/README.md.
+            max_size_bytes: 15007744  # 14.3125 MiB; ~3% over the measured
+                                      # stripped candidate. See rust/profiles/README.md.
           - os: macos-15
             artifact_name: nexusd-cluster-macos-x86_64
             package: nexus-cluster
@@ -65,8 +67,8 @@ jobs:
             operator_binary: nexus-agent-enroll
             operator_artifact_name: nexus-agent-enroll-macos-x86_64-operator-agent-enrollment
             target: x86_64-apple-darwin
-            max_size_bytes: 20578304  # 19.625 MiB; ~3% over the measured
-                                      # managed-agent cleanup candidate. See rust/profiles/README.md.
+            max_size_bytes: 16973824  # 16.1875 MiB; ~3% over the measured
+                                      # stripped candidate. See rust/profiles/README.md.
           - os: windows-latest
             artifact_name: nexusd-cluster-windows-x86_64
             package: nexus-cluster
@@ -75,8 +77,8 @@ jobs:
             binary: nexusd-cluster.exe
             operator_binary: nexus-agent-enroll.exe
             operator_artifact_name: nexus-agent-enroll-windows-x86_64-operator-agent-enrollment
-            max_size_bytes: 21561344  # 20.5625 MiB; ~3% over the measured
-                                      # managed-agent cleanup candidate. See rust/profiles/README.md.
+            max_size_bytes: 22216704  # 21.1875 MiB; ~3% over the measured
+                                      # managed-child startup candidate. See rust/profiles/README.md.
 
 
     steps:
@@ -129,7 +131,7 @@ jobs:
         run: python3 scripts/e2e/cluster_binary_enrollment.py prepare --output "$RUNNER_TEMP/release-enrollment"
 
       - name: Build release binary
-        run: python scripts/ci/build_release_with_map.py --package ${{ matrix.package }} --bin ${{ matrix.bin }} --artifact ${{ matrix.artifact_name }} --output "${{ runner.temp }}/cluster-link-maps" ${{ matrix.features && format('--features {0}', matrix.features) || '' }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+        run: python scripts/ci/build_cluster_release.py --package ${{ matrix.package }} --bin ${{ matrix.bin }} --map "${{ runner.temp }}/cluster-link-maps/${{ matrix.artifact_name }}.map" ${{ matrix.features && format('--features {0}', matrix.features) || '' }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
       - name: Qualify the optimized binary before publication
         if: matrix.artifact_name == 'nexusd-cluster-linux-x86_64'
@@ -144,9 +146,9 @@ jobs:
           if-no-files-found: error
 
       - name: Build the separate operator client
-        run: python scripts/ci/build_release_with_map.py --package nexus-cluster --bin nexus-agent-enroll --artifact ${{ matrix.operator_artifact_name }} --output "${{ runner.temp }}/cluster-link-maps" --features operator-agent-enrollment ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+        run: python scripts/ci/build_cluster_release.py --package nexus-cluster --bin nexus-agent-enroll --map "${{ runner.temp }}/cluster-link-maps/${{ matrix.operator_artifact_name }}.map" --features operator-agent-enrollment ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
-      - name: Check daemon and operator client sizes
+      - name: Check daemon and operator client release artifacts
         shell: bash
         env:
           MAX_SIZE_BYTES: ${{ matrix.max_size_bytes }}
@@ -164,6 +166,13 @@ jobs:
               actual=$(stat -f '%z' "$candidate")
             else
               actual=$(stat -c '%s' "$candidate")
+            fi
+            if [[ "$RUNNER_OS" = "Linux" ]]; then
+              sections=$(readelf --section-headers --wide "$candidate")
+              if grep -Eq '[[:space:]]\.symtab[[:space:]]+SYMTAB' <<< "$sections"; then
+                echo "::error::$artifact retains its static symbol table"
+                exit 1
+              fi
             fi
             echo "$artifact binary size: $actual bytes (max: $MAX_SIZE_BYTES)"
             if [ "$actual" -gt "$MAX_SIZE_BYTES" ]; then
@@ -232,6 +241,21 @@ jobs:
         env:
           NEXUS_LOCAL_MOUNT_BINARY: ${{ github.workspace }}/target/release/${{ matrix.binary }}
         run: node --test test/local-mount.test.mjs
+
+      - name: Package and verify the cluster release
+        id: package
+        uses: ./.github/actions/package-cluster
+        with:
+          binary-dir: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
+          package-dir: ${{ matrix.package_dir || matrix.artifact_name }}
+
+      - name: Upload the verified release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}-archive
+          path: ${{ steps.package.outputs.archive }}
+          if-no-files-found: error
+          retention-days: ${{ inputs.upload_retention_days }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

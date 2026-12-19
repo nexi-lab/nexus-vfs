@@ -1,10 +1,9 @@
 //! Physical attachments owned by the applied mount declaration and its local host.
 use super::{
-    canonicalize_mount_path, zone_relative_path, BackendRole, MountDeclarations, MountEntry,
-    MountNamespace, RouteResult, VFSRouter, ZoneImage,
+    canonicalize_mount_path, zone_relative_path, AppliedMount, BackendRole, MountDeclarations,
+    MountEntry, MountNamespace, MountedStorage, RouteResult, VFSRouter, ZoneImage,
 };
 use crate::meta_store::MetaStoreError;
-use contracts::mount::MountDecl;
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
@@ -113,7 +112,11 @@ impl ZoneDrivers {
         std::mem::take(&mut *self.bindings.lock())
     }
 
-    pub(super) fn remove(&self, key: &str, previous: Option<&MountDecl>) -> Option<Vec<Binding>> {
+    pub(super) fn remove(
+        &self,
+        key: &str,
+        previous: Option<&AppliedMount>,
+    ) -> Option<Vec<Binding>> {
         if let Some(previous) = previous {
             self.opening.lock().retain(|opening| {
                 opening
@@ -126,8 +129,8 @@ impl ZoneDrivers {
 
     pub(super) fn remove_changed(
         &self,
-        old: Option<&BTreeMap<String, MountDecl>>,
-        next: &BTreeMap<String, MountDecl>,
+        old: Option<&BTreeMap<String, AppliedMount>>,
+        next: &BTreeMap<String, AppliedMount>,
     ) -> Vec<Vec<Binding>> {
         // A replacement image may skip a withdrawal and recreation of an identical row.
         self.opening.lock().clear();
@@ -193,7 +196,11 @@ impl DriverSite {
         target: Option<&Arc<MountDeclarations>>,
         subtree: &str,
     ) -> Result<(), MetaStoreError> {
-        if rows.as_ref().expect("checked image")[&self.key].subtree != subtree {
+        let row = &rows.as_ref().expect("checked image")[&self.key];
+        let same_owner = target.is_none_or(|image| Arc::ptr_eq(image, &self.image));
+        if row.subtree() != subtree
+            || (same_owner && row.is_driver_in(&self.zone) != target.is_none())
+        {
             return Err(self.changed());
         }
         let driver = InstalledDriver::new(entry);
@@ -267,25 +274,19 @@ impl DriverSite {
                 }
             }
         }
-        let metadata = match binding.as_ref().and_then(|entry| entry.metastore.clone()) {
-            Some(store) => store,
-            None => {
-                let store =
-                    (namespace.open_storage)(&self.zone, &self.surface, &self.key)?.metadata;
-                if self.image.store_identity.is_some()
-                    && store.coherence_key() != self.image.store_identity
-                {
-                    return Err(self.changed());
-                }
-                store
-            }
+        let storage = match binding.as_ref().and_then(|entry| entry.metastore.clone()) {
+            Some(metadata) => MountedStorage {
+                metadata,
+                publisher: None,
+            },
+            None => self.image.storage(&self.surface, &self.key)?,
         };
         Ok(RouteResult {
             observer: binding
                 .as_ref()
                 .map(|entry| entry.observer.clone())
                 .unwrap_or_default(),
-            file_publication: None,
+            file_publication: storage.publisher,
             driver_zone_path: Some(format!(
                 "/{}",
                 zone_relative_path(path, &self.surface, Some(&self.key))
@@ -296,7 +297,7 @@ impl DriverSite {
             zone_id: self.zone.clone(),
             is_external: binding.as_ref().is_some_and(|entry| entry.is_external),
             is_cas: binding.as_ref().is_some_and(|entry| entry.is_cas),
-            metastore: Some(metadata),
+            metastore: Some(storage.metadata),
             backend: binding.as_ref().and_then(|entry| entry.backend.clone()),
             target_zone_id: binding.is_none().then(|| self.zone.clone()),
         })
@@ -386,12 +387,21 @@ impl MountNamespace {
             return Ok(None);
         };
         let target = if zone != parent.zone_id {
-            let ZoneImage::Ready(image) = (self.open_zone)(zone, true)? else {
+            let ZoneImage::Ready(image) = (self.open_zone)(zone, super::ZoneLookup::Open)? else {
                 return Err(MetaStoreError::Unavailable(format!(
                     "driver target {zone} is unavailable"
                 )));
             };
             Some(image)
+        } else if site
+            .image
+            .rows
+            .read()
+            .as_ref()
+            .and_then(|rows| rows.get(&site.key))
+            .is_some_and(|row| row.zone == zone && !row.is_driver_in(zone))
+        {
+            Some(site.image.clone())
         } else {
             None
         };
@@ -413,7 +423,8 @@ impl MountNamespace {
         if store.coherence_key().is_none() {
             return Ok(None);
         }
-        let ZoneImage::Ready(image) = (self.open_zone)(&parent.zone_id, true)? else {
+        let ZoneImage::Ready(image) = (self.open_zone)(&parent.zone_id, super::ZoneLookup::Open)?
+        else {
             return Err(MetaStoreError::Unavailable(format!(
                 "driver parent {} is unavailable",
                 parent.zone_id
@@ -442,7 +453,10 @@ mod tests {
     #[test]
     fn attachment_lifetime_follows_the_applied_row_and_the_host() {
         let image = Arc::new(MountDeclarations::default());
-        let row = BTreeMap::from([("/shelf".into(), MountDecl::whole_zone("library"))]);
+        let row = BTreeMap::from([(
+            "/shelf".into(),
+            AppliedMount::from_row("library".into(), String::new()),
+        )]);
         image.replace(row.clone());
         let site = DriverSite {
             image: image.clone(),
@@ -450,11 +464,7 @@ mod tests {
             key: "/shelf".into(),
             surface: "/current/shelf".into(),
         };
-        let host = MountNamespace::new(
-            Default::default(),
-            Box::new(|_, _| unreachable!()),
-            Box::new(|_, _, _| unreachable!()),
-        );
+        let host = MountNamespace::new(Default::default(), Box::new(|_, _| unreachable!()));
         let attach = || {
             site.bind(&host, MountEntry::new(None)).unwrap();
             Arc::downgrade(image.drivers.bindings.lock()["/shelf"][0].local().unwrap())
@@ -464,7 +474,7 @@ mod tests {
         assert!(initial.upgrade().is_some());
         image.replace(BTreeMap::from([(
             "/shelf".into(),
-            MountDecl::whole_zone("other"),
+            AppliedMount::from_row("other".into(), String::new()),
         )]));
         assert!(initial.upgrade().is_none());
         assert!(site.bind(&host, MountEntry::new(None)).is_err());
@@ -479,11 +489,7 @@ mod tests {
     fn a_cross_zone_disk_retires_with_either_image_and_checks_the_exact_subtree() {
         let parent = Arc::new(MountDeclarations::default());
         let data = Arc::new(MountDeclarations::default());
-        let host = MountNamespace::new(
-            Default::default(),
-            Box::new(|_, _| unreachable!()),
-            Box::new(|_, _, _| unreachable!()),
-        );
+        let host = MountNamespace::new(Default::default(), Box::new(|_, _| unreachable!()));
         let at = |path: &str| DriverSite {
             image: parent.clone(),
             zone: "library".into(),
@@ -491,15 +497,21 @@ mod tests {
             surface: path.into(),
         };
         parent.replace(BTreeMap::from([
-            ("/shelf".into(), MountDecl::subtree_of("library", "/vol/a")),
-            ("/other".into(), MountDecl::subtree_of("library", "/vol/a")),
+            (
+                "/shelf".into(),
+                AppliedMount::from_row("library".into(), "/vol/a".into()),
+            ),
+            (
+                "/other".into(),
+                AppliedMount::from_row("library".into(), "/vol/a".into()),
+            ),
             (
                 "/inside".into(),
-                MountDecl::subtree_of("library", "/vol/a/b"),
+                AppliedMount::from_row("library".into(), "/vol/a/b".into()),
             ),
             (
                 "/second".into(),
-                MountDecl::subtree_of("library", "/vol/ab"),
+                AppliedMount::from_row("library".into(), "/vol/ab".into()),
             ),
         ]));
         data.replace(Default::default());
@@ -507,7 +519,7 @@ mod tests {
             |path, subtree| at(path).bind_at(&host, MountEntry::new(None), Some(&data), subtree);
         let captured = |key| {
             data.exports
-                .find(&host.host, key, None)
+                .find(&host.host, key)
                 .map(|disk| Arc::downgrade(&disk.entry))
         };
         assert!(bind("/shelf", "/changed").is_err());
@@ -534,7 +546,7 @@ mod tests {
         let image = Arc::new(MountDeclarations::default());
         image.replace(BTreeMap::from([(
             "/shelf".into(),
-            MountDecl::whole_zone("library"),
+            AppliedMount::from_row("library".into(), String::new()),
         )]));
         let site = DriverSite {
             image: image.clone(),
@@ -542,13 +554,7 @@ mod tests {
             key: "/shelf".into(),
             surface: "/current/shelf".into(),
         };
-        let new_host = || {
-            MountNamespace::new(
-                Default::default(),
-                Box::new(|_, _| unreachable!()),
-                Box::new(|_, _, _| unreachable!()),
-            )
-        };
+        let new_host = || MountNamespace::new(Default::default(), Box::new(|_, _| unreachable!()));
         let first = new_host();
         let last = new_host();
         site.bind(&first, MountEntry::new(None)).unwrap();

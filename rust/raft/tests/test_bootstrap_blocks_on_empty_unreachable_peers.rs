@@ -121,13 +121,6 @@ async fn test_late_founder_unblocks_waiting_joiner() {
         )
         .expect("ZoneManager A");
         let zone = zm.create_zone("root").expect("create root on A");
-        // Self-elect as 1-voter leader.
-        for _ in 0..100 {
-            if zone.is_leader() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         assert!(zone.is_leader(), "founder must self-elect");
         zm
     });

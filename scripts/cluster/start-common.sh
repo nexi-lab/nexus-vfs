@@ -44,6 +44,6 @@ publish_node_record() {
     if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then
         publisher="$(cygpath -m "$publisher")"
     fi
-    "${NEXUS_RECORD_PYTHON:-python3}" "$publisher" \
-        --role "$role" --agents-dir "$NEXUS_DATA_DIR/agents" "$@"
+    "${NEXUS_RECORD_PYTHON:-python3}" "$publisher" "$@" \
+        --role "$role" --agents-dir "$NEXUS_DATA_DIR/agents"
 }

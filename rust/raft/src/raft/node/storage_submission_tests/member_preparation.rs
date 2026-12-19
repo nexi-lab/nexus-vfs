@@ -27,7 +27,7 @@ pub(super) async fn drive<F: Future>(
 #[tokio::test]
 async fn lone_member_prepares_original_store_without_creating_activation() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
+    settle(&mut driver).await;
     let before = handle.state_machine.read().await.snapshot().unwrap();
     let last = driver.raw_node.raft.raft_log.last_index();
     let prepared = drive(&mut driver, handle.prepare_replica_control_members())
@@ -60,7 +60,6 @@ async fn lone_member_prepares_original_store_without_creating_activation() {
 #[tokio::test]
 async fn missing_member_transport_refuses_before_any_local_preparation() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     drive(
         &mut driver,
         handle.propose_conf_change(ConfChangeType::AddLearnerNode, 2, vec![]),
@@ -88,9 +87,19 @@ async fn missing_member_transport_refuses_before_any_local_preparation() {
 }
 
 #[tokio::test]
+async fn preparation_deadline_includes_waiting_for_the_driver() {
+    let (handle, _driver, _directory) = node(MembershipPolicy::Managed);
+    let result = tokio::time::timeout(
+        super::super::REPLICA_READ_BUDGET + std::time::Duration::from_secs(2),
+        handle.confirmed_preparation_view(),
+    )
+    .await;
+    assert!(matches!(result, Ok(Err(RaftError::ReadBarrierTimeout))));
+}
+
+#[tokio::test]
 async fn preparation_barrier_rejects_a_membership_change_even_if_the_roster_returns() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     let mut observation = Box::pin(handle.confirmed_preparation_view());
     assert!(poll(&mut observation).is_pending());
     driver.process_messages();
@@ -103,10 +112,45 @@ async fn preparation_barrier_rejects_a_membership_change_even_if_the_roster_retu
     assert!(matches!(error, RaftError::Config(reason) if reason.contains("configuration changed")));
 }
 
+/// A caller that reads the membership and then proposes from what it read is
+/// admitted only while that membership is still the one in effect, also when
+/// the changes in between left the same members.
+#[tokio::test]
+async fn a_change_decided_from_an_overtaken_membership_is_refused() {
+    let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
+    let read = drive(&mut driver, handle.membership()).await.unwrap();
+    for change in [ConfChangeType::AddLearnerNode, ConfChangeType::RemoveNode] {
+        drive(&mut driver, handle.propose_conf_change(change, 3, vec![]))
+            .await
+            .unwrap();
+    }
+    let current = drive(&mut driver, handle.membership()).await.unwrap();
+    assert_eq!(
+        (&current.voters, &current.learners),
+        (&read.voters, &read.learners)
+    );
+    let overtaken = drive(
+        &mut driver,
+        handle.propose_conf_change_from(&read, ConfChangeType::AddLearnerNode, 2, vec![]),
+    )
+    .await;
+    assert!(
+        matches!(&overtaken, Err(RaftError::ProposalRejected(reason)) if reason.contains("decide it again")),
+        "{overtaken:?}"
+    );
+    assert!(driver.read_membership().learners.is_empty());
+    let admitted = drive(
+        &mut driver,
+        handle.propose_conf_change_from(&current, ConfChangeType::AddLearnerNode, 2, vec![]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(admitted.learners, [2]);
+}
+
 #[tokio::test]
 async fn completion_rechecks_epoch_and_original_incarnation_after_remote_awaits() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     let observed = drive(&mut driver, handle.storage_activation_view())
         .await
         .unwrap();
@@ -139,7 +183,6 @@ async fn completion_rechecks_epoch_and_original_incarnation_after_remote_awaits(
         .to_string()
         .contains("configuration changed"));
     let (other, mut other_driver, _other_directory) = node(MembershipPolicy::Managed);
-    drive(&mut other_driver, other.campaign()).await.unwrap();
     drive(&mut other_driver, other.prepare_replica_control_reader())
         .await
         .unwrap();
@@ -156,7 +199,7 @@ async fn completion_rechecks_epoch_and_original_incarnation_after_remote_awaits(
 
 #[tokio::test]
 async fn file_format_on_a_follower_reports_leadership_before_admission() {
-    let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
+    let (handle, mut driver, _directory) = stepped_down(MembershipPolicy::Managed).await;
     let last = driver.raw_node.raft.raft_log.last_index();
     assert!(matches!(
         drive(&mut driver, handle.enable_file_format()).await,
@@ -209,7 +252,6 @@ async fn file_format_on_a_follower_reports_leadership_before_admission() {
 async fn file_format_qualification_precedes_the_first_file_entry() {
     use crate::raft::file_versions::{ImportManifest, Operation};
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     drive(&mut driver, handle.prepare_file_reader())
         .await
         .unwrap();
@@ -255,7 +297,6 @@ async fn file_format_qualification_precedes_the_first_file_entry() {
 #[tokio::test]
 async fn file_format_rechecks_original_membership_after_reader_preparation() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     let original = drive(&mut driver, handle.storage_activation_view())
         .await
         .unwrap();
@@ -298,7 +339,6 @@ async fn file_format_rechecks_original_membership_after_reader_preparation() {
 #[tokio::test]
 async fn prepared_file_disk_rejects_reopening_as_a_witness() {
     let (handle, mut driver, directory) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     drive(&mut driver, handle.prepare_file_reader())
         .await
         .unwrap();
@@ -318,7 +358,6 @@ async fn prepared_file_disk_rejects_reopening_as_a_witness() {
 #[tokio::test]
 async fn mount_reader_admission_rechecks_the_floor_before_adding_a_learner() {
     let (handle, mut driver, directory) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     let change = ConfChange {
         node_id: 2,
         change_type: ConfChangeType::AddLearnerNode,
@@ -368,7 +407,6 @@ async fn mount_reader_admission_rechecks_the_floor_before_adding_a_learner() {
 #[tokio::test]
 async fn learner_reader_evidence_expires_when_the_transport_changes() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     let reader = MemberReader::MountReferences;
     drive(&mut driver, handle.prepare_mount_reference_members())
         .await
@@ -399,7 +437,6 @@ async fn learner_reader_evidence_expires_when_the_transport_changes() {
 #[tokio::test]
 async fn pending_reader_selection_blocks_membership_until_the_decision_is_applied() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     let reader = MemberReader::MountReferences;
     drive(&mut driver, handle.prepare_reader_store(reader, true))
         .await
@@ -469,7 +506,6 @@ async fn managed_follower_installs_selected_readers_and_keeps_them_after_restart
     use raft::Storage as _;
     let (source, mut leader, _origin) = node(MembershipPolicy::Managed);
     leader.set_snapshot_threshold(1);
-    drive(&mut leader, source.campaign()).await.unwrap();
     drive(&mut leader, source.prepare_mount_reference_members())
         .await
         .unwrap();
@@ -520,7 +556,6 @@ async fn managed_follower_installs_selected_readers_and_keeps_them_after_restart
 #[tokio::test]
 async fn newly_elected_leader_fences_membership_across_an_inherited_reader_proposal() {
     let (source, mut previous, directory) = node(MembershipPolicy::Managed);
-    drive(&mut previous, source.campaign()).await.unwrap();
     drive(
         &mut previous,
         source.propose_conf_change(ConfChangeType::AddNode, 2, vec![]),
@@ -569,7 +604,8 @@ async fn newly_elected_leader_fences_membership_across_an_inherited_reader_propo
         change_type: ConfChangeType::AddLearnerNode,
         ..Default::default()
     };
-    let stale = reopened.prepare_member(addition).await.unwrap();
+    let stale = reopened.prepare_member(addition.clone()).await.unwrap();
+    let submission = reopened.prepare_member(addition).await.unwrap();
     // Drive raft-rs through election, stopping before a majority can acknowledge
     // the first entry of the new term.
     leader.raw_node.raft.become_candidate();
@@ -582,6 +618,17 @@ async fn newly_elected_leader_fences_membership_across_an_inherited_reader_propo
         .unwrap_err()
         .to_string()
         .contains("pending"));
+    // The driver holds the same addition while it applies the inherited selection.
+    let (tx, mut held) = oneshot::channel();
+    reopened
+        .msg_tx
+        .try_send(RaftMsg::ProposeConfChange { submission, tx })
+        .unwrap();
+    leader.process_messages();
+    assert!(matches!(
+        held.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
 
     leader.advance().await.unwrap();
     let ack = Message {
@@ -604,6 +651,13 @@ async fn newly_elected_leader_fences_membership_across_an_inherited_reader_propo
             .required_member_readers()
             .unwrap()
     ));
+    // The held addition meets the applied selection at its admission.
+    leader.advance().await.unwrap();
+    let refusal = held.try_recv().unwrap().unwrap_err();
+    assert!(
+        refusal.to_string().contains("required member readers"),
+        "{refusal}"
+    );
     assert_eq!(
         leader.storage_activation_view().unwrap().member_ids(),
         [1, 2]

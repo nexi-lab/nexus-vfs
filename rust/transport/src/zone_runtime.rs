@@ -395,7 +395,7 @@ impl kernel::kernel::vfs_proto::zone_runtime_service_server::ZoneRuntimeService
     ) -> Result<Response<ZoneReceipt>, Status> {
         let (request, inner) = self.authenticate(req).await?;
         self.require_mutation(&request, "mount")?;
-        let mount = Some((inner.parent_zone_id.clone(), inner.mount_path.clone()));
+        let mount = Some((inner.mount_parent().0.to_owned(), inner.mount_path.clone()));
         let out = self
             .execute(
                 request,
@@ -413,7 +413,7 @@ impl kernel::kernel::vfs_proto::zone_runtime_service_server::ZoneRuntimeService
     ) -> Result<Response<ZoneReceipt>, Status> {
         let (request, inner) = self.authenticate(req).await?;
         self.require_mutation(&request, "unmount")?;
-        let mount = Some((inner.parent_zone_id.clone(), inner.mount_path.clone()));
+        let mount = Some((inner.mount_parent().0.to_owned(), inner.mount_path.clone()));
         let out = self
             .execute(
                 request,

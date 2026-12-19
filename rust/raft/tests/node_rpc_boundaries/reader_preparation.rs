@@ -188,10 +188,10 @@ async fn reader_preparation_refuses_agent_replica_and_plaintext_without_durable_
         plain_directory.path().to_path_buf(),
         7,
     ));
+    registry.allow_storage_upgrade();
     let root = registry
         .create_zone("root", &tokio::runtime::Handle::current())
         .unwrap();
-    root.campaign().await.unwrap();
     let address = common::node_bind_addr();
     let server = RaftGrpcServer::new(
         registry.clone(),
@@ -315,6 +315,7 @@ async fn reader_preparation_acknowledges_original_witness_store_without_leadersh
         7,
         Some(tls.clone()),
     ));
+    registry.allow_storage_upgrade();
     let node = registry
         .auto_join_zone("root", &tokio::runtime::Handle::current())
         .unwrap();

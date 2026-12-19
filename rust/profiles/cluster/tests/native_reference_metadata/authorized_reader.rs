@@ -19,25 +19,95 @@ async fn selected_client(
         .map(Vfs::from_channel)
 }
 
-/// Supply each endpoint explicitly. The same agent and grants must work on the
-/// selected member even when another member exports a namesake at the same path.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a Nexus checkout or a built local connector"]
-async fn one_authorized_reader_can_select_between_live_native_sources() {
-    check_authorized_reader(false).await;
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an enrolled peer and a signed native connector"]
 async fn two_enrolled_members_register_their_disks_and_preserve_the_agent_grants() {
-    check_authorized_reader(true).await;
+    let mut disks = enroll_reader(true, &[DIRECTORY, REPORT]).await;
+    for (disk, bytes) in disks.iter().zip([b"red".as_slice(), b"blue"]) {
+        std::fs::write(disk.host.disk.join("report"), bytes).unwrap();
+    }
+    for disk in &mut disks {
+        wait_for_report(&mut disk.client).await;
+        let stat = disk.client.stat(REPORT, "").await.unwrap();
+        assert!(stat.is_error && !stat.found);
+        let read = disk
+            .client
+            .rpc()
+            .read(ReadRequest {
+                path: REPORT.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(read.is_error && read.content.is_empty());
+        let batch = disk
+            .client
+            .rpc()
+            .batch_read(BatchReadRequest {
+                items: vec![BatchReadItemRequest {
+                    path: REPORT.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let [item] = &batch.results[..] else {
+            panic!("missing batch read result")
+        };
+        assert!(item.is_error && item.content.is_empty());
+        for payload in [
+            &stat.error_payload,
+            &read.error_payload,
+            &item.error_payload,
+        ] {
+            assert_name_conflict(payload);
+        }
+        let status = disk
+            .client
+            .rpc()
+            .batch_stat(BatchStatRequest {
+                paths: vec![REPORT.into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    }
+    let parked = disks[0].host.root.path().join("detached");
+    std::fs::rename(&disks[0].host.disk, &parked).unwrap();
+    for disk in &mut disks {
+        let status = disk
+            .client
+            .rpc()
+            .batch_stat(BatchStatRequest {
+                paths: vec![REPORT.into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+    }
+    std::fs::rename(parked, &disks[0].host.disk).unwrap();
+    for disk in &mut disks {
+        let stat = disk.client.stat(REPORT, "").await.unwrap();
+        assert!(stat.is_error && !stat.found);
+        assert_name_conflict(&stat.error_payload);
+    }
+    std::fs::remove_file(disks[0].host.disk.join("report")).unwrap();
+    for disk in &mut disks {
+        assert_eq!(disk.client.read_file(REPORT, "").await.unwrap(), b"blue");
+    }
+    verify_registrations(disks).await;
 }
 
 pub(super) struct EnrolledDisk {
     daemon: Daemon,
     pub(super) host: DiskHost,
     pub(super) client: Vfs,
-    member: NonZeroU64,
+    pub(super) member: NonZeroU64,
     agent_der: Vec<u8>,
 }
 
@@ -46,6 +116,9 @@ const REPORT: &str = "/agents/files/report";
 
 #[path = "authorized_reader/shared_file_stat.rs"]
 mod shared_file_stat;
+
+#[path = "authorized_reader/device_files.rs"]
+pub(super) mod device_files;
 
 #[path = "authorized_reader/selected_file.rs"]
 mod selected_file;
@@ -122,9 +195,11 @@ impl DiskHost {
     }
 
     pub(super) fn reader_credential(&self) -> lib::transport_primitives::LoadedCredential {
-        self.with_identity(|env| {
-            common::agent_credential(&common::mint_agent_cert(env, "native-reader"))
-        })
+        common::agent_credential(&self.reader_bundle())
+    }
+
+    fn reader_bundle(&self) -> std::path::PathBuf {
+        self.with_identity(|env| common::mint_agent_cert(env, "native-reader"))
     }
 
     pub(super) async fn grant_reader(&self, http: &str, grants: &[&str]) {
@@ -183,6 +258,13 @@ pub(super) async fn assert_read_denied(client: &mut Vfs, path: &str) {
 
 /// Both endpoints authenticate the same agent. Grants are applied through the founder.
 pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [EnrolledDisk; 2] {
+    enroll_reader_with_bundle(qualify_sources, grants).await.0
+}
+
+pub(super) async fn enroll_reader_with_bundle(
+    qualify_sources: bool,
+    grants: &[&str],
+) -> ([EnrolledDisk; 2], std::path::PathBuf) {
     let first = DiskHost::new();
     let second = DiskHost::new();
     let http = format!("127.0.0.1:{}", common::free_port());
@@ -190,7 +272,8 @@ pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [En
     let peer = second
         .join_founder(&first.address().to_string(), &token, qualify_sources)
         .await;
-    let grant = first.reader_credential();
+    let bundle = first.reader_bundle();
+    let grant = common::agent_credential(&bundle);
     let [left_id, right_id] = [&first, &second].map(|host| {
         let cert = std::fs::read(host.root.path().join("data/tls/node.pem")).unwrap();
         NonZeroU64::new(local_node_identity(&cert, &grant.ca_pem).unwrap().node_id).unwrap()
@@ -221,30 +304,67 @@ pub(super) async fn enroll_reader(qualify_sources: bool, grants: &[&str]) -> [En
         assert_read_denied(client, REPORT).await;
     }
     first.grant_reader(&http, grants).await;
-    [
-        EnrolledDisk {
-            daemon: origin,
-            host: first,
-            client: a,
-            member: left_id,
-            agent_der: agent_der.clone(),
-        },
-        EnrolledDisk {
-            daemon: peer,
-            host: second,
-            client: b,
-            member: right_id,
-            agent_der,
-        },
-    ]
+    tokio::join!(
+        wait_for_reader_grants(&mut a, grants),
+        wait_for_reader_grants(&mut b, grants)
+    );
+    (
+        [
+            EnrolledDisk {
+                daemon: origin,
+                host: first,
+                client: a,
+                member: left_id,
+                agent_der: agent_der.clone(),
+            },
+            EnrolledDisk {
+                daemon: peer,
+                host: second,
+                client: b,
+                member: right_id,
+                agent_der,
+            },
+        ],
+        bundle,
+    )
 }
 
-pub(super) fn verify_registrations(
+pub(super) async fn wait_for_reader_grants(client: &mut Vfs, paths: &[&str]) {
+    let until = Instant::now() + BUDGET;
+    for path in paths {
+        loop {
+            let stat = client.stat(path, "").await.unwrap();
+            if !stat.is_error {
+                break;
+            }
+            let error: serde_json::Value = serde_json::from_slice(&stat.error_payload).unwrap();
+            let code = error["code"].as_i64().unwrap();
+            if code == contracts::RpcErrorCode::Conflict as i64 {
+                // Two fixture disks may already export a file under this granted path.
+                break;
+            }
+            assert_eq!(
+                code,
+                contracts::RpcErrorCode::PermissionError as i64,
+                "{path}: {error}"
+            );
+            assert!(
+                Instant::now() < until,
+                "reader grant did not reach this endpoint for {path}: {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+pub(super) async fn verify_registrations(
     disks: [EnrolledDisk; 2],
 ) -> std::collections::BTreeMap<u64, kernel::abc::meta_store::NativeMountReceipt> {
     let members = disks.each_ref().map(|disk| disk.member.get());
-    let [left, right] = disks.map(|disk| {
-        drop(disk.daemon);
+    let mut applied = Vec::new();
+    for disk in disks {
+        drop(disk.client);
+        disk.daemon.stop().await;
         let db =
             nexus_raft::prelude::RedbStore::open(disk.host.root.path().join("data/library/sm"))
                 .unwrap();
@@ -262,8 +382,9 @@ pub(super) fn verify_registrations(
             assert_eq!(covering.root, DIRECTORY);
             assert_eq!(covering.members, exact);
         }
-        exact
-    });
+        applied.push(exact);
+    }
+    let [left, right] = <[_; 2]>::try_from(applied).unwrap();
     assert_eq!(left, right);
     assert_eq!(left.len(), members.len());
     for member in members {
@@ -469,6 +590,7 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
             conflict.is_error && conflict.entries.is_empty(),
             "conflicting kinds: {conflict:?}"
         );
+        assert_name_conflict(&conflict.error_payload);
     }
     std::fs::remove_dir(disks[1].host.disk.join("type-conflict")).unwrap();
     for disk in &mut disks {
@@ -483,7 +605,7 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
             "resolved conflict: {restored:?}"
         );
     }
-    let committed = verify_registrations(disks);
+    let committed = verify_registrations(disks).await;
     for (member, source) in &committed {
         let obs = &observed[member];
         assert_eq!(obs.installation.as_slice(), source.installation);
@@ -494,39 +616,46 @@ async fn peer_list_identifies_the_selected_disk_and_distinguishes_empty_missing_
     }
 }
 
-async fn check_authorized_reader(qualify_sources: bool) {
+pub(super) fn assert_name_conflict(payload: &[u8]) {
+    let error: serde_json::Value = serde_json::from_slice(payload).unwrap();
+    assert_eq!(error["code"], contracts::RpcErrorCode::Conflict as i32);
+}
+
+pub(super) async fn wait_for_report(client: &mut Vfs) {
+    let until = Instant::now() + BUDGET;
+    loop {
+        let listing = client.readdir_names(DIRECTORY, "").await;
+        if listing
+            .as_ref()
+            .is_ok_and(|names| names.iter().any(|name| name == REPORT))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < until,
+            "granted native directory: {listing:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Supply each endpoint explicitly. The same agent and grants must work on the
+/// selected member even when another member exports a namesake at the same path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a Nexus checkout or a built local connector"]
+async fn one_authorized_reader_can_select_between_live_native_sources() {
     let dir = DIRECTORY;
     let path = REPORT;
-    let [mut origin, mut peer] = enroll_reader(qualify_sources, &[dir, path]).await;
+    let [mut origin, mut peer] = enroll_reader(false, &[dir, path]).await;
     let (first, a) = (&origin.host, &mut origin.client);
     let (second, b) = (&peer.host, &mut peer.client);
     for (left, right) in [(b"red".as_slice(), b"sky".as_slice()), (b"sea", b"sun")] {
         std::fs::write(first.disk.join("report"), left).unwrap();
         std::fs::write(second.disk.join("report"), right).unwrap();
-        for (port, client, expected) in [(first.port, &mut *a, left), (second.port, &mut *b, right)]
-        {
-            // Grants and mount declarations can arrive after the mTLS handshake.
-            let until = Instant::now() + BUDGET;
-            loop {
-                let listing = client.readdir_names(dir, "").await;
-                if listing
-                    .as_ref()
-                    .is_ok_and(|names| names.iter().any(|name| name == path))
-                {
-                    break;
-                }
-                assert!(
-                    Instant::now() < until,
-                    "granted native directory at {port}: {listing:?}"
-                );
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            if !qualify_sources {
-                let reply = list(client, dir, Some("")).await;
-                assert!(
-                    reply.is_error && reply.native_directory.is_none() && reply.entries.is_empty()
-                );
-            }
+        for (client, expected) in [(&mut *a, left), (&mut *b, right)] {
+            wait_for_report(client).await;
+            let reply = list(client, dir, Some("")).await;
+            assert!(reply.is_error && reply.native_directory.is_none() && reply.entries.is_empty());
             let stat = client.stat(path, "").await.unwrap();
             assert!(stat.found && !stat.is_error);
             assert_eq!(stat.size, expected.len() as i64);
@@ -600,7 +729,4 @@ async fn check_authorized_reader(qualify_sources: bool) {
         !deleted.is_error && !deleted.found,
         "a reachable source can confirm deletion"
     );
-    if qualify_sources {
-        verify_registrations([origin, peer]);
-    }
 }

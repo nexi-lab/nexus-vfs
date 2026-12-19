@@ -4,6 +4,12 @@ use crate::raft::mount_references::{Operation, Receipt};
 use crate::raft::FullStateMachine;
 use crate::transport::{proto::QueuedMountTransfer, RaftClient};
 
+pub(crate) enum MountSourceRead<T> {
+    Local(T),
+    DifferentVolume,
+    Unconfirmed,
+}
+
 impl ZoneConsensus<FullStateMachine> {
     pub(crate) async fn mount_peer(&self, peer: u64) -> Result<RaftClient> {
         self.mount_origin(peer, false).await
@@ -26,6 +32,15 @@ impl ZoneConsensus<FullStateMachine> {
             ctx.client_pool.get_node(&address).await
         };
         client.map_err(|error| RaftError::Transport(error.to_string()))
+    }
+
+    /// An applied identity is a routing hint. The transfer still requires the
+    /// target's committed decision for this physical volume and generation.
+    pub(crate) async fn hosts_mount_target(&self, target: [u8; 16]) -> Result<bool> {
+        Ok(self
+            .with_state_machine(FullStateMachine::physical_volume_id)
+            .await?
+            == Some(target))
     }
 
     pub(crate) async fn resolve_public_mount(
@@ -67,7 +82,7 @@ impl ZoneConsensus<FullStateMachine> {
         // A signed owner is a data learner. Only its target voter may certify a
         // private transfer, even if an unrelated cluster receipt is visible here.
         let local = if replica.is_none() {
-            match self.commit_mount_reference(operation).await {
+            match self.commit_queued_transfer(operation, None).await {
                 Ok(receipt) if !report_count => return Ok((receipt, None)),
                 Ok(receipt) => Some(receipt),
                 Err(RaftError::NotLeader { .. }) => None,
@@ -91,12 +106,8 @@ impl ZoneConsensus<FullStateMachine> {
 
         // The target can have committed even when its reply did not arrive.
         let observed = if report_count {
-            let view = self
-                .confirmed_read(FullStateMachine::mount_reference_view)
-                .await?;
-            tokio::task::spawn_blocking(move || view.receipt_with_links(target_operation))
-                .await
-                .map_err(|e| RaftError::ProposalOutcomeUnknown(e.to_string()))??
+            self.retained_mount_with_links(target_operation)
+                .await?
                 .map(|(receipt, count)| (receipt, Some(count)))
         } else {
             self.read_mount_reference_receipt(target_operation)
@@ -123,6 +134,133 @@ impl ZoneConsensus<FullStateMachine> {
             },
             count,
         ))
+    }
+
+    /// Read the applied decision and target link count from the same quorum-backed snapshot.
+    pub(crate) async fn retained_mount_with_links(
+        &self,
+        operation: Operation,
+    ) -> Result<Option<(Receipt, i64)>> {
+        let view = self
+            .confirmed_read(FullStateMachine::mount_reference_view)
+            .await?;
+        tokio::task::spawn_blocking(move || view.receipt_with_links(operation))
+            .await
+            .map_err(|e| RaftError::ProposalOutcomeUnknown(e.to_string()))?
+    }
+
+    /// Check the source grant at one applied point on the target, quorum-confirmed
+    /// wherever the target's store can hold a grant.
+    pub(crate) async fn confirms_mount_source(
+        &self,
+        parent_zone: &str,
+        target_zone: &str,
+        selected: Option<&crate::raft::mount_parent::SelectedMount>,
+    ) -> Result<bool> {
+        Ok(self
+            .read_mount_source(parent_zone, target_zone, selected, |_| Ok(()))
+            .await?
+            .is_some())
+    }
+
+    /// Read through a published route or report the physical hop that no longer matches.
+    pub(crate) async fn read_published_mount<T>(
+        &self,
+        parent: &str,
+        path: &str,
+        target: &str,
+        selected: Option<&crate::raft::mount_parent::SelectedMount>,
+        read: impl FnOnce(&FullStateMachine) -> Result<T>,
+    ) -> Result<T> {
+        self.read_mount_source(parent, target, selected, read)
+            .await?
+            .ok_or_else(|| {
+                RaftError::InvalidState(format!(
+                    "target '{target}' cannot confirm the published mount '{parent}:{path}'"
+                ))
+            })
+    }
+
+    /// Observe this group at the same applied point used to accept the incoming grant.
+    pub(crate) async fn read_mount_source<T>(
+        &self,
+        parent_zone: &str,
+        target_zone: &str,
+        selected: Option<&crate::raft::mount_parent::SelectedMount>,
+        read: impl FnOnce(&FullStateMachine) -> Result<T>,
+    ) -> Result<Option<T>> {
+        Ok(
+            match self
+                .locate_mount_source(parent_zone, target_zone, selected, read)
+                .await?
+            {
+                MountSourceRead::Local(value) => Some(value),
+                MountSourceRead::DifferentVolume | MountSourceRead::Unconfirmed => None,
+            },
+        )
+    }
+
+    pub(crate) async fn locate_mount_source<T>(
+        &self,
+        parent_zone: &str,
+        target_zone: &str,
+        selected: Option<&crate::raft::mount_parent::SelectedMount>,
+        read: impl FnOnce(&FullStateMachine) -> Result<T>,
+    ) -> Result<MountSourceRead<T>> {
+        self.read_selected_source(
+            parent_zone,
+            target_zone,
+            selected.map(|slot| (slot.parent, slot.generation, &slot.target)),
+            read,
+        )
+        .await
+    }
+
+    pub(crate) async fn read_selected_source<T>(
+        &self,
+        parent_zone: &str,
+        target_zone: &str,
+        selected: Option<(
+            crate::raft::mount_parent::Id,
+            u64,
+            &crate::raft::mount_parent::Selection,
+        )>,
+        read: impl FnOnce(&FullStateMachine) -> Result<T>,
+    ) -> Result<MountSourceRead<T>> {
+        let replica = if let Some((_, _, selection)) = selected {
+            if selection.zone != target_zone {
+                return Ok(MountSourceRead::Unconfirmed);
+            }
+            self.private_mount_origin(parent_zone, target_zone)?
+        } else {
+            None
+        };
+        self.confirmed_unless_released(|sm| {
+            if let Some((parent, generation, selection)) = selected {
+                match sm.grant_target_state()? {
+                    Some((id, _)) if id != selection.target => {
+                        return Ok(MountSourceRead::DifferentVolume)
+                    }
+                    Some((_, true)) if sm.has_mount_grant(parent, generation, replica)? => {}
+                    None if sm
+                        .physical_volume_id()?
+                        .is_some_and(|id| id != selection.target) =>
+                    {
+                        return Ok(MountSourceRead::DifferentVolume)
+                    }
+                    _ => return Ok(MountSourceRead::Unconfirmed),
+                }
+                if let Some(lineage) = selection.publication {
+                    if sm.file_publication_lineage()? != Some(lineage) {
+                        return Ok(MountSourceRead::Unconfirmed);
+                    }
+                }
+            } else if sm.mount_reference_target()?.is_some() {
+                return Ok(MountSourceRead::Unconfirmed);
+            }
+            read(sm).map(MountSourceRead::Local)
+        })
+        .await
     }
 
     fn private_mount_origin(
@@ -168,6 +306,14 @@ impl ZoneConsensus<FullStateMachine> {
             ));
         };
         let work = QueuedMountTransfer::from_change(parent, zone, target, change);
+        self.resolve_queued_on_peer(peer, work).await
+    }
+
+    pub(crate) async fn resolve_queued_on_peer(
+        &self,
+        peer: u64,
+        work: QueuedMountTransfer,
+    ) -> Result<(Receipt, i64)> {
         let observation = self
             .mount_peer(peer)
             .await?
@@ -180,13 +326,32 @@ impl ZoneConsensus<FullStateMachine> {
         Ok((bincode::deserialize(&observation.receipt)?, links))
     }
 
+    pub(crate) async fn establish_parent_at_leader(
+        &self,
+        leader: u64,
+        zone: &str,
+    ) -> Result<crate::raft::mount_parent::Id> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(crate::raft::PROPOSAL_TIMEOUT_SECS),
+            async {
+                self.mount_peer(leader)
+                    .await?
+                    .establish_mount_parent(zone)
+                    .await
+                    .map_err(|e| RaftError::Transport(e.to_string()))
+            },
+        )
+        .await
+        .map_err(|_| RaftError::ProposalOutcomeUnknown("parent establishment timed out".into()))?
+    }
+
     pub(crate) async fn advance_mount_at_leader(
         &self,
         leader: u64,
         zone: &str,
         parent: [u8; 16],
         id: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::raft::mount_parent::RecordedMount>> {
         tokio::time::timeout(
             std::time::Duration::from_secs(crate::raft::PROPOSAL_TIMEOUT_SECS),
             async {
@@ -200,12 +365,17 @@ impl ZoneConsensus<FullStateMachine> {
                     })
                     .await
                     .map_err(|e| RaftError::Transport(e.to_string()))?;
-                if !acknowledged {
+                if !acknowledged.confirmed {
                     return Err(RaftError::ProposalOutcomeUnknown(
                         "parent operation is pending".into(),
                     ));
                 }
-                Ok(())
+                acknowledged
+                    .recorded_mount
+                    .as_deref()
+                    .map(bincode::deserialize)
+                    .transpose()
+                    .map_err(RaftError::from)
             },
         )
         .await

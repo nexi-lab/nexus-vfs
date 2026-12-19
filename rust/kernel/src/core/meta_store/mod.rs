@@ -229,8 +229,7 @@ impl LocalMetaStore {
                     .map_err(|e| MetaStoreError::IOError(format!("redb fm remove: {e}")))?;
             }
         }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
+        commit(txn)?;
         Ok(existed)
     }
 
@@ -506,6 +505,13 @@ fn decode_legacy_positional(data: &[u8]) -> Result<FileMetadata, MetaStoreError>
     })
 }
 
+/// Commit a write. redb applies a commit that fails either fully or not at
+/// all, and it may already be durable, so the failure does not say which.
+fn commit(txn: redb::WriteTransaction) -> Result<(), MetaStoreError> {
+    txn.commit()
+        .map_err(|e| MetaStoreError::OutcomeUnknown(format!("redb commit: {e}")))
+}
+
 impl MetaStore for LocalMetaStore {
     fn get(&self, path: &str) -> Result<Option<FileMetadata>, MetaStoreError> {
         let _coherence = self.cache_coherence.read();
@@ -548,8 +554,7 @@ impl MetaStore for LocalMetaStore {
                 .insert(path, data.as_slice())
                 .map_err(|e| MetaStoreError::IOError(format!("redb insert: {e}")))?;
         }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
+        commit(txn)?;
         // Write-through cache update — store commit succeeded, refresh
         // the cache row so subsequent get() observes the new value.
         self.cache.insert(path.to_string(), metadata);
@@ -650,8 +655,7 @@ impl MetaStore for LocalMetaStore {
                     .map_err(|e| MetaStoreError::IOError(format!("redb insert: {e}")))?;
             }
         }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
+        commit(txn)?;
         // Write-through cache: refresh every put row after the redb
         // commit succeeds, mirroring single-key `put`.
         for (path, meta) in items {
@@ -686,8 +690,7 @@ impl MetaStore for LocalMetaStore {
                 }
             }
         }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
+        commit(txn)?;
         Ok(count)
     }
 
@@ -759,8 +762,7 @@ impl MetaStore for LocalMetaStore {
                 };
             }
         }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
+        commit(txn)?;
         // Refresh cache only on successful CAS commit; failed CAS leaves
         // the existing cache row alone.
         if result.success {
@@ -900,8 +902,7 @@ impl MetaStore for LocalMetaStore {
                     .map_err(|e| MetaStoreError::IOError(format!("redb fm insert: {e}")))?;
             }
         }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
+        commit(txn)?;
         // Invalidate any cached rows under the old name (top-level +
         // children).  Subsequent `get(new_path...)` repopulates from
         // the redb store; we deliberately do NOT pre-populate because
@@ -942,8 +943,7 @@ impl MetaStore for LocalMetaStore {
                 .insert(composite.as_str(), value.as_bytes())
                 .map_err(|e| MetaStoreError::IOError(format!("redb fm insert: {e}")))?;
         }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb fm commit: {e}")))?;
+        commit(txn)?;
         Ok(())
     }
 

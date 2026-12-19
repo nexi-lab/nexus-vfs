@@ -5,6 +5,9 @@
 # makes it impossible regardless of a contributor's local git config.
 *.rs text eol=lf
 
+# Git Bash on a Windows runner reads a CRLF line ending as part of the command.
+*.sh text eol=lf
+
 # Owner contract sources and generated projections have pinned SHA-256 digests.
 contracts/zone-id/*.json text eol=lf
 contracts/zone-path/*.json text eol=lf

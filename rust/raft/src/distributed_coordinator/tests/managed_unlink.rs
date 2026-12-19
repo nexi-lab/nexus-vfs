@@ -3,7 +3,9 @@ use crate::distributed_coordinator::RaftDistributedCoordinator;
 use crate::zone_manager::{decode_file_metadata, ZoneManager, DT_MOUNT};
 use crate::zone_meta_store::ZoneMetaStore;
 use crate::{ZoneDeletionRegistry, ZoneOpJournal, ZoneRuntimeBackend};
-use kernel::kernel::vfs_proto::{ZoneCreateRequest, ZoneMutationHeader, ZoneUnmountRequest};
+use kernel::kernel::vfs_proto::{
+    zone_mount_request, ZoneCreateRequest, ZoneMountRequest, ZoneMutationHeader, ZoneUnmountRequest,
+};
 use kernel::kernel::{Kernel, OperationContext, UnlinkRequest};
 use kernel::meta_store::{FileMetadata, MetaStore, DT_DIR, DT_REG};
 use std::{sync::Arc, time::Duration};
@@ -22,6 +24,7 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
         None,
     )
     .unwrap();
+    manager.allow_storage_upgrade();
     let runtime = manager.runtime_handle();
     let control = manager.create_zone(contracts::CONTROL_ZONE_ID).unwrap();
     let root = manager.create_zone(contracts::ROOT_ZONE_ID).unwrap();
@@ -63,9 +66,20 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
             .unwrap();
     }
     let original_child = archive.get_metadata("/docs/keep").unwrap().unwrap();
-    for path in ["/east", "/all"] {
-        manager.mount("root", path, "archive", true).unwrap();
-    }
+    let public_mount = |path: &str, target: &str, operation: &str| {
+        let request = ZoneMountRequest {
+            parent: Some("root".into()),
+            mount_path: path.into(),
+            target: Some(zone_mount_request::Target::TargetZoneId(target.into())),
+            mutation: header(operation),
+            ..Default::default()
+        };
+        let receipt = api.zone_mount(&request).unwrap();
+        assert_eq!(receipt.outcome, "MOUNTED");
+        assert!(api.zone_mount(&request).unwrap().replayed);
+    };
+    public_mount("/east", "archive", "mount-east");
+    public_mount("/all", "archive", "mount-all");
 
     let kernel = Arc::new(Kernel::new());
     let router = kernel.vfs_router_arc();
@@ -112,7 +126,7 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
         .unwrap();
     assert!(result.hit);
     assert_eq!(result.entry_type, kernel::meta_store::DT_MOUNT);
-    assert!(row("/east").is_none());
+    assert!(root.get_metadata("/east").unwrap().is_none());
     assert_eq!(row("/all"), Some(survivor));
     assert_eq!(
         manager.get_links_count_linearizable("archive").unwrap(),
@@ -122,13 +136,15 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
     manager
         .mount_subtree("root", "/east", "archive", "/docs", true)
         .unwrap();
+    // Stat answers with the directory the target keeps there. The unlink
+    // below still releases the mount and leaves that directory alone.
     assert_eq!(
         kernel
             .try_stat("/east", "root")
             .unwrap()
             .unwrap()
             .entry_type,
-        kernel::meta_store::DT_MOUNT
+        DT_DIR
     );
     let unlink = kernel
         .sys_unlink(
@@ -143,7 +159,7 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
         .unwrap();
     assert!(unlink.hit);
     assert_eq!(unlink.entry_type, kernel::meta_store::DT_MOUNT);
-    assert!(row("/east").is_none());
+    assert!(root.get_metadata("/east").unwrap().is_none());
     assert!(row("/all").is_some());
     assert!(archive_store.exists("/docs").unwrap());
     assert_eq!(
@@ -168,10 +184,10 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
     manager
         .mount_subtree("root", "/desk", "archive", "/docs", true)
         .unwrap();
+    public_mount("/shelf", "library", "mount-shelf");
     manager
         .mount("archive", "/docs/shelf", "library", true)
         .unwrap();
-    manager.mount("root", "/shelf", "library", true).unwrap();
     let original_shelf = row("/shelf").unwrap();
     let result = kernel
         .sys_unlink(
@@ -185,12 +201,7 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
         .unwrap()
         .unwrap();
     assert!(result.hit);
-    assert_eq!(
-        decode_file_metadata(&archive.get_metadata("/docs/shelf").unwrap().unwrap())
-            .unwrap()
-            .entry_type,
-        i32::from(DT_DIR)
-    );
+    assert!(archive.get_metadata("/docs/shelf").unwrap().is_none());
     assert_eq!(row("/shelf"), Some(original_shelf));
     assert_eq!(
         manager.get_links_count_linearizable("library").unwrap(),
@@ -200,9 +211,14 @@ fn kernel_unlink_releases_only_the_selected_federation_mount() {
         manager.unmount("root", "/desk").unwrap().as_deref(),
         Some("archive")
     );
+    let directory = root.get_metadata("/desk").unwrap().unwrap();
+    assert_eq!(
+        decode_file_metadata(&directory).unwrap().entry_type,
+        i32::from(DT_DIR)
+    );
     let last = api
         .zone_unmount(&ZoneUnmountRequest {
-            parent_zone_id: "root".into(),
+            parent: Some("root".into()),
             mount_path: "/all".into(),
             mutation: header("release-survivor"),
             ..Default::default()
@@ -223,6 +239,7 @@ fn a_cold_parent_finishes_an_interrupted_kernel_release_without_a_caller() {
     let (parent_id, generation) = {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let registry = ZoneRaftRegistry::new(dir.path().to_owned(), 7);
+        registry.allow_storage_upgrade();
         let source = registry.create_zone("root", rt.handle()).unwrap();
         let destination = registry
             .create_zone_with("archive", rt.handle(), NewZone::MountTarget)
@@ -235,7 +252,15 @@ fn a_cold_parent_finishes_an_interrupted_kernel_release_without_a_caller() {
         let selected = rt.block_on(async {
             for path in ["/all", "/east"] {
                 assert_eq!(
-                    parent.publish_mount(path, &target, "/").await.unwrap(),
+                    parent
+                        .publish_mount(
+                            path,
+                            &target,
+                            "/",
+                            crate::zone_handle::DeclarationMode::Create
+                        )
+                        .await
+                        .unwrap(),
                     Some(Status::Mounted)
                 );
             }
@@ -271,7 +296,11 @@ fn a_cold_parent_finishes_an_interrupted_kernel_release_without_a_caller() {
                 .await
                 .unwrap();
             assert!(!source
-                .confirmed_read(|sm| sm.mount_release_settled(s.parent, s.generation))
+                .confirmed_read(|sm| sm.mount_release_settled(
+                    s.parent,
+                    s.generation,
+                    crate::raft::mount_parent::Disposition::RestoreDirectory
+                ))
                 .await
                 .unwrap());
             (s.parent, s.generation)
@@ -290,6 +319,7 @@ fn a_cold_parent_finishes_an_interrupted_kernel_release_without_a_caller() {
         None,
     )
     .unwrap();
+    manager.allow_storage_upgrade();
     let parent = manager.create_zone("root").unwrap();
     assert!(parent.wait_for_leader(Duration::from_secs(10)));
     let source = parent.consensus_node();
@@ -297,7 +327,13 @@ fn a_cold_parent_finishes_an_interrupted_kernel_release_without_a_caller() {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if source
-                    .confirmed_read(|sm| sm.mount_release_settled(parent_id, generation))
+                    .confirmed_read(|sm| {
+                        sm.mount_release_settled(
+                            parent_id,
+                            generation,
+                            crate::raft::mount_parent::Disposition::RestoreDirectory,
+                        )
+                    })
                     .await
                     .unwrap()
                 {

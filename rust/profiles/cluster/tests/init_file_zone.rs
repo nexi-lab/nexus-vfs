@@ -1,5 +1,9 @@
 //! Operator admission and concurrent installation into an unused data directory.
+#[path = "init_file_zone/alias.rs"]
+mod alias;
 mod common;
+#[path = "init_file_zone/inventory.rs"]
+mod inventory;
 #[path = "init_file_zone/publication.rs"]
 mod publication;
 
@@ -65,21 +69,29 @@ fn mint_reader(root: &Path, data: &Path) -> lib::transport_primitives::LoadedCre
 }
 
 fn serve_mount(root: &Path, data: &Path, zone: &str, address: &str) -> common::Daemon {
-    let child = operator(root, data)
-        .env("RUST_LOG", "info")
-        .args([
-            "--bind-addr",
-            address,
-            "--advertise-addr",
-            address,
-            "--cluster-init",
-            zone,
-            "--cluster-init-mount",
-            &format!("/shared={zone}"),
-        ])
-        .spawn()
+    common::Daemon::start(operator(root, data).env("RUST_LOG", "info").args([
+        "--bind-addr",
+        address,
+        "--advertise-addr",
+        address,
+        "--cluster-init",
+        zone,
+        "--cluster-init-mount",
+        &format!("/shared={zone}"),
+    ]))
+}
+
+fn file_records(root: &Path, data: &Path, zone: &str) -> serde_json::Value {
+    let sources = operator(root, data)
+        .args(["doctor", "--zone", zone, "--file-records"])
+        .output()
         .unwrap();
-    common::Daemon::from_child(child)
+    assert!(
+        sources.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sources.stderr)
+    );
+    serde_json::from_slice(&sources.stdout).unwrap()
 }
 
 async fn serve_fresh_zone(zone: &str) {
@@ -113,16 +125,19 @@ async fn serve_fresh_zone(zone: &str) {
     assert!(before.found && !before.is_error && !before.content_id.is_empty());
     assert_eq!(before.zone_id, zone);
     drop((client, founder));
-    let mut founder = serve();
+    let reopened_port = common::free_port_pair();
+    let reopened_address = format!("127.0.0.1:{reopened_port}");
+    let mut founder = serve_mount(root.path(), &data, zone, &reopened_address);
     founder.wait_ready(BUDGET).await.unwrap();
-    let mut client = common::Vfs::connect_as_agent(port, &agent, BUDGET).await;
+    let mut client = common::Vfs::connect_as_agent(reopened_port, &agent, BUDGET).await;
     assert_eq!(client.read_file(FILE, "").await.unwrap(), bytes);
     let after = client.stat(FILE, "").await.unwrap();
     assert!(after.found && !after.is_error);
     assert_eq!(after.zone_id, before.zone_id);
     assert_eq!(after.content_id, before.content_id);
     assert_eq!(after.gen, before.gen);
-    drop((client, founder));
+    drop(client);
+    founder.stop().await;
     let doctor = operator(root.path(), &data).arg("doctor").output().unwrap();
     assert!(
         doctor.status.success(),
@@ -130,6 +145,34 @@ async fn serve_fresh_zone(zone: &str) {
         String::from_utf8_lossy(&doctor.stdout),
         String::from_utf8_lossy(&doctor.stderr)
     );
+    let report = operator(root.path(), &data)
+        .args(["doctor", "--mounts"])
+        .output()
+        .unwrap();
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let zones: Vec<serde_json::Value> = serde_json::from_slice(&report.stdout).unwrap();
+    let target = zones.iter().find(|row| row["zone"] == zone).unwrap();
+    let volume = target["volume"]["id"].as_str().unwrap();
+    let root_zone = zones.iter().find(|row| row["zone"] == "root").unwrap();
+    let route = root_zone["published_mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["path"] == "/shared")
+        .unwrap();
+    assert_eq!(route["target_zone"], zone);
+    assert_eq!(route["grant"]["target_id"], volume);
+    let records = file_records(root.path(), &data, zone);
+    let receipt: serde_json::Value = serde_json::from_slice(&init.stdout).unwrap();
+    assert_eq!(records["source"]["publication"], receipt["publication"]);
+    let file = &records["files"][0];
+    assert_eq!(file["path"], "/report");
+    assert_eq!(file["content_id"], before.content_id);
+    assert_eq!(file["gen"], before.gen);
     let inventory = std::str::from_utf8(&doctor.stdout).unwrap();
     assert!(
         inventory.contains(&format!("## zone '{zone}'")),
@@ -267,38 +310,24 @@ fn existing_directories_and_returning_members_are_preserved() {
     assert!(!new.exists());
 }
 
-#[tokio::test]
-async fn retry_reclaims_an_interrupted_founder_before_publishing() {
+/// A founder that stops between completing its node and installing it leaves
+/// the node in its work slot. The slot is put in that state by taking back the
+/// installation of a completed founder.
+#[test]
+fn retry_reclaims_an_interrupted_founder_before_publishing() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
-    let identity = root.path().join("identity");
-    let binary =
-        std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into());
-    let mut first = common::Daemon::spawn_binary(
-        &binary,
-        &[
-            "--node-home",
-            data.to_str().unwrap(),
-            "init-file-zone",
-            "library",
-        ],
-        &[
-            ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
-            ("NEXUS_PEERS", ""),
-            ("RUST_LOG", "info"),
-        ],
+    let completed = initialize(root.path(), &data).output().unwrap();
+    assert!(
+        completed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&completed.stderr)
     );
-    first
-        .wait_for_log(
-            "Zone 'library' registered",
-            std::time::Duration::from_secs(30),
-        )
-        .await
-        .unwrap();
-    drop(first);
     let slot = root.path().join(".nexus-founder-work/slot");
+    assert!(slot.join("owner").is_file());
+    std::fs::create_dir(slot.join("data")).unwrap();
+    std::fs::rename(&data, slot.join("data/data")).unwrap();
     assert!(slot.join("data/data/library/raft").is_dir());
-    assert!(!data.exists());
     let interrupted_id = nexus_raft::distributed_coordinator::read_node_id(&slot.join("data/data"))
         .unwrap()
         .unwrap();
@@ -377,11 +406,12 @@ fn serving_roots_are_checked_before_installation() {
 }
 
 #[tokio::test]
-async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
+async fn fresh_members_read_and_update_the_file_after_the_founder_stops() {
     let founder = tempfile::tempdir().unwrap();
     let joiner = tempfile::tempdir().unwrap();
     let f = founder.path().join("node");
     let j = joiner.path().join("node");
+    let third = tempfile::tempdir().unwrap();
     let checked = |cmd: &mut Command| {
         let output = cmd.output().unwrap();
         assert!(
@@ -396,10 +426,9 @@ async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
     let fp = common::free_port_pair();
     let jp = common::free_port_pair();
     let fa = format!("127.0.0.1:{fp}");
-    let ja = format!("127.0.0.1:{jp}");
     let budget = std::time::Duration::from_secs(75);
     let start = || {
-        common::Daemon::from_child(
+        common::Daemon::start(
             operator(founder.path(), &f)
                 .env("RUST_LOG", common::LOG_FILTER)
                 .args([
@@ -412,25 +441,13 @@ async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
                     "rootfs",
                     "--cluster-init-mount",
                     "/shared=rootfs",
-                ])
-                .spawn()
-                .unwrap(),
+                ]),
         )
     };
     let mut serving = start();
     serving.wait_ready(budget).await.unwrap();
     drop(serving);
-    let bundle = checked(operator(founder.path(), &f).args([
-        "auth",
-        "mint",
-        "--subject-type",
-        "agent",
-        "--subject-id",
-        "reader",
-        "--name",
-        "reader",
-    ]));
-    let agent = common::agent_credential(Path::new(&bundle));
+    let agent = mint_reader(founder.path(), &f);
     let mut serving = start();
     serving.wait_ready(budget).await.unwrap();
     let mut origin = common::Vfs::connect_as_agent(fp, &agent, budget).await;
@@ -438,22 +455,24 @@ async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
         .write_file("/shared/report", b"replicated from founder", "")
         .await
         .unwrap();
-    let mut member = common::Daemon::from_child(
-        operator(joiner.path(), &j)
-            .env("RUST_LOG", common::LOG_FILTER)
-            .args([
-                "--bind-addr",
-                &ja,
-                "--advertise-addr",
-                &ja,
-                "--peers",
-                &fa,
-                "--token",
-                &token,
-            ])
-            .spawn()
-            .unwrap(),
-    );
+    let start_member = |root: &Path, port| {
+        let address = format!("127.0.0.1:{port}");
+        common::Daemon::start(
+            operator(root, &root.join("node"))
+                .env("RUST_LOG", common::LOG_FILTER)
+                .args([
+                    "--bind-addr",
+                    &address,
+                    "--advertise-addr",
+                    &address,
+                    "--peers",
+                    &fa,
+                    "--token",
+                    &token,
+                ]),
+        )
+    };
+    let mut member = start_member(joiner.path(), jp);
     member.wait_ready(budget).await.unwrap();
     let mut reader = common::Vfs::connect_as_agent(jp, &agent, budget).await;
     let bytes = reader.read_file("/shared/report", "").await.unwrap();
@@ -466,6 +485,85 @@ async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
         nexus_raft::distributed_coordinator::read_node_id(&j).unwrap(),
         nexus_raft::distributed_coordinator::read_node_id(&f).unwrap()
     );
+
+    let tp = common::free_port_pair();
+    let mut last = start_member(third.path(), tp);
+    last.wait_ready(budget).await.unwrap();
+    let admit = async |root: &Path, port: u16, operation: &str| {
+        let host = nexus_raft::node_storage::host_directory(&root.join("node")).unwrap();
+        let tls = host.join("tls");
+        let mut control = common::ZoneRuntime::dial_tls(
+            port,
+            &std::fs::read(tls.join("ca.pem")).unwrap(),
+            &std::fs::read(tls.join("node.pem")).unwrap(),
+            &std::fs::read(tls.join("node-key.pem")).unwrap(),
+            budget,
+        )
+        .await;
+        let receipt = control
+            .zone_join("rootfs", false, operation, "")
+            .await
+            .unwrap();
+        assert_eq!(receipt.outcome, "JOINED");
+        (control, receipt.cluster.unwrap().voter_count)
+    };
+    let (_, voters) = admit(joiner.path(), jp, "admit-second").await;
+    assert_eq!(voters, 2);
+    let (mut control, voters) = admit(third.path(), tp, "admit-third").await;
+    assert_eq!(voters, 3);
+    let founder_id = nexus_raft::distributed_coordinator::read_node_id(&f)
+        .unwrap()
+        .unwrap();
+    let content = b"published to the three voters".repeat(2500);
+    origin
+        .write_file("/shared/report", &content, "")
+        .await
+        .unwrap();
+    drop(serving);
+    drop(origin);
+
+    tokio::time::timeout(budget, async {
+        loop {
+            if let Ok(status) = control.zone_status("rootfs", "").await {
+                if status
+                    .cluster
+                    .is_some_and(|facts| facts.leader_id != 0 && facts.leader_id != founder_id)
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the two remaining voters elect their own leader");
+
+    let mut second_reader = common::Vfs::connect_as_agent(tp, &agent, budget).await;
+    for survivor in [&mut reader, &mut second_reader] {
+        assert_eq!(
+            survivor.read_file("/shared/report", "").await.unwrap(),
+            content
+        );
+    }
+    reader
+        .write_file("/shared/report", b"surviving majority", "")
+        .await
+        .unwrap();
+    tokio::time::timeout(budget, async {
+        loop {
+            let bytes = second_reader.read_file("/shared/report", "").await.unwrap();
+            if bytes == b"surviving majority" {
+                return;
+            }
+            assert_eq!(
+                bytes, content,
+                "each read must return a complete published version"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the other survivor reads the new version while the founder is down");
 }
 
 #[tokio::test]
@@ -500,12 +598,12 @@ async fn a_released_daemon_refuses_a_managed_launch_before_touching_disk() {
         String::from_utf8_lossy(&installed.stderr)
     );
     let before = contents(root.path());
-    let mut old = common::Daemon::from_child(
-        managed_command(&previous, root.path(), &data)
-            .args(["--bind-addr", "127.0.0.1:0", "--cluster-init", "library"])
-            .spawn()
-            .unwrap(),
-    );
+    let mut old = common::Daemon::start(managed_command(&previous, root.path(), &data).args([
+        "--bind-addr",
+        "127.0.0.1:0",
+        "--cluster-init",
+        "library",
+    ]));
     let logs = old
         .wait_exit(std::time::Duration::from_secs(10))
         .await

@@ -2,8 +2,7 @@
 //! The declaring row owns the binding. The target image indexes it by data path.
 use super::drivers::{DriverHost, DriverStorage, InstalledDriver};
 use super::{
-    canonicalize_mount_path, project_zone_key, BackendRole, MountDeclarations, MountNamespace,
-    RouteResult,
+    canonicalize_mount_path, project_zone_key, BackendRole, MountDeclarations, RouteResult,
 };
 use crate::meta_store::MetaStoreError;
 use contracts::mount::MountDecl;
@@ -131,12 +130,7 @@ impl Exports {
         Some(std::mem::take(&mut *self.0.get()?.write()))
     }
 
-    pub(super) fn find(
-        &self,
-        host: &Arc<DriverHost>,
-        key: &str,
-        identity: Option<usize>,
-    ) -> Option<MountedExport> {
+    pub(super) fn find(&self, host: &Arc<DriverHost>, key: &str) -> Option<MountedExport> {
         let index = self.0.get()?.read();
         let disks = index.get(&(Arc::as_ptr(host) as usize))?;
         let mut prefix = key;
@@ -146,7 +140,6 @@ impl Exports {
                     subtree: prefix.to_owned(),
                     key: key.to_owned(),
                     entry: Arc::clone(&driver.storage),
-                    identity,
                 });
             }
             if prefix == "/" {
@@ -163,23 +156,16 @@ pub(super) struct MountedExport {
     subtree: String,
     key: String,
     pub(super) entry: Arc<DriverStorage>,
-    identity: Option<usize>,
 }
 
 impl MountedExport {
     pub(super) fn route(
         self,
-        ns: &MountNamespace,
+        image: &MountDeclarations,
         surface: &str,
         target: MountDecl,
     ) -> Result<RouteResult, MetaStoreError> {
-        let storage = (ns.open_storage)(&target.zone, surface, &target.subtree)?;
-        if self.identity != storage.metadata.coherence_key() {
-            return Err(MetaStoreError::Unavailable(format!(
-                "zone {} changed during routing",
-                target.zone
-            )));
-        }
+        let storage = image.storage(surface, &target.subtree)?;
         let mount = project_zone_key(surface, &target.subtree, &self.subtree);
         let relative = self
             .key

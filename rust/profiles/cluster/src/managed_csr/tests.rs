@@ -130,7 +130,6 @@ async fn real_mtls_issuance_preserves_original_key_and_reconciles_both_lost_repl
     let node = registry
         .create_zone(contracts::CONTROL_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while !node.is_leader() || node.applied_index() < node.last_index() {
             tokio::time::sleep(Duration::from_millis(10)).await;
