@@ -120,7 +120,6 @@ async fn a_learner_returns_its_locally_applied_receipt_after_forwarding_to_the_v
     let runtime = tokio::runtime::Handle::current();
     let zone = "journal-group";
     let leader = first.registry.create_zone(zone, &runtime).unwrap();
-    leader.campaign().await.unwrap();
     leader
         .propose_conf_change(raft::eraftpb::ConfChangeType::AddLearnerNode, 2, Vec::new())
         .await

@@ -143,10 +143,6 @@ mod tests {
     #[tokio::test]
     async fn member_readback_completes_after_current_term_commit_and_apply() {
         let (handle, mut driver, _directory) = node(&[]);
-        let mut campaign = Box::pin(handle.campaign());
-        assert!(poll(&mut campaign).is_pending());
-        driver.process_messages();
-        assert!(matches!(poll(&mut campaign), Poll::Ready(Ok(()))));
         let mut read = Box::pin(handle.read_member_addresses());
         assert!(poll(&mut read).is_pending());
         for _ in 0..8 {

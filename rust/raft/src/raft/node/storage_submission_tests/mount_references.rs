@@ -24,14 +24,12 @@ async fn committed_order_decides_competing_grant_and_retirement() {
         other => panic!("unexpected commit: {other:?}"),
     };
     let (managed, mut driver, _dir) = node(MembershipPolicy::Managed);
-    finish(&mut driver, managed.campaign()).await.unwrap();
     assert!(managed
         .submit_storage_command(found.clone(), domain)
         .await
         .is_err());
     for retire_first in [false, true] {
         let (handle, mut driver, _dir) = node(MembershipPolicy::FixedLocal);
-        finish(&mut driver, handle.campaign()).await.unwrap();
         assert!(handle.propose(found.clone()).await.is_err());
         let receipt = finish(
             &mut driver,
@@ -153,7 +151,6 @@ fn mount_reference_fixtures_for_previous_reader() {
 async fn managed_mount_target_founding_rechecks_the_original_configuration() {
     use super::member_preparation::drive;
     let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     let observed = drive(&mut driver, handle.storage_activation_view())
         .await
         .unwrap();
@@ -229,7 +226,6 @@ async fn mount_genesis_append_requires_the_receiving_disk_to_be_prepared() {
             ..Default::default()
         },
     );
-    drive(&mut source, leader.campaign()).await.unwrap();
     let commit = leader.commit_index();
     assert!(commit >= 2);
     let mut append = Message {
@@ -313,7 +309,6 @@ async fn managed_mount_target_snapshot_needs_its_own_reader_and_restores_its_gra
     let target = [4; 16];
     let (handle, mut source, _source_dir) = node(MembershipPolicy::Managed);
     source.set_snapshot_threshold(1);
-    drive(&mut source, handle.campaign()).await.unwrap();
     for op in [
         Operation::Found { target },
         Operation::Transfer {
@@ -397,7 +392,6 @@ async fn managed_mount_target_snapshot_needs_its_own_reader_and_restores_its_gra
             continue;
         }
         let (cold, mut driver) = opened.unwrap();
-        drive(&mut driver, cold.campaign()).await.unwrap();
         let receipt = drive(
             &mut driver,
             cold.commit_mount_reference(Operation::Retire {
@@ -417,7 +411,6 @@ async fn preparing_one_parent_reader_cannot_append_a_declaration_before_activati
     use super::member_preparation::drive;
     use crate::raft::mount_parent::{Operation as ParentOp, Parent, Selection, Status};
     let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     let parent = [1; 16];
     drive(
         &mut driver,
@@ -474,7 +467,6 @@ async fn prepared_withdrawal_reader_requires_committed_activation_before_append(
     use super::member_preparation::drive;
     use crate::raft::mount_parent::{Operation as ParentOp, Parent, Status};
     let (node, mut driver, _dir) = node(MembershipPolicy::Managed);
-    drive(&mut driver, node.campaign()).await.unwrap();
     let parent = [1; 16];
     drive(
         &mut driver,

@@ -7592,7 +7592,6 @@ mod tests {
         let registry = nexus_raft::raft::ZoneRaftRegistry::new(tmp.path().to_path_buf(), 1);
         let runtime = tokio::runtime::Handle::current();
         let node = registry.create_zone("root", &runtime).expect("zone");
-        node.campaign().await.expect("campaign");
         let allow = Arc::new(RaftSessionMintAllowStore::new(node, runtime));
         *slot.write() = Some(Arc::clone(&allow));
 

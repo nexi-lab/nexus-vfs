@@ -118,7 +118,6 @@ async fn prepared_production_sender_selects_required_rpc_before_replication_wait
         .registry
         .create_zone(zone, &tokio::runtime::Handle::current())
         .unwrap();
-    leader.campaign().await.unwrap();
     leader.prepare_replica_control_reader().await.unwrap();
     leader
         .propose_conf_change(raft::eraftpb::ConfChangeType::AddLearnerNode, 2, Vec::new())
