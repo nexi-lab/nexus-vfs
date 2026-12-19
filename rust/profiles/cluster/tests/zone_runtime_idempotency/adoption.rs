@@ -72,31 +72,20 @@ async fn records(operator: &mut ZoneRuntime, ids: &[&str]) -> Vec<ZoneOperationR
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_founder_that_enables_tls_keeps_its_zone_operations_and_deletions() {
-    const IDS: [&str; 5] = [
-        "create-library",
-        "mount-absent",
-        "join-elsewhere",
-        "create-retired",
-        "retire",
-    ];
+async fn a_founder_that_enables_tls_keeps_its_zone_operations() {
+    const IDS: [&str; 3] = ["create-library", "unmount-absent", "join-elsewhere"];
     let home = Home::new();
     {
         let (_daemon, mut operator) = home.plaintext(&[]).await;
-        for (zone, id) in [("library", IDS[0]), ("retired", IDS[3])] {
-            operator.zone_create(zone, id, "").await.unwrap();
-        }
+        operator.zone_create("library", IDS[0], "").await.unwrap();
+        // Nothing is mounted at this path, and the journal records the refusal.
         operator
-            .zone_mount("root", "/absent", "no-such-zone", IDS[1], "")
+            .zone_unmount("root", "/absent", IDS[1], "")
             .await
             .unwrap_err();
-        operator
-            .zone_deprovision("retired", IDS[4], "")
-            .await
-            .unwrap();
     }
     let unreachable = format!("127.0.0.1:{}", free_port());
-    let (original, retired) = {
+    let original = {
         let (_daemon, mut operator) = home
             .plaintext(&[("NEXUS_PEERS", unreachable.as_str())])
             .await;
@@ -107,23 +96,14 @@ async fn a_founder_that_enables_tls_keeps_its_zone_operations_and_deletions() {
         assert_eq!(unknown.code(), Code::Unavailable, "{unknown}");
         let original = records(&mut operator, &IDS).await;
         let statuses: Vec<_> = original.iter().map(|r| r.status.as_str()).collect();
-        assert_eq!(
-            statuses,
-            ["COMPLETED", "REJECTED", "PENDING", "COMPLETED", "COMPLETED"]
-        );
-        let retired = operator.zone_status("retired", "").await.unwrap().deletion;
-        assert!(retired.is_some());
-        (original, retired)
+        assert_eq!(statuses, ["COMPLETED", "REJECTED", "PENDING"]);
+        original
     };
 
     for start in 0..2 {
         let (daemon, mut operator) = home.secure(&[]).await;
         assert_eq!(daemon.log_contains(ADOPTED), start == 0);
         assert_eq!(records(&mut operator, &IDS).await, original);
-        assert_eq!(
-            operator.zone_status("retired", "").await.unwrap().deletion,
-            retired
-        );
         let replay = operator.zone_create("library", IDS[0], "").await.unwrap();
         assert!(replay.replayed, "{replay:?}");
         assert_eq!(replay.outcome, "CREATED");
@@ -132,12 +112,37 @@ async fn a_founder_that_enables_tls_keeps_its_zone_operations_and_deletions() {
             .await
             .unwrap_err();
         assert_eq!(reused.code(), Code::FailedPrecondition, "{reused}");
-        let recreated = operator
-            .zone_create("retired", "create-retired-again", "")
-            .await
-            .unwrap_err();
-        assert!(recreated.message().contains("deprovisioned"), "{recreated}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_founder_that_enables_tls_keeps_its_deletions() {
+    let home = Home::new();
+    let retired = {
+        let (_daemon, mut operator) = home.plaintext(&[]).await;
+        operator
+            .zone_create("retired", "create-retired", "")
+            .await
+            .unwrap();
+        operator
+            .zone_deprovision("retired", "retire", "")
+            .await
+            .unwrap();
+        let retired = operator.zone_status("retired", "").await.unwrap().deletion;
+        assert!(retired.is_some());
+        retired
+    };
+
+    let (_daemon, mut operator) = home.secure(&[]).await;
+    assert_eq!(
+        operator.zone_status("retired", "").await.unwrap().deletion,
+        retired
+    );
+    let recreated = operator
+        .zone_create("retired", "create-retired-again", "")
+        .await
+        .unwrap_err();
+    assert!(recreated.message().contains("deprovisioned"), "{recreated}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -317,13 +322,13 @@ async fn a_joiner_reads_its_founders_operations_and_keeps_its_own_private() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_founder_stopped_during_its_first_tls_start_adopts_on_the_next() {
     let home = Home::new();
-    let ids: Vec<String> = (0..120).map(|n| format!("mount-absent-{n}")).collect();
+    let ids: Vec<String> = (0..120).map(|n| format!("unmount-absent-{n}")).collect();
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let original = {
         let (_daemon, mut operator) = home.plaintext(&[]).await;
         for id in &ids {
             operator
-                .zone_mount("root", "/absent", "no-such-zone", id, "")
+                .zone_unmount("root", "/absent", id, "")
                 .await
                 .unwrap_err();
         }

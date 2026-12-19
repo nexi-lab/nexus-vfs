@@ -21,6 +21,8 @@ use tonic::{Response, Status};
 
 use crate::grpc::{encode_rpc_error, RpcErrorCode};
 
+mod mount_points;
+
 #[path = "runtime_observation.rs"]
 mod runtime_observation;
 
@@ -48,11 +50,27 @@ pub fn dispatch(
     method: &str,
     payload: &[u8],
 ) -> Result<Response<CallResponse>, Status> {
+    dispatch_with_limit(
+        kernel,
+        ctx,
+        method,
+        payload,
+        contracts::MAX_GRPC_MESSAGE_BYTES,
+    )
+}
+
+pub(crate) fn dispatch_with_limit(
+    kernel: &Arc<Kernel>,
+    ctx: &OperationContext,
+    method: &str,
+    payload: &[u8],
+    max_message_bytes: usize,
+) -> Result<Response<CallResponse>, Status> {
     let params: serde_json::Value =
         serde_json::from_slice(payload).unwrap_or(serde_json::Value::Object(Default::default()));
 
     let result = match method {
-        "get_mount_points" => ok_json(serde_json::json!(kernel.get_mount_points())),
+        "get_mount_points" => return mount_points::response(kernel, max_message_bytes),
 
         // Service lifecycle — no-ops for subprocess mode (the Rust
         // binary manages its own service lifecycle).

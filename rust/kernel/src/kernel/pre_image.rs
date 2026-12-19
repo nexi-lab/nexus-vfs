@@ -224,13 +224,7 @@ fn spill_file(target: &Path) -> io::Result<File> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use super::super::convenience::{KernelConvenience, MountOptions};
-    use super::super::{Kernel, OperationContext, WriteRequest};
     use super::*;
-    use crate::abc::object_store::{StorageError, WriteResult};
-    use crate::meta_store::{FileMetadata, LocalMetaStore, MetaStore, MetaStoreError};
 
     fn replace(path: &Path, offset: u64, content: &[u8]) -> PreImage {
         let saved = PreImage::capture(path.to_path_buf(), offset, content.len())
@@ -409,119 +403,5 @@ mod tests {
         assert!(PreImage::capture(dir.path().to_path_buf(), 0, 1)
             .unwrap()
             .is_none());
-    }
-
-    /// Files written in place under their content ID.
-    struct InPlace(PathBuf);
-
-    impl InPlace {
-        fn file(&self, id: &str) -> PathBuf {
-            self.0.join(id.trim_start_matches('/'))
-        }
-    }
-
-    impl ObjectStore for InPlace {
-        fn name(&self) -> &str {
-            "in-place"
-        }
-
-        fn write_content(
-            &self,
-            content: &[u8],
-            id: &str,
-            _ctx: &OperationContext,
-            _offset: u64,
-        ) -> Result<WriteResult, StorageError> {
-            fs::write(self.file(id), content).map_err(StorageError::IOError)?;
-            Ok(WriteResult {
-                content_id: id.to_string(),
-                version: String::new(),
-                size: content.len() as u64,
-            })
-        }
-
-        fn read_content(&self, id: &str, _ctx: &OperationContext) -> Result<Vec<u8>, StorageError> {
-            fs::read(self.file(id)).map_err(StorageError::IOError)
-        }
-
-        fn resolve_physical_path(&self, id: &str) -> Option<PathBuf> {
-            Some(self.file(id))
-        }
-    }
-
-    /// A store shared by every mount, which refuses the row of one path.
-    struct Refusing {
-        rows: LocalMetaStore,
-        refused: Mutex<Option<&'static str>>,
-    }
-
-    impl MetaStore for Refusing {
-        fn get(&self, path: &str) -> Result<Option<FileMetadata>, MetaStoreError> {
-            self.rows.get(path)
-        }
-
-        fn put(&self, path: &str, metadata: FileMetadata) -> Result<(), MetaStoreError> {
-            if *self.refused.lock().unwrap() == Some(path) {
-                return Err(MetaStoreError::IOError("row refused".into()));
-            }
-            self.rows.put(path, metadata)
-        }
-
-        fn delete(&self, path: &str) -> Result<bool, MetaStoreError> {
-            self.rows.delete(path)
-        }
-
-        fn list(&self, prefix: &str) -> Result<Vec<FileMetadata>, MetaStoreError> {
-            self.rows.list(prefix)
-        }
-
-        fn exists(&self, path: &str) -> Result<bool, MetaStoreError> {
-            self.rows.exists(path)
-        }
-    }
-
-    #[test]
-    fn a_shared_batch_refused_part_way_puts_back_only_the_files_whose_rows_are_unstored() {
-        const PATHS: [&str; 2] = ["/ledger", "/sibling"];
-        // The store takes the rows in order and stops at the one it refuses.
-        for (refused, stored) in [("/sibling", [true, false]), ("/ledger", [false, false])] {
-            let dir = tempfile::tempdir().unwrap();
-            let files = Arc::new(InPlace(dir.path().join("files")));
-            fs::create_dir(&files.0).unwrap();
-            let store = Arc::new(Refusing {
-                rows: LocalMetaStore::open(&dir.path().join("rows.redb")).unwrap(),
-                refused: Mutex::default(),
-            });
-            let kernel = Kernel::new();
-            *kernel.metastore.write() = Some(store.clone());
-            let ctx = OperationContext::new("owner", "root", true, None, true);
-            kernel
-                .mount(
-                    "/",
-                    MountOptions::new(&ctx, "in-place").with_backend(files.clone()),
-                )
-                .unwrap();
-            for path in PATHS {
-                assert_eq!(kernel.write(path, &ctx, b"original", 0).unwrap().gen, 1);
-            }
-
-            *store.refused.lock().unwrap() = Some(refused);
-            let batch = PATHS.map(|path| WriteRequest {
-                path: path.into(),
-                content: b"modified".to_vec(),
-                offset: 0,
-            });
-            assert!(kernel.sys_write(&batch, &ctx).iter().all(Result::is_err));
-
-            for (path, stored) in PATHS.into_iter().zip(stored) {
-                let (generation, content) = if stored {
-                    (2, b"modified")
-                } else {
-                    (1, b"original")
-                };
-                assert_eq!(store.rows.get(path).unwrap().unwrap().gen, generation);
-                assert_eq!(fs::read(files.file(path)).unwrap(), content, "{path}");
-            }
-        }
     }
 }

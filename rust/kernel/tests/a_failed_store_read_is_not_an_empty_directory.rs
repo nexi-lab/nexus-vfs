@@ -149,13 +149,9 @@ fn one_unreadable_mount_does_not_empty_the_rest_of_the_listing() {
     // build with the `warn!` deleted, which is the state #345 describes.
     let logged = String::from_utf8_lossy(&logs.0.lock().expect("log buffer")).to_string();
     assert!(
-        logged.contains("metastore listing failed"),
-        "the failed store read must be reported, not swallowed; logs were:
-{logged}"
-    );
-    assert!(
-        logged.contains("/broken"),
-        "the report must name the prefix that failed; logs were:
-{logged}"
+        logged
+            .lines()
+            .any(|line| line.contains("index unreadable") && line.contains("/broken")),
+        "the warning must carry the failed read and its path: {logged}"
     );
 }

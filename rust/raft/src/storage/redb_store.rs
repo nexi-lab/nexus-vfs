@@ -133,9 +133,17 @@ impl RedbStore {
         Self::open_with(path.as_ref(), lib::redb_storage::open_or_create)
     }
 
-    #[cfg(feature = "consensus")]
+    #[cfg(feature = "grpc")]
     pub(crate) fn open_existing(path: &Path) -> Result<Self> {
         Self::open_with(path, |path, builder| builder.open(path))
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn from_locked_backend(
+        path: &Path,
+        backend: redb::backends::FileBackend,
+    ) -> Result<Self> {
+        Self::open_with(path, |_, builder| builder.create_with_backend(backend))
     }
 
     fn open_with(
@@ -632,8 +640,15 @@ impl RedbTree {
     /// Open an ordered prefix range pinned to one redb read transaction.
     /// The range can be consumed after releasing the Raft state-machine lock.
     pub(crate) fn prefix_snapshot(&self, prefix: &[u8]) -> Result<Option<ByteRange>> {
-        let txn = self.db.begin_read()?;
-        let table = match txn.open_table(self.table_def()) {
+        Self::prefix_snapshot_in(&self.db.begin_read()?, self.name(), prefix)
+    }
+
+    fn prefix_snapshot_in(
+        txn: &redb::ReadTransaction,
+        name: &str,
+        prefix: &[u8],
+    ) -> Result<Option<ByteRange>> {
+        let table = match txn.open_table(TableDefinition::<&[u8], &[u8]>::new(name)) {
             Ok(table) => table,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -660,11 +675,26 @@ impl RedbTree {
     }
 
     /// Process entries matching a prefix inside one read transaction, without copying.
-    pub fn for_each_prefix<F>(&self, prefix: &[u8], mut f: F) -> Result<()>
+    pub fn for_each_prefix<F>(&self, prefix: &[u8], f: F) -> Result<()>
     where
         F: FnMut(&[u8], &[u8]) -> Result<bool>,
     {
-        for entry in self.prefix_snapshot(prefix)?.into_iter().flatten() {
+        Self::for_each_prefix_in(&self.db.begin_read()?, self.name(), prefix, f)
+    }
+
+    pub(crate) fn for_each_prefix_in<F>(
+        txn: &redb::ReadTransaction,
+        name: &str,
+        prefix: &[u8],
+        mut f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], &[u8]) -> Result<bool>,
+    {
+        for entry in Self::prefix_snapshot_in(txn, name, prefix)?
+            .into_iter()
+            .flatten()
+        {
             let (key, value) = entry?;
             if !f(key.value(), value.value())? {
                 break;

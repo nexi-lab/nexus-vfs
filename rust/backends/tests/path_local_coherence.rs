@@ -320,6 +320,34 @@ fn mkdir_recreates_deleted_native_directories_and_does_not_publish_failed_create
 }
 
 #[test]
+fn explicitly_mounted_filesystem_enumerates_native_names_in_a_named_zone() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("guide.txt"), b"operator notes").unwrap();
+    let kernel = Kernel::new();
+    let backend = Arc::new(PathLocalBackend::new(tmp.path(), false).unwrap());
+    kernel.vfs_router_arc().add_federation_mount(
+        "/docs",
+        "root",
+        Some(backend),
+        "library",
+        "/",
+        true,
+    );
+    let listing = kernel
+        .sys_readdir_checked("/docs", "root", true, Default::default())
+        .unwrap();
+    assert_eq!(listing, vec![("/docs/guide.txt".to_string(), DT_REG)]);
+    assert_eq!(
+        kernel
+            .try_stat("/docs/guide.txt", "root")
+            .unwrap()
+            .unwrap()
+            .size,
+        14
+    );
+}
+
+#[test]
 fn read_follows_the_current_mount_while_the_original_disk_is_still_online() {
     use kernel::kernel::convenience::MountOptions;
     let first = tempfile::tempdir().unwrap();

@@ -180,3 +180,6 @@ async fn a_required_store_open_error_reaches_startup_and_the_same_store_can_resu
         b"retained"
     );
 }
+
+#[path = "founder_resume_founds_declared_topology/volumes.rs"]
+mod volumes;

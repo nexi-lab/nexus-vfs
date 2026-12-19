@@ -47,6 +47,12 @@ pub struct WriteResult {
     pub size: u64,
 }
 
+/// A byte interval and the logical size of its source at read time.
+pub struct ContentRead {
+    pub bytes: Vec<u8>,
+    pub size: u64,
+}
+
 /// Backend-side metadata snapshot for a single path.
 ///
 /// Returned by [`ObjectStore::stat`] so the kernel's `sys_stat` can
@@ -105,6 +111,65 @@ impl From<std::fs::Metadata> for ReferenceMetadata {
     }
 }
 
+pub struct FilePublication {
+    pub previous: Option<crate::meta_store::FileMetadata>,
+    pub selected: crate::meta_store::FileMetadata,
+}
+
+/// The source image returned by the atomic move is absent for an implicit directory.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub enum RenameOutcome<T> {
+    Moved(Option<T>),
+    Missing,
+    DestinationConflict,
+}
+
+/// A committed namespace observation and its referenced bytes stay valid together.
+pub trait FileReadView: Send + Sync {
+    fn metadata(
+        &self,
+        path: &str,
+    ) -> Result<Option<crate::meta_store::FileMetadata>, crate::meta_store::MetaStoreError>;
+    fn list(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<crate::meta_store::FileMetadata>, crate::meta_store::MetaStoreError>;
+    fn is_implicit_directory(&self, path: &str) -> Result<bool, crate::meta_store::MetaStoreError>;
+    fn content(
+        &self,
+        path: &str,
+        id: &str,
+        range: contracts::FileRange,
+    ) -> Result<Vec<u8>, StorageError>;
+}
+
+pub trait FilePublisher: Send + Sync {
+    fn rename(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<RenameOutcome<crate::meta_store::FileMetadata>, crate::meta_store::MetaStoreError>;
+    /// Whether writes on this mount must publish a replicated version.
+    fn selected(&self) -> Result<bool, crate::meta_store::MetaStoreError>;
+    fn namespace(&self) -> &dyn crate::meta_store::MetaStore;
+    /// The confirmed file view, or None while the native backend serves this mount.
+    fn read_view(
+        &self,
+    ) -> Result<Option<std::sync::Arc<dyn FileReadView>>, crate::meta_store::MetaStoreError>;
+
+    fn replace(
+        &self,
+        attributes: crate::meta_store::FileMetadata,
+        data: &[u8],
+        offset: u64,
+    ) -> Result<FilePublication, crate::meta_store::MetaStoreError>;
+
+    fn unlink(
+        &self,
+        path: &str,
+    ) -> Result<Option<crate::meta_store::FileMetadata>, crate::meta_store::MetaStoreError>;
+}
+
 /// ObjectStore pillar — kernel `file_operations` contract.
 ///
 /// Rust equivalent of Python `ObjectStoreABC` (one of the Four Storage Pillars).
@@ -120,6 +185,10 @@ impl From<std::fs::Metadata> for ReferenceMetadata {
 /// hot path and can be added later as the call sites materialize.
 #[allow(dead_code)]
 pub trait ObjectStore: Send + Sync {
+    fn file_publisher(&self) -> Option<&dyn FilePublisher> {
+        None
+    }
+
     /// Backend identifier (e.g. "local", "gcs", "s3").
     fn name(&self) -> &str;
 
@@ -200,6 +269,23 @@ pub trait ObjectStore: Send + Sync {
         content_id: &str,
         ctx: &crate::kernel::OperationContext,
     ) -> Result<Vec<u8>, StorageError>;
+
+    /// Bounded reads must be satisfied by the source without loading the entire object.
+    fn read_content_range(
+        &self,
+        content_id: &str,
+        ctx: &crate::kernel::OperationContext,
+        range: contracts::FileRange,
+    ) -> Result<ContentRead, StorageError> {
+        if range != contracts::FileRange::WHOLE {
+            return Err(StorageError::NotSupported("bounded file read"));
+        }
+        let bytes = self.read_content(content_id, ctx)?;
+        Ok(ContentRead {
+            size: bytes.len() as u64,
+            bytes,
+        })
+    }
 
     /// Delete content by identifier.
     fn delete_content(&self, content_id: &str) -> Result<(), StorageError> {
@@ -299,12 +385,18 @@ pub trait ObjectStore: Send + Sync {
         None
     }
 
+    /// Whether this store supplies live file attributes for path references
+    /// through `reference_metadata` or basic `stat`.
+    fn supports_reference_metadata(&self) -> bool {
+        self.resolve_physical_path("").is_some()
+    }
+
     /// Revalidate a local reference without changing its durable metadata.
     ///
-    /// Uses the same physical-path capability as the descriptor cache. CAS,
-    /// remote, and opaque driver backends return `None`; callers keep their
-    /// metastore semantics. `Some(Err(NotFound))` means an externally deleted
-    /// reference, which must not be presented as a live regular file.
+    /// The default observes the path used by the descriptor cache. Filesystem
+    /// drivers can supply the observation through their own mount. Other
+    /// backends return `None`. A failed path lookup establishes absence only
+    /// when the mounted filesystem can still reach its root.
     fn reference_metadata(&self, path: &str) -> Option<io::Result<ReferenceMetadata>> {
         self.resolve_physical_path(path)
             .map(|physical| std::fs::metadata(physical).map(ReferenceMetadata::from))

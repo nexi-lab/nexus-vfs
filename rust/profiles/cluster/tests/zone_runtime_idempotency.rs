@@ -17,6 +17,10 @@ mod adoption;
 mod common;
 #[path = "zone_runtime_idempotency/enrollment.rs"]
 mod enrollment;
+#[path = "zone_runtime_idempotency/membership.rs"]
+mod membership;
+#[path = "common/raft_member.rs"]
+mod raft_member;
 #[path = "zone_runtime_idempotency/rollback.rs"]
 mod rollback;
 
@@ -30,6 +34,53 @@ use tonic::Code;
 const ZONE: &str = "idem-zone";
 const BUDGET: Duration = Duration::from_secs(120);
 const OP: &str = "op-idem-0001";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_on_an_existing_minority_remains_pending_until_its_quorum_returns() {
+    use nexus_raft::transport::generate_zone_ca;
+    use raft_member::Member;
+    let home = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [a, b] = [41, 42].map(|id| Member::new(home.path(), id, &ca, &key));
+    std::fs::remove_file(b.data.join("tls/ca-key.pem")).unwrap();
+    let _founder = a.start(common::bin(), "discovery", BUDGET).await;
+    let mut operator = a.operator(BUDGET).await;
+    let created = operator.zone_create(ZONE, OP, "").await.unwrap();
+    let peer = b.discover(common::bin(), &a, BUDGET).await;
+    let joined = b
+        .operator(BUDGET)
+        .await
+        .zone_join(ZONE, false, "admit-voter", "")
+        .await
+        .unwrap();
+    assert_eq!(joined.cluster.unwrap().voter_count, 2);
+    drop(peer);
+
+    let retry = "verify-existing";
+    assert_eq!(
+        operator
+            .zone_create(ZONE, retry, "")
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unavailable
+    );
+    assert_eq!(
+        operator.get_zone_operation(retry, "").await.unwrap().status,
+        "PENDING"
+    );
+    let mut replay = operator.zone_create(ZONE, OP, "").await.unwrap();
+    assert!(replay.replayed);
+    replay.replayed = false;
+    assert_eq!(replay, created);
+
+    let _peer = b.discover(common::bin(), &a, BUDGET).await;
+    let verified = operator.zone_create(ZONE, retry, "").await.unwrap();
+    assert_eq!(verified.outcome, "ALREADY_PRESENT");
+    assert_eq!(verified.cluster.as_ref().unwrap().voter_count, 2);
+    let retained = operator.get_zone_operation(retry, "").await.unwrap();
+    assert_eq!(retained.receipt.as_ref(), Some(&verified));
+}
 
 fn env<'a>(data: &'a str, id: &'a str, adv: &'a str) -> Vec<(&'a str, &'a str)> {
     vec![
@@ -70,6 +121,11 @@ async fn a_lost_response_never_creates_a_second_zone() {
     let first = rt.zone_create(ZONE, OP, "").await.expect("first create");
     assert_eq!(first.outcome, "CREATED");
     assert!(!first.replayed);
+    let facts = first.cluster.as_ref().unwrap();
+    assert!(
+        facts.applied_index >= 2 && facts.commit_index >= facts.applied_index,
+        "create acknowledged the zone before its founding entry was applied: {facts:?}"
+    );
 
     let retry = rt
         .zone_create(ZONE, OP, "")

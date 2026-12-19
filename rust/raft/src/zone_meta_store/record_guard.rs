@@ -32,11 +32,14 @@ impl ZoneMetaStore {
         guard_version: &[u8],
     ) -> Result<(), ConditionalMetadataError> {
         let key = self.to_zone_key(path);
-        let expected_image = expected_image.map(|metadata| {
-            let mut metadata = metadata.clone();
-            metadata.path = key.clone();
-            kernel_to_proto(&metadata)
-        });
+        let expected_image = expected_image
+            .map(|metadata| {
+                let mut metadata = metadata.clone();
+                metadata.path = key.clone();
+                kernel_to_proto(&metadata)
+            })
+            .transpose()
+            .map_err(ConditionalMetadataError::Failed)?;
         match self.commit_record(Command::BindRecordGuard {
             key,
             expected_image,
@@ -67,7 +70,7 @@ impl ZoneMetaStore {
             guard_version: guard_version.to_vec(),
             mutation: GuardedRecordMutation::ReplaceMetadata {
                 key,
-                value: kernel_to_proto(&metadata),
+                value: kernel_to_proto(&metadata).map_err(ConditionalMetadataError::Failed)?,
                 expected: expected_version.map(<[u8]>::to_vec),
                 incarnation: rand::random(),
             },
@@ -132,7 +135,7 @@ impl ZoneMetaStore {
         decode_result(self.commit_record(Command::RetireRecordGuard {
             key,
             expected_version: expected_version.to_vec(),
-            value: kernel_to_proto(&terminal_image),
+            value: kernel_to_proto(&terminal_image).map_err(ConditionalMetadataError::Failed)?,
             incarnation: rand::random(),
         })?)
     }

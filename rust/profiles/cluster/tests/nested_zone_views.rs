@@ -5,6 +5,32 @@
 
 mod common;
 
+/// Declares each named test once for stores that keep the format the previous
+/// release reads and once for stores that may leave it.
+macro_rules! in_each_store_format {
+    ($($test:ident),* $(,)?) => {
+        mod released_format {
+            $(
+                #[test]
+                fn $test() {
+                    super::$test(false)
+                }
+            )*
+        }
+        mod upgradable_format {
+            $(
+                #[test]
+                fn $test() {
+                    super::$test(true)
+                }
+            )*
+        }
+    };
+}
+
+#[path = "nested_zone_views/driver_registration.rs"]
+mod driver_registration;
+
 use kernel::kernel::syscall::ReaddirOpts;
 use kernel::kernel::Kernel;
 use kernel::meta_store::{FileMetadata, MetaStore, DT_MOUNT, DT_STREAM};
@@ -20,22 +46,31 @@ fn address() -> String {
     format!("127.0.0.1:{}", common::free_port())
 }
 
-#[test]
-fn stream_aliases_share_content_and_offsets() {
+in_each_store_format!(
+    stream_aliases_share_content_and_offsets,
+    stream_registry_separates_zones_and_uses_the_callers_namespace,
+    replicated_stream_append_wakes_a_reader_under_a_different_mount,
+    legacy_alias_wal_is_reported_instead_of_opening_an_empty_stream,
+    addressed_file_read_follows_the_surviving_nested_mount,
+    listed_lock_follows_the_surviving_nested_mount,
+    mount_registry_tracks_nested_aliases_and_explicit_zone_bindings,
+    native_driver_uses_the_same_disk_through_a_surviving_zone_alias,
+    driver_binding_belongs_to_one_kernel_and_one_live_zone,
+    mounting_through_a_nested_alias_persists_in_its_parent_zone,
+    orderly_federation_shutdown_releases_kernel_and_reopens_the_root,
+    public_discovery_can_exclude_private_zones_but_subtree_mounts_cannot_filter_replication,
+    hidden_declarations_are_neither_armed_nor_acknowledged_as_visible_mounts,
+    attaching_a_disk_at_a_cross_zone_mount_reaches_the_declared_backend,
+);
+
+fn stream_aliases_share_content_and_offsets(storage_upgrade: bool) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let addr = address();
-    let manager = node(41, dir.path(), &addr);
+    let manager = node(41, dir.path(), &addr, storage_upgrade);
     rt.block_on(async {
         for zone in ["root", "contact-probe"] {
-            manager
-                .create_zone_async(zone)
-                .await
-                .unwrap()
-                .consensus_node()
-                .campaign()
-                .await
-                .unwrap();
+            manager.create_zone_async(zone).await.unwrap();
         }
     });
     let canonical = a2a::conversation_transcript_path(&a2a::conversation_id("alice", "bob"));
@@ -171,22 +206,14 @@ fn stream_aliases_share_content_and_offsets() {
     manager.shutdown();
 }
 
-#[test]
-fn stream_registry_separates_zones_and_uses_the_callers_namespace() {
+fn stream_registry_separates_zones_and_uses_the_callers_namespace(storage_upgrade: bool) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let addr = address();
-    let manager = node(41, dir.path(), &addr);
+    let manager = node(41, dir.path(), &addr, storage_upgrade);
     rt.block_on(async {
         for zone in ["root", "alice-data", "bob-data"] {
-            manager
-                .create_zone_async(zone)
-                .await
-                .unwrap()
-                .consensus_node()
-                .campaign()
-                .await
-                .unwrap();
+            manager.create_zone_async(zone).await.unwrap();
         }
     });
     let kernel = build_kernel(&manager, &addr);
@@ -243,29 +270,21 @@ fn stream_registry_separates_zones_and_uses_the_callers_namespace() {
     manager.shutdown();
 }
 
-#[test]
-fn replicated_stream_append_wakes_a_reader_under_a_different_mount() {
+fn replicated_stream_append_wakes_a_reader_under_a_different_mount(storage_upgrade: bool) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let founder_dir = tempfile::tempdir().unwrap();
     let replica_dir = tempfile::tempdir().unwrap();
     let founder_addr = address();
     let replica_addr = address();
-    let founder = node(41, founder_dir.path(), &founder_addr);
-    let replica = node(42, replica_dir.path(), &replica_addr);
+    let founder = node(41, founder_dir.path(), &founder_addr, storage_upgrade);
+    let replica = node(42, replica_dir.path(), &replica_addr, storage_upgrade);
     rt.block_on(async {
         for (manager, zones) in [
             (&founder, vec!["root", "messages"]),
             (&replica, vec!["root"]),
         ] {
             for zone in zones {
-                manager
-                    .create_zone_async(zone)
-                    .await
-                    .unwrap()
-                    .consensus_node()
-                    .campaign()
-                    .await
-                    .unwrap();
+                manager.create_zone_async(zone).await.unwrap();
             }
         }
     });
@@ -326,24 +345,16 @@ fn replicated_stream_append_wakes_a_reader_under_a_different_mount() {
     founder.shutdown();
 }
 
-#[test]
-fn legacy_alias_wal_is_reported_instead_of_opening_an_empty_stream() {
+fn legacy_alias_wal_is_reported_instead_of_opening_an_empty_stream(storage_upgrade: bool) {
     use kernel::core::stream::wal::WalStreamCore;
     use kernel::stream::StreamBackend;
     let rt = tokio::runtime::Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let addr = address();
-    let manager = node(41, dir.path(), &addr);
+    let manager = node(41, dir.path(), &addr, storage_upgrade);
     rt.block_on(async {
         for zone in ["root", "legacy"] {
-            manager
-                .create_zone_async(zone)
-                .await
-                .unwrap()
-                .consensus_node()
-                .campaign()
-                .await
-                .unwrap();
+            manager.create_zone_async(zone).await.unwrap();
         }
     });
     let path = "/conversations/legacy/transcript";
@@ -378,11 +389,357 @@ fn legacy_alias_wal_is_reported_instead_of_opening_an_empty_stream() {
     manager.shutdown();
 }
 
-#[test]
-fn orderly_federation_shutdown_releases_kernel_and_reopens_the_root() {
+fn addressed_file_read_follows_the_surviving_nested_mount(storage_upgrade: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(dir.path(), storage_upgrade);
+    let cache =
+        backends::storage::path_local::PathLocalBackend::new(&dir.path().join("cache"), false)
+            .unwrap();
+    kernel.set_federation_cache(Arc::new(cache));
+    let body = b"a book written through the first mount";
+    let ctx = kernel::kernel::OperationContext::new("system", "root", true, None, true);
+    let write = kernel
+        .sys_write(
+            &[kernel::kernel::WriteRequest {
+                path: "/old/manual/check".into(),
+                content: body.to_vec(),
+                offset: 0,
+            }],
+            &ctx,
+        )
+        .remove(0)
+        .unwrap();
+    assert!(write.hit);
+    let key = "/editions/check";
+    assert_eq!(kernel.read_local_zone_content("books", key).unwrap(), body);
+
+    manager.mount("root", "/current", "library", true).unwrap();
+    manager.unmount("root", "/old").unwrap();
+    let current = "/current/manual/check";
+    assert_eq!(
+        kernel.vfs_router_arc().project_zone_path("books", key),
+        [("root".into(), current.into())]
+    );
+    assert_eq!(
+        kernel.stat_for_peer(current, "root").unwrap().unwrap().size,
+        body.len() as u64
+    );
+    assert_eq!(kernel.read_local_zone_content("books", key).unwrap(), body);
+    manager.shutdown();
+}
+
+fn listed_lock_follows_the_surviving_nested_mount(storage_upgrade: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(dir.path(), storage_upgrade);
+    let old = "/old/manual/check";
+    let id = kernel.sys_lock(old, "", 1, 120, "reader").unwrap().unwrap();
+    let listed = |prefix: &str| {
+        kernel
+            .readdir_paged(
+                &format!("{}{prefix}", contracts::LOCKS_PATH_PREFIX),
+                "root",
+                true,
+                0,
+                None,
+            )
+            .items
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>()
+    };
+    let current = "/current/manual/check";
+    manager.mount("root", "/current", "library", true).unwrap();
+    assert_eq!(listed(""), [current, old]);
+    manager.unmount("root", "/old").unwrap();
+    assert_eq!(
+        kernel
+            .sys_lock(current, &id, 1, 120, "reader")
+            .unwrap()
+            .as_ref(),
+        Some(&id)
+    );
+    assert_eq!(listed("/curr"), [current]);
+    assert_eq!(listed("/current/manual/ch"), [current]);
+    assert!(listed("/old").is_empty());
+    assert!(kernel.sys_unlock(current, &id, false).unwrap());
+    assert!(listed("").is_empty());
+    manager.shutdown();
+}
+
+fn mount_registry_tracks_nested_aliases_and_explicit_zone_bindings(storage_upgrade: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(dir.path(), storage_upgrade);
+    kernel
+        .vfs_router_arc()
+        .add_mount("/scratch", "local-tools", None, false);
+    manager.mount("root", "/current", "library", true).unwrap();
+    assert_eq!(
+        kernel.get_mount_points(),
+        [
+            "/local-tools/scratch",
+            "/root",
+            "/root/current",
+            "/root/current/manual",
+            "/root/old",
+            "/root/old/manual",
+        ]
+    );
+    manager.unmount("root", "/old").unwrap();
+    assert_eq!(
+        kernel.get_mount_points(),
+        [
+            "/local-tools/scratch",
+            "/root",
+            "/root/current",
+            "/root/current/manual",
+        ]
+    );
+    assert!(kernel.has_mount("/current/manual", "root"));
+    assert!(!kernel.has_mount("/old/manual", "root"));
+    assert!(!kernel.has_mount("/current/manual/check", "root"));
+    assert!(kernel.has_mount("/scratch", "local-tools"));
+    assert!(!kernel.has_mount("/scratch", "root"));
+    assert_eq!(
+        kernel.vfs_router_arc().mount_points(),
+        ["/", "/current", "/current/manual", "/scratch"]
+    );
+    manager.shutdown();
+}
+
+fn native_driver_uses_the_same_disk_through_a_surviving_zone_alias(storage_upgrade: bool) {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::KernelConvenience;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(dir.path(), storage_upgrade);
+    let disk = tempfile::tempdir().unwrap();
+    let backend = Arc::new(PathLocalBackend::new(disk.path(), false).unwrap());
+    let ctx = kernel::kernel::OperationContext::new("system", "root", true, None, true);
+    let unknown = "unprovisioned";
+    assert!(!manager.hosts_zone(unknown));
+    let refused = kernel.attach_backend("/old/shelf", &ctx, unknown, "path-local", backend.clone());
+    assert!(matches!(
+        refused,
+        Err(kernel::kernel::KernelError::Federation(_))
+    ));
+    assert!(!manager.hosts_zone(unknown));
+    assert!(store(&manager, "library").get("/shelf").unwrap().is_none());
+    kernel
+        .attach_backend("/old/shelf", &ctx, "library", "path-local", backend)
+        .unwrap();
+    let old = "/old/shelf/yearbook";
+    let surviving = "/current/shelf/yearbook";
+    let physical = disk.path().join("yearbook");
+    let bytes = b"bound library disk";
+    assert!(kernel.write(old, &ctx, bytes, 0).unwrap().hit);
+    assert_eq!(std::fs::read(&physical).unwrap(), bytes);
+    manager.mount("root", "/current", "library", true).unwrap();
+    for path in [old, surviving] {
+        assert_eq!(
+            kernel.read(path, &ctx, 0, 0).unwrap().data.as_deref(),
+            Some(bytes.as_slice()),
+            "{path}"
+        );
+    }
+    let router = kernel.vfs_router_arc();
+    let owner_view = router.try_route(surviving, "library").unwrap().unwrap();
+    assert_eq!(owner_view.backend_path, "yearbook");
+    assert!(owner_view.backend.is_some());
+    assert_eq!(
+        kernel
+            .read_local_zone_content("library", "/shelf/yearbook")
+            .unwrap(),
+        bytes
+    );
+    let lock = kernel
+        .sys_lock(old, "", 1, 120, "librarian")
+        .unwrap()
+        .unwrap();
+    assert!(kernel.sys_unlock(surviving, &lock, false).unwrap());
+    manager.unmount("root", "/old").unwrap();
+    assert_eq!(
+        kernel.read(surviving, &ctx, 0, 0).unwrap().data.as_deref(),
+        Some(bytes.as_slice())
+    );
+    let next = b"updated library content";
+    assert!(kernel.write(surviving, &ctx, next, 0).unwrap().hit);
+    assert_eq!(std::fs::read(physical).unwrap(), next);
+    assert_eq!(
+        router.project_zone_path("library", "/shelf/yearbook"),
+        [("root".to_string(), surviving.to_string())]
+    );
+    assert_eq!(
+        kernel
+            .read_local_zone_content("library", "/shelf/yearbook")
+            .unwrap(),
+        next
+    );
+    kernel.unlink("/current/shelf", &ctx, false).unwrap();
+    assert!(store(&manager, "library").get("/shelf").unwrap().is_none());
+    manager.shutdown();
+}
+
+fn driver_binding_belongs_to_one_kernel_and_one_live_zone(storage_upgrade: bool) {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, host) = mounted_library(dir.path(), storage_upgrade);
+    let other = build_kernel(&manager, &address());
+    let disk = tempfile::tempdir().unwrap();
+    let backend = Arc::new(PathLocalBackend::new(disk.path(), false).unwrap());
+    let weak = Arc::downgrade(&backend);
+    let ctx = kernel::kernel::OperationContext::new("owner", "root", true, None, true);
+    let parent = host.vfs_router_arc().route("/old", "root").unwrap();
+    host.mount(
+        "/old/shelf",
+        MountOptions::new(&ctx, "path-local")
+            .with_zone("library")
+            .with_backend(backend)
+            .with_metastore(parent.metastore.unwrap()),
+    )
+    .unwrap();
+    let second = other
+        .vfs_router_arc()
+        .try_route("/old/shelf/book", "root")
+        .unwrap()
+        .unwrap();
+    assert!(second.is_federation_peer_mount());
+    assert!(host
+        .sys_readdir_peer_dispatch("/old/shelf", "root", true)
+        .unwrap()
+        .is_empty());
+    assert!(
+        host.write("/old/shelf/known", &ctx, b"known", 0)
+            .unwrap()
+            .hit
+    );
+    std::fs::write(disk.path().join("external"), b"external").unwrap();
+    let entries = host
+        .sys_readdir_peer_dispatch("/old/shelf", "root", true)
+        .unwrap();
+    assert!(entries
+        .iter()
+        .any(|(name, _)| name == "/old/shelf/external"));
+    let incomplete = other.sys_readdir_peer_dispatch("/old/shelf", "root", true);
+    assert!(
+        incomplete.is_err(),
+        "a member without this disk served {incomplete:?}"
+    );
+    assert!(host
+        .vfs_router_arc()
+        .try_route("/old/shelf/book", "root")
+        .unwrap()
+        .unwrap()
+        .backend
+        .is_some());
+    manager.unmount("root", "/old").unwrap();
+    manager.remove_zone("library", true).unwrap();
+    assert!(
+        weak.upgrade().is_none(),
+        "retired library retained its local disk"
+    );
+    manager.create_zone("library").unwrap();
+    manager.mount("root", "/new", "library", true).unwrap();
+    store(&manager, "library")
+        .put(
+            "/shelf",
+            FileMetadata {
+                path: "/shelf".into(),
+                entry_type: DT_MOUNT,
+                zone_id: Some("library".into()),
+                target_zone_id: Some("library".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let fresh = host
+        .vfs_router_arc()
+        .try_route("/new/shelf/book", "root")
+        .unwrap()
+        .unwrap();
+    assert!(fresh.is_federation_peer_mount());
+    manager.shutdown();
+}
+
+fn mounting_through_a_nested_alias_persists_in_its_parent_zone(storage_upgrade: bool) {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(dir.path(), storage_upgrade);
+    manager.mount("root", "/current", "library", true).unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let backend = Arc::new(PathLocalBackend::new(disk.path(), false).unwrap());
+    let ctx = kernel::kernel::OperationContext::new("system", "root", true, None, true);
+    kernel
+        .mount(
+            "/current/manual/shelf",
+            MountOptions::new(&ctx, "path-local")
+                .with_backend(backend)
+                .with_zone("books"),
+        )
+        .unwrap();
+    let backing = store(&manager, "books");
+    let declaration = backing
+        .get("/editions/shelf")
+        .unwrap()
+        .expect("committed driver declaration");
+    assert_eq!(declaration.entry_type, DT_MOUNT);
+    assert_eq!(declaration.target_zone_id.as_deref(), Some("books"));
+    let bytes = b"from the mounted disk";
+    assert!(
+        kernel
+            .write("/current/manual/shelf/index", &ctx, bytes, 0)
+            .unwrap()
+            .hit
+    );
+    assert_eq!(std::fs::read(disk.path().join("index")).unwrap(), bytes);
+    let row = backing
+        .get("/editions/shelf/index")
+        .unwrap()
+        .expect("file registered at its zone key");
+    assert_eq!(row.size, bytes.len() as u64);
+    for alias in ["/old/manual/shelf/index", "/current/manual/shelf/index"] {
+        assert!(
+            backing.get(alias).unwrap().is_none(),
+            "{alias} leaked into the data zone"
+        );
+        assert_eq!(
+            kernel.read(alias, &ctx, 0, 0).unwrap().data.as_deref(),
+            Some(bytes.as_slice())
+        );
+    }
+    assert_eq!(
+        kernel
+            .read_local_zone_content("books", "/editions/shelf/index")
+            .unwrap(),
+        bytes
+    );
+    assert!(kernel.has_mount("/old/manual/shelf", "books"));
+    kernel.unlink("/current/manual/shelf", &ctx, false).unwrap();
+    assert!(backing.get("/editions/shelf").unwrap().is_none());
+    assert!(!kernel.has_mount("/old/manual/shelf", "books"));
+    manager.shutdown();
+}
+
+fn mounted_library(dir: &Path, storage_upgrade: bool) -> (Arc<ZoneManager>, Arc<Kernel>) {
+    let addr = address();
+    let manager = node(41, dir, &addr, storage_upgrade);
+    for zone in ["root", "library", "books"] {
+        manager.create_zone(zone).unwrap();
+    }
+    manager.mount("root", "/old", "library", true).unwrap();
+    manager
+        .mount_subtree("library", "/manual", "books", "/editions", true)
+        .unwrap();
+    let kernel = build_kernel(&manager, &addr);
+    (manager, kernel)
+}
+
+fn orderly_federation_shutdown_releases_kernel_and_reopens_the_root(storage_upgrade: bool) {
     let data = tempfile::tempdir().unwrap();
     let addr = address();
-    let manager = node(41, data.path(), &addr);
+    let manager = node(41, data.path(), &addr, storage_upgrade);
     assert!(manager
         .create_zone("root")
         .unwrap()
@@ -411,7 +768,7 @@ fn orderly_federation_shutdown_releases_kernel_and_reopens_the_root() {
         manager_lifetime.upgrade().is_none(),
         "the stopped manager retained a strong owner"
     );
-    let recovered = node(41, data.path(), &addr);
+    let recovered = node(41, data.path(), &addr, storage_upgrade);
     assert!(recovered
         .get_zone("root")
         .unwrap()
@@ -431,8 +788,10 @@ fn orderly_federation_shutdown_releases_kernel_and_reopens_the_root() {
     recovered.shutdown();
 }
 
-fn node(id: u64, dir: &Path, addr: &str) -> Arc<ZoneManager> {
-    ZoneManager::with_node_id(
+/// A node whose stores keep the format the previous release reads, or may
+/// leave it when `storage_upgrade` is set.
+fn node(id: u64, dir: &Path, addr: &str, storage_upgrade: bool) -> Arc<ZoneManager> {
+    ZoneManager::with_node_id_opts(
         "nested-zone-views",
         id,
         dir.to_str().unwrap(),
@@ -441,6 +800,8 @@ fn node(id: u64, dir: &Path, addr: &str) -> Arc<ZoneManager> {
         None,
         Some(format!("http://{addr}")),
         None,
+        nexus_raft::ZoneLoadPolicy::OnDemand,
+        storage_upgrade,
     )
     .unwrap_or_else(|error| panic!("open node: {error}"))
 }
@@ -529,31 +890,36 @@ fn assert_view(kernel: &Kernel, manager: &ZoneManager, user: &str, other: &str) 
     let mut expected = vec![format!("/agents/{user}"), "/agents/team".into()];
     expected.sort();
     let actual: Vec<_> = kernel
-        .sys_readdir("/agents", "root", false, ReaddirOpts::default())
+        .sys_readdir_checked("/agents", "root", false, ReaddirOpts::default())
+        .unwrap()
         .into_iter()
         .map(|(path, _)| path)
         .collect();
     assert_eq!(actual, expected);
-    let limited = kernel.sys_readdir(
-        "/agents",
-        "root",
-        false,
-        ReaddirOpts {
-            limit: Some(1),
-            ..Default::default()
-        },
-    );
+    let limited = kernel
+        .sys_readdir_checked(
+            "/agents",
+            "root",
+            false,
+            ReaddirOpts {
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     assert_eq!(limited.len(), 1);
     assert_eq!(limited[0].0, expected[0]);
-    let recursive = kernel.sys_readdir(
-        "/agents",
-        "root",
-        false,
-        ReaddirOpts {
-            recursive: true,
-            limit: None,
-        },
-    );
+    let recursive = kernel
+        .sys_readdir_checked(
+            "/agents",
+            "root",
+            false,
+            ReaddirOpts {
+                recursive: true,
+                limit: None,
+            },
+        )
+        .unwrap();
     assert!(recursive
         .iter()
         .any(|(p, _)| p == &format!("/agents/{user}/memory.md")));
@@ -608,7 +974,10 @@ fn replicated_directory_zones_keep_separate_views_after_source_loss_and_restart(
     let alice_dir = tempfile::tempdir().unwrap();
     let bob_dir = tempfile::tempdir().unwrap();
     let source_addr = address();
-    let source = node(41, source_dir.path(), &source_addr);
+    // The devices restart after the only voter of their zones is gone. They
+    // route where they have applied, as a store does while it keeps the
+    // format the previous release reads.
+    let source = node(41, source_dir.path(), &source_addr, false);
     rt.block_on(async {
         for zone in [
             "root",
@@ -618,14 +987,7 @@ fn replicated_directory_zones_keep_separate_views_after_source_loss_and_restart(
             "data-bob",
             "data-team",
         ] {
-            source
-                .create_zone_async(zone)
-                .await
-                .unwrap()
-                .consensus_node()
-                .campaign()
-                .await
-                .unwrap();
+            source.create_zone_async(zone).await.unwrap();
         }
         for name in ["alice", "bob", "team"] {
             seed_agent(&source, name);
@@ -689,17 +1051,10 @@ fn nested_view_device_worker() {
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     let addr = address();
-    let manager = node(id, Path::new(&dir), &addr);
+    let manager = node(id, Path::new(&dir), &addr, false);
     let kernel = if !source.is_empty() {
         rt.block_on(async {
-            manager
-                .create_zone_async("root")
-                .await
-                .unwrap()
-                .consensus_node()
-                .campaign()
-                .await
-                .unwrap();
+            manager.create_zone_async("root").await.unwrap();
         });
         let directory = format!("directory-{user}");
         join(&manager, &directory, id, &addr, &source);
@@ -731,22 +1086,16 @@ fn nested_view_device_worker() {
 /// metadata is replicated. The public directory uses synthetic stream dirents;
 /// the single-entry mount also reads real replicated WAL records. No user
 /// authorization or agent runtime is installed in this topology probe.
-#[test]
-fn public_discovery_can_exclude_private_zones_but_subtree_mounts_cannot_filter_replication() {
+fn public_discovery_can_exclude_private_zones_but_subtree_mounts_cannot_filter_replication(
+    storage_upgrade: bool,
+) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let source_dir = tempfile::tempdir().unwrap();
     let source_addr = address();
-    let source = node(41, source_dir.path(), &source_addr);
+    let source = node(41, source_dir.path(), &source_addr, storage_upgrade);
     rt.block_on(async {
         for zone in ["root", "discovery", "data-alice", "data-bob"] {
-            source
-                .create_zone_async(zone)
-                .await
-                .unwrap()
-                .consensus_node()
-                .campaign()
-                .await
-                .unwrap();
+            source.create_zone_async(zone).await.unwrap();
         }
     });
     for name in ["alice", "bob"] {
@@ -821,16 +1170,9 @@ fn public_discovery_can_exclude_private_zones_but_subtree_mounts_cannot_filter_r
     ] {
         let dir = tempfile::tempdir().unwrap();
         let addr = address();
-        let target = node(id, dir.path(), &addr);
+        let target = node(id, dir.path(), &addr, storage_upgrade);
         rt.block_on(async {
-            target
-                .create_zone_async("root")
-                .await
-                .unwrap()
-                .consensus_node()
-                .campaign()
-                .await
-                .unwrap();
+            target.create_zone_async("root").await.unwrap();
         });
         join(&target, zone, id, &addr, &source_addr);
         target
@@ -887,4 +1229,403 @@ fn public_discovery_can_exclude_private_zones_but_subtree_mounts_cannot_filter_r
         target.shutdown();
     }
     source.shutdown();
+}
+
+fn verify_local_native_read_hook(
+    kernel: &Arc<Kernel>,
+    ctx: &kernel::kernel::OperationContext,
+    disk: &Path,
+    receipt: kernel::abc::meta_store::NativeMountReceipt,
+) {
+    use kernel::kernel::{NativeSourcePath, PreparedRead};
+    use kernel::{HookContext, HookOutcome, NativeInterceptHook};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct ReadLog(Arc<Mutex<Vec<(String, String)>>>);
+    impl NativeInterceptHook for ReadLog {
+        fn name(&self) -> &str {
+            "native-read-log"
+        }
+        fn on_pre(&self, hook: &HookContext) -> Result<HookOutcome, String> {
+            if let HookContext::Read(read) = hook {
+                if read.path.ends_with("/hook-note") {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push((read.path.clone(), read.identity.zone_id.clone()));
+                }
+            }
+            Ok(HookOutcome::Pass)
+        }
+    }
+    let log = ReadLog::default();
+    let service = kernel.enlist_hook_only_service("native-read-log").unwrap();
+    kernel.register_service_hook(&service, Box::new(log.clone()));
+    std::fs::write(disk.join("hook-note"), b"page").unwrap();
+    let source = NativeSourcePath {
+        zone: "library",
+        key: "/shelf/hook-note",
+        relative: "hook-note",
+        receipt,
+    };
+    assert_eq!(
+        kernel
+            .read_selected_native_file(source, ctx, 1, 2)
+            .unwrap()
+            .unwrap()
+            .bytes,
+        b"ag"
+    );
+    let source_checks = std::mem::take(&mut *log.0.lock().unwrap());
+    let [(visible, zone)] = source_checks.as_slice() else {
+        panic!("source read hooks: {source_checks:?}");
+    };
+    let mut caller = ctx.clone();
+    caller.zone_id.clone_from(zone);
+    let PreparedRead::Native { origin, .. } = kernel
+        .prepare_shared_read(
+            visible,
+            &caller,
+            0,
+            contracts::FileRange {
+                offset: 1,
+                length: Some(2),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected a registered file");
+    };
+    assert_eq!(
+        origin.read_local(source, 1, 2).unwrap().unwrap().bytes,
+        b"ag"
+    );
+    assert_eq!(*log.0.lock().unwrap(), source_checks);
+    assert!(kernel.unregister_service("native-read-log"));
+}
+
+#[test]
+fn native_disk_and_registered_source_follow_the_driver_after_an_alias_is_removed() {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    // The file format below is one the previous release cannot read.
+    let (manager, kernel) = mounted_library(dir.path(), true);
+    let disk = tempfile::tempdir().unwrap();
+    let node = manager.get_zone("library").unwrap().consensus_node();
+    let runtime = manager.runtime_handle();
+    assert!(matches!(
+        runtime.block_on(node.enable_file_format()).unwrap(),
+        nexus_raft::raft::CommandResult::Success
+    ));
+    let ctx = kernel::kernel::OperationContext::new("librarian", "root", true, None, true);
+    let parent = kernel.vfs_router_arc().route("/old", "root").unwrap();
+    kernel
+        .mount(
+            "/old/shelf",
+            MountOptions::new(&ctx, "path-local")
+                .with_zone("library")
+                .with_backend(Arc::new(PathLocalBackend::new(disk.path(), false).unwrap()))
+                .with_metastore(parent.metastore.unwrap()),
+        )
+        .unwrap();
+    std::fs::write(disk.path().join("inventory"), b"initial").unwrap();
+    kernel.arm_metadata_sync("/old/shelf", "library");
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let revision = loop {
+        if let Some(revision) = kernel
+            .vfs_router_arc()
+            .route("/old/shelf", "root")
+            .unwrap()
+            .observer
+            .confirmed_revision()
+        {
+            break revision;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "initial native installation was not confirmed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let sources = || runtime.block_on(node.native_sources_at("/shelf")).unwrap();
+    let expected = sources();
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[&node.id()].revision, revision);
+    verify_local_native_read_hook(&kernel, &ctx, disk.path(), expected[&node.id()]);
+    let receipt = |path: &str| kernel.peer_directory(path, "empty", &ctx).unwrap().native;
+    std::fs::create_dir(disk.path().join("empty")).unwrap();
+    let initial = receipt("/old/shelf/empty");
+    assert_eq!(initial.receipt, expected[&node.id()]);
+    assert!(initial.present);
+    let read = |path| kernel.read(path, &ctx, 0, 0).unwrap().data.unwrap();
+    assert_eq!(read("/old/shelf/inventory"), b"initial");
+    manager.mount("root", "/current", "library", true).unwrap();
+    manager.unmount("root", "/old").unwrap();
+    std::fs::write(disk.path().join("yearbook"), b"after unmount").unwrap();
+    let listed = kernel
+        .sys_readdir_checked("/current/shelf", "root", true, ReaddirOpts::default())
+        .unwrap();
+    assert!(listed
+        .iter()
+        .any(|(path, _)| path == "/current/shelf/yearbook"));
+    assert_eq!(
+        kernel
+            .try_stat("/current/shelf/yearbook", "root")
+            .unwrap()
+            .unwrap()
+            .size,
+        13
+    );
+    assert_eq!(read("/current/shelf/yearbook"), b"after unmount");
+    std::fs::write(disk.path().join("periodical"), b"on disk").unwrap();
+    assert_eq!(read("/current/shelf/periodical"), b"on disk");
+    std::fs::remove_file(disk.path().join("inventory")).unwrap();
+    assert!(kernel
+        .try_stat("/current/shelf/inventory", "root")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        kernel
+            .vfs_router_arc()
+            .route("/current/shelf", "root")
+            .unwrap()
+            .observer
+            .confirmed_revision(),
+        Some(revision)
+    );
+    assert_eq!(sources(), expected);
+    let alias = receipt("/current/shelf/empty");
+    assert_eq!(alias.receipt, initial.receipt);
+    assert!(alias.present);
+    let books = store(&manager, "library");
+    let root = store(&manager, "root");
+    for name in ["inventory", "yearbook", "periodical"] {
+        assert!(books.get(&format!("/shelf/{name}")).unwrap().is_none());
+        for alias in ["old", "current"] {
+            assert!(root
+                .get(&format!("/{alias}/shelf/{name}"))
+                .unwrap()
+                .is_none());
+        }
+    }
+    manager.shutdown();
+}
+
+#[test]
+#[ignore = "measures local and zone-addressed access to externally changed files"]
+fn measure_native_catalog_through_serving_calls() {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::KernelConvenience;
+    use kernel::kernel::OperationContext;
+
+    let state = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(state.path(), false);
+    let disk = tempfile::tempdir().unwrap();
+    let native = disk.path().join("ledger");
+    let mount = "/old/shelf";
+    let path = "/old/shelf/ledger";
+    let key = "/shelf/ledger";
+    let ctx = OperationContext::new("librarian", "root", true, None, true);
+    kernel
+        .attach_backend(
+            mount,
+            &ctx,
+            "library",
+            "path-local",
+            Arc::new(PathLocalBackend::new(disk.path(), false).unwrap()),
+        )
+        .unwrap();
+    kernel.arm_metadata_sync(mount, "library");
+    let catalog = store(&manager, "library");
+    for payload in [b"first".as_slice(), b"a longer external replacement"] {
+        std::fs::write(&native, payload).unwrap();
+        let entries = kernel
+            .sys_readdir_checked(mount, "root", true, ReaddirOpts::default())
+            .unwrap();
+        assert!(entries.iter().any(|(name, _)| name == path));
+        assert_eq!(
+            kernel.try_stat(path, "root").unwrap().unwrap().size,
+            payload.len() as u64
+        );
+        assert_eq!(
+            kernel.read(path, &ctx, 0, 0).unwrap().data.as_deref(),
+            Some(payload)
+        );
+        assert_eq!(
+            kernel.read_local_zone_content("library", key).unwrap(),
+            payload
+        );
+        let catalog_size = catalog.get(key).unwrap().map(|entry| entry.size);
+        println!(
+            "NATIVE_SERVING_CALLS disk_bytes={} catalog_size={catalog_size:?}",
+            payload.len()
+        );
+    }
+    std::fs::remove_file(native).unwrap();
+    let listed = kernel
+        .sys_readdir_checked(mount, "root", true, ReaddirOpts::default())
+        .unwrap();
+    let deleted_listed = listed.iter().any(|(name, _)| name == path);
+    let deleted_stat = kernel.try_stat(path, "root").unwrap().is_some();
+    let deleted_peer_read = kernel.read_local_zone_content("library", key).is_ok();
+    println!("NATIVE_SERVING_CALLS after_delete listed={deleted_listed} stat={deleted_stat} peer_read={deleted_peer_read}");
+    assert!(!deleted_listed && !deleted_stat && !deleted_peer_read);
+    manager.shutdown();
+}
+
+fn hidden_declarations_are_neither_armed_nor_acknowledged_as_visible_mounts(storage_upgrade: bool) {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::{KernelConvenience, MountOptions};
+    let data = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(data.path(), storage_upgrade);
+    let ctx = kernel::kernel::OperationContext::new("librarian", "root", true, None, true);
+    let disk = tempfile::tempdir().unwrap();
+    std::fs::create_dir(disk.path().join("annex")).unwrap();
+    std::fs::write(disk.path().join("annex/ledger"), b"outer disk").unwrap();
+    let view = kernel
+        .vfs_router_arc()
+        .route("/old", "root")
+        .unwrap()
+        .metastore
+        .unwrap();
+    kernel
+        .mount(
+            "/old/shelf",
+            MountOptions::new(&ctx, "path-local")
+                .with_zone("library")
+                .with_metastore(view)
+                .with_backend(Arc::new(PathLocalBackend::new(disk.path(), false).unwrap())),
+        )
+        .unwrap();
+
+    let backing = store(&manager, "library");
+    let hidden = "/old/shelf/annex";
+    let inner = tempfile::tempdir().unwrap();
+    let inner_backend = Arc::new(PathLocalBackend::new(inner.path(), false).unwrap());
+    for target in ["library", "books"] {
+        let attempted = kernel.mount(
+            hidden,
+            MountOptions::new(&ctx, "path-local")
+                .with_zone(target)
+                .with_backend(inner_backend.clone()),
+        );
+        assert!(matches!(
+            attempted,
+            Err(kernel::kernel::KernelError::InvalidPath(_))
+        ));
+        assert!(backing.get("/shelf/annex").unwrap().is_none());
+    }
+
+    // A durable row can predate the overlay. Its metadata is still in the
+    // parent zone and must be preserved if the overlay is later removed.
+    manager
+        .mount("library", "/shelf/annex", "books", true)
+        .unwrap();
+    let declaration = backing.get("/shelf/annex").unwrap().unwrap();
+    kernel.arm_metadata_sync("/old/shelf", "library");
+    manager.mount("root", "/current", "library", true).unwrap();
+    manager.unmount("root", "/old").unwrap();
+    kernel.arm_metadata_sync("/current/shelf/annex", "library");
+    std::fs::create_dir(disk.path().join("annex/branch")).unwrap();
+    std::fs::write(disk.path().join("annex/branch/note"), b"outer note").unwrap();
+    let _ = kernel.readdir("/current/shelf/annex/branch", "root", true);
+    assert!(backing.get("/shelf/annex/branch/note").unwrap().is_none());
+    assert_eq!(backing.get("/shelf/annex").unwrap(), Some(declaration));
+    assert!(backing.get("/shelf/annex/ledger").unwrap().is_none());
+    assert!(!kernel.has_mount("/current/shelf/annex", "root"));
+    assert!(store(&manager, "books").get("/ledger").unwrap().is_none());
+    manager.shutdown();
+}
+
+fn attaching_a_disk_at_a_cross_zone_mount_reaches_the_declared_backend(storage_upgrade: bool) {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::kernel::convenience::KernelConvenience;
+
+    let data = tempfile::tempdir().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let (manager, kernel) = mounted_library(data.path(), storage_upgrade);
+    let ctx = kernel::kernel::OperationContext::new("owner", "root", true, None, true);
+    let backend = Arc::new(PathLocalBackend::new(disk.path(), true).unwrap());
+    kernel
+        .attach_backend("/bookshelf", &ctx, "books", "path-local", backend)
+        .unwrap();
+    kernel
+        .vfs_router_arc()
+        .add_mount("/private", "root", None, false);
+    let private = kernel.attach_backend(
+        "/private/hidden",
+        &ctx,
+        "books",
+        "path-local",
+        Arc::new(PathLocalBackend::new(disk.path(), true).unwrap()),
+    );
+    assert!(private.is_err());
+    assert!(store(&manager, "root")
+        .get("/private/hidden")
+        .unwrap()
+        .is_none());
+    let other_disk = tempfile::tempdir().unwrap();
+    let other = Arc::new(PathLocalBackend::new(other_disk.path(), true).unwrap());
+    assert!(kernel
+        .attach_backend("/competing", &ctx, "books", "path-local", other)
+        .is_err());
+    assert!(store(&manager, "root").get("/competing").unwrap().is_none());
+    manager.mount("root", "/another", "books", true).unwrap();
+    let bytes = b"stored on the declared physical disk";
+    assert!(kernel.write("/another/entry", &ctx, bytes, 0).unwrap().hit);
+    assert_eq!(std::fs::read(disk.path().join("entry")).unwrap(), bytes);
+    assert_eq!(
+        store(&manager, "books")
+            .get("/entry")
+            .unwrap()
+            .unwrap()
+            .size,
+        bytes.len() as u64
+    );
+    assert!(store(&manager, "root").get("/entry").unwrap().is_none());
+    for path in ["/another/entry", "/bookshelf/entry"] {
+        assert_eq!(
+            kernel.read(path, &ctx, 0, 0).unwrap().data.as_deref(),
+            Some(bytes.as_slice())
+        );
+    }
+    assert_eq!(
+        kernel.read_local_zone_content("books", "/entry").unwrap(),
+        bytes
+    );
+
+    // An alias of a subtree starts inside the disk. A sibling kernel shares
+    // the Raft groups but does not have this kernel's local disk.
+    std::fs::create_dir_all(disk.path().join("editions")).unwrap();
+    assert!(
+        kernel
+            .write("/old/manual/note", &ctx, bytes, 0)
+            .unwrap()
+            .hit
+    );
+    assert_eq!(
+        std::fs::read(disk.path().join("editions/note")).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        kernel
+            .read_local_zone_content("books", "/editions/note")
+            .unwrap(),
+        bytes
+    );
+    let sibling = build_kernel(&manager, &address());
+    assert!(sibling.read_local_zone_content("books", "/entry").is_err());
+
+    // Retargeting the declaration retires its disk for all remaining spellings,
+    // including a fresh read addressed only by zone and canonical file key.
+    manager.unmount("root", "/bookshelf").unwrap();
+    manager
+        .mount("root", "/bookshelf", "library", true)
+        .unwrap();
+    assert!(kernel.read_local_zone_content("books", "/entry").is_err());
+    assert_eq!(std::fs::read(disk.path().join("entry")).unwrap(), bytes);
+    manager.shutdown();
 }

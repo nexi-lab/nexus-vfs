@@ -35,8 +35,8 @@ async fn a_witness_never_founds_a_zone_and_joins_once_admitted() {
         .registry
         .auto_join_zone(ZONE, &tokio::runtime::Handle::current())
         .expect("the witness opens a replica of a zone it does not hold");
-    // Ten election timeouts: a witness that formed its own cluster would show it.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // A witness that formed its own cluster would show it by now.
+    tokio::time::sleep(election_window()).await;
     assert!(replica.voters().is_empty(), "no ConfState of its own");
     assert_eq!(replica.last_index(), 0, "no bootstrap entry");
     assert_eq!(replica.leader_id(), None, "no leader");
@@ -402,7 +402,7 @@ async fn witness_publishes_the_installed_snapshot_cut_before_any_suffix() {
 }
 
 #[tokio::test]
-async fn witness_checks_full_snapshot_index_before_live_step_and_recovery() {
+async fn witness_checks_snapshot_index_and_file_eligibility_before_live_step_and_recovery() {
     use nexus_raft::raft::{
         Command, FullStateMachine, RaftConfig, RaftError, RaftStorage, StateMachine,
         WitnessStateMachine, WitnessStateMachineInMemory, ZoneConsensus,
@@ -410,7 +410,11 @@ async fn witness_checks_full_snapshot_index_before_live_step_and_recovery() {
     use nexus_raft::storage::RedbStore;
     use raft::eraftpb::{ConfState, Message, MessageType, Snapshot};
 
-    async fn check<S: StateMachine + 'static>(state: impl Fn() -> S, image: &Snapshot) {
+    async fn check<S: StateMachine + 'static>(
+        state: impl Fn() -> S,
+        image: &Snapshot,
+        expected: fn(&RaftError) -> bool,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let disk = RaftStorage::open(dir.path().join("live")).unwrap();
         let (node, _driver) =
@@ -429,32 +433,48 @@ async fn witness_checks_full_snapshot_index_before_live_step_and_recovery() {
         disk.apply_snapshot(image).unwrap();
         let cold = ZoneConsensus::new(RaftConfig::witness(2), disk, state(), None).err();
         assert!(
-            [&live, &cold].into_iter().all(|err| matches!(err,
-                Some(RaftError::InvalidState(reason)) if reason.contains("differs from Raft index"))),
-            "mismatched snapshot admitted: live={live:?}, cold={cold:?}"
+            [&live, &cold]
+                .into_iter()
+                .all(|err| err.as_ref().is_some_and(expected)),
+            "unexpected snapshot admission: live={live:?}, cold={cold:?}"
         );
         assert_eq!(node.applied_index(), 0);
     }
 
-    let store = RedbStore::open_temporary().unwrap();
-    let mut source = FullStateMachine::new(&store).unwrap();
-    source.apply(8, &Command::Noop).unwrap();
-    let mut image = Snapshot {
-        data: source.snapshot().unwrap().into(),
-        ..Default::default()
-    };
-    image.mut_metadata().index = 9;
-    image.mut_metadata().term = 3;
-    image.mut_metadata().set_conf_state(ConfState {
-        voters: vec![1, 2],
-        ..Default::default()
-    });
-    check(WitnessStateMachineInMemory::new, &image).await;
-    check(
-        || WitnessStateMachine::new(&RedbStore::open_temporary().unwrap()).unwrap(),
-        &image,
-    )
-    .await;
+    fn index_mismatch(error: &RaftError) -> bool {
+        matches!(error, RaftError::InvalidState(reason) if reason.contains("differs from Raft index"))
+    }
+
+    fn unprepared_file_storage(error: &RaftError) -> bool {
+        matches!(error, RaftError::Config(reason) if reason.contains("requires prepared managed storage"))
+    }
+
+    for (command, raft_index, expected) in [
+        (Command::Noop, 9, index_mismatch as fn(&RaftError) -> bool),
+        (Command::EnableFileFormat, 8, unprepared_file_storage),
+        (Command::EnableFileFormat, 9, unprepared_file_storage),
+    ] {
+        let store = RedbStore::open_temporary().unwrap();
+        let mut source = FullStateMachine::new(&store).unwrap();
+        source.apply(8, &command).unwrap();
+        let mut image = Snapshot {
+            data: source.snapshot().unwrap().into(),
+            ..Default::default()
+        };
+        image.mut_metadata().index = raft_index;
+        image.mut_metadata().term = 3;
+        image.mut_metadata().set_conf_state(ConfState {
+            voters: vec![1, 2],
+            ..Default::default()
+        });
+        check(WitnessStateMachineInMemory::new, &image, expected).await;
+        check(
+            || WitnessStateMachine::new(&RedbStore::open_temporary().unwrap()).unwrap(),
+            &image,
+            expected,
+        )
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

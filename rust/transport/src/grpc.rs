@@ -25,6 +25,7 @@ use crate::runtime_scope::{RuntimeScope, RUNTIME_DELEGATION_METADATA_KEY};
 use tokio::sync::oneshot;
 use tonic::{transport::Server, Request, Response, Status};
 
+pub use crate::grpc_native::{PeerMountSlot, PeerMounts};
 use crate::TlsConfig;
 pub use contracts::RpcErrorCode;
 use kernel::hal::object_store_provider::{get_provider, ObjectStoreProviderArgs};
@@ -38,13 +39,17 @@ use kernel::kernel::vfs_proto::{
     DeleteResponse, GetXattrBulkItem, GetXattrBulkRequest, GetXattrBulkResponse, GetXattrRequest,
     GetXattrResponse, InspectTargetRequest, InspectTargetResponse, IpcAck, IpcEmpty,
     IpcHasResponse, IpcPathRequest, LockRequest, LockResponse, MkdirRequest, MkdirResponse,
-    PingRequest, PingResponse, ReadGuardedRequest, ReadRequest, ReadResponse, ReadVersionedRequest,
-    ReadVersionedResponse, ReaddirEntry, ReaddirRequest, ReaddirResponse, RenameRequest,
-    RenameResponse, SetXattrRequest, SetXattrResponse, SetattrRequest, SetattrResponse,
-    StatRequest, StatResponse, StreamCollectAllResponse, StreamReadAtRequest, StreamReadAtResponse,
-    StreamWriteRequest, StreamWriteResponse, UnlockRequest, UnlockResponse, WatchRequest,
-    WatchResponse, WriteGuardedRequest, WriteIfVersionRequest, WriteIfVersionResponse,
-    WriteRequest, WriteResponse,
+    PingRequest, PingResponse, ReadFromDeviceRequest, ReadGuardedRequest, ReadRequest,
+    ReadResponse, ReadVersionedRequest, ReadVersionedResponse, ReaddirEntry, ReaddirRequest,
+    ReaddirResponse, RenameRequest, RenameResponse, SetXattrRequest, SetXattrResponse,
+    SetattrRequest, SetattrResponse, StatRequest, StatResponse, StreamCollectAllResponse,
+    StreamReadAtRequest, StreamReadAtResponse, StreamWriteRequest, StreamWriteResponse,
+    UnlockRequest, UnlockResponse, WatchRequest, WatchResponse, WriteGuardedRequest,
+    WriteIfVersionRequest, WriteIfVersionResponse, WriteRequest, WriteResponse,
+};
+use kernel::kernel::vfs_proto::{
+    MountedFileOwner, MountedFileReadRequest, MountedFileReadResponse, MountedPathRequest,
+    NativeFileReadRequest, NativeFileReadResponse, NativeSourceRequest,
 };
 use kernel::kernel::{Kernel, KernelError, OperationContext};
 use kernel::Permission;
@@ -108,9 +113,11 @@ pub type ForeignCaVerifierSlot =
 
 #[derive(Clone)]
 pub(crate) struct VfsServiceImpl {
+    pub(crate) peer_mounts: PeerMountSlot,
+    pub(crate) max_message_bytes: usize,
     pub(crate) kernel: Arc<Kernel>,
     pub(crate) auth: Arc<dyn AuthProvider>,
-    runtime_scope: Option<Arc<RuntimeScope>>,
+    pub(crate) runtime_scope: Option<Arc<RuntimeScope>>,
     /// Late-bound verifier (see [`ForeignCaVerifierSlot`]). Filled ⇒ `authenticate`
     /// classifies the peer cert against it so a registered foreign CA's agent
     /// resolves qualified (`{trust_domain}/agent/{name}`) rather than a bare local
@@ -236,6 +243,7 @@ macro_rules! impl_authed_request {
 }
 
 impl_authed_request!(
+    ReadFromDeviceRequest,
     BatchReadRequest,
     BatchStatRequest,
     BatchWriteRequest,
@@ -368,6 +376,70 @@ pub(crate) fn resolve_request_identity(
 }
 
 impl VfsServiceImpl {
+    async fn read_batch_for(
+        &self,
+        req: Request<BatchReadRequest>,
+        device: Option<std::num::NonZeroU64>,
+    ) -> Result<Response<BatchReadResponse>, Status> {
+        let ctx = self.request_context(&req).await?;
+        let mut req = req;
+        let rust_reqs: Vec<_> = std::mem::take(&mut req.get_mut().items)
+            .into_iter()
+            .map(|it| kernel::kernel::ReadRequest {
+                path: it.path,
+                offset: it.offset,
+                len: it.length,
+                timeout_ms: 5000,
+            })
+            .collect();
+        let results = if self.peer_mounts.get().is_some() {
+            self.shared_batch_reads(&req, rust_reqs, &ctx, device)
+                .await?
+        } else if device.is_some() {
+            return Err(Status::failed_precondition(
+                "registered device reads are unavailable",
+            ));
+        } else {
+            let kernel = self.kernel.clone();
+            run_blocking(move || kernel.sys_read(&rust_reqs, &ctx)).await?
+        };
+
+        let max_agg = self.kernel.read_batch_max_aggregate_bytes();
+        let mut total = 0usize;
+        for r in results.iter().filter_map(|r| r.as_ref().ok()) {
+            total = total.saturating_add(r.data.as_ref().map(|b| b.len()).unwrap_or(0));
+            if total > max_agg {
+                return Err(Status::resource_exhausted(format!(
+                    "batch read response {} bytes exceeds {} MB",
+                    total,
+                    max_agg / (1024 * 1024)
+                )));
+            }
+        }
+
+        let mapped: Vec<BatchReadItemResponse> = results
+            .into_iter()
+            .map(|r| match r {
+                Ok(r) => BatchReadItemResponse {
+                    content: r.data.unwrap_or_default(),
+                    is_error: false,
+                    error_payload: Vec::new(),
+                    content_id: r.content_id.unwrap_or_default(),
+                    gen: r.gen,
+                },
+                Err(e) => BatchReadItemResponse {
+                    content: Vec::new(),
+                    is_error: true,
+                    error_payload: encode_kernel_error(&e),
+                    content_id: String::new(),
+                    gen: 0,
+                },
+            })
+            .collect();
+
+        Ok(Response::new(BatchReadResponse { results: mapped }))
+    }
+
     /// Authenticate a request and unwrap it.
     ///
     /// The peer certificate must be read off the `Request` envelope
@@ -614,16 +686,15 @@ impl VfsServiceImpl {
     /// Test-only: a service whose data-plane gate is still CLOSED.
     #[cfg(test)]
     pub(crate) fn for_test_gated(kernel: Arc<Kernel>, ready: Arc<DataPlaneReady>) -> Self {
-        Self {
+        build_vfs_service(
             kernel,
-            auth: Arc::new(crate::auth::NoAuth),
-            runtime_scope: None,
-            foreign_ca_verifier: Arc::new(std::sync::OnceLock::new()),
+            Arc::new(crate::auth::NoAuth),
+            Default::default(),
             ready,
-            server_started_at: Instant::now(),
-            server_version: Arc::from("test"),
-            started_secs: Arc::new(AtomicU64::new(0)),
-        }
+            "test",
+            contracts::MAX_GRPC_MESSAGE_BYTES,
+            None,
+        )
     }
 }
 
@@ -697,42 +768,32 @@ impl NexusVfsService for VfsServiceImpl {
     }
 
     async fn read(&self, req: Request<ReadRequest>) -> Result<Response<ReadResponse>, Status> {
-        let (ctx, req) = match self.authenticate(req).await {
-            Ok(v) => v,
+        let ctx = match self.request_context(&req).await {
+            Ok(ctx) => ctx,
             Err(s) => return Ok(Response::new(error_read(s))),
         };
-        // No federation guard: KernelSyscall::sys_read consults ctx.zone_perms via
-        // the permission gate (kernel::dispatch.rs:101). The same SSOT runs
-        // whether the call entered via typed Read or generic Call.
-        //
-        // Honor the kernel's read-timeout contract: `timeout_ms == 0` is
-        // O_NONBLOCK (return immediately; empty pipe yields b""), non-zero
-        // blocks DT_PIPE/DT_STREAM reads up to N ms. Regular-file reads
-        // ignore this — the VFS read lock uses `vfs_lock_timeout_ms()`.
-        let timeout_ms = req.timeout_ms;
-        // Offload: DT_PIPE/DT_STREAM reads block up to timeout_ms
-        let kernel = self.kernel.clone();
-        let path = req.path;
-        let offset = req.offset;
-        let read_res = run_blocking(move || {
-            KernelSyscall::sys_read(&*kernel, &path, &ctx, timeout_ms, offset)
-        })
-        .await?;
+        let body = req.get_ref();
+        let (timeout_ms, offset) = (body.timeout_ms, body.offset);
+        let read_res = if self.peer_mounts.get().is_some() {
+            self.shared_file_read(
+                &req,
+                &body.path,
+                &ctx,
+                timeout_ms,
+                contracts::FileRange {
+                    offset,
+                    length: None,
+                },
+            )
+            .await
+        } else {
+            let kernel = self.kernel.clone();
+            let path = req.into_inner().path;
+            run_blocking(move || KernelSyscall::sys_read(&*kernel, &path, &ctx, timeout_ms, offset))
+                .await?
+        };
         match read_res {
-            Ok(result) => {
-                let bytes = result.data.unwrap_or_default();
-                Ok(Response::new(ReadResponse {
-                    size: bytes.len() as i64,
-                    content: bytes,
-                    content_id: result.content_id.unwrap_or_default(),
-                    gen: result.gen,
-                    is_error: false,
-                    error_payload: Vec::new(),
-                    entry_type: result.entry_type as i32,
-                    stream_next_offset: result.stream_next_offset.map(|v| v as u64),
-                    post_hook_needed: result.post_hook_needed,
-                }))
-            }
+            Ok(result) => Ok(Response::new(read_response(result))),
             Err(err) => Ok(Response::new(ReadResponse {
                 content: Vec::new(),
                 content_id: String::new(),
@@ -850,15 +911,18 @@ impl NexusVfsService for VfsServiceImpl {
 
     async fn stat(&self, req: Request<StatRequest>) -> Result<Response<StatResponse>, Status> {
         let peer_probe = req.metadata().contains_key(PEER_STAT);
-        let (mut ctx, req) = match self.authenticate(req).await {
+        let mut ctx = match self.request_context(&req).await {
             Ok(v) => v,
             Err(s) => return Ok(Response::new(error_stat(s))),
         };
-        if !req.zone_id.is_empty() {
-            ctx.zone_id = req.zone_id;
+        let body = req.get_ref();
+        if !body.zone_id.is_empty() {
+            ctx.zone_id.clone_from(&body.zone_id);
         }
-        if let Err(status) = self.authorize_path(&req.path, Permission::Read, &ctx) {
-            return Ok(Response::new(error_stat(status)));
+        if peer_probe || self.peer_mounts.get().is_none() {
+            if let Err(status) = self.authorize_path(&body.path, Permission::Read, &ctx) {
+                return Ok(Response::new(error_stat(status)));
+            }
         }
         let observation = if peer_probe {
             if ctx.subject_type != "node" && !ctx.is_system {
@@ -866,9 +930,21 @@ impl NexusVfsService for VfsServiceImpl {
                     "peer Stat requires a node identity",
                 ));
             }
-            self.kernel.stat_for_peer(&req.path, &ctx.zone_id)
+            self.kernel
+                .stat_for_peer(&body.path, &ctx.zone_id)
+                .map(stat_response)
+        } else if self.peer_mounts.get().is_some() {
+            self.shared_stats(&req, std::slice::from_ref(&body.path), &ctx)
+                .await
+                .and_then(|mut stats| {
+                    stats
+                        .pop()
+                        .ok_or_else(|| KernelError::IOError("missing Stat response".into()))
+                })
         } else {
-            self.kernel.try_stat(&req.path, &ctx.zone_id)
+            self.kernel
+                .try_stat(&body.path, &ctx.zone_id)
+                .map(stat_response)
         };
         let stat = match observation {
             Ok(stat) => stat,
@@ -883,32 +959,7 @@ impl NexusVfsService for VfsServiceImpl {
                 }));
             }
         };
-        match stat {
-            Some(s) => Ok(Response::new(StatResponse {
-                found: true,
-                path: s.path,
-                size: s.size as i64,
-                content_id: s.content_id.unwrap_or_default(),
-                mime_type: s.mime_type,
-                is_directory: s.is_directory,
-                entry_type: s.entry_type as i32,
-                mode: s.mode,
-                version: s.version,
-                gen: s.gen,
-                zone_id: s.zone_id.unwrap_or_default(),
-                created_at_ms: s.created_at_ms,
-                modified_at_ms: s.modified_at_ms,
-                last_writer_address: s.last_writer_address.unwrap_or_default(),
-                link_target: s.link_target.unwrap_or_default(),
-                owner_id: s.owner_id.unwrap_or_default(),
-                is_error: false,
-                error_payload: Vec::new(),
-            })),
-            None => Ok(Response::new(StatResponse {
-                found: false,
-                ..Default::default()
-            })),
-        }
+        Ok(Response::new(stat))
     }
 
     async fn inspect_target(
@@ -946,75 +997,151 @@ impl NexusVfsService for VfsServiceImpl {
         ))
     }
 
+    async fn observe_native_directory(
+        &self,
+        req: Request<NativeSourceRequest>,
+    ) -> Result<Response<ReaddirResponse>, Status> {
+        self.observe_agent_source(req, Kernel::selected_native_directory)
+            .await
+            .map(|result| Response::new(crate::grpc_native::directory_response(result)))
+    }
+
+    async fn read_native_file(
+        &self,
+        req: Request<NativeFileReadRequest>,
+    ) -> Result<Response<NativeFileReadResponse>, Status> {
+        let (metadata, extensions, read) = req.into_parts();
+        let source = read
+            .source
+            .ok_or_else(|| Status::invalid_argument("native source is required"))?;
+        if read.length as usize > self.max_message_bytes {
+            return Err(Status::resource_exhausted(
+                "file range exceeds the transport limit",
+            ));
+        }
+        let req = Request::from_parts(metadata, extensions, source);
+        let read = self
+            .observe_agent_source(req, move |kernel, source, ctx| {
+                kernel.read_selected_native_file(source, ctx, read.offset, read.length)
+            })
+            .await?
+            .ok_or_else(|| Status::not_found("file is absent on the selected disk"))?;
+        let response = NativeFileReadResponse {
+            content: read.bytes,
+            file_size: read.size,
+        };
+        if prost::Message::encoded_len(&response) > self.max_message_bytes {
+            return Err(Status::resource_exhausted(
+                "file response exceeds the transport limit",
+            ));
+        }
+        Ok(Response::new(response))
+    }
+
+    async fn resolve_mounted_file_owner(
+        &self,
+        req: Request<MountedPathRequest>,
+    ) -> Result<Response<MountedFileOwner>, Status> {
+        self.published_file_owner(req).await.map(Response::new)
+    }
+
+    async fn read_mounted_file(
+        &self,
+        req: Request<MountedFileReadRequest>,
+    ) -> Result<Response<MountedFileReadResponse>, Status> {
+        self.read_published_mount(req).await.map(Response::new)
+    }
+
+    async fn stat_mounted_file(
+        &self,
+        req: Request<MountedPathRequest>,
+    ) -> Result<Response<StatResponse>, Status> {
+        self.stat_published_mount(req).await.map(Response::new)
+    }
+
+    async fn stat_native_file(
+        &self,
+        req: Request<NativeSourceRequest>,
+    ) -> Result<Response<StatResponse>, Status> {
+        self.observe_agent_source(req, Kernel::stat_selected_native_file)
+            .await
+            .map(|stat| Response::new(stat_response(stat)))
+    }
+
     async fn readdir(
         &self,
         req: Request<ReaddirRequest>,
     ) -> Result<Response<ReaddirResponse>, Status> {
-        let (mut ctx, req) = match self.authenticate(req).await {
-            Ok(v) => v,
+        let mut ctx = match self.request_context(&req).await {
+            Ok(ctx) => ctx,
             Err(s) => return Ok(Response::new(error_readdir(s))),
         };
-        if !req.zone_id.is_empty() {
-            ctx.zone_id = req.zone_id;
+        if !req.get_ref().zone_id.is_empty() {
+            ctx.zone_id.clone_from(&req.get_ref().zone_id);
         }
-        if let Err(status) = self.authorize_path(&req.path, Permission::Read, &ctx) {
-            return Ok(Response::new(error_readdir(status)));
+        if !req.get_ref().from_peer
+            && req.get_ref().native_relative_path.is_none()
+            && self.peer_mounts.get().is_some()
+        {
+            let listing = self
+                .shared_native_directory(&req, &ctx)
+                .await
+                .unwrap_or_else(|error| ReaddirResponse {
+                    is_error: true,
+                    error_payload: encode_kernel_error(&error),
+                    ..Default::default()
+                });
+            return Ok(Response::new(listing));
         }
+        let req = req.into_inner();
         let zone_id = ctx.zone_id.as_str();
-        // `is_admin` comes from the auth-resolved context, never the
-        // request — clients can't spoof admin reads of `/__sys__/zones/`.
-        //
-        // `from_peer`: when set, this request is a fan-out from a peer
-        // whose local `sys_readdir` came up empty.  Route to
-        // `sys_readdir_peer_dispatch` (allow_fanout=false) so we run
-        // only our local scan and do NOT re-dispatch — prevents
-        // ping-pong loops in 3+ node topologies where every hop's
-        // local search misses.
-        let entries = if req.from_peer {
-            // Peer fan-out probe: a pure local scan. An empty result means "I
-            // don't have it" — a valid answer that lets the fanning-out peer
-            // move on — NOT NotFound, so this arm never errors. Single-level
-            // by construction: `recursive`/`limit` are a direct-client feature
-            // (a recursive peer result would be mis-rebased one level per hop),
-            // so they are intentionally NOT forwarded here.
+        let expected = req.native_relative_path.as_deref();
+        if expected.is_some() && !req.from_peer {
+            return Ok(Response::new(error_readdir(Status::invalid_argument(
+                "native directory observation requires a peer listing",
+            ))));
+        }
+        let scan = if let Some(relative) = expected {
             self.kernel
-                .sys_readdir_peer_dispatch(&req.path, zone_id, ctx.is_admin)
+                .peer_directory(&req.path, relative, &ctx)
+                .map(|scan| (scan.entries, Some(scan.native)))
         } else {
-            // Direct client: existence-aware. `sys_readdir_checked` distinguishes
-            // an empty directory (Ok) from a path that does not exist
-            // (Err(FileNotFound)) / is not a directory (Err(InvalidPath)) via
-            // `sys_stat`, so readdir stops silently reporting "" for a missing
-            // path (the RPC now matches the C-ABI's documented NotFound contract).
-            //
-            // `recursive` / `limit`: a remote client gets the same one-call
-            // whole-subtree scan an in-process co-hosted agent gets via
-            // `KernelSyscall::sys_readdir` — the round-trip collapse that keeps
-            // a client's glob/grep off tree-walking. `limit == 0` is unbounded.
-            let opts = kernel::kernel::syscall::ReaddirOpts {
-                recursive: req.recursive,
-                // Apply the cap after authorization so hidden names cannot fill a page.
-                limit: None,
-            };
-            match self
-                .kernel
-                .sys_readdir_checked(&req.path, zone_id, ctx.is_admin, opts)
-            {
-                Ok(e) => e,
-                Err(err) => {
-                    return Ok(Response::new(ReaddirResponse {
-                        entries: Vec::new(),
-                        is_error: true,
-                        error_payload: encode_kernel_error(&err),
-                    }));
-                }
+            if let Err(status) = self.authorize_path(&req.path, Permission::Read, &ctx) {
+                return Ok(Response::new(error_readdir(status)));
+            }
+            if req.from_peer {
+                self.kernel
+                    .sys_readdir_peer_dispatch(&req.path, zone_id, ctx.is_admin)
+            } else {
+                let opts = kernel::kernel::syscall::ReaddirOpts {
+                    recursive: req.recursive,
+                    // Apply the cap after authorization so hidden names cannot fill a page.
+                    limit: None,
+                };
+                self.kernel
+                    .sys_readdir_checked(&req.path, zone_id, ctx.is_admin, opts)
+            }
+            .map(|entries| (entries, None))
+        };
+        let (entries, native) = match scan {
+            Ok(entries) => entries,
+            Err(err) => {
+                return Ok(Response::new(ReaddirResponse {
+                    native_directory: None,
+                    entries: Vec::new(),
+                    is_error: true,
+                    error_payload: encode_kernel_error(&err),
+                }))
             }
         };
         let mut mapped = Vec::new();
         for (name, dt) in entries {
-            match self.authorize_path(&name, Permission::Read, &ctx) {
-                Ok(()) => {}
-                Err(status) if status.code() == tonic::Code::PermissionDenied => continue,
-                Err(status) => return Ok(Response::new(error_readdir(status))),
+            if expected.is_none() {
+                match self.authorize_path(&name, Permission::Read, &ctx) {
+                    Ok(()) => {}
+                    Err(status) if status.code() == tonic::Code::PermissionDenied => continue,
+                    Err(status) => return Ok(Response::new(error_readdir(status))),
+                }
             }
             mapped.push(ReaddirEntry {
                 name,
@@ -1025,6 +1152,13 @@ impl NexusVfsService for VfsServiceImpl {
             }
         }
         Ok(Response::new(ReaddirResponse {
+            native_directory: native.map(|dir| {
+                kernel::kernel::vfs_proto::NativeDirectoryObservation {
+                    installation: dir.receipt.installation.to_vec(),
+                    revision: dir.receipt.revision.get(),
+                    present: dir.present,
+                }
+            }),
             entries: mapped,
             is_error: false,
             error_payload: Vec::new(),
@@ -1575,111 +1709,65 @@ impl NexusVfsService for VfsServiceImpl {
         &self,
         req: Request<BatchReadRequest>,
     ) -> Result<Response<BatchReadResponse>, Status> {
-        let (ctx, req) = match self.authenticate(req).await {
-            Ok(v) => v,
-            Err(s) => return Err(s),
-        };
-        // No federation guard: read_batch composes per-item sys_read on the
-        // KernelConvenience SSOT, which honors ctx.zone_perms in the
-        // permission gate (kernel::dispatch.rs:101).
+        self.read_batch_for(req, None).await
+    }
 
-        let rust_reqs: Vec<kernel::kernel::ReadRequest> = req
-            .items
-            .into_iter()
-            .map(|it| kernel::kernel::ReadRequest {
-                path: it.path,
-                offset: it.offset,
-                len: it.length,
-                timeout_ms: 5000,
-            })
-            .collect();
-
-        // Offload: batch read may block on DT_PIPE/DT_STREAM items
-        let kernel = self.kernel.clone();
-        let results = run_blocking(move || kernel.sys_read(&rust_reqs, &ctx)).await?;
-
-        let max_agg = self.kernel.read_batch_max_aggregate_bytes();
-        let mut total = 0usize;
-        for r in results.iter().filter_map(|r| r.as_ref().ok()) {
-            total = total.saturating_add(r.data.as_ref().map(|b| b.len()).unwrap_or(0));
-            if total > max_agg {
-                return Err(Status::resource_exhausted(format!(
-                    "batch read response {} bytes exceeds {} MB",
-                    total,
-                    max_agg / (1024 * 1024)
-                )));
-            }
-        }
-
-        let mapped: Vec<BatchReadItemResponse> = results
-            .into_iter()
-            .map(|r| match r {
-                Ok(r) => BatchReadItemResponse {
-                    content: r.data.unwrap_or_default(),
-                    is_error: false,
-                    error_payload: Vec::new(),
-                    content_id: r.content_id.unwrap_or_default(),
-                    gen: r.gen,
-                },
-                Err(e) => BatchReadItemResponse {
-                    content: Vec::new(),
-                    is_error: true,
-                    error_payload: encode_kernel_error(&e),
-                    content_id: String::new(),
-                    gen: 0,
-                },
-            })
-            .collect();
-
-        Ok(Response::new(BatchReadResponse { results: mapped }))
+    async fn read_from_device(
+        &self,
+        req: Request<ReadFromDeviceRequest>,
+    ) -> Result<Response<BatchReadResponse>, Status> {
+        let device = std::num::NonZeroU64::new(req.get_ref().device_id)
+            .ok_or_else(|| Status::invalid_argument("device ID must be nonzero"))?;
+        let req = req.map(|body| BatchReadRequest {
+            auth_token: body.auth_token,
+            items: body.items,
+        });
+        self.read_batch_for(req, Some(device)).await
     }
 
     async fn batch_stat(
         &self,
         req: Request<BatchStatRequest>,
     ) -> Result<Response<BatchStatResponse>, Status> {
-        let (mut ctx, req) = match self.authenticate(req).await {
-            Ok(v) => v,
-            Err(s) => return Err(s),
+        let mut ctx = self.request_context(&req).await?;
+        let body = req.get_ref();
+        if !body.zone_id.is_empty() {
+            ctx.zone_id.clone_from(&body.zone_id);
+        }
+        let results = if self.peer_mounts.get().is_some() {
+            self.shared_stats(&req, &body.paths, &ctx)
+                .await
+                .map_err(stat_status)?
+        } else {
+            for path in &body.paths {
+                self.authorize_path(path, Permission::Read, &ctx)?;
+            }
+            self.kernel
+                .try_stat_batch(&body.paths, &ctx.zone_id)
+                .map_err(stat_status)?
+                .into_iter()
+                .map(stat_response)
+                .collect()
         };
-        if !req.zone_id.is_empty() {
-            ctx.zone_id = req.zone_id;
-        }
-        // BatchStat has no per-item error field. Refuse the whole request before
-        // reading metadata if any path is unauthorized.
-        for path in &req.paths {
-            self.authorize_path(path, Permission::Read, &ctx)?;
-        }
-
-        let results = self
-            .kernel
-            .try_stat_batch(&req.paths, &ctx.zone_id)
-            .map_err(stat_status)?;
-        let mapped: Vec<BatchStatItem> = results
+        let mapped = results
             .into_iter()
-            .map(|opt| match opt {
-                Some(s) => BatchStatItem {
-                    found: true,
-                    path: s.path,
-                    size: s.size as i64,
-                    content_id: s.content_id.unwrap_or_default(),
-                    mime_type: s.mime_type,
-                    is_directory: s.is_directory,
-                    entry_type: s.entry_type as i32,
-                    mode: s.mode,
-                    version: s.version,
-                    gen: s.gen,
-                    zone_id: s.zone_id.unwrap_or_default(),
-                    created_at_ms: s.created_at_ms,
-                    modified_at_ms: s.modified_at_ms,
-                    last_writer_address: s.last_writer_address.unwrap_or_default(),
-                    link_target: s.link_target.unwrap_or_default(),
-                    owner_id: s.owner_id.unwrap_or_default(),
-                },
-                None => BatchStatItem {
-                    found: false,
-                    ..Default::default()
-                },
+            .map(|s| BatchStatItem {
+                found: s.found,
+                path: s.path,
+                size: s.size,
+                content_id: s.content_id,
+                mime_type: s.mime_type,
+                is_directory: s.is_directory,
+                entry_type: s.entry_type,
+                mode: s.mode,
+                version: s.version,
+                gen: s.gen,
+                zone_id: s.zone_id,
+                created_at_ms: s.created_at_ms,
+                modified_at_ms: s.modified_at_ms,
+                last_writer_address: s.last_writer_address,
+                link_target: s.link_target,
+                owner_id: s.owner_id,
             })
             .collect();
         Ok(Response::new(BatchStatResponse { results: mapped }))
@@ -1742,8 +1830,11 @@ impl NexusVfsService for VfsServiceImpl {
         // `authenticate` above now holds EVERY request until the data plane is
         // open, and a gate is only opened by a boot that has already enlisted
         // its services — so by the time dispatch runs, "not found" means it.
-        run_blocking(move || crate::call_dispatch::dispatch(&kernel, &ctx, &method, &payload))
-            .await?
+        let limit = self.max_message_bytes;
+        run_blocking(move || {
+            crate::call_dispatch::dispatch_with_limit(&kernel, &ctx, &method, &payload, limit)
+        })
+        .await?
     }
 }
 
@@ -1831,17 +1922,37 @@ pub fn build_vfs_routes(
     max_message_bytes: usize,
     server_version: &str,
 ) -> tonic::service::Routes {
-    vfs_routes(
-        build_vfs_service(
-            kernel,
-            auth,
-            foreign_ca_verifier,
-            ready,
-            server_version,
-            None,
-        ),
+    build_cluster_vfs_routes(
+        kernel,
+        auth,
+        foreign_ca_verifier,
+        ready,
         max_message_bytes,
+        server_version,
     )
+    .0
+}
+
+/// Build a VFS endpoint whose native mounts can use the live cluster transport at boot.
+pub fn build_cluster_vfs_routes(
+    kernel: Arc<Kernel>,
+    auth: Arc<dyn AuthProvider>,
+    foreign_ca_verifier: ForeignCaVerifierSlot,
+    ready: Arc<DataPlaneReady>,
+    max_message_bytes: usize,
+    server_version: &str,
+) -> (tonic::service::Routes, PeerMountSlot) {
+    let service = build_vfs_service(
+        kernel,
+        auth,
+        foreign_ca_verifier,
+        ready,
+        server_version,
+        max_message_bytes,
+        None,
+    );
+    let mounts = service.peer_mounts.clone();
+    (vfs_routes(service, max_message_bytes), mounts)
 }
 
 /// Build the same typed VFS surface with confinement to one user runtime.
@@ -1861,6 +1972,7 @@ pub fn build_user_runtime_routes(
             foreign_ca_verifier,
             ready,
             server_version,
+            max_message_bytes,
             Some(Arc::new(scope)),
         ),
         max_message_bytes,
@@ -1883,6 +1995,7 @@ pub fn build_runtime_gateway_routes(
         foreign_ca_verifier,
         ready,
         server_version,
+        max_message_bytes,
         None,
     );
     vfs_routes(
@@ -1901,9 +2014,12 @@ pub(crate) fn build_vfs_service(
     foreign_ca_verifier: ForeignCaVerifierSlot,
     ready: Arc<DataPlaneReady>,
     server_version: &str,
+    max_message_bytes: usize,
     runtime_scope: Option<Arc<RuntimeScope>>,
 ) -> VfsServiceImpl {
     VfsServiceImpl {
+        max_message_bytes,
+        peer_mounts: Default::default(),
         kernel,
         auth,
         runtime_scope,
@@ -1924,6 +2040,50 @@ fn vfs_routes<T: NexusVfsService>(svc: T, max_message_bytes: usize) -> tonic::se
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
+pub(crate) fn read_response(result: kernel::kernel::SysReadResult) -> ReadResponse {
+    let bytes = result.data.unwrap_or_default();
+    ReadResponse {
+        size: bytes.len() as i64,
+        content: bytes,
+        content_id: result.content_id.unwrap_or_default(),
+        gen: result.gen,
+        is_error: false,
+        error_payload: Vec::new(),
+        entry_type: result.entry_type as i32,
+        stream_next_offset: result.stream_next_offset.map(|v| v as u64),
+        post_hook_needed: result.post_hook_needed,
+    }
+}
+
+pub(crate) fn stat_response(stat: Option<kernel::kernel::StatResult>) -> StatResponse {
+    match stat {
+        Some(s) => StatResponse {
+            found: true,
+            path: s.path,
+            size: s.size as i64,
+            content_id: s.content_id.unwrap_or_default(),
+            mime_type: s.mime_type,
+            is_directory: s.is_directory,
+            entry_type: s.entry_type as i32,
+            mode: s.mode,
+            version: s.version,
+            gen: s.gen,
+            zone_id: s.zone_id.unwrap_or_default(),
+            created_at_ms: s.created_at_ms,
+            modified_at_ms: s.modified_at_ms,
+            last_writer_address: s.last_writer_address.unwrap_or_default(),
+            link_target: s.link_target.unwrap_or_default(),
+            owner_id: s.owner_id.unwrap_or_default(),
+            is_error: false,
+            error_payload: Vec::new(),
+        },
+        None => StatResponse {
+            found: false,
+            ..Default::default()
+        },
+    }
+}
+
 pub(crate) fn stat_status(error: KernelError) -> Status {
     match error {
         KernelError::MetadataVisibility(error) => {
@@ -1939,6 +2099,7 @@ pub(crate) fn stat_status(error: KernelError) -> Status {
         KernelError::WouldBlock(msg) => Status::unavailable(msg),
         KernelError::PermissionDenied(msg) => Status::permission_denied(msg),
         KernelError::InvalidPath(msg) => Status::invalid_argument(msg),
+        error @ KernelError::AmbiguousPath(_) => Status::failed_precondition(error.to_string()),
         other => Status::internal(other.to_string()),
     }
 }
@@ -1950,6 +2111,7 @@ fn kernel_err_code(err: &KernelError) -> RpcErrorCode {
         KernelError::FileNotFound(_) => RpcErrorCode::FileNotFound,
         KernelError::PermissionDenied(_) => RpcErrorCode::PermissionError,
         KernelError::InvalidPath(_) => RpcErrorCode::InvalidPath,
+        KernelError::AmbiguousPath(_) => RpcErrorCode::Conflict,
         // A backend's own refusal wording is the only signal available for
         // whether a storage failure was really an authorization one.
         KernelError::BackendError(m) => {
@@ -2042,6 +2204,7 @@ fn error_mkdir(status: Status) -> MkdirResponse {
 
 fn error_readdir(status: Status) -> ReaddirResponse {
     ReaddirResponse {
+        native_directory: None,
         entries: Vec::new(),
         is_error: true,
         error_payload: encode_rpc_error(status_to_code(&status), status.message()),
@@ -2356,6 +2519,48 @@ pub(crate) mod tests {
 
     #[tonic::async_trait]
     impl NexusVfsService for HubStub {
+        async fn read_native_file(
+            &self,
+            _: Request<NativeFileReadRequest>,
+        ) -> Result<Response<NativeFileReadResponse>, Status> {
+            Err(Status::unimplemented("test hub has no native mounts"))
+        }
+
+        async fn resolve_mounted_file_owner(
+            &self,
+            _: Request<MountedPathRequest>,
+        ) -> Result<Response<MountedFileOwner>, Status> {
+            Err(Status::unimplemented("test hub has no mounted files"))
+        }
+
+        async fn read_mounted_file(
+            &self,
+            _: Request<MountedFileReadRequest>,
+        ) -> Result<Response<MountedFileReadResponse>, Status> {
+            Err(Status::unimplemented("test hub has no mounted files"))
+        }
+
+        async fn stat_mounted_file(
+            &self,
+            _: Request<MountedPathRequest>,
+        ) -> Result<Response<StatResponse>, Status> {
+            Err(Status::unimplemented("test hub has no mounted files"))
+        }
+
+        async fn stat_native_file(
+            &self,
+            _: Request<NativeSourceRequest>,
+        ) -> Result<Response<StatResponse>, Status> {
+            Err(Status::unimplemented("test hub has no native mounts"))
+        }
+
+        async fn observe_native_directory(
+            &self,
+            _: Request<NativeSourceRequest>,
+        ) -> Result<Response<ReaddirResponse>, Status> {
+            Err(Status::unimplemented("test hub has no native mounts"))
+        }
+
         async fn read_guarded(
             &self,
             _: Request<ReadGuardedRequest>,
@@ -2492,6 +2697,12 @@ pub(crate) mod tests {
         // RemoteBackend never invokes these against the hub; stub them out.
         async fn write(&self, _: Request<WriteRequest>) -> Result<Response<WriteResponse>, Status> {
             Err(Status::unimplemented("hub stub"))
+        }
+        async fn read_from_device(
+            &self,
+            _: Request<ReadFromDeviceRequest>,
+        ) -> Result<Response<BatchReadResponse>, Status> {
+            Err(Status::unimplemented("test hub has no native mounts"))
         }
         async fn batch_read(
             &self,
@@ -3723,6 +3934,47 @@ pub(crate) mod tests {
             .expect("rpc ok")
             .into_inner();
         assert!(notdir.is_error, "readdir of a file must error");
+    }
+
+    #[tokio::test]
+    async fn directory_probes_preserve_local_misses_and_authority_errors() {
+        use kernel::meta_store::MetaStoreError;
+        use kernel::vfs_router::MountNamespace;
+
+        let kernel = Arc::new(kernel_with_mem_backend());
+        let svc = VfsServiceImpl::for_test(kernel.clone());
+        let request = |from_peer| {
+            tonic::Request::new(ReaddirRequest {
+                path: "/new-directory".into(),
+                auth_token: "test-key".into(),
+                from_peer,
+                ..Default::default()
+            })
+        };
+        let miss = svc.readdir(request(true)).await.unwrap().into_inner();
+        assert!(miss.entries.is_empty() && !miss.is_error);
+        let namespace = MountNamespace::new(
+            Default::default(),
+            Box::new(|_, _| {
+                Err(MetaStoreError::Unavailable(
+                    "directory authority offline".into(),
+                ))
+            }),
+        );
+        assert!(kernel
+            .vfs_router_arc()
+            .mount_namespace
+            .set(Arc::new(namespace))
+            .is_ok());
+        for from_peer in [false, true] {
+            let response = svc.readdir(request(from_peer)).await.unwrap().into_inner();
+            assert!(response.is_error && response.entries.is_empty());
+            let error: serde_json::Value = serde_json::from_slice(&response.error_payload).unwrap();
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("directory authority offline"));
+        }
     }
 
     #[tokio::test]

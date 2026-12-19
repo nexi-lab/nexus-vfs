@@ -62,10 +62,19 @@ pub(super) fn recover<S: StateMachine>(
     }
     let commit = persisted_commit.max(applied);
     let mut addresses = if let Some(image) = snapshot {
+        config.membership_policy.validate_file_storage(
+            config.is_witness,
+            storage.file_reader_required()?,
+            state.file_format_enabled()?
+                || super::super::state_machine::file_snapshot_image(&image.data),
+        )?;
         let records = state.recover_snapshot(
             &image,
             config.membership_policy,
-            storage.replica_control_reader_required()?,
+            crate::raft::StorageReaders::for_member(
+                storage.replica_control_reader_required()?,
+                storage.member_reader_mask()?,
+            ),
         )?;
         apply_witness_snapshot_cut(config.is_witness, state, base)?;
         if state.last_applied_index() < base {

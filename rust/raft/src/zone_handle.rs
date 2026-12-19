@@ -6,6 +6,11 @@
 
 #![cfg(all(feature = "grpc", has_protos))]
 
+mod journaled_mount;
+mod parent_mount;
+pub(crate) use parent_mount::{mount_needs_store_upgrade, DeclarationMode};
+pub(crate) mod withdrawal;
+
 use std::sync::Arc;
 
 use crate::raft::{
@@ -47,6 +52,14 @@ impl ZoneHandle {
 
     pub fn zone_id(&self) -> &str {
         &self.zone_id
+    }
+
+    /// Open a stable history view of an activated file namespace at a confirmed read index.
+    pub async fn file_history(&self) -> Result<Option<crate::raft::FileHistory>> {
+        self.node
+            .confirmed_file_view()
+            .await
+            .map(|view| view.map(crate::raft::FileHistory))
     }
 
     pub fn consensus_node(&self) -> ZoneConsensus<FullStateMachine> {
@@ -126,6 +139,81 @@ impl ZoneHandle {
                 Ok(None)
             }
         }
+    }
+
+    /// Confirm the directory at a boot or mount root, creating it only on absence.
+    pub(crate) async fn ensure_directory(&self, path: &str) -> Result<bool> {
+        // Decided before the directory is looked for, so the released write
+        // follows the read that found it absent as closely as it always has.
+        let create_only = self.node.takes_up_create_only().await;
+        let (exists, parent) = self
+            .node
+            .confirmed_unless_released(|sm| {
+                let exists = sm.namespace_view()?.directory_exists(path)?;
+                let parent = if !exists && path == contracts::VFS_ROOT {
+                    sm.mount_parent_identity()?
+                } else {
+                    None
+                };
+                Ok((exists, parent))
+            })
+            .await?;
+        if exists {
+            return Ok(true);
+        }
+        if let Some(parent) = parent {
+            use crate::raft::mount_parent::{Operation, Status};
+            let result = self
+                .node
+                .commit_parent_mount(Operation::EnableDeclarations { parent: parent.id })
+                .await?;
+            return Ok(result.status == Status::Founded);
+        }
+
+        let value = crate::zone_manager::encode_file_metadata(
+            path,
+            crate::zone_manager::DT_DIR,
+            self.zone_id(),
+            "",
+        );
+        let directory_exists = || {
+            self.node
+                .confirmed_read(|sm| sm.namespace_view()?.directory_exists(path))
+        };
+        if create_only {
+            let created = self
+                .node
+                .propose(Command::CreateMetadata {
+                    key: path.into(),
+                    value: value.clone(),
+                })
+                .await;
+            match created {
+                Ok(result) => {
+                    if Self::comparison_result(result)?.0 {
+                        return Ok(true);
+                    }
+                    return directory_exists().await;
+                }
+                // The group kept the released format after all, and nothing
+                // entered its log. The released write follows a fresh look.
+                Err(RaftError::ProposalRejected(_)) if self.node.keeps_released_creates() => {
+                    if directory_exists().await? {
+                        return Ok(true);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // The previous release has no create-only command. It writes the
+        // directory it just found absent, and so does this.
+        self.node
+            .propose(Command::SetMetadata {
+                key: path.into(),
+                value,
+            })
+            .await?;
+        Ok(true)
     }
 
     pub fn cas_set_metadata(
@@ -307,6 +395,9 @@ impl ZoneHandle {
             CommandResult::LockResult(state) => Ok(state.acquired),
             CommandResult::CasResult { success, .. } => Ok(success),
             CommandResult::Value(_) => Ok(true),
+            CommandResult::ParentMount(_) => Err(RaftError::InvalidState(
+                "mount operations require a typed result".into(),
+            )),
             CommandResult::ConditionalMetadata { .. }
             | CommandResult::ProtectedMetadata { .. }
             | CommandResult::ConditionalMetadataUnsupported => Err(RaftError::InvalidState(

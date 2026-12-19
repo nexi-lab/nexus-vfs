@@ -1706,6 +1706,9 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "hkdf"
@@ -2311,6 +2314,7 @@ dependencies = [
  "regex-syntax",
  "ring",
  "roaring",
+ "rustix 1.1.4",
  "rustls",
  "serde",
  "serde_json",
@@ -2679,6 +2683,7 @@ dependencies = [
  "axum",
  "backends",
  "base64 0.22.1",
+ "bincode",
  "clap",
  "contracts",
  "ed25519-dalek",
@@ -2706,6 +2711,7 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "rustls",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -2721,6 +2727,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "transport",
+ "uuid",
  "x509-parser",
 ]
 
@@ -3649,6 +3656,7 @@ dependencies = [
  "gethostname",
  "kernel",
  "lib",
+ "lru 0.18.0",
  "mimalloc",
  "parking_lot",
  "pem",
@@ -3662,6 +3670,7 @@ dependencies = [
  "redb",
  "regex",
  "rustls",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -3675,6 +3684,7 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "x509-parser",
 ]
 

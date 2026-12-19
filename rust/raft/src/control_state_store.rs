@@ -137,6 +137,20 @@ impl ControlStateStore {
         self.read_linearizable(move |sm| sm.list_control_state(ns).map_err(|e| e.to_string()))?
     }
 
+    /// This node's ID in the zone the store is bound to.
+    pub(crate) fn member(&self) -> u64 {
+        self.node.id()
+    }
+
+    pub(crate) fn decide_zone_operation(
+        &self,
+        id: &str,
+        change: crate::zone_op_journal::JournalUpdate<'_>,
+    ) -> Result<CommandResult, String> {
+        bridge_block_on(&self.runtime, self.node.decide_zone_operation(id, change))
+            .map_err(|e| e.to_string())
+    }
+
     /// Copy the records `source` holds in this namespace that this store
     /// lacks, byte for byte. A key both hold keeps this store's value.
     ///

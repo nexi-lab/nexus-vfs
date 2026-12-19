@@ -24,6 +24,61 @@ use crate::vfs_router::canonicalize_mount_path as canonicalize;
 use super::{Kernel, KernelError};
 
 impl Kernel {
+    /// Install an operator-provided backend in an existing zone.
+    pub fn attach_backend(
+        &self,
+        path: &str,
+        ctx: &super::OperationContext,
+        zone: &str,
+        name: &str,
+        backend: Arc<dyn crate::abc::object_store::ObjectStore>,
+    ) -> Result<super::SysSetAttrResult, KernelError> {
+        let opts = super::convenience::MountOptions::new(ctx, name)
+            .with_zone(zone)
+            .with_backend(backend);
+        self.install_mount(path, opts, crate::dlc::MountZone::Existing)
+    }
+
+    pub(super) fn install_mount(
+        &self,
+        path: &str,
+        opts: super::convenience::MountOptions<'_>,
+        target: crate::dlc::MountZone<'_>,
+    ) -> Result<super::SysSetAttrResult, KernelError> {
+        self.check_metadata_permission(path, crate::Permission::Write, opts.ctx)?;
+        self.dlc.mount(
+            self,
+            path,
+            opts.zone_id,
+            opts.backend,
+            opts.metastore,
+            opts.raft_backend,
+            opts.is_external,
+            target,
+        )?;
+        if let Some(remote) = opts.remote_metastore {
+            let key = crate::vfs_router::canonicalize_mount_path(path, opts.zone_id);
+            self.vfs_router.install_metastore(&key, remote);
+        }
+        let mut event = crate::core::dispatch::FileEvent::new(
+            crate::core::dispatch::FileEventType::Mount,
+            path,
+        );
+        event.zone_id = Some(opts.zone_id.to_owned());
+        self.dispatch_observers(&event);
+        Ok(super::SysSetAttrResult {
+            path: path.to_string(),
+            created: true,
+            entry_type: i32::from(crate::meta_store::DT_MOUNT),
+            backend_name: Some(opts.backend_name.to_owned()),
+            capacity: None,
+            updated: Vec::new(),
+            shm_path: None,
+            data_rd_fd: None,
+            space_rd_fd: None,
+        })
+    }
+
     // ── Mount-table primitives (composed by sys_setattr DT_MOUNT) ──────
 
     /// Add a mount: inserts a routing table entry + optional per-mount
@@ -51,20 +106,13 @@ impl Kernel {
             metastore,
             is_external,
         );
-        // Boot-order fix: on restart,
-        // `RaftDistributedCoordinator::replay_mounts_for_zone` runs
-        // before Python mounts root, so every federation mount it
-        // replays gets `backend=None`. Once root lands with its CAS
-        // backend, propagate it back into those stranded federation
-        // mounts so sys_write stops silently missing.
+        // Content mounts can be replayed before the host installs its storage.
         if mount_point == "/" && zone_id == contracts::ROOT_ZONE_ID {
             if let Some(ref root_backend) = backend {
-                // Federation marker: a stranded mount has a metastore (the
-                // replayed federation zone state) but no backend (root
-                // hadn't been mounted yet at replay time). Predicate kept
-                // here in the kernel — VFSRouter stays federation-agnostic.
                 let rebound = self.vfs_router.rebind_missing_backends(root_backend, |e| {
-                    e.backend.is_none() && e.metastore.is_some()
+                    e.backend_role == crate::vfs_router::BackendRole::ContentStorage
+                        && e.backend.is_none()
+                        && e.metastore.is_some()
                 });
                 if rebound > 0 {
                     tracing::info!(
@@ -125,7 +173,7 @@ impl Kernel {
 
     /// Check if a mount exists.
     pub fn has_mount(&self, mount_point: &str, zone_id: &str) -> bool {
-        self.vfs_router.has(mount_point, zone_id)
+        self.vfs_router.has_visible_mount(mount_point, zone_id)
     }
 
     /// List all mount points (zone-canonical keys, sorted).

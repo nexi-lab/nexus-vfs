@@ -1,10 +1,19 @@
 use super::{recovery, RaftError, RaftMsg, Result, StateMachine, ZoneConsensusDriver};
+use crate::raft::StorageReaders;
 use raft::Ready;
+use std::sync::atomic::Ordering;
 use tokio::task::JoinHandle;
 
 struct InstalledApplication {
-    replica_control_active: Option<bool>,
+    formats: Option<InstalledFormats>,
     applied: u64,
+}
+
+struct InstalledFormats {
+    replica_control_active: bool,
+    required_member_readers: u16,
+    mount_target_active: bool,
+    file_format_active: bool,
 }
 
 /// The driver owns this Ready until both durable stores have installed its snapshot.
@@ -36,19 +45,40 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             let log = self.raw_node.store().clone();
             let application = self.state_machine.clone();
             let is_witness = self.config.is_witness;
+            let policy = self.config.membership_policy;
+            let mask = self.member_reader_mask.clone();
+            let readers = StorageReaders::for_member(
+                self.replica_control_reader_prepared,
+                self.member_reader_mask.load(Ordering::Acquire),
+            );
             let worker = tokio::task::spawn_blocking(move || {
+                let reader = crate::raft::MemberReader::MetadataPresence;
+                let mut readers = readers;
+                if !readers.metadata_presence
+                    && crate::raft::state_machine::snapshot_selects_metadata_presence(&image.data)?
+                {
+                    log.prepare_local_reader(reader)?;
+                    mask.fetch_or(reader as u16, Ordering::Release);
+                    readers.metadata_presence = true;
+                }
                 log.apply_snapshot(&image)?;
                 if image.data.is_empty() && !is_witness {
                     return Ok(None);
                 }
                 let mut state = application.blocking_write();
-                let replica_control_active = if image.data.is_empty() {
+                let formats = if image.data.is_empty() {
                     None
                 } else {
                     state
-                        .restore_snapshot(&image.data)
+                        .restore_snapshot_for_reader(&image.data, policy, readers)
                         .map_err(|e| RaftError::Storage(format!("restore snapshot: {e}")))?;
-                    Some(state.replica_control_activation()?.is_some())
+                    Some(InstalledFormats {
+                        replica_control_active: state.replica_control_activation()?.is_some(),
+                        required_member_readers: log.membership_reader_baseline()?
+                            | state.required_member_readers()?,
+                        mount_target_active: state.mount_target_initialized()?,
+                        file_format_active: state.file_format_enabled()?,
+                    })
                 };
                 recovery::apply_witness_snapshot_cut(
                     is_witness,
@@ -56,7 +86,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                     image.get_metadata().index,
                 )?;
                 Ok(Some(InstalledApplication {
-                    replica_control_active,
+                    formats,
                     applied: state.last_applied_index(),
                 }))
             });
@@ -81,8 +111,13 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         if let Some(state) =
             result.map_err(|e| RaftError::Storage(format!("snapshot worker: {e}")))??
         {
-            if let Some(active) = state.replica_control_active {
-                self.replica_control_active = active;
+            if let Some(formats) = state.formats {
+                self.replica_control_active = formats.replica_control_active;
+                self.required_member_readers
+                    .store(formats.required_member_readers, Ordering::Release);
+                self.mount_target_active = formats.mount_target_active;
+                self.file_format_active
+                    .store(formats.file_format_active, Ordering::Release);
             }
             self.publish_applied_progress(|| state.applied);
         }

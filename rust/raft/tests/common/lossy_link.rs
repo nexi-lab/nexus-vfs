@@ -16,7 +16,8 @@ use nexus_raft::raft::message_bound::MAX_RAFT_MESSAGE_BYTES;
 use nexus_raft::transport::proto::nexus::raft::{
     zone_transport_service_client::ZoneTransportServiceClient,
     zone_transport_service_server::{ZoneTransportService, ZoneTransportServiceServer},
-    PrepareReplicaControlReaderRequest, PrepareReplicaControlReaderResponse,
+    PrepareFileReaderRequest, PrepareFileReaderResponse, PrepareReplicaControlReaderRequest,
+    PrepareReplicaControlReaderResponse, PrepareStorageReaderRequest, PrepareStorageReaderResponse,
     ReplicateEntriesRequest, ReplicateEntriesResponse, SnapshotChunkRequest, SnapshotChunkResponse,
     SnapshotEcStateRequest, SnapshotEcStateResponse, StepMessageRequest, StepMessageResponse,
 };
@@ -123,6 +124,7 @@ impl LossyLink {
                     return Ok(Response::new(StepMessageResponse {
                         success: true,
                         error: None,
+                        ..Default::default()
                     }));
                 }
                 self.repeated_read_replies.fetch_add(1, Ordering::SeqCst);
@@ -175,6 +177,117 @@ impl LossyLink {
 
 #[tonic::async_trait]
 impl ZoneTransportService for LossyLink {
+    async fn get_log_codecs(
+        &self,
+        request: tonic::Request<nexus_raft::transport::proto::GetLogCodecsRequest>,
+    ) -> std::result::Result<
+        tonic::Response<nexus_raft::transport::proto::GetLogCodecsResponse>,
+        tonic::Status,
+    > {
+        self.target
+            .clone()
+            .get_log_codecs(request.into_inner())
+            .await
+    }
+
+    async fn withdraw_mount(
+        &self,
+        request: tonic::Request<nexus_raft::transport::proto::MountWithdrawalCall>,
+    ) -> std::result::Result<
+        tonic::Response<nexus_raft::transport::proto::QueuedMountConfirmation>,
+        tonic::Status,
+    > {
+        self.target
+            .clone()
+            .withdraw_mount(request.into_inner())
+            .await
+    }
+
+    async fn get_mount_withdrawal(
+        &self,
+        request: tonic::Request<nexus_raft::transport::proto::MountWithdrawalCall>,
+    ) -> std::result::Result<
+        tonic::Response<nexus_raft::transport::proto::MountWithdrawalSelection>,
+        tonic::Status,
+    > {
+        self.target
+            .clone()
+            .get_mount_withdrawal(request.into_inner())
+            .await
+    }
+
+    async fn establish_mount_parent(
+        &self,
+        request: tonic::Request<nexus_raft::transport::proto::EstablishMountParentRequest>,
+    ) -> std::result::Result<
+        tonic::Response<nexus_raft::transport::proto::MountParentResult>,
+        tonic::Status,
+    > {
+        self.target
+            .clone()
+            .establish_mount_parent(request.into_inner())
+            .await
+    }
+
+    async fn advance_journaled_mount(
+        &self,
+        request: tonic::Request<nexus_raft::transport::proto::JournaledMountRequest>,
+    ) -> std::result::Result<
+        tonic::Response<nexus_raft::transport::proto::QueuedMountConfirmation>,
+        tonic::Status,
+    > {
+        self.target
+            .clone()
+            .advance_journaled_mount(request.into_inner())
+            .await
+    }
+
+    async fn resolve_mount_target(
+        &self,
+        request: tonic::Request<nexus_raft::transport::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<
+        tonic::Response<nexus_raft::transport::proto::MountTargetObservation>,
+        tonic::Status,
+    > {
+        self.target
+            .clone()
+            .resolve_mount_target(request.into_inner())
+            .await
+    }
+
+    async fn confirm_queued_mount(
+        &self,
+        request: Request<nexus_raft::transport::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<nexus_raft::transport::proto::QueuedMountConfirmation>, Status>
+    {
+        self.target
+            .clone()
+            .confirm_queued_mount(request.into_inner())
+            .await
+    }
+
+    async fn apply_queued_mount(
+        &self,
+        request: Request<nexus_raft::transport::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<nexus_raft::transport::proto::QueuedMountConfirmation>, Status>
+    {
+        self.target
+            .clone()
+            .apply_queued_mount(request.into_inner())
+            .await
+    }
+
+    async fn apply_private_root_mount(
+        &self,
+        request: Request<nexus_raft::transport::proto::QueuedMountTransfer>,
+    ) -> std::result::Result<Response<nexus_raft::transport::proto::QueuedMountConfirmation>, Status>
+    {
+        self.target
+            .clone()
+            .apply_private_root_mount(request.into_inner())
+            .await
+    }
+
     async fn step_message(
         &self,
         request: Request<StepMessageRequest>,
@@ -199,6 +312,36 @@ impl ZoneTransportService for LossyLink {
         self.target
             .clone()
             .step_replica_control_v1(request.into_inner())
+            .await
+    }
+
+    async fn prepare_local_storage_reader(
+        &self,
+        request: Request<PrepareStorageReaderRequest>,
+    ) -> Result<Response<PrepareStorageReaderResponse>, Status> {
+        self.target
+            .clone()
+            .prepare_local_storage_reader(request.into_inner())
+            .await
+    }
+
+    async fn prepare_storage_reader(
+        &self,
+        request: Request<PrepareStorageReaderRequest>,
+    ) -> Result<Response<PrepareStorageReaderResponse>, Status> {
+        self.target
+            .clone()
+            .prepare_storage_reader(request.into_inner())
+            .await
+    }
+
+    async fn prepare_file_reader_v7(
+        &self,
+        request: Request<PrepareFileReaderRequest>,
+    ) -> Result<Response<PrepareFileReaderResponse>, Status> {
+        self.target
+            .clone()
+            .prepare_file_reader_v7(request.into_inner())
             .await
     }
 

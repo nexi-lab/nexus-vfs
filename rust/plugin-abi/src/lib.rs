@@ -439,6 +439,8 @@ pub mod symbols {
     pub const DRIVER_CREATE: &str = "nexus_driver_create";
     /// `fn(drv, path, out_buf, out_len) -> i32`
     pub const DRIVER_READ: &str = "nexus_driver_read";
+    /// Optional byte-range read, returning the size of the opened file.
+    pub const DRIVER_READ_RANGE: &str = "nexus_driver_read_range";
     /// `fn(drv, path, data, data_len) -> i32`
     pub const DRIVER_WRITE: &str = "nexus_driver_write";
     /// `fn(drv, path, out_buf, out_len) -> i32`
@@ -500,6 +502,9 @@ pub mod symbols {
     /// `sys_stat` returns `None` for that path.  When present:
     /// returns `PluginResult::NotFound` for missing paths.
     pub const DRIVER_STAT: &str = "nexus_driver_stat";
+    /// Optional live attributes from the filesystem that owns path-addressed bytes.
+    /// Writes one ReferenceStatV1 to caller-owned memory on success.
+    pub const DRIVER_REFERENCE_STAT_V1: &str = "nexus_driver_reference_stat_v1";
     /// `fn(drv: *mut c_void)`
     pub const DRIVER_DESTROY: &str = "nexus_driver_destroy";
 }
@@ -615,6 +620,19 @@ pub type DriverReadFn = unsafe extern "C" fn(
     out_len: *mut usize,
 ) -> i32;
 
+/// Optional regular-file read. Return at most `limit` bytes starting at
+/// `offset` and the logical size observed on that same open. EOF is a
+/// successful empty read. Buffers follow the `nexus_driver_read` ownership rules.
+pub type DriverReadRangeFn = unsafe extern "C" fn(
+    drv: *mut c_void,
+    path: *const c_char,
+    offset: u64,
+    limit: u64,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+    out_size: *mut u64,
+) -> i32;
+
 /// Type of the `nexus_driver_write` symbol.
 pub type DriverWriteFn = unsafe extern "C" fn(
     drv: *mut c_void,
@@ -652,6 +670,22 @@ pub type DriverStatFn = unsafe extern "C" fn(
     out_buf: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32;
+
+/// Attributes of a live filesystem reference. Byte flags must be 0 or 1.
+/// `mode` holds permission bits. The modification time is milliseconds since
+/// the Unix epoch and is meaningful when `has_modified_at` is 1.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReferenceStatV1 {
+    pub size: u64,
+    pub modified_at_ms: i64,
+    pub mode: u32,
+    pub is_dir: u8,
+    pub has_modified_at: u8,
+}
+
+pub type DriverReferenceStatV1Fn =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *mut ReferenceStatV1) -> i32;
 
 /// Type of the `nexus_driver_destroy` symbol.
 pub type DriverDestroyFn = unsafe extern "C" fn(drv: *mut c_void);
@@ -829,6 +863,8 @@ macro_rules! declare_driver_plugin {
         $(, delete_file: $delete_file:expr)?
         $(, rmdir: $rmdir:expr)?
         $(, stat: $stat:expr)?
+        $(, reference_stat: $reference_stat:expr)?
+        $(, read_range: $read_range:expr)?
         $(,)?
     }) => {
         #[no_mangle]
@@ -892,6 +928,36 @@ macro_rules! declare_driver_plugin {
                 Err(code) => code,
             }
         }
+
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn nexus_driver_read_range(
+                drv: *mut std::os::raw::c_void,
+                path: *const std::ffi::c_char,
+                offset: u64,
+                limit: u64,
+                out_buf: *mut *mut u8,
+                out_len: *mut usize,
+                out_size: *mut u64,
+            ) -> i32 {
+                let drv = &*(drv as *const $ty);
+                let path = match std::ffi::CStr::from_ptr(path).to_str() {
+                    Ok(s) => s,
+                    Err(_) => return $crate::PluginResult::InvalidArgument as i32,
+                };
+                let read_fn: fn(&$ty, &str, u64, u64) -> Result<(Vec<u8>, u64), i32> = $read_range;
+                match read_fn(drv, path, offset, limit) {
+                    Ok((bytes, size)) => {
+                        let bytes = bytes.into_boxed_slice();
+                        *out_size = size;
+                        *out_len = bytes.len();
+                        *out_buf = Box::into_raw(bytes) as *mut u8;
+                        0
+                    }
+                    Err(code) => code,
+                }
+            }
+        )?
 
         #[no_mangle]
         pub unsafe extern "C" fn nexus_driver_write(
@@ -1019,6 +1085,27 @@ macro_rules! declare_driver_plugin {
                         *out_buf = std::boxed::Box::into_raw(data) as *mut u8;
                         0
                     }
+                    Err(code) => code,
+                }
+            }
+        )?
+
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn nexus_driver_reference_stat_v1(
+                drv: *mut std::os::raw::c_void,
+                path: *const std::ffi::c_char,
+                out: *mut $crate::ReferenceStatV1,
+            ) -> i32 {
+                if drv.is_null() || path.is_null() || out.is_null() {
+                    return $crate::PluginResult::InvalidArgument as i32;
+                }
+                let Ok(path) = std::ffi::CStr::from_ptr(path).to_str() else {
+                    return $crate::PluginResult::InvalidArgument as i32;
+                };
+                let observe: fn(&$ty, &str) -> Result<$crate::ReferenceStatV1, i32> = $reference_stat;
+                match observe(&*(drv as *const $ty), path) {
+                    Ok(value) => { out.write(value); 0 }
                     Err(code) => code,
                 }
             }

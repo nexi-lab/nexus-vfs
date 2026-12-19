@@ -78,8 +78,17 @@ fn operation(id: &str, zone: &str, status: &str) -> Vec<u8> {
         receipt: (status == "COMPLETED").then(|| zone.as_bytes().to_vec()),
         error: (status == "REJECTED").then(|| "refused".into()),
         updated_at_ms: 1,
+        mount_retirement: None,
+        namespace_mount: None,
+        pending_membership: None,
     })
     .unwrap()
+}
+
+/// Places a record as an earlier daemon left it. The journal admits a new
+/// row from any writer and a change to one only as a leader's decision.
+fn seed(store: &ControlStateStore, key: &str, value: &[u8]) {
+    assert!(store.put_if_absent(key, value).unwrap());
 }
 
 fn deletion(epoch: u64) -> Vec<u8> {
@@ -97,11 +106,14 @@ fn a_shared_runtime_takes_over_the_local_root_records_once() {
         ("refused", "REJECTED"),
     ];
     for (id, status) in statuses {
-        private.put(id, &operation(id, "library", status)).unwrap();
+        seed(&private, id, &operation(id, "library", status));
     }
-    let epoch = registry(&manager, ROOT_ZONE_ID)
-        .mark_deleted("retired")
-        .unwrap();
+    let epoch = 5;
+    seed(
+        &store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_REGISTRY),
+        "deleted/retired",
+        &deletion(epoch),
+    );
 
     let writes = control_writes(&manager);
     let runtime = shared_runtime(&manager);
@@ -139,13 +151,13 @@ fn a_takeover_stopped_between_two_records_finishes_on_the_next_attempt() {
     let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS);
     let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_OPS);
     for id in ["first", "second", "third"] {
-        private
-            .put(id, &operation(id, "library", "COMPLETED"))
-            .unwrap();
+        seed(&private, id, &operation(id, "library", "COMPLETED"));
     }
-    shared
-        .put("first", &operation("first", "library", "COMPLETED"))
-        .unwrap();
+    seed(
+        &shared,
+        "first",
+        &operation("first", "library", "COMPLETED"),
+    );
 
     assert_eq!(shared_runtime(&manager).adopt_local_root().unwrap(), 2);
     for id in ["first", "second", "third"] {
@@ -159,21 +171,22 @@ fn the_shared_journal_keeps_its_record_of_an_operation_both_hold() {
     let (manager, _directory) = founder();
     let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS);
     let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_OPS);
-    private
-        .put(
-            "reused",
-            &operation("reused", "private-volume", "COMPLETED"),
-        )
-        .unwrap();
-    private
-        .put("resumed", &operation("resumed", "library", "PENDING"))
-        .unwrap();
+    seed(
+        &private,
+        "reused",
+        &operation("reused", "private-volume", "COMPLETED"),
+    );
+    seed(
+        &private,
+        "resumed",
+        &operation("resumed", "library", "PENDING"),
+    );
     let retained = [
         ("reused", operation("reused", "shared-volume", "COMPLETED")),
         ("resumed", operation("resumed", "library", "COMPLETED")),
     ];
     for (id, record) in &retained {
-        shared.put(id, record).unwrap();
+        seed(&shared, id, record);
     }
 
     let runtime = shared_runtime(&manager);
@@ -210,12 +223,29 @@ fn a_takeover_that_cannot_commit_reports_the_failure() {
     // No group has admitted this control replica, so nothing commits there.
     let control = manager.join_zone(CONTROL_ZONE_ID, true).unwrap();
     assert!(control.consensus_node().voters().is_empty());
-    store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS)
-        .put("finished", &operation("finished", "library", "COMPLETED"))
-        .unwrap();
+    seed(
+        &store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS),
+        "finished",
+        &operation("finished", "library", "COMPLETED"),
+    );
 
     shared_runtime(&manager).adopt_local_root().unwrap_err();
     manager.shutdown();
+}
+
+/// A create of `library` pending under the member chosen to run it, as the
+/// control journal records it.
+fn pending_at(id: &str, member: u64) -> Vec<u8> {
+    let payload = request_hash(b"create", &["library"]);
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&operation(id, "library", "PENDING")).unwrap();
+    record["request_hash"] = request_hash(
+        b"member-operation",
+        &[&member.to_string(), &payload.to_string()],
+    )
+    .into();
+    record["pending_membership"] = serde_json::json!({ "member": member, "request_hash": payload });
+    serde_json::to_vec(&record).unwrap()
 }
 
 #[test]
@@ -224,26 +254,46 @@ fn a_pending_operation_takes_a_completion_and_not_a_refusal_from_its_earlier_jou
     let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS);
     let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_OPS);
     for (id, status) in [("finished", "COMPLETED"), ("refused", "REJECTED")] {
-        private.put(id, &operation(id, "library", status)).unwrap();
-        shared
-            .put(id, &operation(id, "library", "PENDING"))
-            .unwrap();
+        seed(&private, id, &operation(id, "library", status));
+        seed(&shared, id, &pending_at(id, NODE));
     }
 
     let writes = control_writes(&manager);
     let runtime = shared_runtime(&manager);
     assert_eq!(runtime.adopt_local_root().unwrap(), 1);
     assert_eq!(writes.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        shared.get("finished").unwrap(),
-        private.get("finished").unwrap()
-    );
+    let finished = runtime.journal.get("finished").unwrap().unwrap();
+    assert_eq!(finished.status, "COMPLETED");
+    assert_eq!(finished.receipt.as_deref(), Some(b"library".as_slice()));
     assert_eq!(
         shared.get("refused").unwrap(),
-        Some(operation("refused", "library", "PENDING"))
+        Some(pending_at("refused", NODE))
     );
     assert_eq!(runtime.adopt_local_root().unwrap(), 0);
     assert_eq!(writes.load(Ordering::SeqCst), 1);
+    manager.shutdown();
+}
+
+#[test]
+fn a_pending_create_is_settled_only_by_the_member_it_names() {
+    let (manager, _directory) = founder();
+    let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_OPS);
+    let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_OPS);
+    let left = [
+        ("elsewhere", pending_at("elsewhere", NODE + 1)),
+        ("unnamed", operation("unnamed", "library", "PENDING")),
+    ];
+    for (id, pending) in &left {
+        seed(&private, id, &operation(id, "library", "COMPLETED"));
+        seed(&shared, id, pending);
+    }
+
+    let writes = control_writes(&manager);
+    assert_eq!(shared_runtime(&manager).adopt_local_root().unwrap(), 0);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    for (id, pending) in &left {
+        assert_eq!(shared.get(id).unwrap().as_ref(), Some(pending));
+    }
     manager.shutdown();
 }
 
@@ -252,8 +302,8 @@ fn the_shared_registry_keeps_its_record_of_a_zone_both_record() {
     let (manager, _directory) = founder();
     let private = store(&manager, ROOT_ZONE_ID, CONTROL_NS_ZONE_REGISTRY);
     let shared = store(&manager, CONTROL_ZONE_ID, CONTROL_NS_ZONE_REGISTRY);
-    private.put("deleted/twice", &deletion(20)).unwrap();
-    shared.put("deleted/twice", &deletion(10)).unwrap();
+    seed(&private, "deleted/twice", &deletion(20));
+    seed(&shared, "deleted/twice", &deletion(10));
 
     assert_eq!(shared_runtime(&manager).adopt_local_root().unwrap(), 0);
     let deletions = registry(&manager, CONTROL_ZONE_ID);

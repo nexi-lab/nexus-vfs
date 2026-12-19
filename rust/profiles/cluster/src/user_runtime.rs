@@ -225,6 +225,7 @@ pub(super) async fn serve(
 ) -> Result<()> {
     super::refuse_retired_env_vars()?;
     validate_options(&common)?;
+    let allow_storage_upgrade = common.allow_storage_upgrade;
     let backends = super::runtime_backends::RuntimeBackends::load(backend_config.as_deref())?;
     let scope = RuntimeScope::new(owner.clone(), [])?;
     let initial = AgentCredential::load(&credential_path).map_err(anyhow::Error::msg)?;
@@ -325,9 +326,17 @@ pub(super) async fn serve(
         use nexus_raft::zone_manager::ZoneManager;
         match prepared_zones {
             Some(prepared) => prepared
+                .allowing_storage_upgrade(allow_storage_upgrade)
                 .open(&data_dir, Some(routes))
                 .map(|zones| (zones, None)),
-            None => ZoneManager::isolated(&data_dir).map(|zones| (zones, Some(routes))),
+            // No peer reaches an isolated root, so nothing can ask its store
+            // for a newer format before this is applied.
+            None => ZoneManager::isolated(&data_dir).map(|zones| {
+                if allow_storage_upgrade {
+                    zones.allow_storage_upgrade();
+                }
+                (zones, Some(routes))
+            }),
         }
     })
     .await
