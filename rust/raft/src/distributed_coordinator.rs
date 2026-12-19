@@ -266,22 +266,24 @@ impl RaftDistributedCoordinator {
                         })?;
                         rows = lookup(zone);
                     }
-                    Ok(match rows {
-                        Some(rows) => {
-                            if !matches!(request, ZoneLookup::Resident) {
-                                rows.ensure_image(&handle)?;
-                            }
-                            if let ZoneLookup::Through(source) = request {
-                                let parent = lookup(source.zone).ok_or_else(|| {
-                                    kernel::meta_store::MetaStoreError::Unavailable(
-                                        "mount parent has retired".into(),
-                                    )
-                                })?;
-                                rows.confirm_route(previous, &parent, &source, zone, &handle)?;
-                            }
-                            ZoneImage::Ready(rows.image.clone())
+                    if rows.is_none() && zone_registry.hosts(zone) {
+                        return Ok(ZoneImage::Cold);
+                    }
+                    if !matches!(request, ZoneLookup::Resident) {
+                        if let Some(rows) = rows.as_ref() {
+                            rows.ensure_image(&handle)?;
                         }
-                        None if zone_registry.hosts(zone) => ZoneImage::Cold,
+                    }
+                    if let ZoneLookup::Through(source) = request {
+                        let parent = lookup(source.zone).ok_or_else(|| {
+                            kernel::meta_store::MetaStoreError::Unavailable(
+                                "mount parent has retired".into(),
+                            )
+                        })?;
+                        return parent.through(previous, &source, zone, rows.as_deref(), &handle);
+                    }
+                    Ok(match rows {
+                        Some(rows) => ZoneImage::Ready(rows.image.clone()),
                         None => ZoneImage::Unhosted,
                     })
                 },
@@ -838,7 +840,7 @@ fn create_founder_zone(
     // NEXUS_FORCE_DELETED_ZONE_RECREATE=1 (set by the daemon's `--force`
     // flag), which also bumps the local creation epoch so the re-found
     // survives later sweeps.
-    if std::env::var_os("NEXUS_FORCE_DELETED_ZONE_RECREATE").is_some() {
+    if crate::raft::deleted_zone_recreate_forced() {
         tracing::warn!(
             zone = %zone_id,
             "force escape hatch active — re-founding a zone the registry records as deleted"
@@ -1262,7 +1264,7 @@ pub fn bootstrap_or_join_zone(
     // not resurrect the zone NOR abort the rest of boot. Escape hatch
     // (founder re-founding): NEXUS_FORCE_DELETED_ZONE_RECREATE, which also
     // bumps the local creation epoch so the re-found survives later sweeps.
-    if std::env::var_os("NEXUS_FORCE_DELETED_ZONE_RECREATE").is_some() {
+    if crate::raft::deleted_zone_recreate_forced() {
         zm.bump_creation_epoch(zone_id);
     } else if zm.deleted_newer_than_disk(zone_id) {
         tracing::error!(
@@ -1576,7 +1578,12 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
             .filter(|p| p.consensus_node().coherence_id() == store_id)
             .ok_or_else(|| format!("mount parent {parent_zone} changed"))?;
         manager
-            .withdraw_mount(&parent, key, Some(target_zone))
+            .withdraw_mount(
+                &parent,
+                key,
+                Some(target_zone),
+                crate::raft::mount_parent::Disposition::Unlink,
+            )
             .map(|target| target.is_some())
             .map_err(|e| e.to_string())
     }
@@ -1764,19 +1771,9 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
                 .map_err(|e| format!("create_zone({zone_id}): {e}"))?;
             self.install_apply_cb_for_zone(kernel, zone_id);
 
-            // 1-voter zone — campaign immediately so this node is the
-            // leader for the AddNode proposals below.  Without an
-            // explicit campaign, raft-rs waits a full election_tick
-            // (~100 ms) before self-voting, and any propose_conf_change
-            // in that window returns NotLeader.
+            // This node is the new zone's only voter, so it leads the zone
+            // from its creation and takes the AddNode proposals below.
             let consensus = zone_handle.consensus_node();
-            let campaign_fut = consensus.campaign();
-            let campaign_result = if tokio::runtime::Handle::try_current().is_ok() {
-                tokio::task::block_in_place(|| runtime.block_on(campaign_fut))
-            } else {
-                runtime.block_on(campaign_fut)
-            };
-            campaign_result.map_err(|e| format!("create_zone({zone_id}) campaign: {e}"))?;
 
             // Auto-invite witness voters among the seed addresses.  The
             // witness's id is hostname-derived (well-known per F3) so
@@ -1983,7 +1980,7 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
         // purge/materialize gates never suppress it again. Escape hatch:
         // NEXUS_FORCE_DELETED_ZONE_RECREATE (the daemon's --force), which
         // bumps the local creation epoch.
-        if std::env::var_os("NEXUS_FORCE_DELETED_ZONE_RECREATE").is_some() {
+        if crate::raft::deleted_zone_recreate_forced() {
             zm.bump_creation_epoch(new_zone_id);
         } else if zm.deleted_newer_than_disk(new_zone_id) {
             return Err(format!(

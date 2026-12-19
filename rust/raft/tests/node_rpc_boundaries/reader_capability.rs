@@ -118,6 +118,7 @@ async fn empty_durable_reader_reply_cannot_qualify_transport_on_the_same_node_ch
     let (ca, key) = generate_zone_ca("root").unwrap();
     let directory = tempfile::tempdir().unwrap();
     let registry = Arc::new(ZoneRaftRegistry::new(directory.path().to_path_buf(), 7));
+    registry.allow_storage_upgrade();
     let node = registry
         .create_zone("root", &tokio::runtime::Handle::current())
         .unwrap();
@@ -167,6 +168,7 @@ async fn all_member_preparation_refuses_an_old_member_even_when_the_quorum_is_cu
     let first = RunningNode::start(1, node_tls(&ca, &key, 1)).await;
     let directory = tempfile::tempdir().unwrap();
     let registry = Arc::new(ZoneRaftRegistry::new(directory.path().to_path_buf(), 7));
+    registry.allow_storage_upgrade();
     let old_node = registry
         .create_zone("root", &tokio::runtime::Handle::current())
         .unwrap();

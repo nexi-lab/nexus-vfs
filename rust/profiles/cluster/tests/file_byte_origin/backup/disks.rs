@@ -82,12 +82,17 @@ impl Disks {
                 ]);
             }
         }
+        // This home was made by the previous release and has its flat mounts.
+        // A node that may upgrade asks for an owned mount at boot, which waits
+        // for those mounts to be enrolled. Without the option the declared
+        // mount is a flat one too, and the node serves.
         common::Daemon::spawn_binary(
             binary,
             &args,
             &[
                 ("RUST_LOG", common::LOG_FILTER),
                 ("NEXUS_LOCAL_TRUSTED_KEYS_DIR", self.trust.to_str().unwrap()),
+                (common::STORAGE_UPGRADE, "false"),
             ],
         )
     }

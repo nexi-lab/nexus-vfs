@@ -92,6 +92,7 @@ egress-gate-presidio = ["egress-gate", "egress-gate/presidio"]
 libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
+same-file = "1"
 nexus-rebac = { path = "../../rebac", optional = true }
 nexus-http-api = { path = "../../http-api", optional = true }
 nexus-search-common = { path = "../../search-common" }

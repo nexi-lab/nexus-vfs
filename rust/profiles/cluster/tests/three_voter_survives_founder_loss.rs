@@ -13,6 +13,7 @@ use std::{
 };
 
 use common::{await_replicated, free_port, Daemon, Vfs, LOG_FILTER};
+use nexus_raft::raft::RaftConfig;
 use nexus_raft::transport::ClientConfig;
 #[path = "common/voting.rs"]
 mod voting;
@@ -28,6 +29,31 @@ async fn await_voting_majority(all: [&str; 3], online: &[&str]) -> BTreeMap<Stri
     await_endpoints(ZONE, BUDGET, expected, endpoints, ClientConfig::default())
         .await
         .members
+}
+
+/// An election is in the log of each member that went through it: one
+/// survivor reports that it leads the zone, the other that it follows it.
+async fn await_named_election(survivors: [(&Daemon, &str); 2], membership: &BTreeMap<String, u64>) {
+    let line = |role: &str, leader: u64| {
+        format!("raft leadership changed zone={ZONE} role={role} leader={leader} ")
+    };
+    let [first, second] = survivors.map(|(daemon, address)| {
+        let id = membership[&format!("http://{address}")];
+        (daemon, id)
+    });
+    let named = |(leader, id): (&Daemon, u64), (follower, _): (&Daemon, u64)| {
+        leader.log_contains(&line("Leader", id)) && follower.log_contains(&line("Follower", id))
+    };
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    while !(named(first, second) || named(second, first)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "neither survivor's log names the other's election:\n{}\n{}",
+            first.0.drain(),
+            second.0.drain()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn await_entry(client: &mut Vfs, mailbox: &str, offset: u64, data: &[u8]) {
@@ -211,6 +237,7 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
     drop(founder);
 
     assert_eq!(await_voting_majority(all, &pair).await, membership);
+    await_named_election([(&j1, &j1adv), (&j2, &j2adv)], &membership).await;
     let renewal = j1c.try_lock(&seat, &holder, ttl_ms).await.unwrap();
     assert_eq!(
         renewal.as_ref(),
@@ -245,6 +272,38 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
         .await
         .expect("restarted voter 2 serves");
     assert_eq!(await_voting_majority(all, &pair).await, membership);
+    // The founder stays away, so neither restarted voter hears a leader. Each
+    // counts its election timeout in ticks from the start of its loop, where
+    // the first tick may fall due, before it campaigns. The zone's leader is
+    // one that campaigned.
+    let timing = RaftConfig::default();
+    let shortest_wait = (timing.shortest_election_timeout() - timing.tick_interval).as_secs_f64();
+    let started = format!("Transport loop started (zone={ZONE},");
+    let campaigned = format!("raft leadership changed zone={ZONE} role=PreCandidate");
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    let waits: Vec<f64> = loop {
+        let waits: Vec<f64> = [&j1, &j2]
+            .into_iter()
+            .filter_map(|voter| voter.logged_between(&started, &campaigned))
+            .collect();
+        if !waits.is_empty() {
+            break waits;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the log of neither restarted voter shows its campaign for {ZONE}:\n{}\n{}",
+            j1.drain(),
+            j2.drain()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        waits.iter().all(|wait| *wait >= shortest_wait),
+        "a restarted voter campaigned for {ZONE} sooner than {shortest_wait} s after its loop \
+         started; those that campaigned waited {waits:?} s:\n{}\n{}",
+        j1.drain(),
+        j2.drain()
+    );
     let mut j1c = Vfs::dial_ready(j1port, BUDGET).await;
     let mut j2c = Vfs::dial_ready(j2port, BUDGET).await;
     for reader in [&mut j1c, &mut j2c] {

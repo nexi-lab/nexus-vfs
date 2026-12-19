@@ -189,7 +189,7 @@ impl Images {
         }
         let image = match (ns.open_zone)(zone, super::ZoneLookup::Open)? {
             ZoneImage::Ready(image) => Some(image),
-            ZoneImage::Unhosted => None,
+            ZoneImage::Unhosted | ZoneImage::Remote(_) => None,
             ZoneImage::Cold => return Err(unavailable(zone)),
         };
         self.0.insert(

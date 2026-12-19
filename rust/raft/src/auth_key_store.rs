@@ -138,7 +138,6 @@ mod tests {
         let node = registry
             .create_zone("root", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
         let store = RaftAuthKeyStore::new(node, runtime);
 
         // Absent key: a normal `None`, not an error — the provider must
@@ -184,7 +183,8 @@ mod tests {
     /// `TREE_AUTH_KEYS`, so nothing that walks the file-metadata tree can
     /// reach them. Here that is pinned at the *store* boundary — a
     /// `ZoneMetaStore` over the same consensus cannot see a record under
-    /// any plausible path spelling, and `list("/")` stays empty.
+    /// any plausible path spelling. Its root listing must contain exactly the
+    /// original directory after an auth record is written.
     ///
     /// (`state_machine.rs` pins the same invariant one layer down, at the
     /// tree boundary. Both matter: this is the layer an attacker actually
@@ -197,12 +197,15 @@ mod tests {
         let node = registry
             .create_zone("root", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
 
         let auth = RaftAuthKeyStore::new(node.clone(), runtime.clone());
-        auth.put("hash-a", b"record-a").expect("put a");
-
+        node.read_linearizable(|_| ()).await.expect("confirm root");
         let files = crate::zone_meta_store::ZoneMetaStore::new(node, runtime, "/".to_string());
+        let root = files.get("/").expect("read root").expect("founded root");
+        assert_eq!(root.entry_type, kernel::meta_store::DT_DIR);
+        assert_eq!(root.path, "/");
+
+        auth.put("hash-a", b"record-a").expect("put a");
         for spelling in [
             "hash-a",
             "/hash-a",
@@ -214,9 +217,10 @@ mod tests {
                 "auth record leaked into the file-metadata tree at {spelling}"
             );
         }
-        assert!(
-            files.list("/").expect("metastore list").is_empty(),
-            "auth record leaked into a file-metadata listing"
+        assert_eq!(
+            files.list("/").expect("metastore list"),
+            vec![root],
+            "a control-store write must preserve the entire file-metadata listing"
         );
 
         registry.shutdown().released().await;

@@ -124,6 +124,7 @@ impl LossyLink {
                     return Ok(Response::new(StepMessageResponse {
                         success: true,
                         error: None,
+                        ..Default::default()
                     }));
                 }
                 self.repeated_read_replies.fetch_add(1, Ordering::SeqCst);
@@ -176,6 +177,19 @@ impl LossyLink {
 
 #[tonic::async_trait]
 impl ZoneTransportService for LossyLink {
+    async fn get_log_codecs(
+        &self,
+        request: tonic::Request<nexus_raft::transport::proto::GetLogCodecsRequest>,
+    ) -> std::result::Result<
+        tonic::Response<nexus_raft::transport::proto::GetLogCodecsResponse>,
+        tonic::Status,
+    > {
+        self.target
+            .clone()
+            .get_log_codecs(request.into_inner())
+            .await
+    }
+
     async fn withdraw_mount(
         &self,
         request: tonic::Request<nexus_raft::transport::proto::MountWithdrawalCall>,
@@ -199,6 +213,19 @@ impl ZoneTransportService for LossyLink {
         self.target
             .clone()
             .get_mount_withdrawal(request.into_inner())
+            .await
+    }
+
+    async fn establish_mount_parent(
+        &self,
+        request: tonic::Request<nexus_raft::transport::proto::EstablishMountParentRequest>,
+    ) -> std::result::Result<
+        tonic::Response<nexus_raft::transport::proto::MountParentResult>,
+        tonic::Status,
+    > {
+        self.target
+            .clone()
+            .establish_mount_parent(request.into_inner())
             .await
     }
 

@@ -1,6 +1,88 @@
+#[path = "mounts/deficit.rs"]
+mod deficit;
+#[path = "mounts/existing_alias.rs"]
+mod existing_alias;
+#[path = "mounts/first.rs"]
+mod first;
+#[path = "mounts/legacy_route.rs"]
+mod legacy_route;
+#[path = "mounts/majority.rs"]
+mod majority;
+#[path = "mounts/native_disk.rs"]
+mod native_disk;
+#[path = "mounts/recorded_writer.rs"]
+mod recorded_writer;
+#[path = "mounts/separate.rs"]
+mod separate;
 use super::{common, inspect, json_output, open_node, sha256};
+use nexus_raft::raft::{
+    mount_backup::{MountBackup, MountEnrollment, VerifiedMountParent},
+    mount_parent::{Status, VerifiedMountReplica},
+    mount_references::{Decision, Operation},
+    ZoneLoadPolicy, ZonePersistence, ZoneRaftRegistry,
+};
 use serde_json::{json, Value};
 use std::{fs, path::Path};
+
+async fn transfer_leadership(
+    zone: &str,
+    founder: &crate::raft_member::Member,
+    successor: &crate::raft_member::Member,
+) {
+    use crate::{backup::BUDGET, voting::await_endpoints};
+    use lib::transport_primitives::SharedTlsConfig;
+    use nexus_raft::transport::{ClientConfig, RaftApiClient, RaftClient};
+    use protobuf::Message as _;
+    use raft_proto::eraftpb::{Message, MessageType};
+
+    let config = ClientConfig {
+        tls: SharedTlsConfig::new(Some(successor.tls.clone())),
+        ..Default::default()
+    };
+    let endpoints = vec![founder.endpoint(), successor.endpoint()];
+    let before = await_endpoints(
+        zone,
+        BUDGET,
+        endpoints.iter().cloned().collect(),
+        endpoints,
+        config.clone(),
+    )
+    .await;
+    if before.leader == successor.id {
+        return;
+    }
+    assert_eq!(before.leader, founder.id);
+    let mut transfer = Message::default();
+    transfer.set_msg_type(MessageType::MsgTransferLeader);
+    transfer.from = successor.id;
+    transfer.to = founder.id;
+    let mut leader = RaftClient::connect(&founder.endpoint(), config.clone())
+        .await
+        .unwrap();
+    leader
+        .step_storage_v1(
+            transfer.write_to_bytes().unwrap(),
+            zone.into(),
+            successor.endpoint(),
+        )
+        .await
+        .unwrap();
+    let mut elected = RaftApiClient::connect(&successor.endpoint(), config)
+        .await
+        .unwrap()
+        .with_zone_id(zone.into());
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let info = elected.get_cluster_info().await.unwrap();
+            if info.is_leader && info.leader_id == successor.id {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the requested voter becomes leader");
+}
 
 fn image(data: &Path, zone: &str) -> Value {
     let dir = data.join(zone);
@@ -55,7 +137,7 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
             assert_eq!(nested.outcome, "MOUNTED");
         }
         {
-            let (_daemon, _, mut files) = open_node(&prior, root, port).await;
+            let (daemon, _, mut files) = open_node(&prior, root, port).await;
             files.create_stream("/east/events", "").await.unwrap();
             assert_eq!(
                 files.stream_write("/east/events", frame, "").await.unwrap(),
@@ -76,6 +158,8 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
                 .await
                 .unwrap();
             assert!(!nested.is_error && nested.data == frame);
+            drop(files);
+            daemon.stop().await;
         }
     }
     let data = original.join("data");
@@ -169,7 +253,7 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
         (&fork, b"second".as_slice()),
         (&original, b"first".as_slice()),
     ] {
-        let (_daemon, mut operator, mut files) = open_node(&prior, volume, port).await;
+        let (daemon, mut operator, mut files) = open_node(&prior, volume, port).await;
         let mut target = super::elected_zone(&volume.join("data"), port, "library").await;
         let barrier = target
             .get_metadata("/events", "library", true)
@@ -188,6 +272,8 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
         files.create_stream("/east/events", "").await.unwrap();
         let record = files.stream_read_at("/west/events", 0, "").await.unwrap();
         assert!(!record.is_error && record.data == expected);
+        drop((target, files, operator));
+        daemon.stop().await;
     }
     reject(&data, &evidence, "differs from its backup SHA-256");
     let mut current = evidence.clone();
@@ -207,15 +293,7 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
     let mixed_data = mixed.clone();
     let mut claims = current.clone();
     claims["base"] = image(&data, "base");
-    let inventory = json_output(inspect(&data, "root", &["--mounts"]));
-    let base_paths: Vec<String> = inventory["published_mounts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|route| route["target_zone"] == "base")
-        .map(|route| route["path"].as_str().unwrap().to_owned())
-        .collect();
-    assert!(!base_paths.is_empty());
+    let base_paths = released_base_paths(&data);
     tokio::task::spawn_blocking(move || {
         enroll_released_mounts(&retained_data, &mixed_data, &claims, &base_paths)
     })
@@ -267,25 +345,59 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
     reject(&mixed, &marked, "marked for removal");
 }
 
+fn released_base_paths(data: &Path) -> Vec<String> {
+    let inventory = json_output(inspect(data, "root", &["--mounts"]));
+    let base_paths: Vec<String> = inventory["published_mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|route| route["target_zone"] == "base")
+        .map(|route| route["path"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!base_paths.is_empty());
+    base_paths
+}
+
+fn backup(input: &Value) -> MountBackup {
+    let digest = |key: &str| {
+        hex::decode(input[key].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    };
+    MountBackup {
+        raft_sha256: digest("raft_sha256"),
+        state_sha256: digest("state_sha256"),
+    }
+}
+
+fn recovery_manager(data: &Path, zones: &[&str]) -> std::sync::Arc<nexus_raft::ZoneManager> {
+    let id = nexus_raft::distributed_coordinator::read_node_id(data)
+        .unwrap()
+        .unwrap();
+    let tls = data.join("tls");
+    nexus_raft::ZoneManager::with_node_id_opts(
+        "recovery",
+        id,
+        data.to_str().unwrap(),
+        vec![],
+        "127.0.0.1:0",
+        Some(nexus_raft::TlsFiles {
+            cert_path: tls.join("node.pem"),
+            key_path: tls.join("node-key.pem"),
+            ca_path: tls.join("ca.pem"),
+            ca_key_path: None,
+            join_token_hash: None,
+        }),
+        None,
+        None,
+        ZoneLoadPolicy::Only(zones.iter().map(|s| (*s).to_owned()).collect()),
+        true,
+    )
+    .unwrap()
+}
+
 fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_paths: &[String]) {
-    use nexus_raft::raft::{
-        mount_backup::{MountBackup, MountEnrollment, VerifiedMountParent},
-        mount_parent::{Status, VerifiedMountReplica},
-        mount_references::{Decision, Operation},
-        ZoneLoadPolicy, ZonePersistence, ZoneRaftRegistry,
-    };
-    let backup = |input: &Value| {
-        let digest = |key: &str| {
-            hex::decode(input[key].as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap()
-        };
-        MountBackup {
-            raft_sha256: digest("raft_sha256"),
-            state_sha256: digest("state_sha256"),
-        }
-    };
     let original = backup(&manifest["target"]);
     let parent_backup = backup(&manifest["parent"]);
     let source = || {
@@ -317,31 +429,10 @@ fn enroll_released_mounts(data: &Path, namesake: &Path, manifest: &Value, base_p
     .unwrap();
     let checkpoint = source();
     let restart_checkpoint = source();
-    let id = nexus_raft::distributed_coordinator::read_node_id(data)
-        .unwrap()
-        .unwrap();
-    let tls = data.join("tls");
-    let manager = nexus_raft::ZoneManager::with_node_id_opts(
-        "recovery",
-        id,
-        data.to_str().unwrap(),
-        vec![],
-        "127.0.0.1:0",
-        Some(nexus_raft::TlsFiles {
-            cert_path: tls.join("node.pem"),
-            key_path: tls.join("node-key.pem"),
-            ca_path: tls.join("ca.pem"),
-            ca_key_path: None,
-            join_token_hash: None,
-        }),
-        None,
-        None,
-        ZoneLoadPolicy::Only(vec![]),
-    )
-    .unwrap();
+    let manager = recovery_manager(data, &[]);
     let rt = manager.runtime_handle();
     let registry = manager.registry();
-    let wrong = ZoneRaftRegistry::new(namesake.into(), id);
+    let wrong = ZoneRaftRegistry::new(namesake.into(), manager.node_id());
     let rejected = wrong.open_verified_mount_target("library", original, &rt);
     assert!(rejected
         .err()

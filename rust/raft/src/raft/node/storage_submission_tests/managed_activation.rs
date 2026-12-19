@@ -23,7 +23,6 @@ async fn activate(
 #[tokio::test]
 async fn activation_commits_replica_only_and_survives_original_store_reopen() {
     let (handle, mut driver, directory) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     let original = activate(&handle, &mut driver, "original").await;
     assert_eq!(original.operation_id, "original");
     drive(&mut driver, handle.commit_replica_control(replica()))
@@ -70,7 +69,6 @@ async fn activation_commits_replica_only_and_survives_original_store_reopen() {
     )
     .unwrap();
     assert!(driver.replica_control_reader_prepared && driver.replica_control_active);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     assert_eq!(
         activate(&handle, &mut driver, "later-request").await,
         original
@@ -94,7 +92,6 @@ async fn activation_commits_replica_only_and_survives_original_store_reopen() {
 #[tokio::test]
 async fn consumed_preparation_is_rechecked_at_submission_after_configuration_roundtrip() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     let prepared = drive(&mut driver, handle.prepare_replica_control_members())
         .await
         .unwrap();
@@ -128,8 +125,6 @@ async fn consumed_preparation_is_rechecked_at_submission_after_configuration_rou
 async fn prepared_observation_cannot_activate_another_driver_with_identical_members() {
     let (a, mut a_driver, _a_directory) = node(MembershipPolicy::Managed);
     let (b, mut b_driver, _b_directory) = node(MembershipPolicy::Managed);
-    drive(&mut a_driver, a.campaign()).await.unwrap();
-    drive(&mut b_driver, b.campaign()).await.unwrap();
     let prepared = drive(&mut a_driver, a.prepare_replica_control_members())
         .await
         .unwrap();
@@ -161,7 +156,6 @@ async fn prepared_observation_cannot_activate_another_driver_with_identical_memb
 #[tokio::test]
 async fn lost_activation_reply_reconciles_the_original_operation() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     let prepared = drive(&mut driver, handle.prepare_replica_control_members())
         .await
         .unwrap();
@@ -191,7 +185,6 @@ async fn lost_activation_reply_reconciles_the_original_operation() {
 #[tokio::test]
 async fn live_snapshot_install_refreshes_the_drivers_replica_control_activation() {
     let (leader, mut source, _source_dir) = node(MembershipPolicy::Managed);
-    drive(&mut source, leader.campaign()).await.unwrap();
     let original = activate(&leader, &mut source, "live-snapshot").await;
     drive(
         &mut source,
@@ -253,7 +246,6 @@ async fn live_snapshot_install_refreshes_the_drivers_replica_control_activation(
 #[tokio::test]
 async fn active_image_requires_local_reader_before_boot_and_snapshot_admission() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
-    drive(&mut driver, handle.campaign()).await.unwrap();
     activate(&handle, &mut driver, "snapshot-original").await;
     driver.snapshot_threshold = 1;
     driver.maybe_snapshot_and_compact().await.unwrap();

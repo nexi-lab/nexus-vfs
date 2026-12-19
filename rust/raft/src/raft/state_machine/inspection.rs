@@ -1,6 +1,6 @@
 //! Read-only inspection of a stopped replica's applied namespace.
 use super::{
-    file_format, mount_references, namespace_view::NamespaceView, storage_admission,
+    file_format, namespace_view::NamespaceView, storage_admission, volume_identity,
     TREE_CONTROL_STATE,
 };
 use crate::raft::{zone_persistence::ColdRead, RaftError, RaftStorage, Result, ZonePersistence};
@@ -10,6 +10,7 @@ use redb::{ReadOnlyTable, TableDefinition};
 use serde::Serialize;
 
 pub(crate) mod file_backup;
+pub(super) mod replica;
 
 #[derive(Serialize)]
 pub(super) struct Position {
@@ -154,31 +155,42 @@ fn visit_regular_heads(
     mut visit: impl FnMut(&str, &[u8], FileMetadata) -> Result<()>,
 ) -> Result<FileRecordSource> {
     with_namespace(replica, |position, view, rows| {
-        let physical_target =
-            mount_references::target_in(rows)?.map(|id| uuid::Uuid::from_bytes(id).to_string());
-        let publication = match view
-            .transaction()
-            .open_table(TableDefinition::<&[u8], &[u8]>::new(file_format::TABLE))
-        {
-            Ok(files) => files
-                .get(file_format::ZONE_PUBLICATION)
-                .map_err(failed)?
-                .map(|row| file_format::FileActivation::decode(row.value()))
-                .transpose()?
-                .map(|selection| uuid::Uuid::from_bytes(selection.lineage).to_string()),
-            Err(redb::TableError::TableDoesNotExist(_)) => None,
-            Err(error) => return Err(failed(error)),
-        };
-        visit_entries(&position.zone, view, |path, bytes, row| {
-            if row.entry_type == DT_REG {
-                visit(path, bytes, row)?;
-            }
-            Ok(())
-        })?;
-        Ok(FileRecordSource {
-            position,
-            physical_target,
-            publication,
-        })
+        regular_heads_at(position, view, rows, &mut visit)
+    })
+}
+
+type VisitHead<'a> = dyn FnMut(&str, &[u8], FileMetadata) -> Result<()> + 'a;
+
+fn regular_heads_at(
+    position: Position,
+    view: &NamespaceView,
+    rows: &ReadOnlyTable<&'static [u8], &'static [u8]>,
+    visit: &mut VisitHead<'_>,
+) -> Result<FileRecordSource> {
+    let physical_target = volume_identity::physical_state_in(rows)?
+        .map(|(id, _)| uuid::Uuid::from_bytes(id).to_string());
+    let publication = match view
+        .transaction()
+        .open_table(TableDefinition::<&[u8], &[u8]>::new(file_format::TABLE))
+    {
+        Ok(files) => files
+            .get(file_format::ZONE_PUBLICATION)
+            .map_err(failed)?
+            .map(|row| file_format::FileActivation::decode(row.value()))
+            .transpose()?
+            .map(|selection| uuid::Uuid::from_bytes(selection.lineage).to_string()),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(error) => return Err(failed(error)),
+    };
+    visit_entries(&position.zone, view, |path, bytes, row| {
+        if row.entry_type == DT_REG {
+            visit(path, bytes, row)?;
+        }
+        Ok(())
+    })?;
+    Ok(FileRecordSource {
+        position,
+        physical_target,
+        publication,
     })
 }

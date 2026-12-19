@@ -321,7 +321,7 @@ async fn a_snapshot_installs_over_a_link_too_slow_for_one_message() {
     transfers.start(route, message.clone());
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -379,7 +379,7 @@ async fn a_dropped_connection_resumes_from_the_receivers_offset() {
     }
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -454,7 +454,7 @@ async fn production_pacing_resumes_at_eight_kib_per_second() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "{:?}",
         report.outcome
     );
@@ -600,7 +600,7 @@ async fn a_snapshot_larger_than_the_message_bound_installs() {
     );
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -632,7 +632,7 @@ async fn a_slice_may_take_longer_than_a_default_channel_allows() {
     transfers.start(route(link.endpoint()), snapshot.message());
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -754,7 +754,7 @@ async fn an_authenticated_transfer_is_bound_to_its_sender() {
     transfers.start(route_as(SENDER), snapshot.message());
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -809,6 +809,13 @@ impl Forgetful {
 
 #[tonic::async_trait]
 impl wire::zone_transport_service_server::ZoneTransportService for Forgetful {
+    async fn get_log_codecs(
+        &self,
+        _request: tonic::Request<wire::GetLogCodecsRequest>,
+    ) -> std::result::Result<tonic::Response<wire::GetLogCodecsResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
     async fn withdraw_mount(
         &self,
         _request: tonic::Request<wire::MountWithdrawalCall>,
@@ -820,6 +827,13 @@ impl wire::zone_transport_service_server::ZoneTransportService for Forgetful {
         &self,
         _request: tonic::Request<wire::MountWithdrawalCall>,
     ) -> std::result::Result<tonic::Response<wire::MountWithdrawalSelection>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
+    async fn establish_mount_parent(
+        &self,
+        _request: tonic::Request<wire::EstablishMountParentRequest>,
+    ) -> std::result::Result<tonic::Response<wire::MountParentResult>, tonic::Status> {
         Err(tonic::Status::unimplemented("snapshot test service"))
     }
 
@@ -967,7 +981,7 @@ async fn a_receiver_that_lost_its_bytes_is_sent_them_again() {
     transfers.start(route(endpoint), snapshot.message());
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -1075,7 +1089,7 @@ async fn a_peer_that_gains_the_rpc_is_delivered_to_by_the_same_transfer() {
     receiver.without_the_rpc.store(false, Ordering::SeqCst);
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -1187,7 +1201,7 @@ async fn a_stalled_transfer_is_resumed_by_the_next_snapshot_message() {
     transfers.start(route, snapshot.message());
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -1220,7 +1234,7 @@ async fn a_newer_snapshot_replaces_the_running_transfer() {
     transfers.start(route, newer.message());
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -1271,7 +1285,7 @@ async fn a_transfer_raft_no_longer_awaits_ends_unreported() {
     transfers.retain_awaited(|_, _| false);
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );

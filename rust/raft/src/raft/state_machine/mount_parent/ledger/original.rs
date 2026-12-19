@@ -7,13 +7,23 @@ impl FullStateMachine {
         parent: &Parent,
         backup: [u8; 32],
     ) -> Result<Option<bool>> {
-        let Some(owner) = self.mount_parent_identity()? else {
+        let txn = self.control_state.raw_db().begin_read().map_err(failed)?;
+        let rows = txn
+            .open_table(TableDefinition::new(self.control_state.name()))
+            .map_err(failed)?;
+        Self::original_parent_matches_in(&rows, parent, backup)
+    }
+
+    pub(in crate::raft::state_machine) fn original_parent_matches_in(
+        rows: &impl ReadableTable<&'static [u8], &'static [u8]>,
+        parent: &Parent,
+        backup: [u8; 32],
+    ) -> Result<Option<bool>> {
+        let Some(owner) = read::<Parent>(rows, &identity_key())? else {
             return Ok(None);
         };
         Ok(Some(
-            &owner == parent
-                && self.control_state.get(&original_backup_key())?.as_deref()
-                    == Some(backup.as_slice()),
+            &owner == parent && read::<[u8; 32]>(rows, &original_backup_key())? == Some(backup),
         ))
     }
 
@@ -32,11 +42,10 @@ impl FullStateMachine {
         let rows = txn
             .open_table(TableDefinition::new(self.control_state.name()))
             .map_err(failed)?;
-        let Some(owner) = read::<Parent>(&rows, &identity_key())? else {
-            return Ok(None);
-        };
-        if &owner != parent || read::<[u8; 32]>(&rows, &original_backup_key())? != Some(*backup) {
-            return Ok(Some(Outcome::new(Status::WrongParent)));
+        match Self::original_parent_matches_in(&rows, parent, *backup)? {
+            None => return Ok(None),
+            Some(false) => return Ok(Some(Outcome::new(Status::WrongParent))),
+            Some(true) => {}
         }
         let Some(id) = read::<u64>(&rows, &slot_key(path))? else {
             return Ok(None);
@@ -131,7 +140,7 @@ impl FullStateMachine {
         let fact = Generation {
             path: path.clone(),
             selection: selection.clone(),
-            original_image: Some(*image),
+            origin: Origin::Original(*image),
             grant: None,
             release: Release::Idle,
         };
@@ -182,7 +191,7 @@ impl FullStateMachine {
                         .metadata
                         .get(&fact.path)
                         .map(|raw| *blake3::hash(raw).as_bytes())
-                        != fact.original_image
+                        != fact.origin.original_image()
                 {
                     return Err(failed("snapshot changes a reserved original mount row"));
                 }

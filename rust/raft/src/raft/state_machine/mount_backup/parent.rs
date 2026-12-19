@@ -14,6 +14,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 /// The committed enrollment the custodian expects on the live group.
+#[derive(Clone, Copy)]
 pub enum MountEnrollment {
     /// A parent that has already adopted a route from this backup.
     Parent,
@@ -30,23 +31,7 @@ pub struct VerifiedMountParent {
 
 impl VerifiedMountParent {
     pub(in crate::raft) fn new(source: VerifiedMountReplica, group: Arc<ZoneHandle>) -> Self {
-        let digest = source.backup();
-        let zone = source.zone();
-        let backup: [u8; 32] = Sha256::new()
-            .chain_update(b"nexus.mount-parent.backup.v1\0")
-            .chain_update(zone.as_bytes())
-            .chain_update(digest.raft_sha256)
-            .chain_update(digest.state_sha256)
-            .finalize()
-            .into();
-        let mut short = [0; 16];
-        short.copy_from_slice(&backup[..16]);
-        let owner = Parent {
-            zone: zone.into(),
-            id: *uuid::Builder::from_custom_bytes(short)
-                .into_uuid()
-                .as_bytes(),
-        };
+        let (owner, backup) = source.backup().parent_identity(source.zone());
         Self {
             source,
             group,
@@ -170,7 +155,14 @@ impl VerifiedMountParent {
             image,
         };
         let observed = || node.confirmed_read(|sm| sm.original_mount_outcome(&original));
-        let mut outcome = match observed().await? {
+        let prior = observed().await?;
+        if prior
+            .as_ref()
+            .is_none_or(|outcome| outcome.status == Status::Pending)
+        {
+            node.lead_original_recovery().await?;
+        }
+        let mut outcome = match prior {
             Some(outcome) => outcome,
             None => {
                 node.commit_parent_mount(Operation::AdoptOriginal(original.clone()))
@@ -198,5 +190,67 @@ impl VerifiedMountParent {
             }
         }
         Ok(outcome)
+    }
+}
+
+impl MountBackup {
+    fn parent_identity(&self, zone: &str) -> (Parent, [u8; 32]) {
+        let backup: [u8; 32] = Sha256::new()
+            .chain_update(b"nexus.mount-parent.backup.v1\0")
+            .chain_update(zone.as_bytes())
+            .chain_update(self.raft_sha256)
+            .chain_update(self.state_sha256)
+            .finalize()
+            .into();
+        let mut short = [0; 16];
+        short.copy_from_slice(&backup[..16]);
+        (
+            Parent {
+                zone: zone.into(),
+                id: *uuid::Builder::from_custom_bytes(short)
+                    .into_uuid()
+                    .as_bytes(),
+            },
+            backup,
+        )
+    }
+
+    /// Return the UUID already enrolled for this exact stopped target cut.
+    pub fn enrolled_target_at(
+        &self,
+        working: &crate::raft::ZonePersistence,
+    ) -> Result<Option<Uuid>> {
+        use crate::raft::state_machine::{inspection, mount_references, FullStateMachine};
+        working.require_retained_backup()?;
+        inspection::with_namespace(working, |position, _, rows| {
+            let Some(target) = mount_references::target_in(rows)? else {
+                return Ok(None);
+            };
+            let op = TargetOp::EnrollOriginal {
+                target,
+                backup: self.commitment(&position.zone),
+            };
+            Ok(FullStateMachine::receipt_in(rows, op)?
+                .filter(|r| r.decision == Decision::Accepted)
+                .map(|_| Uuid::from_bytes(target)))
+        })
+    }
+
+    /// Check the stopped replica before choosing the cold-open or committed-resume path.
+    /// The running group confirms custody again through Raft before adopting a route.
+    pub fn enrolled_at(
+        &self,
+        working: &crate::raft::ZonePersistence,
+        enrollment: MountEnrollment,
+    ) -> Result<bool> {
+        use crate::raft::state_machine::{inspection, FullStateMachine};
+        if let MountEnrollment::Target(id) = enrollment {
+            return Ok(self.enrolled_target_at(working)? == Some(id));
+        }
+        working.require_retained_backup()?;
+        inspection::with_namespace(working, |position, _, rows| {
+            let (parent, backup) = self.parent_identity(&position.zone);
+            Ok(FullStateMachine::original_parent_matches_in(rows, &parent, backup)? == Some(true))
+        })
     }
 }

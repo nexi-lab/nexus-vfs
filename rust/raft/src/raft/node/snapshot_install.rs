@@ -46,11 +46,21 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             let application = self.state_machine.clone();
             let is_witness = self.config.is_witness;
             let policy = self.config.membership_policy;
+            let mask = self.member_reader_mask.clone();
             let readers = StorageReaders::for_member(
                 self.replica_control_reader_prepared,
                 self.member_reader_mask.load(Ordering::Acquire),
             );
             let worker = tokio::task::spawn_blocking(move || {
+                let reader = crate::raft::MemberReader::MetadataPresence;
+                let mut readers = readers;
+                if !readers.metadata_presence
+                    && crate::raft::state_machine::snapshot_selects_metadata_presence(&image.data)?
+                {
+                    log.prepare_local_reader(reader)?;
+                    mask.fetch_or(reader as u16, Ordering::Release);
+                    readers.metadata_presence = true;
+                }
                 log.apply_snapshot(&image)?;
                 if image.data.is_empty() && !is_witness {
                     return Ok(None);

@@ -5,6 +5,8 @@
 //! a single-zone deployment is simply a registry with one zone.
 
 mod journaled_mount;
+mod journaled_transfer;
+mod mount_parent;
 mod mount_transfer;
 mod mount_withdrawal;
 
@@ -43,6 +45,23 @@ use crate::blob_fetcher::BlobFetcherSlot;
 use crate::ca_issuer::{AgentBundle, CaIssuerSlot, LocalNodeRenewerSlot, NOT_CA_HOLDER};
 use crate::foreign_ca_registrar::ForeignCaRegistrarSlot;
 use crate::key_minter::{KeyMinterSlot, MintKeyParams};
+
+fn query_result<T>(
+    value: crate::raft::Result<T>,
+    encode: impl FnOnce(T) -> ProtoQueryResultVariant,
+) -> RaftQueryResponse {
+    match value {
+        Ok(value) => RaftQueryResponse {
+            success: true,
+            result: Some(encode(value)),
+            ..Default::default()
+        },
+        Err(error) => RaftQueryResponse {
+            error: Some(error.to_string()),
+            ..Default::default()
+        },
+    }
+}
 
 fn session_credential_response(
     result: std::result::Result<AgentBundle, String>,
@@ -553,6 +572,7 @@ fn parse_raft_message(
     raft::eraftpb::Message::parse_from_bytes(bytes).map_err(|error| StepMessageResponse {
         success: false,
         error: Some(format!("Failed to deserialize raft message: {error}")),
+        ..Default::default()
     })
 }
 
@@ -626,17 +646,25 @@ async fn step_raft_message<S: crate::raft::StateMachine + Send + Sync + 'static>
         }
     }
 
-    if let Err(e) = node.step_transport(msg, protocol).await {
-        return Ok(Response::new(StepMessageResponse {
-            success: false,
-            error: Some(format!("Failed to step message: {}", e)),
-        }));
-    }
-
-    Ok(Response::new(StepMessageResponse {
-        success: true,
-        error: None,
-    }))
+    let response = match node.step_transport(msg, protocol).await {
+        Ok(replies) => StepMessageResponse {
+            success: true,
+            error: None,
+            replication_replies: replies
+                .into_iter()
+                .map(|reply| {
+                    reply
+                        .write_to_bytes()
+                        .map_err(|_| Status::internal("failed to encode replication reply"))
+                })
+                .collect::<std::result::Result<_, _>>()?,
+        },
+        Err(error) => StepMessageResponse {
+            error: Some(format!("Failed to step message: {error}")),
+            ..Default::default()
+        },
+    };
+    Ok(Response::new(response))
 }
 
 // =============================================================================
@@ -657,6 +685,19 @@ async fn prepare_replica_control_reader<S: crate::raft::StateMachine + Send + Sy
     }))
 }
 
+/// The readers this member prepares for itself when the log first needs them.
+/// A member whose store has to stay in the released format offers none, so a
+/// leader that asks cannot select one for the group.
+fn log_codecs(node_id: u64, upgradable: bool) -> Response<super::proto::GetLogCodecsResponse> {
+    Response::new(super::proto::GetLogCodecsResponse {
+        node_id,
+        readers: upgradable
+            .then_some(super::proto::StorageReader::MetadataPresence as i32)
+            .into_iter()
+            .collect(),
+    })
+}
+
 fn requested_storage_reader(
     requested: i32,
     local_only: bool,
@@ -672,6 +713,9 @@ fn requested_storage_reader(
                         | crate::raft::MemberReader::PrivateMounts
                         | crate::raft::MemberReader::OriginalMountTarget
                         | crate::raft::MemberReader::OriginalMountAdoption
+                        | crate::raft::MemberReader::FoundingMountGrants
+                        | crate::raft::MemberReader::OriginalMountReconciliation
+                        | crate::raft::MemberReader::MetadataPresence
                 ))
                 && StorageReader::from(reader) as i32 == requested
         })
@@ -760,11 +804,6 @@ impl ZoneTransportServiceImpl {
         if !self.registry.permits_automatic_zone_join() {
             return Err(Status::not_found("zone is not admitted on this runtime"));
         }
-        if self.registry.is_auto_join_suppressed(zone_id) {
-            return Err(Status::not_found(format!(
-                "zone '{zone_id}' was recently removed on this node"
-            )));
-        }
         if !self.registry.is_resident(contracts::ROOT_ZONE_ID) {
             return Err(Status::not_found(format!(
                 "zone '{zone_id}' not found on this node"
@@ -774,8 +813,13 @@ impl ZoneTransportServiceImpl {
         // admission and membership rules.
         let handle = tokio::runtime::Handle::current();
         self.registry
-            .join_zone(zone_id, learner, &handle)
-            .map_err(|e| Status::internal(format!("failed to auto-join zone '{zone_id}': {e}")))
+            .join_zone_from_ingress(zone_id, learner, &handle)
+            .map_err(|error| match error {
+                crate::raft::SetupError::Refused(refusal) => Status::not_found(refusal),
+                crate::raft::SetupError::Failed(error) => {
+                    Status::internal(format!("failed to auto-join zone '{zone_id}': {error}"))
+                }
+            })
     }
 
     /// Admit a caller at a step boundary, before its payload is parsed.
@@ -868,6 +912,22 @@ impl ZoneTransportServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for ZoneTransportServiceImpl {
+    async fn get_log_codecs(
+        &self,
+        request: Request<super::proto::GetLogCodecsRequest>,
+    ) -> std::result::Result<Response<super::proto::GetLogCodecsResponse>, Status> {
+        super::node_authority::authorize_data_zone(
+            request.extensions(),
+            &self.registry,
+            &request.get_ref().zone_id,
+        )?;
+        let zone = &request.get_ref().zone_id;
+        Ok(log_codecs(
+            self.registry.node_id_for_zone(zone),
+            self.registry.storage_upgradable(zone),
+        ))
+    }
+
     async fn withdraw_mount(
         &self,
         request: Request<super::proto::MountWithdrawalCall>,
@@ -877,6 +937,7 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
             mount_withdrawal::withdraw_mount(&self.registry, peer, request.into_inner()).await?;
         Ok(Response::new(super::proto::QueuedMountConfirmation {
             confirmed: result,
+            ..Default::default()
         }))
     }
 
@@ -891,6 +952,16 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
         Ok(Response::new(result))
     }
 
+    async fn establish_mount_parent(
+        &self,
+        request: Request<super::proto::EstablishMountParentRequest>,
+    ) -> std::result::Result<Response<super::proto::MountParentResult>, Status> {
+        let peer = super::node_authority::control_node_id(request.extensions())?;
+        let result =
+            mount_parent::establish(&self.registry, peer, request.into_inner().zone_id).await?;
+        Ok(Response::new(result))
+    }
+
     async fn advance_journaled_mount(
         &self,
         request: Request<super::proto::JournaledMountRequest>,
@@ -899,9 +970,7 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
         let result =
             journaled_mount::advance_journaled_mount(&self.registry, peer, request.into_inner())
                 .await?;
-        Ok(Response::new(super::proto::QueuedMountConfirmation {
-            confirmed: result,
-        }))
+        Ok(Response::new(result))
     }
 
     async fn resolve_mount_target(
@@ -925,6 +994,7 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
                 .await?;
         Ok(Response::new(super::proto::QueuedMountConfirmation {
             confirmed,
+            ..Default::default()
         }))
     }
 
@@ -938,6 +1008,7 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
                 .await?;
         Ok(Response::new(super::proto::QueuedMountConfirmation {
             confirmed,
+            ..Default::default()
         }))
     }
 
@@ -955,6 +1026,7 @@ impl ZoneTransportService for ZoneTransportServiceImpl {
                 .await?;
         Ok(Response::new(super::proto::QueuedMountConfirmation {
             confirmed,
+            ..Default::default()
         }))
     }
 
@@ -1248,9 +1320,64 @@ struct ZoneApiServiceImpl {
     local_node_renewer_slot: Option<LocalNodeRenewerSlot>,
 }
 
+fn proposal_response(
+    result: crate::raft::Result<CommandResult>,
+    node: &ZoneConsensus<FullStateMachine>,
+) -> std::result::Result<Response<ProposeResponse>, Status> {
+    // A success names the index this node had applied when the command
+    // resolved, which covers the command's own entry: a forwarding
+    // follower waits for its replica to apply through it before it tells
+    // its caller the write is visible.
+    let committed = match result {
+        Ok(result) => Ok((result, Some(node.applied_index()))),
+        // Relayed by this node for its caller: the commit is the answer;
+        // this node's own replica lag is not the caller's.
+        Err(RaftError::CommittedNotVisible { index, result, .. }) => Ok((*result, index)),
+        Err(error) => Err(error),
+    };
+    match committed {
+        Ok((result, applied_index)) => {
+            let proto_result = command_result_to_proto(&result);
+            Ok(Response::new(ProposeResponse {
+                rejected_before_submission: false,
+                success: true,
+                error: None,
+                leader_address: None,
+                result: Some(proto_result),
+                applied_index,
+            }))
+        }
+        Err(RaftError::NotLeader { leader_hint }) => {
+            // `leader_hint` is already the operator-form host:port
+            // string of the known leader (or None); no peer_map
+            // lookup needed.  See RaftError::NotLeader docstring.
+            Ok(Response::new(ProposeResponse {
+                rejected_before_submission: false,
+                success: false,
+                error: Some(super::NOT_LEADER_ERROR.to_string()),
+                leader_address: leader_hint,
+                result: None,
+                applied_index: None,
+            }))
+        }
+        Err(RaftError::ProposalRejected(reason)) => {
+            Ok(Response::new(super::proposal_refusal(reason)))
+        }
+        Err(e) => Ok(Response::new(ProposeResponse {
+            rejected_before_submission: false,
+            success: false,
+            error: Some(format!("Proposal failed: {}", e)),
+            leader_address: None,
+            result: None,
+            applied_index: None,
+        })),
+    }
+}
+
 #[path = "server/replica_join.rs"]
 mod replica_join;
 mod snapshot_assembly;
+mod zone_operation;
 
 impl ZoneApiServiceImpl {
     async fn blob_response(
@@ -1416,6 +1543,9 @@ impl ZoneApiService for ZoneApiServiceImpl {
 
         // Deserialize command: prefer raw_command (bincode, from internal forwarding)
         // over proto command (from external clients).
+        if let Some(intent) = &req.zone_operation {
+            return zone_operation::forward(&node, caller, &req, intent).await;
+        }
         let cmd = if !req.raw_command.is_empty() {
             match bincode::deserialize::<Command>(&req.raw_command) {
                 Ok(c) => c,
@@ -1431,7 +1561,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
                 Some(cmd) => cmd,
                 None => {
                     return Ok(Response::new(super::proposal_refusal(
-                        "No command provided".to_string(),
+                        super::NO_COMMAND_ERROR.to_string(),
                     )));
                 }
             };
@@ -1463,7 +1593,8 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     "file proposals must be forwarded by a zone member",
                 ));
             }
-        } else if cmd.storage_protocol().is_some() {
+        } else if cmd.storage_protocol().is_some() && !matches!(cmd, Command::CreateMetadata { .. })
+        {
             return Err(Status::unimplemented(
                 "conditional metadata proposals are not activated",
             ));
@@ -1472,6 +1603,19 @@ impl ZoneApiService for ZoneApiServiceImpl {
             node.is_replication_member(id)
         })
         .map_err(Status::permission_denied)?;
+        if req.forwarded {
+            if let Command::PutControlState {
+                namespace,
+                key,
+                value,
+                if_absent: false,
+            } = &cmd
+            {
+                if namespace == contracts::CONTROL_NS_ZONE_OPS {
+                    return zone_operation::forward_terminal_row(&node, caller, key, value).await;
+                }
+            }
+        }
         // An admitted original registration is the caller's own statement of
         // how to reach it: route to it now, so members that restarted without
         // records can elect the leader that will commit them.
@@ -1491,54 +1635,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
             node.propose(cmd).await
         };
 
-        // A success names the index this node had applied when the command
-        // resolved, which covers the command's own entry: a forwarding
-        // follower waits for its replica to apply through it before it tells
-        // its caller the write is visible.
-        let committed = match result {
-            Ok(result) => Ok((result, Some(node.applied_index()))),
-            // Relayed by this node for its caller: the commit is the answer;
-            // this node's own replica lag is not the caller's.
-            Err(RaftError::CommittedNotVisible { index, result, .. }) => Ok((*result, index)),
-            Err(error) => Err(error),
-        };
-        match committed {
-            Ok((result, applied_index)) => {
-                let proto_result = command_result_to_proto(&result);
-                Ok(Response::new(ProposeResponse {
-                    rejected_before_submission: false,
-                    success: true,
-                    error: None,
-                    leader_address: None,
-                    result: Some(proto_result),
-                    applied_index,
-                }))
-            }
-            Err(RaftError::NotLeader { leader_hint }) => {
-                // `leader_hint` is already the operator-form host:port
-                // string of the known leader (or None); no peer_map
-                // lookup needed.  See RaftError::NotLeader docstring.
-                Ok(Response::new(ProposeResponse {
-                    rejected_before_submission: false,
-                    success: false,
-                    error: Some(super::NOT_LEADER_ERROR.to_string()),
-                    leader_address: leader_hint,
-                    result: None,
-                    applied_index: None,
-                }))
-            }
-            Err(RaftError::ProposalRejected(reason)) => {
-                Ok(Response::new(super::proposal_refusal(reason)))
-            }
-            Err(e) => Ok(Response::new(ProposeResponse {
-                rejected_before_submission: false,
-                success: false,
-                error: Some(format!("Proposal failed: {}", e)),
-                leader_address: None,
-                result: None,
-                applied_index: None,
-            })),
-        }
+        proposal_response(result, &node)
     }
 
     /// Handle a client query (read operation).
@@ -1552,7 +1649,83 @@ impl ZoneApiService for ZoneApiServiceImpl {
             &request.get_ref().zone_id,
         )?;
         let submitted = request.get_ref();
-        let occupancy = if let Some(ProtoQueryVariant::GetLockOccupancy(batch)) =
+        if let Some(ProtoQueryVariant::GetPublishedMount(slot)) =
+            submitted.query.as_ref().and_then(|q| q.query.as_ref())
+        {
+            let peer = super::node_authority::control_node_id(request.extensions())?;
+            slot.authorize(&self.registry, peer, &submitted.zone_id)
+                .await?;
+        }
+        if let Some(ProtoQueryVariant::InspectMountSlot(slot)) =
+            submitted.query.as_ref().and_then(|q| q.query.as_ref())
+        {
+            let peer = super::node_authority::control_node_id(request.extensions())?;
+            if !submitted.read_from_leader {
+                return Err(Status::invalid_argument(
+                    "mount slot inspection requires a leader read",
+                ));
+            }
+            let result =
+                mount_parent::inspect_slot(&self.registry, peer, &submitted.zone_id, slot).await?;
+            return Ok(Response::new(QueryResponse {
+                success: true,
+                result: Some(RaftQueryResponse {
+                    success: true,
+                    result: Some(ProtoQueryResultVariant::MountSlot(result)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+        }
+        if matches!(
+            submitted.query.as_ref().and_then(|q| q.query.as_ref()),
+            Some(ProtoQueryVariant::GetMountTarget(_))
+        ) && self.registry.deletion_outranks_disk(&submitted.zone_id)
+        {
+            // A retired local copy cannot vouch for the target. An ingress
+            // without that copy can still look for the original UUID elsewhere.
+            if self.registry.hosts(&submitted.zone_id)
+                || submitted.read_from_leader
+                || super::MountAuthority::requested(
+                    submitted.query.as_ref().and_then(|q| q.query.as_ref()),
+                )
+                .is_none()
+            {
+                return Err(Status::failed_precondition(
+                    "local mount target was retired",
+                ));
+            }
+        }
+        let physical = super::MountAuthority::requested(
+            submitted.query.as_ref().and_then(|q| q.query.as_ref()),
+        );
+        let expected = if let Some((authority, bytes)) = physical {
+            contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, &submitted.zone_id)
+                .map_err(|_| Status::invalid_argument("invalid mount zone"))?;
+            let expected = uuid::Uuid::from_slice(bytes)
+                .ok()
+                .filter(|id| !id.is_nil())
+                .ok_or_else(|| Status::invalid_argument("expected a non-nil mount UUID"))?;
+            if !submitted.read_from_leader && !self.registry.hosts(&submitted.zone_id) {
+                let peer = super::node_authority::control_node_id(request.extensions())?;
+                authority
+                    .locate(&self.registry, &submitted.zone_id, expected, peer, false)
+                    .await?;
+                return Ok(Response::new(QueryResponse {
+                    success: true,
+                    result: Some(RaftQueryResponse {
+                        success: true,
+                        result: Some(authority.value(expected)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }));
+            }
+            Some(authority.value(expected))
+        } else {
+            None
+        };
+        if let Some(ProtoQueryVariant::GetLockOccupancy(batch)) =
             submitted.query.as_ref().and_then(|q| q.query.as_ref())
         {
             super::node_authority::require_authenticated_control_node(request.extensions())?;
@@ -1568,10 +1741,11 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     "supply 1 through 256 nonempty lock keys",
                 ));
             }
-            true
-        } else {
-            false
-        };
+        }
+        let published = matches!(
+            submitted.query.as_ref().and_then(|q| q.query.as_ref()),
+            Some(ProtoQueryVariant::GetPublishedMount(_))
+        );
         let req = request.into_inner();
         let node = get_zone_node(&self.registry, &req.zone_id)?;
 
@@ -1581,15 +1755,20 @@ impl ZoneApiService for ZoneApiServiceImpl {
             req.read_from_leader
         );
 
-        let occupancy_term = occupancy.then(|| node.term());
+        let leader_term = req.read_from_leader.then(|| node.term());
         // Provisioning uses this result as evidence of the owning zone's current
         // selection. Even clients that omit the generic read flag need a quorum.
-        let leader_read = req.read_from_leader
+        let quorum_read = req.read_from_leader
             || matches!(
                 req.query.as_ref().and_then(|q| q.query.as_ref()),
-                Some(ProtoQueryVariant::GetFilePublication(_))
+                Some(
+                    ProtoQueryVariant::GetFilePublication(_)
+                        | ProtoQueryVariant::GetMountTarget(_)
+                        | ProtoQueryVariant::GetMountParent(_)
+                        | ProtoQueryVariant::GetPublishedMount(_)
+                )
             );
-        if leader_read && !node.is_leader() {
+        if req.read_from_leader && !node.is_leader() {
             let peers = self.registry.get_peers(&req.zone_id).unwrap_or_default();
             let leader_addr = node
                 .leader_id()
@@ -1616,21 +1795,43 @@ impl ZoneApiService for ZoneApiServiceImpl {
         };
 
         let evaluate = |sm: &FullStateMachine| match proto_query.query {
-            Some(ProtoQueryVariant::GetFilePublication(_)) => match sm.file_publication_lineage() {
-                Ok(lineage) => RaftQueryResponse {
-                    success: true,
-                    result: Some(ProtoQueryResultVariant::FilePublication(
+            Some(ProtoQueryVariant::GetFilePublication(_)) => {
+                query_result(sm.file_publication_lineage(), |lineage| {
+                    ProtoQueryResultVariant::FilePublication(
                         super::proto::nexus::raft::FilePublicationResult {
                             lineage: lineage.map(Vec::from),
                         },
-                    )),
-                    ..Default::default()
+                    )
+                })
+            }
+            Some(ProtoQueryVariant::GetMountParent(_)) => query_result(
+                sm.mount_namespace(&req.zone_id).map(|ns| ns.id()),
+                |parent_id| {
+                    ProtoQueryResultVariant::MountParent(
+                        super::proto::nexus::raft::MountParentResult {
+                            parent_id: parent_id.map(Vec::from),
+                        },
+                    )
                 },
-                Err(error) => RaftQueryResponse {
-                    error: Some(error.to_string()),
-                    ..Default::default()
-                },
-            },
+            ),
+            Some(ProtoQueryVariant::GetMountTarget(query)) => {
+                let target = if query.include_founding {
+                    sm.physical_volume_id()
+                } else {
+                    sm.grant_target()
+                };
+                query_result(target, |target_id| {
+                    ProtoQueryResultVariant::MountTarget(
+                        super::proto::nexus::raft::MountTargetResult {
+                            target_id: target_id.map(Vec::from),
+                        },
+                    )
+                })
+            }
+            Some(ProtoQueryVariant::GetPublishedMount(slot)) => query_result(
+                slot.observe(sm, &req.zone_id),
+                ProtoQueryResultVariant::PublishedMount,
+            ),
             Some(ProtoQueryVariant::GetMetadata(gm)) => match sm.get_metadata(&gm.path) {
                 Ok(Some(data)) => {
                     let metadata =
@@ -1734,14 +1935,14 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     result: None,
                 },
             },
-            None => RaftQueryResponse {
+            None | Some(ProtoQueryVariant::InspectMountSlot(_)) => RaftQueryResponse {
                 success: false,
                 error: Some("Unknown query type".to_string()),
                 result: None,
             },
         };
 
-        let query_result = if leader_read {
+        let query_result = if quorum_read {
             tokio::time::timeout(
                 crate::raft::REPLICA_READ_BUDGET,
                 node.read_linearizable(evaluate),
@@ -1753,12 +1954,22 @@ impl ZoneApiService for ZoneApiServiceImpl {
             node.with_state_machine(evaluate).await
         };
 
-        if occupancy_term.is_some_and(|term| !node.is_leader() || node.term() != term) {
+        if leader_term.is_some_and(|term| !node.is_leader() || node.term() != term) {
             return Err(Status::unavailable(
-                "leadership changed during the lock observation",
+                "leadership changed during the zone query",
             ));
         }
 
+        if published && !node.is_replication_member(node.id()) {
+            return Err(Status::failed_precondition(
+                "responding node is outside the mount parent",
+            ));
+        }
+        if query_result.success && expected.is_some() && query_result.result != expected {
+            return Err(Status::failed_precondition(
+                "zone has a different physical mount identity",
+            ));
+        }
         let error = query_result.error.clone();
         Ok(Response::new(QueryResponse {
             success: query_result.success,
@@ -1932,7 +2143,12 @@ impl ZoneApiService for ZoneApiServiceImpl {
                     cluster_config(&addresses, &membership.voters, &membership.learners),
                 )));
             };
-            if let Err(e) = node.propose_conf_change(change, req.node_id, ctx).await {
+            // A change that applies after the read above makes this one stale:
+            // the leader refuses it and the joiner's next round decides again.
+            if let Err(e) = node
+                .propose_conf_change_from(&membership, change, req.node_id, ctx)
+                .await
+            {
                 return Ok(Response::new(fail(e)));
             }
             if change == ConfChangeType::AddNode {
@@ -2989,6 +3205,8 @@ pub struct WitnessZoneRegistry {
     self_address: String,
     /// Set by [`Self::shutdown`]: no zone opens, and boot joins stop.
     closed: std::sync::atomic::AtomicBool,
+    /// Refused until the witness's operator allows it; shared with every store.
+    storage_upgrade: crate::raft::StorageUpgrade,
     /// Serializes ``auto_join_zone`` so concurrent step_messages from
     /// multiple data nodes for the same fresh zone don't both pass the
     /// ``zones.get()`` check, both call ``setup_witness_zone``, and
@@ -3020,8 +3238,24 @@ impl WitnessZoneRegistry {
             peers: Vec::new(),
             self_address: String::new(),
             closed: std::sync::atomic::AtomicBool::new(false),
+            storage_upgrade: crate::raft::StorageUpgrade::refused(),
             auto_join_lock: parking_lot::Mutex::new(()),
         }
+    }
+
+    /// Let this witness's stores leave the format the previous release reads.
+    pub fn allow_storage_upgrade(&self) {
+        self.storage_upgrade.allow();
+    }
+
+    /// Whether this witness's replica of `zone_id` may hold what the previous
+    /// release cannot read. A replica not yet open here follows the witness.
+    fn storage_upgradable(&self, zone_id: &str) -> bool {
+        self.storage_upgrade.is_allowed()
+            || self
+                .zones
+                .get(zone_id)
+                .is_some_and(|entry| entry.node.storage_upgradable())
     }
 
     /// Set the cluster peer addresses (called after parsing NEXUS_PEERS).
@@ -3220,8 +3454,11 @@ impl WitnessZoneRegistry {
         runtime_handle: &tokio::runtime::Handle,
     ) -> Result<ZoneConsensus<WitnessStateMachine>> {
         let zone_path = self.base_path.join(zone_id);
-        let (raft_storage, store) =
-            super::open_zone_stores(&zone_path, super::ReplicaOpen::CreateIfVacant)?;
+        let (raft_storage, store) = super::open_zone_stores(
+            &zone_path,
+            super::ReplicaOpen::CreateIfVacant,
+            self.storage_upgrade.clone(),
+        )?;
         let state_machine = WitnessStateMachine::new(&store).map_err(|e| {
             TransportError::Connection(format!("Failed to create witness state machine: {}", e))
         })?;
@@ -3454,6 +3691,15 @@ impl WitnessServiceImpl {
 
 #[tonic::async_trait]
 impl ZoneTransportService for WitnessServiceImpl {
+    async fn get_log_codecs(
+        &self,
+        request: Request<super::proto::GetLogCodecsRequest>,
+    ) -> std::result::Result<Response<super::proto::GetLogCodecsResponse>, Status> {
+        super::node_authority::authenticated_node_id(request.extensions())?;
+        let upgradable = self.registry.storage_upgradable(&request.get_ref().zone_id);
+        Ok(log_codecs(self.registry.node_id, upgradable))
+    }
+
     async fn withdraw_mount(
         &self,
         request: Request<super::proto::MountWithdrawalCall>,
@@ -3471,6 +3717,16 @@ impl ZoneTransportService for WitnessServiceImpl {
         super::node_authority::require_authenticated_control_node(request.extensions())?;
         Err(Status::failed_precondition(
             "mount transfers require a full member",
+        ))
+    }
+
+    async fn establish_mount_parent(
+        &self,
+        request: Request<super::proto::EstablishMountParentRequest>,
+    ) -> std::result::Result<Response<super::proto::MountParentResult>, Status> {
+        super::node_authority::require_authenticated_control_node(request.extensions())?;
+        Err(Status::failed_precondition(
+            "a witness cannot establish a mount parent",
         ))
     }
 
@@ -3716,6 +3972,7 @@ mod tests {
 
         let tmp_dir = TempDir::new().unwrap();
         let registry = Arc::new(ZoneRaftRegistry::new(tmp_dir.path().to_path_buf(), 1));
+        registry.allow_storage_upgrade();
 
         let config = ServerConfig {
             bind_address: "127.0.0.1:0".parse().unwrap(),
@@ -3738,6 +3995,7 @@ mod tests {
 
         let tmp_dir = TempDir::new().unwrap();
         let registry = Arc::new(ZoneRaftRegistry::new(tmp_dir.path().to_path_buf(), 1));
+        registry.allow_storage_upgrade();
         let svc = super::ZoneTransportServiceImpl {
             registry: registry.clone(),
             snapshots: Default::default(),
@@ -3762,8 +4020,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let runtime = tokio::runtime::Handle::current();
         let holder = ZoneRaftRegistry::new(tmp.path().into(), 1);
+        holder.allow_storage_upgrade();
         holder.create_zone("corp", &runtime).unwrap();
         let registry = Arc::new(ZoneRaftRegistry::new(tmp.path().into(), 1));
+        registry.allow_storage_upgrade();
         assert_eq!(registry.index_persisted_zones().unwrap(), 1);
         registry.arm_materialization(runtime, ZoneLoadPolicy::OnDemand);
         let service = ZoneTransportServiceImpl {
@@ -3790,6 +4050,51 @@ mod tests {
         registry.shutdown().released().await;
     }
 
+    #[tokio::test]
+    async fn a_peers_message_waits_for_the_recorded_deletions_before_it_opens_a_zone() {
+        use crate::raft::ZoneLoadPolicy;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let earlier = ZoneRaftRegistry::new(tmp.path().into(), 1);
+        for zone in ["root", "corp"] {
+            earlier.create_zone(zone, &runtime).unwrap();
+        }
+        earlier.shutdown().released().await;
+        drop(earlier);
+
+        let registry = Arc::new(ZoneRaftRegistry::new(tmp.path().into(), 1));
+        assert_eq!(registry.index_persisted_zones().unwrap(), 2);
+        registry.arm_materialization(runtime, ZoneLoadPolicy::OnDemandAfterDeletions);
+        let service = ZoneTransportServiceImpl {
+            registry: registry.clone(),
+            snapshots: Default::default(),
+        };
+
+        // The zone that holds the record takes its messages from the start.
+        assert!(service.step_zone("root").is_ok());
+        // A replica on disk, and a zone only the sender knows, both wait: the
+        // sender is told to come back, and neither comes up nor is joined.
+        for zone in ["corp", "named-by-a-peer"] {
+            assert_eq!(
+                service.step_zone(zone).err().unwrap().code(),
+                tonic::Code::Unavailable,
+                "{zone}"
+            );
+        }
+        assert_eq!(registry.resident_zones(), vec!["root".to_string()]);
+        assert!(!tmp.path().join("named-by-a-peer").exists());
+
+        registry.deletions_read();
+        assert!(service.step_zone("corp").is_ok());
+        assert!(
+            service.step_zone("named-by-a-peer").is_ok(),
+            "a zone a peer names is joined on first contact"
+        );
+        registry.shutdown().released().await;
+    }
+
     /// A witness opening a zone it does not hold — even with seeds known —
     /// never founds it: no bootstrap entry, no ConfState of its own.
     #[test]
@@ -3800,6 +4105,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let witness_id = NodeAddress::parse("witness:2126", false).unwrap().id;
         let mut registry = WitnessZoneRegistry::new(tmp_dir.path().to_path_buf(), witness_id, None);
+        registry.allow_storage_upgrade();
         registry.set_peers(vec![
             NodeAddress::parse("nexus-1:2126", false).unwrap(),
             NodeAddress::parse("nexus-2:2126", false).unwrap(),
