@@ -1,11 +1,13 @@
 //! Hold requests on a leader's configuration while it applies the log it was elected with.
 use super::member_admission::MembershipSubmission;
-use super::{
-    ConfState, Result, StateMachine, StorageActivationView, ZoneConsensusDriver,
-    REPLICA_READ_BUDGET,
-};
-use std::time::Instant;
+use super::{ConfState, Result, StateMachine, StorageActivationView, ZoneConsensusDriver};
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
+
+/// How long a request waits for this leader to apply the log it was elected
+/// with. It ends inside the wait of each caller: a bounded read, a joiner's
+/// call, a proposal.
+const TERM_OPENING_WAIT: Duration = Duration::from_secs(2);
 
 /// A request that reads or changes the leader's configuration.
 pub(super) enum ConfigurationRequest {
@@ -40,7 +42,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     ///
     /// A held request is answered by the first [`Self::advance`] after that
     /// log is applied or this node stops leading, and by the first one whose
-    /// tick is [`REPLICA_READ_BUDGET`] after the request's arrival at the
+    /// tick is [`TERM_OPENING_WAIT`] after the request's arrival at the
     /// latest. A held membership change is bound to the membership it arrived
     /// under: its caller decided it against that one.
     pub(super) fn take_configuration_request(&mut self, mut request: ConfigurationRequest) {
@@ -54,14 +56,14 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         tracing::debug!("raft.driver.configuration_request_held");
         self.held_for_term_opening.push(HeldRequest {
             request,
-            until: Instant::now() + REPLICA_READ_BUDGET,
+            until: Instant::now() + TERM_OPENING_WAIT,
         });
     }
 
     /// Answer every held request that is due at `now`, the driver's latest
     /// tick: all of them once this node has applied the log it was elected
-    /// with or has stopped leading, and before that each one whose budget has
-    /// passed.
+    /// with or has stopped leading, and before that each one whose wait has
+    /// run out.
     pub(super) fn settle_held_requests(&mut self, now: Instant) {
         let opening = self.opening_term();
         let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_for_term_opening)
@@ -239,10 +241,10 @@ mod tests {
     }
 
     /// A leader that cannot apply the log it was elected with answers a held
-    /// request itself when the budget has passed, with the refusal that names
+    /// request itself when the wait has run out, with the refusal that names
     /// what the request waits for.
     #[tokio::test]
-    async fn a_request_held_for_its_whole_budget_gets_the_leaders_refusal() {
+    async fn a_request_held_for_its_whole_wait_gets_the_leaders_refusal() {
         let (handle, mut driver, _directory) = founder(MembershipPolicy::Managed);
         let mut view = Box::pin(handle.storage_activation_view());
         let mut change =
@@ -255,7 +257,7 @@ mod tests {
         assert!(poll(&mut view).is_pending());
         assert!(poll(&mut change).is_pending());
 
-        driver.settle_held_requests(Instant::now() + REPLICA_READ_BUDGET);
+        driver.settle_held_requests(Instant::now() + TERM_OPENING_WAIT);
         let Poll::Ready(Err(RaftError::Config(refusal))) = poll(&mut view) else {
             panic!("the view was not refused");
         };
