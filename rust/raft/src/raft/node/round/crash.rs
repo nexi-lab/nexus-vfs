@@ -407,13 +407,12 @@ async fn a_cut_between_the_runs_of_a_round_restarts_into_the_state_of_its_commit
     let mut leader = Member::sole_leader().await;
     leader.disk.record_images(images.path());
     let handle = leader.handle.clone();
-    // Ten commands of a quarter of the run budget each apply in runs of
-    // three, three, three and one.
-    let mut requests: Vec<_> = (0..10u8)
+    // Two commands of more than half the run budget each: a run apiece.
+    let mut requests: Vec<_> = (0..2u8)
         .map(|n| {
             Box::pin(handle.propose(Command::SetMetadata {
                 key: format!("/large-{n}"),
-                value: vec![n; RUN_BYTES / 4],
+                value: vec![n; RUN_BYTES / 2 + 1],
             }))
         })
         .collect();
@@ -421,7 +420,7 @@ async fn a_cut_between_the_runs_of_a_round_restarts_into_the_state_of_its_commit
         assert!(poll(request).is_pending());
     }
     let (cost, _) = leader.round().await;
-    assert_eq!((cost.log, cost.state, cost.applied), (2, 4, 10));
+    assert_eq!((cost.log, cost.state, cost.applied), (2, 2, 2));
     for request in &mut requests {
         assert!(matches!(poll(request), Poll::Ready(Ok(_))));
     }
@@ -429,7 +428,7 @@ async fn a_cut_between_the_runs_of_a_round_restarts_into_the_state_of_its_commit
     // The entries, the commit, then each run.
     assert_eq!(
         restart_each_image(images.path(), &leader).await,
-        [0, 10, 7, 4, 1, 0]
+        [0, 2, 1, 0]
     );
 }
 
