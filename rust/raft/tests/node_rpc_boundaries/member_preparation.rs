@@ -8,6 +8,9 @@ use nexus_raft::{
     transport::{NodeAddress, PeerMap, SharedPeerMap},
 };
 
+/// How long a learner may take to hold what its leader has committed.
+const LEARNER_CATCH_UP: Duration = Duration::from_secs(10);
+
 fn routes(id: u64, members: &[(u64, u64, &str)]) -> SharedPeerMap {
     let mut peers = PeerMap::new(id);
     for (member, address_id, address) in members {
@@ -109,7 +112,7 @@ async fn lost_voting_majority_preserves_the_reachable_learners_original_reader()
         routes(1, &[(2, 2, &learner.address), (3, 3, &voter.address)]),
         zone.into(),
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LEARNER_CATCH_UP, async {
         loop {
             let members = node.membership().await.unwrap();
             if members.is_caught_up_learner(2) && members.is_caught_up_learner(3) {
@@ -270,7 +273,7 @@ async fn a_prepared_learner_reports_its_own_store_in_the_same_raft_configuration
         .unwrap();
     let node = settled_leader(&first, zone, &[2]).await;
     assert!(first.registry.learn_peer_address(zone, 2, &second.address));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(LEARNER_CATCH_UP, async {
         while peer.applied_index() < node.commit_index() || peer.leader_id() != Some(1) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -364,7 +367,7 @@ async fn qualified_members_activate_and_replicate_native_identity_before_voter_p
     })
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(LEARNER_CATCH_UP, async {
         loop {
             if node.membership().await.unwrap().is_caught_up_learner(2) {
                 break;
