@@ -46,12 +46,13 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// through this call. Terms only grow and a term has one leader, so the
     /// same leader in the same term, confirmed by a quorum round that starts
     /// now, led throughout. An observation without a leader, another leader
-    /// or term, and a round no leader answers within the read budget are
-    /// `false`. An error is a driver that takes no round.
+    /// or term, and a round the zone does not answer now (no leader within
+    /// the read budget, or a driver whose queue is full) are `false`. An
+    /// error is a driver that takes no round at any time.
     pub async fn leader_held_since(&self, seen: TermLeader) -> Result<bool> {
         match self.confirmed_term_leader().await {
             Ok(confirmed) => Ok(seen.leader.is_some() && confirmed == seen),
-            Err(RaftError::ReadBarrierTimeout) => Ok(false),
+            Err(RaftError::ReadBarrierTimeout | RaftError::ChannelFull(_)) => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -152,6 +153,27 @@ mod tests {
         assert!(matches!(held.await.unwrap(), Ok(false)));
         assert!(started.elapsed() >= crate::raft::node::REPLICA_READ_BUDGET);
         assert_eq!(cluster.handles[1].term_leader(), seen);
+    }
+
+    #[tokio::test]
+    async fn a_driver_whose_queue_is_full_has_not_confirmed_its_leader() {
+        let (handle, _driver, _directory) = super::super::test_cluster::node(1, &[1]);
+        let seen = handle.term_leader();
+        let mut waiting = Vec::new();
+        for _ in 0..super::super::DRIVER_CHANNEL_CAPACITY {
+            let (tx, rx) = oneshot::channel();
+            handle
+                .msg_tx
+                .try_send(RaftMsg::LeaderCommit { tx })
+                .map_err(channel_try_send_err)
+                .unwrap();
+            waiting.push(rx);
+        }
+        assert!(matches!(
+            handle.confirmed_term_leader().await,
+            Err(RaftError::ChannelFull(_))
+        ));
+        assert!(matches!(handle.leader_held_since(seen).await, Ok(false)));
     }
 
     #[tokio::test]

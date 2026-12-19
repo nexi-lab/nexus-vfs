@@ -102,8 +102,12 @@ where
         let Err(error) = ask().await? else {
             return Ok(());
         };
-        let Ok(leaders_held) = held(seen).await else {
-            return Err(error);
+        let leaders_held = match held(seen).await {
+            Ok(leaders_held) => leaders_held,
+            Err(round) => {
+                tracing::warn!(%error, %round, "a zone of the joined mount takes no leader round");
+                return Err(error);
+            }
         };
         let next = (started + LONGEST_ELECTION_WAIT).max(Instant::now());
         if (leaders_held && !error.met_no_leader()) || deadline.is_some_and(|end| next >= end) {
