@@ -815,12 +815,33 @@ async fn durable_cas_mount_reopens_immutable_content_with_the_owner_boundary() {
         owner.read_file("/plain-note", "").await.unwrap(),
         b"ordinary root image"
     );
-    std::fs::create_dir(data.join("rootfs/untracked-directory")).unwrap();
-    let error = owner
-        .read_file("/untracked-directory", "")
+    let directory = data.join("rootfs/untracked-directory");
+    std::fs::create_dir(&directory).unwrap();
+    let response = owner
+        .rpc()
+        .read(ReadRequest {
+            path: "/untracked-directory".into(),
+            ..Default::default()
+        })
         .await
-        .unwrap_err();
-    assert!(error.contains("backend read failed"), "{error}");
+        .unwrap()
+        .into_inner();
+    assert!(
+        response.is_error && response.content.is_empty(),
+        "{response:?}"
+    );
+    let error: serde_json::Value = serde_json::from_slice(&response.error_payload).unwrap();
+    assert_eq!(
+        error["code"],
+        contracts::RpcErrorCode::InternalError as i64,
+        "{error}"
+    );
+    std::fs::remove_dir(&directory).unwrap();
+    std::fs::write(&directory, b"file at the same path").unwrap();
+    assert_eq!(
+        owner.read_file("/untracked-directory", "").await.unwrap(),
+        b"file at the same path"
+    );
     let error = owner
         .read_file("/managed-files/register", "")
         .await
@@ -1466,7 +1487,8 @@ async fn owner_boundary_stream_history_and_memory_survive_a_real_process_restart
         b"original-history\n"
     );
     drop(owner);
-    drop(daemon);
+    // The first run was killed; this one is asked to stop and exits cleanly.
+    daemon.stop().await;
 
     let (bob_server, bob_server_key) =
         generate_user_runtime_cert("runtime-bob", "bob", 300, &ca, &ca_key).unwrap();
@@ -1487,6 +1509,86 @@ async fn owner_boundary_stream_history_and_memory_survive_a_real_process_restart
         log.contains("data directory belongs to another owner"),
         "{log}"
     );
+}
+
+/// A client that neither closes its connection nor answers keeps the
+/// server's own shutdown waiting. The runtime gives that wait the grace
+/// period and then closes its zones: it exits cleanly, says why it did not
+/// wait longer, and its next start serves what the first run acknowledged.
+#[tokio::test]
+async fn a_client_that_keeps_its_connection_open_does_not_keep_the_runtime_from_stopping() {
+    let root = tempfile::tempdir().unwrap();
+    let (ca, ca_key) = generate_zone_ca("root").unwrap();
+    let issuer = Issuer::start(&ca, &ca_key).await;
+    let (server_cert, server_key) =
+        generate_user_runtime_cert("runtime-alice", "alice", 300, &ca, &ca_key).unwrap();
+    let credential_dir = root.path().join("server-credential");
+    bundle(
+        &credential_dir,
+        "runtime-alice",
+        "alice",
+        &ca,
+        &server_cert,
+        &server_key,
+    );
+    let (alice_cert, alice_key) =
+        generate_session_agent_cert("session-alice", "alice", 300, &ca, &ca_key).unwrap();
+    let alice = bundle(
+        &root.path().join("alice"),
+        "session-alice",
+        "alice",
+        &ca,
+        &alice_cert,
+        &alice_key,
+    );
+    let data = root.path().join("data");
+    let port = free_port();
+    let memory = "/agents/agent-a/memory/MEMORY.md";
+    let mut daemon = start(&data, &credential_dir, "alice", port, issuer.address());
+    daemon
+        .wait_for_log("confined user runtime ready", BUDGET)
+        .await
+        .unwrap();
+
+    // The client's runtime is kept and no longer driven: its connection stays
+    // open, and nothing the server sends on it is read.
+    let credential = alice.clone();
+    let silent = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = runtime.block_on(async {
+            let mut client = Vfs::connect_as_agent(port, &credential, BUDGET).await;
+            client
+                .write_file(memory, b"acknowledged", "")
+                .await
+                .unwrap();
+            client
+        });
+        (runtime, client)
+    })
+    .await
+    .unwrap();
+
+    let log = daemon.stop().await;
+    assert!(
+        log.contains("user runtime stops with client connections still open"),
+        "{log}"
+    );
+    tokio::task::spawn_blocking(move || drop(silent))
+        .await
+        .unwrap();
+
+    let mut daemon = start(&data, &credential_dir, "alice", port, issuer.address());
+    daemon
+        .wait_for_log("confined user runtime ready", BUDGET)
+        .await
+        .unwrap();
+    let mut owner = Vfs::connect_as_agent(port, &alice, BUDGET).await;
+    assert_eq!(owner.read_file(memory, "").await.unwrap(), b"acknowledged");
+    drop(owner);
+    daemon.stop().await;
 }
 
 #[tokio::test]
@@ -2315,7 +2417,7 @@ async fn owner_zone_runtime_preserves_scope_and_original_journal_across_restart(
             assert!(!data.join("global-data").exists());
 
             let request = ZoneUnmountRequest {
-                parent_zone_id: "root".into(),
+                parent: Some("root".into()),
                 mount_path: "/missing".into(),
                 mutation: Some(ZoneMutationHeader {
                     operation_id: "original-unmount".into(),

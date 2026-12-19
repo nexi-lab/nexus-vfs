@@ -27,10 +27,9 @@ pub use crate::extensions::guarded_records::GuardedRecords;
 pub use crate::extensions::record_protection::{RecordProtection, RecordProtectionResult};
 
 pub use crate::abc::meta_store::{
-    pas_update_content_id, FileMetadata, MetaStore, MetaStoreError, MetadataInsert,
-    MetadataVisibility, PaginatedList, PathEtag, PathValueStr, PutIfVersionResult, StatLookup,
-    StreamSegment, VisibilityError, DT_DIR, DT_EXTERNAL_STORAGE, DT_LINK, DT_MOUNT, DT_PIPE,
-    DT_REG, DT_STREAM,
+    pas_update_content_id, FileMetadata, MetaStore, MetaStoreError, MetadataVisibility,
+    PaginatedList, PathEtag, PathValueStr, PutIfVersionResult, StatLookup, StreamSegment,
+    VisibilityError, DT_DIR, DT_EXTERNAL_STORAGE, DT_LINK, DT_MOUNT, DT_PIPE, DT_REG, DT_STREAM,
 };
 
 use dashmap::DashMap;
@@ -111,6 +110,12 @@ pub struct LocalMetaStore {
     cache_coherence: parking_lot::RwLock<()>,
 }
 
+fn is_mount_copy(row: &FileMetadata, zone: &str) -> bool {
+    row.entry_type == DT_MOUNT
+        && row.zone_id.as_deref() == Some(contracts::ROOT_ZONE_ID)
+        && row.target_zone_id.as_deref() == Some(zone)
+}
+
 impl LocalMetaStore {
     /// Open or create a redb database at the given path.
     pub fn open(path: &Path) -> Result<Self, MetaStoreError> {
@@ -136,53 +141,96 @@ impl LocalMetaStore {
         Self::from_database(db, Path::new("in-memory"))
     }
 
-    /// A successful write updates the cache under the same lock as the commit.
-    /// An occupied insert leaves both the durable row and its cache untouched.
-    fn store_row(
-        &self,
-        path: &str,
-        metadata: FileMetadata,
-        source: Option<&crate::abc::meta_store::NativeMountLifetime>,
-    ) -> Result<MetadataInsert, MetaStoreError> {
+    /// Retire the boot filesystem's routing pointer once the root zone owns it.
+    pub(crate) fn retire_mount_copy(&self, path: &str, zone: &str) -> Result<(), MetaStoreError> {
+        if self.get(path)?.is_some_and(|row| is_mount_copy(&row, zone)) {
+            self.delete_row(path, Some(zone))?;
+        }
+        Ok(())
+    }
+
+    fn delete_row(&self, path: &str, mounted_zone: Option<&str>) -> Result<bool, MetaStoreError> {
         let _coherence = self.cache_coherence.write();
-        let data = serialize_metadata(&metadata);
+        // Readers cannot refill this entry while the delete is in flight.
+        // If the commit fails, a subsequent cache miss reloads the stored row.
+        self.cache.remove(path);
         let txn = self
             .db
             .begin_write()
             .map_err(|e| MetaStoreError::IOError(format!("redb write txn: {e}")))?;
-        // Take admission after obtaining the database writer. Retiring a mount
-        // never waits on disk reads or a queued redb writer.
-        let _admission = match source {
-            Some(source) => match source.admit() {
-                Some(guard) => Some(guard),
-                None => return Ok(MetadataInsert::Retired),
-            },
-            None => None,
-        };
+        let existed;
         {
             let mut table = txn
                 .open_table(METADATA_TABLE)
                 .map_err(|e| MetaStoreError::IOError(format!("redb open_table: {e}")))?;
-            if source.is_some() {
-                if let Some(row) = table
+            if let Some(zone) = mounted_zone {
+                let current = table
                     .get(path)
-                    .map_err(|e| MetaStoreError::IOError(format!("redb get: {e}")))?
+                    .map_err(|e| MetaStoreError::IOError(format!("read mount {path}: {e}")))?;
+                let Some(current) = current else {
+                    return Ok(false);
+                };
+                let row = deserialize_metadata(current.value())?;
+                if !is_mount_copy(&row, zone) {
+                    return Ok(false);
+                }
+                if row
+                    != (FileMetadata {
+                        path: path.to_owned(),
+                        entry_type: DT_MOUNT,
+                        zone_id: row.zone_id.clone(),
+                        target_zone_id: row.target_zone_id.clone(),
+                        created_at_ms: row.created_at_ms,
+                        modified_at_ms: row.modified_at_ms,
+                        version: row.version,
+                        ..Default::default()
+                    })
                 {
-                    return Ok(MetadataInsert::Occupied(
-                        deserialize_metadata(row.value())?.entry_type,
-                    ));
+                    return Err(MetaStoreError::IOError(format!("local mount {path} has independent metadata; reconcile it with the root declaration")));
                 }
             }
-            table
-                .insert(path, data.as_slice())
-                .map_err(|e| MetaStoreError::IOError(format!("redb insert: {e}")))?;
+            existed = table
+                .remove(path)
+                .map_err(|e| MetaStoreError::IOError(format!("redb remove: {e}")))?
+                .is_some();
         }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
-        // Write-through cache update — store commit succeeded, refresh
-        // the cache row so subsequent get() observes the new value.
-        self.cache.insert(path.to_string(), metadata);
-        Ok(MetadataInsert::Created)
+        // Drop any auxiliary file_metadata entries for this path in the
+        // same txn via a range scan on the "path\0..." prefix. The upper
+        // bound bumps the path's final byte (path + '\u{1}'), which is
+        // strictly greater than any "path\0...suffix" key — the
+        // alternative "start + '\u{1}'" left the range as
+        // [path\0, path\0\u{1}) and missed every real "path\0key" entry
+        // because letters sort after '\u{1}'.
+        {
+            let mut fm_table = txn
+                .open_table(FILE_METADATA_TABLE)
+                .map_err(|e| MetaStoreError::IOError(format!("redb open fm table: {e}")))?;
+            let start = fm_composite_key(path, "");
+            let mut end = path.to_string();
+            end.push('\u{1}');
+            let keys: Vec<String> = {
+                let iter = fm_table
+                    .range(start.as_str()..end.as_str())
+                    .map_err(|e| MetaStoreError::IOError(format!("redb fm range: {e}")))?;
+                let mut keys = Vec::new();
+                for entry in iter {
+                    let (k, _) =
+                        entry.map_err(|e| MetaStoreError::IOError(format!("redb fm iter: {e}")))?;
+                    keys.push(k.value().to_string());
+                }
+                keys
+            };
+            if mounted_zone.is_some() && !keys.is_empty() {
+                return Err(MetaStoreError::IOError(format!("local mount {path} has file attributes; reconcile them with the root declaration")));
+            }
+            for k in keys {
+                fm_table
+                    .remove(k.as_str())
+                    .map_err(|e| MetaStoreError::IOError(format!("redb fm remove: {e}")))?;
+            }
+        }
+        commit(txn)?;
+        Ok(existed)
     }
 
     fn from_database(db: Database, path: &Path) -> Result<Self, MetaStoreError> {
@@ -457,6 +505,13 @@ fn decode_legacy_positional(data: &[u8]) -> Result<FileMetadata, MetaStoreError>
     })
 }
 
+/// Commit a write. redb applies a commit that fails either fully or not at
+/// all, and it may already be durable, so the failure does not say which.
+fn commit(txn: redb::WriteTransaction) -> Result<(), MetaStoreError> {
+    txn.commit()
+        .map_err(|e| MetaStoreError::OutcomeUnknown(format!("redb commit: {e}")))
+}
+
 impl MetaStore for LocalMetaStore {
     fn get(&self, path: &str) -> Result<Option<FileMetadata>, MetaStoreError> {
         let _coherence = self.cache_coherence.read();
@@ -485,72 +540,29 @@ impl MetaStore for LocalMetaStore {
     }
 
     fn put(&self, path: &str, metadata: FileMetadata) -> Result<(), MetaStoreError> {
-        self.store_row(path, metadata, None).map(|_| ())
-    }
-
-    fn insert_observation(
-        &self,
-        metadata: FileMetadata,
-        source: &crate::abc::meta_store::NativeMountLifetime,
-    ) -> Result<MetadataInsert, MetaStoreError> {
-        let path = metadata.path.clone();
-        self.store_row(&path, metadata, Some(source))
-    }
-
-    fn delete(&self, path: &str) -> Result<bool, MetaStoreError> {
         let _coherence = self.cache_coherence.write();
-        // Readers cannot refill this entry while the delete is in flight.
-        // If the commit fails, a subsequent cache miss reloads the stored row.
-        self.cache.remove(path);
+        let data = serialize_metadata(&metadata);
         let txn = self
             .db
             .begin_write()
             .map_err(|e| MetaStoreError::IOError(format!("redb write txn: {e}")))?;
-        let existed;
         {
             let mut table = txn
                 .open_table(METADATA_TABLE)
                 .map_err(|e| MetaStoreError::IOError(format!("redb open_table: {e}")))?;
-            existed = table
-                .remove(path)
-                .map_err(|e| MetaStoreError::IOError(format!("redb remove: {e}")))?
-                .is_some();
+            table
+                .insert(path, data.as_slice())
+                .map_err(|e| MetaStoreError::IOError(format!("redb insert: {e}")))?;
         }
-        // Drop any auxiliary file_metadata entries for this path in the
-        // same txn via a range scan on the "path\0..." prefix. The upper
-        // bound bumps the path's final byte (path + '\u{1}'), which is
-        // strictly greater than any "path\0...suffix" key — the
-        // alternative "start + '\u{1}'" left the range as
-        // [path\0, path\0\u{1}) and missed every real "path\0key" entry
-        // because letters sort after '\u{1}'.
-        {
-            let mut fm_table = txn
-                .open_table(FILE_METADATA_TABLE)
-                .map_err(|e| MetaStoreError::IOError(format!("redb open fm table: {e}")))?;
-            let start = fm_composite_key(path, "");
-            let mut end = path.to_string();
-            end.push('\u{1}');
-            let keys: Vec<String> = {
-                let iter = fm_table
-                    .range(start.as_str()..end.as_str())
-                    .map_err(|e| MetaStoreError::IOError(format!("redb fm range: {e}")))?;
-                let mut keys = Vec::new();
-                for entry in iter {
-                    let (k, _) =
-                        entry.map_err(|e| MetaStoreError::IOError(format!("redb fm iter: {e}")))?;
-                    keys.push(k.value().to_string());
-                }
-                keys
-            };
-            for k in keys {
-                fm_table
-                    .remove(k.as_str())
-                    .map_err(|e| MetaStoreError::IOError(format!("redb fm remove: {e}")))?;
-            }
-        }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
-        Ok(existed)
+        commit(txn)?;
+        // Write-through cache update — store commit succeeded, refresh
+        // the cache row so subsequent get() observes the new value.
+        self.cache.insert(path.to_string(), metadata);
+        Ok(())
+    }
+
+    fn delete(&self, path: &str) -> Result<bool, MetaStoreError> {
+        self.delete_row(path, None)
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<FileMetadata>, MetaStoreError> {
@@ -643,8 +655,7 @@ impl MetaStore for LocalMetaStore {
                     .map_err(|e| MetaStoreError::IOError(format!("redb insert: {e}")))?;
             }
         }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
+        commit(txn)?;
         // Write-through cache: refresh every put row after the redb
         // commit succeeds, mirroring single-key `put`.
         for (path, meta) in items {
@@ -679,8 +690,7 @@ impl MetaStore for LocalMetaStore {
                 }
             }
         }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
+        commit(txn)?;
         Ok(count)
     }
 
@@ -752,8 +762,7 @@ impl MetaStore for LocalMetaStore {
                 };
             }
         }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
+        commit(txn)?;
         // Refresh cache only on successful CAS commit; failed CAS leaves
         // the existing cache row alone.
         if result.success {
@@ -893,8 +902,7 @@ impl MetaStore for LocalMetaStore {
                     .map_err(|e| MetaStoreError::IOError(format!("redb fm insert: {e}")))?;
             }
         }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb commit: {e}")))?;
+        commit(txn)?;
         // Invalidate any cached rows under the old name (top-level +
         // children).  Subsequent `get(new_path...)` repopulates from
         // the redb store; we deliberately do NOT pre-populate because
@@ -935,8 +943,7 @@ impl MetaStore for LocalMetaStore {
                 .insert(composite.as_str(), value.as_bytes())
                 .map_err(|e| MetaStoreError::IOError(format!("redb fm insert: {e}")))?;
         }
-        txn.commit()
-            .map_err(|e| MetaStoreError::IOError(format!("redb fm commit: {e}")))?;
+        commit(txn)?;
         Ok(())
     }
 
@@ -970,31 +977,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_version_zero_directory_is_occupied() {
-        let source = crate::abc::meta_store::NativeMountLifetime::new();
+    fn retiring_a_root_mount_copy_preserves_different_local_records() {
         let store = LocalMetaStore::in_memory().unwrap();
-        let directory = FileMetadata {
-            path: "/shelf".into(),
-            entry_type: DT_DIR,
-            version: 0,
+        let path = "/shelf";
+        for (entry_type, owner, target, retained) in [
+            (DT_REG, "root", "library", true),
+            (DT_MOUNT, "root", "archive", true),
+            (DT_MOUNT, "other", "library", true),
+            (DT_MOUNT, "root", "library", false),
+        ] {
+            let row = FileMetadata {
+                path: path.into(),
+                entry_type,
+                zone_id: Some(owner.into()),
+                target_zone_id: Some(target.into()),
+                ..Default::default()
+            };
+            store.put(path, row.clone()).unwrap();
+            store.retire_mount_copy(path, "library").unwrap();
+            assert_eq!(store.get(path).unwrap(), retained.then_some(row));
+        }
+    }
+
+    #[test]
+    fn adopting_a_mount_preserves_local_attributes_and_reports_a_conflict() {
+        let store = LocalMetaStore::in_memory().unwrap();
+        let path = "/shelf";
+        let mut row = FileMetadata {
+            path: path.into(),
+            entry_type: DT_MOUNT,
+            zone_id: Some("root".into()),
+            target_zone_id: Some("library".into()),
+            owner_id: Some("alice".into()),
             ..Default::default()
         };
-        let observed = FileMetadata {
-            entry_type: DT_REG,
-            version: 1,
-            ..directory.clone()
-        };
+        store.put(path, row.clone()).unwrap();
+        assert!(store.retire_mount_copy(path, "library").is_err());
+        assert_eq!(store.get(path).unwrap(), Some(row.clone()));
+        row.owner_id = None;
+        store.put(path, row.clone()).unwrap();
+        store
+            .set_file_metadata(path, "note", "preserve".into())
+            .unwrap();
+        assert!(store.retire_mount_copy(path, "library").is_err());
+        assert_eq!(store.get(path).unwrap(), Some(row));
         assert_eq!(
-            store
-                .insert_observation(directory.clone(), &source)
-                .unwrap(),
-            MetadataInsert::Created
+            store.get_file_metadata(path, "note").unwrap().as_deref(),
+            Some("preserve")
         );
-        assert_eq!(
-            store.insert_observation(observed, &source).unwrap(),
-            MetadataInsert::Occupied(DT_DIR)
-        );
-        assert_eq!(store.get("/shelf").unwrap(), Some(directory));
     }
 
     /// EVERY field survives the stored encoding — the anti-drift guard.

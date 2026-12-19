@@ -281,6 +281,27 @@ impl PermissionProvider for RebacPermissionProvider {
         permission: Permission,
         ctx: &OperationContext,
     ) -> Result<(), KernelError> {
+        self.check_in_zone(path, Self::zone_of(ctx, route), permission, ctx)
+    }
+
+    fn check_published_read(
+        &self,
+        path: &str,
+        owner_zone: &str,
+        ctx: &OperationContext,
+    ) -> Result<(), KernelError> {
+        self.check_in_zone(path, owner_zone, Permission::Read, ctx)
+    }
+}
+
+impl RebacPermissionProvider {
+    fn check_in_zone(
+        &self,
+        path: &str,
+        zone: &str,
+        permission: Permission,
+        ctx: &OperationContext,
+    ) -> Result<(), KernelError> {
         // Short-circuit: kernel-internal system ops bypass ReBAC.
         // Matches the Linux `struct cred` posture — background
         // reconciliation and boot-time metadata population would
@@ -297,7 +318,6 @@ impl PermissionProvider for RebacPermissionProvider {
             return Ok(());
         }
 
-        let zone = Self::zone_of(ctx, route);
         let graph = self.cache.graph_for_zone(zone).map_err(|e| {
             // Fail-closed on store errors — an enforcer that cannot
             // read its own substrate MUST deny.  Bubble the reason

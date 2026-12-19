@@ -21,6 +21,8 @@ service ZoneTransportService {
   // (raft-rs's native format). This is the standard pattern (etcd, tikv) for
   // routing all raft-rs internal message types (~15 types) through a single RPC.
   rpc StepMessage(StepMessageRequest) returns (StepMessageResponse);
+  // Read the installed process's data-log codecs without opening or changing a zone.
+  rpc GetLogCodecs(GetLogCodecsRequest) returns (GetLogCodecsResponse);
 
   // Versioned reader boundary for the storage command dialect through
   // replica-issuance-v1. Every required exchange uses this RPC, including
@@ -45,9 +47,31 @@ service ZoneTransportService {
   rpc PrepareReplicaControlReaderV1(PrepareReplicaControlReaderRequest)
       returns (PrepareReplicaControlReaderResponse);
 
-  // Durably prepare the hosted zone store to open replicated-file bodies.
-  // The acknowledged node must still qualify for its assigned membership role.
-  rpc PrepareFileReaderV4(PrepareFileReaderRequest) returns (PrepareFileReaderResponse);
+  // The target leader verifies the selected queue head through the original parent.
+  rpc ConfirmQueuedMount(QueuedMountTransfer) returns (QueuedMountConfirmation);
+  // A target voter can apply only the work confirmed by the parent.
+  rpc ApplyQueuedMount(QueuedMountTransfer) returns (QueuedMountConfirmation);
+  // A signed data learner requests only its own private root's grant or release.
+  rpc ApplyPrivateRootMount(QueuedMountTransfer) returns (QueuedMountConfirmation);
+  // An admitted member asks its own elected parent to establish the namespace.
+  // The requester confirms the returned identity through its local quorum read.
+  rpc EstablishMountParent(EstablishMountParentRequest) returns (MountParentResult);
+  // Only the owning parent leader reads the original operation from its control journal.
+  rpc AdvanceJournaledMount(JournaledMountRequest) returns (QueuedMountConfirmation);
+  // Drive a live kernel request at the elected parent. Its origin supplies the
+  // authorized physical selection over the reverse authenticated Node connection.
+  rpc WithdrawMount(MountWithdrawalCall) returns (QueuedMountConfirmation);
+  rpc GetMountWithdrawal(MountWithdrawalCall) returns (MountWithdrawalSelection);
+  // Resolve an exact committed parent queue head at a member that hosts the target.
+  rpc ResolveMountTarget(QueuedMountTransfer) returns (MountTargetObservation);
+
+
+  // Acknowledge the exact durable reader floor for this zone.
+  // Prepare the local decoder independently of the zone's committed membership requirements.
+  rpc PrepareLocalStorageReader(PrepareStorageReaderRequest) returns (PrepareStorageReaderResponse);
+  rpc PrepareStorageReader(PrepareStorageReaderRequest) returns (PrepareStorageReaderResponse);
+  // Durably prepare the hosted zone store to open replicated file bodies.
+  rpc PrepareFileReaderV7(PrepareFileReaderRequest) returns (PrepareFileReaderResponse);
 
   // ReplicateEntries sends EC (eventually consistent) entries to a peer.
   // This is NOT Raft consensus — EC writes bypass Raft and use async replication.
@@ -279,6 +303,10 @@ service ZoneApiService {
   // records (hashes are not secrets); the CLI decodes + renders.
   rpc ListKeys(ListKeysRequest) returns (ListKeysResponse);
 
+  // One quorum-confirmed control-zone snapshot of permanently registered names.
+  // Available to local Node identities. Credentials and receiver state are separate.
+  rpc ListRegisteredAgents(ListRegisteredAgentsRequest) returns (ListRegisteredAgentsResponse);
+
   // RegisterForeignCa records a cross-org CA anchor (trust_domain + CA cert) in
   // the control zone through the live daemon, so a foreign org's agents become
   // trusted at the mTLS handshake WITHOUT a restart (the apply observer hot-swaps
@@ -298,8 +326,97 @@ service ZoneApiService {
   rpc ListForeignCas(ListForeignCasRequest) returns (ListForeignCasResponse);
 }
 
+enum StorageReader {
+  STORAGE_READER_UNSPECIFIED = 0;
+  reserved 1;
+  reserved "STORAGE_READER_MOUNT_REFERENCES_V1";
+  // A full member can admit, apply and recover the managed target ledger.
+  STORAGE_READER_MANAGED_MOUNT_TARGET_V1 = 2;
+  STORAGE_READER_MANAGED_MOUNT_PARENT_V1 = 3;
+  STORAGE_READER_MOUNT_RECEIPTS = 4;
+  STORAGE_READER_MOUNT_DECLARATIONS = 5;
+  STORAGE_READER_MOUNT_WITHDRAWALS = 6;
+  STORAGE_READER_FILE_BODIES_V7 = 7;
+  STORAGE_READER_PRIVATE_MOUNTS = 8;
+  STORAGE_READER_ORIGINAL_MOUNT_TARGET = 9;
+  STORAGE_READER_ORIGINAL_MOUNT_ADOPTION = 10;
+  STORAGE_READER_ORIGINAL_MOUNT_RECONCILIATION = 11;
+  STORAGE_READER_FOUNDING_MOUNT_GRANTS = 12;
+  STORAGE_READER_MOUNT_UNLINK = 13;
+  STORAGE_READER_MOUNT_REPLACEMENT = 14;
+  STORAGE_READER_METADATA_PRESENCE = 15;
+}
+// Identifies one committed parent queue head. Only a grant or release can be selected.
+message QueuedMountTransfer {
+  string parent_zone = 1;
+  string target_zone = 2;
+  bytes parent_id = 3;
+  bytes target_id = 4;
+  uint64 generation = 5;
+  uint64 sequence = 6;
+  oneof effect {
+    // Empty grants the zone. A 16-byte value requires that publication.
+    bytes grant = 7;
+    bool release = 8;
+    bool adopt = 9;
+  }
+  // For a public operation, both quorums can verify its original control journal binding.
+  optional string journal_operation_id = 10;
+}
+message MountWithdrawalCall {
+  string parent_zone = 1;
+  bytes call_id = 2;
+}
+message MountWithdrawalSelection {
+  bytes parent_id = 1;
+  string path = 2;
+  // Tag 3 selects directory restoration. A peer that only knows tag 3
+  // reads generation zero for unlink and rejects the selection.
+  oneof action {
+    uint64 generation = 3;
+    uint64 unlink_generation = 4;
+  }
+}
+
+message EstablishMountParentRequest {
+  string zone_id = 1;
+}
+
+message JournaledMountRequest {
+  string parent_zone = 1;
+  bytes parent_id = 2;
+  string operation_id = 3;
+}
+message MountTargetObservation {
+  // The native target receipt encodes the complete transfer and its decision.
+  bytes receipt = 1;
+  optional int64 links = 2;
+}
+message QueuedMountConfirmation {
+  bool confirmed = 1;
+  // The journaled parent returns its native committed mount decision.
+  optional bytes recorded_mount = 2;
+}
+
+// The membership leader is qualifying this specific candidate before proposing
+// a configuration change. A missing candidate keeps preparation inspect-only
+// with respect to which zones the receiver hosts.
+message JoiningStorageMember {
+  uint64 member_id = 1;
+  bool learner = 2;
+}
+message PrepareStorageReaderRequest {
+  string zone_id = 1;
+  StorageReader reader = 2;
+  JoiningStorageMember joining = 3;
+}
+message PrepareStorageReaderResponse {
+  StorageReader prepared = 1;
+}
+
 message PrepareFileReaderRequest {
   string zone_id = 1;
+  JoiningStorageMember joining = 2;
 }
 message PrepareFileReaderResponse {
   bool prepared = 1;
@@ -459,6 +576,18 @@ message ProposeRequest {
   // Set by follower when forwarding. Prevents infinite forwarding loops
   // (if leader_hint is stale and target is also a follower).
   bool forwarded = 5;
+  // An original journal decision is routed to the leader independently of raw_command.
+  ZoneOperationDecision zone_operation = 6;
+}
+
+message ZoneOperationDecision {
+  string operation_id = 1;
+  oneof change {
+    bytes complete = 2;
+    string reject = 3;
+    int64 refresh_observed_ms = 4;
+    bytes claim = 5;
+  }
 }
 
 // ProposeResponse is the response to a Propose RPC.
@@ -495,10 +624,23 @@ message QueryResponse {
   optional RaftQueryResponse result = 4;
 }
 
+message GetLogCodecsRequest {
+  string zone_id = 1;
+}
+message GetLogCodecsResponse {
+  uint64 node_id = 1;
+  repeated StorageReader readers = 2;
+}
+
 // GetClusterInfoRequest requests cluster information.
 message GetClusterInfoRequest {
   // Zone ID for multi-zone routing. Required in multi-zone mode.
   string zone_id = 1;
+}
+
+// Durable data formats on this node's open store for the requested zone.
+message MemberStorageReaders {
+  repeated StorageReader prepared = 1;
 }
 
 // GetClusterInfoResponse returns cluster information.
@@ -509,6 +651,9 @@ message GetClusterInfoResponse {
   ClusterConfig config = 4;
   bool is_leader = 5;
   optional string leader_address = 6;
+  // Absent on earlier servers. An empty message identifies a store with no
+  // prepared data readers. This observation is local to the responding node.
+  MemberStorageReaders storage_readers = 7;
 }
 
 // JoinZoneRequest is sent by a new node to an existing zone member.
@@ -781,6 +926,11 @@ message RevokeKeyResponse {
 // design; a namespace filter can be added later without breaking the wire.
 message ListKeysRequest {}
 
+message ListRegisteredAgentsRequest {}
+message ListRegisteredAgentsResponse {
+  repeated string agent_names = 1;
+}
+
 // One credential record: its lookup hash + the opaque serialized record the
 // CLI decodes. The hash is not a secret.
 message ListedKey {
@@ -959,6 +1109,9 @@ message StepMessageRequest {
 message StepMessageResponse {
   bool success = 1;
   optional string error = 2;
+  // Previously emitted raft-rs append/heartbeat responses for the requesting
+  // leader in this term, when the follower lacks a route back to it.
+  repeated bytes replication_replies = 3;
 }
 
 // === SnapshotChunk (Raft Snapshot Transfer) ===

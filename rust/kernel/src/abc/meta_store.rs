@@ -118,6 +118,19 @@ pub enum StatLookup {
     Missing,
 }
 
+/// A name missing from the local projection can belong to the committed namespace
+/// or to a set of registered, independently observed filesystems.
+pub enum SharedStatLookup {
+    Namespace(StatLookup),
+    Native(NativeReadSources),
+}
+
+impl From<StatLookup> for SharedStatLookup {
+    fn from(lookup: StatLookup) -> Self {
+        Self::Namespace(lookup)
+    }
+}
+
 pub use contracts::metadata_visibility::MetadataVisibility;
 
 #[derive(Clone, Debug)]
@@ -143,6 +156,27 @@ pub enum MetaStoreError {
     /// committed, so a retry may apply it twice. A caller that must not
     /// duplicate the write reads the state back before retrying.
     OutcomeUnknown(String),
+}
+
+impl MetaStoreError {
+    /// Whether this answer to [`MetaStore::put`] says that the store holds
+    /// none of the write.
+    ///
+    /// A caller that changed other state ahead of the write may put that
+    /// state back only when this is true. [`Self::OutcomeUnknown`] and
+    /// [`Self::Visibility`] both leave open that the write is stored. It
+    /// holds for the stores a path-addressed file commits through, as `put`
+    /// requires of them. It does not hold for an operation a store carries
+    /// out in several steps, such as the default [`MetaStore::rename_path`],
+    /// nor for `RemoteMetaStore`, which reports a lost answer as `IOError`.
+    pub fn nothing_stored(&self) -> bool {
+        match self {
+            Self::IOError(_) | Self::Unavailable(_) | Self::NotFound(_) | Self::NotCommitted(_) => {
+                true
+            }
+            Self::OutcomeUnknown(_) | Self::Visibility(_) => false,
+        }
+    }
 }
 
 /// An error that carries its own message.
@@ -172,35 +206,64 @@ impl std::fmt::Display for MetaStoreError {
 
 impl std::error::Error for MetaStoreError {}
 
-/// Receipt for a create-only metadata write. An occupied path keeps its full row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MetadataInsert {
-    Created,
-    Occupied(u8),
-    Retired,
-}
-
-/// The lifetime of one native disk attachment in this process. Local storage
-/// holds admission through commit. Distributed stores need authority at apply.
+/// Retirement of one native filesystem installation in this process.
 pub struct NativeMountLifetime {
-    retired: parking_lot::RwLock<bool>,
+    retired: std::sync::atomic::AtomicBool,
 }
 
 impl NativeMountLifetime {
     pub(crate) fn new() -> Self {
         Self {
-            retired: parking_lot::RwLock::new(false),
+            retired: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    pub(crate) fn retire(&self) {
-        *self.retired.write() = true;
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn admit(&self) -> Option<parking_lot::RwLockReadGuard<'_, bool>> {
-        let retired = self.retired.read();
-        (!*retired).then_some(retired)
+    pub(crate) fn retire(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::Release);
     }
+}
+
+/// Identity of an attached native filesystem returned by its committed selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeMountReceipt {
+    pub installation: [u8; 16],
+    pub revision: std::num::NonZeroU64,
+}
+
+/// The namespace may merge native directory entries. A native file lookup also
+/// needs proof that neither a stored entry nor an implicit directory owns the key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeLookup {
+    Directory,
+    File,
+}
+
+/// Installations registered at one native root in the same committed view.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeSources {
+    pub root: String,
+    pub members: std::collections::BTreeMap<u64, NativeMountReceipt>,
+}
+
+/// A visible lookup projected into its data zone by the mount that owns the mapping.
+pub struct NativeReadSources {
+    pub local_member: u64,
+    pub zone_path: String,
+    pub selected: NativeSources,
+}
+
+/// One installation's conditional registration, retried with the same identity.
+pub trait NativeMountRegistration: Send + Sync {
+    /// Return the committed selection, or None while source selection is unavailable.
+    fn confirm(
+        &self,
+        source: &NativeMountLifetime,
+    ) -> Result<Option<NativeMountReceipt>, MetaStoreError>;
 }
 
 /// Result of a `put_if_version` optimistic-concurrency check.
@@ -285,18 +348,29 @@ pub trait MetaStore: Send + Sync {
     fn get(&self, path: &str) -> Result<Option<FileMetadata>, MetaStoreError>;
 
     /// Put metadata at a path (insert or update).
+    ///
+    /// The kernel changes a path-addressed file ahead of this call and puts
+    /// it back when [`MetaStoreError::nothing_stored`] holds for the error.
+    /// A store behind such files returns one of those errors only when it
+    /// knows the row was not stored, and [`MetaStoreError::OutcomeUnknown`]
+    /// when it cannot tell.
     fn put(&self, path: &str, metadata: FileMetadata) -> Result<(), MetaStoreError>;
 
-    /// Publish a discovery from its captured source only while it is admitted
-    /// and the row is absent. Return the existing type if the row is occupied.
-    fn insert_observation(
+    /// Resolve one visible path through this mount to the data zone's native installations.
+    fn native_read_sources(
         &self,
-        _metadata: FileMetadata,
-        _source: &NativeMountLifetime,
-    ) -> Result<MetadataInsert, MetaStoreError> {
-        Err(MetaStoreError::Unavailable(
-            "this metastore cannot admit native filesystem observations".into(),
-        ))
+        _path: &str,
+        _lookup: NativeLookup,
+    ) -> Result<Option<NativeReadSources>, MetaStoreError> {
+        Ok(None)
+    }
+
+    /// Distributed stores register the installed root with its owning zone.
+    fn native_mount_registration(
+        self: std::sync::Arc<Self>,
+        _path: &str,
+    ) -> Option<Box<dyn NativeMountRegistration>> {
+        None
     }
 
     /// Delete metadata at a path. Returns true if it existed.
@@ -310,6 +384,8 @@ pub trait MetaStore: Send + Sync {
 
     /// Batch put: store multiple metadata records.
     /// Default impl loops single puts. Override for single-transaction batch.
+    /// An error says nothing about the rows ahead of the one that failed:
+    /// this default has stored them.
     fn put_batch(&self, items: &[(String, FileMetadata)]) -> Result<(), MetaStoreError> {
         for (path, meta) in items {
             self.put(path, meta.clone())?;
@@ -340,6 +416,16 @@ pub trait MetaStore: Send + Sync {
                 })
             })
             .collect()
+    }
+
+    /// Resolve namespace and file ownership for a group. A distributed store
+    /// reads both from the same quorum-confirmed state machine view.
+    fn resolve_shared_stat_misses(
+        &self,
+        paths: &[&str],
+    ) -> Result<Vec<SharedStatLookup>, MetaStoreError> {
+        self.resolve_stat_misses(paths)
+            .map(|rows| rows.into_iter().map(SharedStatLookup::Namespace).collect())
     }
 
     /// Batch delete: remove metadata for multiple paths.

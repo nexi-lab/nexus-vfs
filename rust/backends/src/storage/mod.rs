@@ -20,6 +20,8 @@
 pub mod cas_local;
 #[cfg(feature = "driver-local-connector")]
 pub mod local_connector;
+#[cfg(any(feature = "driver-path-local", feature = "driver-local-connector"))]
+mod local_file;
 #[cfg(feature = "driver-remote")]
 mod mount_path;
 #[cfg(feature = "driver-path-local")]

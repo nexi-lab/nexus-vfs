@@ -16,6 +16,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { X509Certificate } from 'node:crypto'
 import { createServer, request } from 'node:https'
 
@@ -86,6 +87,36 @@ test(
       key: minted.agent_key_pem,
     })
     t.after(() => agent.close())
+
+    const operators = [['current client', NexusNodeOperatorClient]]
+    const prior = process.env.NEXUS_PRIOR_NODE_CLIENT
+    if (prior) {
+      const released = await import(pathToFileURL(prior).href)
+      operators.push(['released client', released.NexusNodeOperatorClient])
+    }
+    for (const [name, Operator] of operators) {
+      await t.test(`${name} reads lock occupancy and the newly registered name`, async () => {
+        const operator = new Operator(endpoint, {
+          ca: join(tlsDir, 'ca.pem'), cert: join(tlsDir, 'node.pem'), key: join(tlsDir, 'node-key.pem'),
+        })
+        try {
+          const keys = ['/unused/' + AGENT, '/another/' + AGENT]
+          const observation = await operator.observeLockOccupancy('__control__', keys)
+          assert.ok(observation.observedAtUnixSecs > 0)
+          assert.deepEqual(observation.locks, keys.map(key => ({ key, unexpiredHolders: 0 })))
+          assert.ok((await operator.listRegisteredAgents()).includes(AGENT))
+          if (prior) {
+            // The two-client CI founder publishes a named subtree under this alias.
+            const mounts = await operator.listZoneMounts()
+            assert.deepEqual(mounts.find(row => row.mountPath === '/operator-docs'), {
+              zone: 'citest', mountPath: '/operator-docs', targetSubtree: '/docs',
+            })
+          }
+        } finally {
+          operator.close()
+        }
+      })
+    }
 
     await t.test('replica reads reach the native control store only with current Node authority', async replica => {
       const operator = new NexusNodeOperatorClient(endpoint, {

@@ -1,9 +1,9 @@
-//! A real disk scan must preserve a concurrent syscall write across database reopen.
+//! Live disk reads and registration of mounted native filesystems.
 use backends::storage::path_local::PathLocalBackend;
 use kernel::abc::meta_store::NativeMountLifetime;
 use kernel::kernel::convenience::{KernelConvenience, MountOptions};
 use kernel::kernel::{Kernel, OperationContext};
-use kernel::meta_store::{FileMetadata, LocalMetaStore, MetaStore, MetadataInsert};
+use kernel::meta_store::{FileMetadata, LocalMetaStore, MetaStore};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +11,11 @@ type ReadGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 enum PauseAt {
     Read,
-    Insert(std::sync::mpsc::Sender<MetadataInsert>),
+    Registration {
+        receipts: std::sync::mpsc::Sender<Option<std::num::NonZeroU64>>,
+        lose_first: bool,
+    },
+    List(&'static str),
 }
 
 struct PausedStore {
@@ -31,7 +35,21 @@ impl PausedStore {
     }
 }
 
+#[path = "native_observation_publication/standalone.rs"]
+mod standalone;
+
+#[path = "native_observation_publication/registration.rs"]
+mod registration;
+
 impl MetaStore for PausedStore {
+    fn native_mount_registration(
+        self: Arc<Self>,
+        path: &str,
+    ) -> Option<Box<dyn kernel::abc::meta_store::NativeMountRegistration>> {
+        let inner = self.inner.clone().native_mount_registration(path)?;
+        Some(Box::new(registration::Controlled::new(self, inner)))
+    }
+
     fn get(&self, path: &str) -> StoreResult<Option<FileMetadata>> {
         let row = self.inner.get(path)?;
         if matches!(self.at, PauseAt::Read) && row.is_none() && path.ends_with("/ledger") {
@@ -42,68 +60,19 @@ impl MetaStore for PausedStore {
     fn put(&self, path: &str, row: FileMetadata) -> StoreResult<()> {
         self.inner.put(path, row)
     }
-    fn insert_observation(
-        &self,
-        row: FileMetadata,
-        source: &NativeMountLifetime,
-    ) -> StoreResult<MetadataInsert> {
-        if let PauseAt::Insert(receipt) = &self.at {
-            self.wait();
-            let result = self.inner.insert_observation(row, source)?;
-            receipt.send(result).unwrap();
-            return Ok(result);
-        }
-        self.inner.insert_observation(row, source)
-    }
     fn delete(&self, path: &str) -> StoreResult<bool> {
         self.inner.delete(path)
     }
     fn list(&self, prefix: &str) -> StoreResult<Vec<FileMetadata>> {
-        self.inner.list(prefix)
+        let rows = self.inner.list(prefix)?;
+        if matches!(self.at, PauseAt::List(path) if path == prefix) {
+            self.wait();
+        }
+        Ok(rows)
     }
     fn exists(&self, path: &str) -> StoreResult<bool> {
         self.inner.exists(path)
     }
-}
-
-#[test]
-fn a_disk_scan_preserves_a_successful_concurrent_write_after_reopen() {
-    let disk = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let db = state.path().join("local.redb");
-    let ledger = "/shelf/ledger";
-    let payload = b"the writer owns this image";
-    std::fs::write(disk.path().join("ledger"), b"old").unwrap();
-    let committed = {
-        let store = Arc::new(LocalMetaStore::open(&db).unwrap());
-        let kernel = Arc::new(Kernel::new());
-        let ctx = OperationContext::new("librarian", "root", true, None, true);
-        let (inspected, waiting) = std::sync::mpsc::channel();
-        let (resume, paused) = std::sync::mpsc::channel();
-        let delayed = PausedStore {
-            at: PauseAt::Read,
-            inner: store.clone(),
-            pause: std::sync::Mutex::new(Some((inspected, paused))),
-        };
-        let options = MountOptions::new(&ctx, "path-local")
-            .with_backend(Arc::new(PathLocalBackend::new(disk.path(), false).unwrap()))
-            .with_metastore(Arc::new(delayed));
-        kernel.mount("/shelf", options).unwrap();
-        let observer = kernel.clone();
-        let scan = std::thread::spawn(move || observer.arm_metadata_sync("/shelf", "root"));
-        waiting.recv_timeout(Duration::from_secs(15)).unwrap();
-        assert!(kernel.write(ledger, &ctx, payload, 0).unwrap().hit);
-        let committed = store.get(ledger).unwrap().unwrap();
-        assert_eq!(committed.size, payload.len() as u64);
-        resume.send(()).unwrap();
-        scan.join().unwrap();
-        assert_eq!(store.get(ledger).unwrap().as_ref(), Some(&committed));
-        assert_eq!(std::fs::read(disk.path().join("ledger")).unwrap(), payload);
-        kernel.release_metastores();
-        committed
-    };
-    let reopened = LocalMetaStore::open(&db).unwrap();
-    assert_eq!(reopened.get(ledger).unwrap(), Some(committed));
 }
 
 #[test]
@@ -153,78 +122,127 @@ fn peer_content_discovery_uses_the_mount_that_served_the_bytes() {
         .build()
         .unwrap();
     assert_eq!(runtime.block_on(fetcher.read(ledger)).unwrap(), b"old");
-    let observed = replacement.get(ledger).unwrap().unwrap();
-    assert_eq!((observed.size, observed.content_id.as_deref()), (3, None));
+    assert!(original.get(ledger).unwrap().is_none());
+    assert!(replacement.get(ledger).unwrap().is_none());
 }
 
 #[test]
-fn queued_observation_cannot_register_after_the_same_disk_and_store_return() {
-    let disk = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let database = state.path().join("metadata.redb");
-    let file = "/shelf/ledger";
-    let current = b"contents after reattachment";
-    {
-        let store = Arc::new(LocalMetaStore::open(&database).unwrap());
-        let kernel = Arc::new(Kernel::new());
-        let ctx = OperationContext::new("librarian", "root", true, None, true);
-        kernel
-            .mount(
-                "/",
-                MountOptions::new(&ctx, "memory").with_metastore(store.clone()),
-            )
-            .unwrap();
-        let (entered, waiting) = std::sync::mpsc::channel();
-        let (resume, gate) = std::sync::mpsc::channel();
-        let (receipt, received) = std::sync::mpsc::channel();
-        let adapter = Arc::new(PausedStore {
-            inner: store.clone(),
-            at: PauseAt::Insert(receipt),
-            pause: std::sync::Mutex::new(Some((entered, gate))),
-        });
-        let backend = Arc::new(PathLocalBackend::new(disk.path(), false).unwrap());
-        let attach = || {
-            kernel
-                .mount(
-                    "/shelf",
-                    MountOptions::new(&ctx, "path-local")
-                        .with_backend(backend.clone())
-                        .with_metastore(adapter.clone()),
-                )
-                .unwrap()
-        };
-        attach();
-        std::fs::write(disk.path().join("ledger"), b"old").unwrap();
-        let observer = kernel.clone();
-        let scan = std::thread::spawn(move || observer.arm_metadata_sync("/shelf", "root"));
-        waiting.recv_timeout(Duration::from_secs(15)).unwrap();
-        assert!(kernel.unlink("/shelf", &ctx, false).unwrap().hit);
-        std::fs::write(disk.path().join("ledger"), current).unwrap();
-        attach();
-        resume.send(()).unwrap();
-        scan.join().unwrap();
-        assert_eq!(
-            received.recv_timeout(Duration::from_secs(15)).unwrap(),
-            MetadataInsert::Retired
-        );
-        assert!(store.get(file).unwrap().is_none());
-        kernel.arm_metadata_sync("/shelf", "root");
-        assert_eq!(
-            received.recv_timeout(Duration::from_secs(15)).unwrap(),
-            MetadataInsert::Created
-        );
-        assert_eq!(
-            kernel.try_stat(file, "root").unwrap().unwrap().size,
-            current.len() as u64
-        );
-    }
+fn an_unreadable_mount_cannot_return_a_successful_partial_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let disk = home.path().join("disk");
+    let saved = home.path().join("saved");
+    let backend = PathLocalBackend::new(&disk, false).unwrap();
+    let store = Arc::new(LocalMetaStore::in_memory().unwrap());
+    let ctx = OperationContext::new("librarian", "root", true, None, true);
+    let kernel = Kernel::new();
+    kernel
+        .mount(
+            "/shelf",
+            MountOptions::new(&ctx, "path-local")
+                .with_metastore(store.clone())
+                .with_backend(Arc::new(backend)),
+        )
+        .unwrap();
+    assert!(kernel.write("/shelf/known", &ctx, b"known", 0).unwrap().hit);
+    let virtual_file = "/shelf/virtual/control";
+    store
+        .put(
+            virtual_file,
+            FileMetadata {
+                path: virtual_file.to_owned(),
+                entry_type: kernel::meta_store::DT_PIPE,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let virtual_listing = || {
+        (
+            kernel.sys_readdir_checked("/shelf/virtual", "root", true, Default::default()),
+            kernel.sys_readdir_peer_dispatch("/shelf/virtual", "root", true),
+        )
+    };
+    let listing = || kernel.sys_readdir_checked("/shelf", "root", true, Default::default());
+    let peer_listing = || kernel.sys_readdir_peer_dispatch("/shelf", "root", true);
+    let before = listing().unwrap();
+    assert!(before.iter().any(|(name, _)| name == "/shelf/known"));
+    assert_eq!(peer_listing().unwrap(), before);
+    assert!(matches!(
+        kernel.sys_readdir_checked("/shelf/known", "root", true, Default::default()),
+        Err(kernel::kernel::KernelError::InvalidPath(_))
+    ));
+
+    // read_dir fails at the mount root on both Unix and Windows. The accepted
+    // VFS write still exists in the namespace while the disk is inaccessible.
+    std::fs::rename(&disk, &saved).unwrap();
+    let absent_disk = (listing(), peer_listing());
+    let absent_nested = virtual_listing();
+    let known = "/shelf/known";
+    let paths = [known.to_owned()];
+    assert!(matches!(
+        kernel.try_stat(known, "root"),
+        Err(kernel::kernel::KernelError::BackendError(_))
+    ));
+    assert!(matches!(
+        kernel.stat_for_peer(known, "root"),
+        Err(kernel::kernel::KernelError::BackendError(_))
+    ));
+    assert!(matches!(
+        kernel.try_stat_batch(&paths, "root"),
+        Err(kernel::kernel::KernelError::BackendError(_))
+    ));
+    assert!(kernel.read_local_path_content(known, &ctx).is_err());
+    std::fs::write(&disk, b"not a directory").unwrap();
+    let client = listing();
+    let peer = peer_listing();
+    let replaced_nested = virtual_listing();
+    assert!(store.get("/shelf/known").unwrap().is_some());
+    std::fs::remove_file(&disk).unwrap();
+    std::fs::rename(saved, &disk).unwrap();
     assert_eq!(
-        LocalMetaStore::open(&database)
+        kernel
+            .read_local_path_content(known, &ctx)
             .unwrap()
-            .get(file)
-            .unwrap()
-            .unwrap()
-            .size,
-        current.len() as u64
+            .unwrap(),
+        b"known"
     );
+    assert_eq!(listing().unwrap(), before);
+    assert_eq!(peer_listing().unwrap(), before);
+    assert!(
+        client.is_err() && peer.is_err(),
+        "client={client:?}, peer={peer:?}"
+    );
+    assert!(
+        absent_disk.0.is_err() && absent_disk.1.is_err(),
+        "{absent_disk:?}"
+    );
+
+    assert!(
+        absent_nested.0.is_err() && absent_nested.1.is_err(),
+        "nested listing while the disk was absent: {absent_nested:?}"
+    );
+    assert!(
+        matches!(
+            replaced_nested,
+            (
+                Err(kernel::kernel::KernelError::BackendError(_)),
+                Err(kernel::kernel::KernelError::BackendError(_))
+            )
+        ),
+        "nested listing while the disk root was a file: {replaced_nested:?}"
+    );
+    let (entries, peer_entries) = virtual_listing();
+    let entries = entries.unwrap();
+    assert_eq!(entries, peer_entries.unwrap());
+    assert!(entries.iter().any(|(path, _)| path == virtual_file));
+    std::fs::remove_file(disk.join("known")).unwrap();
+    assert!(kernel.try_stat(known, "root").unwrap().is_none());
+    assert!(kernel.stat_for_peer(known, "root").unwrap().is_none());
+    assert!(kernel.try_stat_batch(&paths, "root").unwrap()[0].is_none());
+    assert!(kernel
+        .read_local_path_content(known, &ctx)
+        .unwrap()
+        .is_none());
 }
+
+#[path = "native_observation_publication/directory.rs"]
+mod directory;

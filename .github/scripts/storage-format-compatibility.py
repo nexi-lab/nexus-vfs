@@ -56,7 +56,9 @@ try:
     else:
         crl_producer = ["cargo", "test", "--locked", "-p", "raft@0.1.0", "--lib", "--"]
     run("produce-crl-fixtures", [*crl_producer, crl_case, "--exact", "--test-threads=1"])
-    for fixture in ["crl-applied", "crl-compacted", "crl-snapshot"]:
+    mount_case = "raft::node::storage_submission_tests::mount_references::mount_reference_fixtures_for_previous_reader"
+    run("produce-mount-fixtures", [*crl_producer, mount_case, "--exact", "--test-threads=1"])
+    for fixture in ["crl-applied", "crl-compacted", "crl-snapshot", "mount-applied", "mount-compacted", "mount-snapshot"]:
         assert (output / "fixtures" / fixture / ".node_id").is_file(), fixture
     present = subprocess.run(["git", "cat-file", "-e", PREVIOUS_READER + "^{commit}"], cwd=root, capture_output=True)
     if present.returncode:

@@ -22,9 +22,9 @@
 use crate::dispatch::{NativeHookRegistry, ObserverRegistry, Trie};
 use crate::file_watch::FileWatchRegistry;
 use crate::lock_manager::LockManager;
-use crate::meta_store::LocalMetaStore;
 #[cfg(test)]
 use crate::meta_store::DT_REG;
+use crate::meta_store::{LocalMetaStore, MetaStore};
 use crate::meta_store::{DT_DIR, DT_LINK, DT_MOUNT, DT_PIPE, DT_STREAM};
 use crate::vfs_router::VFSRouter;
 use dashmap::DashMap;
@@ -80,6 +80,31 @@ impl<T: ?Sized> RwLockExt<T> for RwLock<T> {
 /// generated module surface is shared.
 pub mod vfs_proto {
     tonic::include_proto!("nexus.grpc.vfs");
+
+    macro_rules! mount_parent_selector {
+        ($request:ident, $wire:ident) => {
+            impl From<&str> for $wire::Parent {
+                fn from(zone: &str) -> Self {
+                    Self::ParentZoneId(zone.to_owned())
+                }
+            }
+
+            impl $request {
+                /// Logical zone for path authorization and optional expected namespace.
+                pub fn mount_parent(&self) -> (&str, Option<&str>) {
+                    match &self.parent {
+                        Some($wire::Parent::ParentZoneId(zone)) => (zone, None),
+                        Some($wire::Parent::ParentNamespace(parent)) => {
+                            (&parent.zone_id, Some(&parent.parent_id))
+                        }
+                        None => ("", None),
+                    }
+                }
+            }
+        };
+    }
+    mount_parent_selector!(ZoneMountRequest, zone_mount_request);
+    mount_parent_selector!(ZoneUnmountRequest, zone_unmount_request);
 }
 
 // ── Per-syscall-family submodules ──────────────────────────────────
@@ -104,14 +129,21 @@ mod stream_address;
 pub use stream_address::IoTarget;
 pub(crate) use stream_address::StreamAddress;
 mod file_mount;
+pub use file_mount::{PublishedFileLocation, PublishedFileRoute};
 mod locks;
 mod mount;
+mod native_lookup;
+pub use native_lookup::NativeSourcePath;
 mod observability;
 mod peer_content;
 mod plugins;
+mod pre_image;
 mod readdir;
+pub use readdir::{NativeDirectoryObservation, PeerDirectory, SelectedDirectory};
 mod rename_drain;
 mod stat;
+pub use stat::PreparedStat;
+pub use syscall_impl::{MountedFileRead, PreparedRead};
 pub mod syscall;
 pub mod syscall_async;
 mod syscall_impl;
@@ -131,6 +163,7 @@ pub enum KernelError {
     InvalidPath(String),
     FileNotFound(String),
     FileExists(String),
+    AmbiguousPath(String),
     IOError(String),
     TrieError(String),
     // IPC error variants
@@ -214,6 +247,7 @@ impl std::fmt::Display for KernelError {
             Self::InvalidPath(m) => write!(f, "invalid path: {m}"),
             Self::FileNotFound(p) => write!(f, "file not found: {p}"),
             Self::FileExists(p) => write!(f, "file exists: {p}"),
+            Self::AmbiguousPath(p) => write!(f, "multiple sources claim {p}"),
             Self::IOError(m) => write!(f, "{m}"),
             Self::TrieError(m) => write!(f, "path trie error: {m}"),
             Self::PipeFull(m) => write!(f, "pipe full: {m}"),
@@ -316,6 +350,15 @@ pub struct ReadRequest {
     pub offset: u64,
     pub len: Option<u64>,
     pub timeout_ms: u64,
+}
+
+impl ReadRequest {
+    fn range(&self) -> contracts::FileRange {
+        contracts::FileRange {
+            offset: self.offset,
+            length: self.len,
+        }
+    }
 }
 
 /// Per-request entry for `Kernel::sys_write` (batch variant).
@@ -609,7 +652,7 @@ pub struct Kernel {
     // the setter paths (``set_metastore_path`` / ``release_metastores``)
     // don't need ``&mut self`` — lets the host hold an ``Arc<Kernel>``
     // for the apply-side federation-mount callback.
-    metastore: parking_lot::RwLock<Option<Arc<dyn crate::meta_store::MetaStore>>>,
+    metastore: parking_lot::RwLock<Option<Arc<LocalMetaStore>>>,
     // VFS lock timeout for blocking acquire (ms) — ``AtomicU64`` so
     // ``set_vfs_lock_timeout`` stays ``&self``; reads are lock-free.
     vfs_lock_timeout_ms: AtomicU64,
@@ -976,7 +1019,7 @@ impl Kernel {
         self.self_address.read().clone()
     }
 
-    /// Observe external disk entries through the installed mount's own metadata view.
+    /// Register the filesystem at this mount with its owning data zone.
     pub fn arm_metadata_sync(self: &Arc<Kernel>, mount_point: &str, zone_id: &str) {
         let Some(route) = self.vfs_router.route(mount_point, zone_id) else {
             tracing::warn!(
@@ -987,10 +1030,26 @@ impl Kernel {
             return;
         };
         let route = self.capture_metastore_route(route);
-        crate::core::metadata_sync::arm(self, route, mount_point);
+        crate::core::metadata_sync::arm(route, mount_point);
     }
 
     // ── MetaStore wiring ──────────────────────────────────────────────
+
+    fn boot_metastore(&self) -> Option<Arc<dyn crate::meta_store::MetaStore>> {
+        self.metastore
+            .read()
+            .clone()
+            .map(|store| store as Arc<dyn crate::meta_store::MetaStore>)
+    }
+
+    pub(crate) fn retire_mount_copy(&self, path: &str, zone: &str) -> Result<(), KernelError> {
+        if let Some(store) = self.metastore.read().clone() {
+            store.retire_mount_copy(path, zone).map_err(|e| {
+                KernelError::from_metastore(&e, format!("retire mount {path}: {e}"))
+            })?;
+        }
+        Ok(())
+    }
 
     /// Wire LocalMetaStore by path — Rust kernel opens redb directly.
     /// Only metastore wiring method.
@@ -1071,7 +1130,7 @@ impl Kernel {
         mut route: crate::vfs_router::RouteResult,
     ) -> crate::vfs_router::RouteResult {
         if route.metastore.is_none() {
-            route.metastore = self.metastore.read().clone();
+            route.metastore = self.boot_metastore();
         }
         route
     }
@@ -1157,65 +1216,6 @@ impl Kernel {
             link_target: None,
             owner_id: None,
         }
-    }
-
-    /// Publish an already gated observation to the store that supplied its route.
-    fn observe_backend_content_in_store(
-        &self,
-        path: &str,
-        size: u64,
-        content_id: Option<String>,
-        route: &crate::vfs_router::RouteResult,
-        ctx: &OperationContext,
-        store: &dyn crate::meta_store::MetaStore,
-    ) {
-        // Observers receive one FileWrite for a newly created row.
-        let row = self.backend_entry(
-            path,
-            crate::meta_store::DT_REG,
-            &route.zone_id,
-            size,
-            content_id,
-        );
-        if let Some(crate::meta_store::MetadataInsert::Created) = route.observer.publish(store, row)
-        {
-            self.dispatch_mutation(
-                crate::core::dispatch::FileEventType::FileWrite,
-                path,
-                ctx,
-                |ev| {
-                    ev.size = Some(size);
-                },
-            );
-        }
-    }
-
-    /// Construct the metadata observed on a physical filesystem.
-    pub(crate) fn backend_entry(
-        &self,
-        path: &str,
-        entry_type: u8,
-        zone_id: &str,
-        size: u64,
-        content_id: Option<String>,
-    ) -> crate::meta_store::FileMetadata {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-
-        self.build_metadata(
-            path,
-            zone_id,
-            entry_type,
-            size,
-            content_id,
-            /* gen */ 0,
-            /* version */ 1,
-            /* mime_type */ None,
-            /* created_at_ms */ Some(now_ms),
-            /* modified_at_ms */ Some(now_ms),
-        )
     }
 
     // ── MetaStore proxy methods (for Python RustMetastoreProxy) ────────
@@ -1387,9 +1387,17 @@ impl Kernel {
         path: &str,
         zone_id: &str,
     ) -> Result<Option<String>, KernelError> {
-        for (end, _) in path.match_indices('/').skip(1) {
-            let ancestor = &path[..end];
-            let entry = match self.vfs_router.route(ancestor, zone_id) {
+        self.routed_directory_link_target(path, zone_id, None)
+    }
+
+    fn routed_directory_link_target(
+        &self,
+        path: &str,
+        zone_id: &str,
+        route: Option<&crate::vfs_router::RouteResult>,
+    ) -> Result<Option<String>, KernelError> {
+        Self::first_directory_link(path, 0, route, |ancestor| {
+            Ok(match self.vfs_router.route(ancestor, zone_id) {
                 Some(route) => self
                     .with_metastore_route(&route, |ms| ms.get(ancestor))
                     .transpose()
@@ -1398,6 +1406,39 @@ impl Kernel {
                     })?
                     .flatten(),
                 None => self.metastore_get(ancestor)?,
+            })
+        })
+    }
+
+    fn first_directory_link(
+        path: &str,
+        surface_len: usize,
+        route: Option<&crate::vfs_router::RouteResult>,
+        mut read: impl FnMut(&str) -> Result<Option<crate::meta_store::FileMetadata>, KernelError>,
+    ) -> Result<Option<String>, KernelError> {
+        // The applied namespace selected the deepest mount on this spelling.
+        // Its captured adapter maps every remaining prefix in the same surface.
+        let captured = route.and_then(|route| {
+            let surface = route.visible_mount_point().trim_end_matches('/');
+            let suffix = path.strip_prefix(surface)?;
+            suffix
+                .starts_with('/')
+                .then_some((surface.len(), route.metastore.as_deref()))
+        });
+        for (end, _) in path
+            .match_indices('/')
+            .filter(|(end, _)| *end > surface_len)
+        {
+            let ancestor = &path[..end];
+            let entry = match captured {
+                Some((floor, store)) if end >= floor => store
+                    .map(|s| s.get(ancestor))
+                    .transpose()
+                    .map_err(|e| {
+                        KernelError::from_metastore(&e, format!("read link at {ancestor}: {e}"))
+                    })?
+                    .flatten(),
+                _ => read(ancestor)?,
             };
             if let Some(entry) = entry {
                 if let Some(target) = Self::dt_link_target(ancestor, &entry)? {
@@ -1500,15 +1541,34 @@ impl Kernel {
         // registration so remote reads resolve through the correct metastore.
         remote_metastore: Option<Arc<dyn crate::meta_store::MetaStore>>,
     ) -> Result<SysSetAttrResult, KernelError> {
+        if entry_type == i32::from(crate::meta_store::DT_MOUNT) {
+            let target = match source.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(addr) => crate::dlc::MountZone::Join(addr),
+                None => crate::dlc::MountZone::Create,
+            };
+            let opts = convenience::MountOptions {
+                ctx,
+                backend_name,
+                backend,
+                metastore,
+                raft_backend,
+                io_profile,
+                zone_id,
+                is_external,
+                source,
+                remote_metastore,
+            };
+            return self.install_mount(path, opts, target);
+        }
         // Metadata uses the caller's zone when omitted. An explicit zone selects
         // the same view for authorization and mutation; a mount's target zone
         // remains separate from the caller's parent namespace.
-        let zone_id = if entry_type != 2 && zone_id.is_empty() {
+        let zone_id = if zone_id.is_empty() {
             ctx.zone_id.as_str()
         } else {
             zone_id
         };
-        let projected = if entry_type != 2 && zone_id != ctx.zone_id.as_str() {
+        let projected = if zone_id != ctx.zone_id.as_str() {
             Some(OperationContext {
                 zone_id: zone_id.to_string(),
                 ..ctx.clone()
@@ -1519,159 +1579,6 @@ impl Kernel {
         let ctx = projected.as_ref().unwrap_or(ctx);
         self.check_metadata_permission(path, crate::Permission::Write, ctx)?;
         match entry_type {
-            2 => {
-                // DT_MOUNT — full mount lifecycle via DLC.
-                //
-                // Zone-create-on-mount: when the caller did not supply
-                // a `metastore` AND federation is active, ask the
-                // DistributedCoordinator to materialise (auto-create) the
-                // target zone's raft group and hand back an
-                // `Arc<dyn MetaStore>` backed by the per-zone state
-                // machine. Service-tier callers therefore reach
-                // federation through the standard `sys_setattr DT_MOUNT`
-                // syscall — no separate `kernel.zone_create` surface.
-                //
-                // The apply-side dcache coherence callback is installed
-                // after routing is wired (handled by the provider's
-                // `wire_mount` follow-up below). Install is keyed on
-                // the state machine's ``coherence_id``, not on the
-                // per-mount MetaStore Arc, so crosslinks of the same
-                // zone share one callback.
-                let coordinator = self.distributed_coordinator();
-                // Federation readiness via the trait's is_initialized — true
-                // once the coordinator's boot wiring (install_with_kernel)
-                // completes regardless of whether any zones are loaded.
-                // This matters for dynamic-bootstrap mode (NEXUS_PEERS
-                // empty), where zones are zero at boot but the
-                // coordinator is fully ready to accept create_zone
-                // / join_cluster calls.  Using list_zones as a readiness
-                // shadow misclassified that state.
-                let federation_active = coordinator.is_initialized(self);
-                let source_addr = source.map(str::trim).filter(|s| !s.is_empty());
-                let metastore = match (metastore, source_addr) {
-                    (Some(m), _) => Some(m),
-                    (None, Some(addr)) if federation_active && !zone_id.is_empty() => {
-                        // Explicit source given — interpret as `mount
-                        // remote-addr:/zone-id /local-path`: this node
-                        // joins an existing cluster at `addr` (joiner
-                        // semantics) rather than self-bootstrapping a
-                        // 1-voter group.  Leader ConfChangeV2 AddNode
-                        // commits + snapshot install populates ConfState.
-                        coordinator
-                            .join_cluster(self, zone_id, addr, false)
-                            .map_err(KernelError::Federation)?;
-                        coordinator.metastore_for_zone(self, zone_id).ok()
-                    }
-                    (None, None) if federation_active && !zone_id.is_empty() => {
-                        // No source given — interpret as `mount
-                        // /local-path remote-addr:/zone-id`: this node
-                        // contributes a fresh 1-voter zone (creator
-                        // semantics).  Subsequent peers join via the
-                        // explicit-source path above.
-                        // Propagated, not discarded: this arm asked the
-                        // coordinator to CREATE the zone this mount is about,
-                        // so a failure means the mount would point at a zone
-                        // that does not exist — and the mount would then
-                        // succeed anyway, which is a broken federation topology
-                        // reported as success. The sibling arm above already
-                        // propagates `join_cluster` for the same reason.
-                        coordinator
-                            .create_zone(self, zone_id)
-                            .map_err(KernelError::Federation)?;
-                        coordinator.metastore_for_zone(self, zone_id).ok()
-                    }
-                    (None, _) => None,
-                };
-                self.dlc.mount(
-                    self,
-                    path,
-                    zone_id,
-                    backend,
-                    metastore,
-                    raft_backend,
-                    is_external,
-                )?;
-                // Federation wire-mount: register apply-cb + replicate
-                // the DT_MOUNT entry so peers see the mount via raft
-                // commit.  Only fires for cross-zone federation mounts
-                // (target_zone != parent_zone) — same-zone mounts (e.g.
-                // typed connector backends like openai/anthropic where
-                // zone_id defaults to "root" and the parent is also
-                // "root") are local, non-replicated mounts and must
-                // keep the backend the provider just constructed.
-                //
-                // Parent zone derived via the SAME longest-prefix route
-                // ``DLC::mount`` uses to write the DT_MOUNT entry into
-                // the parent zone's metastore (rust/kernel/src/core/dlc.rs
-                // line 80).  For ``/family/work`` (target=corp), the
-                // parent path ``/family`` routes to the family zone —
-                // the entry replicates through family's raft log, so
-                // the apply_cb that observes the new mount must be the
-                // one installed on family (NOT root, which never sees
-                // the entry).  Caught by TestCrossZoneDailyWorkflow's
-                // crosslink read on the follower peer.
-                //
-                // We route the PARENT directory, not the path itself,
-                // because by this point ``dlc.mount`` has already
-                // registered ``path`` — routing it would resolve to
-                // the new mount's own ``target_zone`` (corp), giving
-                // the wrong answer for the same-zone-guard below.
-                let parent_dir = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("/");
-                let parent_dir = if parent_dir.is_empty() {
-                    "/"
-                } else {
-                    parent_dir
-                };
-                let parent_zone = self
-                    .vfs_router
-                    .route(parent_dir, contracts::ROOT_ZONE_ID)
-                    .map(|r| r.zone_id)
-                    .filter(|z| !z.is_empty())
-                    .unwrap_or_else(|| contracts::ROOT_ZONE_ID.to_string());
-                if federation_active && !zone_id.is_empty() && zone_id != parent_zone {
-                    let _ = coordinator.wire_mount(self, &parent_zone, path, zone_id);
-                }
-                // Install remote metastore on the VFS route entry if the
-                // backend provider produced one (remote backends only).
-                //
-                // Key it with the SAME canonicalization the route itself
-                // uses (`canonicalize_mount_path`), not a raw `format!`.
-                // For a root mount (`path == "/"`) the raw form produced
-                // `/{zone}/` while the route is keyed `/{zone}`, so the
-                // metastore landed on a dead placeholder entry and a
-                // remote root mount silently fell back to the local
-                // metastore. Non-root paths already matched; this only
-                // corrects the root case.
-                if let Some(rms) = remote_metastore {
-                    let canonical_key = crate::vfs_router::canonicalize_mount_path(path, zone_id);
-                    self.vfs_router.install_metastore(&canonical_key, rms);
-                }
-                // Dispatch FileEventType::Mount to MutationObservers so
-                // services-tier consumers (e.g. services::audit's
-                // ZoneAuditAutoWire — see docs/architecture/
-                // nexus-integration-architecture.md §5.3) can wire
-                // per-zone state before any caller issues a sys_*
-                // mutation against the new mount. Fire AFTER routing +
-                // metastore install so observers see a fully-routable
-                // mount on read-back.
-                let mut event = crate::core::dispatch::FileEvent::new(
-                    crate::core::dispatch::FileEventType::Mount,
-                    path,
-                );
-                event.zone_id = Some(zone_id.to_string());
-                self.dispatch_observers(&event);
-                Ok(SysSetAttrResult {
-                    path: path.to_string(),
-                    created: true,
-                    entry_type,
-                    backend_name: Some(backend_name.to_string()),
-                    capacity: None,
-                    updated: Vec::new(),
-                    shm_path: None,
-                    data_rd_fd: None,
-                    space_rd_fd: None,
-                })
-            }
             3 => {
                 // DT_PIPE — create or idempotent-open
                 self.setattr_pipe(path, capacity, io_profile, read_fd, write_fd, zone_id)

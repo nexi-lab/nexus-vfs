@@ -44,6 +44,10 @@ async fn reader_preparation_acknowledges_durable_original_full_node_store() {
     assert!(matches!(refusal, TransportError::Connection(ref text)
         if text == "storage reader preparation requires an exact cluster Node channel"));
 
+    assert!(matches!(
+        general.prepare_mount_reference_reader("root").await,
+        Err(TransportError::Connection(_))
+    ));
     let mut control = clients.get_node(&address).await.unwrap();
     assert_eq!(clients.connection_count().await, 2);
     let node = server.registry.get_node("root").unwrap();
@@ -88,6 +92,37 @@ async fn reader_preparation_acknowledges_durable_original_full_node_store() {
     );
     assert!(server.registry.get_node("absent").is_none());
     assert!(!server._directory.path().join("absent").exists());
+    use nexus_raft::transport::proto::{
+        JoiningStorageMember, PrepareStorageReaderRequest, StorageReader,
+    };
+    let identity = node_tls(&ca, &key, 2);
+    let address = server.endpoint.strip_prefix("http://").unwrap();
+    let mut client = ZoneTransportServiceClient::new(
+        connect(address, &ca, identity.cert_pem, identity.key_pem).await,
+    );
+    for (recipient, reader, code) in [
+        (
+            8,
+            StorageReader::ManagedMountTargetV1 as i32,
+            tonic::Code::FailedPrecondition,
+        ),
+        (7, i32::MAX, tonic::Code::InvalidArgument),
+    ] {
+        let error = client
+            .prepare_storage_reader(PrepareStorageReaderRequest {
+                zone_id: "absent".into(),
+                reader,
+                joining: Some(JoiningStorageMember {
+                    member_id: recipient,
+                    learner: true,
+                }),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code);
+        assert!(!server._directory.path().join("absent").exists());
+    }
+    drop(client);
     drop(node);
     drop(general);
     drop(control);
@@ -119,6 +154,27 @@ async fn reader_preparation_refuses_agent_replica_and_plaintext_without_durable_
                 .await
                 .unwrap_err();
             assert_eq!(error.code(), tonic::Code::PermissionDenied);
+            for joining in [
+                None,
+                Some(nexus_raft::transport::proto::JoiningStorageMember {
+                    member_id: 7,
+                    learner: true,
+                }),
+            ] {
+                let error = client
+                    .prepare_storage_reader(
+                        nexus_raft::transport::proto::PrepareStorageReaderRequest {
+                            joining,
+                            zone_id: zone.into(),
+                            reader:
+                                nexus_raft::transport::proto::StorageReader::ManagedMountTargetV1
+                                    as i32,
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code(), tonic::Code::PermissionDenied);
+            }
         }
         assert!(server.registry.get_node("absent").is_none());
     }
@@ -132,10 +188,10 @@ async fn reader_preparation_refuses_agent_replica_and_plaintext_without_durable_
         plain_directory.path().to_path_buf(),
         7,
     ));
+    registry.allow_storage_upgrade();
     let root = registry
         .create_zone("root", &tokio::runtime::Handle::current())
         .unwrap();
-    root.campaign().await.unwrap();
     let address = common::node_bind_addr();
     let server = RaftGrpcServer::new(
         registry.clone(),
@@ -161,17 +217,15 @@ async fn reader_preparation_refuses_agent_replica_and_plaintext_without_durable_
         .await
         .unwrap();
     let mut ordinary = ZoneApiServiceClient::new(channel.clone());
-    assert_eq!(
-        ordinary
-            .get_cluster_info(GetClusterInfoRequest {
-                zone_id: "root".into()
-            })
-            .await
-            .unwrap()
-            .into_inner()
-            .node_id,
-        7
-    );
+    let observation = ordinary
+        .get_cluster_info(GetClusterInfoRequest {
+            zone_id: "root".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(observation.node_id, 7);
+    assert!(observation.storage_readers.unwrap().prepared.is_empty());
     let mut raw = ZoneTransportServiceClient::new(channel);
     let error = raw
         .prepare_replica_control_reader_v1(PrepareReplicaControlReaderRequest {
@@ -261,6 +315,7 @@ async fn reader_preparation_acknowledges_original_witness_store_without_leadersh
         7,
         Some(tls.clone()),
     ));
+    registry.allow_storage_upgrade();
     let node = registry
         .auto_join_zone("root", &tokio::runtime::Handle::current())
         .unwrap();
@@ -290,6 +345,14 @@ async fn reader_preparation_acknowledges_original_witness_store_without_leadersh
         .get_node(&NodeAddress::new(7, format!("http://{address}")))
         .await
         .unwrap();
+    let refusal = client
+        .prepare_mount_reference_reader("root")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refusal, TransportError::Status(ref status) if status.code() == tonic::Code::FailedPrecondition && status.message().contains("full members")),
+        "{refusal}"
+    );
     client.prepare_replica_control_reader("root").await.unwrap();
     assert!(!node.is_leader());
     assert_eq!(node.last_index(), last);
@@ -310,6 +373,118 @@ async fn reader_preparation_acknowledges_original_witness_store_without_leadersh
     drop(node);
     drop(registry);
     let store = reopened(directory.path());
+    assert!(!store.mount_reference_reader_required().unwrap());
     assert!(store.replica_control_reader_required().unwrap());
     assert_eq!(store.last_index_impl().unwrap(), last);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cluster_info_observes_the_requested_store_across_restart_and_replacement() {
+    use nexus_raft::transport::proto::{PrepareStorageReaderRequest, StorageReader};
+
+    async fn observe(
+        client: &mut ZoneApiServiceClient<Channel>,
+        zone: &str,
+    ) -> Result<(u64, Vec<i32>), tonic::Status> {
+        let info = client
+            .get_cluster_info(GetClusterInfoRequest {
+                zone_id: zone.into(),
+            })
+            .await?
+            .into_inner();
+        Ok((
+            info.node_id,
+            info.storage_readers
+                .expect("this node reports its own store")
+                .prepared,
+        ))
+    }
+
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let identity = node_tls(&ca, &key, 7);
+    let address = common::node_bind_addr();
+    let dial = || {
+        connect(
+            &address,
+            &ca,
+            identity.cert_pem.clone(),
+            identity.key_pem.clone(),
+        )
+    };
+    let start = |directory| PeerServer::start_at(identity.clone(), directory, address.clone());
+    let server = start(tempfile::tempdir().unwrap()).await;
+    let mut info = ZoneApiServiceClient::new(dial().await);
+    assert_eq!(observe(&mut info, "root").await.unwrap(), (7, vec![]));
+    assert_eq!(
+        observe(&mut info, "absent").await.unwrap_err().code(),
+        tonic::Code::NotFound
+    );
+    assert!(!server._directory.path().join("absent").exists());
+
+    server
+        .registry
+        .create_zone("other", &tokio::runtime::Handle::current())
+        .unwrap();
+    let mut control = ZoneTransportServiceClient::new(dial().await);
+    // An in-flight request can still carry the reserved wire value after an upgrade.
+    let reserved = PrepareStorageReaderRequest {
+        zone_id: "other".into(),
+        reader: 1,
+        joining: None,
+    };
+    let old = control
+        .prepare_storage_reader(reserved.clone())
+        .await
+        .unwrap_err();
+    let local = control
+        .prepare_local_storage_reader(reserved)
+        .await
+        .unwrap_err();
+    assert_eq!(old.code(), tonic::Code::InvalidArgument);
+    assert_eq!(local.code(), tonic::Code::InvalidArgument);
+    let required = vec![
+        StorageReader::ManagedMountTargetV1 as i32,
+        StorageReader::MountReceipts as i32,
+    ];
+    for &requested in &required {
+        let receipt = control
+            .prepare_storage_reader(PrepareStorageReaderRequest {
+                zone_id: "root".into(),
+                reader: requested,
+                joining: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(receipt.prepared, requested);
+    }
+    let root = server.registry.get_node("root").unwrap();
+    assert!(root.wait_for_leader(Duration::from_secs(5)));
+    let last = root.last_index();
+    assert_eq!(
+        observe(&mut info, "root").await.unwrap(),
+        (7, required.clone())
+    );
+    assert_eq!(observe(&mut info, "other").await.unwrap(), (7, vec![]));
+    assert_eq!(root.last_index(), last);
+    drop((root, control, info));
+
+    let directory = server.shutdown_preserving_storage().await;
+    let restarted = start(directory).await;
+    let mut info = ZoneApiServiceClient::new(dial().await);
+    assert_eq!(observe(&mut info, "root").await.unwrap(), (7, required));
+    drop(info);
+    let original = restarted.shutdown_preserving_storage().await;
+
+    let replacement = start(tempfile::tempdir().unwrap()).await;
+    let mut info = ZoneApiServiceClient::new(dial().await);
+    assert_eq!(observe(&mut info, "root").await.unwrap(), (7, vec![]));
+    drop(info);
+    replacement.shutdown().await;
+    let other = RaftStorage::open(original.path().join("other/raft")).unwrap();
+    assert_eq!(other.initial_state_impl().unwrap().conf_state.voters, [7]);
+    assert!(!other.mount_reference_reader_required().unwrap());
+    assert!(reopened(original.path())
+        .mount_reference_reader_required()
+        .unwrap());
 }

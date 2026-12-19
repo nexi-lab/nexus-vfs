@@ -46,6 +46,75 @@ pub struct DeletionRecord {
     pub initiated_by_node: u64,
 }
 
+/// Recovery is permitted while the registry owns removal of a stopped replica.
+#[derive(Clone, Copy)]
+pub(crate) enum ColdRead {
+    Inspect,
+    Recover,
+    /// A diagnostic may recover a private copy of an unclean database.
+    Audit,
+}
+
+impl ColdRead {
+    pub(crate) fn read<T>(
+        self,
+        path: &Path,
+        inspect: impl FnOnce(redb::ReadTransaction) -> super::Result<T>,
+    ) -> super::Result<T> {
+        use redb::{Database, DatabaseError, ReadOnlyDatabase, ReadableDatabase};
+        let source_locked = || super::RaftError::DataDirLocked(path.display().to_string());
+        let error = |err: DatabaseError| {
+            let err = crate::storage::StorageError::from(err);
+            if err.is_data_dir_locked() {
+                source_locked()
+            } else {
+                super::RaftError::Storage(format!("open {}: {err}", path.display()))
+            }
+        };
+        let read = |database: &dyn ReadableDatabase| {
+            let txn = database
+                .begin_read()
+                .map_err(|err| super::RaftError::Storage(err.to_string()))?;
+            inspect(txn)
+        };
+        match ReadOnlyDatabase::open(path) {
+            Ok(db) => read(&db),
+            Err(DatabaseError::RepairAborted) if matches!(self, Self::Audit) => {
+                // Use the same shared file lock as redb. Keep it through the
+                // observation, including any reads of the companion zone file.
+                let source_error = |err: io::Error| {
+                    super::RaftError::Storage(format!("inspect {}: {err}", path.display()))
+                };
+                let mut source = std::fs::File::open(path).map_err(source_error)?;
+                source.try_lock_shared().map_err(|err| match err {
+                    std::fs::TryLockError::WouldBlock => source_locked(),
+                    std::fs::TryLockError::Error(err) => source_error(err),
+                })?;
+                let scratch_error = |err: io::Error| {
+                    super::RaftError::Storage(format!(
+                        "prepare temporary recovery copy of {}: {err}",
+                        path.display()
+                    ))
+                };
+                let mut copy = tempfile::tempfile().map_err(scratch_error)?;
+                io::copy(&mut source, &mut copy).map_err(scratch_error)?;
+                let db = Database::builder().create_file(copy).map_err(|err| {
+                    super::RaftError::Storage(format!(
+                        "recover temporary copy of {}: {err}",
+                        path.display()
+                    ))
+                })?;
+                read(&db)
+            }
+            Err(DatabaseError::RepairAborted) if matches!(self, Self::Recover) => {
+                let db = Database::open(path).map_err(error)?;
+                read(&db)
+            }
+            Err(err) => Err(error(err)),
+        }
+    }
+}
+
 /// Owns the on-disk dir for a single zone. See module doc.
 #[derive(Debug)]
 pub struct ZonePersistence {
@@ -101,6 +170,20 @@ impl ZonePersistence {
         base.join(zone_id).join(TOMBSTONE_NAME).exists()
     }
 
+    /// Fail closed on an unreadable removal marker when verifying a backup.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn require_retained_backup(&self) -> super::Result<()> {
+        let path = self.zone_path.display();
+        if self.tombstone_path.try_exists().map_err(|error| {
+            super::RaftError::Storage(format!("inspect removal marker for {path}: {error}"))
+        })? {
+            return Err(super::RaftError::InvalidState(format!(
+                "replica {path} is marked for removal"
+            )));
+        }
+        Ok(())
+    }
+
     /// Does `dir` look like a zone's storage directory — the `raft/` + `sm` pair this
     /// type lays out?
     ///
@@ -114,6 +197,17 @@ impl ZonePersistence {
     /// than opened, which is the safe direction for a caller deciding what NOT to do.
     pub fn looks_like_zone_dir(dir: &Path) -> bool {
         dir.join("raft").is_dir() && dir.join("sm").exists()
+    }
+
+    /// A retained Raft directory or creation record identifies an allocated replica
+    /// even when both databases are missing.
+    pub fn has_replica_record(zone_dir: &Path) -> io::Result<bool> {
+        match std::fs::metadata(zone_dir.join("raft")) {
+            Ok(metadata) if metadata.is_dir() => return Ok(true),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        zone_dir.join(CREATION_EPOCH_NAME).try_exists()
     }
 
     pub fn raft_path(&self) -> PathBuf {
@@ -166,11 +260,11 @@ impl ZonePersistence {
         write_atomic(&self.tombstone_path, &bytes)
     }
 
-    /// Record when this local replica was created (wall-clock ms) — the
-    /// boot resurrection check's comparison point. Best-effort by design:
-    /// an unreadable/missing epoch reads as 0, which makes the check
-    /// conservative (a stale copy with epoch 0 is cleaned only by the
-    /// tombstone/60s-window paths, never resurrected as authoritative).
+    /// Record the epoch a recorded deletion must exceed to outrank this
+    /// replica: the wall-clock ms of a re-found, which dates the replica
+    /// after every deletion recorded until then, and 0 for a replica that was
+    /// founded or joined in the ordinary way, which every recorded deletion
+    /// of its zone outranks. An unreadable or missing epoch reads as 0.
     /// Written via temp-file + rename, same as the tombstone above.
     pub fn write_creation_epoch(&self, epoch_ms: u64) -> io::Result<()> {
         write_atomic(
@@ -256,6 +350,22 @@ impl Drop for ZonePersistence {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn cold_reads_preserve_missing_and_owned_stores() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("replica.redb");
+        for access in [ColdRead::Inspect, ColdRead::Recover] {
+            assert!(access.read(&path, |_| Ok(())).is_err());
+            assert!(!path.exists());
+        }
+        let owner = redb::Database::create(&path).unwrap();
+        for access in [ColdRead::Inspect, ColdRead::Recover] {
+            assert!(access.read(&path, |_| Ok(())).is_err());
+        }
+        drop(owner);
+        ColdRead::Inspect.read(&path, |_| Ok(())).unwrap();
+    }
 
     #[test]
     fn test_create_then_commit_leaves_dir() {

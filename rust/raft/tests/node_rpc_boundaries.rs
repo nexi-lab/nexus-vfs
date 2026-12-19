@@ -6,12 +6,18 @@ mod common;
 mod enrollment;
 #[path = "node_rpc_boundaries/listener_start.rs"]
 mod listener_start;
+#[path = "node_rpc_boundaries/lock_occupancy.rs"]
+mod lock_occupancy;
 #[path = "node_rpc_boundaries/member_preparation.rs"]
 mod member_preparation;
+#[path = "node_rpc_boundaries/mount_transfer.rs"]
+mod mount_transfer;
 #[path = "node_rpc_boundaries/reader_capability.rs"]
 mod reader_capability;
 #[path = "node_rpc_boundaries/reader_preparation.rs"]
 mod reader_preparation;
+#[path = "node_rpc_boundaries/registered_agents.rs"]
+mod registered_agents;
 #[path = "node_rpc_boundaries/replica_join.rs"]
 mod replica_join;
 #[path = "node_rpc_boundaries/replica_transport.rs"]
@@ -22,6 +28,8 @@ mod revocation;
 mod storage_transport;
 #[path = "common/throttled_link.rs"]
 mod throttled_link;
+#[path = "node_rpc_boundaries/zone_journal.rs"]
+mod zone_journal;
 
 use lib::transport_primitives::{FederatedClientCertVerifier, ForeignCaAnchor};
 use nexus_raft::transport::proto::{
@@ -112,18 +120,20 @@ struct PeerServer {
 
 impl PeerServer {
     async fn start(tls: TlsConfig) -> Self {
+        Self::start_at(tls, tempfile::tempdir().unwrap(), common::node_bind_addr()).await
+    }
+
+    async fn start_at(tls: TlsConfig, directory: tempfile::TempDir, address: String) -> Self {
         lib::transport_primitives::ensure_crypto_provider();
-        let directory = tempfile::tempdir().unwrap();
         let registry = Arc::new(ZoneRaftRegistry::with_tls(
             directory.path().to_path_buf(),
             7,
             Some(tls.clone()),
         ));
-        let root = registry
+        registry.allow_storage_upgrade();
+        registry
             .create_zone("root", &tokio::runtime::Handle::current())
             .unwrap();
-        root.campaign().await.unwrap();
-        let address = common::node_bind_addr();
         let server = RaftGrpcServer::new(
             registry.clone(),
             ServerConfig {
@@ -428,6 +438,7 @@ async fn raft_pool_rejects_an_in_flight_dial_after_credentials_change() {
 async fn fixed_local_root_refuses_incremental_ec_and_state_snapshots() {
     let directory = tempfile::tempdir().unwrap();
     let manager = nexus_raft::ZoneManager::isolated(directory.path().to_str().unwrap()).unwrap();
+    manager.allow_storage_upgrade();
     let root = manager.create_zone_async("root").await.unwrap();
     assert!(root.wait_for_leader(Duration::from_secs(5)));
     let node = root.consensus_node();
@@ -530,7 +541,6 @@ async fn assert_owner_replica_data_scope(
     let node = registry
         .create_zone(ZONE, &tokio::runtime::Handle::current())
         .unwrap();
-    node.campaign().await.unwrap();
     let membership = node
         .propose_conf_change(ConfChangeType::AddLearnerNode, 4, Vec::new())
         .await
@@ -762,6 +772,7 @@ fn put(key: &str) -> ProposeRequest {
     ProposeRequest {
         zone_id: "root".into(),
         request_id: format!("isolated-{key}"),
+        zone_operation: None,
         command: None,
         forwarded: false,
         raw_command: bincode::serialize(&Command::PutControlState {
@@ -928,10 +939,10 @@ async fn agents_and_foreign_nodes_cannot_propose_or_step_but_local_nodes_can() {
         .unwrap();
     let private = tempfile::tempdir().unwrap();
     let registry = Arc::new(ZoneRaftRegistry::new(private.path().to_path_buf(), 1));
+    registry.allow_storage_upgrade();
     let node = registry
         .create_zone("root", &tokio::runtime::Handle::current())
         .unwrap();
-    node.campaign().await.unwrap();
     // Include the forged sender and relayed origin so membership filtering
     // cannot hide an incorrect identity check or address attribution.
     admit_root_learners_without_routes(&registry, &[2, 3, 7]).await;
@@ -1239,6 +1250,7 @@ async fn witness_checks_the_authenticated_sender_before_auto_join() {
         1,
         Some(tls.clone()),
     ));
+    registry.allow_storage_upgrade();
     let address = common::node_bind_addr();
     let server = RaftWitnessServer::new(
         registry.clone(),

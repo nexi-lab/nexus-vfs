@@ -1,7 +1,7 @@
 //! Typed authorities keep distinct proposal doors over the real Raft driver.
 
 use super::*;
-use crate::raft::{FullStateMachine, MembershipPolicy};
+use crate::raft::{FullStateMachine, MembershipPolicy, ZonePersistence};
 use crate::storage::RedbStore;
 use contracts::node_identity::{NodeIdentity, NodeIdentityRequest};
 use std::future::Future;
@@ -11,10 +11,14 @@ use tempfile::TempDir;
 
 mod activation;
 mod crl_format;
+#[path = "../../../tests/common/durable_storage_fixtures.rs"]
+mod durable_storage_fixtures;
 mod managed_activation;
 mod member_preparation;
+mod mount_references;
 mod reader_preparation;
 mod reader_transport;
+mod zone_journal_recovery;
 
 fn node(
     policy: MembershipPolicy,
@@ -36,6 +40,36 @@ fn node(
     (handle, driver, dir)
 }
 
+/// Run every round `driver` owes. A zone's only voter persists its term and
+/// applies the term's first entry in the rounds it owes from construction.
+async fn settle(driver: &mut ZoneConsensusDriver<FullStateMachine>) {
+    while driver.has_ready() {
+        assert!(driver.advance().await.unwrap().is_empty());
+    }
+}
+
+/// A zone's only voter leads from construction. This one has since heard of a
+/// later term: it follows, and its store holds every round it owed.
+async fn stepped_down(
+    policy: MembershipPolicy,
+) -> (
+    ZoneConsensus<FullStateMachine>,
+    ZoneConsensusDriver<FullStateMachine>,
+    TempDir,
+) {
+    let (handle, mut driver, dir) = node(policy);
+    assert!(handle.is_leader());
+    settle(&mut driver).await;
+    let later = driver.raw_node.raft.term + 1;
+    driver
+        .raw_node
+        .raft
+        .become_follower(later, raft::INVALID_ID);
+    settle(&mut driver).await;
+    assert!(!handle.is_leader());
+    (handle, driver, dir)
+}
+
 fn poll<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
     Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
 }
@@ -47,9 +81,7 @@ async fn finish<F: Future>(
     let mut future = Box::pin(future);
     assert!(poll(&mut future).is_pending());
     driver.process_messages();
-    while driver.has_ready() {
-        assert!(driver.advance().await.unwrap().is_empty());
-    }
+    settle(driver).await;
     match poll(&mut future) {
         Poll::Ready(result) => result,
         Poll::Pending => panic!("local operation remained pending after persistence and apply"),
@@ -95,7 +127,6 @@ fn signed_crl() -> Command {
 #[tokio::test]
 async fn wrong_storage_door_refuses_before_enqueue_and_correct_door_commits() {
     let (handle, mut driver, _dir) = node(MembershipPolicy::FixedLocal);
-    finish(&mut driver, handle.campaign()).await.unwrap();
     assert!(handle.is_leader());
     assert!(matches!(
         handle
@@ -216,7 +247,6 @@ async fn wrong_storage_door_refuses_before_enqueue_and_correct_door_commits() {
 #[tokio::test]
 async fn managed_membership_does_not_implicitly_enable_any_storage_protocol() {
     let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
-    finish(&mut driver, handle.campaign()).await.unwrap();
     let before = handle.state_machine.read().await.snapshot().unwrap();
     for (command, protocol) in [
         (conditional(), StorageProtocol::ConditionalMetadata),

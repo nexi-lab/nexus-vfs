@@ -118,6 +118,7 @@ async fn empty_durable_reader_reply_cannot_qualify_transport_on_the_same_node_ch
     let (ca, key) = generate_zone_ca("root").unwrap();
     let directory = tempfile::tempdir().unwrap();
     let registry = Arc::new(ZoneRaftRegistry::new(directory.path().to_path_buf(), 7));
+    registry.allow_storage_upgrade();
     let node = registry
         .create_zone("root", &tokio::runtime::Handle::current())
         .unwrap();
@@ -167,6 +168,7 @@ async fn all_member_preparation_refuses_an_old_member_even_when_the_quorum_is_cu
     let first = RunningNode::start(1, node_tls(&ca, &key, 1)).await;
     let directory = tempfile::tempdir().unwrap();
     let registry = Arc::new(ZoneRaftRegistry::new(directory.path().to_path_buf(), 7));
+    registry.allow_storage_upgrade();
     let old_node = registry
         .create_zone("root", &tokio::runtime::Handle::current())
         .unwrap();
@@ -225,11 +227,7 @@ async fn file_membership_refuses_old_node_and_prepares_new_voter_on_its_own_disk
     let first = RunningNode::start(1, node_tls(&ca, &key, 1)).await;
     let second = RunningNode::start(2, node_tls(&ca, &key, 2)).await;
     let zone = "file-membership";
-    let leader = first
-        .registry
-        .create_zone(zone, &tokio::runtime::Handle::current())
-        .unwrap();
-    leader.campaign().await.unwrap();
+    let leader = super::member_preparation::settled_leader(&first, zone, &[]).await;
     let clients = pool(node_tls(&ca, &key, 2));
     let mut control = clients
         .get_node(&NodeAddress::new(1, format!("https://{}", first.address)))

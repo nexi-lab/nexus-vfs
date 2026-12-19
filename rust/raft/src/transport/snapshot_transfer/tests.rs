@@ -321,7 +321,7 @@ async fn a_snapshot_installs_over_a_link_too_slow_for_one_message() {
     transfers.start(route, message.clone());
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -379,7 +379,7 @@ async fn a_dropped_connection_resumes_from_the_receivers_offset() {
     }
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -454,7 +454,7 @@ async fn production_pacing_resumes_at_eight_kib_per_second() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "{:?}",
         report.outcome
     );
@@ -512,6 +512,80 @@ async fn heartbeats_and_appends_are_answered_while_a_snapshot_is_in_flight() {
     receiver.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_disk_writer_cannot_hold_the_admission_reply_on_the_runtime() {
+    use crate::raft::{MembershipPolicy, RaftConfig, RaftStorage};
+    use std::future::Future;
+    use std::sync::mpsc;
+    use std::task::{Context, Waker};
+
+    for hold_raft_store in [true, false] {
+        let log = RedbStore::open_temporary().unwrap();
+        let application = RedbStore::open_temporary().unwrap();
+        let config = RaftConfig {
+            id: RECEIVER,
+            membership_policy: MembershipPolicy::Managed,
+            skip_bootstrap: true,
+            ..Default::default()
+        };
+        let (node, mut driver) = ZoneConsensus::new(
+            config,
+            RaftStorage::new(log.clone()).unwrap(),
+            FullStateMachine::new(&application).unwrap(),
+            None,
+        )
+        .unwrap();
+        let image = ZoneSnapshot::of(3, 64);
+        let mut admission =
+            Box::pin(node.step_transport(image.message(), RaftMessageProtocol::Legacy));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(admission.as_mut().poll(&mut context).is_pending());
+        driver.process_messages();
+
+        let db = if hold_raft_store { log } else { application };
+        let (locked, acquired) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let txn = db.raw().begin_write().unwrap();
+            locked.send(()).unwrap();
+            let replied = released.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(txn);
+            replied
+        });
+        acquired.recv().unwrap();
+        let mut ready = Box::pin(driver.advance());
+        // Poll on the same single-thread runtime that must deliver the RPC reply.
+        // The outside writer's timeout bounds the failing implementation.
+        let install = ready.as_mut().poll(&mut context);
+        assert!(install.is_pending());
+        drop(ready);
+        assert!(driver.has_ready());
+        let mut campaign = Box::pin(node.campaign());
+        assert!(campaign.as_mut().poll(&mut context).is_pending());
+        driver.process_messages();
+        driver.report_unreachable(SENDER);
+        assert!(campaign.as_mut().poll(&mut context).is_pending());
+        admission.await.expect("Raft admitted the snapshot");
+        assert!(node.applied_index() < image.index);
+        let _ = release.send(());
+        assert!(
+            writer.join().unwrap(),
+            "the reply waited for the blocked disk"
+        );
+        let messages = driver.advance().await.unwrap();
+        driver.process_messages();
+        assert!(campaign.as_mut().poll(&mut context).is_ready());
+        assert!(messages.iter().any(|message| message.get_msg_type()
+            == MessageType::MsgAppendResponse
+            && message.index == image.index));
+        assert_eq!(node.applied_index(), image.index);
+        assert!(
+            node.with_state_machine(|sm| sm.get_metadata(&image.last_key).unwrap().is_some())
+                .await
+        );
+    }
+}
+
 /// A snapshot larger than the largest gRPC message any endpoint accepts
 /// installs, at production pacing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -526,7 +600,7 @@ async fn a_snapshot_larger_than_the_message_bound_installs() {
     );
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -558,7 +632,7 @@ async fn a_slice_may_take_longer_than_a_default_channel_allows() {
     transfers.start(route(link.endpoint()), snapshot.message());
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -680,7 +754,7 @@ async fn an_authenticated_transfer_is_bound_to_its_sender() {
     transfers.start(route_as(SENDER), snapshot.message());
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -735,6 +809,69 @@ impl Forgetful {
 
 #[tonic::async_trait]
 impl wire::zone_transport_service_server::ZoneTransportService for Forgetful {
+    async fn get_log_codecs(
+        &self,
+        _request: tonic::Request<wire::GetLogCodecsRequest>,
+    ) -> std::result::Result<tonic::Response<wire::GetLogCodecsResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
+    async fn withdraw_mount(
+        &self,
+        _request: tonic::Request<wire::MountWithdrawalCall>,
+    ) -> std::result::Result<tonic::Response<wire::QueuedMountConfirmation>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
+    async fn get_mount_withdrawal(
+        &self,
+        _request: tonic::Request<wire::MountWithdrawalCall>,
+    ) -> std::result::Result<tonic::Response<wire::MountWithdrawalSelection>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
+    async fn establish_mount_parent(
+        &self,
+        _request: tonic::Request<wire::EstablishMountParentRequest>,
+    ) -> std::result::Result<tonic::Response<wire::MountParentResult>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
+    async fn advance_journaled_mount(
+        &self,
+        _request: tonic::Request<wire::JournaledMountRequest>,
+    ) -> std::result::Result<tonic::Response<wire::QueuedMountConfirmation>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
+    async fn resolve_mount_target(
+        &self,
+        _request: tonic::Request<wire::QueuedMountTransfer>,
+    ) -> std::result::Result<tonic::Response<wire::MountTargetObservation>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
+    async fn confirm_queued_mount(
+        &self,
+        _request: tonic::Request<wire::QueuedMountTransfer>,
+    ) -> std::result::Result<tonic::Response<wire::QueuedMountConfirmation>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
+    async fn apply_queued_mount(
+        &self,
+        _request: tonic::Request<wire::QueuedMountTransfer>,
+    ) -> std::result::Result<tonic::Response<wire::QueuedMountConfirmation>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
+    async fn apply_private_root_mount(
+        &self,
+        _request: tonic::Request<wire::QueuedMountTransfer>,
+    ) -> std::result::Result<tonic::Response<wire::QueuedMountConfirmation>, tonic::Status> {
+        Err(tonic::Status::unimplemented("snapshot test service"))
+    }
+
     async fn snapshot_chunk(
         &self,
         request: tonic::Request<SnapshotChunkRequest>,
@@ -786,7 +923,21 @@ impl wire::zone_transport_service_server::ZoneTransportService for Forgetful {
         Err(tonic::Status::unimplemented("not part of this receiver"))
     }
 
-    async fn prepare_file_reader_v4(
+    async fn prepare_local_storage_reader(
+        &self,
+        _: tonic::Request<wire::PrepareStorageReaderRequest>,
+    ) -> Result<tonic::Response<wire::PrepareStorageReaderResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not part of this receiver"))
+    }
+
+    async fn prepare_storage_reader(
+        &self,
+        _: tonic::Request<wire::PrepareStorageReaderRequest>,
+    ) -> Result<tonic::Response<wire::PrepareStorageReaderResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not part of this receiver"))
+    }
+
+    async fn prepare_file_reader_v7(
         &self,
         _: tonic::Request<wire::PrepareFileReaderRequest>,
     ) -> Result<tonic::Response<wire::PrepareFileReaderResponse>, tonic::Status> {
@@ -830,7 +981,7 @@ async fn a_receiver_that_lost_its_bytes_is_sent_them_again() {
     transfers.start(route(endpoint), snapshot.message());
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -938,7 +1089,7 @@ async fn a_peer_that_gains_the_rpc_is_delivered_to_by_the_same_transfer() {
     receiver.without_the_rpc.store(false, Ordering::SeqCst);
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -1050,7 +1201,7 @@ async fn a_stalled_transfer_is_resumed_by_the_next_snapshot_message() {
     transfers.start(route, snapshot.message());
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -1083,7 +1234,7 @@ async fn a_newer_snapshot_replaces_the_running_transfer() {
     transfers.start(route, newer.message());
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );
@@ -1134,7 +1285,7 @@ async fn a_transfer_raft_no_longer_awaits_ends_unreported() {
     transfers.retain_awaited(|_, _| false);
     let report = outcome(&mut transfers).await;
     assert!(
-        matches!(report.outcome, Some(Ok(()))),
+        matches!(report.outcome, Some(Ok(None))),
         "delivered: {:?}",
         report.outcome
     );

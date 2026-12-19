@@ -1,9 +1,11 @@
 //! Channels bound to the credential policy that admitted their connection.
-use std::time::Duration;
+use std::{num::NonZeroU64, time::Duration};
 
 use dashmap::DashMap;
 pub(crate) use lib::transport_primitives::TlsPolicy;
-use lib::transport_primitives::{create_channel, ClientConfig, SharedTlsConfig, TlsSnapshot};
+use lib::transport_primitives::{
+    create_channel, create_node_channel, ClientConfig, SharedTlsConfig, TlsSnapshot,
+};
 use tonic::transport::Channel;
 
 struct CachedChannel {
@@ -13,7 +15,7 @@ struct CachedChannel {
 
 pub(crate) struct PeerChannels {
     credentials: SharedTlsConfig,
-    channels: DashMap<String, CachedChannel>,
+    channels: DashMap<(String, Option<NonZeroU64>), CachedChannel>,
     request_timeout: Duration,
 }
 
@@ -32,9 +34,22 @@ impl PeerChannels {
     }
 
     pub(crate) async fn channel_for(&self, address: &str) -> Result<Channel, String> {
+        self.connect(address, None).await
+    }
+
+    pub(crate) async fn channel_for_node(
+        &self,
+        address: &str,
+        node: NonZeroU64,
+    ) -> Result<Channel, String> {
+        self.connect(address, Some(node)).await
+    }
+
+    async fn connect(&self, address: &str, node: Option<NonZeroU64>) -> Result<Channel, String> {
+        let key = (address.to_owned(), node);
         let (snapshot, cached) = self.credentials.read(|snapshot| {
             snapshot.config().map_err(str::to_owned)?;
-            if let Some(cached) = self.channels.get(address) {
+            if let Some(cached) = self.channels.get(&key) {
                 if cached.snapshot.same_installation(snapshot) {
                     return Ok((snapshot.clone(), Some(cached.channel.clone())));
                 }
@@ -56,13 +71,17 @@ impl PeerChannels {
             request_timeout: self.request_timeout,
             ..Default::default()
         };
-        let channel = create_channel(&endpoint, &config)
+        let dial = match node {
+            Some(id) => create_node_channel(&endpoint, &config, id),
+            None => create_channel(&endpoint, &config),
+        };
+        let channel = dial
             .await
             .map_err(|error| format!("peer channel {address}: {error}"))?;
         self.credentials
             .with_current(&snapshot, || {
                 self.channels.insert(
-                    address.to_string(),
+                    key,
                     CachedChannel {
                         snapshot: snapshot.clone(),
                         channel: channel.clone(),

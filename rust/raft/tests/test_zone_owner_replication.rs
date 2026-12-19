@@ -55,6 +55,7 @@ fn prepared_local_root_reserves_and_releases_its_original_socket() {
             Some(address.clone()),
         )
         .unwrap()
+        .allowing_storage_upgrade(true)
     };
     let prepared = prepare();
     assert!(!data.exists());
@@ -105,6 +106,7 @@ async fn local_root_uses_the_owners_shared_credentials_on_retained_connections()
         None,
     )
     .unwrap();
+    manager.allow_storage_upgrade();
     found(&manager, "root").await;
     let root_id = manager.cluster_status("root").node_id;
 
@@ -299,6 +301,7 @@ async fn expired_replica_boot_keeps_local_data_and_waits_for_shared_renewal() {
         None,
     )
     .expect("expired signed replica must prepare while awaiting renewal");
+    manager.allow_storage_upgrade();
     found(&manager, "root").await;
     let root_id = manager.cluster_status("root").node_id;
     let retained = Arc::clone(&manager);
@@ -482,6 +485,7 @@ async fn local_root_replica_tls_boot_and_restart_preserve_root_and_control_autho
             None,
         )
         .expect("current matching replica must boot the local-root profile");
+        manager.allow_storage_upgrade();
         drop(stopped_manager.take());
         found(&manager, "root").await;
         let root_id = manager.cluster_status("root").node_id;
@@ -553,6 +557,29 @@ async fn local_root_replica_tls_boot_and_restart_preserve_root_and_control_autho
             .expect("replica mTLS must connect before control refusal");
         let mut replica_api = ZoneApiServiceClient::new(channel.clone());
         let mut replica_transport = ZoneTransportServiceClient::new(channel);
+        let probe = |zone: &str| nexus_raft::transport::proto::GetLogCodecsRequest {
+            zone_id: zone.into(),
+        };
+        let denied = replica_transport
+            .get_log_codecs(probe("root"))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        let denied = replica_transport
+            .get_log_codecs(probe(AGENT_ZONE))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        let supported = node_transport
+            .get_log_codecs(probe("root"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(supported.node_id, root_id);
+        assert!(supported
+            .readers
+            .contains(&(nexus_raft::transport::proto::StorageReader::MetadataPresence as i32)));
+
         let refusal = replica_api
             .get_cluster_info(GetClusterInfoRequest {
                 zone_id: "root".into(),
@@ -720,6 +747,7 @@ fn node_with_peers(
         Some(format!("http://{addr}")),
         None,
     )
+    .inspect(|manager| manager.allow_storage_upgrade())
 }
 
 async fn found(manager: &Arc<ZoneManager>, zone: &str) {
@@ -728,9 +756,8 @@ async fn found(manager: &Arc<ZoneManager>, zone: &str) {
 }
 
 async fn ready(node: nexus_raft::raft::ZoneConsensus<nexus_raft::raft::FullStateMachine>) {
-    node.campaign().await.unwrap();
-    // Campaign acknowledges the request. A reopened node can still be replaying
-    // its committed membership; only an elected leader can accept new writes.
+    // A reopened node can still be replaying its committed membership; only an
+    // elected leader can accept new writes.
     let observer = node.clone();
     assert!(
         tokio::task::spawn_blocking(move || observer.wait_for_leader(Duration::from_secs(5)))
@@ -968,6 +995,7 @@ async fn restart_node(
 async fn replica_adoption_preserves_local_root_identity_and_writes_across_restart() {
     let directory = tempfile::tempdir().unwrap();
     let initial = ZoneManager::isolated(directory.path().to_str().unwrap()).unwrap();
+    initial.allow_storage_upgrade();
     let local_id = initial.node_id();
     let replica_id = if local_id == 41 { 42 } else { 41 };
     found(&initial, "root").await;

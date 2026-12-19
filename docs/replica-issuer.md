@@ -92,7 +92,9 @@ certificate identity comes from the configured member ID. The driver rechecks
 its incarnation, term and membership epoch after those network calls. The
 returned `PreparedReplicaControl` remains an in-process observation; activation
 consumes and revalidates that observation at its own submission boundary.
-Completed local preparations survive a failed group attempt. Retrying observes
+Before the first durable preparation request, the leader confirms a ReadIndex
+through a voting majority and rechecks the original term and configuration.
+Completed local preparations survive a later failure during a group attempt. Retrying observes
 the current configuration and repeats the same idempotent local preparation.
 
 `ZoneConsensus::activate_replica_control` consumes that observation and the

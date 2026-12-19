@@ -149,7 +149,6 @@ mod tests {
         let node = registry
             .create_zone("root", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
         let store = RaftSessionMintAllowStore::new(node, runtime);
 
         assert!(
@@ -185,7 +184,6 @@ mod tests {
         let node = registry
             .create_zone("root", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
         let store = RaftSessionMintAllowStore::new(node, runtime);
 
         store.allow("moss").expect("allow the local agent");

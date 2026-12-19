@@ -134,6 +134,9 @@ pub use zone_op_journal::ZoneOpJournal;
 #[cfg(all(feature = "grpc", has_protos))]
 pub use zone_runtime::{ZoneRuntimeBackend, ZoneRuntimeError};
 
+#[cfg(feature = "grpc")]
+pub mod stop_request;
+
 /// gRPC transport layer (requires `grpc` feature).
 ///
 /// This module provides network transport for Raft messages using gRPC.
@@ -207,6 +210,8 @@ pub mod stream_retention_gc;
 /// id-rotation; see `docs/federation-architecture.md` § 6.3.1).
 #[cfg(all(feature = "grpc", has_protos))]
 pub mod identity;
+mod node_mount;
+pub mod node_storage;
 
 /// Boot-time federation-branch decision layer for the cluster binary
 /// (S3 完全体 unified bring-up).  Pure decision function on a typed

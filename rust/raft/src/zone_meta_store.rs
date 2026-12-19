@@ -73,8 +73,9 @@ use lib::rt::block_on_via as bridge_block_on;
 use prost::Message;
 
 mod cache;
+mod native;
 mod views;
-pub(crate) use views::resident_storage;
+pub(crate) use views::ResidentMountDeclarations;
 mod conditional;
 pub(crate) mod files;
 mod protected;
@@ -90,7 +91,8 @@ fn require_metadata_success(
         CommandResult::Error(error) => Err(MetaStoreError::IOError(format!(
             "{operation} rejected: {error}"
         ))),
-        _ => Err(MetaStoreError::IOError(format!(
+        // The entry committed, and this answer does not say what it did.
+        _ => Err(MetaStoreError::OutcomeUnknown(format!(
             "{operation}: unexpected apply result"
         ))),
     }
@@ -186,11 +188,21 @@ fn register_cache_invalidator(
             return;
         }
         let zone_key = match entry.command {
+            Command::ParentMount(_) => {
+                let CommandResult::ParentMount(outcome) = entry.result else {
+                    return;
+                };
+                let Some((key, _)) = outcome.applied_row() else {
+                    return;
+                };
+                key
+            }
             Command::FileVersion(operation) => match operation.metadata_key() {
                 Some(key) => key,
                 None => return,
             },
             Command::SetMetadata { key, .. }
+            | Command::CreateMetadata { key, .. }
             | Command::CasSetMetadata { key, .. }
             | Command::DeleteMetadata { key }
             | Command::WriteVersionedMetadata { key, .. }
@@ -378,11 +390,7 @@ impl ZoneMetaStore {
     fn node(&self) -> Result<Arc<ZoneConsensus<FullStateMachine>>, MetaStoreError> {
         match &self.binding {
             ZoneBinding::Ready(node) => Ok(node.clone()),
-            ZoneBinding::Resident(zone) => {
-                zone.upgrade().map(|z| z.node.clone()).ok_or_else(|| {
-                    MetaStoreError::Unavailable("the mounted zone instance has retired".into())
-                })
-            }
+            ZoneBinding::Resident(zone) => Ok(views::MountedViews::acquire(zone)?.node.clone()),
             ZoneBinding::Deferred {
                 registry,
                 zone_id,
@@ -512,11 +520,11 @@ impl ZoneMetaStore {
 /// `/`" written four times is four chances to write something else. An empty
 /// value is what a record or a peer predating subtrees sends, and what every
 /// non-DT_MOUNT entry carries.
-pub(crate) fn subtree_or_whole_zone(raw: &str) -> String {
+pub(crate) fn subtree_or_whole_zone(raw: &str) -> &str {
     if raw.is_empty() {
-        VFS_ROOT.to_string()
+        VFS_ROOT
     } else {
-        raw.to_string()
+        raw
     }
 }
 
@@ -683,7 +691,60 @@ pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Result<Vec<u8>, Meta
     Ok(proto.encode_to_vec())
 }
 
+impl ZoneMetaStore {
+    fn resolve_stats<T: From<kernel::abc::meta_store::StatLookup> + Send>(
+        &self,
+        paths: &[&str],
+        missing: impl Fn(&ZoneConsensus<FullStateMachine>, &FullStateMachine, &str) -> crate::raft::Result<T>
+            + Send
+            + Sync,
+    ) -> Result<Vec<T>, MetaStoreError> {
+        use kernel::abc::meta_store::StatLookup;
+        let keys: Vec<_> = paths.iter().map(|path| self.to_zone_key(path)).collect();
+        let node = self.node()?;
+        let read = node.read_linearizable(|state| {
+            keys.iter()
+                .map(|key| {
+                    let storage_error =
+                        |e: crate::raft::RaftError| MetaStoreError::IOError(e.to_string());
+                    if let Some(bytes) = state.get_metadata(key).map_err(storage_error)? {
+                        return self
+                            .decode_metadata(&bytes)
+                            .map(Box::new)
+                            .map(StatLookup::Entry)
+                            .map(T::from);
+                    }
+                    if state.has_metadata_children(key).map_err(storage_error)? {
+                        return Ok(T::from(StatLookup::Directory));
+                    }
+                    missing(&node, state, key).map_err(storage_error)
+                })
+                .collect()
+        });
+        bridge_block_on(&self.runtime, async {
+            tokio::time::timeout(crate::raft::REPLICA_READ_BUDGET, read).await
+        })
+        .map_err(|_| read_barrier_timeout("zone Stat read barrier timed out"))?
+        .map_err(|e| MetaStoreError::Unavailable(format!("zone Stat read barrier: {e}")))?
+    }
+}
+
 impl MetaStore for ZoneMetaStore {
+    fn native_read_sources(
+        &self,
+        path: &str,
+        lookup: kernel::abc::meta_store::NativeLookup,
+    ) -> Result<Option<kernel::abc::meta_store::NativeReadSources>, MetaStoreError> {
+        native::read_sources(self, path, lookup)
+    }
+
+    fn native_mount_registration(
+        self: Arc<Self>,
+        path: &str,
+    ) -> Option<Box<dyn kernel::abc::meta_store::NativeMountRegistration>> {
+        Some(Box::new(native::Registration::new(self, path)))
+    }
+
     fn as_guarded_records(&self) -> Option<&dyn kernel::meta_store::GuardedRecords> {
         self.conditional_metadata().map(|_| self as _)
     }
@@ -827,35 +888,32 @@ impl MetaStore for ZoneMetaStore {
         &self,
         paths: &[&str],
     ) -> Result<Vec<kernel::abc::meta_store::StatLookup>, MetaStoreError> {
-        use kernel::abc::meta_store::StatLookup;
-        let keys: Vec<_> = paths.iter().map(|path| self.to_zone_key(path)).collect();
-        let node = self.node()?;
-        let read = node.read_linearizable(|state| {
-            keys.iter()
-                .map(|key| {
-                    let storage_error =
-                        |e: crate::raft::RaftError| MetaStoreError::IOError(e.to_string());
-                    if let Some(bytes) = state.get_metadata(key).map_err(storage_error)? {
-                        return self
-                            .decode_metadata(&bytes)
-                            .map(Box::new)
-                            .map(StatLookup::Entry);
-                    }
-                    Ok(
-                        if state.has_metadata_children(key).map_err(storage_error)? {
-                            StatLookup::Directory
-                        } else {
-                            StatLookup::Missing
-                        },
-                    )
-                })
-                .collect()
-        });
-        bridge_block_on(&self.runtime, async {
-            tokio::time::timeout(crate::raft::REPLICA_READ_BUDGET, read).await
+        self.resolve_stats(paths, |_, _, _| {
+            Ok(kernel::abc::meta_store::StatLookup::Missing)
         })
-        .map_err(|_| read_barrier_timeout("zone Stat read barrier timed out"))?
-        .map_err(|e| MetaStoreError::Unavailable(format!("zone Stat read barrier: {e}")))?
+    }
+
+    fn resolve_shared_stat_misses(
+        &self,
+        paths: &[&str],
+    ) -> Result<Vec<kernel::abc::meta_store::SharedStatLookup>, MetaStoreError> {
+        use kernel::abc::meta_store::{
+            NativeLookup, NativeReadSources, SharedStatLookup, StatLookup,
+        };
+        self.resolve_stats(paths, |node, state, key| {
+            if node.file_reader_prepared() {
+                if let Some(selected) =
+                    node.applied_native_sources_covering(state, key, NativeLookup::File)?
+                {
+                    return Ok(SharedStatLookup::Native(NativeReadSources {
+                        local_member: node.config().id,
+                        zone_path: key.into(),
+                        selected,
+                    }));
+                }
+            }
+            Ok(SharedStatLookup::Namespace(StatLookup::Missing))
+        })
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<KernelFileMetadata>, MetaStoreError> {
@@ -1490,7 +1548,6 @@ mod tests {
         let node = registry
             .create_zone("corp", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
         let store = ZoneMetaStore::new(node, runtime, "/corp".to_string());
         let path = "/corp/doc.txt";
         let meta = KernelFileMetadata {

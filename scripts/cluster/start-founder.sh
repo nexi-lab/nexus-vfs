@@ -15,7 +15,7 @@ source "$script_dir/start-common.sh"
 export NEXUS_CLUSTER_INIT
 if [[ "${1:-}" == '--publish-node-record' ]]; then
     shift
-    publish_node_record founder --zone "$NEXUS_CLUSTER_INIT" "$@"
+    publish_node_record founder "$@" --zone "$NEXUS_CLUSTER_INIT"
     exit
 fi
 # A single zone automatically gets disjoint /agents, /conversations, /sessions

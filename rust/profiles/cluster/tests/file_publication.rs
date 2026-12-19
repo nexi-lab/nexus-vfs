@@ -40,17 +40,9 @@ fn start_at(
         None,
     )
     .unwrap();
+    // These tests exercise storage formats the previous release cannot read.
+    manager.allow_storage_upgrade();
     manager.create_zone("root").unwrap();
-    manager
-        .runtime_handle()
-        .block_on(
-            manager
-                .get_zone("root")
-                .unwrap()
-                .consensus_node()
-                .campaign(),
-        )
-        .unwrap();
     manager
 }
 
@@ -156,6 +148,59 @@ fn ordinary_mounts_open_the_selected_file_publisher_and_share_batch_views() {
 }
 
 #[test]
+fn published_ranges_share_a_generation_and_bound_cross_page_reads() {
+    use kernel::kernel::ReadRequest;
+    use nexus_raft::raft::file_publication_trials::PAGE;
+
+    let data = tempfile::tempdir().unwrap();
+    let address = "127.0.0.1:0";
+    let manager = start(42, data.path(), address, None);
+    assert!(manager
+        .create_zone("library")
+        .unwrap()
+        .wait_for_leader(DEADLINE));
+    select_empty_zone(&manager, "library");
+    manager.mount("root", "/library", "library", false).unwrap();
+    let kernel = mount_kernel(&manager, address, None);
+    let ctx = OperationContext::new("reader", "root", true, None, true);
+    let path = "/library/book";
+    let bytes: Vec<u8> = (0..PAGE * 2 + 1).map(|i| (i % 251) as u8).collect();
+    let written = kernel.write(path, &ctx, &bytes, 0).unwrap();
+    assert!(written.hit);
+    let tail = kernel
+        .read(path, &ctx, 0, (bytes.len() - 2) as u64)
+        .unwrap();
+    assert_eq!(tail.data.as_deref(), Some(&bytes[bytes.len() - 2..]));
+    assert_eq!(tail.content_id, written.content_id);
+    let windows = [
+        (PAGE as u64 - 1, Some(2), &bytes[PAGE - 1..PAGE + 1]),
+        (PAGE as u64 - 1, Some(2), &bytes[PAGE - 1..PAGE + 1]),
+        (PAGE as u64 * 2, Some(u64::MAX), &bytes[PAGE * 2..]),
+        (1, Some(0), &bytes[0..0]),
+        (u64::MAX, None, &bytes[0..0]),
+    ];
+    let reads: Vec<_> = windows
+        .iter()
+        .map(|&(offset, len, _)| ReadRequest {
+            path: path.into(),
+            offset,
+            len,
+            timeout_ms: 0,
+        })
+        .collect();
+    kernel.set_read_batch_max_aggregate_bytes(3);
+    let results = kernel.sys_read(&reads, &ctx);
+    assert_eq!(results.len(), windows.len());
+    for (row, (_, _, expected)) in results.into_iter().zip(windows) {
+        let row = row.unwrap();
+        assert_eq!(row.data.as_deref(), Some(expected));
+        assert_eq!(row.content_id, written.content_id);
+        assert_eq!(row.gen, tail.gen);
+    }
+    manager.shutdown();
+}
+
+#[test]
 fn opened_file_view_keeps_its_subtree_and_generation_across_remount() {
     let data = tempfile::tempdir().unwrap();
     let address = "127.0.0.1:0";
@@ -211,8 +256,12 @@ fn opened_file_view_keeps_its_subtree_and_generation_across_remount() {
     assert_eq!(held.content_id, original.content_id);
     assert_eq!(held.gen, original.gen);
     assert_eq!(
-        view.content(public, held.content_id.as_deref().unwrap())
-            .unwrap(),
+        view.content(
+            public,
+            held.content_id.as_deref().unwrap(),
+            contracts::FileRange::WHOLE
+        )
+        .unwrap(),
         b"first"
     );
     drop(view);
@@ -264,6 +313,8 @@ mod import_reads;
 mod learner_snapshot;
 #[path = "file_publication/namespace.rs"]
 mod namespace;
+#[path = "file_publication/native_export.rs"]
+mod native_export;
 #[path = "file_publication/native_retirement.rs"]
 mod native_retirement;
 #[path = "file_publication/ordinary_history.rs"]
@@ -337,11 +388,7 @@ fn start_voting_zone(
         })
         .collect();
     let founder = &nodes[0];
-    let storage = founder.create_zone(name).unwrap();
-    founder
-        .runtime_handle()
-        .block_on(storage.consensus_node().campaign())
-        .unwrap();
+    founder.create_zone(name).unwrap();
     for i in 1..nodes.len() {
         let seeds: Vec<_> = (0..i)
             .map(|peer| {
@@ -386,6 +433,32 @@ fn start_voting_zone(
     (nodes, addresses, writer_index)
 }
 
+fn enable_voting_file_format(nodes: &[Arc<ZoneManager>], name: &str) -> usize {
+    let started = Instant::now();
+    loop {
+        for (index, candidate) in nodes.iter().enumerate() {
+            let member = candidate.get_zone(name).unwrap().consensus_node();
+            if member.is_leader() {
+                let prepared = candidate
+                    .runtime_handle()
+                    .block_on(member.enable_file_format());
+                if matches!(prepared, Ok(CommandResult::Success)) {
+                    return index;
+                }
+                assert!(
+                    started.elapsed() < DEADLINE,
+                    "reader preparation: {prepared:?}"
+                );
+            }
+        }
+        assert!(
+            started.elapsed() < DEADLINE,
+            "reader preparation did not commit"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     let disks: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -425,29 +498,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
     );
     let node = nodes[writer_index].get_zone(name).unwrap().consensus_node();
     let runtime = nodes[writer_index].runtime_handle();
-    let started = Instant::now();
-    'prepare: loop {
-        for candidate in &nodes {
-            let member = candidate.get_zone(name).unwrap().consensus_node();
-            if member.is_leader() {
-                let prepared = candidate
-                    .runtime_handle()
-                    .block_on(member.enable_file_format());
-                if matches!(prepared, Ok(CommandResult::Success)) {
-                    break 'prepare;
-                }
-                assert!(
-                    started.elapsed() < DEADLINE,
-                    "reader preparation: {prepared:?}"
-                );
-            }
-        }
-        assert!(
-            started.elapsed() < DEADLINE,
-            "reader preparation did not commit"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    enable_voting_file_format(&nodes, name);
     let imports = [imported, indexed];
     let manifest = import_origin::import_manifest(&imports);
     for operation in imports
@@ -767,7 +818,7 @@ fn surviving_voters_serve_both_subtrees_and_accept_the_next_version() {
 
 #[test]
 fn running_native_mount_switches_only_after_its_manifest_commits() {
-    use nexus_raft::raft::file_publication_trials::ImportPage;
+    use import_origin::{import_manifest, single_page};
     use nexus_raft::raft::StateMachine;
 
     let raft = tempfile::tempdir().unwrap();
@@ -808,17 +859,8 @@ fn running_native_mount_switches_only_after_its_manifest_commits() {
         .unwrap()
         .unwrap()
         .unwrap();
-    let source_root = ImportPage::commitment(0, &[0; 32], original);
-    let source = ImportPage {
-        key: key.into(),
-        attributes: raw.clone(),
-        created_at_ms: None,
-        modified_at_ms: None,
-        source_root,
-        next_page_hash: [0; 32],
-        offset: 0,
-        bytes: original.to_vec(),
-    };
+    let source = single_page(key, raw, original.to_vec());
+    let manifest = import_manifest(std::slice::from_ref(&source));
     let propose = |op| {
         runtime
             .block_on(node.propose(Command::FileVersion(op)))
@@ -832,10 +874,8 @@ fn running_native_mount_switches_only_after_its_manifest_commits() {
         host.read(public, &ctx, 0, 0).unwrap().data.as_deref(),
         Some(original.as_slice())
     );
-    let mut manifest = ImportManifest::default();
-    manifest.add(key.as_bytes(), &raw, &source_root);
     assert!(matches!(
-        propose(Operation::activate_publication(manifest.digest())),
+        propose(Operation::activate_publication(manifest)),
         CommandResult::Success
     ));
     std::fs::write(&physical, retired).unwrap();
@@ -1021,6 +1061,7 @@ fn file_participant_journals_ordinary_mounted_writes_and_deletes_across_aliases(
     use kernel::meta_store::FileMetadata;
     use nexus_raft::prelude::{FullStateMachine, StateMachine};
     use nexus_raft::raft::file_publication_trials::ReplicatedFiles;
+    use nexus_raft::raft::{MembershipPolicy, StorageReaders};
     use nexus_raft::storage::RedbStore;
     use nexus_raft::transport::proto::nexus::core::FileMetadata as WireMetadata;
     use prost::Message;
@@ -1174,7 +1215,19 @@ fn file_participant_journals_ordinary_mounted_writes_and_deletes_across_aliases(
         .unwrap();
     let db = RedbStore::open(directory.path().join("restored.redb")).unwrap();
     let mut cold = FullStateMachine::new(&db).unwrap();
-    cold.restore_snapshot(&image).unwrap();
+    // The refused create above reached the group as its create-only command, so the
+    // group selected that reader. A member receives the image with the readers the
+    // group requires: its file format and metadata presence.
+    cold.restore_snapshot_for_reader(
+        &image,
+        MembershipPolicy::Managed,
+        StorageReaders {
+            files: true,
+            metadata_presence: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let view = cold.published_file_view().unwrap().unwrap();
     assert_eq!(view.journal_entries(&owner).unwrap(), entries);
     assert!(view.journal_entries(&competitor).unwrap().is_empty());
