@@ -402,6 +402,26 @@ fn a_write_encodes_to_the_bytes_of_the_released_format() {
     }
 }
 
+/// A row of the file journal holds the version images a write replaced and
+/// left, so its bytes are pinned with the write's.
+#[cfg(all(feature = "grpc", has_protos))]
+#[test]
+fn a_journal_row_encodes_to_the_bytes_of_the_released_format() {
+    use super::file_versions::journal::{Entry, FileChangeKind};
+    const ROW: &str = "00000000019a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9ae7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e702000000000000002f6b010300000000000000b10b0100010300000000000000b20b0200";
+    let image = |n| bincode::deserialize::<VersionImage>(&version_image(&short(n))).unwrap();
+    let row = Entry {
+        kind: FileChangeKind::Write,
+        participant: Some([0x9a; 16]),
+        event: [0xe7; 16],
+        path: KEY.into(),
+        before: Some(image(1)),
+        after: Some(image(2)),
+    };
+    assert_eq!(hex(&bincode::serialize(&row).unwrap()), ROW);
+    assert_eq!(bincode::deserialize::<Entry>(&unhex(ROW)).unwrap(), row);
+}
+
 #[test]
 fn a_replicated_entry_is_read_with_its_trailing_bytes_refused() {
     use bincode::Options;
