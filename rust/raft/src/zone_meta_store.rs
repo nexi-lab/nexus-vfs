@@ -1548,7 +1548,6 @@ mod tests {
         let node = registry
             .create_zone("corp", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
         let store = ZoneMetaStore::new(node, runtime, "/corp".to_string());
         let path = "/corp/doc.txt";
         let meta = KernelFileMetadata {

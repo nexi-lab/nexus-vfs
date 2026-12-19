@@ -240,16 +240,21 @@ async fn a_restarted_founder_reaches_its_learner_after_compaction() {
 
     let founder_zm = restart_member(&founder, Vec::new()).await;
     await_leader(&founder_zm, founder.id).await;
-    assert_eq!(
-        founder_zm
-            .registry()
-            .get_peers(ZONE)
-            .unwrap()
-            .get(&learner.id)
-            .map(|route| route.endpoint.clone()),
-        Some(learner.endpoint()),
-        "the restarted founder routes to its learner from the record"
-    );
+    // The zone's only voter leads from its reopening; its first round reads
+    // the records into its routes before it sends anything.
+    eventually(
+        "the restarted founder to route to its learner from the record",
+        || async {
+            founder_zm
+                .registry()
+                .get_peers(ZONE)
+                .unwrap()
+                .get(&learner.id)
+                .map(|route| route.endpoint.clone())
+                == Some(learner.endpoint())
+        },
+    )
+    .await;
     write(&founder_zm, "/after-restart").await;
     eventually(
         "the learner to receive a write made after the restart",
@@ -576,9 +581,9 @@ async fn a_witness_and_its_founder_restarted_together_reach_each_other() {
     unregistered.stop().await;
 
     let founder_zm = restart_member(&founder, Vec::new()).await;
-    // Ten election timeouts: a founder that could reach the witness would
-    // have been elected by now.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // A founder that could lead without the witness's vote would have been
+    // elected by now.
+    tokio::time::sleep(election_window()).await;
     assert_ne!(
         consensus(&founder_zm).leader_id(),
         Some(founder.id),

@@ -20,7 +20,6 @@ async fn old_crl_replay_and_restart_cannot_unrevoke_an_observed_serial() {
     let node = registry
         .create_zone(contracts::CONTROL_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     ready(&node).await;
     let store = RaftCollaborationCrlStore::new(node, runtime.clone(), 60).unwrap();
     let (ca, key) = generate_zone_ca("original").unwrap();
@@ -69,7 +68,6 @@ async fn old_crl_replay_and_restart_cannot_unrevoke_an_observed_serial() {
     let node = registry
         .open_persisted_zone(contracts::CONTROL_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     ready(&node).await;
     let store = RaftCollaborationCrlStore::new(node, runtime, 60).unwrap();
     assert_eq!(
@@ -88,7 +86,6 @@ async fn freshness_is_checked_on_every_admission_and_corrupt_state_refuses() {
     let node = registry
         .create_zone(contracts::CONTROL_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     ready(&node).await;
     let store = RaftCollaborationCrlStore::new(node, runtime, 10).unwrap();
     let (ca, key) = generate_zone_ca("original").unwrap();
@@ -136,7 +133,6 @@ async fn registered_admission_requires_exact_current_issuer_and_unambiguous_scop
     let node = registry
         .create_zone(contracts::CONTROL_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     ready(&node).await;
     let issuers = RaftForeignCaStore::new(node.clone(), runtime.clone());
     let crls = RaftCollaborationCrlStore::new(node, runtime, 60).unwrap();
@@ -212,7 +208,6 @@ async fn local_admission_also_requires_fresh_crl_and_rejects_foreign_alias() {
     let node = registry
         .create_zone(contracts::ROOT_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     ready(&node).await;
     let issuers = RaftForeignCaStore::new(node.clone(), runtime.clone());
     let crls = RaftCollaborationCrlStore::new(node, runtime, 60).unwrap();
@@ -272,7 +267,6 @@ async fn managed_local_admission_refuses_fresh_legacy_crl_without_durable_issuer
     let node = registry
         .create_zone(contracts::CONTROL_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     ready(&node).await;
     let store = RaftCollaborationCrlStore::new(node.clone(), runtime, 60).unwrap();
     let (ca, key) = generate_zone_ca("unbound-local").unwrap();

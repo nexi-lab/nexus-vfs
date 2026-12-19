@@ -131,10 +131,9 @@ impl PeerServer {
             Some(tls.clone()),
         ));
         registry.allow_storage_upgrade();
-        let root = registry
+        registry
             .create_zone("root", &tokio::runtime::Handle::current())
             .unwrap();
-        root.campaign().await.unwrap();
         let server = RaftGrpcServer::new(
             registry.clone(),
             ServerConfig {
@@ -542,7 +541,6 @@ async fn assert_owner_replica_data_scope(
     let node = registry
         .create_zone(ZONE, &tokio::runtime::Handle::current())
         .unwrap();
-    node.campaign().await.unwrap();
     let membership = node
         .propose_conf_change(ConfChangeType::AddLearnerNode, 4, Vec::new())
         .await
@@ -945,7 +943,6 @@ async fn agents_and_foreign_nodes_cannot_propose_or_step_but_local_nodes_can() {
     let node = registry
         .create_zone("root", &tokio::runtime::Handle::current())
         .unwrap();
-    node.campaign().await.unwrap();
     // Include the forged sender and relayed origin so membership filtering
     // cannot hide an incorrect identity check or address attribution.
     admit_root_learners_without_routes(&registry, &[2, 3, 7]).await;

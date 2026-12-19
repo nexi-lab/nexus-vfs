@@ -1,6 +1,6 @@
 //! Admission of linearizable reads into the driver's Raft ReadIndex protocol.
 
-use super::{RaftError, Result, StateMachine, ZoneConsensusDriver, REPLICA_READ_BUDGET};
+use super::{RaftError, Result, StateMachine, ZoneConsensusDriver, READ_ROUNDS_BUDGET};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -59,9 +59,12 @@ pub(super) struct PendingRead {
     submitted: Option<(u64, Instant)>,
 }
 
-// Leave a second quorum round within the VFS replica read budget. All callers
+// A read asked in one term is asked again at once in the next, so the leader
+// an election names takes it without this wait. The timed repeat is for a
+// round lost within a term, and leaves a second round inside the read's own
+// share of its budget, wherever in the budget an election ended. All callers
 // pending at the time of a retry share one request, even during a partition.
-const READ_RETRY_INTERVAL: Duration = REPLICA_READ_BUDGET.checked_div(2).unwrap();
+pub(super) const READ_RETRY_INTERVAL: Duration = READ_ROUNDS_BUDGET.checked_div(2).unwrap();
 
 impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// Keep a ReadIndex request until Raft can accept it. A newly elected
@@ -187,23 +190,17 @@ mod tests {
             .any(|pending| pending[..] == *context)
     }
 
-    async fn early_singleton_read(before_campaign: bool) {
+    /// A zone's only voter leads from construction, and its reads wait for
+    /// the first entry of its term to commit and apply.
+    #[tokio::test]
+    async fn read_at_a_sole_voters_opening_waits_for_its_terms_first_commit() {
         let (handle, mut driver, _dir) = node(1, &[]);
-        let mut read = Box::pin(handle.read_linearizable(StateMachine::last_applied_index));
-        if before_campaign {
-            assert!(poll(&mut read).is_pending());
-            driver.process_messages();
-            driver.advance().await.unwrap();
-            assert!(poll(&mut read).is_pending());
-        }
-        campaign(&handle, &mut driver);
         assert!(handle.is_leader());
         assert!(!driver.raw_node.raft.commit_to_current_term());
-        if !before_campaign {
-            assert!(poll(&mut read).is_pending());
-            driver.process_messages();
-        }
-        // Exercise the exact campaign -> read -> persist ordering without a
+        let mut read = Box::pin(handle.read_linearizable(StateMachine::last_applied_index));
+        assert!(poll(&mut read).is_pending());
+        driver.process_messages();
+        // Exercise the exact open -> read -> persist ordering without a
         // scheduler race, sleeps, retries or a longer timeout.
         driver.advance().await.unwrap();
         assert!(driver.raw_node.raft.commit_to_current_term());
@@ -215,21 +212,29 @@ mod tests {
         assert!(driver.applied_waiters.is_empty());
     }
 
+    /// A member of a zone that has no leader yet holds its read through its
+    /// own election and answers it from the term it opens.
     #[tokio::test]
     async fn read_queued_before_election_completes_after_commit_and_apply() {
-        early_singleton_read(true).await;
-    }
-
-    #[tokio::test]
-    async fn read_after_campaign_waits_for_current_term_persistence() {
-        early_singleton_read(false).await;
+        let mut cluster = Cluster::new();
+        let candidate = cluster.handles[0].clone();
+        let mut read = Box::pin(candidate.read_linearizable(StateMachine::last_applied_index));
+        assert!(poll(&mut read).is_pending());
+        cluster.round(|_| true).await;
+        assert!(poll(&mut read).is_pending());
+        cluster.elect(0).await;
+        for _ in 0..4 {
+            cluster.round(|_| true).await;
+        }
+        assert!(matches!(poll(&mut read), Poll::Ready(Ok(index)) if index >= 1));
+        assert!(cluster.drivers[0].pending_reads_by_ctx.is_empty());
+        assert!(cluster.drivers[0].applied_waiters.is_empty());
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
     #[tokio::test]
     async fn confirmed_read_deadline_covers_waiting_for_the_state_machine() {
         let (handle, mut driver, _dir) = node(1, &[]);
-        campaign(&handle, &mut driver);
         driver.advance().await.unwrap();
         let mut read = Box::pin(handle.confirmed_read(|_| -> crate::raft::Result<()> {
             panic!("a timed-out read must not evaluate its query")
@@ -305,17 +310,20 @@ mod tests {
         }
     }
 
+    /// A read its caller gave up while the leader's term was still opening
+    /// is gone by the round that opens the term, which leaves nothing to do.
     #[tokio::test]
-    async fn cancelled_read_is_removed_before_election() {
+    async fn cancelled_read_is_removed_before_its_term_opens() {
         let (handle, mut driver, _dir) = node(1, &[]);
+        assert!(!driver.raw_node.raft.commit_to_current_term());
         let mut read = Box::pin(handle.read_linearizable(|_| ()));
         assert!(poll(&mut read).is_pending());
         driver.process_messages();
+        assert_eq!(driver.pending_reads_by_ctx.len(), 1);
         drop(read);
         driver.advance().await.unwrap();
+        assert!(driver.raw_node.raft.commit_to_current_term());
         assert!(driver.pending_reads_by_ctx.is_empty());
-        campaign(&handle, &mut driver);
-        driver.advance().await.unwrap();
         assert!(!driver.has_ready());
     }
 
@@ -419,11 +427,15 @@ mod tests {
                 .is_some_and(|e| e.data[..] == id[..])
     }
 
-    async fn recover_single_read(loss: MessageType) {
+    /// A follower's read loses one round in a zone that names its leader
+    /// `leaderless` after the read arrived. The repeat answers the read while
+    /// the follower's clock is inside the replica read budget.
+    async fn recover_single_read(loss: MessageType, leaderless: Duration) {
         let mut cluster = Cluster::new();
-        cluster.elect(0).await;
+        if leaderless.is_zero() {
+            cluster.elect(0).await;
+        }
         let follower = cluster.handles[2].clone();
-        let term = cluster.drivers[2].raw_node.raft.term;
         let mut read = Box::pin(follower.read_linearizable(StateMachine::last_applied_index));
         assert!(poll(&mut read).is_pending());
         cluster.drivers[2].process_messages();
@@ -432,9 +444,22 @@ mod tests {
             .keys()
             .next()
             .unwrap();
+        // The cluster fixture schedules elections explicitly, so each
+        // driver's tick clock, the one advance_ready reads, moves only here.
+        let arrival = cluster.drivers[2].last_tick;
+        if !leaderless.is_zero() {
+            cluster
+                .round(|m| {
+                    assert!(!carries_read(m, MessageType::MsgReadIndex, &id));
+                    true
+                })
+                .await;
+            cluster.drivers[2].last_tick += leaderless;
+            campaign(&cluster.handles[0], &mut cluster.drivers[0]);
+        }
         let mut dropped = 0;
         let mut sent = 0;
-        for _ in 0..8 {
+        for _ in 0..16 {
             cluster
                 .round(|m| {
                     sent += usize::from(carries_read(m, MessageType::MsgReadIndex, &id));
@@ -448,8 +473,7 @@ mod tests {
         }
         assert_eq!(dropped, 1);
         assert_eq!(sent, 1);
-        // Advance the same tick clock used by advance_ready. The cluster
-        // fixture schedules elections explicitly, so its clock stays fixed.
+        let term = cluster.drivers[2].raw_node.raft.term;
         let tick_before_retry = READ_RETRY_INTERVAL - Duration::from_nanos(1);
         cluster.drivers[2].last_tick += tick_before_retry;
         cluster
@@ -471,16 +495,26 @@ mod tests {
         assert_eq!(sent, 2, "one retry of the original request");
         assert_eq!(cluster.drivers[2].raw_node.raft.term, term);
         assert!(matches!(poll(&mut read), Poll::Ready(Ok(index)) if index >= 1));
+        assert!(cluster.drivers[2].last_tick - arrival < crate::raft::REPLICA_READ_BUDGET);
     }
 
     #[tokio::test]
     async fn lone_follower_read_recovers_from_one_lost_request() {
-        recover_single_read(MessageType::MsgReadIndex).await;
+        recover_single_read(MessageType::MsgReadIndex, Duration::ZERO).await;
     }
 
     #[tokio::test]
     async fn lone_follower_read_recovers_from_one_lost_reply() {
-        recover_single_read(MessageType::MsgReadIndexResp).await;
+        recover_single_read(MessageType::MsgReadIndexResp, Duration::ZERO).await;
+    }
+
+    #[tokio::test]
+    async fn a_read_that_waited_out_the_longest_election_recovers_a_lost_round_in_its_budget() {
+        recover_single_read(
+            MessageType::MsgReadIndex,
+            crate::raft::node::LONGEST_ELECTION_WAIT,
+        )
+        .await;
     }
 
     #[tokio::test]

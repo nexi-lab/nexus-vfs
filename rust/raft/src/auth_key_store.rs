@@ -138,7 +138,6 @@ mod tests {
         let node = registry
             .create_zone("root", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
         let store = RaftAuthKeyStore::new(node, runtime);
 
         // Absent key: a normal `None`, not an error — the provider must
@@ -198,7 +197,6 @@ mod tests {
         let node = registry
             .create_zone("root", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
 
         let auth = RaftAuthKeyStore::new(node.clone(), runtime.clone());
         node.read_linearizable(|_| ()).await.expect("confirm root");

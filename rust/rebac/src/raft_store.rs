@@ -127,7 +127,6 @@ mod tests {
         let registry = ZoneRaftRegistry::new(tmp.path().to_path_buf(), 1);
         let runtime = tokio::runtime::Handle::current();
         let node = registry.create_zone("root", &runtime).unwrap();
-        node.campaign().await.unwrap();
         let store = RaftReBACTupleStore::new(node, runtime);
         let key = "root|file:/sessions/original|reader|user|alice";
         store.put(key, b"").unwrap();
@@ -159,7 +158,6 @@ mod tests {
         let node = registry
             .create_zone("root", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
         let store = RaftReBACTupleStore::new(node, runtime);
 
         // Absent key resolves as `Ok(None)`, not `Err` — the enforcer
@@ -252,7 +250,6 @@ mod tests {
         let node = registry
             .create_zone("root", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
 
         let rebac = RaftReBACTupleStore::new(node.clone(), runtime.clone());
         node.read_linearizable(|_| ()).await.expect("confirm root");
@@ -301,7 +298,6 @@ mod tests {
         let node = registry
             .create_zone("root", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
 
         let rebac = RaftReBACTupleStore::new(node.clone(), runtime.clone());
         let auth = RaftAuthKeyStore::new(node, runtime);
@@ -346,7 +342,6 @@ mod tests {
         let registry = ZoneRaftRegistry::new(tmp.path().to_path_buf(), 1);
         let runtime = tokio::runtime::Handle::current();
         let node = registry.create_zone("root", &runtime).unwrap();
-        node.campaign().await.unwrap();
         let store = Arc::new(RaftReBACTupleStore::new(node.clone(), runtime));
         let tuple = lib::types::ReBACTuple {
             object_type: "file".into(),
