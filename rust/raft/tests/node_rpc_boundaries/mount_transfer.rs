@@ -137,7 +137,6 @@ async fn mount_transfer_checks_transport_role_membership_and_committed_parent_wo
             &tokio::runtime::Handle::current(),
         )
         .unwrap();
-    control.campaign().await.unwrap();
     assert!(control.wait_for_leader(Duration::from_secs(10)));
     assert_eq!(
         client

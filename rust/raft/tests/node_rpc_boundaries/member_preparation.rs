@@ -28,7 +28,6 @@ pub(super) async fn settled_leader(
         .registry
         .create_zone(zone, &tokio::runtime::Handle::current())
         .unwrap();
-    node.campaign().await.unwrap();
     for id in members {
         node.propose_conf_change(
             raft::eraftpb::ConfChangeType::AddLearnerNode,
@@ -57,15 +56,12 @@ async fn log_state(node: &ZoneConsensus<FullStateMachine>) -> String {
 
 /// Wait until the zone has stopped writing on its own. A zone created after
 /// `set_self_address` registers this node's address in the background
-/// (`register_member_address`), and its self-election can race the explicit
-/// campaign; either can append an entry after a caller starts measuring the
-/// log. Quiescent: leader, own address record applied, nothing unapplied, and
-/// the term unchanged for longer than the election timeout (10 ticks of 10 ms,
-/// randomized up to twice that).
+/// (`register_member_address`), which can append an entry after a caller
+/// starts measuring the log. Quiescent: leader, own address record applied,
+/// nothing unapplied.
 async fn quiescent(node: &ZoneConsensus<FullStateMachine>) {
     let id = node.id();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let mut stable_since: Option<(u64, std::time::Instant)> = None;
     loop {
         let registered = node
             .with_state_machine(move |state| {
@@ -75,15 +71,8 @@ async fn quiescent(node: &ZoneConsensus<FullStateMachine>) {
                     .is_some_and(|records| records.iter().any(|(member, _)| *member == id))
             })
             .await;
-        let settled = node.is_leader() && registered && node.applied_index() >= node.last_index();
-        let term = node.term();
-        match stable_since {
-            Some((seen, since)) if settled && seen == term => {
-                if since.elapsed() >= std::time::Duration::from_millis(300) {
-                    return;
-                }
-            }
-            _ => stable_since = settled.then(|| (term, std::time::Instant::now())),
+        if node.is_leader() && registered && node.applied_index() >= node.last_index() {
+            return;
         }
         assert!(
             std::time::Instant::now() < deadline,

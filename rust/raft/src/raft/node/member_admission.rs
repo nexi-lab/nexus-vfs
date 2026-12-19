@@ -12,6 +12,10 @@ use super::MemberReader;
 #[cfg(all(feature = "grpc", has_protos))]
 const UPGRADE_ASK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a create waits for every member to answer for its store.
+#[cfg(all(feature = "grpc", has_protos))]
+const UPGRADE_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The original membership proposal and its optional authenticated observation travel together.
 pub struct MembershipSubmission {
     change: ConfChange,
@@ -43,9 +47,10 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
     /// does once every member's store may leave the released format.
     ///
     /// The released command is valid in either format, so a create does not
-    /// depend on the answer: a member that does not answer in time counts as
-    /// one that may not, and a group that could not take the command up is
-    /// asked again only after [`UPGRADE_ASK_INTERVAL`].
+    /// depend on the answer: a member that does not answer within
+    /// [`UPGRADE_ANSWER_WAIT`] counts as one that may not, and a group that
+    /// could not take the command up is asked again only after
+    /// [`UPGRADE_ASK_INTERVAL`].
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) async fn takes_up_create_only(&self) -> bool {
         if !self.storage_upgradable() {
@@ -58,8 +63,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         if declined.is_some_and(|at| at.elapsed() < UPGRADE_ASK_INTERVAL) {
             return false;
         }
-        let asked =
-            tokio::time::timeout(super::REPLICA_READ_BUDGET, self.group_storage_upgradable());
+        let asked = tokio::time::timeout(UPGRADE_ANSWER_WAIT, self.group_storage_upgradable());
         let may = matches!(asked.await, Ok(Ok(true)));
         *self.upgrade_declined.lock() = (!may).then(std::time::Instant::now);
         may

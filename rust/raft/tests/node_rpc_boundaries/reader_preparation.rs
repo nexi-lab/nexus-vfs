@@ -192,7 +192,6 @@ async fn reader_preparation_refuses_agent_replica_and_plaintext_without_durable_
     let root = registry
         .create_zone("root", &tokio::runtime::Handle::current())
         .unwrap();
-    root.campaign().await.unwrap();
     let address = common::node_bind_addr();
     let server = RaftGrpcServer::new(
         registry.clone(),

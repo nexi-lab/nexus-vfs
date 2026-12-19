@@ -166,7 +166,6 @@ async fn actual_mtls_owner_uses_existing_issuer_and_recovers_applied_i_and_f_wit
     let node = zones
         .create_zone(contracts::CONTROL_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while !node.is_leader() || node.applied_index() < node.last_index() {
             tokio::time::sleep(Duration::from_millis(10)).await;

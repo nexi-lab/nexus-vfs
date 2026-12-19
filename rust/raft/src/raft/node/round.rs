@@ -32,7 +32,7 @@ pub struct Leadership {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_cluster::{campaign, node, poll};
+    use super::super::test_cluster::{node, poll};
     use super::*;
     use crate::raft::Command;
 
@@ -41,7 +41,6 @@ mod tests {
         let (handle, mut driver, _dir) = node(1, &[1]);
         assert_eq!(*driver.round(), Round::default());
 
-        campaign(&handle, &mut driver);
         driver.advance().await.unwrap();
         let elected = *driver.round();
         assert_eq!(
