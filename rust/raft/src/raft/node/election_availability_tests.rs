@@ -27,6 +27,24 @@ fn a_member_waits_one_to_two_seconds_for_a_leader_it_hears_every_thirty_millisec
     assert!(witness.shortest_election_timeout() > Duration::from_secs(24 * 60 * 60));
 }
 
+/// A wait that an election may fall into is counted from the longest wait
+/// for a leader: a read has it twice, and a proposal looking for its leader
+/// twice and a second.
+#[test]
+fn the_waits_an_election_falls_into_follow_its_timing() {
+    let config = RaftConfig::default();
+    let longest =
+        config.tick_interval * u32::try_from(config.to_raft_config().max_election_tick()).unwrap();
+    assert_eq!(super::LONGEST_ELECTION_WAIT, longest);
+    assert_eq!(super::REPLICA_READ_BUDGET, 2 * longest);
+    assert_eq!(super::REPLICA_READ_BUDGET, Duration::from_secs(4));
+    #[cfg(all(feature = "grpc", has_protos))]
+    assert_eq!(
+        super::super::proposal::LEADER_DISCOVERY_TIMEOUT,
+        2 * longest + Duration::from_secs(1)
+    );
+}
+
 /// A leader whose round takes 600 ms is silent for sixty ticks of its
 /// followers' clocks, three times the longest wait of a 100 to 200 ms
 /// timeout. The followers wait for it, and hearing it starts their wait over:

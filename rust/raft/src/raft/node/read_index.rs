@@ -59,8 +59,11 @@ pub(super) struct PendingRead {
     submitted: Option<(u64, Instant)>,
 }
 
-// Leave a second quorum round within the VFS replica read budget. All callers
-// pending at the time of a retry share one request, even during a partition.
+// A read asked in one term is asked again at once in the next, so the leader
+// an election names takes it without this wait. The timed repeat is for a
+// round lost within a term, and leaves that second round inside the replica
+// read budget. All callers pending at the time of a retry share one request,
+// even during a partition.
 const READ_RETRY_INTERVAL: Duration = REPLICA_READ_BUDGET.checked_div(2).unwrap();
 
 impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
