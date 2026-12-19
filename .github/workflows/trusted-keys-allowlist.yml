@@ -39,7 +39,7 @@ jobs:
             nexus-vfs-release-v1.pub \
             | sort)
 
-          ACTUAL=$(cd rust/kernel/trusted_keys && ls *.pub 2>/dev/null | sort)
+          ACTUAL=$(cd rust/kernel/trusted_keys && ls -- *.pub 2>/dev/null | sort)
 
           if [ "$ACTUAL" != "$EXPECTED" ]; then
             echo "::error::trusted_keys/ contents diverged from this workflow's allowlist."
