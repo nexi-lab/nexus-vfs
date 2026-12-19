@@ -23,7 +23,7 @@ async fn committed_order_decides_competing_grant_and_retirement() {
         CommandResult::Value(bytes) => bincode::deserialize::<Receipt>(&bytes).unwrap().decision,
         other => panic!("unexpected commit: {other:?}"),
     };
-    let (managed, mut driver, _dir) = node(MembershipPolicy::Managed);
+    let (managed, _driver, _dir) = node(MembershipPolicy::Managed);
     assert!(managed
         .submit_storage_command(found.clone(), domain)
         .await
@@ -226,6 +226,7 @@ async fn mount_genesis_append_requires_the_receiving_disk_to_be_prepared() {
             ..Default::default()
         },
     );
+    settle(&mut source).await;
     let commit = leader.commit_index();
     assert!(commit >= 2);
     let mut append = Message {

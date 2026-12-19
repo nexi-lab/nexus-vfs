@@ -131,7 +131,7 @@ impl PeerServer {
             Some(tls.clone()),
         ));
         registry.allow_storage_upgrade();
-        let root = registry
+        registry
             .create_zone("root", &tokio::runtime::Handle::current())
             .unwrap();
         let server = RaftGrpcServer::new(

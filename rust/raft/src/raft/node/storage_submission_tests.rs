@@ -40,6 +40,14 @@ fn node(
     (handle, driver, dir)
 }
 
+/// Run every round `driver` owes. A zone's only voter persists its term and
+/// applies the term's first entry in the rounds it owes from construction.
+async fn settle(driver: &mut ZoneConsensusDriver<FullStateMachine>) {
+    while driver.has_ready() {
+        assert!(driver.advance().await.unwrap().is_empty());
+    }
+}
+
 /// A zone's only voter leads from construction. This one has since heard of a
 /// later term: it follows, and its store holds every round it owed.
 async fn stepped_down(
@@ -51,17 +59,13 @@ async fn stepped_down(
 ) {
     let (handle, mut driver, dir) = node(policy);
     assert!(handle.is_leader());
-    while driver.has_ready() {
-        assert!(driver.advance().await.unwrap().is_empty());
-    }
+    settle(&mut driver).await;
     let later = driver.raw_node.raft.term + 1;
     driver
         .raw_node
         .raft
         .become_follower(later, raft::INVALID_ID);
-    while driver.has_ready() {
-        assert!(driver.advance().await.unwrap().is_empty());
-    }
+    settle(&mut driver).await;
     assert!(!handle.is_leader());
     (handle, driver, dir)
 }
@@ -77,9 +81,7 @@ async fn finish<F: Future>(
     let mut future = Box::pin(future);
     assert!(poll(&mut future).is_pending());
     driver.process_messages();
-    while driver.has_ready() {
-        assert!(driver.advance().await.unwrap().is_empty());
-    }
+    settle(driver).await;
     match poll(&mut future) {
         Poll::Ready(result) => result,
         Poll::Pending => panic!("local operation remained pending after persistence and apply"),
