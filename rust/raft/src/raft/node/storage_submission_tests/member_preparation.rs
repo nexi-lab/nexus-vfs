@@ -27,6 +27,7 @@ pub(super) async fn drive<F: Future>(
 #[tokio::test]
 async fn lone_member_prepares_original_store_without_creating_activation() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
+    settle(&mut driver).await;
     let before = handle.state_machine.read().await.snapshot().unwrap();
     let last = driver.raw_node.raft.raft_log.last_index();
     let prepared = drive(&mut driver, handle.prepare_replica_control_members())

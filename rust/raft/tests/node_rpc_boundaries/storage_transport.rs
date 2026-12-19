@@ -243,7 +243,7 @@ async fn versioned_client_never_falls_back_on_legacy_peer_or_reconnect() {
     let directory = tempfile::tempdir().unwrap();
     let registry = Arc::new(ZoneRaftRegistry::new(directory.path().to_path_buf(), 7));
     registry.allow_storage_upgrade();
-    let node = registry
+    registry
         .create_zone("root", &tokio::runtime::Handle::current())
         .unwrap();
     admit_root_learners_without_routes(&registry, &[2]).await;
