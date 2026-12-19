@@ -70,14 +70,7 @@ fn stream_aliases_share_content_and_offsets(storage_upgrade: bool) {
     let manager = node(41, dir.path(), &addr, storage_upgrade);
     rt.block_on(async {
         for zone in ["root", "contact-probe"] {
-            manager
-                .create_zone_async(zone)
-                .await
-                .unwrap()
-                .consensus_node()
-                .campaign()
-                .await
-                .unwrap();
+            manager.create_zone_async(zone).await.unwrap();
         }
     });
     let canonical = a2a::conversation_transcript_path(&a2a::conversation_id("alice", "bob"));
@@ -220,14 +213,7 @@ fn stream_registry_separates_zones_and_uses_the_callers_namespace(storage_upgrad
     let manager = node(41, dir.path(), &addr, storage_upgrade);
     rt.block_on(async {
         for zone in ["root", "alice-data", "bob-data"] {
-            manager
-                .create_zone_async(zone)
-                .await
-                .unwrap()
-                .consensus_node()
-                .campaign()
-                .await
-                .unwrap();
+            manager.create_zone_async(zone).await.unwrap();
         }
     });
     let kernel = build_kernel(&manager, &addr);
@@ -298,14 +284,7 @@ fn replicated_stream_append_wakes_a_reader_under_a_different_mount(storage_upgra
             (&replica, vec!["root"]),
         ] {
             for zone in zones {
-                manager
-                    .create_zone_async(zone)
-                    .await
-                    .unwrap()
-                    .consensus_node()
-                    .campaign()
-                    .await
-                    .unwrap();
+                manager.create_zone_async(zone).await.unwrap();
             }
         }
     });
@@ -375,14 +354,7 @@ fn legacy_alias_wal_is_reported_instead_of_opening_an_empty_stream(storage_upgra
     let manager = node(41, dir.path(), &addr, storage_upgrade);
     rt.block_on(async {
         for zone in ["root", "legacy"] {
-            manager
-                .create_zone_async(zone)
-                .await
-                .unwrap()
-                .consensus_node()
-                .campaign()
-                .await
-                .unwrap();
+            manager.create_zone_async(zone).await.unwrap();
         }
     });
     let path = "/conversations/legacy/transcript";
@@ -666,11 +638,7 @@ fn driver_binding_belongs_to_one_kernel_and_one_live_zone(storage_upgrade: bool)
         weak.upgrade().is_none(),
         "retired library retained its local disk"
     );
-    let replacement = manager.create_zone("library").unwrap();
-    manager
-        .runtime_handle()
-        .block_on(replacement.consensus_node().campaign())
-        .unwrap();
+    manager.create_zone("library").unwrap();
     manager.mount("root", "/new", "library", true).unwrap();
     store(&manager, "library")
         .put(
@@ -758,11 +726,7 @@ fn mounted_library(dir: &Path, storage_upgrade: bool) -> (Arc<ZoneManager>, Arc<
     let addr = address();
     let manager = node(41, dir, &addr, storage_upgrade);
     for zone in ["root", "library", "books"] {
-        let group = manager.create_zone(zone).unwrap();
-        manager
-            .runtime_handle()
-            .block_on(group.consensus_node().campaign())
-            .unwrap();
+        manager.create_zone(zone).unwrap();
     }
     manager.mount("root", "/old", "library", true).unwrap();
     manager
@@ -1023,14 +987,7 @@ fn replicated_directory_zones_keep_separate_views_after_source_loss_and_restart(
             "data-bob",
             "data-team",
         ] {
-            source
-                .create_zone_async(zone)
-                .await
-                .unwrap()
-                .consensus_node()
-                .campaign()
-                .await
-                .unwrap();
+            source.create_zone_async(zone).await.unwrap();
         }
         for name in ["alice", "bob", "team"] {
             seed_agent(&source, name);
@@ -1097,14 +1054,7 @@ fn nested_view_device_worker() {
     let manager = node(id, Path::new(&dir), &addr, false);
     let kernel = if !source.is_empty() {
         rt.block_on(async {
-            manager
-                .create_zone_async("root")
-                .await
-                .unwrap()
-                .consensus_node()
-                .campaign()
-                .await
-                .unwrap();
+            manager.create_zone_async("root").await.unwrap();
         });
         let directory = format!("directory-{user}");
         join(&manager, &directory, id, &addr, &source);
@@ -1145,14 +1095,7 @@ fn public_discovery_can_exclude_private_zones_but_subtree_mounts_cannot_filter_r
     let source = node(41, source_dir.path(), &source_addr, storage_upgrade);
     rt.block_on(async {
         for zone in ["root", "discovery", "data-alice", "data-bob"] {
-            source
-                .create_zone_async(zone)
-                .await
-                .unwrap()
-                .consensus_node()
-                .campaign()
-                .await
-                .unwrap();
+            source.create_zone_async(zone).await.unwrap();
         }
     });
     for name in ["alice", "bob"] {
@@ -1229,14 +1172,7 @@ fn public_discovery_can_exclude_private_zones_but_subtree_mounts_cannot_filter_r
         let addr = address();
         let target = node(id, dir.path(), &addr, storage_upgrade);
         rt.block_on(async {
-            target
-                .create_zone_async("root")
-                .await
-                .unwrap()
-                .consensus_node()
-                .campaign()
-                .await
-                .unwrap();
+            target.create_zone_async("root").await.unwrap();
         });
         join(&target, zone, id, &addr, &source_addr);
         target

@@ -6,7 +6,6 @@ use raft::eraftpb::{ConfChangeSingle, ConfChangeTransition};
 #[tokio::test]
 async fn membership_queued_before_file_preparation_is_checked_before_proposal() {
     let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
-    apply_local(&mut driver, handle.campaign()).await.unwrap();
     let mut earlier = Box::pin(handle.propose_conf_change(
         ConfChangeType::AddLearnerNode,
         2,
@@ -117,7 +116,6 @@ async fn activation_view_reads_actual_members_and_does_not_write_storage() {
 #[tokio::test]
 async fn pending_and_completed_membership_roundtrip_refuse_original_view_at_submission() {
     let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
-    apply_local(&mut driver, handle.campaign()).await.unwrap();
     let observed = apply_local(&mut driver, handle.storage_activation_view())
         .await
         .unwrap();
@@ -177,7 +175,6 @@ async fn pending_and_completed_membership_roundtrip_refuse_original_view_at_subm
 #[tokio::test]
 async fn reopened_driver_refuses_prior_incarnation_and_keeps_original_store() {
     let (handle, mut driver, dir) = node(MembershipPolicy::Managed);
-    apply_local(&mut driver, handle.campaign()).await.unwrap();
     apply_local(
         &mut driver,
         handle.propose(Command::SetMetadata {
@@ -245,7 +242,6 @@ async fn reopened_driver_refuses_prior_incarnation_and_keeps_original_store() {
 #[tokio::test]
 async fn joint_membership_and_leadership_changes_refuse_probe_reuse() {
     let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
-    apply_local(&mut driver, handle.campaign()).await.unwrap();
     let observed = apply_local(&mut driver, handle.storage_activation_view())
         .await
         .unwrap();
@@ -293,7 +289,6 @@ async fn joint_membership_and_leadership_changes_refuse_probe_reuse() {
 #[tokio::test]
 async fn empty_v2_joint_exit_keeps_original_view_invalid() {
     let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
-    apply_local(&mut driver, handle.campaign()).await.unwrap();
     let original = apply_local(&mut driver, handle.storage_activation_view())
         .await
         .unwrap();
@@ -358,7 +353,6 @@ async fn empty_v2_joint_exit_keeps_original_view_invalid() {
 #[tokio::test]
 async fn actor_refuses_wrong_storage_authority_before_allocating_a_log_entry() {
     let (handle, mut driver, _dir) = node(MembershipPolicy::FixedLocal);
-    apply_local(&mut driver, handle.campaign()).await.unwrap();
     assert!(apply_local(&mut driver, handle.storage_activation_view())
         .await
         .is_err());
@@ -406,8 +400,6 @@ async fn actor_refuses_wrong_storage_authority_before_allocating_a_log_entry() {
 async fn equal_term_and_membership_in_another_store_cannot_reuse_the_view() {
     let (a, mut a_driver, _a_dir) = node(MembershipPolicy::Managed);
     let (b, mut b_driver, _b_dir) = node(MembershipPolicy::Managed);
-    apply_local(&mut a_driver, a.campaign()).await.unwrap();
-    apply_local(&mut b_driver, b.campaign()).await.unwrap();
     let a_view = apply_local(&mut a_driver, a.storage_activation_view())
         .await
         .unwrap();
@@ -428,7 +420,6 @@ async fn equal_term_and_membership_in_another_store_cannot_reuse_the_view() {
 #[tokio::test]
 async fn ordinary_storage_submission_cannot_publish_activation_fact() {
     let (handle, mut driver, _dir) = node(MembershipPolicy::FixedLocal);
-    apply_local(&mut driver, handle.campaign()).await.unwrap();
     let before = handle.state_machine.read().await.snapshot().unwrap();
     let last = driver.raw_node.raft.raft_log.last_index();
     let (tx, rx) = oneshot::channel();

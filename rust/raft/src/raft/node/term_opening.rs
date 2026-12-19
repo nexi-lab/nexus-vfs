@@ -117,11 +117,11 @@ mod tests {
             .bootstrap_empty_store(7, None, Some(("/".to_owned(), b"root".to_vec())))
             .unwrap();
         let store = RedbStore::open(directory.path().join("state")).unwrap();
-        let (handle, mut driver) = ZoneConsensus::new(
+        let (handle, driver) = ZoneConsensus::new(
             RaftConfig {
                 id: 7,
                 membership_policy: policy,
-                // Each test drives the election and every Ready round itself.
+                // Each test drives every Ready round itself.
                 tick_interval: Duration::from_secs(3600),
                 ..Default::default()
             },
@@ -130,7 +130,6 @@ mod tests {
             None,
         )
         .unwrap();
-        campaign(&handle, &mut driver);
         assert!(
             driver.opening_term(),
             "the founding row is applied by the leader's first Ready round"

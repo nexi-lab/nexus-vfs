@@ -22,14 +22,8 @@ async fn leader_with_two_voters() -> (
     let (handle, mut driver) =
         ZoneConsensus::new(RaftConfig::default(), storage, state, None).unwrap();
 
-    let campaign = {
-        let handle = handle.clone();
-        tokio::spawn(async move { handle.campaign().await })
-    };
-    assert!(driver.recv_and_handle().await);
-    driver.advance().await.unwrap();
-    campaign.await.unwrap().unwrap();
     assert!(handle.is_leader());
+    driver.advance().await.unwrap();
 
     // Admit node 2 while the founder still has a one-voter quorum. Its vote
     // request below is from a real member, rather than an unknown sender.

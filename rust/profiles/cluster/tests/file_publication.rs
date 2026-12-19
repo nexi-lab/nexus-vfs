@@ -44,16 +44,6 @@ fn start_at(
     manager.allow_storage_upgrade();
     manager.create_zone("root").unwrap();
     manager
-        .runtime_handle()
-        .block_on(
-            manager
-                .get_zone("root")
-                .unwrap()
-                .consensus_node()
-                .campaign(),
-        )
-        .unwrap();
-    manager
 }
 
 fn mount_kernel(manager: &Arc<ZoneManager>, address: &str, native: Option<&Path>) -> Arc<Kernel> {
@@ -398,11 +388,7 @@ fn start_voting_zone(
         })
         .collect();
     let founder = &nodes[0];
-    let storage = founder.create_zone(name).unwrap();
-    founder
-        .runtime_handle()
-        .block_on(storage.consensus_node().campaign())
-        .unwrap();
+    founder.create_zone(name).unwrap();
     for i in 1..nodes.len() {
         let seeds: Vec<_> = (0..i)
             .map(|peer| {

@@ -2410,7 +2410,8 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         Ok(())
     }
 
-    /// Campaign to become leader (sends through channel to driver).
+    /// Campaign now, as a member does when its wait for a leader runs out.
+    /// Tests use it to choose which voter leads without waiting for a timer.
     pub async fn campaign(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.msg_tx

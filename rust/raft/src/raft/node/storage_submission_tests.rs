@@ -125,7 +125,6 @@ fn signed_crl() -> Command {
 #[tokio::test]
 async fn wrong_storage_door_refuses_before_enqueue_and_correct_door_commits() {
     let (handle, mut driver, _dir) = node(MembershipPolicy::FixedLocal);
-    finish(&mut driver, handle.campaign()).await.unwrap();
     assert!(handle.is_leader());
     assert!(matches!(
         handle
@@ -246,7 +245,6 @@ async fn wrong_storage_door_refuses_before_enqueue_and_correct_door_commits() {
 #[tokio::test]
 async fn managed_membership_does_not_implicitly_enable_any_storage_protocol() {
     let (handle, mut driver, _dir) = node(MembershipPolicy::Managed);
-    finish(&mut driver, handle.campaign()).await.unwrap();
     let before = handle.state_machine.read().await.snapshot().unwrap();
     for (command, protocol) in [
         (conditional(), StorageProtocol::ConditionalMetadata),

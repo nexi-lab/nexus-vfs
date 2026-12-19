@@ -108,7 +108,6 @@ async fn unsigned_winner_selected_der_and_all_crash_boundaries_survive_real_raft
     let node = registry
         .create_zone(contracts::CONTROL_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     let kernel = Arc::new(Kernel::new());
     kernel.set_auth_key_store(RaftAuthKeyStore::new_arc(node, runtime.clone()));
     let store = auth::KernelSlotStore::new_arc(kernel.clone());
@@ -271,10 +270,10 @@ async fn unsigned_winner_selected_der_and_all_crash_boundaries_survive_real_raft
     let node = restarted
         .open_persisted_zone(contracts::CONTROL_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
-    // campaign replies before Ready applies the leader entry; Raft 0.7
-    // drops earlier ReadIndex. Await actual singleton apply readiness, with
-    // no warm-up write or weakening of the production read barrier.
+    // A reopened singleton leads before a Ready round applies its leader
+    // entry; Raft 0.7 drops earlier ReadIndex. Await actual singleton apply
+    // readiness, with no warm-up write or weakening of the production read
+    // barrier.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if node.is_leader() && node.applied_index() >= node.last_index() {
