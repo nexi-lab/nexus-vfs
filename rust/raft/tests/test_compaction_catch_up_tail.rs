@@ -12,7 +12,10 @@
 //! Topology: a founder (sole voter, leader) and a learner behind a
 //! [`LossyLink`]. Every write happens while the link starves the learner, so
 //! every compaction happens with the learner behind, by at most `LAG` entries.
-//! The link then heals and the learner catches up before the next write window.
+//! The link then heals, and the next write window opens once the learner has
+//! caught up and the leader holds its acknowledgement: the leader compacts by
+//! the `matched` index it has for the learner, which trails the learner's own
+//! log by that acknowledgement's trip.
 //! The link refuses any snapshot while starving and counts any it forwards, so
 //! a snapshot attempt in either mode is visible.
 
@@ -149,9 +152,18 @@ async fn a_learner_behind_by_a_few_entries_at_compaction_catches_up_by_appends()
     .expect("JoinZone RPC");
     assert!(joined.success, "JoinZone: {:?}", joined.error);
     write(&leader, "/joined").await;
-    eventually("the learner replicates through the link", || {
+    let acknowledged = || {
         learner.applied_index() >= leader.applied_index()
-    })
+            && leader
+                .replication()
+                .peers
+                .iter()
+                .any(|peer| peer.node_id == learner_id && peer.matched >= leader.last_index())
+    };
+    eventually(
+        "the leader holds the learner's acknowledgement of its log",
+        acknowledged,
+    )
     .await;
     let forwarded_before = link.snapshots_forwarded.load(Ordering::SeqCst);
 
@@ -163,9 +175,10 @@ async fn a_learner_behind_by_a_few_entries_at_compaction_catches_up_by_appends()
             write(&leader, &format!("/w{window}/{i}")).await;
         }
         link.set(PASS);
-        eventually("the learner catches up after the window", || {
-            learner.applied_index() >= leader.applied_index()
-        })
+        eventually(
+            "the leader holds the learner's acknowledgement of the window",
+            acknowledged,
+        )
         .await;
     }
 
