@@ -101,6 +101,8 @@ jobs:
           .github/scripts/named-tests.sh transport::snapshot_transfer::tests raft::node::tests::snapshot_retention -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib
           cargo --config .github/ci/functional-tests.toml test --locked --no-fail-fast -p raft@0.1.0 --test test_append_backlog_slow_link --test test_snapshot_transfer_compaction --test test_offline_snapshot_recovery
           cargo --config .github/ci/functional-tests.toml test --locked --no-fail-fast -p nexus-cluster --test test_snapshot_redelivery --test advisory_locks_follow_shared_mounts
+      - name: A mount stopped at a durable commit is completed once by its repeat
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_interrupted_mount
       - name: "CAS publication: Kernel boot and CAS publication on the native filesystem"
         run: cargo --config .github/ci/functional-tests.toml test --no-fail-fast -p kernel --test cas_publication --test boot_metastore
       - name: "CAS publication: Reject malformed content identifiers before filesystem access"
@@ -157,6 +159,7 @@ jobs:
           export NEXUS_REPLICA_FORMAT_FIXTURES="$RUNNER_TEMP/file-reader-prior/fixtures"
           .github/scripts/named-tests.sh raft::node::storage_submission_tests::mount_references::mount_reference_fixtures_for_previous_reader -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib -- --exact
           .github/scripts/named-tests.sh a_stopped_flat_zone_from_the_previous_release_reports_its_original_file_head -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin -- --ignored --exact
+          .github/scripts/named-tests.sh quorum::a_joined_member_counts_its_link_once_when_a_released_target_leader_returns -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test federation_survives_joiner_restart -- --ignored --exact
           .github/scripts/named-tests.sh a_released_daemon_refuses_a_managed_launch_before_touching_disk -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test init_file_zone -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- --ignored --test-threads=1
       - name: "Secret file permissions: cargo test -p lib --features transport transport_primitives::secret_file --lib"

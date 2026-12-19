@@ -233,6 +233,23 @@ impl RaftError {
             _ => false,
         }
     }
+
+    /// Whether the request met a zone without a leader to settle it: a read
+    /// no leader confirmed, a member that does not lead, a leader that was
+    /// not reached, or one that lost its term before the entry committed.
+    /// Nothing was applied, and the same request can succeed under the
+    /// zone's next leader.
+    #[cfg(all(feature = "grpc", has_protos))]
+    #[must_use]
+    pub(crate) fn met_no_leader(&self) -> bool {
+        matches!(
+            self,
+            Self::ReadBarrierTimeout
+                | Self::NotLeader { .. }
+                | Self::NotSubmitted { .. }
+                | Self::ProposalSuperseded { .. }
+        )
+    }
 }
 
 impl From<crate::storage::StorageError> for RaftError {

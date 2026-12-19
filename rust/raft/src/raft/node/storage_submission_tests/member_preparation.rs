@@ -97,6 +97,24 @@ async fn preparation_deadline_includes_waiting_for_the_driver() {
     assert!(matches!(result, Ok(Err(RaftError::ReadBarrierTimeout))));
 }
 
+/// A caller that waits for a leader recognises the read no leader confirmed.
+/// Every other failure of a preparation is a refusal before submission.
+#[tokio::test]
+async fn a_preparation_no_leader_confirms_is_reported_as_its_read_timeout() {
+    let (handle, _driver, _directory) = node(MembershipPolicy::Managed);
+    let result = tokio::time::timeout(
+        super::super::REPLICA_READ_BUDGET + std::time::Duration::from_secs(2),
+        handle.prepare_full_member_readers(crate::raft::MemberReader::MountReferences),
+    )
+    .await;
+    assert!(matches!(result, Ok(Err(RaftError::ReadBarrierTimeout))));
+    let unanswered = super::super::ReplicaPreparationError::from(RaftError::Timeout(10));
+    assert!(matches!(
+        unanswered.before_storage_submission(),
+        RaftError::ProposalRejected(_)
+    ));
+}
+
 #[tokio::test]
 async fn preparation_barrier_rejects_a_membership_change_even_if_the_roster_returns() {
     let (handle, mut driver, _directory) = node(MembershipPolicy::Managed);
