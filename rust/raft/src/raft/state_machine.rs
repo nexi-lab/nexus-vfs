@@ -21,6 +21,8 @@ pub use contracts::lock_state::{HolderInfo, LockAcquireResult, LockEntry, LockIn
 
 use super::Result;
 
+#[cfg(test)]
+mod command_encoding_tests;
 mod conditional_metadata;
 mod crl_control;
 pub(super) mod file_format;
