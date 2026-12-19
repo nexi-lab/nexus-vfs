@@ -3,7 +3,7 @@
 use super::super::test_cluster::{campaign, counted_node, poll, Disk, Driver};
 use super::super::{RaftMsg, ZoneConsensus};
 use crate::raft::state_machine::{FullStateMachine, StateMachine};
-use crate::raft::Command;
+use crate::raft::{Command, LogWrite};
 use raft::eraftpb::{ConfChange, ConfChangeType, ConfState, Message};
 use std::task::Poll;
 use tempfile::TempDir;
@@ -131,10 +131,10 @@ async fn one_commit_is_one_flush() {
     let mut state = FullStateMachine::new(&store).unwrap();
     let before = disk.flushes();
     storage
-        .set_conf_state(&ConfState {
+        .write(LogWrite::conf_state(&ConfState {
             voters: vec![1],
             ..Default::default()
-        })
+        }))
         .unwrap();
     assert_eq!(disk.flushes(), (before.0 + 1, before.1));
     state.apply(1, &write("/key")).unwrap();

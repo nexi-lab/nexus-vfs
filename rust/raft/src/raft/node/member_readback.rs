@@ -49,7 +49,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raft::{FullStateMachine, RaftConfig, RaftStorage, WitnessStateMachine};
+    use crate::raft::{FullStateMachine, LogWrite, RaftConfig, RaftStorage, WitnessStateMachine};
     use crate::storage::RedbStore;
     use raft::eraftpb::ConfState;
     use std::{
@@ -75,10 +75,10 @@ mod tests {
         let storage = RaftStorage::open(directory.path()).unwrap();
         if !voters.is_empty() {
             storage
-                .set_conf_state(&ConfState {
+                .write(LogWrite::conf_state(&ConfState {
                     voters: voters.to_vec(),
                     ..Default::default()
-                })
+                }))
                 .unwrap();
         }
         let store = RedbStore::open(directory.path().join("state")).unwrap();

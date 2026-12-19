@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use nexus_raft::raft::{RaftStorage, ZonePersistence};
+use nexus_raft::raft::{LogWrite, RaftStorage, ZonePersistence};
 use nexus_raft::ZoneManager;
 use protobuf::Message as ProtobufMessage;
 use raft::eraftpb::{
@@ -116,7 +116,7 @@ fn isolated_restart_refuses_a_pending_membership_change() {
             ..Default::default()
         };
         entry.set_entry_type(EntryType::EntryConfChange);
-        store.append(&[entry]).unwrap();
+        store.write(LogWrite::entries(&[entry])).unwrap();
         next
     };
     let result = ZoneManager::isolated(dir.path().to_str().unwrap());
@@ -188,7 +188,7 @@ fn isolated_restart_refuses_nonlocal_restored_membership() {
         let persistence = ZonePersistence::open(dir.path(), "root").unwrap();
         {
             let store = RaftStorage::open(persistence.raft_path()).unwrap();
-            store.set_conf_state(&membership).unwrap();
+            store.write(LogWrite::conf_state(&membership)).unwrap();
         }
         let result = ZoneManager::isolated(dir.path().to_str().unwrap());
         if let Ok(manager) = &result {

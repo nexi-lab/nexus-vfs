@@ -1,6 +1,6 @@
 use super::{RaftConfig, RaftMsg, ZoneConsensus, ZoneConsensusDriver};
 use crate::raft::state_machine::FullStateMachine;
-use crate::raft::storage::{RaftStorage, StorageUpgrade};
+use crate::raft::storage::{LogWrite, RaftStorage, StorageUpgrade};
 use crate::storage::RedbStore;
 use raft::eraftpb::{ConfState, Message};
 use redb::backends::FileBackend;
@@ -59,10 +59,10 @@ fn start(
 ) -> (ZoneConsensus<FullStateMachine>, Driver) {
     if !voters.is_empty() {
         storage
-            .set_conf_state(&ConfState {
+            .write(LogWrite::conf_state(&ConfState {
                 voters: voters.to_vec(),
                 ..Default::default()
-            })
+            }))
             .unwrap();
     }
     let state_machine = FullStateMachine::new(store).unwrap();

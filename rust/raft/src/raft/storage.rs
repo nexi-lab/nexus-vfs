@@ -275,19 +275,6 @@ impl RaftStorage {
         last_entry_index(first, last.as_ref().map(|(key, _)| key.as_slice()))
     }
 
-    /// Replace the uncommitted suffix and append its new entries atomically.
-    pub fn append(&self, entries: &[Entry]) -> Result<()> {
-        self.replace_suffix(entries)
-    }
-
-    /// Set the hard state.
-    pub fn set_hard_state(&self, hs: &HardState) -> Result<()> {
-        let value = protobuf::Message::write_to_bytes(hs)
-            .map_err(|e| RaftError::Serialization(e.to_string()))?;
-        self.state.set(KEY_HARD_STATE, &value)?;
-        Ok(())
-    }
-
     pub(super) fn membership_origin(&self) -> Result<Option<ConfState>> {
         self.state
             .get(KEY_MEMBERSHIP_ORIGIN)?
@@ -317,99 +304,17 @@ impl RaftStorage {
         Ok(())
     }
 
-    /// Set the conf state.
-    pub fn set_conf_state(&self, cs: &ConfState) -> Result<()> {
-        let value = protobuf::Message::write_to_bytes(cs)
-            .map_err(|e| RaftError::Serialization(e.to_string()))?;
-        self.state.set(KEY_CONF_STATE, &value)?;
-        Ok(())
-    }
-
-    /// Read the persisted `ConfState` — the membership SSOT `set_conf_state`
-    /// maintains and `initial_state` returns. Every applied `ConfChange` writes
-    /// it, so at snapshot-create time (right after applying up to the applied
-    /// index) it reflects the membership as of that index — exactly what a
-    /// snapshot's `metadata.conf_state` must carry.
+    /// Read the persisted `ConfState` — the membership SSOT `initial_state`
+    /// returns. Every applied `ConfChange` writes it, so at snapshot-create
+    /// time (right after applying up to the applied index) it reflects the
+    /// membership as of that index — exactly what a snapshot's
+    /// `metadata.conf_state` must carry.
     pub fn conf_state(&self) -> Result<ConfState> {
         match self.state.get(KEY_CONF_STATE)? {
             Some(bytes) => protobuf::Message::parse_from_bytes(&bytes)
                 .map_err(|e| RaftError::Serialization(e.to_string())),
             None => Ok(ConfState::default()),
         }
-    }
-
-    /// Store a snapshot without clearing existing entries.
-    ///
-    /// Used by the leader after ConfChange(AddNode/AddLearnerNode) to
-    /// prepare a snapshot that raft-rs sends to lagging followers via
-    /// `Storage::snapshot()`.  Unlike [`apply_snapshot`], this
-    /// preserves existing log entries (the leader still needs them
-    /// for other followers).
-    ///
-    /// Both the snapshot bytes and the `HardState` advance are
-    /// committed in a **single redb WriteTransaction** so an abrupt
-    /// termination (Ctrl+C, OOM kill, power loss, SIGKILL) between
-    /// the two cannot leave storage with a persisted snapshot at
-    /// index N but a `HardState.commit < N`.  raft-rs panics at
-    /// `RaftLog::commit_to` (`hs.commit X is out of range
-    /// [first_index, last_index]`) on the next restart when this
-    /// invariant breaks — surfaced today during cross-machine
-    /// federation testing on the **leader** side (F7's atomic
-    /// `apply_snapshot` closed the symmetrical receiver-side window).
-    ///
-    /// `HardState.vote` is preserved verbatim — a snapshot carries no
-    /// vote information.
-    pub fn store_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
-        let meta = snapshot.get_metadata();
-        let snapshot_bytes = protobuf::Message::write_to_bytes(snapshot)
-            .map_err(|e| RaftError::Serialization(e.to_string()))?;
-
-        let db = self.state.raw_db();
-        let state_def = redb::TableDefinition::<&[u8], &[u8]>::new(self.state.name());
-
-        let write_txn = db
-            .begin_write()
-            .map_err(|e| RaftError::Storage(e.to_string()))?;
-        {
-            let mut state_table = write_txn
-                .open_table(state_def)
-                .map_err(|e| RaftError::Storage(e.to_string()))?;
-
-            state_table
-                .insert(KEY_SNAPSHOT, snapshot_bytes.as_slice())
-                .map_err(|e| RaftError::Storage(e.to_string()))?;
-
-            // Read current HardState within this txn, advance term and
-            // commit to at least the snapshot's, preserve vote, write
-            // back atomically.  A snapshot represents committed state
-            // by definition, so persisting it without simultaneously
-            // advancing `hs.commit` would violate the raft protocol
-            // invariant on the next restart.
-            let mut hs: HardState = match state_table
-                .get(KEY_HARD_STATE)
-                .map_err(|e| RaftError::Storage(e.to_string()))?
-            {
-                Some(bytes) => protobuf::Message::parse_from_bytes(bytes.value())
-                    .map_err(|e| RaftError::Serialization(e.to_string()))?,
-                None => HardState::default(),
-            };
-            if hs.commit < meta.index {
-                hs.commit = meta.index;
-            }
-            if hs.term < meta.term {
-                hs.term = meta.term;
-            }
-            let hs_bytes = protobuf::Message::write_to_bytes(&hs)
-                .map_err(|e| RaftError::Serialization(e.to_string()))?;
-            state_table
-                .insert(KEY_HARD_STATE, hs_bytes.as_slice())
-                .map_err(|e| RaftError::Storage(e.to_string()))?;
-        }
-        write_txn
-            .commit()
-            .map_err(|e| RaftError::Storage(e.to_string()))?;
-
-        Ok(())
     }
 
     /// Apply a snapshot (receiver side — clears log and updates state).
@@ -431,10 +336,9 @@ impl RaftStorage {
     /// must not lag the snapshot index across a restart.  Without this
     /// atomic write, raft-rs panics on the next boot at
     /// `RaftLog::commit_to` with `hs.commit X is out of range [first, last]`.
-    /// The driver's subsequent `set_hard_state` from the same Ready
-    /// would normally fix this, but a crash *between* the two writes
-    /// strands storage in the panic state.  Pulling the invariant into
-    /// the same txn closes the window entirely.
+    /// The Ready that carries the snapshot writes its own hard state in a
+    /// later transaction; this one leaves the store openable at every point
+    /// between the two.
     ///
     /// `HardState.vote` is preserved verbatim — a snapshot carries no
     /// vote information.
@@ -519,42 +423,6 @@ impl RaftStorage {
         Ok(())
     }
 
-    /// Compact the log up to the given index.
-    ///
-    /// Removes all entries before `compact_index` and updates first_index,
-    /// keeping the term of the entry at `compact_index - 1` answerable.
-    pub fn compact(&self, compact_index: u64) -> Result<()> {
-        let first = self.first_index_impl()?;
-        if compact_index <= first {
-            return Ok(()); // Nothing to compact
-        }
-
-        // Record the new boundary's term before anything is removed. A crash
-        // before `first_index` moves leaves the record for an index that is
-        // not yet `first_index - 1`, so it is not consulted.
-        let boundary = compact_index - 1;
-        let term = self
-            .get_entry(boundary)?
-            .map(|entry| entry.term)
-            .ok_or_else(|| RaftError::Storage(format!("compact: entry {boundary} is absent")))?;
-        let mut record = [0u8; 16];
-        record[..8].copy_from_slice(&boundary.to_be_bytes());
-        record[8..].copy_from_slice(&term.to_be_bytes());
-        self.state.set(KEY_LOG_BOUNDARY_TERM, &record)?;
-
-        // Remove entries [first, compact_index)
-        let mut batch = self.entries.batch();
-        for idx in first..compact_index {
-            batch.remove(&idx.to_be_bytes());
-        }
-        batch.apply()?;
-
-        // Update first_index
-        self.set_first_index(compact_index)?;
-
-        Ok(())
-    }
-
     /// Flush all data to disk.
     pub fn flush(&self) -> Result<()> {
         self.store.flush()?;
@@ -620,6 +488,7 @@ impl RaftStorage {
 
 mod append;
 mod reader_format;
+pub use append::LogWrite;
 
 impl Storage for RaftStorage {
     fn initial_state(&self) -> raft::Result<RaftState> {
@@ -854,7 +723,7 @@ mod tests {
         }
 
         // Append
-        storage.append(&entries).unwrap();
+        storage.write(LogWrite::entries(&entries)).unwrap();
 
         // Check indices
         assert_eq!(storage.first_index().unwrap(), 1);
@@ -880,7 +749,7 @@ mod tests {
             ..Default::default()
         };
 
-        storage.set_hard_state(&hs).unwrap();
+        storage.write(LogWrite::hard_state(&hs)).unwrap();
 
         let state = storage.initial_state().unwrap();
         assert_eq!(state.hard_state.term, 5);
@@ -902,10 +771,10 @@ mod tests {
             };
             entries.push(entry);
         }
-        storage.append(&entries).unwrap();
+        storage.write(LogWrite::entries(&entries)).unwrap();
 
         // Compact up to index 5
-        storage.compact(5).unwrap();
+        storage.compact(&make_snapshot(4, 1, &[1]), 5).unwrap();
 
         // First index should now be 5
         assert_eq!(storage.first_index().unwrap(), 5);
@@ -944,7 +813,7 @@ mod tests {
         ));
         // Store a snapshot at index 10.
         storage
-            .store_snapshot(&make_snapshot(10, 3, &[1, 2, 3]))
+            .compact(&make_snapshot(10, 3, &[1, 2, 3]), 0)
             .unwrap();
         assert_eq!(storage.snapshot(0, 0).unwrap().get_metadata().index, 10);
         assert_eq!(storage.snapshot(10, 0).unwrap().get_metadata().index, 10);
@@ -970,10 +839,9 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        storage.append(&entries).unwrap();
+        storage.write(LogWrite::entries(&entries)).unwrap();
 
-        storage.store_snapshot(&make_snapshot(15, 4, &[1])).unwrap();
-        storage.compact(16).unwrap();
+        storage.compact(&make_snapshot(15, 4, &[1]), 16).unwrap();
 
         // Log bounded: first advanced, pre-16 entries gone, 16..=20 kept.
         assert_eq!(storage.first_index().unwrap(), 16);
@@ -1012,10 +880,9 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        storage.append(&entries).unwrap();
+        storage.write(LogWrite::entries(&entries)).unwrap();
 
-        storage.store_snapshot(&make_snapshot(18, 4, &[1])).unwrap();
-        storage.compact(13).unwrap();
+        storage.compact(&make_snapshot(18, 4, &[1]), 13).unwrap();
 
         assert_eq!(storage.first_index().unwrap(), 13);
         assert_eq!(storage.last_index().unwrap(), 20);
@@ -1031,7 +898,9 @@ mod tests {
         ));
 
         // An older binary's compaction moves first_index without the record.
-        storage.set_first_index(16).unwrap();
+        let boundary = storage.state.get(KEY_FIRST_INDEX).unwrap();
+        let moved = storage.first_index_bytes(boundary.as_deref(), 16).unwrap();
+        storage.state.set(KEY_FIRST_INDEX, &moved).unwrap();
         assert!(
             matches!(
                 storage.term(15),
@@ -1051,7 +920,7 @@ mod tests {
             learners: vec![4],
             ..Default::default()
         };
-        storage.set_conf_state(&cs).unwrap();
+        storage.write(LogWrite::conf_state(&cs)).unwrap();
         assert_eq!(storage.conf_state().unwrap(), cs);
     }
 
@@ -1105,7 +974,7 @@ mod tests {
             };
             entries.push(entry);
         }
-        storage.append(&entries).unwrap();
+        storage.write(LogWrite::entries(&entries)).unwrap();
         assert_eq!(storage.last_index().unwrap(), 5);
 
         // Apply snapshot at index 10 — should clear all entries
@@ -1175,7 +1044,7 @@ mod tests {
             voters: vec![1, 2],
             ..Default::default()
         };
-        storage.set_conf_state(&cs).unwrap();
+        storage.write(LogWrite::conf_state(&cs)).unwrap();
 
         let cfg = Config {
             id: 1,
@@ -1302,9 +1171,9 @@ mod tests {
                     ..Default::default()
                 })
                 .collect();
-            storage.append(&entries).unwrap();
+            storage.write(LogWrite::entries(&entries)).unwrap();
             let snap = make_snapshot(6, 2, &[100]);
-            storage.store_snapshot(&snap).unwrap();
+            storage.compact(&snap, 0).unwrap();
         }
 
         {

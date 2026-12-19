@@ -4,8 +4,8 @@
 
 use nexus_raft::{
     raft::{
-        Command, CommandResult, FullStateMachine, MembershipPolicy, RaftConfig, RaftError,
-        RaftStorage, Result, StateMachine, ZoneConsensus, ZoneConsensusDriver,
+        Command, CommandResult, FullStateMachine, LogWrite, MembershipPolicy, RaftConfig,
+        RaftError, RaftStorage, Result, StateMachine, ZoneConsensus, ZoneConsensusDriver,
     },
     storage::RedbStore,
     transport::{PeerMap, RaftClientPool, TransportLoop},
@@ -24,11 +24,18 @@ struct ApplyFault {
 }
 
 impl StateMachine for ApplyFault {
-    fn apply(&mut self, index: u64, command: &Command) -> Result<CommandResult> {
-        if self.fail && matches!(command, Command::SetMetadata { key, .. } if key == "/failure") {
-            return Err(RaftError::Storage("injected durable apply failure".into()));
-        }
-        self.inner.apply(index, command)
+    fn apply_run(&mut self, run: &[(u64, &Command)]) -> (Vec<CommandResult>, Result<()>) {
+        let fault = run.iter().position(|(_, command)| {
+            self.fail && matches!(command, Command::SetMetadata { key, .. } if key == "/failure")
+        });
+        let (results, outcome) = self.inner.apply_run(&run[..fault.unwrap_or(run.len())]);
+        let injected = fault.map_or(Ok(()), |_| {
+            Err(RaftError::Storage("injected durable apply failure".into()))
+        });
+        (results, outcome.and(injected))
+    }
+    fn store_commits(&self) -> u64 {
+        self.inner.store_commits()
     }
     fn snapshot(&self) -> Result<Vec<u8>> {
         self.inner.snapshot()
@@ -218,10 +225,10 @@ fn both_membership_policies_refuse_malformed_normal_history_before_starting() {
             let directory = tempfile::tempdir().unwrap();
             let storage = RaftStorage::open(directory.path().join("raft")).unwrap();
             storage
-                .set_conf_state(&raft::eraftpb::ConfState {
+                .write(LogWrite::conf_state(&raft::eraftpb::ConfState {
                     voters: vec![1],
                     ..Default::default()
-                })
+                }))
                 .unwrap();
             let original = Entry {
                 index: 1,
@@ -229,7 +236,9 @@ fn both_membership_policies_refuse_malformed_normal_history_before_starting() {
                 data: bytes.into(),
                 ..Default::default()
             };
-            storage.append(std::slice::from_ref(&original)).unwrap();
+            storage
+                .write(LogWrite::entries(std::slice::from_ref(&original)))
+                .unwrap();
             let store = RedbStore::open(directory.path().join("state")).unwrap();
             let state = FullStateMachine::new(&store).unwrap();
             assert!(ZoneConsensus::new(

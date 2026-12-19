@@ -19,8 +19,7 @@ pub(crate) fn saved_image(path: &Path, compact: bool) -> Snapshot {
         .mut_metadata()
         .set_conf_state(storage.conf_state().unwrap());
     if compact {
-        storage.store_snapshot(&snapshot).unwrap();
-        storage.compact(index + 1).unwrap();
+        storage.compact(&snapshot, index + 1).unwrap();
         assert_eq!(storage.first_index_impl().unwrap(), index + 1);
     }
     snapshot

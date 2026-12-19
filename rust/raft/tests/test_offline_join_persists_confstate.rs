@@ -18,8 +18,8 @@
 //! `JoinZone` RPC, block until `leader_id().is_some()` AND
 //! `commit_index() > 0` (the conf-change containing the joiner's
 //! membership has been committed by raft-rs's apply loop, which
-//! synchronously invokes `storage.set_conf_state(&cs)` for the
-//! conf-change entry before `update_cached_status` refreshes
+//! synchronously stores the conf state of the conf-change entry
+//! before `update_cached_status` refreshes
 //! `cached_commit_index`).
 //!
 //! This test pins both contract points by:
@@ -43,7 +43,7 @@
 //! `sm.apply`, which conf-change entries bypass via `Command::Noop`.
 //! A conf-only sequence would leave `applied_index` at 0 forever.
 //! `commit_index` is the SSOT for "the apply_entries call (and its
-//! set_conf_state write) has fired".
+//! conf state write) has fired".
 
 #![cfg(all(feature = "grpc", has_protos))]
 
@@ -194,7 +194,7 @@ async fn offline_join_persists_confstate_before_returning() {
         "joiner's commit_index must be >0 before the CLI exits — \
          pre-fix it was 0 because the conf-change entry containing \
          the joiner's membership had not been processed by raft-rs's \
-         apply loop, so `set_conf_state` had not been called and the \
+         apply loop, so the conf state had not been stored and the \
          on-disk ConfState was still the skip_bootstrap stub"
     );
 

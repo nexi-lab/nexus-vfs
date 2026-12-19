@@ -1,17 +1,19 @@
 //! What one round of the driver cost and what it came to see.
 use std::time::Duration;
 
-/// The time one [`super::ZoneConsensusDriver::advance`] spent in each of its
-/// durable steps, and the leadership it came to see.
+/// What one [`super::ZoneConsensusDriver::advance`] spent in each of its
+/// durable steps, the commits it asked of each store, and the leadership it
+/// came to see.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Round {
-    /// Appending the round's entries to the log.
-    pub append: Duration,
-    /// Storing the hard state: with the entries, and again for the commit
-    /// index the round makes visible.
-    pub hard_state: Duration,
+    /// Writing entries, hard state and configuration state to the log store.
+    pub log: Duration,
+    /// Transactions committed to the log store, compaction included.
+    pub log_commits: u64,
     /// Applying committed entries to the state machine.
     pub apply: Duration,
+    /// Transactions committed to the state-machine store.
+    pub state_commits: u64,
     /// Entries applied.
     pub applied: usize,
     /// Snapshotting the state machine and compacting the log.
@@ -65,12 +67,12 @@ mod tests {
         let written = *driver.round();
         assert_eq!(written.leadership, None);
         assert_eq!(written.applied, 1);
-        for step in [written.append, written.hard_state, written.apply] {
+        assert_eq!((written.log_commits, written.state_commits), (2, 1));
+        for step in [written.log, written.apply] {
             assert!(step > Duration::ZERO, "{written:?}");
         }
         assert!(
-            written.total
-                >= written.append + written.hard_state + written.apply + written.compaction,
+            written.total >= written.log + written.apply + written.compaction,
             "{written:?}"
         );
 
