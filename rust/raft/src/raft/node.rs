@@ -152,9 +152,14 @@ const ELECTION_TICK: usize = 100;
 pub(crate) const LONGEST_ELECTION_WAIT: Duration =
     TICK_INTERVAL.saturating_mul(2 * ELECTION_TICK as u32);
 
+/// What a metadata read is given for its own rounds once a leader can answer
+/// it.
+const READ_ROUNDS_BUDGET: Duration = Duration::from_secs(2);
+
 /// Budget for a replica to establish the observation required by a metadata
 /// read: the election of a leader to ask, and the read's own rounds.
-pub(crate) const REPLICA_READ_BUDGET: Duration = LONGEST_ELECTION_WAIT.saturating_mul(2);
+pub(crate) const REPLICA_READ_BUDGET: Duration =
+    LONGEST_ELECTION_WAIT.saturating_add(READ_ROUNDS_BUDGET);
 
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) async fn bounded_replica_read<T>(

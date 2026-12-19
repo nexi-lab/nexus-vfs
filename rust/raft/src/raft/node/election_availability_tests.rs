@@ -28,16 +28,28 @@ fn a_member_waits_one_to_two_seconds_for_a_leader_it_hears_every_thirty_millisec
 }
 
 /// A wait that an election may fall into is counted from the longest wait
-/// for a leader: a read has it twice, and a proposal looking for its leader
-/// twice and a second.
+/// for a leader: a read has it once and its own rounds, with a repeat of a
+/// lost round halfway through them, and a proposal looking for its leader has
+/// it twice and a second.
 #[test]
 fn the_waits_an_election_falls_into_follow_its_timing() {
     let config = RaftConfig::default();
     let longest =
         config.tick_interval * u32::try_from(config.to_raft_config().max_election_tick()).unwrap();
     assert_eq!(super::LONGEST_ELECTION_WAIT, longest);
-    assert_eq!(super::REPLICA_READ_BUDGET, 2 * longest);
+    assert_eq!(
+        super::REPLICA_READ_BUDGET,
+        longest + super::READ_ROUNDS_BUDGET
+    );
     assert_eq!(super::REPLICA_READ_BUDGET, Duration::from_secs(4));
+    assert_eq!(
+        super::read_index::READ_RETRY_INTERVAL,
+        super::READ_ROUNDS_BUDGET / 2
+    );
+    assert_eq!(
+        super::read_index::READ_RETRY_INTERVAL,
+        Duration::from_secs(1)
+    );
     #[cfg(all(feature = "grpc", has_protos))]
     assert_eq!(
         super::super::proposal::LEADER_DISCOVERY_TIMEOUT,
