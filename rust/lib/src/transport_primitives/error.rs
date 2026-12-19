@@ -1,7 +1,7 @@
 //! Transport error types.
 
-/// Transport-layer error.
-#[derive(Debug, thiserror::Error)]
+/// Transport-layer error. It has a copy for each caller one failure reaches.
+#[derive(Debug, Clone, thiserror::Error)]
 #[allow(clippy::result_large_err)]
 pub enum TransportError {
     /// Connection failed.
@@ -35,13 +35,19 @@ pub enum TransportError {
     #[error("server not running")]
     ServerNotRunning,
 
-    /// Tonic transport error.
+    /// Tonic transport error, which the copies of this error share.
     #[error("tonic error: {0}")]
-    Tonic(#[from] tonic::transport::Error),
+    Tonic(#[source] std::sync::Arc<tonic::transport::Error>),
 
     /// Tonic status error.
     #[error("status: {0}")]
     Status(#[from] tonic::Status),
+}
+
+impl From<tonic::transport::Error> for TransportError {
+    fn from(error: tonic::transport::Error) -> Self {
+        Self::Tonic(std::sync::Arc::new(error))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, TransportError>;

@@ -91,7 +91,7 @@ async fn connect_channel(
     }
     let ep = configured_endpoint(endpoint, config, expected)?;
     match tokio::time::timeout(config.connect_timeout, ep.connect()).await {
-        Ok(result) => result.map_err(TransportError::Tonic),
+        Ok(result) => result.map_err(TransportError::from),
         Err(_) => Err(TransportError::Connection(format!(
             "connect to {endpoint} did not complete within {:?} — the peer may be accepting \
              connections without completing a handshake",
@@ -194,12 +194,12 @@ fn apply_tls(
             let verifier = super::peer_verifier::PeerVerifier::new(&tls.ca_pem, expected)
                 .map_err(TransportError::Connection)?;
             ep.tls_config_with_verifier(tls_config, verifier)
-                .map_err(TransportError::Tonic)
+                .map_err(TransportError::from)
         }
         None => ep
             .tls_config(
                 tls_config.ca_certificate(tonic::transport::Certificate::from_pem(&tls.ca_pem)),
             )
-            .map_err(TransportError::Tonic),
+            .map_err(TransportError::from),
     }
 }

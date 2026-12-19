@@ -216,31 +216,6 @@ impl Drop for Dialing<'_> {
     }
 }
 
-/// A dial's failure, for each caller that waited for it.
-fn repeated(error: &TransportError) -> TransportError {
-    match error {
-        TransportError::Connection(why) => TransportError::Connection(why.clone()),
-        TransportError::DataDirLocked(path) => TransportError::DataDirLocked(path.clone()),
-        TransportError::Rpc(why) => TransportError::Rpc(why.clone()),
-        TransportError::InvalidAddress(why) => TransportError::InvalidAddress(why.clone()),
-        TransportError::Timeout(after) => TransportError::Timeout(*after),
-        TransportError::ServerNotRunning => TransportError::ServerNotRunning,
-        TransportError::Status(status) => TransportError::Status(status.clone()),
-        // The channel's own error is repeated as its text, with the causes
-        // a holder of the error itself could ask it for.
-        TransportError::Tonic(channel) => {
-            use std::fmt::Write as _;
-            let mut text = error.to_string();
-            let mut cause = std::error::Error::source(channel);
-            while let Some(next) = cause {
-                let _ = write!(text, ": {next}");
-                cause = next.source();
-            }
-            TransportError::Connection(text)
-        }
-    }
-}
-
 impl RaftClientPool {
     /// Create a new client pool with default configuration.
     pub fn new() -> Self {
@@ -414,10 +389,7 @@ impl RaftClientPool {
                 self.dial(addr, role).await
             })
             .await;
-        match outcome {
-            Ok(client) => Ok(client.clone()),
-            Err(error) => Err(repeated(error)),
-        }
+        outcome.clone()
     }
 
     /// The cached client for `addr` and `role` while it is fresh, with the
@@ -2491,32 +2463,6 @@ mod tests {
         };
         assert_eq!(query.encode_to_vec(), [0x2a, 0]); // query 5
         assert_eq!(reply.encode_to_vec(), [0x3a, 0]); // result 7
-    }
-
-    #[tokio::test]
-    async fn a_repeated_channel_failure_carries_its_causes() {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let failure = TransportError::Tonic(
-            tonic::transport::Endpoint::from_shared(format!("http://{closed}"))
-                .unwrap()
-                .connect()
-                .await
-                .unwrap_err(),
-        );
-        let cause = std::error::Error::source(&failure)
-            .and_then(|channel| channel.source())
-            .expect("a refused connection names its cause")
-            .to_string();
-        let TransportError::Connection(text) = repeated(&failure) else {
-            panic!("a channel failure repeats as a connection failure");
-        };
-        assert!(
-            text.starts_with(&failure.to_string()) && text.contains(&cause),
-            "{text}"
-        );
     }
 
     #[tokio::test]
