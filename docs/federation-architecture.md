@@ -195,7 +195,7 @@ cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster -
 cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss acknowledged_regular_file
 ```
 
-A joining daemon completes its discovered mounts before opening the data plane. If a quorum read expires during installation, the joiner keeps the original parent and target groups and reconciles the same declaration when a quorum responds. The explicit `join` command gives those reads a 30-second retry window. The command reports success after the mount settles.
+A joining daemon completes its discovered mounts before opening the data plane. When an installation finds the parent or the target group without a leader (a quorum read expires, or the group changes its leader while the installation is in progress), the joiner keeps the original parent and target groups and asks for the same declaration again once the longest election wait has passed since its last ask. An answer both groups gave under leaders that held throughout the ask is the installation's result. The explicit `join` command waits 30 seconds for that answer. The command reports success after the mount settles.
 
 To qualify independent machines, use a disposable group with three full-storage voters and addresses each pair can reach directly.
 

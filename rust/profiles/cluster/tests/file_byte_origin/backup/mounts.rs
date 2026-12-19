@@ -30,15 +30,9 @@ async fn transfer_leadership(
     successor: &crate::raft_member::Member,
 ) {
     use crate::{backup::BUDGET, voting::await_endpoints};
-    use lib::transport_primitives::SharedTlsConfig;
-    use nexus_raft::transport::{ClientConfig, RaftApiClient, RaftClient};
-    use protobuf::Message as _;
-    use raft_proto::eraftpb::{Message, MessageType};
+    use nexus_raft::transport::RaftApiClient;
 
-    let config = ClientConfig {
-        tls: SharedTlsConfig::new(Some(successor.tls.clone())),
-        ..Default::default()
-    };
+    let config = successor.client_config();
     let endpoints = vec![founder.endpoint(), successor.endpoint()];
     let before = await_endpoints(
         zone,
@@ -52,21 +46,7 @@ async fn transfer_leadership(
         return;
     }
     assert_eq!(before.leader, founder.id);
-    let mut transfer = Message::default();
-    transfer.set_msg_type(MessageType::MsgTransferLeader);
-    transfer.from = successor.id;
-    transfer.to = founder.id;
-    let mut leader = RaftClient::connect(&founder.endpoint(), config.clone())
-        .await
-        .unwrap();
-    leader
-        .step_storage_v1(
-            transfer.write_to_bytes().unwrap(),
-            zone.into(),
-            successor.endpoint(),
-        )
-        .await
-        .unwrap();
+    successor.ask_for_lead(zone, founder).await;
     let mut elected = RaftApiClient::connect(&successor.endpoint(), config)
         .await
         .unwrap()
