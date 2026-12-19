@@ -76,7 +76,10 @@ async fn a_joined_learner_finishes_its_original_mount_when_the_target_quorum_ret
 
     let mut setup = join(&learner, &voter);
     setup
-        .wait_for_log("waiting for quorum to confirm joined mount", BUDGET)
+        .wait_for_log(
+            "joined mount waits for its zones to answer under a leader",
+            BUDGET,
+        )
         .await
         .unwrap();
     let config = ClientConfig {
