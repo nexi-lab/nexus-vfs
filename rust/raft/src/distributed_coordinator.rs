@@ -1771,19 +1771,9 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
                 .map_err(|e| format!("create_zone({zone_id}): {e}"))?;
             self.install_apply_cb_for_zone(kernel, zone_id);
 
-            // 1-voter zone — campaign immediately so this node is the
-            // leader for the AddNode proposals below.  Without an
-            // explicit campaign, raft-rs waits a full election_tick
-            // (~100 ms) before self-voting, and any propose_conf_change
-            // in that window returns NotLeader.
+            // This node is the new zone's only voter, so it leads the zone
+            // from its creation and takes the AddNode proposals below.
             let consensus = zone_handle.consensus_node();
-            let campaign_fut = consensus.campaign();
-            let campaign_result = if tokio::runtime::Handle::try_current().is_ok() {
-                tokio::task::block_in_place(|| runtime.block_on(campaign_fut))
-            } else {
-                runtime.block_on(campaign_fut)
-            };
-            campaign_result.map_err(|e| format!("create_zone({zone_id}) campaign: {e}"))?;
 
             // Auto-invite witness voters among the seed addresses.  The
             // witness's id is hostname-derived (well-known per F3) so

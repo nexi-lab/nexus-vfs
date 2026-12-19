@@ -39,7 +39,6 @@ async fn fixture() -> Fixture {
         .registry
         .create_zone(ZONE, &tokio::runtime::Handle::current())
         .unwrap();
-    node.campaign().await.unwrap();
     let endpoint = server.endpoint.strip_prefix("http://").unwrap();
     let (cert, private) = generate_node_cert(2, "root", &ca, &key, &[], None).unwrap();
     let mut control = ZoneApiServiceClient::new(connect(endpoint, &ca, cert, private).await);

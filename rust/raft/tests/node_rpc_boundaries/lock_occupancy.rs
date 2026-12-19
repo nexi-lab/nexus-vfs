@@ -26,7 +26,6 @@ async fn leader_samples_live_holders_in_one_read_without_mutating_expired_record
         .registry
         .create_zone(ZONE, &tokio::runtime::Handle::current())
         .unwrap();
-    zone.campaign().await.unwrap();
     let endpoint = server.endpoint.strip_prefix("http://").unwrap();
     let tls = node_tls(&ca, &key, 2);
     let mut client =

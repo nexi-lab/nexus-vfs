@@ -94,16 +94,14 @@ async fn offline_join_persists_confstate_before_returning() {
         .create_zone(ZONE_ID)
         .expect("founder create_zone");
 
-    // Give raft-rs's default election timer (~150 ms) plus a margin
-    // to settle so the founder's `is_leader()` is stable before the
-    // joiner starts pinging it.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The zone's only voter leads it from its creation, so the joiner
+    // finds a leader whenever it starts pinging.
     let founder_handle = founder_zm
         .get_zone(ZONE_ID)
         .expect("founder zone registered");
     assert!(
-        founder_handle.wait_for_leader(Duration::from_secs(2)),
-        "founder must self-elect on a 1-voter zone within 2 s"
+        founder_handle.is_leader(),
+        "founder must lead its 1-voter zone from creation"
     );
     let founder_node_id = founder_handle
         .leader_id()

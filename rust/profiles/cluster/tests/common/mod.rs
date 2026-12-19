@@ -359,6 +359,20 @@ impl Daemon {
         self.log.lock().unwrap().contains(pat)
     }
 
+    /// Seconds from the daemon's first line that contains `earlier` to its
+    /// first line that contains `later`, by the timestamps it wrote; negative
+    /// when it wrote `later` first. `None` until the log holds both.
+    pub fn logged_between(&self, earlier: &str, later: &str) -> Option<f64> {
+        let log = self.log.lock().unwrap();
+        let at = |pat: &str| {
+            log.lines()
+                .find(|line| line.contains(pat))
+                .map(clock_seconds)
+        };
+        // A day has 86 400 s, and the two lines are less than half of one apart.
+        Some((at(later)? - at(earlier)? + 43_200.0).rem_euclid(86_400.0) - 43_200.0)
+    }
+
     /// Poll until the captured logs contain `pat` (a readiness line), or the
     /// process dies / the budget expires. This is the deterministic gate for
     /// federation boot ordering: wait for the founder to log its zone
@@ -509,6 +523,19 @@ impl Daemon {
         let stime: u64 = fields[12].parse().expect("stime");
         (utime + stime) as f64 / 100.0
     }
+}
+
+/// The time of day in the UTC timestamp that begins a daemon's log line, in
+/// seconds.
+fn clock_seconds(line: &str) -> f64 {
+    let (_, time) = line
+        .split_once('T')
+        .expect("a log line begins with its timestamp");
+    let (clock, _) = time.split_once('Z').expect("a log timestamp is in UTC");
+    clock
+        .split(':')
+        .map(|field| field.parse::<f64>().expect("a clock field is a number"))
+        .fold(0.0, |seconds, field| seconds * 60.0 + field)
 }
 
 impl Drop for Daemon {

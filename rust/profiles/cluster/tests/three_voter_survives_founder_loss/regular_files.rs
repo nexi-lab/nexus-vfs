@@ -3,7 +3,9 @@
 //! before the same executable serves its zone and admits the other members.
 //! Set `NEXUS_BENCH_CLUSTER_BINARY` to exercise a separately built daemon.
 use super::{await_endpoints, common, BUDGET, ZONE};
-use kernel::kernel::vfs_proto::{ReadRequest, ReadResponse, WriteRequest, WriteResponse};
+use kernel::kernel::vfs_proto::{
+    ReadRequest, ReadResponse, StatResponse, WriteRequest, WriteResponse,
+};
 use nexus_raft::transport::{generate_zone_ca, ClientConfig, RaftApiClient};
 
 #[path = "../common/raft_member.rs"]
@@ -101,13 +103,29 @@ async fn read(client: &mut common::Vfs) -> Result<ReadResponse, tonic::Status> {
         .map(tonic::Response::into_inner)
 }
 
-async fn verify(client: &mut common::Vfs, ack: &WriteResponse, bytes: &[u8]) {
-    let read = read(client).await.unwrap();
-    assert!(
-        !read.is_error,
-        "{}",
-        String::from_utf8_lossy(&read.error_payload)
-    );
+/// Ask once for `FILE`'s bytes and then for its stat. `Err` is the refusal of
+/// the first of the two that was refused.
+async fn ask(client: &mut common::Vfs) -> Result<(ReadResponse, StatResponse), String> {
+    let read = read(client).await.map_err(|status| status.to_string())?;
+    if read.is_error {
+        return Err(String::from_utf8_lossy(&read.error_payload).into_owned());
+    }
+    let stat = client
+        .stat(FILE, "")
+        .await
+        .map_err(|status| status.to_string())?;
+    if stat.is_error {
+        return Err(String::from_utf8_lossy(&stat.error_payload).into_owned());
+    }
+    Ok((read, stat))
+}
+
+/// The answers are the version of `FILE` that `ack` acknowledged for `bytes`.
+fn assert_acknowledged(
+    (read, stat): &(ReadResponse, StatResponse),
+    ack: &WriteResponse,
+    bytes: &[u8],
+) {
     assert_eq!(read.size, ack.size);
     assert_eq!(read.gen, ack.gen);
     assert_eq!(read.content_id, ack.content_id);
@@ -116,20 +134,36 @@ async fn verify(client: &mut common::Vfs, ack: &WriteResponse, bytes: &[u8]) {
         read.content == bytes,
         "regular file returned different bytes"
     );
-    let stat = client.stat(FILE, "").await.unwrap();
-    assert!(
-        stat.found && !stat.is_error,
-        "{}",
-        String::from_utf8_lossy(&stat.error_payload)
-    );
+    assert!(stat.found, "{FILE} has no stat");
     assert_eq!(stat.zone_id, ZONE);
     assert_eq!(stat.gen, ack.gen);
     assert_eq!(stat.content_id, ack.content_id);
     assert_eq!(stat.size, ack.size);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
+async fn verify(client: &mut common::Vfs, ack: &WriteResponse, bytes: &[u8]) {
+    let answers = ask(client)
+        .await
+        .unwrap_or_else(|refusal| panic!("{refusal}"));
+    assert_acknowledged(&answers, ack, bytes);
+}
+
+/// Three voters that publish the ordinary files of `ZONE`, each with the
+/// daemon it runs: the zone's leader first.
+struct Voters {
+    /// The directory every member's disk is in.
+    root: tempfile::TempDir,
+    binary: String,
+    members: [Member; 3],
+    daemons: [common::Daemon; 3],
+    endpoints: [String; 3],
+    agent: lib::transport_primitives::LoadedCredential,
+    lineage: uuid::Uuid,
+    config: ClientConfig,
+    election: super::voting::Election,
+}
+
+async fn voters() -> Voters {
     let tmp = tempfile::tempdir().unwrap();
     let binary =
         std::env::var("NEXUS_BENCH_CLUSTER_BINARY").unwrap_or_else(|_| common::bin().into());
@@ -153,7 +187,7 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
         .unwrap()
         .unwrap();
     assert_eq!(receipt["node_id"], node_id.to_string());
-    let original_lineage = uuid::Uuid::parse_str(receipt["publication"].as_str().unwrap()).unwrap();
+    let lineage = uuid::Uuid::parse_str(receipt["publication"].as_str().unwrap()).unwrap();
     let a = Member::with_data(tmp.path(), data, node_id, &ca, &key);
     // The regular-file format is one the previous release cannot read.
     let [b, c] = [2, 3].map(|id| {
@@ -169,20 +203,127 @@ async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
     let founder = a.start(&binary, ZONE, BUDGET).await;
     let left = b.discover(&binary, &a, BUDGET).await;
     let right = c.discover(&binary, &a, BUDGET).await;
-    let all = [&a, &b, &c].map(Member::endpoint);
-    let expected = all.iter().cloned().collect();
+    let endpoints = [&a, &b, &c].map(Member::endpoint);
+    let expected = endpoints.iter().cloned().collect();
     let config = ClientConfig {
         tls: lib::transport_primitives::SharedTlsConfig::new(Some(b.tls.clone())),
         ..Default::default()
     };
-    let original = await_endpoints(ZONE, BUDGET, expected, all.to_vec(), config.clone()).await;
-    let mut live = [(&a, founder), (&b, left), (&c, right)];
-    let writer_index = live
+    let election =
+        await_endpoints(ZONE, BUDGET, expected, endpoints.to_vec(), config.clone()).await;
+    let mut live = [(a, founder), (b, left), (c, right)];
+    let leader = live
         .iter()
-        .position(|(member, _)| member.id == original.leader)
+        .position(|(member, _)| member.id == election.leader)
         .unwrap();
-    live.rotate_left(writer_index);
-    let [(writing, writer), (left_member, left), (right_member, right)] = live;
+    live.rotate_left(leader);
+    let [(leading, leader), (first, first_daemon), (second, second_daemon)] = live;
+    Voters {
+        root: tmp,
+        binary,
+        members: [leading, first, second],
+        daemons: [leader, first_daemon, second_daemon],
+        endpoints,
+        agent,
+        lineage,
+        config,
+        election,
+    }
+}
+
+/// The read budget contains one election: a read asked while the two
+/// survivors replace the leader they lost is answered on its first ask by the
+/// leader they elect. A vote the two split is settled a round later, and a
+/// read asked before it may end at its budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_read_asked_while_the_survivors_elect_is_answered_on_its_first_ask() {
+    let Voters {
+        root: _root,
+        members: [leading, first, second],
+        daemons: [leader, _first, _second],
+        endpoints,
+        agent,
+        config,
+        ..
+    } = voters().await;
+    let mut origin = leading.connect_agent(&agent, BUDGET).await;
+    let bytes = b"acknowledged before the leader stopped";
+    let ack = write(&mut origin, bytes).await;
+    let mut readers = [
+        first.connect_agent(&agent, BUDGET).await,
+        second.connect_agent(&agent, BUDGET).await,
+    ];
+    // Each survivor holds the write, so its next read waits for a leader alone.
+    for reader in &mut readers {
+        verify(reader, &ack, bytes).await;
+    }
+    let led = control(&leading, &config)
+        .await
+        .get_cluster_info()
+        .await
+        .unwrap();
+    assert!(led.is_leader, "the member about to stop leads {ZONE}");
+    drop(leader);
+    drop(origin);
+    let asked = std::time::Instant::now();
+    let [one, other] = &mut readers;
+    let first_asks = <[_; 2]>::from(tokio::join!(ask(one), ask(other)));
+    let answered = asked.elapsed();
+    let elected = await_endpoints(
+        ZONE,
+        BUDGET,
+        endpoints.iter().cloned().collect(),
+        vec![first.endpoint(), second.endpoint()],
+        config,
+    )
+    .await;
+    assert!(
+        elected.term > led.term && [first.id, second.id].contains(&elected.leader),
+        "member {} leads term {} after term {}",
+        elected.leader,
+        elected.term,
+        led.term
+    );
+    if elected.term == led.term + 1 {
+        for answers in first_asks {
+            let answers = answers.unwrap_or_else(|refusal| {
+                panic!("a first ask was refused through one election: {refusal}")
+            });
+            assert_acknowledged(&answers, &ack, bytes);
+        }
+        eprintln!(
+            "both survivors answered their read {answered:?} after the leader stopped, in term {} \
+             after term {}",
+            elected.term, led.term
+        );
+    } else {
+        eprintln!(
+            "the survivors needed {} terms to elect a leader after term {}; their first asks \
+             ended {answered:?} after the leader stopped: {:?}",
+            elected.term - led.term,
+            led.term,
+            first_asks.map(|answers| answers.map(|_| "answered"))
+        );
+        for reader in &mut readers {
+            verify(reader, &ack, bytes).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn acknowledged_regular_file_survives_writer_loss_and_cold_recovery() {
+    let Voters {
+        root: _root,
+        binary,
+        members: [writing, left_member, right_member],
+        daemons: [writer, left, right],
+        endpoints: all,
+        agent,
+        lineage: original_lineage,
+        config,
+        election: original,
+    } = voters().await;
+    let (writing, left_member, right_member) = (&writing, &left_member, &right_member);
     check_default_query_on_follower(left_member).await;
     assert_eq!(
         control(left_member, &config)

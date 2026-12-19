@@ -218,7 +218,6 @@ async fn established_local_mtls_observes_withdrawal_and_same_key_replacement() {
     let node = registry
         .create_zone(contracts::ROOT_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while !node.is_leader() || node.applied_index() < node.last_index() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
