@@ -54,8 +54,9 @@ pub(super) fn decode_result(
 impl ZoneMetaStore {
     pub(super) fn conditional_metadata(&self) -> Option<&dyn ConditionalMetadata> {
         let node = match &self.binding {
-            ZoneBinding::Ready(node) => Some(node),
-            ZoneBinding::Deferred { resolved, .. } => resolved.get(),
+            ZoneBinding::Ready(node) => Some(node.clone()),
+            ZoneBinding::Resident(zone) => zone.upgrade().map(|z| z.node.clone()),
+            ZoneBinding::Deferred { resolved, .. } => resolved.get().cloned(),
         };
         // Provider lookup stays lazy. The operation resolves and validates the
         // actual node before reading or submitting any conditional command.
@@ -68,7 +69,7 @@ impl ZoneMetaStore {
 
     pub(super) fn conditional_node(
         &self,
-    ) -> Result<&ZoneConsensus<FullStateMachine>, ConditionalMetadataError> {
+    ) -> Result<std::sync::Arc<ZoneConsensus<FullStateMachine>>, ConditionalMetadataError> {
         let node = self.node().map_err(ConditionalMetadataError::Failed)?;
         if node.supports_conditional_metadata() {
             Ok(node)
@@ -117,7 +118,7 @@ impl ConditionalMetadata for ZoneMetaStore {
             &self.runtime,
             node.replace_conditional_metadata(
                 key,
-                kernel_to_proto(&metadata),
+                kernel_to_proto(&metadata).map_err(ConditionalMetadataError::Failed)?,
                 expected_version.map(<[u8]>::to_vec),
                 rand::random(),
             ),

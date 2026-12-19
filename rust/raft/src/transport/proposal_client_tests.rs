@@ -24,17 +24,19 @@ impl Peer {
             7,
             Some(tls.clone()),
         ));
-        let root = registry
+        registry
             .create_zone("root", &tokio::runtime::Handle::current())
             .unwrap();
-        root.campaign().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !root.is_leader() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the real root must elect its leader");
+        Self::serve(directory, registry, tls).await
+    }
+
+    /// Serve `registry`, which holds `root`, once this node leads it.
+    async fn serve(
+        directory: tempfile::TempDir,
+        registry: Arc<ZoneRaftRegistry>,
+        tls: TlsConfig,
+    ) -> Self {
+        leads(&registry.get_node("root").unwrap());
         let address = common::node_bind_socket_addr();
         let server = RaftGrpcServer::new(
             registry.clone(),
@@ -89,6 +91,13 @@ impl Peer {
         drop(self.registry);
         drop(self.directory);
     }
+}
+
+fn leads(zone: &crate::raft::ZoneConsensus<crate::raft::FullStateMachine>) {
+    assert!(
+        zone.is_leader(),
+        "a zone's only voter leads from construction"
+    );
 }
 
 fn node_tls(id: u64, ca: &[u8], key: &[u8]) -> TlsConfig {
@@ -520,5 +529,64 @@ async fn a_lost_forward_reply_allows_a_new_call_to_reconnect_without_replaying_t
     proxy.abort();
     let _ = proxy.await;
     drop((cache, pool));
+    peer.shutdown().await;
+}
+
+/// A member answers for the mount reader of its own replica. A member that
+/// holds no replica has no reader, one that cannot open its replica gives no
+/// report, and one that is not listening is never asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_reports_the_mount_reader_of_its_own_replica() {
+    use crate::raft::{MemberReader, RaftError, ZoneLoadPolicy, ZonePersistence};
+    use lib::transport_primitives::SharedTlsConfig;
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().to_path_buf();
+    let handle = tokio::runtime::Handle::current();
+    let earlier = ZoneRaftRegistry::new(home.clone(), 7);
+    for zone in ["root", "torn"] {
+        earlier.create_zone(zone, &handle).unwrap();
+    }
+    earlier.shutdown().released().await;
+    drop(earlier);
+
+    let tls = node_tls(7, &ca, &key);
+    let registry = Arc::new(ZoneRaftRegistry::with_tls(
+        home.clone(),
+        7,
+        Some(tls.clone()),
+    ));
+    assert_eq!(registry.index_persisted_zones().unwrap(), 2);
+    registry.arm_materialization(handle.clone(), ZoneLoadPolicy::OnDemand);
+    // A removal that did not finish: the replica is catalogued and does not open.
+    ZonePersistence::open(&home, "torn")
+        .unwrap()
+        .write_tombstone()
+        .unwrap();
+    registry.allow_storage_upgrade();
+    let shelf = registry.create_zone("shelf", &handle).unwrap();
+    leads(&shelf);
+    shelf
+        .prepare_reader_store(MemberReader::MountReferences, true)
+        .await
+        .unwrap();
+    let peer = Peer::serve(directory, registry, tls).await;
+
+    let config = ClientConfig {
+        tls: SharedTlsConfig::new(Some(node_tls(2, &ca, &key))),
+        ..Default::default()
+    };
+    let ask = |zone| super::mount_reader_prepared_at(&config, &peer.address.endpoint, zone);
+    assert!(ask("shelf").await.unwrap());
+    assert!(!ask("root").await.unwrap());
+    assert!(!ask("absent").await.unwrap());
+    let torn = ask("torn").await;
+    assert!(matches!(torn, Err(RaftError::Transport(_))), "{torn:?}");
+    let silent = format!("http://{}", common::node_bind_socket_addr());
+    let unasked = super::mount_reader_prepared_at(&config, &silent, "root").await;
+    assert!(
+        matches!(unasked, Err(RaftError::NotSubmitted { .. })),
+        "{unasked:?}"
+    );
     peer.shutdown().await;
 }

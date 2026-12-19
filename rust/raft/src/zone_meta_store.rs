@@ -73,7 +73,11 @@ use lib::rt::block_on_via as bridge_block_on;
 use prost::Message;
 
 mod cache;
+mod native;
+mod views;
+pub(crate) use views::ResidentMountDeclarations;
 mod conditional;
+pub(crate) mod files;
 mod protected;
 mod record_guard;
 use cache::MetadataCache;
@@ -159,7 +163,12 @@ fn register_cache_invalidator(
         };
         if let Command::RenameMetadata {
             old_key, new_key, ..
-        } = entry.command
+        }
+        | Command::FileVersion(crate::raft::file_versions::Operation::Rename {
+            from: old_key,
+            to: new_key,
+            ..
+        }) = entry.command
         {
             // Moving an ancestor changes every row in the view. Moving a
             // descendant changes only that suffix and its children.
@@ -179,7 +188,21 @@ fn register_cache_invalidator(
             return;
         }
         let zone_key = match entry.command {
+            Command::ParentMount(_) => {
+                let CommandResult::ParentMount(outcome) = entry.result else {
+                    return;
+                };
+                let Some((key, _)) = outcome.applied_row() else {
+                    return;
+                };
+                key
+            }
+            Command::FileVersion(operation) => match operation.metadata_key() {
+                Some(key) => key,
+                None => return,
+            },
             Command::SetMetadata { key, .. }
+            | Command::CreateMetadata { key, .. }
             | Command::CasSetMetadata { key, .. }
             | Command::DeleteMetadata { key }
             | Command::WriteVersionedMetadata { key, .. }
@@ -209,17 +232,48 @@ fn register_cache_invalidator(
 /// bind `Ready` and never take the resolve path.
 enum ZoneBinding {
     /// Already materialized.
-    Ready(ZoneConsensus<FullStateMachine>),
+    Ready(Arc<ZoneConsensus<FullStateMachine>>),
+    Resident(std::sync::Weak<views::MountedViews>),
     /// Resolve through the registry on first use — which materializes the
     /// zone if this is its first access since boot.
     Deferred {
         registry: Arc<crate::raft::ZoneRaftRegistry>,
         zone_id: String,
-        resolved: std::sync::OnceLock<ZoneConsensus<FullStateMachine>>,
+        resolved: std::sync::OnceLock<Arc<ZoneConsensus<FullStateMachine>>>,
     },
 }
 
 impl ZoneMetaStore {
+    fn selects_file_publication(
+        &self,
+        node: &ZoneConsensus<FullStateMachine>,
+    ) -> Result<bool, MetaStoreError> {
+        if !node.file_reader_prepared() {
+            return Ok(false);
+        }
+        let active = bridge_block_on(
+            &self.runtime,
+            node.with_state_machine(|sm| sm.raft_publication_active()),
+        )
+        .map_err(|e| MetaStoreError::Unavailable(e.to_string()))?;
+        if !active {
+            let observed = bridge_block_on(&self.runtime, async {
+                tokio::time::timeout(
+                    crate::raft::REPLICA_READ_BUDGET,
+                    node.read_linearizable(|sm| sm.raft_publication_active()),
+                )
+                .await
+            })
+            .map_err(|_| read_barrier_timeout("file publication read barrier timed out"))?
+            .map_err(|e| MetaStoreError::Unavailable(e.to_string()))?
+            .map_err(|e| MetaStoreError::IOError(e.to_string()))?;
+            if !observed {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Construct from a running ``ZoneConsensus`` + its tokio runtime
     /// + the VFS mount point this zone surfaces under.
     ///
@@ -252,10 +306,27 @@ impl ZoneMetaStore {
         mount_point: String,
         target_subtree: String,
     ) -> Self {
+        let node = Arc::new(node);
+        Self::bound(
+            &node,
+            ZoneBinding::Ready(node.clone()),
+            runtime,
+            mount_point,
+            target_subtree,
+        )
+    }
+
+    fn bound(
+        node: &ZoneConsensus<FullStateMachine>,
+        binding: ZoneBinding,
+        runtime: tokio::runtime::Handle,
+        mount_point: String,
+        target_subtree: String,
+    ) -> Self {
         let cache = Arc::new(MetadataCache::default());
-        let subscription = register_cache_invalidator(&node, &cache, &target_subtree);
+        let subscription = register_cache_invalidator(node, &cache, &target_subtree);
         Self {
-            binding: ZoneBinding::Ready(node),
+            binding,
             runtime,
             mount_point,
             target_subtree,
@@ -284,6 +355,16 @@ impl ZoneMetaStore {
         mount_point: String,
         target_subtree: String,
     ) -> Arc<dyn MetaStore> {
+        Self::deferred_store(registry, zone_id, runtime, mount_point, target_subtree)
+    }
+
+    pub(crate) fn deferred_store(
+        registry: Arc<crate::raft::ZoneRaftRegistry>,
+        zone_id: &str,
+        runtime: tokio::runtime::Handle,
+        mount_point: String,
+        target_subtree: String,
+    ) -> Arc<Self> {
         Arc::new(Self {
             binding: ZoneBinding::Deferred {
                 registry,
@@ -306,9 +387,10 @@ impl ZoneMetaStore {
     /// a read is a metastore whose cache raft can evict. An unresolvable zone
     /// is an I/O error rather than a silent empty read — the mount points at a
     /// zone this node cannot open.
-    fn node(&self) -> Result<&ZoneConsensus<FullStateMachine>, MetaStoreError> {
+    fn node(&self) -> Result<Arc<ZoneConsensus<FullStateMachine>>, MetaStoreError> {
         match &self.binding {
-            ZoneBinding::Ready(node) => Ok(node),
+            ZoneBinding::Ready(node) => Ok(node.clone()),
+            ZoneBinding::Resident(zone) => Ok(views::MountedViews::acquire(zone)?.node.clone()),
             ZoneBinding::Deferred {
                 registry,
                 zone_id,
@@ -327,7 +409,7 @@ impl ZoneMetaStore {
                                 "ZoneMetaStore: zone '{zone_id}' is not available on this node"
                             ))
                         })?;
-                    let _ = resolved.set(node);
+                    let _ = resolved.set(Arc::new(node));
                 }
                 let node = resolved.get().ok_or_else(|| {
                     MetaStoreError::IOError(format!(
@@ -337,7 +419,7 @@ impl ZoneMetaStore {
                 self.cache_subscription.get_or_init(|| {
                     register_cache_invalidator(node, &self.cache, &self.target_subtree)
                 });
-                Ok(node)
+                Ok(node.clone())
             }
         }
     }
@@ -390,6 +472,16 @@ impl ZoneMetaStore {
         .map_err(|error| MetaStoreError::IOError(format!("ZoneMetaStore.get({path}): {error}")))
     }
 
+    fn decode_listing(
+        &self,
+        entries: Vec<(String, Vec<u8>)>,
+    ) -> Result<Vec<KernelFileMetadata>, MetaStoreError> {
+        entries
+            .into_iter()
+            .map(|(_, bytes)| self.decode_metadata(&bytes))
+            .collect()
+    }
+
     fn decode_metadata(&self, bytes: &[u8]) -> Result<KernelFileMetadata, MetaStoreError> {
         let mut metadata = proto_to_kernel(bytes)?;
         metadata.path = self.to_global_path(&metadata.path);
@@ -403,7 +495,7 @@ impl ZoneMetaStore {
         &self,
         operation: &str,
         path: &str,
-    ) -> Result<&ZoneConsensus<FullStateMachine>, MetaStoreError> {
+    ) -> Result<Arc<ZoneConsensus<FullStateMachine>>, MetaStoreError> {
         let node = self.node()?;
         if node.own_writes_applied() {
             return Ok(node);
@@ -481,6 +573,8 @@ pub(crate) fn compose_zone_key(mount_point: &str, target_subtree: &str, full_pat
 use kernel::core::vfs_router::mount_relative_path;
 pub(crate) use kernel::core::vfs_router::project_zone_key;
 
+use crate::metadata_time::{format_timestamp_ms, parse_timestamp_ms};
+
 pub(crate) fn proto_to_kernel(bytes: &[u8]) -> Result<KernelFileMetadata, MetaStoreError> {
     let proto = ProtoFileMetadata::decode(bytes)
         .map_err(|e| MetaStoreError::IOError(format!("FileMetadata proto decode: {e}")))?;
@@ -505,8 +599,8 @@ pub(crate) fn proto_to_kernel(bytes: &[u8]) -> Result<KernelFileMetadata, MetaSt
         } else {
             Some(proto.mime_type)
         },
-        created_at_ms: None,
-        modified_at_ms: None,
+        created_at_ms: parse_timestamp_ms(&proto.created_at),
+        modified_at_ms: parse_timestamp_ms(&proto.modified_at),
         // The durable DT_MOUNT wiring path: this is the decoder a mount is
         // re-wired from on restart, so dropping the subtree here is what would
         // make a founder correct on its first boot and aliasing on its next.
@@ -542,7 +636,7 @@ pub(crate) fn proto_to_kernel(bytes: &[u8]) -> Result<KernelFileMetadata, MetaSt
     })
 }
 
-pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Vec<u8> {
+pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Result<Vec<u8>, MetaStoreError> {
     // Destructured EXHAUSTIVELY, with no `..`, so a field added to
     // `FileMetadata` is a compile error here rather than a value this encoder
     // silently drops. `FileMetadata` is encoded three ways in this repo and
@@ -557,8 +651,8 @@ pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Vec<u8> {
         entry_type,
         zone_id,
         mime_type,
-        created_at_ms: _,
-        modified_at_ms: _,
+        created_at_ms,
+        modified_at_ms,
         last_writer_address,
         target_zone_id,
         target_subtree,
@@ -566,6 +660,10 @@ pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Vec<u8> {
         owner_id,
     } = meta;
     let proto = ProtoFileMetadata {
+        created_at: format_timestamp_ms(*created_at_ms)
+            .map_err(|e| MetaStoreError::IOError(format!("file creation time: {e}")))?,
+        modified_at: format_timestamp_ms(*modified_at_ms)
+            .map_err(|e| MetaStoreError::IOError(format!("file modification time: {e}")))?,
         path: path.clone(),
         size: *size as i64,
         content_id: content_id.clone().unwrap_or_default(),
@@ -590,10 +688,63 @@ pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Vec<u8> {
         owner_id: owner_id.clone().unwrap_or_default(),
         ..Default::default()
     };
-    proto.encode_to_vec()
+    Ok(proto.encode_to_vec())
+}
+
+impl ZoneMetaStore {
+    fn resolve_stats<T: From<kernel::abc::meta_store::StatLookup> + Send>(
+        &self,
+        paths: &[&str],
+        missing: impl Fn(&ZoneConsensus<FullStateMachine>, &FullStateMachine, &str) -> crate::raft::Result<T>
+            + Send
+            + Sync,
+    ) -> Result<Vec<T>, MetaStoreError> {
+        use kernel::abc::meta_store::StatLookup;
+        let keys: Vec<_> = paths.iter().map(|path| self.to_zone_key(path)).collect();
+        let node = self.node()?;
+        let read = node.read_linearizable(|state| {
+            keys.iter()
+                .map(|key| {
+                    let storage_error =
+                        |e: crate::raft::RaftError| MetaStoreError::IOError(e.to_string());
+                    if let Some(bytes) = state.get_metadata(key).map_err(storage_error)? {
+                        return self
+                            .decode_metadata(&bytes)
+                            .map(Box::new)
+                            .map(StatLookup::Entry)
+                            .map(T::from);
+                    }
+                    if state.has_metadata_children(key).map_err(storage_error)? {
+                        return Ok(T::from(StatLookup::Directory));
+                    }
+                    missing(&node, state, key).map_err(storage_error)
+                })
+                .collect()
+        });
+        bridge_block_on(&self.runtime, async {
+            tokio::time::timeout(crate::raft::REPLICA_READ_BUDGET, read).await
+        })
+        .map_err(|_| read_barrier_timeout("zone Stat read barrier timed out"))?
+        .map_err(|e| MetaStoreError::Unavailable(format!("zone Stat read barrier: {e}")))?
+    }
 }
 
 impl MetaStore for ZoneMetaStore {
+    fn native_read_sources(
+        &self,
+        path: &str,
+        lookup: kernel::abc::meta_store::NativeLookup,
+    ) -> Result<Option<kernel::abc::meta_store::NativeReadSources>, MetaStoreError> {
+        native::read_sources(self, path, lookup)
+    }
+
+    fn native_mount_registration(
+        self: Arc<Self>,
+        path: &str,
+    ) -> Option<Box<dyn kernel::abc::meta_store::NativeMountRegistration>> {
+        Some(Box::new(native::Registration::new(self, path)))
+    }
+
     fn as_guarded_records(&self) -> Option<&dyn kernel::meta_store::GuardedRecords> {
         self.conditional_metadata().map(|_| self as _)
     }
@@ -610,7 +761,7 @@ impl MetaStore for ZoneMetaStore {
         // Before the cache: a row cached before this node's own write may
         // still be there until the replica applies the write and evicts it.
         let node = self.own_writes_visible("get", path)?;
-        let image = self.image_clock(node);
+        let image = self.image_clock(&node);
         let suffix = mount_relative_path(path, &self.mount_point);
         self.cache.get_or_load(suffix, image, || {
             self.read_metadata_image(path)?
@@ -618,6 +769,34 @@ impl MetaStore for ZoneMetaStore {
                 .map(|bytes| self.decode_metadata(bytes))
                 .transpose()
         })
+    }
+
+    fn set_file_attributes(
+        &self,
+        mut defaults: KernelFileMetadata,
+        update: &kernel::abc::meta_store::FileAttributeUpdate,
+    ) -> Result<Option<u8>, MetaStoreError> {
+        let node = self.node()?;
+        if !self.selects_file_publication(&node)? {
+            return update.apply_to_store(self, defaults);
+        }
+        let key = self.to_zone_key(&defaults.path);
+        defaults.path = key.clone();
+        use crate::raft::file_versions::{journal::Change, FileAttributePatch, Operation};
+        let op = Operation::SetAttributes(
+            FileAttributePatch {
+                key,
+                defaults: kernel_to_proto(&defaults)?,
+                update: update.clone(),
+            },
+            Change::proposed(None),
+        );
+        files::receipts::namespace(
+            "file attributes",
+            bridge_block_on(&self.runtime, node.propose(Command::FileVersion(op))),
+            files::receipts::decode,
+            |_| true,
+        )
     }
 
     fn get_batch(
@@ -634,7 +813,7 @@ impl MetaStore for ZoneMetaStore {
             .iter()
             .map(|path| mount_relative_path(path, &self.mount_point));
         self.cache
-            .get_batch_or_load(suffixes, self.image_clock(node), || {
+            .get_batch_or_load(suffixes, self.image_clock(&node), || {
                 let keys = paths
                     .iter()
                     .map(|path| self.to_zone_key(path))
@@ -664,7 +843,7 @@ impl MetaStore for ZoneMetaStore {
         metadata.path = zone_key.clone();
         let cmd = Command::SetMetadata {
             key: zone_key,
-            value: kernel_to_proto(&metadata),
+            value: kernel_to_proto(&metadata)?,
         };
         let result = bridge_block_on(&self.runtime, self.node()?.propose(cmd))
             .map_err(|e| proposal_error(format_args!("ZoneMetaStore.put({path})"), &e))?;
@@ -709,59 +888,42 @@ impl MetaStore for ZoneMetaStore {
         &self,
         paths: &[&str],
     ) -> Result<Vec<kernel::abc::meta_store::StatLookup>, MetaStoreError> {
-        use kernel::abc::meta_store::StatLookup;
-        let keys: Vec<_> = paths.iter().map(|path| self.to_zone_key(path)).collect();
-        let read = self.node()?.read_linearizable(|state| {
-            keys.iter()
-                .map(|key| {
-                    let storage_error =
-                        |e: crate::raft::RaftError| MetaStoreError::IOError(e.to_string());
-                    if let Some(bytes) = state.get_metadata(key).map_err(storage_error)? {
-                        return self
-                            .decode_metadata(&bytes)
-                            .map(Box::new)
-                            .map(StatLookup::Entry);
-                    }
-                    Ok(
-                        if state.has_metadata_children(key).map_err(storage_error)? {
-                            StatLookup::Directory
-                        } else {
-                            StatLookup::Missing
-                        },
-                    )
-                })
-                .collect()
-        });
-        bridge_block_on(&self.runtime, async {
-            tokio::time::timeout(crate::raft::REPLICA_READ_BUDGET, read).await
+        self.resolve_stats(paths, |_, _, _| {
+            Ok(kernel::abc::meta_store::StatLookup::Missing)
         })
-        .map_err(|_| {
-            use kernel::meta_store::{MetadataVisibility, VisibilityError};
-            MetaStoreError::Visibility(VisibilityError {
-                reason: MetadataVisibility::ReadBarrierTimeout,
-                message: "zone Stat read barrier timed out".into(),
-            })
-        })?
-        .map_err(|e| MetaStoreError::Unavailable(format!("zone Stat read barrier: {e}")))?
+    }
+
+    fn resolve_shared_stat_misses(
+        &self,
+        paths: &[&str],
+    ) -> Result<Vec<kernel::abc::meta_store::SharedStatLookup>, MetaStoreError> {
+        use kernel::abc::meta_store::{
+            NativeLookup, NativeReadSources, SharedStatLookup, StatLookup,
+        };
+        self.resolve_stats(paths, |node, state, key| {
+            if node.file_reader_prepared() {
+                if let Some(selected) =
+                    node.applied_native_sources_covering(state, key, NativeLookup::File)?
+                {
+                    return Ok(SharedStatLookup::Native(NativeReadSources {
+                        local_member: node.config().id,
+                        zone_path: key.into(),
+                        selected,
+                    }));
+                }
+            }
+            Ok(SharedStatLookup::Namespace(StatLookup::Missing))
+        })
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<KernelFileMetadata>, MetaStoreError> {
         self.own_writes_visible("list", prefix)?;
-        let zone_prefix = self.to_zone_key(prefix);
-        let key = zone_prefix.clone();
-        let fut = self
-            .node()?
-            .with_state_machine(move |sm: &FullStateMachine| sm.list_metadata(&key));
+        let key = self.to_zone_key(prefix);
+        let node = self.node()?;
+        let fut = node.with_state_machine(move |sm: &FullStateMachine| sm.list_metadata(&key));
         let entries = bridge_block_on(&self.runtime, fut)
             .map_err(|e| MetaStoreError::IOError(format!("ZoneMetaStore.list({prefix}): {e}")))?;
-        let mut out: Vec<KernelFileMetadata> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let (_k, bytes): (String, Vec<u8>) = entry;
-            let mut kmeta = proto_to_kernel(&bytes)?;
-            kmeta.path = self.to_global_path(&kmeta.path);
-            out.push(kmeta);
-        }
-        Ok(out)
+        self.decode_listing(entries)
     }
 
     fn exists(&self, path: &str) -> Result<bool, MetaStoreError> {
@@ -775,6 +937,7 @@ impl MetaStore for ZoneMetaStore {
         // resolved, and this reports the real identity.
         match &self.binding {
             ZoneBinding::Ready(node) => Some(node.coherence_id()),
+            ZoneBinding::Resident(zone) => zone.upgrade().map(|z| z.node.coherence_id()),
             ZoneBinding::Deferred { resolved, .. } => resolved.get().map(|n| n.coherence_id()),
         }
     }
@@ -814,9 +977,9 @@ impl MetaStore for ZoneMetaStore {
 
     fn get_stream_entry(&self, key: &str) -> Result<Option<Vec<u8>>, MetaStoreError> {
         let key_owned = key.to_string();
-        let fut = self
-            .node()?
-            .with_state_machine(move |sm: &FullStateMachine| sm.get_stream_entry(&key_owned));
+        let node = self.node()?;
+        let fut =
+            node.with_state_machine(move |sm: &FullStateMachine| sm.get_stream_entry(&key_owned));
         bridge_block_on(&self.runtime, fut).map_err(|e| {
             MetaStoreError::IOError(format!("ZoneMetaStore.get_stream_entry({key}): {e}"))
         })
@@ -824,9 +987,9 @@ impl MetaStore for ZoneMetaStore {
 
     fn stream_tail(&self, stream_prefix: &str) -> Result<u64, MetaStoreError> {
         let prefix_owned = stream_prefix.to_string();
-        let fut = self
-            .node()?
-            .with_state_machine(move |sm: &FullStateMachine| sm.stream_tail(&prefix_owned));
+        let node = self.node()?;
+        let fut =
+            node.with_state_machine(move |sm: &FullStateMachine| sm.stream_tail(&prefix_owned));
         bridge_block_on(&self.runtime, fut).map_err(|e| {
             MetaStoreError::IOError(format!("ZoneMetaStore.stream_tail({stream_prefix}): {e}"))
         })
@@ -867,9 +1030,9 @@ impl MetaStore for ZoneMetaStore {
 
     fn stream_floor(&self, stream_prefix: &str) -> Result<u64, MetaStoreError> {
         let prefix_owned = stream_prefix.to_string();
-        let fut = self
-            .node()?
-            .with_state_machine(move |sm: &FullStateMachine| sm.stream_floor(&prefix_owned));
+        let node = self.node()?;
+        let fut =
+            node.with_state_machine(move |sm: &FullStateMachine| sm.stream_floor(&prefix_owned));
         bridge_block_on(&self.runtime, fut).map_err(|e| {
             MetaStoreError::IOError(format!("ZoneMetaStore.stream_floor({stream_prefix}): {e}"))
         })
@@ -904,9 +1067,9 @@ impl MetaStore for ZoneMetaStore {
 
     fn stream_earliest(&self, stream_prefix: &str) -> Result<u64, MetaStoreError> {
         let prefix_owned = stream_prefix.to_string();
-        let fut = self
-            .node()?
-            .with_state_machine(move |sm: &FullStateMachine| sm.stream_earliest(&prefix_owned));
+        let node = self.node()?;
+        let fut =
+            node.with_state_machine(move |sm: &FullStateMachine| sm.stream_earliest(&prefix_owned));
         bridge_block_on(&self.runtime, fut).map_err(|e| {
             MetaStoreError::IOError(format!(
                 "ZoneMetaStore.stream_earliest({stream_prefix}): {e}"
@@ -991,6 +1154,13 @@ fn append_offset(stream_prefix: &str, result: CommandResult) -> Result<u64, Meta
         CommandResult::Error(e) => Err(unknown(format!("apply answered with an error: {e}"))),
         _ => Err(unknown("apply returned no offset".to_string())),
     }
+}
+
+fn read_barrier_timeout(message: &'static str) -> MetaStoreError {
+    MetaStoreError::Visibility(kernel::meta_store::VisibilityError {
+        reason: kernel::meta_store::MetadataVisibility::ReadBarrierTimeout,
+        message: message.into(),
+    })
 }
 
 /// Preserve the state machine's answer even when a follower has yet to apply it.
@@ -1282,22 +1452,33 @@ mod tests {
             entry_type: 0, // DT_REG
             zone_id: Some("zone-a".to_string()),
             mime_type: Some("text/markdown".to_string()),
-            created_at_ms: None,
-            modified_at_ms: None,
+            created_at_ms: Some(-1),
+            modified_at_ms: Some(1_796_100_000_731),
             last_writer_address: Some("nexus-1:2028".to_string()),
             target_zone_id: Some("sharedzone".to_string()),
             target_subtree: Some("/agents".to_string()),
             link_target: None,
             owner_id: Some("user-alice".to_string()),
         };
-        let restored = proto_to_kernel(&kernel_to_proto(&meta)).unwrap();
+        let restored = proto_to_kernel(&kernel_to_proto(&meta).unwrap()).unwrap();
         assert_eq!(restored, meta);
 
+        assert!(kernel_to_proto(&KernelFileMetadata {
+            modified_at_ms: Some(i64::MAX),
+            ..meta.clone()
+        })
+        .is_err());
+
         let legacy = KernelFileMetadata {
+            created_at_ms: None,
+            modified_at_ms: None,
             owner_id: None,
             ..meta
         };
-        assert_eq!(proto_to_kernel(&kernel_to_proto(&legacy)).unwrap(), legacy);
+        assert_eq!(
+            proto_to_kernel(&kernel_to_proto(&legacy).unwrap()).unwrap(),
+            legacy
+        );
     }
 
     /// Pure-function translation is unit-testable without a live
@@ -1367,7 +1548,6 @@ mod tests {
         let node = registry
             .create_zone("corp", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
         let store = ZoneMetaStore::new(node, runtime, "/corp".to_string());
         let path = "/corp/doc.txt";
         let meta = KernelFileMetadata {

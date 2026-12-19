@@ -25,13 +25,14 @@ use nexus_plugin_abi::grpc::{
 };
 use nexus_plugin_abi::{
     signing::{PUBKEY_LENGTH, SIGNATURE_FILE_SUFFIX, SIGNATURE_LENGTH},
-    DriverCreateFn, DriverDeleteFileFn, DriverDestroyFn, DriverReadFn, DriverReaddirFn,
-    DriverRmdirFn, DriverStatFn, DriverWriteFn, KernelHandle, NexusFreeFn,
-    NexusPluginDispatchContext, PluginGrpcServicesFn, PluginKind, PluginResult, ServiceCreateFn,
-    ServiceDestroyFn, ServiceDispatchFn, ServiceDispatchV2Fn, PLUGIN_API_VERSION,
+    DriverCreateFn, DriverDeleteFileFn, DriverDestroyFn, DriverReadFn, DriverReadRangeFn,
+    DriverReaddirFn, DriverReferenceStatV1Fn, DriverRmdirFn, DriverStatFn, DriverWriteFn,
+    KernelHandle, NexusFreeFn, NexusPluginDispatchContext, PluginGrpcServicesFn, PluginKind,
+    PluginResult, ServiceCreateFn, ServiceDestroyFn, ServiceDispatchFn, ServiceDispatchV2Fn,
+    PLUGIN_API_VERSION,
 };
 
-use crate::abc::object_store::{BackendStat, ObjectStore, StorageError, WriteResult};
+use crate::abc::object_store::{BackendStat, ContentRead, ObjectStore, StorageError, WriteResult};
 
 // ── Trusted plugin signing keys ─────────────────────────────────────
 //
@@ -615,6 +616,7 @@ pub(crate) struct DylibObjectStore {
     drv_name: String,
     handle: *mut c_void,
     read_fn: DriverReadFn,
+    read_range_fn: Option<DriverReadRangeFn>,
     write_fn: DriverWriteFn,
     /// `nexus_driver_readdir` symbol.  `<Self as ObjectStore>::list_dir`
     /// delegates here so the kernel's `sys_readdir` surfaces
@@ -652,6 +654,7 @@ pub(crate) struct DylibObjectStore {
     /// driver wrapping a real filesystem should export it;
     /// virtual-namespace drivers may legitimately not.
     stat_fn: Option<DriverStatFn>,
+    reference_stat_fn: Option<DriverReferenceStatV1Fn>,
     destroy_fn: DriverDestroyFn,
     /// The plugin's own `nexus_free` — frees read/readdir/stat output
     /// buffers on the plugin's allocator (never the host's). See
@@ -744,8 +747,19 @@ impl ObjectStore for DylibObjectStore {
     fn read_content(
         &self,
         content_id: &str,
-        _ctx: &crate::kernel::OperationContext,
+        ctx: &crate::kernel::OperationContext,
     ) -> Result<Vec<u8>, StorageError> {
+        Ok(self
+            .read_content_range(content_id, ctx, contracts::FileRange::WHOLE)?
+            .bytes)
+    }
+
+    fn read_content_range(
+        &self,
+        content_id: &str,
+        _ctx: &crate::kernel::OperationContext,
+        range: contracts::FileRange,
+    ) -> Result<ContentRead, StorageError> {
         let path_c = CString::new(content_id).map_err(|_| {
             StorageError::IOError(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -755,14 +769,51 @@ impl ObjectStore for DylibObjectStore {
         let mut out_buf: *mut u8 = std::ptr::null_mut();
         let mut out_len: usize = 0;
 
-        let rc =
-            unsafe { (self.read_fn)(self.handle, path_c.as_ptr(), &mut out_buf, &mut out_len) };
+        let mut size = 0;
+        let native = self
+            .read_range_fn
+            .filter(|_| range != contracts::FileRange::WHOLE);
+        if native.is_none() && range != contracts::FileRange::WHOLE {
+            return Err(StorageError::NotSupported("bounded native driver read"));
+        }
+        // Both functions allocate through this instance's plugin allocator.
+        let rc = unsafe {
+            match native {
+                Some(read) => read(
+                    self.handle,
+                    path_c.as_ptr(),
+                    range.offset,
+                    range.length.unwrap_or(u64::MAX),
+                    &mut out_buf,
+                    &mut out_len,
+                    &mut size,
+                ),
+                None => (self.read_fn)(self.handle, path_c.as_ptr(), &mut out_buf, &mut out_len),
+            }
+        };
 
         match rc {
             0 => {
-                // Plugin-allocated — copy out, free on the plugin's allocator.
-                let data = unsafe { take_plugin_buf(out_buf, out_len, self.free_fn) };
-                Ok(data)
+                let span = range.within(size);
+                if (out_buf.is_null() && out_len != 0)
+                    || (native.is_some() && out_len as u64 > span.end - span.start)
+                {
+                    if !out_buf.is_null() && out_len != 0 {
+                        unsafe { (self.free_fn)(out_buf, out_len) };
+                    }
+                    return Err(StorageError::IOError(std::io::Error::other(
+                        "invalid driver read result",
+                    )));
+                }
+                let bytes = unsafe { take_plugin_buf(out_buf, out_len, self.free_fn) };
+                if native.is_some() {
+                    Ok(ContentRead { bytes, size })
+                } else {
+                    Ok(ContentRead {
+                        size: bytes.len() as u64,
+                        bytes,
+                    })
+                }
             }
             rc if rc == PluginResult::NotFound as i32 => {
                 Err(StorageError::NotFound(content_id.to_string()))
@@ -868,6 +919,48 @@ impl ObjectStore for DylibObjectStore {
                 self.drv_name
             )))),
         }
+    }
+
+    fn supports_reference_metadata(&self) -> bool {
+        self.reference_stat_fn.is_some() || self.stat_fn.is_some()
+    }
+
+    fn reference_metadata(
+        &self,
+        path: &str,
+    ) -> Option<std::io::Result<crate::abc::object_store::ReferenceMetadata>> {
+        use std::io::{Error, ErrorKind};
+        let observe = self.reference_stat_fn?;
+        let path = match CString::new(path) {
+            Ok(path) => path,
+            Err(e) => return Some(Err(Error::new(ErrorKind::InvalidInput, e))),
+        };
+        let mut out = nexus_plugin_abi::ReferenceStatV1::default();
+        // The loaded driver owns the handle; the path and output live for the call.
+        let code = unsafe { observe(self.handle, path.as_ptr(), &mut out) };
+        Some(match code {
+            0 if out.is_dir <= 1 && out.has_modified_at <= 1 && out.mode <= 0o7777 => {
+                Ok(crate::abc::object_store::ReferenceMetadata {
+                    size: out.size,
+                    is_dir: out.is_dir == 1,
+                    mode: out.mode,
+                    modified_at_ms: (out.has_modified_at == 1).then_some(out.modified_at_ms),
+                })
+            }
+            0 => Err(Error::new(
+                ErrorKind::InvalidData,
+                "invalid reference attributes from driver",
+            )),
+            rc if rc == PluginResult::NotFound as i32 => Err(ErrorKind::NotFound.into()),
+            rc if rc == PluginResult::PermissionDenied as i32 => {
+                Err(ErrorKind::PermissionDenied.into())
+            }
+            rc if rc == PluginResult::InvalidArgument as i32 => Err(ErrorKind::InvalidInput.into()),
+            rc => Err(Error::other(format!(
+                "driver '{}' reference stat returned {rc}",
+                self.drv_name
+            ))),
+        })
     }
 
     fn stat(&self, path: &str) -> Result<BackendStat, StorageError> {
@@ -1188,12 +1281,28 @@ impl PluginLoader {
                 .ok()
                 .map(|sym| *sym)
         };
+        let read_range_fn = unsafe {
+            plugin
+                ._lib
+                .get::<DriverReadRangeFn>(nexus_plugin_abi::symbols::DRIVER_READ_RANGE.as_bytes())
+                .ok()
+                .map(|symbol| *symbol)
+        };
         let stat_fn: Option<DriverStatFn> = unsafe {
             plugin
                 ._lib
                 .get::<DriverStatFn>(nexus_plugin_abi::symbols::DRIVER_STAT.as_bytes())
                 .ok()
                 .map(|sym| *sym)
+        };
+        let reference_stat_fn = unsafe {
+            plugin
+                ._lib
+                .get::<DriverReferenceStatV1Fn>(
+                    nexus_plugin_abi::symbols::DRIVER_REFERENCE_STAT_V1.as_bytes(),
+                )
+                .ok()
+                .map(|symbol| *symbol)
         };
         let destroy_fn: DriverDestroyFn = unsafe {
             *plugin
@@ -1218,11 +1327,13 @@ impl PluginLoader {
             drv_name: name.to_string(),
             handle,
             read_fn,
+            read_range_fn,
             write_fn,
             readdir_fn,
             delete_file_fn,
             rmdir_fn,
             stat_fn,
+            reference_stat_fn,
             destroy_fn,
             free_fn,
         })
@@ -1828,14 +1939,99 @@ mod tests {
             // destroy_fn(null) which is a no-op stub.
             handle: std::ptr::null_mut(),
             read_fn: stub_read_noop,
+            read_range_fn: None,
             write_fn: stub_write_noop,
             readdir_fn: stub_readdir_noop,
             delete_file_fn: None,
             rmdir_fn,
             stat_fn: None,
+            reference_stat_fn: None,
             destroy_fn: stub_destroy_noop,
             free_fn: stub_free_noop,
         }
+    }
+
+    #[test]
+    fn reference_stat_requires_an_advertised_observation_and_preserves_driver_errors() {
+        unsafe extern "C" fn observe(
+            _: *mut c_void,
+            path: *const std::ffi::c_char,
+            out: *mut nexus_plugin_abi::ReferenceStatV1,
+        ) -> i32 {
+            match unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes() {
+                b"missing" => PluginResult::NotFound as i32,
+                b"denied" => PluginResult::PermissionDenied as i32,
+                path => {
+                    unsafe {
+                        out.write(nexus_plugin_abi::ReferenceStatV1 {
+                            size: 23,
+                            mode: 0o640,
+                            modified_at_ms: -50,
+                            has_modified_at: 1,
+                            is_dir: if path == b"invalid" { 2 } else { 0 },
+                        });
+                    }
+                    0
+                }
+            }
+        }
+        let mut store = build_stub_store_with_rmdir(None);
+        assert!(!store.supports_reference_metadata());
+        assert!(store.reference_metadata("file").is_none());
+        store.reference_stat_fn = Some(observe);
+        assert!(store.supports_reference_metadata());
+        let attrs = store.reference_metadata("file").unwrap().unwrap();
+        assert_eq!(
+            (attrs.size, attrs.mode, attrs.modified_at_ms, attrs.is_dir),
+            (23, 0o640, Some(-50), false)
+        );
+        for (path, kind) in [
+            ("missing", std::io::ErrorKind::NotFound),
+            ("denied", std::io::ErrorKind::PermissionDenied),
+            ("invalid", std::io::ErrorKind::InvalidData),
+        ] {
+            assert_eq!(
+                store.reference_metadata(path).unwrap().unwrap_err().kind(),
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn a_driver_without_bounded_reads_cannot_substitute_a_whole_file() {
+        let store = build_stub_store_with_rmdir(None);
+        let ctx = crate::kernel::OperationContext::new("reader", "root", false, None, false);
+        let result = store.read_content_range(
+            "item",
+            &ctx,
+            contracts::FileRange {
+                offset: 2,
+                length: Some(3),
+            },
+        );
+        assert!(matches!(result, Err(StorageError::NotSupported(_))));
+    }
+
+    #[test]
+    fn an_empty_driver_listing_without_stat_cannot_identify_a_native_directory() {
+        use crate::kernel::native_lookup::{children, DirectoryChildren};
+        unsafe extern "C" fn empty(
+            _: *mut std::os::raw::c_void,
+            _: *const std::ffi::c_char,
+            _: *mut *mut u8,
+            _: *mut usize,
+        ) -> i32 {
+            0
+        }
+        let mut store = build_stub_store_with_rmdir(None);
+        store.readdir_fn = empty;
+        assert!(matches!(
+            children(&store, "empty", "/books/empty", Some("")),
+            Ok(DirectoryChildren::Unsupported)
+        ));
+        assert!(
+            matches!(children(&store, "empty", "/books/empty", None), Ok(DirectoryChildren::Present(names)) if names.is_empty())
+        );
     }
 
     #[test]

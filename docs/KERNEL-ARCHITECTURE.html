@@ -154,7 +154,7 @@
     <li><a href="https://s.shareone.vip/s/nexus-auth-architecture">Nexus Auth Architecture</a> &mdash; credential planes (<code>sk-</code> / mTLS), agent identity, and cross-trust-domain signed authorship</li>
     <li><a href="https://github.com/nexi-lab/nexus-vfs/blob/main/docs/federation-architecture.md">federation-architecture</a> &mdash; Raft, zone topology, gRPC transport</li>
     <li><a href="https://github.com/nexi-lab/nexus-vfs/blob/main/docs/data-storage-matrix.md">data-storage-matrix</a> &mdash; per-data-type pillar mapping</li>
-    <li><a href="https://github.com/nexi-lab/nexus-vfs/blob/main/docs/observer-backend-contract.md">observer-backend-contract</a> &mdash; MetadataSync design</li>
+    <li><a href="https://github.com/nexi-lab/nexus-vfs/blob/main/docs/observer-backend-contract.md">observer-backend-contract</a> &mdash; mounted native filesystem contract</li>
     <li><a href="https://github.com/nexi-lab/nexus-vfs/blob/main/docs/syscall-design.md">syscall-design</a> &mdash; per-syscall primitive matrix and design rationale</li>
   </ul>
 </div>
@@ -992,7 +992,7 @@ graph TB
         D["KernelDispatch &mdash; kernel/dispatch.rs<br/>+ core/dispatch/<br/>3-phase VFS + driver lifecycle"]
         PG["PermissionGate &mdash; kernel/dispatch.rs<br/>1-slot Arc⟨dyn PermissionProvider⟩<br/>(&sect;2.4.1)"]
         FW["FileWatcher + FileEvent<br/>core/file_watch.rs (&sect;4.3)"]
-        MS["MetadataSync &mdash; core/metadata_sync.rs (&sect;4.5)<br/>backend &harr; metastore coherence"]
+        MS["Native mount registration &mdash; core/metadata_sync.rs (&sect;4.5)"]
         PR["SyntheticViewRegistry &mdash; core/synthetic_view.rs (&sect;4.6)<br/>/__sys__/&hellip; views"]
     end
     subgraph K4["IPC (&sect;4.2)"]
@@ -1002,7 +1002,7 @@ graph TB
     end
     subgraph K5["Lifecycle"]
         SREG["ServiceRegistry &mdash; core/service_registry.rs<br/>enlist / swap / shutdown"]
-        DLC["DriverLifecycleCoordinator &mdash; core/dlc.rs<br/>routing table + metastore +<br/>MetadataSyncHandle set"]
+        DLC["DriverLifecycleCoordinator &mdash; core/dlc.rs<br/>routing table + metastore"]
         AR["AgentRegistry &mdash; core/agents/registry.rs<br/>PID / signal / state machine"]
         PL["PluginLoader &mdash; core/plugin_loader.rs (&sect;9)<br/>dlopen-based load /<br/>DylibRustService / DylibObjectStore"]
     end
@@ -1023,7 +1023,7 @@ graph TB
     <tr><td><code>FileWatcher</code> + <code>FileEvent</code> (&sect;4.3)</td><td><code>rust/kernel/src/core/file_watch.rs</code></td><td><code>inotify(7)</code> + <code>fsnotify_event</code></td></tr>
     <tr><td><code>ServiceRegistry</code></td><td><code>rust/kernel/src/core/service_registry.rs</code></td><td><code>init/main.c</code> + <code>module.c</code></td></tr>
     <tr><td><code>DriverLifecycleCoordinator</code></td><td><code>rust/kernel/src/core/dlc.rs</code></td><td><code>register_filesystem</code> + <code>kern_mount</code></td></tr>
-    <tr><td><code>MetadataSync</code> (&sect;4.5)</td><td><code>rust/kernel/src/core/metadata_sync.rs</code></td><td>NFS attribute / dentry revalidation (<code>-&gt;getattr</code> refresh, <code>d_revalidate</code>)</td></tr>
+    <tr><td>Native mount registration (&sect;4.5)</td><td><code>rust/kernel/src/core/metadata_sync.rs</code></td><td>Mounted filesystem lifetime</td></tr>
     <tr><td><code>PermissionGate</code> (&sect;2.4.1)</td><td><code>rust/kernel/src/kernel/dispatch.rs</code> + <code>rust/permission/</code></td><td>LSM <code>security_inode_permission</code></td></tr>
     <tr><td><code>AgentRegistry</code></td><td><code>rust/kernel/src/core/agents/registry.rs</code></td><td>Linux <code>task_struct</code> table + signal queue</td></tr>
     <tr><td><code>DT_LINK</code> (&sect;4.4)</td><td><code>proto/nexus/core/metadata.proto</code> + <code>FileMetadata.link_target</code></td><td><code>symlink(2)</code></td></tr>
@@ -1207,57 +1207,11 @@ graph LR
 
 <p>See the <a href="https://s.shareone.vip/s/nexus-integration-architecture">Nexus Integration Architecture</a> for the A2A messaging conventions that consume DT_LINK.</p>
 
-<h3 id="metadata-sync">4.5 MetadataSync &mdash; Backend&harr;Metastore Coherence <span class="role-badge">Linux analogue: network-FS index revalidation</span></h3>
+<h3 id="metadata-sync">4.5 Mounted native filesystems</h3>
 
-<p>Some backends own storage the kernel cannot mediate &mdash; a LocalConnector over a host directory that <code>cc</code> (or <code>rsync</code>, or any process) writes to directly, bypassing <code>sys_write</code>. The metastore must still learn about that content so peers see it through raft-replicated <code>metastore.list</code> and route to it. Analogue: an NFS client re-deriving its attribute/dentry cache from a backing store that changes outside the client's own write path (<code>-&gt;getattr</code> refresh, <code>d_revalidate</code>).</p>
+<p>The installed filesystem supplies the names, attributes and bytes of externally managed files. Ordinary Read, Stat and Readdir observe that filesystem. Metadata for VFS writes and namespace operations is durable. Raw metadata listings return the catalog rows. In a shared zone, normal Raft commit and cache invalidation apply to those rows.</p>
 
-<pre class="mermaid">
-graph TB
-    subgraph ATOM["Idempotent propose atom"]
-        A["Kernel::observe_backend_entry"]
-        A -.->|"never clobbers an existing row"| SSOT["existing row = SSOT<br/>for last_writer_address routing"]
-    end
-
-    subgraph TRIGGERS["Three triggers &mdash; each enumerates the backend the cheapest way"]
-        T1["Initial walk<br/>fires: mount arm time<br/>scope: recursive whole mount, sync<br/>role: seed every pre-existing entry"]
-        T2["Periodic reconcile<br/>fires: every RECONCILE_INTERVAL (5s)<br/>scope: recursive whole mount<br/>role: completeness backstop"]
-        T3["On-access seed<br/>fires: sys_readdir on armed mount surfaces<br/>a backend child absent from metastore<br/>scope: that directory's new entries, sync<br/>role: low-latency path"]
-    end
-
-    T1 --> A
-    T2 --> A
-    T3 --> A
-</pre>
-
-<div class="callout">
-  <strong>Generic mechanism.</strong> Needs only <code>ObjectStore::list_dir</code> + <code>stat</code>, which cross the dylib C-ABI &mdash; so it runs kernel-side over <code>&amp;dyn ObjectStore</code> and works uniformly for built-in and dylib-loaded connectors. An <code>as_*()</code> downcast would not cross that boundary (see &sect;3.A.2).
-  <br><br>
-  <strong>Opt-in per mount.</strong> Whether a mount's backend receives out-of-band content is not knowable generically. Arm via <code>Kernel::arm_metadata_sync</code>; the boot path arms <code>--mount-driver local-connector</code> mounts. Handle lifetime = mount lifetime &mdash; DLC holds the <code>MetadataSyncHandle</code> and drops it on unmount. A non-armed mount runs none of this: no walk, no thread, and <code>sys_readdir</code> skips the on-access seed (gated on <code>DriverLifecycleCoordinator::is_sync_armed</code>).
-</div>
-
-<p>Contract + full design: <code>rust/kernel/src/core/metadata_sync.rs</code> and <a href="https://github.com/nexi-lab/nexus-vfs/blob/main/docs/observer-backend-contract.md">observer-backend-contract</a>.</p>
-
-<h4 id="two-coherence">4.5.1 Two coherence layers</h4>
-
-<p>The metastore sits between a fast cache and a backing store, and Nexus keeps it coherent with each side through a <strong>separate</strong> mechanism &mdash; the two flow in opposite directions.</p>
-
-<pre class="mermaid">
-graph TB
-    subgraph BACKEND["Backend (out-of-band writers)"]
-        BW["cc / rsync / any process writing directly"]
-    end
-    subgraph MS["Metastore &mdash; the authoritative index"]
-        MSI["ZoneMetaStore (in-memory projection)"]
-    end
-    subgraph RAFT["Raft SSOT"]
-        RS["ZoneConsensus + state machine"]
-    end
-
-    BW ==>|"upstream &mdash; feeds consensus<br/><span style='color:#94a3b8'>MetadataSync (core/metadata_sync.rs) &mdash;<br/>cache-REVALIDATION-on-read + periodic re-walk<br/>(NFS d_revalidate analogue)</span>"| MSI
-    RS ==>|"downstream &mdash; follows consensus<br/><span style='color:#94a3b8'>each ZoneMetaStore self-registers an invalidator<br/>on its consensus (rust/raft) &mdash;<br/>cache-INVALIDATION-on-write<br/>(dirty dentry/inode eviction analogue)</span>"| MSI
-</pre>
-
-<p>They share the concept (coherence), not code. The <code>raft &rarr; kernel</code> dependency boundary and opposite data-flow directions keep them as distinct primitives in distinct crates. Classic OS split: cache-invalidation-on-write (downstream) versus cache-revalidation-on-read (upstream).</p>
+<p>On a shared native connector, <code>Kernel::arm_metadata_sync</code> registers the installation with its zone. The kernel keeps the confirmed receipt with that installation and uses its revision to identify the source for peer queries. A standalone disk serves its contents directly. The <a href="observer-backend-contract.md">native filesystem contract</a> covers recovery and verification.</p>
 
 <h3 id="synthetic-view-registry">4.6 SyntheticViewRegistry &mdash; <code>/__sys__/&hellip;</code> Views <span class="role-badge">Linux analogue: <code>proc_create()</code></span></h3>
 
@@ -2073,7 +2027,7 @@ graph TB
     <tr><td>Raft, gRPC, write flows</td><td><a href="https://github.com/nexi-lab/nexus-vfs/blob/main/docs/federation-memo.md">federation-memo</a> &sect;2&ndash;&sect;5</td></tr>
     <tr><td>Pipe + Stream design rationale</td><td><a href="https://github.com/nexi-lab/nexus-vfs/blob/main/docs/federation-memo.md">federation-memo</a> &sect;7j</td></tr>
     <tr><td>Backend storage composition (CAS &times; Backend)</td><td><a href="https://github.com/nexi-lab/nexus-vfs/blob/main/docs/backend-architecture.md">backend-architecture</a></td></tr>
-    <tr><td>MetadataSync design</td><td><a href="https://github.com/nexi-lab/nexus-vfs/blob/main/docs/observer-backend-contract.md">observer-backend-contract</a></td></tr>
+    <tr><td>mounted native filesystem contract</td><td><a href="https://github.com/nexi-lab/nexus-vfs/blob/main/docs/observer-backend-contract.md">observer-backend-contract</a></td></tr>
     <tr><td>CLI <code>nexus</code>/<code>nexusd</code> split</td><td><a href="https://github.com/nexi-lab/nexus-vfs/blob/main/docs/cli-design.md">cli-design</a></td></tr>
     <tr><td>Integration surface (sudowork &harr; nexus &harr; sudo-code)</td><td><a href="https://s.shareone.vip/s/nexus-integration-architecture">nexus-integration-architecture</a></td></tr>
   </tbody>

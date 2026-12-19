@@ -7,6 +7,26 @@ use std::sync::Barrier;
 
 struct RoutingBackend;
 
+#[test]
+fn root_storage_only_rebinds_content_storage() {
+    use crate::vfs_router::{BackendRole, MountEntry};
+    let directory = tempfile::tempdir().unwrap();
+    let pair = StoragePair::new(&directory.path().join("records.redb"));
+    let kernel = Kernel::new();
+    let router = kernel.vfs_router_arc();
+    let mut zone = MountEntry::new(None).with_target_zone("library");
+    zone.backend_role = BackendRole::ContentStorage;
+    router.add("/library", "root", zone);
+    router.install_metastore("/root/library", pair.metastore.clone());
+    router.add_federation_mount("/disk", "library", None, "library", "/", false);
+    router.install_metastore("/library/disk", pair.metastore.clone());
+    kernel
+        .add_mount("/", "root", Some(pair.backend), None, None, false)
+        .unwrap();
+    assert!(router.get("/library", "root").unwrap().backend.is_some());
+    assert!(router.get("/disk", "library").unwrap().backend.is_none());
+}
+
 impl ObjectStore for RoutingBackend {
     fn name(&self) -> &str {
         "routing-fixture"

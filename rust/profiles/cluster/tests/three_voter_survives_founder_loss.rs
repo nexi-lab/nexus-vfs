@@ -1,13 +1,9 @@
-//! Three voters share a mounted mailbox. After the founder stops, the two
-//! remaining voters elect a leader and append one entry. Both survivors then
-//! stop and restart with their original identities and the offline founder as
-//! their only discovery seed. They must recover the same membership, read the
-//! acknowledged entry and commit the next offset through the public VFS.
-//! The original receiver also renews its grant through both changes of term.
-//! Set NEXUS_E2E_BASELINE_CLUSTER_BINARY to a previous release to run the
-//! founder on that release, upgrade it, and roll it back on the same disk.
+//! Exercise ordinary file writes, mailbox appends and receiver leases across founder
+//! loss. The two surviving voters reopen their original disks and serve the public VFS.
 
 mod common;
+#[path = "three_voter_survives_founder_loss/regular_files.rs"]
+mod regular_files;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,79 +11,22 @@ use std::{
 };
 
 use common::{await_replicated, free_port, Daemon, Vfs, LOG_FILTER};
-use nexus_raft::transport::{ClientConfig, ClusterInfoResult, RaftApiClient};
+use nexus_raft::raft::RaftConfig;
+use nexus_raft::transport::ClientConfig;
+#[path = "common/voting.rs"]
+mod voting;
+use voting::await_endpoints;
 
 const ZONE: &str = "sharedzone";
 const MOUNT: &str = "/agents";
 const BUDGET: Duration = Duration::from_secs(90);
 
-fn voters(info: &ClusterInfoResult) -> Option<BTreeMap<String, u64>> {
-    let config = info.config.as_ref()?;
-    if config.voters.len() != 3 || !config.learners.is_empty() || !config.witnesses.is_empty() {
-        return None;
-    }
-    Some(
-        config
-            .voters
-            .iter()
-            .map(|v| (v.address.clone(), v.id))
-            .collect(),
-    )
-}
-
-fn agreed_membership(
-    views: &[(String, ClusterInfoResult)],
-    expected: &BTreeSet<String>,
-) -> Option<BTreeMap<String, u64>> {
-    let (_, leader) = views
-        .iter()
-        .find(|(_, i)| i.is_leader && i.leader_id == i.node_id && i.node_id != 0)?;
-    let membership = voters(leader)?;
-    let agrees = membership.keys().eq(expected.iter())
-        && views.iter().all(|(address, info)| {
-            info.term == leader.term
-                && info.leader_id == leader.node_id
-                && membership.get(address) == Some(&info.node_id)
-                && voters(info).as_ref() == Some(&membership)
-        });
-    agrees.then_some(membership)
-}
-
 async fn await_voting_majority(all: [&str; 3], online: &[&str]) -> BTreeMap<String, u64> {
     let expected: BTreeSet<_> = all.iter().map(|addr| format!("http://{addr}")).collect();
-    assert_eq!(expected.len(), 3);
-    let deadline = tokio::time::Instant::now() + BUDGET;
-    let mut clients = Vec::new();
-    for addr in online {
-        let endpoint = format!("http://{addr}");
-        let client = tokio::time::timeout_at(
-            deadline,
-            RaftApiClient::connect(&endpoint, ClientConfig::default()),
-        )
+    let endpoints = online.iter().map(|addr| format!("http://{addr}")).collect();
+    await_endpoints(ZONE, BUDGET, expected, endpoints, ClientConfig::default())
         .await
-        .expect("membership connection within budget")
-        .expect("connect to running daemon");
-        clients.push((endpoint, client.with_zone_id(ZONE.into())));
-    }
-    loop {
-        let mut views = Vec::new();
-        for (address, client) in &mut clients {
-            if let Ok(Ok(info)) = tokio::time::timeout_at(deadline, client.get_cluster_info()).await
-            {
-                views.push((address.clone(), info));
-            }
-        }
-        if views.len() == online.len() {
-            if let Some(membership) = agreed_membership(&views, &expected) {
-                return membership;
-            }
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "online voters must agree on the election and membership: {views:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+        .members
 }
 
 /// An election is in the log of each member that went through it: one
@@ -224,6 +163,9 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
         .await
         .expect("founder installs its VFS routes before client writes");
 
+    for identity in [&j1id, &j2id] {
+        common::declare_voter(std::path::Path::new(identity), ZONE);
+    }
     let mut j1 = Daemon::spawn(
         &["--bind-addr", &j1bind],
         &joiner_env(&j1data, &j1id, &j1adv, &peers),
@@ -328,6 +270,38 @@ async fn three_voter_zone_survives_founder_loss_via_new_leader() {
         .await
         .expect("restarted voter 2 serves");
     assert_eq!(await_voting_majority(all, &pair).await, membership);
+    // The founder stays away, so neither restarted voter hears a leader. Each
+    // counts its election timeout in ticks from the start of its loop, where
+    // the first tick may fall due, before it campaigns. The zone's leader is
+    // one that campaigned.
+    let timing = RaftConfig::default();
+    let shortest_wait = (timing.shortest_election_timeout() - timing.tick_interval).as_secs_f64();
+    let started = format!("Transport loop started (zone={ZONE},");
+    let campaigned = format!("raft leadership changed zone={ZONE} role=PreCandidate");
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    let waits: Vec<f64> = loop {
+        let waits: Vec<f64> = [&j1, &j2]
+            .into_iter()
+            .filter_map(|voter| voter.logged_between(&started, &campaigned))
+            .collect();
+        if !waits.is_empty() {
+            break waits;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the log of neither restarted voter shows its campaign for {ZONE}:\n{}\n{}",
+            j1.drain(),
+            j2.drain()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        waits.iter().all(|wait| *wait >= shortest_wait),
+        "a restarted voter campaigned for {ZONE} sooner than {shortest_wait} s after its loop \
+         started; those that campaigned waited {waits:?} s:\n{}\n{}",
+        j1.drain(),
+        j2.drain()
+    );
     let mut j1c = Vfs::dial_ready(j1port, BUDGET).await;
     let mut j2c = Vfs::dial_ready(j2port, BUDGET).await;
     for reader in [&mut j1c, &mut j2c] {

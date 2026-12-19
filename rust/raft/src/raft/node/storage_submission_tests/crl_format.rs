@@ -1,7 +1,6 @@
 //! Actual fixed-local proposals produce retained CRL state for old readers.
 
 use super::*;
-use crate::raft::ZonePersistence;
 use crate::{
     transport::{generate_crl, generate_zone_ca},
     ZoneManager,
@@ -12,9 +11,7 @@ use contracts::crl_control::{
 use lib::transport_primitives::{ca_spki_sha256, verify_signed_crl};
 use std::{path::Path, time::Duration};
 
-#[path = "../../../../tests/common/durable_storage_fixtures.rs"]
-mod durable_storage_fixtures;
-use durable_storage_fixtures::{install_snapshot, saved_image};
+use super::durable_storage_fixtures::{install_snapshot, saved_image};
 
 const NAMESPACE: &str = "signed-crl-v1";
 

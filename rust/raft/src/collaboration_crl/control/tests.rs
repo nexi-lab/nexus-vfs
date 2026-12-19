@@ -34,7 +34,6 @@ async fn typed_crl_roundtrip_retains_original_receipt_after_withdrawal_and_resta
     let node = registry
         .create_zone(contracts::ROOT_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     ready(&node).await;
     let store = RaftCollaborationCrlStore::new(node, runtime.clone(), 60).unwrap();
     let (ca, key) = generate_zone_ca("original-control-issuer").unwrap();
@@ -110,7 +109,6 @@ async fn typed_crl_roundtrip_retains_original_receipt_after_withdrawal_and_resta
     let node = registry
         .open_persisted_zone(contracts::ROOT_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     ready(&node).await;
     let store = RaftCollaborationCrlStore::new(node, runtime, 60).unwrap();
     assert_eq!(
@@ -136,7 +134,6 @@ async fn managed_crl_control_refuses_before_any_submission() {
     let node = registry
         .create_zone(contracts::CONTROL_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     ready(&node).await;
     let store = RaftCollaborationCrlStore::new(node.clone(), runtime, 60).unwrap();
     let (ca, _) = generate_zone_ca("managed-control").unwrap();
@@ -171,7 +168,6 @@ async fn local_admission_observes_withdrawal_replacement_and_restart() {
     let node = registry
         .create_zone(contracts::ROOT_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     ready(&node).await;
     let store = RaftCollaborationCrlStore::new(node, runtime.clone(), 60).unwrap();
     let (ca, key) = generate_zone_ca("local-admission-original").unwrap();
@@ -232,7 +228,6 @@ async fn local_admission_observes_withdrawal_replacement_and_restart() {
     let node = registry
         .open_persisted_zone(contracts::ROOT_ZONE_ID, &runtime)
         .unwrap();
-    node.campaign().await.unwrap();
     ready(&node).await;
     let store = RaftCollaborationCrlStore::new(node.clone(), runtime.clone(), 60).unwrap();
     assert!(store

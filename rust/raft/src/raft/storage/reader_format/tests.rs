@@ -132,37 +132,321 @@ fn ordinary_snapshot_and_compaction_keep_the_original_index_encoding() {
 
 #[test]
 fn unknown_reader_format_cannot_be_reopened_or_replaced_by_snapshot() {
-    let directory = tempfile::tempdir().unwrap();
-    let storage = RaftStorage::open(directory.path()).unwrap();
-    storage.append(&entries(1, 4)).unwrap();
-    let unknown = [b"NXRIDX02".as_slice(), &1u64.to_be_bytes()].concat();
-    storage.state.set(KEY_FIRST_INDEX, &unknown).unwrap();
-    let before = (rows(&storage.state), rows(&storage.entries));
-    for result in [
-        storage.prepare_replica_control_reader(),
-        storage.apply_snapshot(&snapshot(8)),
-        storage.compact(3),
+    let index = 1u64.to_be_bytes();
+    for unknown in [
+        [b"NXRIDX02".as_slice(), &index].concat(),
+        [b"NXRFMT01".as_slice(), &[FILE_BODIES as u8], &index].concat(),
+        [b"NXRFMT02".as_slice(), &[FILE_BODIES as u8], &index].concat(),
+        [b"NXRFMT03".as_slice(), &[FILE_BODIES as u8], &index].concat(),
+        [b"NXRFMT04".as_slice(), &[FILE_BODIES as u8], &index].concat(),
+        [b"NXRFMT05".as_slice(), &[FILE_BODIES as u8], &index].concat(),
+        [b"NXRFMT06".as_slice(), &[FILE_BODIES as u8], &index].concat(),
     ] {
-        assert!(result
-            .unwrap_err()
+        let directory = tempfile::tempdir().unwrap();
+        let storage = RaftStorage::open(directory.path()).unwrap();
+        storage.append(&entries(1, 4)).unwrap();
+        storage.state.set(KEY_FIRST_INDEX, &unknown).unwrap();
+        let before = (rows(&storage.state), rows(&storage.entries));
+        for result in [
+            storage.prepare_replica_control_reader(),
+            storage.prepare_file_reader(),
+            storage.apply_snapshot(&snapshot(8)),
+            storage.compact(3),
+        ] {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported Raft log-boundary format"));
+            assert_eq!((rows(&storage.state), rows(&storage.entries)), before);
+        }
+        drop(storage);
+        let error = match RaftStorage::open(directory.path()) {
+            Ok(_) => panic!("an unknown reader format was admitted"),
+            Err(error) => error,
+        };
+        assert!(error
             .to_string()
             .contains("unsupported Raft log-boundary format"));
-        assert_eq!((rows(&storage.state), rows(&storage.entries)), before);
+        let store = RedbStore::open(directory.path().join("raft.redb")).unwrap();
+        assert_eq!(
+            (
+                rows(&store.tree(TREE_STATE).unwrap()),
+                rows(&store.tree(TREE_ENTRIES).unwrap())
+            ),
+            before
+        );
     }
+}
+
+#[test]
+fn file_floor_is_independent_and_survives_compaction_snapshot_and_reopen() {
+    for control_first in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = RaftStorage::open(directory.path()).unwrap();
+        storage.append(&entries(1, 7)).unwrap();
+        if control_first {
+            storage.prepare_replica_control_reader().unwrap();
+        }
+        storage.prepare_file_reader().unwrap();
+        assert_eq!(
+            storage.replica_control_reader_required().unwrap(),
+            control_first
+        );
+        let assert_floor = |storage: &RaftStorage, expected| {
+            let raw = storage.state.get(KEY_FIRST_INDEX).unwrap().unwrap();
+            assert_eq!(
+                LogBoundary::decode(Some(&raw)).unwrap().requirements,
+                expected
+            );
+        };
+        if !control_first {
+            assert_floor(&storage, FILE_BODIES);
+            storage.prepare_replica_control_reader().unwrap();
+        }
+        storage.prepare_file_reader().unwrap();
+        assert_floor(&storage, BOTH);
+        storage.compact(3).unwrap();
+        assert_floor(&storage, BOTH);
+        storage.apply_snapshot(&snapshot(8)).unwrap();
+        assert_floor(&storage, BOTH);
+        drop(storage);
+        let reopened = RaftStorage::open(directory.path()).unwrap();
+        assert_floor(&reopened, BOTH);
+    }
+}
+
+#[test]
+fn mount_reader_floor_survives_compaction_snapshot_and_reopen_in_every_combination() {
+    for other in [0, REPLICA_CONTROL, FILE_BODIES, BOTH] {
+        for mount_first in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = RaftStorage::open(directory.path()).unwrap();
+            storage.append(&entries(1, 5)).unwrap();
+            if mount_first {
+                storage
+                    .prepare_member_reader(MemberReader::MountReferences)
+                    .unwrap();
+            }
+            if other & REPLICA_CONTROL != 0 {
+                storage.prepare_replica_control_reader().unwrap();
+            }
+            if other & FILE_BODIES != 0 {
+                storage.prepare_file_reader().unwrap();
+            }
+            storage
+                .prepare_member_reader(MemberReader::MountReferences)
+                .unwrap();
+            storage.store_snapshot(&snapshot(3)).unwrap();
+            storage.compact(4).unwrap();
+            storage.apply_snapshot(&snapshot(8)).unwrap();
+            drop(storage);
+            let reopened = RaftStorage::open(directory.path()).unwrap();
+            assert!(reopened.mount_reference_reader_required().unwrap());
+            assert_eq!(
+                reopened.file_reader_required().unwrap(),
+                other & FILE_BODIES != 0
+            );
+            assert_eq!(
+                reopened.replica_control_reader_required().unwrap(),
+                other & REPLICA_CONTROL != 0
+            );
+            assert_eq!(reopened.first_index_impl().unwrap(), 9);
+        }
+    }
+}
+
+#[test]
+fn observing_a_v1_mount_store_preserves_its_encoding_until_explicit_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = 1u64.to_be_bytes();
+    let previous = [b"NXRMNT01\x04".as_slice(), &index].concat();
+    let storage = RaftStorage::open(dir.path()).unwrap();
+    storage.state.set(KEY_FIRST_INDEX, &previous).unwrap();
     drop(storage);
-    let error = match RaftStorage::open(directory.path()) {
-        Ok(_) => panic!("an unknown reader format was admitted"),
-        Err(error) => error,
-    };
-    assert!(error
-        .to_string()
-        .contains("unsupported Raft log-boundary format"));
-    let store = RedbStore::open(directory.path().join("raft.redb")).unwrap();
+
+    let storage = RaftStorage::open(dir.path()).unwrap();
+    let reader = MemberReader::MountReferences;
+    assert!(storage.mount_reference_reader_required().unwrap());
+    assert_eq!(storage.membership_reader_baseline().unwrap(), reader as u16);
     assert_eq!(
-        (
-            rows(&store.tree(TREE_STATE).unwrap()),
-            rows(&store.tree(TREE_ENTRIES).unwrap())
-        ),
-        before
+        storage.state.get(KEY_FIRST_INDEX).unwrap().unwrap(),
+        previous
     );
+
+    storage.prepare_local_reader(reader).unwrap();
+    drop(storage);
+    let storage = RaftStorage::open(dir.path()).unwrap();
+    assert_eq!(storage.membership_reader_baseline().unwrap(), reader as u16);
+    assert_eq!(
+        storage.state.get(KEY_FIRST_INDEX).unwrap().unwrap(),
+        [b"NXRMEM01\x04\x04".as_slice(), &index].concat()
+    );
+}
+
+#[test]
+fn local_reader_preparation_preserves_prior_membership_floors_through_compaction_and_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = RaftStorage::open(directory.path()).unwrap();
+    storage.prepare_file_reader().unwrap();
+    storage
+        .prepare_local_reader(MemberReader::MountReferences)
+        .unwrap();
+    assert_eq!(
+        storage.membership_reader_baseline().unwrap(),
+        MemberReader::Files as u16
+    );
+    storage
+        .prepare_local_reader(MemberReader::MountReferences)
+        .unwrap();
+    storage.append(&entries(1, 5)).unwrap();
+    storage.store_snapshot(&snapshot(2)).unwrap();
+    storage.compact(3).unwrap();
+    assert_eq!(storage.first_index_impl().unwrap(), 3);
+    storage.apply_snapshot(&snapshot(4)).unwrap();
+    drop(storage);
+    let reopened = RaftStorage::open(directory.path()).unwrap();
+    assert_eq!(reopened.first_index_impl().unwrap(), 5);
+    assert_eq!(
+        reopened.membership_reader_baseline().unwrap(),
+        MemberReader::Files as u16
+    );
+    assert!(reopened.mount_reference_reader_required().unwrap());
+    reopened.prepare_mount_reference_reader().unwrap();
+    assert_eq!(
+        reopened.membership_reader_baseline().unwrap(),
+        MemberReader::Files as u16 | MemberReader::MountReferences as u16
+    );
+}
+
+#[test]
+fn private_mount_reader_keeps_the_previous_membership_floor_and_index_across_reopen() {
+    let home = tempfile::tempdir().unwrap();
+    let expected = MemberReader::MountReferences as u16;
+    let disk = RaftStorage::open(home.path()).unwrap();
+    disk.prepare_member_reader(MemberReader::MountReferences)
+        .unwrap();
+    disk.prepare_local_reader(MemberReader::PrivateMounts)
+        .unwrap();
+    let bytes = disk.state.get(KEY_FIRST_INDEX).unwrap().unwrap();
+    assert_eq!(&bytes[..8], WIDE_MEMBER_FORMAT);
+    assert_eq!(disk.membership_reader_baseline().unwrap(), expected);
+    assert!(disk
+        .prepare_member_reader(MemberReader::PrivateMounts)
+        .is_err());
+    assert_eq!(disk.state.get(KEY_FIRST_INDEX).unwrap().unwrap(), bytes);
+    let mut invalid = bytes;
+    invalid[9] |= 0x80; // reserved low-byte format bit, including in the wide encoding
+    assert!(LogBoundary::decode(Some(&invalid)).is_err());
+    let unknown_old = [MEMBER_FORMAT.as_slice(), &[0x80, 0], &1u64.to_be_bytes()].concat();
+    assert!(LogBoundary::decode(Some(&unknown_old)).is_err());
+    drop(disk);
+    let disk = RaftStorage::open(home.path()).unwrap();
+    assert_eq!(disk.membership_reader_baseline().unwrap(), expected);
+    assert_eq!(
+        disk.member_reader_mask().unwrap(),
+        expected | MemberReader::PrivateMounts as u16
+    );
+    assert_eq!(disk.first_index_impl().unwrap(), 1);
+}
+
+/// The released reader accepts a plain eight-byte index and the versioned
+/// index of the replica-control reader. It refuses every other record.
+fn released_reader_accepts(storage: &RaftStorage) -> bool {
+    let record = storage.state.get(KEY_FIRST_INDEX).unwrap().unwrap();
+    record.len() == 8 || (record.len() == 16 && record.starts_with(VERSIONED_INDEX))
+}
+
+#[test]
+fn a_governed_store_keeps_the_released_format_until_its_node_allows_the_upgrade() {
+    let directory = tempfile::tempdir().unwrap();
+    let upgrade = crate::raft::StorageUpgrade::refused();
+    let storage = RaftStorage::open(directory.path())
+        .unwrap()
+        .governed_by(upgrade.clone());
+    storage.append(&entries(1, 4)).unwrap();
+
+    // The released reader knows replica control, so that is no upgrade.
+    storage.prepare_replica_control_reader().unwrap();
+    for reader in MemberReader::ALL {
+        for raise in [
+            RaftStorage::prepare_local_reader as fn(&RaftStorage, MemberReader) -> Result<()>,
+            RaftStorage::prepare_member_reader,
+        ] {
+            match raise(&storage, reader) {
+                Err(RaftError::StorageUpgradeNotAllowed) => {}
+                // A wide reader has no per-disk form whatever the policy.
+                Err(RaftError::UnsupportedOperation(_)) => {}
+                other => panic!("{reader:?} was raised without permission: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(storage.member_reader_mask().unwrap(), 0);
+    assert!(released_reader_accepts(&storage));
+    // Compaction rewrites the record and keeps it readable.
+    storage.compact(3).unwrap();
+    assert!(released_reader_accepts(&storage));
+
+    upgrade.allow();
+    storage
+        .prepare_member_reader(MemberReader::MountReferences)
+        .unwrap();
+    assert!(!released_reader_accepts(&storage));
+}
+
+#[test]
+fn a_store_that_left_the_released_format_rises_further_without_permission() {
+    let directory = tempfile::tempdir().unwrap();
+    RaftStorage::open(directory.path())
+        .unwrap()
+        .prepare_member_reader(MemberReader::MountReferences)
+        .unwrap();
+
+    let storage = RaftStorage::open(directory.path())
+        .unwrap()
+        .governed_by(crate::raft::StorageUpgrade::refused());
+    storage
+        .prepare_member_reader(MemberReader::ParentMounts)
+        .unwrap();
+    storage
+        .prepare_local_reader(MemberReader::MetadataPresence)
+        .unwrap();
+    let readers = storage.member_reader_mask().unwrap();
+    for reader in [
+        MemberReader::MountReferences,
+        MemberReader::ParentMounts,
+        MemberReader::MetadataPresence,
+    ] {
+        assert!(reader.included(readers), "{reader:?}");
+    }
+}
+
+#[test]
+fn a_governed_store_is_not_founded_as_a_mount_target_without_permission() {
+    use crate::raft::VolumeIdentity;
+    let directory = tempfile::tempdir().unwrap();
+    let upgrade = crate::raft::StorageUpgrade::refused();
+    let storage = RaftStorage::open(directory.path())
+        .unwrap()
+        .governed_by(upgrade.clone());
+    assert!(matches!(
+        storage.bootstrap_empty_store(1, Some(VolumeIdentity::MountTarget([7; 16])), None),
+        Err(RaftError::StorageUpgradeNotAllowed)
+    ));
+    // Nothing of the refused founding is left behind.
+    assert!(rows(&storage.entries).is_empty());
+    assert!(released_reader_accepts(&storage));
+    storage
+        .bootstrap_empty_store(1, Some(VolumeIdentity::Identified([7; 16])), None)
+        .unwrap();
+    assert!(released_reader_accepts(&storage));
+
+    let other = tempfile::tempdir().unwrap();
+    upgrade.allow();
+    let founded = RaftStorage::open(other.path())
+        .unwrap()
+        .governed_by(upgrade);
+    founded
+        .bootstrap_empty_store(1, Some(VolumeIdentity::MountTarget([7; 16])), None)
+        .unwrap();
+    assert!(MemberReader::MountReferences.included(founded.member_reader_mask().unwrap()));
 }

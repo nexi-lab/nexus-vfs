@@ -266,12 +266,30 @@ fn replica_format_fixtures_for_previous_reader() {
             install_snapshot(&path, &destination.join(snapshot_name), &snapshot);
         }
     }
-    reader_floor_fixtures(&destination);
+    for reader in [
+        Reader::ReplicaControl,
+        Reader::Files,
+        Reader::MountReferences,
+    ] {
+        reader_floor_fixtures(&destination, reader);
+    }
 }
 
-fn reader_floor_fixtures(destination: &Path) {
-    for name in ["reader-prepared", "reader-compacted", "reader-snapshot"] {
-        let directory = destination.join(name);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    ReplicaControl,
+    Files,
+    MountReferences,
+}
+
+fn reader_floor_fixtures(destination: &Path, reader: Reader) {
+    let prefix = match reader {
+        Reader::ReplicaControl => "reader",
+        Reader::Files => "file-reader",
+        Reader::MountReferences => "mount-reader",
+    };
+    for phase in ["prepared", "compacted", "snapshot"] {
+        let directory = destination.join(format!("{prefix}-{phase}"));
         std::fs::create_dir_all(&directory).unwrap();
         let storage = RaftStorage::open(&directory).unwrap();
         let mut snapshot = Snapshot::default();
@@ -279,7 +297,12 @@ fn reader_floor_fixtures(destination: &Path) {
         snapshot.mut_metadata().term = 2;
         let donor = RedbStore::open_temporary().unwrap();
         let mut full = FullStateMachine::new(&donor).unwrap();
-        full.apply(3, &nexus_raft::raft::Command::Noop).unwrap();
+        let command = if reader == Reader::Files {
+            nexus_raft::raft::Command::EnableFileFormat
+        } else {
+            nexus_raft::raft::Command::Noop
+        };
+        full.apply(3, &command).unwrap();
         snapshot.data = full.snapshot().unwrap().into();
         snapshot.mut_metadata().mut_conf_state().voters = vec![1, 2];
         storage
@@ -304,20 +327,34 @@ fn reader_floor_fixtures(destination: &Path) {
                 ..Default::default()
             })
             .unwrap();
-        storage.prepare_replica_control_reader().unwrap();
-        if name == "reader-compacted" {
+        match reader {
+            Reader::ReplicaControl => storage.prepare_replica_control_reader().unwrap(),
+            Reader::Files => storage.prepare_file_reader().unwrap(),
+            Reader::MountReferences => storage.prepare_mount_reference_reader().unwrap(),
+        }
+        if phase == "compacted" {
             storage.store_snapshot(&snapshot).unwrap();
             storage.compact(4).unwrap();
-        } else if name == "reader-snapshot" {
+        } else if phase == "snapshot" {
             storage.apply_snapshot(&snapshot).unwrap();
         }
         drop(storage);
 
-        // Real current driver boot uses this same retained storage for both
-        // business and witness state machines, including snapshot-only history.
+        // Each floor retains its eligible member roles after recovery.
         for witness in [false, true] {
             let storage = RaftStorage::open(&directory).unwrap();
-            assert!(storage.replica_control_reader_required().unwrap());
+            assert_eq!(
+                storage.file_reader_required().unwrap(),
+                reader == Reader::Files
+            );
+            assert_eq!(
+                storage.mount_reference_reader_required().unwrap(),
+                reader == Reader::MountReferences
+            );
+            assert_eq!(
+                storage.replica_control_reader_required().unwrap(),
+                reader == Reader::ReplicaControl
+            );
             let config = RaftConfig {
                 id: 1,
                 is_witness: witness,
@@ -329,8 +366,15 @@ fn reader_floor_fixtures(destination: &Path) {
                     .unwrap();
             if witness {
                 let state = WitnessStateMachine::new(&state_store).unwrap();
-                let (node, _driver) = ZoneConsensus::new(config, storage, state, None).unwrap();
-                assert!(node.is_witness());
+                let boot = ZoneConsensus::new(config, storage, state, None);
+                if reader != Reader::ReplicaControl {
+                    assert!(
+                        matches!(boot, Err(nexus_raft::raft::RaftError::Config(reason))
+                        if reason.contains("requires a full managed member"))
+                    );
+                } else {
+                    assert!(boot.unwrap().0.is_witness());
+                }
             } else {
                 let state = FullStateMachine::new(&state_store).unwrap();
                 let (node, _driver) = ZoneConsensus::new(config, storage, state, None).unwrap();

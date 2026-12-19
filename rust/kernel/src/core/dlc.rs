@@ -17,75 +17,72 @@
 //! `Kernel::has_mount` (which delegates to the router); listing mount
 //! points goes through `Kernel::get_mount_points`.
 
-use crate::core::metadata_sync::MetadataSyncHandle;
 use crate::kernel::{Kernel, KernelError};
-use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Kernel primitive: driver mount lifecycle.
-///
-/// `mount()` / `unmount()` thread mutations into the kernel's owned
-/// tables (`VFSRouter`, per-mount metastore).  The one piece of state it
-/// owns is the set of live [`MetadataSyncHandle`]s for mounts that opted
-/// into kernel-side metadata sync (see [`crate::core::metadata_sync`]) —
-/// each handle's Drop stops the reconcile thread, so keying them by
-/// canonical mount point and dropping on `unmount()` ties the reconcile
-/// lifetime to the mount.  Created once at `Kernel::new()`.
-pub(crate) struct DriverLifecycleCoordinator {
-    sync_handles: parking_lot::Mutex<HashMap<String, MetadataSyncHandle>>,
+fn parent_mount_route(
+    kernel: &Kernel,
+    mount_point: &str,
+    lookup_zone: &str,
+    installing_zone: Option<&str>,
+) -> Result<Option<crate::vfs_router::RouteResult>, KernelError> {
+    let root = contracts::ROOT_ZONE_ID;
+    let parent = mount_point
+        .rfind('/')
+        .filter(|&i| i > 0)
+        .map_or("/", |i| &mount_point[..i]);
+    let router = kernel.vfs_router_arc();
+    let failed = |error| {
+        KernelError::from_metastore(
+            &error,
+            format!("resolve parent of mount {mount_point}: {error}"),
+        )
+    };
+    let mut route = router.try_route(parent, lookup_zone).map_err(failed)?;
+    if let (Some(parent), Some(ns)) = (&mut route, router.mount_namespace.get()) {
+        // The boot filesystem can keep its ordinary files in a local store.
+        // Its cross-zone declarations belong to the applied root zone.
+        if mount_point != "/"
+            && parent.mount_point == crate::vfs_router::canonicalize_mount_path("/", root)
+            && parent
+                .metastore
+                .as_ref()
+                .and_then(|s| s.coherence_key())
+                .is_none()
+        {
+            if let Some(store) = ns
+                .root_declaration_store(mount_point, installing_zone)
+                .map_err(failed)?
+            {
+                parent.metastore = Some(store);
+            }
+        }
+    }
+    Ok(route)
 }
 
+fn owns_root_declarations(parent: &crate::vfs_router::RouteResult) -> bool {
+    parent.zone_id == contracts::ROOT_ZONE_ID
+        && parent.mount_point
+            == crate::vfs_router::canonicalize_mount_path("/", contracts::ROOT_ZONE_ID)
+        && parent
+            .metastore
+            .as_ref()
+            .and_then(|store| store.coherence_key())
+            .is_some()
+}
+
+/// How to obtain zone storage when the mount has no existing view.
+pub(crate) enum MountZone<'a> {
+    Existing,
+    Create,
+    Join(&'a str),
+}
+
+/// Coordinates durable mount declarations and local routing entries.
+pub(crate) struct DriverLifecycleCoordinator;
+
 impl DriverLifecycleCoordinator {
-    pub fn new() -> Self {
-        Self {
-            sync_handles: parking_lot::Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Store the [`MetadataSyncHandle`] for a mount, keyed by canonical
-    /// mount point.  Called by `Kernel::arm_metadata_sync` after it spawns
-    /// the reconcile.  Replacing an existing entry drops the old handle
-    /// (stopping its thread) — re-arming a mount is idempotent.
-    pub(crate) fn store_sync_handle(
-        &self,
-        mount_point: &str,
-        zone_id: &str,
-        handle: MetadataSyncHandle,
-    ) {
-        let key = Kernel::canonical_mount_key(mount_point, zone_id);
-        self.sync_handles.lock().insert(key, handle);
-    }
-
-    /// Whether the mount identified by `canonical_mount_key` has metadata
-    /// sync armed.
-    ///
-    /// `sys_readdir` gates its synchronous on-access seeding (the third
-    /// trigger of [`crate::core::metadata_sync`], alongside the initial
-    /// walk and the periodic reconcile) on this, so only opted-in mounts —
-    /// backends that receive content out-of-band — pay the seed cost; every
-    /// other readdir skips it entirely (no stat, no propose).
-    ///
-    /// Takes the already-canonical key (`RouteResult.mount_point`)
-    /// directly. Callers MUST NOT re-run [`Kernel::canonical_mount_key`] on
-    /// it — canonicalization is not idempotent (it would prepend the zone a
-    /// second time), and the handle map is keyed on exactly this form.
-    pub(crate) fn is_sync_armed(&self, canonical_mount_key: &str) -> bool {
-        self.sync_handles.lock().contains_key(canonical_mount_key)
-    }
-
-    /// Drop the [`MetadataSyncHandle`] for a mount (if armed), stopping
-    /// its reconcile thread.  Idempotent.
-    fn disarm_sync(&self, mount_point: &str, zone_id: &str) {
-        let key = Kernel::canonical_mount_key(mount_point, zone_id);
-        if self.sync_handles.lock().remove(&key).is_some() {
-            tracing::debug!(
-                target: "kernel::dlc",
-                mount = mount_point,
-                "metadata sync disarmed on unmount",
-            );
-        }
-    }
-
     /// Mount a backend with full lifecycle: routing + metastore + lock.
     ///
     /// # Arguments
@@ -106,6 +103,7 @@ impl DriverLifecycleCoordinator {
         metastore: Option<Arc<dyn crate::meta_store::MetaStore>>,
         raft_backend: Option<Box<dyn std::any::Any + Send + Sync>>,
         is_external: bool,
+        target: MountZone<'_>,
     ) -> Result<(), KernelError> {
         // Resolve the PARENT zone's metastore via longest-prefix routing
         // (e.g. `/corp` resolves up to the `/` root-zone mount) and write
@@ -126,12 +124,8 @@ impl DriverLifecycleCoordinator {
         // restart the parent store would replay a stale or missing
         // entry. Walk up to the parent path first so longest-prefix
         // routing skips this mount and finds the actual parent.
-        let parent_path = mount_point
-            .rfind('/')
-            .filter(|&i| i > 0)
-            .map(|i| mount_point[..i].to_string())
-            .unwrap_or_else(|| "/".to_string());
-        let route = kernel.vfs_router_arc().route(&parent_path, "root");
+        let route =
+            parent_mount_route(kernel, mount_point, contracts::ROOT_ZONE_ID, Some(zone_id))?;
         if route.is_none() && mount_point != "/" && !kernel.vfs_router_arc().is_empty() {
             // Fail closed (#4343): with EXISTING topology, a non-root
             // mount whose parent cannot be routed has nowhere to persist
@@ -148,21 +142,68 @@ impl DriverLifecycleCoordinator {
                  can be persisted"
             )));
         }
-        if let Some(parent_route) = route {
-            // Cross-zone mounts are federation topology events: their
-            // DT_MOUNT row should land in the parent zone's REPLICATED
-            // metastore so raft replay and followers see it. If the
-            // parent route carries no per-mount (zone) metastore, the
-            // write below falls back to the node-local global store —
-            // durable on THIS node, invisible to the cluster. This is
-            // the documented `--mount-driver` boot shape today (the
-            // cluster profile mounts "/" backend-only before zone
-            // wiring), so hard-failing here would break boots; warn
-            // loudly instead. Proper fix — attaching the root
-            // ZoneMetaStore to the root route during coordinator
-            // install — is tracked with the boot-ordering work in
-            // nexus-vfs#44. Same-zone mounts are fine by construction:
-            // in single-node mode the global store IS that zone's store.
+        if route
+            .as_ref()
+            .is_some_and(|parent| parent.driver_zone_path.is_some())
+        {
+            return Err(KernelError::InvalidPath(format!(
+                "mount {mount_point}: the parent is inside a native filesystem"
+            )));
+        }
+        let coordinator = kernel.distributed_coordinator();
+        let federation = coordinator.is_initialized(kernel) && !zone_id.is_empty();
+        let parent_zone = route
+            .as_ref()
+            .map_or(contracts::ROOT_ZONE_ID, |r| r.zone_id.as_str());
+        let native_target =
+            backend.is_some() && metastore.is_none() && !matches!(target, MountZone::Join(_));
+        let inherited = || {
+            if mount_point != "/"
+                && backend.is_some()
+                && parent_zone == zone_id
+                && match target {
+                    MountZone::Existing => true,
+                    MountZone::Create => federation,
+                    MountZone::Join(_) => false,
+                }
+            {
+                route.as_ref()?.metastore.clone()
+            } else {
+                None
+            }
+        };
+        let metastore = match metastore.or_else(inherited) {
+            Some(store) => Some(store),
+            None if federation => {
+                match target {
+                    MountZone::Existing => Ok(()),
+                    MountZone::Create => coordinator.create_zone(kernel, zone_id),
+                    MountZone::Join(addr) => coordinator.join_cluster(kernel, zone_id, addr, false),
+                }
+                .map_err(KernelError::Federation)?;
+                Some(
+                    coordinator
+                        .metastore_for_zone(kernel, zone_id)
+                        .map_err(KernelError::Federation)?,
+                )
+            }
+            None if matches!(target, MountZone::Existing) && parent_zone != zone_id => {
+                return Err(KernelError::Federation(format!(
+                    "zone {zone_id} is unavailable for mount {mount_point}"
+                )));
+            }
+            None => None,
+        };
+        if let Some(parent_route) = route.as_ref() {
+            let router = kernel.vfs_router_arc();
+            let site = match router.mount_namespace.get() {
+                Some(ns) if parent_zone == zone_id || native_target => ns
+                    .driver_registration(parent_route, mount_point, zone_id)
+                    .map_err(|e| {
+                        KernelError::from_metastore(&e, format!("mount {mount_point}: {e}"))
+                    })?,
+                _ => None,
+            };
             if zone_id != parent_route.zone_id && parent_route.metastore.is_none() {
                 tracing::warn!(
                     target: "kernel::dlc",
@@ -170,12 +211,10 @@ impl DriverLifecycleCoordinator {
                     zone = zone_id,
                     parent = %parent_route.mount_point,
                     "cross-zone DT_MOUNT row persisted to the node-local fallback \
-                     store (parent has no replicated metastore) — local-only \
-                     durability; raft replay/followers will not see it (#44)",
+                     store (parent has no replicated metastore)",
                 );
             }
-            // RouteResult.mount_point is already a canonical key (e.g. "/root").
-            let persist = kernel.with_metastore(&parent_route.mount_point, |ms| {
+            let persist = kernel.with_metastore_route(parent_route, |ms| {
                 // Idempotency (raft usage contract): the DT_MOUNT row is
                 // committed, replicated state. On resume it is already
                 // applied to the local state machine (replayed from disk),
@@ -190,12 +229,15 @@ impl DriverLifecycleCoordinator {
                 // the resuming node wire its local backend from committed
                 // state without blocking boot on consensus. Only a
                 // genuinely-new or re-pointed mount proposes.
-                if let Ok(Some(existing)) = ms.get(mount_point) {
+                if let Some(existing) = ms.get(mount_point)? {
                     if existing.entry_type == 2
                         && existing.target_zone_id.as_deref() == Some(zone_id)
                     {
-                        return Ok(());
+                        return Ok(existing.target_subtree);
                     }
+                }
+                if let Some(driver) = site.as_ref() {
+                    driver.check_new_declaration()?;
                 }
                 let meta = crate::meta_store::FileMetadata {
                     path: mount_point.to_string(),
@@ -216,10 +258,10 @@ impl DriverLifecycleCoordinator {
                     link_target: None,
                     owner_id: None,
                 };
-                ms.put(mount_point, meta)
+                ms.put(mount_point, meta).map(|()| None)
             });
-            match persist {
-                Some(Ok(())) => {}
+            let subtree = match persist {
+                Some(Ok(subtree)) => subtree,
                 Some(Err(e)) => {
                     // Fail closed (#4343): installing a route whose DT_MOUNT
                     // entry never persisted means the mount silently vanishes
@@ -248,6 +290,27 @@ impl DriverLifecycleCoordinator {
                         parent_route.mount_point
                     )));
                 }
+            };
+            if zone_id != parent_zone && owns_root_declarations(parent_route) {
+                kernel.retire_mount_copy(mount_point, zone_id)?;
+            }
+            if let Some(driver) = site {
+                let mut entry =
+                    crate::vfs_router::MountEntry::new(backend).with_is_external(is_external);
+                // A parent store is a view through the registering alias. Route that
+                // same zone through the spelling used by each subsequent request.
+                entry.metastore = metastore.filter(|store| {
+                    parent_zone == zone_id
+                        && !parent_route
+                            .metastore
+                            .as_ref()
+                            .is_some_and(|parent| Arc::ptr_eq(parent, store))
+                });
+                return driver
+                    .bind(entry, subtree.as_deref().unwrap_or("/"))
+                    .map_err(|e| {
+                        KernelError::from_metastore(&e, format!("bind driver {mount_point}: {e}"))
+                    });
             }
         }
 
@@ -264,53 +327,70 @@ impl DriverLifecycleCoordinator {
             raft_backend,
             is_external,
         )?;
-        // Metadata sync (for out-of-band backends) is armed separately by
-        // `Kernel::arm_metadata_sync` — it needs the owning `Arc<Kernel>`
-        // for the reconcile thread's callback, which `DLC.mount` (holding
-        // only `&Kernel`) doesn't have. The cluster boot path arms it for
-        // the mounts that opt in, after this returns.
+        if federation && zone_id != parent_zone {
+            let _ = coordinator.wire_mount(kernel, parent_zone, mount_point, zone_id);
+        }
         Ok(())
     }
 
-    /// Unmount with full lifecycle: metastore delete + routing remove.
-    ///
-    /// Returns `Ok(true)` when something was actually removed (durable
-    /// row, live route, or both), `Ok(false)` when neither existed.
-    ///
-    /// Fail-closed semantics (#4343): the durable row is the
-    /// authoritative state. When its delete FAILS, the live route is
-    /// NOT removed and the error propagates — otherwise the unmount
-    /// looks successful while the stale row resurrects the mount on the
-    /// next restart/replay. A row WITHOUT a live route is, by contrast,
-    /// a normal shape (post-restart rows exist before any replay wires
-    /// routes back), so unlinking it succeeds row-only with a debug log
-    /// rather than an error.
+    /// Remove the selected mount from its parent namespace. Managed mounts
+    /// return success after the target release has settled. A plain mount
+    /// retires its durable directory entry before its live route.
     pub fn unmount(
         &self,
         kernel: &Kernel,
         mount_point: &str,
+        lookup_zone: &str,
         zone_id: &str,
     ) -> Result<bool, KernelError> {
-        // 1. Delete the DT_MOUNT metadata from the PARENT zone (the one
-        //    that "owns" `mount_point`).  Symmetric with `mount()`:
-        //    federation's apply-cb on the parent zone fires
-        //    `unwire_mount_core` on every peer when this raft-replicated
-        //    DeleteMetadata applies, so cross-node routing cleanup
-        //    propagates the same way it was set up.  Looking up via
-        //    `mount_point` itself routes through the new mount (the one
-        //    being unmounted) and lands in the wrong state machine.
-        //    Walk up to the parent path first so longest-prefix routing
-        //    skips this mount and finds the actual parent.
-        let parent_path = mount_point
-            .rfind('/')
-            .filter(|&i| i > 0)
-            .map(|i| mount_point[..i].to_string())
-            .unwrap_or_else(|| "/".to_string());
-        let route = kernel.vfs_router_arc().route(&parent_path, "root");
+        let surface = mount_point.trim_end_matches('/');
+        let mount_point = if surface.is_empty() { "/" } else { surface };
+        // The mounted path resolves into the target. Resolve its parent
+        // in the caller's namespace to find the declaration that owns it.
+        let route = parent_mount_route(kernel, mount_point, lookup_zone, None)?;
         let mut row_existed = false;
         if let Some(parent_route) = route {
-            let deleted =
-                kernel.with_metastore(&parent_route.mount_point, |ms| ms.delete(mount_point));
+            if owns_root_declarations(&parent_route) {
+                let store = parent_route
+                    .metastore
+                    .as_ref()
+                    .expect("root declaration store");
+                if let Some(row) = store.get(mount_point).map_err(|e| {
+                    KernelError::from_metastore(&e, format!("read mount {mount_point}: {e}"))
+                })? {
+                    if row.entry_type == crate::meta_store::DT_MOUNT {
+                        if let Some(zone) = row
+                            .target_zone_id
+                            .filter(|zone| zone != contracts::ROOT_ZONE_ID)
+                        {
+                            if zone != zone_id {
+                                return Err(KernelError::Federation(format!(
+                                    "mount {mount_point} changed target"
+                                )));
+                            }
+                            kernel.retire_mount_copy(mount_point, &zone)?;
+                        }
+                    }
+                }
+            }
+            if mount_point != "/" {
+                if let Some(store_id) = parent_route
+                    .metastore
+                    .as_ref()
+                    .and_then(|store| store.coherence_key())
+                {
+                    let key = parent_route.child_key(mount_point);
+                    if kernel
+                        .distributed_coordinator()
+                        .release_mount(&parent_route.zone_id, store_id, &key, zone_id)
+                        .map_err(KernelError::Federation)?
+                    {
+                        // Applying the parent declaration updates the routing projection.
+                        return Ok(true);
+                    }
+                }
+            }
+            let deleted = kernel.with_metastore_route(&parent_route, |ms| ms.delete(mount_point));
             match deleted {
                 // Ok(false) = row already absent — idempotent, fine.
                 Some(Ok(existed)) => row_existed = existed,
@@ -333,16 +413,6 @@ impl DriverLifecycleCoordinator {
             }
         }
 
-        // 2. Stop the metadata-sync reconcile thread (if this mount had
-        // one) before tearing down the route, so it can't propose against
-        // a mount that's going away.
-        self.disarm_sync(mount_point, zone_id);
-
-        // 3. Remove from routing table — the per-mount metastore Arc
-        // (with its internal cache) drops with the MountEntry. A row
-        // without a live route is a normal post-restart shape (rows
-        // survive; routes wait for replay), so this is observational,
-        // not an error.
         let route_removed = kernel.remove_mount(mount_point, zone_id);
         if row_existed && !route_removed {
             tracing::debug!(
@@ -354,39 +424,15 @@ impl DriverLifecycleCoordinator {
         }
         Ok(row_existed || route_removed)
     }
-
-    /// Test-only: number of live metadata-sync handles.  Lets the wiring
-    /// integration test assert arm / drop-on-unmount.
-    #[cfg(test)]
-    pub(crate) fn sync_handle_count(&self) -> usize {
-        self.sync_handles.lock().len()
-    }
 }
 
 #[cfg(test)]
-mod metadata_sync_wiring_tests {
-    //! Integration test for the metadata-sync mount wiring: a real
-    //! `Arc<Kernel>` + real `DriverLifecycleCoordinator` + real
-    //! `MetadataSink` + real metastore, driven through a **plain
-    //! `ObjectStore`** (no trait extension — exactly like a dylib backend
-    //! the kernel sees as an opaque `DylibObjectStore`). Exercises
-    //! `Kernel::arm_metadata_sync` → route lookup → generic walk over
-    //! `list_dir`/`stat` → sink (mount-prefix join) →
-    //! `observe_backend_entry` → metastore.
-    //!
-    //! Real user problem: after a node mounts a peer-shared connector over
-    //! a host dir that already holds tasks, those tasks MUST become
-    //! visible in the metastore (so peers see them via raft-replicated
-    //! `metastore.list`) without any read/readdir-time cold-discovery.
-
+mod native_directory_tests {
     use crate::abc::object_store::{BackendStat, ObjectStore, StorageError, WriteResult};
     use crate::kernel::{Kernel, OperationContext};
-    use crate::meta_store::{DT_DIR, DT_REG};
+    use crate::meta_store::DT_REG;
     use std::sync::Arc;
 
-    /// Plain ObjectStore exposing a fixed tree via `list_dir`/`stat` —
-    /// no `as_observer`, no trait extension. Stands in for any backend
-    /// (dylib or built-in) the generic walk runs over.
     struct TreeBackend;
 
     impl ObjectStore for TreeBackend {
@@ -435,93 +481,37 @@ mod metadata_sync_wiring_tests {
         }
     }
 
-    /// Full-workflow: mount a plain-ObjectStore connector whose host dir
-    /// already holds `a.json` + `sub/` + `sub/b.json`, arm metadata sync,
-    /// assert every entry became an authoritative metastore row (type,
-    /// size, content_id, prefix-join) via the generic walk, then unmount
-    /// and assert the reconcile handle was dropped.
     #[test]
-    fn arm_metadata_sync_populates_metastore_then_unmount_disarms() {
+    fn directory_and_stat_use_the_mounted_subtree() {
         let kernel = Arc::new(Kernel::new());
-        let backend: Arc<dyn ObjectStore> = Arc::new(TreeBackend);
-
-        // Step 1: mount the connector at /tasks, then arm metadata sync
-        // (the two-step the cluster boot path performs). Arming runs the
-        // synchronous initial walk over list_dir/stat and proposes rows.
-        kernel
-            .dlc
-            .mount(&kernel, "/tasks", "root", Some(backend), None, None, false)
-            .expect("mount connector");
-        kernel.arm_metadata_sync("/tasks", "root");
-        assert_eq!(
-            kernel.dlc.sync_handle_count(),
-            1,
-            "sync armed for the mount"
+        kernel.vfs_router.add_federation_mount(
+            "/archive",
+            "root",
+            Some(Arc::new(TreeBackend)),
+            "books",
+            "/sub",
+            false,
         );
-
-        // Step 2: every backend entry is now an authoritative metastore
-        // row under the mount prefix — what a peer's `metastore.list`
-        // replicates and sees.
-        let file = kernel
-            .metastore_get("/tasks/a.json")
-            .expect("metastore_get ok")
-            .expect("a.json row proposed");
-        assert_eq!(file.entry_type, DT_REG);
-        assert_eq!(file.size, 5, "DT_REG size carried from backend stat");
+        kernel.arm_metadata_sync("/archive", "root");
+        let names = kernel
+            .sys_readdir_checked("/archive", "root", true, Default::default())
+            .unwrap();
+        assert_eq!(names, vec![("/archive/b.json".into(), DT_REG)]);
         assert_eq!(
-            file.content_id.as_deref(),
-            Some("a.json"),
-            "DT_REG content_id is the backend-relative path read_content resolves"
+            kernel
+                .try_stat("/archive/b.json", "root")
+                .unwrap()
+                .unwrap()
+                .size,
+            11
         );
-
-        let dir = kernel
-            .metastore_get("/tasks/sub")
-            .expect("metastore_get ok")
-            .expect("sub row proposed");
-        assert_eq!(dir.entry_type, DT_DIR);
-        assert_eq!(dir.content_id, None, "DT_DIR rows carry no content_id");
-
-        let nested = kernel
-            .metastore_get("/tasks/sub/b.json")
-            .expect("metastore_get ok")
-            .expect("nested sub/b.json row proposed");
-        assert_eq!(nested.size, 11, "nested file size + prefix-joined path");
-
-        // Step 3: unmount drops the MetadataSyncHandle (its Drop stops the
-        // reconcile thread).
-        kernel
-            .dlc
-            .unmount(&kernel, "/tasks", "root")
-            .expect("unmount");
-        assert_eq!(
-            kernel.dlc.sync_handle_count(),
-            0,
-            "sync disarmed on unmount"
-        );
+        assert!(kernel
+            .try_stat("/archive/a.json", "root")
+            .unwrap()
+            .is_none());
+        assert!(kernel.metastore_get("/archive/b.json").unwrap().is_none());
     }
 
-    /// A mount that is never armed proposes nothing — arming is a
-    /// deliberate per-mount opt-in, off by default.
-    #[test]
-    fn mount_without_arm_proposes_nothing() {
-        let kernel = Arc::new(Kernel::new());
-        let backend: Arc<dyn ObjectStore> = Arc::new(TreeBackend);
-        kernel
-            .dlc
-            .mount(&kernel, "/tasks", "root", Some(backend), None, None, false)
-            .expect("mount");
-        // Deliberately NOT calling arm_metadata_sync.
-        assert_eq!(kernel.dlc.sync_handle_count(), 0, "no handle without arm");
-        assert!(
-            matches!(kernel.metastore_get("/tasks/a.json"), Ok(None)),
-            "no row proposed when the mount is not armed"
-        );
-    }
-
-    /// Flat ObjectStore whose listing can grow AFTER arm — models a
-    /// LocalConnector receiving out-of-band writes while mounted. Lets the
-    /// on-access seed be tested in isolation from the initial walk, which
-    /// sees an empty backend at arm time and seeds nothing.
     struct MutableFlatBackend {
         files: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     }
@@ -529,7 +519,7 @@ mod metadata_sync_wiring_tests {
     impl MutableFlatBackend {
         fn new() -> Self {
             Self {
-                files: std::sync::Mutex::new(std::collections::HashMap::new()),
+                files: Default::default(),
             }
         }
         /// Simulate an out-of-band write landing directly in the backend,
@@ -579,13 +569,8 @@ mod metadata_sync_wiring_tests {
         }
     }
 
-    /// On-access seed (metadata-sync trigger 3): a `sys_readdir` on an armed
-    /// mount that surfaces a backend child the metastore does not yet carry
-    /// materialises its authoritative row synchronously, in the same call —
-    /// no wait for the reconcile interval. This is the regression the
-    /// cc-tasks-share E2E's `last_writer`-at-once assertion depends on.
     #[test]
-    fn armed_readdir_seeds_out_of_band_entry_synchronously() {
+    fn ordinary_readdir_includes_external_files_without_creating_rows() {
         let kernel = Arc::new(Kernel::new());
         let backend = Arc::new(MutableFlatBackend::new());
         let dyn_backend: Arc<dyn ObjectStore> = backend.clone();
@@ -599,124 +584,9 @@ mod metadata_sync_wiring_tests {
                 None,
                 None,
                 false,
+                crate::dlc::MountZone::Create,
             )
             .expect("mount");
-        kernel.arm_metadata_sync("/tasks", "root");
-        // Initial walk saw an empty backend — nothing seeded yet.
-        assert!(
-            matches!(kernel.metastore_get("/tasks/a.json"), Ok(None)),
-            "empty at arm time"
-        );
-
-        // Out-of-band write lands directly in the backend after arm.
-        backend.add("a.json", 7);
-
-        // A readdir on the armed mount discovers it and seeds the row in
-        // the same call.
-        let entries = kernel.sys_readdir(
-            "/tasks",
-            "root",
-            true,
-            crate::kernel::syscall::ReaddirOpts::default(),
-        );
-        assert!(
-            entries
-                .iter()
-                .any(|(p, t)| p == "/tasks/a.json" && *t == DT_REG),
-            "readdir surfaces the out-of-band file: {entries:?}"
-        );
-        let row = kernel
-            .metastore_get("/tasks/a.json")
-            .expect("metastore_get ok")
-            .expect("row seeded synchronously by readdir");
-        assert_eq!(row.entry_type, DT_REG);
-        assert_eq!(
-            row.size, 7,
-            "real backend size stamped (POSIX read short-circuits on 0)"
-        );
-        assert_eq!(
-            row.content_id.as_deref(),
-            Some("a.json"),
-            "backend-relative content_id, identical to the reconcile walk's row"
-        );
-    }
-
-    /// Gate-key consistency in the production shape: an armed mount in a
-    /// non-root federation zone under a nested path. The on-access seed's
-    /// gate is `is_sync_armed(route.mount_point)`, which must match the
-    /// canonical key `arm` stored the handle under. Canonicalization is not
-    /// idempotent, so a zone/prefix mismatch here would silently disarm the
-    /// seed and re-open the last_writer regression — yet the other tests
-    /// only exercise the `"root"` zone. This proves the key matches for the
-    /// real `cc-tasks-share` shape (`/shared/cc-tasks/founder` @ sharedzone).
-    #[test]
-    fn armed_readdir_seeds_in_federation_zone_nested_mount() {
-        let kernel = Arc::new(Kernel::new());
-        let backend = Arc::new(MutableFlatBackend::new());
-        let dyn_backend: Arc<dyn ObjectStore> = backend.clone();
-        kernel
-            .dlc
-            .mount(
-                &kernel,
-                "/shared/cc-tasks/founder",
-                "sharedzone",
-                Some(dyn_backend),
-                None,
-                None,
-                false,
-            )
-            .expect("mount federation-zone connector");
-        kernel.arm_metadata_sync("/shared/cc-tasks/founder", "sharedzone");
-        assert_eq!(kernel.dlc.sync_handle_count(), 1, "armed in sharedzone");
-
-        // Out-of-band write, then a readdir on the nested federation-zone
-        // mount must seed it — proving the gate key matched.
-        backend.add("task-1.json", 9);
-        let entries = kernel.sys_readdir(
-            "/shared/cc-tasks/founder",
-            "sharedzone",
-            true,
-            crate::kernel::syscall::ReaddirOpts::default(),
-        );
-        assert!(
-            entries
-                .iter()
-                .any(|(p, t)| p == "/shared/cc-tasks/founder/task-1.json" && *t == DT_REG),
-            "readdir surfaces the out-of-band file in the federation zone: {entries:?}"
-        );
-        let row = kernel
-            .metastore_get("/shared/cc-tasks/founder/task-1.json")
-            .expect("metastore_get ok")
-            .expect("row seeded synchronously — gate key matched in federation zone");
-        assert_eq!(row.size, 9);
-        assert_eq!(
-            row.content_id.as_deref(),
-            Some("task-1.json"),
-            "backend-relative content_id, mount-prefix stripped"
-        );
-    }
-
-    /// The on-access seed is gated on arming: an un-armed mount still unions
-    /// backend content into the readdir result (list-your-writes) but
-    /// proposes NO metastore row — every other readdir pays zero seed cost.
-    #[test]
-    fn unarmed_readdir_unions_but_does_not_seed() {
-        let kernel = Arc::new(Kernel::new());
-        let backend = Arc::new(MutableFlatBackend::new());
-        let dyn_backend: Arc<dyn ObjectStore> = backend.clone();
-        kernel
-            .dlc
-            .mount(
-                &kernel,
-                "/tasks",
-                "root",
-                Some(dyn_backend),
-                None,
-                None,
-                false,
-            )
-            .expect("mount");
-        // Deliberately NOT armed.
         backend.add("a.json", 7);
 
         let entries = kernel.sys_readdir(
@@ -731,7 +601,7 @@ mod metadata_sync_wiring_tests {
         );
         assert!(
             matches!(kernel.metastore_get("/tasks/a.json"), Ok(None)),
-            "no row seeded when the mount is not armed"
+            "external directory entries belong to the disk"
         );
     }
 
@@ -906,6 +776,7 @@ mod dt_mount_idempotency_tests {
                 Some(store.clone() as Arc<dyn MetaStore>),
                 None,
                 false,
+                crate::dlc::MountZone::Create,
             )
             .expect("mount parent /shared");
 
@@ -919,6 +790,7 @@ mod dt_mount_idempotency_tests {
                 None,
                 None,
                 false,
+                crate::dlc::MountZone::Create,
             )
             .expect("resume install must not block on a leader");
 
@@ -948,6 +820,7 @@ mod dt_mount_idempotency_tests {
                 Some(store.clone() as Arc<dyn MetaStore>),
                 None,
                 false,
+                crate::dlc::MountZone::Create,
             )
             .expect("mount parent /shared");
 
@@ -959,6 +832,7 @@ mod dt_mount_idempotency_tests {
             None,
             None,
             false,
+            crate::dlc::MountZone::Create,
         );
         assert!(
             result.is_err(),

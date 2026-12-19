@@ -13,8 +13,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::dispatch::{
-    DeleteHookCtx, FileEventType, HookContext, HookIdentity, Permission, ReadHookCtx,
-    RenameHookCtx, WriteHookCtx,
+    DeleteHookCtx, FileEventType, HookContext, HookIdentity, Permission, RenameHookCtx,
+    WriteHookCtx,
 };
 use crate::lock_manager::{LockManager, LockMode};
 use crate::meta_store::{FileMetadata, DT_DIR, DT_MOUNT, DT_PIPE, DT_REG, DT_STREAM};
@@ -37,21 +37,31 @@ fn read_metadata(
         .map_err(|error| KernelError::from_metastore(&error, error.to_string()))
 }
 
-fn backend_read_or_miss(
-    result: Option<Result<Vec<u8>, crate::abc::object_store::StorageError>>,
-) -> Result<Option<Vec<u8>>, KernelError> {
-    use crate::abc::object_store::StorageError;
-    match result {
-        Some(Ok(content)) => Ok(Some(content)),
-        Some(Err(StorageError::IOError(error))) => match error.kind() {
-            std::io::ErrorKind::NotFound => Ok(None),
-            _ => Err(KernelError::BackendError(format!(
-                "backend read failed: {error}"
-            ))),
-        },
-        // Absent local bytes and backends without a local read operation can
-        // still be served through the existing federation route.
-        None | Some(Err(StorageError::NotFound(_) | StorageError::NotSupported(_))) => Ok(None),
+use super::file_mount::{file_publisher, open_read_view, BatchFileViews};
+use super::readdir::DirectoryScan;
+use crate::abc::object_store::FileReadView;
+use crate::core::vfs_router::{PathLocation, RemoteMountPath, RouteResult};
+
+struct ReadMount {
+    // A declared route owns its entire visible suffix. Standalone cross-zone
+    // routing can enter another zone through a more specific host mount.
+    declared_namespace: bool,
+    route: RouteResult,
+    view: Option<Arc<dyn FileReadView>>,
+}
+
+impl ReadMount {
+    fn ancestor_route(&self) -> Option<&RouteResult> {
+        self.declared_namespace.then_some(&self.route)
+    }
+
+    fn metadata(&self, path: &str) -> Result<Option<FileMetadata>, KernelError> {
+        match &self.view {
+            Some(view) => view
+                .metadata(path)
+                .map_err(|error| KernelError::from_metastore(&error, error.to_string())),
+            None => read_metadata(self.route.metastore.as_deref(), path),
+        }
     }
 }
 
@@ -65,30 +75,13 @@ pub(super) fn has_local_content_origin(entry: &FileMetadata, local_address: Opti
         .is_none_or(|writer| Some(writer) == local_address)
 }
 
-pub(super) fn reference_file_metadata(
-    route: &crate::vfs_router::RouteResult,
-    entry: &FileMetadata,
-    local_address: Option<&str>,
-) -> Option<std::io::Result<crate::abc::object_store::ReferenceMetadata>> {
-    if entry.entry_type != DT_REG
-        || entry.content_id.as_deref() != Some(route.backend_path.as_str())
-        || !has_local_content_origin(entry, local_address)
-    {
-        return None;
-    }
-    route
-        .backend
-        .as_ref()?
-        .reference_metadata(&route.backend_path)
-}
-
 fn materialize_reference_directory(
     route: &crate::vfs_router::RouteResult,
     parents: bool,
     exist_ok: bool,
 ) -> Result<(), KernelError> {
     use crate::abc::object_store::StorageError;
-    let Some(backend) = route.backend.as_ref() else {
+    let Some(backend) = route.namespace_backend() else {
         return Ok(());
     };
     if backend.resolve_physical_path(&route.backend_path).is_none() {
@@ -115,38 +108,58 @@ fn materialize_reference_directory(
 /// Kept file-private; callers only see the final `Vec<Result<…>>`.
 /// `entry` is `None` when the metastore has no record yet; Phase B
 /// falls back to `sys_read_single` which retries the backend directly.
-///
-/// Fields are consumed by Task 4 coalescing; allow dead_code until then.
-#[allow(dead_code)]
 struct ResolvedRead {
-    route: crate::core::vfs_router::RouteResult,
+    mount: ReadMount,
     entry: Option<FileMetadata>,
 }
 
-type ReadGroup = (String, String, usize, usize);
+#[derive(Eq, Hash, PartialEq)]
+struct ReadGroup<'a> {
+    mount: String,
+    content_id: &'a str,
+    path: Option<&'a str>,
+    range: contracts::FileRange,
+    store: usize,
+    backend: usize,
+}
 
 impl ResolvedRead {
-    fn group_key(&self, content_id: &str) -> ReadGroup {
-        (
-            self.route.mount_point.clone(),
-            content_id.to_string(),
-            self.route
+    fn group_key<'a>(
+        &self,
+        req: &'a crate::kernel::ReadRequest,
+        content_id: &'a str,
+    ) -> ReadGroup<'a> {
+        let published = self.mount.view.is_some();
+        // A publication can bind the same imported handle to different bodies by path.
+        // A native object name is also relative to its serving path and writer.
+        ReadGroup {
+            mount: self.mount.route.mount_point.clone(),
+            content_id,
+            path: (published || !self.mount.route.is_cas).then_some(req.path.as_str()),
+            range: if published {
+                req.range()
+            } else {
+                contracts::FileRange::WHOLE
+            },
+            store: self
+                .mount
+                .route
                 .metastore
                 .as_ref()
-                .map_or(0, |store| Arc::as_ptr(store).cast::<()>() as usize),
-            self.route
+                .map_or(0, |s| Arc::as_ptr(s).cast::<()>() as usize),
+            backend: self
+                .mount
+                .route
                 .backend
                 .as_ref()
-                .map_or(0, |backend| Arc::as_ptr(backend).cast::<()>() as usize),
-        )
+                .map_or(0, |b| Arc::as_ptr(b).cast::<()>() as usize),
+        }
     }
 }
 
 /// Build a per-consumer `SysReadResult` from the lead request's shared result.
 ///
-/// On success the caller's `offset` + `len` window is sliced out of the
-/// lead's full-file bytes, so every consumer in a coalesced group gets
-/// exactly the range it asked for without an extra backend round-trip.
+/// The window is relative to the bytes loaded by the shared read.
 ///
 /// `consumer_meta` is the consumer path's own `FileMetadata` snapshot.
 /// We use it for the per-path `content_id`, `gen`, and `entry_type` so
@@ -155,7 +168,7 @@ impl ResolvedRead {
 /// lead's. The shared payload is the only thing borrowed from the lead.
 fn clone_read_result(
     shared: &Result<SysReadResult, KernelError>,
-    req: &crate::kernel::ReadRequest,
+    window: contracts::FileRange,
     consumer_meta: Option<&FileMetadata>,
 ) -> Result<SysReadResult, KernelError> {
     match shared {
@@ -164,7 +177,7 @@ fn clone_read_result(
             let data = src
                 .data
                 .as_ref()
-                .map(|bytes| read_window(bytes, req).to_vec());
+                .map(|bytes| read_window(bytes, window).to_vec());
             // Per-consumer metadata when available; fall back to lead's
             // values only when the consumer's metadata is missing (cold
             // PAS-mount path read).
@@ -192,31 +205,79 @@ fn clone_read_result(
     }
 }
 
-fn read_window<'a>(bytes: &'a [u8], req: &crate::kernel::ReadRequest) -> &'a [u8] {
-    let off = usize::try_from(req.offset)
-        .unwrap_or(usize::MAX)
-        .min(bytes.len());
-    let end = match req.len {
-        Some(len) => off
-            .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
-            .min(bytes.len()),
-        None => bytes.len(),
-    };
-    &bytes[off..end]
+fn read_window(bytes: &[u8], range: contracts::FileRange) -> &[u8] {
+    let span = range.within(bytes.len() as u64);
+    &bytes[span.start as usize..span.end as usize]
 }
 
-fn slice_read_result(
-    r: Result<SysReadResult, KernelError>,
-    req: &crate::kernel::ReadRequest,
+fn take_read_window(bytes: Vec<u8>, range: contracts::FileRange) -> Vec<u8> {
+    let window = read_window(&bytes, range);
+    if window.len() == bytes.len() {
+        bytes
+    } else {
+        window.to_vec()
+    }
+}
+
+mod shared_read;
+pub use shared_read::{MountedFileRead, PreparedRead};
+
+enum ReadSource {
+    Native(String, crate::abc::meta_store::NativeReadSources),
+    Mounted(RemoteMountPath, ReadCursor),
+}
+type SelectSource<'a, T> = &'a dyn Fn(&str, ReadSource) -> Result<T, KernelError>;
+
+enum ReadLocation<T> {
+    Local(Result<RouteResult, KernelError>),
+    Selected(T),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReadMode {
+    Single,
+    Batch,
+    Device(std::num::NonZeroU64),
+}
+
+#[derive(Clone, Copy)]
+struct ReadCursor {
+    hops: u8,
+    timeout_ms: u64,
+    range: contracts::FileRange,
+    mode: ReadMode,
+}
+
+impl ReadCursor {
+    fn follow(self, path: &str, kernel: &Kernel) -> Result<Self, KernelError> {
+        if self.mode == ReadMode::Batch && kernel.read_batch_max_aggregate_bytes() < usize::MAX {
+            return Err(KernelError::IOError(
+                "sys_read cannot pre-bound a batch link target".into(),
+            ));
+        }
+        let hops = self.hops.checked_sub(1).ok_or_else(|| {
+            KernelError::PermissionDenied(format!("DT_LINK chain rejected (ELOOP) at {path}"))
+        })?;
+        Ok(Self { hops, ..self })
+    }
+}
+
+fn device_path_error(path: &str) -> KernelError {
+    KernelError::InvalidPath(format!(
+        "{path} does not resolve to a registered native file"
+    ))
+}
+
+fn finish_read_range(
+    result: SysReadResult,
+    range: contracts::FileRange,
 ) -> Result<SysReadResult, KernelError> {
-    let mut r = r?;
-    if req.offset == 0 && req.len.is_none() {
-        return Ok(r);
+    if matches!(result.entry_type, DT_PIPE | DT_STREAM) {
+        return Ok(result);
     }
-    if let Some(bytes) = r.data.as_ref() {
-        r.data = Some(read_window(bytes, req).to_vec());
-    }
-    Ok(r)
+    let mut result = result;
+    result.data = result.data.map(|bytes| take_read_window(bytes, range));
+    Ok(result)
 }
 
 impl Kernel {
@@ -235,18 +296,29 @@ impl Kernel {
         }
         if reqs.len() == 1 {
             let req = &reqs[0];
-            let result = self
-                .sys_read_single(&req.path, ctx, 1, req.timeout_ms, req.offset)
-                .and_then(|result| {
-                    if matches!(result.entry_type, DT_PIPE | DT_STREAM) {
-                        Ok(result)
-                    } else {
-                        slice_read_result(Ok(result), req)
-                    }
-                });
-            return vec![result];
+            return vec![self.read_one(&req.path, ctx, req.timeout_ms, req.range())];
         }
-        self.sys_read_batch_impl(reqs, ctx)
+        self.sys_read_batch_impl(reqs, ctx, None, ReadMode::Batch)
+    }
+
+    pub(super) fn read_one(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        timeout_ms: u64,
+        range: contracts::FileRange,
+    ) -> Result<SysReadResult, KernelError> {
+        self.read_path(
+            path,
+            ctx,
+            ReadCursor {
+                hops: 1,
+                timeout_ms,
+                range,
+                mode: ReadMode::Single,
+            },
+            None,
+        )
     }
 
     /// Full single-read with auth + hooks + DT_LINK follow.
@@ -258,6 +330,29 @@ impl Kernel {
         timeout_ms: u64,
         offset: u64,
     ) -> Result<SysReadResult, KernelError> {
+        self.read_path(
+            path,
+            ctx,
+            ReadCursor {
+                hops: max_link_hops,
+                timeout_ms,
+                range: contracts::FileRange {
+                    offset,
+                    length: None,
+                },
+                mode: ReadMode::Single,
+            },
+            None,
+        )
+    }
+
+    fn read_path<T: From<SysReadResult>>(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        cursor: ReadCursor,
+        native: Option<SelectSource<'_, T>>,
+    ) -> Result<T, KernelError> {
         let not_found = || KernelError::FileNotFound(path.to_string());
 
         // 1. Validate
@@ -268,22 +363,96 @@ impl Kernel {
             return Err(not_found());
         }
 
-        // 1c. Permission gate (§13) — BEFORE native hooks.
-        self.apply_read_hooks(path, ctx)?;
+        let declared_namespace = self.vfs_router.mount_namespace.get().is_some();
+        let route = match self.admit_read_location(path, ctx, cursor, native)? {
+            ReadLocation::Local(route) => route,
+            ReadLocation::Selected(result) => return Ok(result),
+        };
+        let ancestor_route = route.as_ref().ok().filter(|_| declared_namespace);
+        if let Some(target) =
+            self.routed_directory_link_target(path, &ctx.zone_id, ancestor_route)?
+        {
+            return self.read_path(&target, ctx, cursor.follow(path, self)?, native);
+        }
 
-        // Route → metastore → backend (shared logic)
-        self.sys_read_after_auth(path, ctx, max_link_hops, timeout_ms, offset)
+        let route = route?;
+        self.check_unscoped_content_io(path, &route)?;
+        let view = open_read_view(&route)?;
+        self.sys_read_from_route(
+            path,
+            ctx,
+            cursor,
+            &ReadMount {
+                route,
+                view,
+                declared_namespace,
+            },
+            native,
+        )
+    }
+
+    /// Admit a visible spelling once and capture the selected mount or its remote continuation.
+    fn admit_read_location<T: From<SysReadResult>>(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        cursor: ReadCursor,
+        select: Option<SelectSource<'_, T>>,
+    ) -> Result<ReadLocation<T>, KernelError> {
+        let location = self.locate_file_path(path, &ctx.zone_id);
+        let location = location.map(|location| match location {
+            PathLocation::Local(route) => {
+                PathLocation::Local(route.map(|r| self.capture_metastore_route(r)))
+            }
+            remote => remote,
+        });
+        let location = match (location, select) {
+            (Ok(PathLocation::Remote(mount)), Some(select)) => {
+                Self::validate_metadata_access(path, ctx)?;
+                return Ok(ReadLocation::Selected(select(
+                    path,
+                    ReadSource::Mounted(mount, cursor),
+                )?));
+            }
+            (location, _) => location,
+        };
+        let route = match &location {
+            Ok(PathLocation::Local(route)) => route.as_ref(),
+            _ => None,
+        };
+        self.check_permission_with_route(path, route, Permission::Read, ctx)?;
+        self.dispatch_read_hook(path, ctx)?;
+        match location {
+            Err(error) => Err(error),
+            Ok(PathLocation::Local(route)) => Ok(ReadLocation::Local(
+                route.ok_or_else(|| KernelError::FileNotFound(path.into())),
+            )),
+            Ok(PathLocation::Remote(_)) => Err(KernelError::WouldBlock(
+                "read requires the published volume".into(),
+            )),
+        }
+    }
+
+    fn file_route(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+    ) -> Result<Option<RouteResult>, KernelError> {
+        self.vfs_router
+            .try_route(path, &ctx.zone_id)
+            .map_err(|error| KernelError::from_metastore(&error, error.to_string()))
     }
 
     /// Phase B fan-out read — routing + metastore + backend, no auth/hooks.
     ///
     /// Auth was already done in Phase A. DT_LINK targets force re-auth
-    /// via `sys_read_single`.
+    /// through the target path.
     fn sys_read_content_only(
         &self,
         path: &str,
         ctx: &OperationContext,
-        route: &crate::vfs_router::RouteResult,
+        mount: &ReadMount,
+        range: contracts::FileRange,
     ) -> Result<SysReadResult, KernelError> {
         let not_found = || KernelError::FileNotFound(path.to_string());
 
@@ -293,12 +462,20 @@ impl Kernel {
             return Err(not_found());
         }
 
+        let cursor = ReadCursor {
+            hops: 1,
+            timeout_ms: 5000,
+            range,
+            mode: ReadMode::Batch,
+        };
         // Directory aliases re-enter the gated target. Otherwise keep the
         // exact metadata/backend pair authorized in Phase A through I/O.
-        if let Some(target) = self.directory_link_target(path, &ctx.zone_id)? {
-            return self.sys_read_single(&target, ctx, 0, 5000, 0);
+        if let Some(target) =
+            self.routed_directory_link_target(path, &ctx.zone_id, mount.ancestor_route())?
+        {
+            return self.read_path(&target, ctx, cursor.follow(path, self)?, None);
         }
-        self.sys_read_from_route(path, ctx, 1, 5000, 0, route)
+        self.sys_read_from_route(path, ctx, cursor, mount, None)
     }
 
     /// Gated DT_STREAM offset read (blocking when `timeout_ms > 0`).
@@ -347,93 +524,107 @@ impl Kernel {
             .map_err(super::stream_mgr_err)
     }
 
-    /// Shared read logic: route → metastore → DT_LINK follow → backend.
-    ///
-    /// Must be called after auth/hooks are resolved. DT_LINK targets
-    /// re-enter via `sys_read_single` (forces auth on target).
-    fn sys_read_after_auth(
+    /// Read using one captured metadata/backend pair, including policy checks.
+    fn sys_read_from_route<T: From<SysReadResult>>(
         &self,
         path: &str,
         ctx: &OperationContext,
-        max_link_hops: u8,
-        timeout_ms: u64,
-        offset: u64,
-    ) -> Result<SysReadResult, KernelError> {
-        let not_found = || KernelError::FileNotFound(path.to_string());
+        cursor: ReadCursor,
+        mount: &ReadMount,
+        native: Option<SelectSource<'_, T>>,
+    ) -> Result<T, KernelError> {
+        use crate::abc::meta_store::{SharedStatLookup, StatLookup};
 
-        // Directory links are namespace aliases, including when the leaf does
-        // not exist yet. Re-enter the gated syscall with the SAME identity so
-        // both the caller's spelling and the target get permission/hooks.
-        if let Some(target) = self.directory_link_target(path, &ctx.zone_id)? {
-            if max_link_hops == 0 {
-                return Err(KernelError::PermissionDenied(format!(
-                    "DT_LINK chain rejected (ELOOP) at {path}"
-                )));
+        let route = &mount.route;
+        self.check_unscoped_content_io(path, route)?;
+        let mut entry = mount.metadata(path)?;
+        if entry.is_none() && mount.view.is_none() {
+            if let (Some(select), Some(store)) = (native, route.metastore.as_deref()) {
+                let lookup = store
+                    .resolve_shared_stat_misses(&[path])
+                    .map_err(|err| KernelError::from_metastore(&err, err.to_string()))?;
+                match super::stat::one_lookup(lookup)? {
+                    SharedStatLookup::Native(sources) => {
+                        self.check_metadata_permission_at(
+                            path,
+                            Some(route),
+                            Permission::Read,
+                            ctx,
+                        )?;
+                        return select(path, ReadSource::Native(route.zone_id.clone(), sources));
+                    }
+                    SharedStatLookup::Namespace(StatLookup::Entry(row)) => entry = Some(*row),
+                    SharedStatLookup::Namespace(StatLookup::Directory) => {
+                        return Err(KernelError::InvalidPath(format!(
+                            "cannot read directory {path}"
+                        )));
+                    }
+                    SharedStatLookup::Namespace(StatLookup::Missing) => {}
+                }
             }
-            return self.sys_read_single(&target, ctx, max_link_hops - 1, timeout_ms, offset);
         }
-
-        // 2. Route (pure Rust LPM)
-        let route = match self.vfs_router.route(path, &ctx.zone_id) {
-            Some(r) => r,
-            None => return Err(not_found()),
-        };
-        let route = self.capture_metastore_route(route);
-
-        self.sys_read_from_route(path, ctx, max_link_hops, timeout_ms, offset, &route)
+        if let Some(target) = entry
+            .as_ref()
+            .map(|row| Self::dt_link_target(path, row))
+            .transpose()?
+            .flatten()
+        {
+            return self.read_path(target, ctx, cursor.follow(path, self)?, native);
+        }
+        if matches!(cursor.mode, ReadMode::Device(_)) {
+            return Err(device_path_error(path));
+        }
+        if cursor.mode == ReadMode::Batch
+            && entry
+                .as_ref()
+                .is_some_and(|row| matches!(row.entry_type, DT_PIPE | DT_STREAM))
+        {
+            return Err(KernelError::IOError(format!(
+                "batch read does not support pipes/streams: {path}"
+            )));
+        }
+        self.read_file_contents(path, ctx, cursor, mount, entry, |row| {
+            let address = super::StreamAddress::from_route(path, &ctx.zone_id, Some(route));
+            self.try_remote_fetch(path, &address, row)
+        })
+        .map(T::from)
     }
 
-    /// Read using one captured metadata/backend pair, including policy checks.
-    fn sys_read_from_route(
+    fn read_file_contents(
         &self,
         path: &str,
         ctx: &OperationContext,
-        max_link_hops: u8,
-        timeout_ms: u64,
-        offset: u64,
-        route: &crate::vfs_router::RouteResult,
+        cursor: ReadCursor,
+        mount: &ReadMount,
+        entry: Option<FileMetadata>,
+        read_origin: impl FnOnce(&FileMetadata) -> Result<SysReadResult, KernelError>,
     ) -> Result<SysReadResult, KernelError> {
+        let read_origin = |row: &FileMetadata| {
+            read_origin(row).and_then(|read| finish_read_range(read, cursor.range))
+        };
+        let timeout_ms = cursor.timeout_ms;
+        let offset = cursor.range.offset;
+        let route = &mount.route;
         let not_found = || KernelError::FileNotFound(path.to_string());
-        self.check_unscoped_content_io(path, route)?;
-
-        // 3. MetaStore lookup. The metastore impl serves cache hits from
-        // its own internal `DashMap` projection (see
-        // `LocalMetaStore.cache` / `RemoteMetaStore.cache` /
-        // `ZoneMetaStore.cache`), so this is the same hot-path cost as
-        // the legacy `dcache.get_entry` lookup — relocated inside
-        // `MetaStore::get` instead of a kernel-global side cache.
-        let entry: FileMetadata = match read_metadata(route.metastore.as_deref(), path)? {
+        let entry = match entry {
             Some(meta) => meta,
             None => {
                 // A CAS file's content address comes from its metadata. The
                 // path alone supplies no object identity, even when it looks
                 // like a known hash. Path-addressed backends can discover a
                 // file directly in their own namespace.
-                if route.is_cas {
+                if route.is_cas || mount.view.is_some() {
                     return Err(not_found());
                 }
-                if let Some(data) = backend_read_or_miss(
+                if let Some(data) = super::native_lookup::optional(
+                    route.namespace_backend(),
+                    path,
                     route
-                        .backend
-                        .as_ref()
+                        .namespace_backend()
                         .map(|b| b.read_content(&route.backend_path, ctx)),
                 )? {
-                    let size = data.len() as u64;
-                    // Publish the object that served this read to subsequent readers.
-                    if ctx.propagates_cross_node() {
-                        Self::with_captured_metastore_route(route, |store| {
-                            self.observe_backend_content(
-                                path,
-                                size,
-                                route.backend_path.clone(),
-                                &route.zone_id,
-                                ctx,
-                                store,
-                            );
-                        });
-                    }
                     return Ok(SysReadResult {
-                        data: Some(data),
+                        data: Some(take_read_window(data, cursor.range)),
                         post_hook_needed: self.read_hook_count.load(Ordering::Relaxed) > 0,
                         content_id: None,
                         gen: 0,
@@ -441,32 +632,9 @@ impl Kernel {
                         stream_next_offset: None,
                     });
                 }
-                // Local backend miss on a metastore-miss path → the entry
-                // does not exist here.  No peer fan-out: under the
-                // ObserverBackend contract the metastore is authoritative
-                // for cross-node existence (each backed node eagerly
-                // syncs its own contents into it), so a genuine miss is a
-                // genuine miss.  Deterministic routing to a known writer
-                // still happens on the metastore-HIT path via
-                // `try_remote_fetch(last_writer_address)` — this branch is
-                // only reached when no row exists at all.
                 return Err(not_found());
             }
         };
-
-        // 3a. DT_LINK transparent follow
-        // (KERNEL-ARCHITECTURE.html "DT_LINK — Path-Internal Symlink").
-        // DT_LINK target requires its own §13 permission gate +
-        // §11 native PRE-read hook. Always enters via `sys_read_single`
-        // so auth fires on the target path.
-        if let Some(target) = Self::dt_link_target(path, &entry)? {
-            if max_link_hops == 0 {
-                return Err(KernelError::PermissionDenied(format!(
-                    "DT_LINK chain rejected (ELOOP) at {path}"
-                )));
-            }
-            return self.sys_read_single(target, ctx, max_link_hops - 1, timeout_ms, offset);
-        }
 
         // DT_PIPE — Rust IPC registry: nowait pop, then optional blocking wait.
         if entry.entry_type == DT_PIPE {
@@ -538,10 +706,14 @@ impl Kernel {
             }
         }
 
+        if mount.view.is_none() && self.needs_recorded_byte_host(route, &entry) {
+            return read_origin(&entry);
+        }
+
         // A metadata-only discovery has no locally addressable object.
         let content_id_opt = entry.content_id.as_deref().filter(|id| !id.is_empty());
         // The same virtual path can select a different disk after a mount change.
-        if entry.entry_type == DT_REG {
+        if entry.entry_type == DT_REG && mount.view.is_none() {
             if let Some(data) = self.fdt.pread(path, || {
                 route
                     .backend
@@ -549,7 +721,7 @@ impl Kernel {
                     .resolve_physical_path(content_id_opt?)
             }) {
                 return Ok(SysReadResult {
-                    data: Some(data),
+                    data: Some(take_read_window(data, cursor.range)),
                     post_hook_needed: self.read_hook_count.load(Ordering::Relaxed) > 0,
                     content_id: entry.content_id.clone(),
                     gen: entry.gen,
@@ -591,7 +763,9 @@ impl Kernel {
                 .as_deref()
                 .zip(self.self_address.read().as_deref())
                 .is_some_and(|(writer, me)| writer == me);
-        let content = if federation_cache_substitution_read {
+        let content = if let Some(view) = &mount.view {
+            content_id_opt.map(|id| view.content(path, id, cursor.range))
+        } else if federation_cache_substitution_read {
             self.federation_cache_arc()
                 .map(|b| b.read_content(path, ctx))
         } else {
@@ -605,20 +779,25 @@ impl Kernel {
         self.lock_manager.do_release(lock_handle);
 
         // 7. Return result
-        match backend_read_or_miss(content)? {
+        let source = if mount.view.is_none() {
+            route.namespace_backend()
+        } else {
+            None
+        };
+        match super::native_lookup::optional(source, path, content)? {
             Some(data) => Ok(SysReadResult {
-                data: Some(data),
+                data: Some(if mount.view.is_some() {
+                    data
+                } else {
+                    take_read_window(data, cursor.range)
+                }),
                 post_hook_needed: self.read_hook_count.load(Ordering::Relaxed) > 0,
                 content_id: entry.content_id.clone(),
                 gen: entry.gen,
                 entry_type: DT_REG,
                 stream_next_offset: None,
             }),
-            // Project the authorized route into the peer's zone namespace.
-            None => {
-                let address = super::StreamAddress::from_route(path, &ctx.zone_id, Some(route));
-                self.try_remote_fetch(path, &address, &entry)
-            }
+            None => read_origin(&entry),
         }
     }
 
@@ -810,7 +989,7 @@ impl Kernel {
         }
 
         // 2. Route (check write access)
-        let route = match self.vfs_router.route(path, &ctx.zone_id) {
+        let route = match self.file_route(path, ctx)? {
             Some(r) => r,
             None => return miss(),
         };
@@ -1089,6 +1268,46 @@ impl Kernel {
         }));
     }
 
+    fn publish_regular_file(
+        &self,
+        publisher: &dyn crate::abc::object_store::FilePublisher,
+        path: &str,
+        zone_id: &str,
+        bytes: &[u8],
+        offset: u64,
+    ) -> Result<SysWriteResult, KernelError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| KernelError::IOError(e.to_string()))?
+            .as_millis() as i64;
+        let attributes = self.build_metadata(
+            path,
+            zone_id,
+            DT_REG,
+            0,
+            None,
+            0,
+            0,
+            None,
+            Some(now),
+            Some(now),
+        );
+        let receipt = publisher
+            .replace(attributes, bytes, offset)
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+        let id = receipt
+            .selected
+            .content_id
+            .clone()
+            .ok_or_else(|| KernelError::IOError("file publication missing its body".into()))?;
+        let written = crate::abc::object_store::WriteResult {
+            content_id: id.clone(),
+            version: id,
+            size: receipt.selected.size,
+        };
+        Ok(self.file_write_result(&receipt.selected, written, receipt.previous.as_ref()))
+    }
+
     fn commit_write_through(
         &self,
         input: WriteCommitInput<'_>,
@@ -1128,6 +1347,17 @@ impl Kernel {
         //    content_id is ignored, but for offset>0 we need the OLD
         //    content hash so CASEngine::write_partial can splice against
         //    it. Look up old entry (dcache → metastore fallback).
+        if let Some(publisher) = file_publisher(input.route)? {
+            let published = self.publish_regular_file(
+                publisher,
+                input.path,
+                &input.route.zone_id,
+                input.content,
+                input.offset,
+            )?;
+            self.notify_file_write(input.path, input.ctx, &published);
+            return Ok(published);
+        }
         let store = input.route.metastore.as_deref();
         let effective_content_id = if input.offset == 0 {
             input.route.backend_path.clone()
@@ -1408,21 +1638,21 @@ impl Kernel {
         }))?;
 
         // 2. Route (check write access)
-        let route = match self.vfs_router.route(path, &ctx.zone_id) {
+        let route = match self
+            .vfs_router
+            .try_route(path, &ctx.zone_id)
+            .map_err(|error| KernelError::from_metastore(&error, error.to_string()))?
+        {
             Some(r) => self.capture_metastore_route(r),
             None => return miss(0),
         };
 
-        // 2.5. Mount-point synthesis: ``sys_unlink`` on a federation mount
-        // root runs the full unmount lifecycle (``dlc.unmount``). The
-        // DT_MOUNT inode lives in the *parent* zone's metastore, which
-        // routing skips — synthesize a DT_MOUNT entry directly from
-        // routing structure when the path IS the federation mount point
-        // (parent canonical zone differs from the routed target zone).
-        // Mirrors the ``sys_stat`` synthesis above.
-        let (parent_zone, _user_mp) =
-            crate::vfs_router::extract_zone_from_canonical(&route.mount_point);
-        let entry = if route.backend_path.is_empty() && parent_zone != route.zone_id {
+        // A mount's directory entry belongs to its parent. The target can expose
+        // a subtree with its own nonempty backend path and directory contents.
+        let mut file_owner = None;
+        let entry = if route.is_mount_point(path)
+            && (route.target_zone_id.is_some() || route.driver_zone_path.is_some())
+        {
             FileMetadata {
                 path: path.to_string(),
                 size: 0,
@@ -1441,19 +1671,38 @@ impl Kernel {
                 owner_id: None,
             }
         } else {
-            // A local miss can precede application of the authority's file row.
-            let store = route.metastore.as_deref();
-            let meta = match (store, read_metadata(store, path)?) {
-                (Some(store), None) => match super::stat::resolve_miss(store, path)? {
-                    StatLookup::Entry(entry) => Some(*entry),
-                    StatLookup::Directory => Some(FileMetadata {
-                        path: path.to_string(),
-                        entry_type: DT_DIR,
-                        ..Default::default()
-                    }),
-                    StatLookup::Missing => None,
-                },
-                (_, entry) => entry,
+            // 3. Get metadata via the routed metastore (per-mount first,
+            //    global fallback — internal cache fast path).
+            let meta = if let Some(files) = super::file_mount::open_file_mount(&route)? {
+                let observe = |e: crate::meta_store::MetaStoreError| {
+                    KernelError::from_metastore(&e, e.to_string())
+                };
+                file_owner = Some(files.publisher);
+                match files.view.metadata(path).map_err(observe)? {
+                    Some(entry) => Some(entry),
+                    None if files.view.is_implicit_directory(path).map_err(observe)? => {
+                        Some(FileMetadata {
+                            path: path.to_string(),
+                            entry_type: DT_DIR,
+                            ..Default::default()
+                        })
+                    }
+                    None => return miss(0),
+                }
+            } else {
+                let store = route.metastore.as_deref();
+                match (store, read_metadata(store, path)?) {
+                    (Some(store), None) => match super::stat::resolve_miss(store, path)? {
+                        StatLookup::Entry(entry) => Some(*entry),
+                        StatLookup::Directory => Some(FileMetadata {
+                            path: path.to_string(),
+                            entry_type: DT_DIR,
+                            ..Default::default()
+                        }),
+                        StatLookup::Missing => None,
+                    },
+                    (_, entry) => entry,
+                }
             };
 
             match meta {
@@ -1513,7 +1762,7 @@ impl Kernel {
                     // an orphan.  Symmetric with sys_stat / sys_readdir
                     // which already merge backend results when the
                     // metastore has nothing.
-                    if let Some(backend) = route.backend.as_ref() {
+                    if let Some(backend) = route.namespace_backend() {
                         // A DIRECTORY reaches this branch too, and `delete_file` is the
                         // wrong tool for it. `path_local` creates parent directories
                         // physically on write, so a directory that was never mkdir'd has
@@ -1644,7 +1893,7 @@ impl Kernel {
                 // on the next restart/replay. A row WITHOUT a live route
                 // is the normal pre-replay shape and unlinks row-only —
                 // `removed` reflects whether anything actually went away.
-                let removed = self.dlc.unmount(self, path, &zone_id)?;
+                let removed = self.dlc.unmount(self, path, &ctx.zone_id, &zone_id)?;
                 return Ok(SysUnlinkResult {
                     hit: removed,
                     entry_type: DT_MOUNT,
@@ -1684,7 +1933,11 @@ impl Kernel {
         // SysUnlinkResult with that flag.  `None` = not a federation
         // route; fall through to the local VFS-write-lock + backend
         // delete path below.
-        if let Some(hit) = route.via_federation_unlink(self, path) {
+        let peer = match file_owner {
+            Some(_) => None,
+            None => route.via_federation_unlink(self, path),
+        };
+        if let Some(hit) = peer {
             return Ok(SysUnlinkResult {
                 hit,
                 entry_type: entry.entry_type,
@@ -1712,35 +1965,29 @@ impl Kernel {
         // from a failed backend delete are collected by a background GC sweep.
         // The inverse ordering (backend-first) risks deleting bytes while leaving
         // live metadata if the metastore call fails — unrecoverable data loss.
-        let del_res = Self::with_captured_metastore_route(&route, |ms| ms.delete(path))
-            .ok_or_else(|| KernelError::IOError("no metastore wired".into()))
-            .and_then(|r| {
-                r.map_err(|e| {
-                    KernelError::from_metastore(&e, format!("metastore_delete({path}): {e}"))
-                })
-            });
-        match del_res {
-            Ok(true) => {}
+        let entry_type = entry.entry_type;
+        let removed = match file_owner {
+            Some(files) => files.unlink(path),
+            None => match route.metastore.as_deref() {
+                Some(store) => store.delete(path).map(|deleted| deleted.then_some(entry)),
+                None => Err(crate::meta_store::MetaStoreError::IOError(
+                    "no metastore wired".into(),
+                )),
+            },
+        };
+        let entry = match removed {
+            Ok(Some(removed)) => removed,
             other => {
                 self.lock_manager.do_release(lock_handle);
-                other?;
-                return miss(entry.entry_type);
+                other
+                    .map_err(|e| KernelError::from_metastore(&e, format!("unlink({path}): {e}")))?;
+                return miss(entry_type);
             }
-        }
-
-        // 7. Backend delete (PAS only, best-effort after metastore commit).
-        // Errors are not surfaced to the caller — the namespace is already clean
-        // and orphaned bytes are harmless pending GC. CAS backends do not track
-        // content by path; their GC handles unreferenced blobs independently.
-        //
-        // No federation-peer fallback here: the
-        // `via_federation_unlink` short-circuit earlier in this
-        // function already deferred the entire unlink to the peer and
-        // returned, so any path that reaches step 7 has either a local
-        // backend or no peer dispatch is appropriate (e.g. a connector
-        // mount with no Rust backend and no target_zone_id).
-        if let Some(backend) = route.backend.as_ref() {
-            let _ = backend.delete_file(&route.backend_path);
+        };
+        if file_owner.is_none() {
+            if let Some(backend) = route.backend.as_ref() {
+                let _ = backend.delete_file(&route.backend_path);
+            }
         }
 
         // 7b. FDT cleanup — close pre-opened fd (if any).
@@ -1828,14 +2075,54 @@ impl Kernel {
         }))?;
 
         // 2. Route both
-        let old_route = match self.vfs_router.route(old_path, &ctx.zone_id) {
-            Some(r) => r,
+        let old_route = match self
+            .vfs_router
+            .try_route(old_path, &ctx.zone_id)
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
+        {
+            Some(route) => self.capture_metastore_route(route),
             None => return miss(),
         };
-        let new_route = match self.vfs_router.route(new_path, &ctx.zone_id) {
-            Some(r) => r,
+        let new_route = match self
+            .vfs_router
+            .try_route(new_path, &ctx.zone_id)
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
+        {
+            Some(route) => self.capture_metastore_route(route),
             None => return miss(),
         };
+        if old_route.mount_point == new_route.mount_point {
+            if let Some(owner) = file_publisher(&old_route)? {
+                use crate::abc::object_store::RenameOutcome;
+                if !new_route
+                    .metastore
+                    .as_deref()
+                    .is_some_and(|other| std::ptr::addr_eq(owner.namespace(), other))
+                {
+                    return Err(KernelError::WouldBlock("rename mount is changing".into()));
+                }
+                let result = owner
+                    .rename(old_path, new_path)
+                    .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+                let original = match result {
+                    RenameOutcome::Missing => {
+                        return Err(KernelError::FileNotFound(old_path.into()))
+                    }
+                    RenameOutcome::DestinationConflict => {
+                        return Err(KernelError::FileExists(new_path.into()))
+                    }
+                    RenameOutcome::Moved(image) => image,
+                };
+                let is_directory = original.as_ref().is_none_or(|m| m.entry_type == DT_DIR);
+                return self.finish_rename(
+                    old_path,
+                    new_path,
+                    ctx,
+                    is_directory,
+                    original.as_ref(),
+                );
+            }
+        }
 
         // §2.7. Federation-peer mount side effect: when both paths
         // share a placeholder MountEntry (backend=None +
@@ -2116,6 +2403,17 @@ impl Kernel {
         // 10. Release sorted locks
         release_locks(&self.lock_manager, lock1, lock2);
 
+        self.finish_rename(old_path, new_path, ctx, is_directory, old_meta.as_ref())
+    }
+
+    fn finish_rename(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        ctx: &OperationContext,
+        is_directory: bool,
+        old_meta: Option<&FileMetadata>,
+    ) -> Result<SysRenameResult, KernelError> {
         // 11. OBSERVE-phase dispatch (§11 OBSERVE): queue FileRename.
         // Convention (mirrors Python FileEvent for renames): primary
         // `path` is the source, `new_path` is the destination.
@@ -2136,7 +2434,7 @@ impl Kernel {
         // Metastore is the SSOT — its internal cache covers what the
         // legacy dcache used to mirror.
         let (rename_old_etag, rename_old_size, rename_old_version, rename_old_modified_at_ms) =
-            match &old_meta {
+            match old_meta {
                 Some(m) => (
                     m.content_id.clone(),
                     Some(m.size),
@@ -2564,7 +2862,9 @@ impl Kernel {
             }
         };
 
-        let content = backend_read_or_miss(
+        let content = super::native_lookup::optional(
+            src_route.namespace_backend(),
+            &src_meta.path,
             src_route
                 .backend
                 .as_ref()
@@ -2635,9 +2935,9 @@ impl Kernel {
         // Honour parents=True first — the caller may rely on
         // ensure_parent_directories materialising the mount-point's
         // parent path (caught by tests/unit/core/test_mount_directory_creation).
-        if route.backend_path.is_empty() {
+        if route.is_mount_point(path) {
             if parents {
-                self.ensure_parent_directories(path, ctx, &route)?;
+                self.ensure_parent_directories(path, ctx)?;
             }
             return Ok(SysMkdirResult {
                 hit: true,
@@ -2673,7 +2973,7 @@ impl Kernel {
             if explicit_exists {
                 materialize_reference_directory(&route, parents, true)?;
                 if parents {
-                    self.ensure_parent_directories(path, ctx, &route)?;
+                    self.ensure_parent_directories(path, ctx)?;
                 }
                 return Ok(SysMkdirResult {
                     hit: true,
@@ -2685,8 +2985,7 @@ impl Kernel {
         // 4. A local reference must exist before publishing its inode. Other
         // backends retain their metadata-only directory semantics.
         if route
-            .backend
-            .as_ref()
+            .namespace_backend()
             .and_then(|backend| backend.resolve_physical_path(&route.backend_path))
             .is_some()
         {
@@ -2700,7 +2999,7 @@ impl Kernel {
 
         // 5. Ensure parent directories
         if parents {
-            self.ensure_parent_directories(path, ctx, &route)?;
+            self.ensure_parent_directories(path, ctx)?;
         }
 
         // 6. Create directory metadata in metastore (per-mount or global) — full path
@@ -2736,49 +3035,49 @@ impl Kernel {
         })
     }
 
-    /// Walk up `path` creating missing parent directory metadata.
-    ///
-    /// Metastore is keyed by full paths, so we walk the global path
-    /// directly — no separate zone_path traversal needed.
+    /// Create missing ancestor records in the metastore that owns each path.
     fn ensure_parent_directories(
         &self,
         path: &str,
         ctx: &OperationContext,
-        route: &crate::vfs_router::RouteResult,
     ) -> Result<(), KernelError> {
-        // Walk up path from parent to root, collecting missing dirs.
-        let mut cur = path;
-        let mut to_create: Vec<String> = Vec::new();
-        loop {
-            match cur.rfind('/') {
-                Some(0) | None => break,
-                Some(pos) => {
-                    cur = &path[..pos];
-                    if cur.is_empty() || cur == contracts::VFS_ROOT {
-                        break;
-                    }
-                    let exists = self
-                        .with_metastore_route(route, |ms| ms.exists(cur))
-                        .transpose()
-                        .map_err(|e| {
-                            KernelError::from_metastore(&e, format!("mkdir parent({cur}): {e}"))
-                        })?
-                        .unwrap_or(true);
-                    if !exists {
-                        to_create.push(cur.to_string());
-                    } else {
-                        break; // Existing parent found, stop
-                    }
+        let mut current = path;
+        let mut missing = Vec::new();
+        while let Some((parent, _)) = current.rsplit_once('/') {
+            if parent.is_empty() {
+                break;
+            }
+            let route = self
+                .vfs_router
+                .try_route(parent, &ctx.zone_id)
+                .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+            if let Some(route) = &route {
+                let (_, surface) =
+                    crate::vfs_router::extract_zone_from_canonical(&route.mount_point);
+                if surface == parent {
+                    break;
                 }
             }
+            let store = route
+                .as_ref()
+                .and_then(|r| r.metastore.clone())
+                .or_else(|| self.boot_metastore());
+            let Some(store) = store else { break };
+            if store.exists(parent).map_err(|e| {
+                KernelError::from_metastore(&e, format!("mkdir parent({parent}): {e}"))
+            })? {
+                break;
+            }
+            let zone = route
+                .map(|r| r.zone_id)
+                .unwrap_or_else(|| ctx.zone_id.clone());
+            missing.push((parent, zone, store));
+            current = parent;
         }
-
-        // Create from shallowest to deepest
-        for dir in to_create.into_iter().rev() {
-            let dir_ref = dir.as_str();
+        for (parent, zone, store) in missing.into_iter().rev() {
             let meta = self.build_metadata(
-                dir_ref,
-                &ctx.zone_id,
+                parent,
+                &zone,
                 DT_DIR,
                 0,
                 None,
@@ -2788,11 +3087,9 @@ impl Kernel {
                 None,
                 None,
             );
-            self.with_metastore_route(route, |ms| ms.put(dir_ref, meta))
-                .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?
-                .map_err(|e| {
-                    KernelError::from_metastore(&e, format!("metastore_put({dir_ref}): {e}"))
-                })?;
+            store.put(parent, meta).map_err(|e| {
+                KernelError::from_metastore(&e, format!("mkdir parent({parent}): {e}"))
+            })?;
         }
         Ok(())
     }
@@ -2899,7 +3196,7 @@ impl Kernel {
         //
         // Order is the fix as much as the check: the metastore is the SSOT, so if the
         // backend still has the directory, the row must stay and say so.
-        if let Some(backend) = route.backend.as_ref() {
+        if let Some(backend) = route.namespace_backend() {
             match backend.rmdir(&route.backend_path, recursive) {
                 Ok(()) => {}
                 // Never had it, or a backend with no directory concept at all
@@ -3078,13 +3375,12 @@ impl Kernel {
             }
         }
 
-        // 2. Route all paths (single lock acquisition on mount table via read lock)
-        let global_store = self.metastore.read().clone();
-        let mut routes = Vec::with_capacity(n);
-        for req in reqs {
-            let route = self.vfs_router.route(&req.path, &ctx.zone_id);
-            routes.push(route);
-        }
+        // Keep a failed route with its request so other items can still commit.
+        let global_store = self.boot_metastore();
+        let routes: Vec<_> = reqs
+            .iter()
+            .map(|req| self.file_route(&req.path, ctx))
+            .collect();
 
         // 3. Sorted VFS lock acquisition for all paths
         let mut lock_handles: Vec<u64> = vec![0; n];
@@ -3094,7 +3390,7 @@ impl Kernel {
             indices.sort_by(|a, b| reqs[*a].path.cmp(&reqs[*b].path));
 
             for idx in indices {
-                if routes[idx].is_some() && pre_errors[idx].is_none() {
+                if matches!(routes[idx], Ok(Some(_))) && pre_errors[idx].is_none() {
                     lock_handles[idx] = self.lock_manager.blocking_acquire(
                         &reqs[idx].path,
                         LockMode::Write,
@@ -3118,9 +3414,13 @@ impl Kernel {
             }
 
             let route = match route_opt {
-                Some(r) => r,
-                None => {
+                Ok(Some(r)) => r,
+                Ok(None) => {
                     results.push(Ok(write_miss()));
+                    continue;
+                }
+                Err(error) => {
+                    results.push(Err(error.clone()));
                     continue;
                 }
             };
@@ -3138,6 +3438,23 @@ impl Kernel {
             // semantics: a failure only taints that item's result, not the
             // whole batch.
             let effective_content = replacements[i].as_deref().unwrap_or(&req.content);
+            let publisher = match file_publisher(route) {
+                Ok(publisher) => publisher,
+                Err(error) => {
+                    results.push(Err(error));
+                    continue;
+                }
+            };
+            if let Some(publisher) = publisher {
+                results.push(self.publish_regular_file(
+                    publisher,
+                    &req.path,
+                    &route.zone_id,
+                    effective_content,
+                    req.offset,
+                ));
+                continue;
+            }
             let store = route.metastore.as_deref().or(global_store.as_deref());
             if route.backend.is_some() && store.is_none() {
                 results.push(Err(KernelError::IOError("no metastore wired".into())));
@@ -3290,16 +3607,19 @@ impl Kernel {
     ///
     /// Called by `sys_read` when `reqs.len() > 1`. Uses
     /// `read_batch_max_aggregate_bytes` from kernel config as the DoS cap.
-    fn sys_read_batch_impl(
+    fn sys_read_batch_impl<T: From<SysReadResult>>(
         &self,
         reqs: &[crate::kernel::ReadRequest],
         ctx: &OperationContext,
-    ) -> Vec<Result<SysReadResult, KernelError>> {
+        native: Option<SelectSource<'_, T>>,
+        mode: ReadMode,
+    ) -> Vec<Result<T, KernelError>> {
+        let declared_namespace = self.vfs_router.mount_namespace.get().is_some();
         let n = reqs.len();
-        let mut results: Vec<Option<Result<SysReadResult, KernelError>>> =
-            (0..n).map(|_| None).collect();
+        let mut results: Vec<Option<Result<T, KernelError>>> = (0..n).map(|_| None).collect();
         let mut resolved: Vec<Option<ResolvedRead>> = (0..n).map(|_| None).collect();
 
+        let mut views = BatchFileViews::default();
         // Phase A — validate, permission, route, metadata lookup.
         for (i, req) in reqs.iter().enumerate() {
             // 1. Path validation
@@ -3307,52 +3627,62 @@ impl Kernel {
                 results[i] = Some(Err(e));
                 continue;
             }
-            // 2. Permission gate
-            if let Err(e) = self.check_permission(&req.path, Permission::Read, ctx) {
-                results[i] = Some(Err(e));
+            if self.trie.lookup(&req.path).is_some() {
+                results[i] = Some(Err(KernelError::FileNotFound(req.path.clone())));
                 continue;
             }
-            // 3. Routing
-            let route = match self.vfs_router.route(&req.path, &ctx.zone_id) {
-                Some(r) => r,
-                None => {
-                    results[i] = Some(Err(KernelError::FileNotFound(req.path.clone())));
+            let cursor = ReadCursor {
+                hops: 1,
+                timeout_ms: req.timeout_ms,
+                range: req.range(),
+                mode,
+            };
+            let route = match self.admit_read_location(&req.path, ctx, cursor, native) {
+                Ok(ReadLocation::Local(Ok(route))) => route,
+                Ok(ReadLocation::Local(Err(error))) => {
+                    results[i] = Some(Err(error));
+                    continue;
+                }
+                Ok(ReadLocation::Selected(read)) => {
+                    results[i] = Some(Ok(read));
+                    continue;
+                }
+                Err(error) => {
+                    results[i] = Some(Err(error));
                     continue;
                 }
             };
-            // Capture the global fallback too: later mount/global changes
-            // cannot pair another store's policy or metadata with this backend.
-            let route = self.capture_metastore_route(route);
-            // Native INTERCEPT PRE hooks (§11 native hooks) — must fire
-            // PER PATH before coalescing so ReBAC permission_hook and
-            // audit hooks see every request's identity, not just the
-            // lead's.
-            let hook_id = HookIdentity {
-                user_id: ctx.user_id.clone(),
-                zone_id: ctx.zone_id.clone(),
-                agent_id: ctx.agent_id.clone().unwrap_or_default(),
-                is_admin: ctx.is_admin,
-            };
-            if let Err(e) = self.dispatch_native_pre(&HookContext::Read(ReadHookCtx {
-                path: req.path.clone(),
-                identity: hook_id,
-                content: None,
-                content_id: None,
-            })) {
-                results[i] = Some(Err(e));
-                continue;
-            }
             if let Err(error) = self.check_unscoped_content_io(&req.path, &route) {
                 results[i] = Some(Err(error));
                 continue;
             }
-            let entry = match read_metadata(route.metastore.as_deref(), &req.path) {
+            let view = match views.get(&route) {
+                Ok(view) => view,
+                Err(error) => {
+                    results[i] = Some(Err(error));
+                    continue;
+                }
+            };
+            let mount = ReadMount {
+                route,
+                view,
+                declared_namespace,
+            };
+            let entry = match mount.metadata(&req.path) {
                 Ok(entry) => entry,
                 Err(error) => {
                     results[i] = Some(Err(error));
                     continue;
                 }
             };
+            if matches!(mode, ReadMode::Device(_))
+                && entry
+                    .as_ref()
+                    .is_some_and(|row| row.entry_type != crate::meta_store::DT_LINK)
+            {
+                results[i] = Some(Err(device_path_error(&req.path)));
+                continue;
+            }
             if entry
                 .as_ref()
                 .is_some_and(|m| matches!(m.entry_type, DT_PIPE | DT_STREAM))
@@ -3364,7 +3694,7 @@ impl Kernel {
                 continue;
             }
             // An empty range still needs a successful lookup and access checks.
-            if req.len == Some(0) {
+            if req.len == Some(0) && mount.view.is_none() {
                 if let Some(m) = entry.as_ref() {
                     if m.entry_type != crate::meta_store::DT_LINK {
                         results[i] = Some(Ok(SysReadResult {
@@ -3374,12 +3704,32 @@ impl Kernel {
                             gen: m.gen,
                             entry_type: m.entry_type,
                             stream_next_offset: None,
-                        }));
+                        }
+                        .into()));
                         continue;
                     }
                 }
             }
-            resolved[i] = Some(ResolvedRead { route, entry });
+            resolved[i] = Some(ResolvedRead { mount, entry });
+        }
+
+        if let Some(select) = native {
+            self.prepare_registered_batch_misses(
+                reqs,
+                ctx,
+                &mut resolved,
+                &mut results,
+                select,
+                mode,
+            );
+        }
+
+        if matches!(mode, ReadMode::Device(_)) {
+            return results
+                .into_iter()
+                .zip(reqs)
+                .map(|(item, req)| item.unwrap_or_else(|| Err(device_path_error(&req.path))))
+                .collect();
         }
 
         // Aggregate-bytes cap from kernel config.
@@ -3414,12 +3764,13 @@ impl Kernel {
                     reject.push(i);
                     continue;
                 }
-                let cid = meta.content_id.clone().unwrap_or_default();
-                let blob_size = meta.size as usize;
+                let cid = meta.content_id.as_deref().unwrap_or_default();
+                let key = r.group_key(&reqs[i], cid);
+                let span = key.range.within(meta.size);
+                let blob_size = usize::try_from(span.end - span.start).unwrap_or(usize::MAX);
                 if cid.is_empty() {
                     declared = declared.saturating_add(blob_size);
                 } else {
-                    let key = r.group_key(&cid);
                     let prev = sizes.entry(key).or_insert(0);
                     if blob_size > *prev {
                         declared = declared.saturating_add(blob_size - *prev);
@@ -3462,10 +3813,16 @@ impl Kernel {
                 .as_ref()
                 .and_then(|e| e.content_id.as_deref())
                 .unwrap_or("");
-            if cid.is_empty() || r.route.metastore.is_none() || r.route.backend.is_none() {
+            if cid.is_empty()
+                || r.mount.route.metastore.is_none()
+                || (r.mount.view.is_none() && r.mount.route.backend.is_none())
+            {
                 singletons.push(i);
             } else {
-                groups.entry(r.group_key(cid)).or_default().push(i);
+                groups
+                    .entry(r.group_key(&reqs[i], cid))
+                    .or_default()
+                    .push(i);
             }
         }
 
@@ -3473,14 +3830,22 @@ impl Kernel {
         use rayon::prelude::*;
 
         enum Unit {
-            Group { indices: Vec<usize> },
-            Singleton { idx: usize },
+            Group {
+                indices: Vec<usize>,
+                range: contracts::FileRange,
+            },
+            Singleton {
+                idx: usize,
+            },
         }
 
         let group_vec: Vec<(ReadGroup, Vec<usize>)> = groups.into_iter().collect();
         let mut units: Vec<Unit> = Vec::with_capacity(group_vec.len() + singletons.len());
-        for (_key, indices) in group_vec {
-            units.push(Unit::Group { indices });
+        for (key, indices) in group_vec {
+            units.push(Unit::Group {
+                indices,
+                range: key.range,
+            });
         }
         for i in singletons {
             units.push(Unit::Singleton { idx: i });
@@ -3496,62 +3861,71 @@ impl Kernel {
                     Vec::with_capacity(chunk.len() * 2);
                 for unit in chunk {
                     match unit {
-                        Unit::Group { indices } => {
+                        Unit::Group { indices, range } => {
                             let lead = indices[0];
                             let req = &reqs[lead];
                             let lead_route = &resolved[lead]
                                 .as_ref()
                                 .expect("resolved set in Phase A")
-                                .route;
-                            let shared = self.sys_read_content_only(&req.path, ctx, lead_route);
-                            let lead_cid = shared.as_ref().ok().and_then(|r| r.content_id.clone());
+                                .mount;
+                            let shared =
+                                self.sys_read_content_only(&req.path, ctx, lead_route, *range);
                             for &i in indices.iter() {
-                                let consumer_route = resolved
-                                    .get(i)
-                                    .and_then(|o| o.as_ref())
-                                    .map(|r| &r.route)
-                                    .expect("resolved set in Phase A");
+                                let consumer =
+                                    resolved[i].as_ref().expect("resolved set in Phase A");
+                                let consumer_route = &consumer.mount;
                                 // A path may have been enrolled since Phase A.
                                 // Recheck its own policy before sharing any bytes,
                                 // even when an ordinary path leads the group.
-                                if let Err(error) =
-                                    self.check_unscoped_content_io(&reqs[i].path, consumer_route)
+                                if let Err(error) = self
+                                    .check_unscoped_content_io(&reqs[i].path, &consumer_route.route)
                                 {
                                     local.push((i, Err(error)));
                                     continue;
                                 }
+                                let window = if *range == contracts::FileRange::WHOLE {
+                                    reqs[i].range()
+                                } else {
+                                    contracts::FileRange::WHOLE
+                                };
                                 if i == lead {
-                                    local.push((i, clone_read_result(&shared, req, None)));
+                                    local.push((i, clone_read_result(&shared, window, None)));
                                     continue;
                                 }
-                                let fresh_meta = match read_metadata(
-                                    consumer_route.metastore.as_deref(),
-                                    &reqs[i].path,
-                                ) {
+                                let fresh_meta = match consumer_route.metadata(&reqs[i].path) {
                                     Ok(entry) => entry,
                                     Err(error) => {
                                         local.push((i, Err(error)));
                                         continue;
                                     }
                                 };
-                                let consumer_cid =
-                                    fresh_meta.as_ref().and_then(|m| m.content_id.as_deref());
-                                let bytes_match = match (&lead_cid, consumer_cid) {
-                                    (Some(l), Some(c)) => l == c,
+                                let bytes_match = match (&shared, &fresh_meta) {
+                                    (Ok(read), Some(meta))
+                                        if read.content_id.is_some()
+                                            && read.content_id == meta.content_id =>
+                                    {
+                                        // For another offset of the same path, preserve the
+                                        // generation and writer of the observed read.
+                                        req.path != reqs[i].path
+                                            || (consumer.entry.as_ref() == Some(meta)
+                                                && read.gen == meta.gen
+                                                && read.entry_type == meta.entry_type)
+                                    }
                                     _ => false,
                                 };
                                 if bytes_match {
                                     local.push((
                                         i,
-                                        clone_read_result(&shared, &reqs[i], fresh_meta.as_ref()),
+                                        clone_read_result(&shared, window, fresh_meta.as_ref()),
                                     ));
                                 } else {
                                     let r = self.sys_read_content_only(
                                         &reqs[i].path,
                                         ctx,
                                         consumer_route,
+                                        reqs[i].range(),
                                     );
-                                    local.push((i, slice_read_result(r, &reqs[i])));
+                                    local.push((i, r));
                                 }
                             }
                         }
@@ -3560,9 +3934,9 @@ impl Kernel {
                             let route = &resolved[*idx]
                                 .as_ref()
                                 .expect("resolved set in Phase A")
-                                .route;
-                            let r = self.sys_read_content_only(&req.path, ctx, route);
-                            local.push((*idx, slice_read_result(r, req)));
+                                .mount;
+                            let r = self.sys_read_content_only(&req.path, ctx, route, req.range());
+                            local.push((*idx, r));
                         }
                     }
                 }
@@ -3571,414 +3945,31 @@ impl Kernel {
             .collect();
 
         for (i, r) in scattered {
-            results[i] = Some(r);
+            results[i] = Some(r.map(T::from));
         }
 
         results.into_iter().map(|o| o.unwrap()).collect()
     }
 
-    /// List immediate children of a directory path via the routed metastore.
-    ///
-    /// When `is_admin` is false and `zone_id` is not ROOT_ZONE_ID, entries
-    /// are filtered to only include those belonging to the caller's zone or
-    /// the root zone (global namespace).
-    ///
-    /// Returns Vec of (child_path, entry_type) tuples.
-    /// Peer-dispatch entry for the `NexusVFSService.Readdir` handler when
-    /// `ReaddirRequest.from_peer` is set (a federation dispatch from
-    /// another node — see `via_federation_readdir` / `peer_list_dir`).
-    ///
-    /// Behaviourally identical to [`Self::sys_readdir`]. It was a
-    /// distinct variant only to disable the `peer_list_dir` readdir
-    /// fan-out and break ping-pong; that fan-out was removed with the
-    /// metadata-sync cutover (metastore is now authoritative for
-    /// cross-node existence, so a backed node never needs to probe
-    /// peers on readdir), leaving this as a named alias the gRPC handler
-    /// keeps calling to document "this readdir is serving a peer".
-    /// Serving a peer's readdir still runs the on-access seed in
-    /// `sys_readdir`, so a peer that lists us discovers-and-materialises
-    /// our out-of-band content into the replicated metastore in one hop.
-    ///
-    /// Single-level by construction: a federation fan-out (`from_peer`)
-    /// rebases exactly one directory level per hop in
-    /// `via_federation_readdir`, so recursive/limit — a direct-client
-    /// `ReaddirOpts` feature — has no valid meaning on this path and is
-    /// deliberately not plumbed through (a recursive peer result would be
-    /// mis-rebased). Cross-mount recursive descent is a separate axis (see
-    /// [`crate::kernel::syscall::ReaddirOpts`]).
+    /// Serve a peer's one-level lookup from this node. A completed local scan
+    /// may return no entries. An unavailable directory authority returns its error.
     pub fn sys_readdir_peer_dispatch(
         &self,
         parent_path: &str,
         zone_id: &str,
         is_admin: bool,
-    ) -> Vec<(String, u8)> {
-        self.sys_readdir(
-            parent_path,
-            zone_id,
-            is_admin,
-            crate::kernel::syscall::ReaddirOpts::default(),
-        )
-    }
-
-    /// The directories a row at `path` implies, as segments relative to a listing
-    /// rooted at `global_prefix`: under `/agents/`, a row at
-    /// `/agents/deep/conversations/x` implies `deep`, and recursively also
-    /// `deep/conversations`.
-    ///
-    /// # Why a listing derives these instead of reading them
-    ///
-    /// A write plants the LEAF's row only, so `/a/b/c` leaves `b` with no row of its
-    /// own — while `b` still STATS as a directory, because `sys_stat` resolves a
-    /// path rather than consulting its parent's listing. Filtering the prefix scan
-    /// to rows at exactly one level therefore answered "is this a directory" and "is
-    /// it listed in its parent" differently, and nothing could reconcile the second:
-    /// `sys_setattr(DT_DIR)` on an entry that already resolves is a no-op, so the
-    /// caller that noticed had no move. Live, that made an agent whose subtree was
-    /// first touched deep — a peer writing `/agents/<name>/conversations/<peer>` —
-    /// permanently absent from `readdir /agents` on that node while `stat` found it
-    /// from either machine, so two nodes listed two different sets.
-    ///
-    /// Derived rather than planted on write, deliberately: membership becomes a
-    /// FUNCTION of the rows that exist instead of a second stored fact that can
-    /// disagree with them, the write path stays one row per write, nothing has to be
-    /// backfilled for the rows already on disk, and a read path adds no raft
-    /// traffic. The rows are in hand — the caller's scan returned them — so the cost
-    /// is a segment walk over rows deeper than the listing.
-    ///
-    /// Segments are BORROWED from `path` so a caller can compare before it
-    /// allocates. A recursive listing wants every level, because it reports a
-    /// subtree and a subtree with holes is the same defect one level down; a
-    /// single-level listing wants only the first, which is the only one that is a
-    /// child of that listing.
-    fn implied_relative_dirs<'p>(
-        global_prefix: &str,
-        path: &'p str,
-        recursive: bool,
-    ) -> impl Iterator<Item = &'p str> {
-        // `get`, not a slice: a caller that asks about a path shorter than the
-        // prefix gets an empty iterator rather than a panic on a char boundary.
-        let rest = path.get(global_prefix.len()..).unwrap_or_default();
-        let levels = if recursive { usize::MAX } else { 1 };
-        rest.match_indices('/')
-            .map(move |(off, _)| &rest[..off])
-            .take(levels)
-    }
-
-    /// Merge ONE mount's listing into `seen` — the metastore prefix scan plus
-    /// the backend `list_dir` / federation `via_federation_readdir` union.
-    /// Factored out of [`Self::sys_readdir`] so a recursive scan can call it
-    /// once per mount it descends into (the covering mount, then each nested
-    /// local mount — see `child_mounts_under`).
-    ///
-    /// `scan_root` is the global path being enumerated (the readdir root, or a
-    /// nested mount point). `recursive` keeps the whole subtree from the ONE
-    /// metastore prefix scan instead of just direct children.
-    fn scan_mount_into(
-        &self,
-        route: &crate::vfs_router::RouteResult,
-        scan_root: &str,
-        recursive: bool,
-        seen: &mut std::collections::BTreeMap<String, (u8, Option<String>)>,
-    ) {
-        let global_prefix = if scan_root == contracts::VFS_ROOT {
-            contracts::VFS_ROOT.to_string()
-        } else {
-            format!("{}/", scan_root)
-        };
-        let parent_for_join = if scan_root == contracts::VFS_ROOT {
-            ""
-        } else {
-            scan_root.trim_end_matches('/')
-        };
-
-        // A store that cannot be read is reported, not silently folded into "this
-        // directory is empty".
-        //
-        // # Why this WARNs instead of returning an error (#345)
-        //
-        // `sys_readdir` returns a `Vec`, and making it a `Result` is not a local
-        // change: 35 call sites, the async mirror, the gRPC handler — and the plugin
-        // ABI, which is a C dispatch seam. Widening an infra ABI to carry an error
-        // most callers cannot act on is the wrong trade, so the syscall keeps its
-        // shape and the failure becomes VISIBLE here, naming the prefix and the
-        // error, where before it produced an empty listing and no trace at all.
-        //
-        // That leaves one thing this cannot fix: a REMOTE caller still cannot tell
-        // "empty" from "unreadable", because the distinction has to cross the wire to
-        // reach it. That is a `ReaddirResponse` field, not a syscall return type —
-        // decided rather than left open, so the next person does not re-derive it.
-        //
-        // Also note the merge semantics this respects: one mount failing does not
-        // invalidate the others, so the listing continues with what the remaining
-        // mounts hold rather than collapsing to nothing.
-        let listing = self.with_metastore_route(route, |ms| match ms.list(&global_prefix) {
-            Ok(rows) => Some(rows),
-            Err(e) => {
-                tracing::warn!(
-                    prefix = %global_prefix,
-                    error = %e,
-                    "metastore listing failed — this directory's entries from that store \
-                     are MISSING from the result, not absent from the namespace"
-                );
-                None
-            }
-        });
-        if let Some(ms_children) = listing {
-            let parent_depth = global_prefix.matches('/').count();
-            let local_address = self.self_address.read().clone();
-            let has_local_references = route
-                .backend
-                .as_ref()
-                .and_then(|backend| backend.resolve_physical_path(""))
-                .is_some();
-            // Directories that exist because something below them does — see
-            // [`implied_relative_dirs`] for why a listing derives them instead of
-            // reading rows that a write never planted.
-            let mut implied: Vec<(String, Option<String>)> = Vec::new();
-            let mut last_implied = String::new();
-            for meta in ms_children.into_iter().flatten() {
-                if !meta.path.starts_with(&global_prefix) {
-                    continue;
-                }
-                // A stored generation describes the last Nexus write; it
-                // does not prove that its reference still exists on disk.
-                // Do not delete the row (or propose a Raft mutation) merely
-                // because a shell removed the file. Revalidate the read view.
-                let child_route = (has_local_references && meta.entry_type == DT_REG)
-                    .then(|| self.vfs_router.route(&meta.path, &route.zone_id))
-                    .flatten();
-                let entry_type = if let Some(child_route) = child_route {
-                    match reference_file_metadata(&child_route, &meta, local_address.as_deref()) {
-                        Some(Ok(metadata)) => {
-                            if metadata.is_dir {
-                                DT_DIR
-                            } else {
-                                DT_REG
-                            }
-                        }
-                        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                            continue;
-                        }
-                        _ => meta.entry_type,
-                    }
-                } else {
-                    meta.entry_type
-                };
-                let depth = meta.path.matches('/').count();
-                if depth > parent_depth {
-                    for rel in Self::implied_relative_dirs(&global_prefix, &meta.path, recursive) {
-                        // `list` hands back sorted paths, so every row under one
-                        // subtree arrives contiguously, and comparing the BORROWED
-                        // segment first makes a whole subtree cost one allocation
-                        // instead of one per row. Purely a saving: out-of-order rows
-                        // yield duplicates, which the `or_insert` below absorbs.
-                        if rel == last_implied {
-                            continue;
-                        }
-                        last_implied.clear();
-                        last_implied.push_str(rel);
-                        implied.push((format!("{global_prefix}{rel}"), meta.zone_id.clone()));
-                    }
-                }
-                // Single-level keeps direct children only (same depth as the
-                // prefix + 1 segment); recursive keeps the whole subtree the
-                // one prefix scan already returned — that is the round-trip
-                // collapse (one server-side scan vs O(dirs) client calls).
-                if !recursive && depth != parent_depth {
-                    continue;
-                }
-                seen.entry(meta.path).or_insert((entry_type, meta.zone_id));
-            }
-            // After the stored rows, never before: a real entry is authoritative
-            // about its own type, and a derived one must not mask it just because
-            // a deeper row happened to be scanned first.
-            for (path, zone_id) in implied {
-                seen.entry(path).or_insert((DT_DIR, zone_id));
-            }
-        }
-
-        // Backend list_dir merge (all backend types uniformly).
-        // CAS/S3/GCS return Err(NotSupported) → ignored.  Path-local
-        // returns disk entries, external connectors return API results.
-        // No ABC leak: kernel treats every backend the same.
-        //
-        // The union pulls backend entries INTO the readdir result (`seen`)
-        // so a node lists its own out-of-band content immediately, before
-        // the metastore carries a row for it (list-your-writes, no gap).
-        //
-        // For an ARMED mount (a backend that receives content out-of-band,
-        // e.g. a LocalConnector — see `crate::core::metadata_sync`), this is
-        // also the sync's on-access trigger: a child present in the backend
-        // listing but absent from the metastore is freshly-arrived
-        // out-of-band content, so we propose its authoritative row
-        // synchronously here via the same idempotent `observe_backend_entry`
-        // atom the initial walk and the periodic reconcile use. That stamps
-        // `last_writer` and lets a peer see the entry through raft-replicated
-        // `metastore.list` at once, without waiting for the next reconcile
-        // tick. Gated + cheap: entries the metastore pass already carried
-        // cost only the `contains_key` check; a non-armed mount runs none of
-        // this (no `is_sync_armed` follow-through, no stat, no propose).
-        if let Some(Ok(backend_entries)) = route
-            .backend
-            .as_ref()
-            .map(|b| b.list_dir(&route.backend_path))
-        {
-            let armed = self.dlc.is_sync_armed(&route.mount_point);
-            for name in backend_entries {
-                let is_dir = name.ends_with('/');
-                let clean = name.trim_end_matches('/');
-                if clean.is_empty() {
-                    continue;
-                }
-                let etype = if is_dir { DT_DIR } else { DT_REG };
-                let child_path = format!("{}/{}", parent_for_join, clean);
-                // Was this child already carried by the metastore pass? If
-                // so it is seeded — skip the seed entirely (no stat/propose).
-                let already_in_metastore = seen.contains_key(&child_path);
-                seen.entry(child_path.clone())
-                    .or_insert((etype, Some(route.zone_id.clone())));
-                if armed && !already_in_metastore {
-                    // Freshly-discovered out-of-band entry: seed it now,
-                    // keyed on the global path, carrying the backend-relative
-                    // path as `content_id` (what `read_content` resolves) and
-                    // the real byte size for DT_REG (POSIX `read()`
-                    // short-circuits on `st_size == 0`). Identical row shape
-                    // to what the reconcile walk would propose, so the two
-                    // triggers converge idempotently on the same row.
-                    let backend_rel = if route.backend_path.is_empty() {
-                        clean.to_string()
-                    } else {
-                        format!("{}/{}", route.backend_path.trim_end_matches('/'), clean)
-                    };
-                    let (size, content_id) = if is_dir {
-                        (0, None)
-                    } else {
-                        let size = route
-                            .backend
-                            .as_ref()
-                            .and_then(|b| b.stat(&backend_rel).ok())
-                            .map(|s| s.size)
-                            .unwrap_or(0);
-                        (size, Some(backend_rel))
-                    };
-                    self.observe_backend_entry(
-                        &child_path,
-                        etype,
-                        &route.zone_id,
-                        size,
-                        content_id,
-                    );
-                }
-            }
-        } else if let Some(entries) = route.via_federation_readdir(self, scan_root) {
-            // Federation peer dispatch: no local backend for this
-            // mount, but the routing entry's `target_zone_id` says the
-            // SSOT lives on a peer.  `via_federation_readdir` returns
-            // `Some(entries)` (possibly empty for a real empty dir on
-            // the peer) when this route is a federation-peer-mount,
-            // `None` otherwise — the `else if let` collapses the
-            // is-peer-mount predicate and the dispatch into a single
-            // step.  Same dispatch helper sys_stat / sys_unlink use:
-            // iterate non-self voters, break on first hit.
-            //
-            // Single-level: the peer probe (`from_peer`) is single-level by
-            // construction, so a recursive readdir descends into a federation
-            // mount only to its own top level here (a recursive peer result
-            // would be mis-rebased one directory level per hop). No
-            // readdir-time peer fan-out otherwise — a backed node's own
-            // metastore is authoritative for its content (on-access seed +
-            // periodic reconcile in `crate::core::metadata_sync`), so its
-            // raft-replicated `metastore.list` already carries every entry it
-            // can route to.
-            for (peer_path, etype) in entries {
-                // Peer returns absolute peer paths; rebase to the
-                // local global namespace by stripping the peer's
-                // mount root and re-prepending `parent_for_join`.
-                let basename = peer_path.rsplit('/').next().unwrap_or(&peer_path);
-                if basename.is_empty() {
-                    continue;
-                }
-                let child_path = format!("{}/{}", parent_for_join, basename);
-                seen.entry(child_path)
-                    .or_insert((etype, Some(route.zone_id.clone())));
-            }
-        }
+    ) -> Result<Vec<(String, u8)>, KernelError> {
+        self.try_directory_entries(parent_path, zone_id, is_admin, DirectoryScan::Peer(None))
     }
 
     pub fn sys_readdir(
         &self,
-        parent_path: &str,
-        zone_id: &str,
+        path: &str,
+        zone: &str,
         is_admin: bool,
         opts: crate::kernel::syscall::ReaddirOpts,
     ) -> Vec<(String, u8)> {
-        if validate_path_fast(parent_path).is_err() {
-            return Vec::new();
-        }
-        // Callers pass either "/local" or "/local/" — normalize the trailing
-        // slash off before routing so prefix comparisons don't produce double
-        // slashes (which silently return no children).
-        let normalized = if parent_path != "/" && parent_path.ends_with('/') {
-            parent_path.trim_end_matches('/')
-        } else {
-            parent_path
-        };
-        let route = match self.vfs_router.route(normalized, zone_id) {
-            Some(r) => r,
-            None => return Vec::new(),
-        };
-
-        let needs_zone_filter = !is_admin && zone_id != contracts::ROOT_ZONE_ID;
-
-        // Track (entry_type, zone_id) so we can zone-filter at the end.
-        let mut seen: std::collections::BTreeMap<String, (u8, Option<String>)> =
-            std::collections::BTreeMap::new();
-
-        // 1. The mount covering `parent_path`.
-        self.scan_mount_into(&route, normalized, opts.recursive, &mut seen);
-
-        // 2. Recursive cross-mount descent. A mount's metastore holds only its
-        //    OWN entries, so the covering scan stops at a nested mount's root;
-        //    the nested subtree is reached by scanning each LOCAL child mount
-        //    too (visible in this zone), exactly once, with recursive=true —
-        //    one scan per mount, so no double-count. `child_mounts_under` only
-        //    returns strict descendants, and each nested mount's own nested
-        //    mounts appear in this same flat list, so a single pass covers
-        //    arbitrary nesting without re-entrancy.
-        //
-        //    Boundary (follow-up): recursive descent INTO a federation PEER
-        //    mount stays single-level (see `scan_mount_into`'s federation
-        //    branch); the peer mount's own top level is still surfaced.
-        if opts.recursive {
-            for child in self.vfs_router.child_mounts_under(normalized, zone_id) {
-                if let Some(child_route) = self.vfs_router.route(&child, zone_id) {
-                    self.scan_mount_into(&child_route, &child, true, &mut seen);
-                }
-            }
-        }
-
-        let mut entries: Vec<(String, u8)> = if needs_zone_filter {
-            seen.into_iter()
-                .filter(|(_, (_, entry_zone))| {
-                    let ez = entry_zone.as_deref().unwrap_or(contracts::ROOT_ZONE_ID);
-                    ez == contracts::ROOT_ZONE_ID || ez == zone_id
-                })
-                .map(|(path, (etype, _))| (path, etype))
-                .collect()
-        } else {
-            seen.into_iter()
-                .map(|(path, (etype, _))| (path, etype))
-                .collect()
-        };
-        // `seen` is a BTreeMap, so entries are path-sorted; a limit takes the
-        // lexicographically-first N deterministically. (True streaming/cursor
-        // pagination that also bounds the underlying scan — including the
-        // cross-mount descent — is a follow-up; today each scanned mount
-        // materialises its subtree either way.)
-        if let Some(limit) = opts.limit {
-            entries.truncate(limit);
-        }
-        entries
+        self.directory_entries(path, zone, is_admin, DirectoryScan::Client(opts), &mut None)
     }
 
     /// Existence-aware directory listing — the POSIX-correct composition of
@@ -4014,22 +4005,26 @@ impl Kernel {
         is_admin: bool,
         opts: crate::kernel::syscall::ReaddirOpts,
     ) -> Result<Vec<(String, u8)>, KernelError> {
-        let entries = self.sys_readdir(parent_path, zone_id, is_admin, opts);
+        let entries = self.try_directory_entries(
+            parent_path,
+            zone_id,
+            is_admin,
+            DirectoryScan::Client(opts),
+        )?;
         if entries.is_empty() {
-            // Empty enumeration is ambiguous — resolve existence via the one
-            // authority. Only reached on an empty result, so the common
-            // non-empty listing keeps its exact cost.
-            match self.try_stat(parent_path, zone_id)? {
-                None => return Err(KernelError::FileNotFound(parent_path.to_string())),
-                Some(s) if !s.is_directory => {
-                    return Err(KernelError::InvalidPath(format!(
-                        "not a directory: {parent_path}"
-                    )))
-                }
-                Some(_) => {}
-            }
+            self.check_empty_directory(parent_path, zone_id)?;
         }
         Ok(entries)
+    }
+
+    pub(super) fn check_empty_directory(&self, path: &str, zone: &str) -> Result<(), KernelError> {
+        match self.try_stat(path, zone)? {
+            None => Err(KernelError::FileNotFound(path.to_owned())),
+            Some(s) if !s.is_directory => {
+                Err(KernelError::InvalidPath(format!("not a directory: {path}")))
+            }
+            Some(_) => Ok(()),
+        }
     }
 
     /// Paginated readdir: returns a page of children with cursor-based

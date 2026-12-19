@@ -52,6 +52,10 @@ pub enum RaftError {
     #[error("proposal outcome unknown: {0}")]
     ProposalOutcomeUnknown(String),
 
+    /// A quorum-backed read could not obtain a confirmed view within its deadline.
+    #[error("read barrier timed out")]
+    ReadBarrierTimeout,
+
     /// Proposal timed out waiting for consensus.
     #[error("proposal timed out after {0} seconds")]
     Timeout(u64),
@@ -79,6 +83,14 @@ pub enum RaftError {
     /// The selected storage or membership policy cannot provide an operation.
     #[error("unsupported operation: {0}")]
     UnsupportedOperation(&'static str),
+
+    /// The store is in the format the previous release reads, and its node
+    /// was not allowed to take it out of that format.
+    #[error(
+        "storage upgrade not allowed: the previous release could no longer open this store \
+         (pass --allow-storage-upgrade to permit it)"
+    )]
+    StorageUpgradeNotAllowed,
 
     /// The actor channel was closed (driver dropped).
     #[error("raft actor channel closed")]
@@ -157,6 +169,15 @@ fn replica_lag(index: &Option<u64>, applied: u64) -> String {
 }
 
 impl RaftError {
+    /// Report a driver refusal established before the proposal entered the log.
+    #[cfg(feature = "consensus")]
+    pub(crate) fn before_storage_submission(self) -> Self {
+        match self {
+            Self::NotLeader { .. } | Self::ProposalRejected(_) => self,
+            error => Self::ProposalRejected(error.to_string()),
+        }
+    }
+
     /// Preserve storage admission failures across eager, lazy and join opens.
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn zone_open(

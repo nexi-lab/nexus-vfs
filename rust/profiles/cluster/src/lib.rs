@@ -39,6 +39,17 @@ pub use authorization::CurrentResourceGrants;
 mod csr_cli;
 mod doctor;
 mod enrollment_handoff;
+mod federation_mounts;
+mod file_backup;
+mod file_zone;
+mod founder_mounts;
+mod mount_recovery;
+mod replica_recovery;
+mod zone_inspection;
+use founder_mounts::{
+    declared_mount_targets, parse_founder_subtree, refuse_aliased_subtrees,
+    with_default_replicated_mounts,
+};
 #[cfg(feature = "experimental-managed-agent-csr")]
 mod managed_csr;
 #[cfg(feature = "experimental-managed-agent-csr")]
@@ -74,6 +85,8 @@ use nexus_raft::{TlsFiles, ZoneLoadPolicy, ZoneManager};
 
 const DEFAULT_BIND: &str = "0.0.0.0:2126";
 const TOPOLOGY_TICK: Duration = Duration::from_secs(10);
+/// How often boot looks again for the leader a resident zone is electing.
+const LEADER_POLL: Duration = Duration::from_millis(100);
 /// The time a node process gives its shutdown once it is asked to stop.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
@@ -155,6 +168,11 @@ struct CommonArgs {
         global = true
     )]
     data_dir: PathBuf,
+
+    /// Managed node home with separate host and replica storage. A new serving node
+    /// may initialize an absent home. Existing flat data directories use --data-dir.
+    #[arg(long, global = true, conflicts_with = "data_dir")]
+    node_home: Option<PathBuf>,
 
     /// Escape hatch (R12/D9): allow a founder boot to re-found a zone the
     /// replicated registry records as DELETED. Without it, a stale
@@ -275,6 +293,11 @@ struct CommonArgs {
     )]
     cluster_init_mount: Vec<String>,
 
+    /// Expose a zone subtree on the founder, e.g. `--cluster-init-subtree /shelf=library:/volumes/a`.
+    /// Repeat the option for additional mounts.
+    #[arg(long, value_name = "PATH=ZONE:/SUBTREE", global = true, value_parser = parse_founder_subtree)]
+    cluster_init_subtree: Vec<(String, nexus_raft::zone_manager::MountDecl)>,
+
     /// Disable TLS — plaintext gRPC for local testing only.
     ///
     /// A `--no-tls` start has its own credential plane: API keys live in this
@@ -285,6 +308,29 @@ struct CommonArgs {
     /// TLS plane stay with the TLS starts of the same data dir.
     #[arg(long, env = "NEXUS_NO_TLS", default_value_t = false, global = true)]
     no_tls: bool,
+
+    /// Let this node's zones use storage formats the previous release cannot
+    /// read.
+    ///
+    /// Without it, every zone keeps to the commands and records of that
+    /// release, so its daemon can still open this node's data: the way back
+    /// after an upgrade. With it, a zone leaves the released format the first
+    /// time an operation needs a newer one, and from then on only this release
+    /// or a later one opens that zone. That step is not undone by starting
+    /// without the flag. A zone with several members leaves the released
+    /// format only when every member allows it. A node installed with
+    /// `--node-home` needs no flag: the previous release cannot open it.
+    ///
+    /// The variable takes a word for yes or no. Any other value is an error:
+    /// the step cannot be taken back, so a mistyped "false" must not allow it.
+    #[arg(
+        long,
+        env = "NEXUS_ALLOW_STORAGE_UPGRADE",
+        default_value_t = false,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        global = true
+    )]
+    allow_storage_upgrade: bool,
 
     /// Serve without authenticating anyone: every caller, including one
     /// presenting no token at all, becomes a system admin on this node's VFS.
@@ -389,163 +435,6 @@ struct MountDriverSpec {
     config_json: String,
 }
 
-/// Prefixes a subsystem has declared it needs raft-replicated.
-///
-/// Each subsystem owns its own list; this is the composition root's union of
-/// them. `a2a` declares its addresses ([`a2a::REPLICATED_PREFIXES`]).
-/// [`contracts::SESSIONS_BASE`] is carried here rather than by a crate because
-/// it genuinely has no owner in this repo: the bytes are written by the
-/// sudocode runtime in the OTHER repo, while the mount has to happen here at
-/// boot. `managed_agent` is not its owner either — it has no session-id concept
-/// at all (its AgentRegistry pid IS the session handle), so parking the prefix
-/// there would be inventing an ownership that does not exist.
-fn default_replicated_prefixes() -> impl Iterator<Item = &'static str> {
-    a2a::REPLICATED_PREFIXES
-        .iter()
-        .copied()
-        .chain(std::iter::once(contracts::SESSIONS_BASE))
-}
-
-/// Mount the subsystem-declared replicated prefixes onto the founder's zone,
-/// unless the operator already said where they go.
-///
-/// # Why this exists
-///
-/// An unmounted prefix routes to this node's own SOLO `root` zone (the fallback
-/// in `VFSRouter::route`), which is not replicated. A write there succeeds, a
-/// local read returns it, and the peer never sees it — no error at any layer.
-/// So "the operator forgot a `--cluster-init-mount` line" and "A2A is broken
-/// cross-machine" are the same event, and it is silent. Requiring every
-/// deployment to restate a list that belongs to the subsystems is how that
-/// happens; deriving it is how it stops.
-///
-/// # The three arms, and why the first one is load-bearing
-///
-/// * **No declared zones ⇒ return unchanged.** This is the JOINER (`--peers`
-///   only), and it is not merely "nothing to mount": injecting here would make
-///   `federation_mounts` non-empty, which flips `zones_set` in
-///   `plan_boot_action`, which trips its row-6 split-brain arm ("both `--peers`
-///   AND founder intent") — every joiner would refuse to boot. A joiner must
-///   not need this anyway: it re-derives the whole mount topology from its
-///   peers' `DiscoverZones` on every boot (`reconcile_federation_from_peers`),
-///   so a prefix the founder declares arrives on its own.
-/// * **Exactly one declared zone ⇒ mount the missing prefixes there.** The
-///   unambiguous and overwhelmingly common case: `--cluster-init sharedzone`
-///   alone yields a working A2A.
-/// * **Several declared zones ⇒ return unchanged.** There is no principled way
-///   to pick, and guessing would silently put agent traffic in the wrong
-///   tenant's zone — strictly worse than the operator writing it out.
-///
-/// An operator's explicit entry always wins: this only fills gaps, so
-/// `--cluster-init-mount /agents=other` keeps `/agents` on `other`.
-/// Refuse to boot when two mounts of ONE zone expose overlapping subtrees.
-///
-/// The injected prefixes are disjoint by construction and asserted
-/// (`a_single_declared_zone_mounts_every_declared_prefix`), so this guards the
-/// configuration an OPERATOR can still write: two `--cluster-init-mount` lines
-/// naming the same zone both mean the whole zone, which is exactly the aliasing
-/// nexi-lab/nexus-vfs#361 was about — `/x/win-ai` and `/y/win-ai` become one
-/// key, and `readdir /x` answers with `/y`'s contents.
-///
-/// Refusing rather than warning, because the symptom contains no error: every
-/// write succeeds, every read returns something, and the two namespaces are
-/// quietly the same one. A line in a boot log is not proportionate to a cluster
-/// storing two things in one place.
-///
-/// EQUALITY, not containment, and that boundary was drawn by a real
-/// configuration. Containment is expressible on purpose: a `--cluster-init-mount
-/// /shared=sharedzone` beside the injected `/agents` means "the whole zone here,
-/// and its `/agents` subtree there too" — two paths to one object, which the
-/// operator wrote both of. Refusing that rejected a working deployment. Two
-/// EQUAL subtrees are different: the paths are then indistinguishable
-/// namespaces, and `readdir` of either answers with the other's contents as
-/// though they were its own, which is #361.
-fn refuse_aliased_subtrees(
-    mounts: &std::collections::BTreeMap<String, nexus_raft::zone_manager::MountDecl>,
-) -> anyhow::Result<()> {
-    let declared: Vec<_> = mounts.iter().collect();
-    for (i, (path_a, decl_a)) in declared.iter().enumerate() {
-        for (path_b, decl_b) in declared.iter().skip(i + 1) {
-            if decl_a.zone == decl_b.zone && decl_a.subtree == decl_b.subtree {
-                anyhow::bail!(
-                    "mounts {path_a} and {path_b} both expose subtree {} of zone '{}', so \
-                     the two paths are one key space under two names — a write under either \
-                     is readable under the other, and `readdir` of either answers with \
-                     both. Give them different subtrees, or point them at different zones.",
-                    decl_a.subtree,
-                    decl_a.zone,
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Which subtree of its target zone a mount at `path` exposes.
-///
-/// One rule, shared by the founder and the joiner: a mount at one of the
-/// replicated prefixes exposes that prefix; anything else exposes the whole
-/// zone, which is what `--cluster-init-mount <path>=<zone>` has always meant.
-///
-/// Derived from the PREFIX LIST rather than from the local mount path, and that
-/// distinction is what makes it safe: `default_replicated_prefixes()` is a
-/// compile-time constant every node shares, so a founder and a joiner reach the
-/// same answer without an RPC. Deriving from a local path would not be safe —
-/// `join <peer>:/<zone> <local-path>` lets two nodes mount one zone at
-/// different paths, and they would then disagree about that zone's keys.
-fn replicated_subtree_for(path: &str) -> String {
-    if default_replicated_prefixes().any(|prefix| prefix == path) {
-        path.to_string()
-    } else {
-        contracts::VFS_ROOT.to_string()
-    }
-}
-
-fn with_default_replicated_mounts(
-    declared: &std::collections::BTreeMap<String, String>,
-    init_zones: &[String],
-) -> std::collections::BTreeMap<String, nexus_raft::zone_manager::MountDecl> {
-    use nexus_raft::zone_manager::MountDecl;
-
-    // The subtree follows the PATH, not who wrote the line.
-    //
-    // A mount at one of the replicated prefixes exposes that prefix's subtree
-    // whether this function injected it or an operator spelled it out — and the
-    // documented duet recipe spells all three out
-    // (`NEXUS_CLUSTER_INIT_MOUNTS='/agents=sharedzone,/conversations=sharedzone,…'`),
-    // as do the federation integration tests. Treating an operator's line as
-    // whole-zone made those configurations ALIAS exactly as before while the
-    // injected ones were disjoint, which the boot guard then refused — correctly,
-    // and it is how this was caught.
-    //
-    // Any other path is the whole zone, which is the meaning
-    // `--cluster-init-mount <path>=<zone>` has always had.
-    let mut resolved: std::collections::BTreeMap<String, MountDecl> = declared
-        .iter()
-        .map(|(path, zone)| {
-            (
-                path.clone(),
-                MountDecl::subtree_of(zone, &replicated_subtree_for(path)),
-            )
-        })
-        .collect();
-    let [zone] = init_zones else {
-        return resolved;
-    };
-    // Injected prefixes all land on the SAME zone, so each must say which
-    // subtree of it to expose or they alias: `to_zone_key` strips the mount
-    // prefix, and three mounts exposing the zone's root make `/agents/win-ai`
-    // and `/conversations/win-ai` one key (nexi-lab/nexus-vfs#361 — `readdir
-    // /agents` answered with conversation ids). Carried on the DT_MOUNT record
-    // from here on, so a restart and a joiner re-apply it rather than re-guess.
-    for prefix in default_replicated_prefixes() {
-        resolved
-            .entry(prefix.to_string())
-            .or_insert_with(|| MountDecl::subtree_of(zone, prefix));
-    }
-    resolved
-}
-
 fn parse_mount_driver_spec(raw: &str) -> Result<MountDriverSpec, String> {
     let mut parts = raw.splitn(4, ':');
     let name = parts
@@ -591,6 +480,47 @@ fn parse_mount_driver_spec(raw: &str) -> Result<MountDriverSpec, String> {
 }
 
 impl CommonArgs {
+    fn resolve_node_storage(&mut self, create: bool, serving: bool) -> Result<()> {
+        let root = self.node_home.as_deref().unwrap_or(&self.data_dir);
+        if self.node_home.is_some() && create && !root.try_exists()? {
+            nexus_raft::raft::prepare_empty_node(root, self.root_path.as_deref())?;
+        }
+        let host = nexus_raft::node_storage::host_directory(root)
+            .with_context(|| format!("resolve node storage at {}", root.display()))?;
+        anyhow::ensure!(
+            self.node_home.is_none() || host != root,
+            "--node-home requires a managed node at {}",
+            root.display()
+        );
+        if host != root {
+            anyhow::ensure!(
+                !serving || self.node_home.is_some(),
+                "start this managed node with --node-home {}",
+                root.display()
+            );
+            if let Some(mount) = &self.root_path {
+                nexus_raft::node_storage::validate_serving_root(root, mount)?;
+            }
+            self.node_home = Some(root.to_path_buf());
+            self.data_dir = host;
+        }
+        Ok(())
+    }
+
+    fn inspection_root(&self) -> Result<&std::path::Path> {
+        if let Some(home) = self.node_home.as_deref() {
+            anyhow::ensure!(
+                nexus_raft::node_storage::host_directory(home)? != home,
+                "--node-home requires an existing managed node"
+            );
+        }
+        Ok(self.replicas())
+    }
+
+    fn replicas(&self) -> &std::path::Path {
+        self.node_home.as_deref().unwrap_or(&self.data_dir)
+    }
+
     /// The host directory served at `/`.
     ///
     /// `<data_dir>/rootfs` by default, NOT `<data_dir>/root`: the latter is where
@@ -789,6 +719,30 @@ enum ForeignCaCmd {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// Export independently verified original zone backups into a new recovery directory.
+    StageMountBackup(mount_recovery::staging::Args),
+
+    /// Enroll the original target from its stopped node and confirm its Raft receipt.
+    EnrollMountTarget(mount_recovery::TargetArgs),
+
+    /// Recover original mount grants on a stopped working node using its verified backup.
+    RecoverMounts(mount_recovery::Args),
+
+    /// Publish a stopped file backup on its original physical volume through Raft.
+    PublishFileBackup(file_backup::PublishArgs),
+
+    /// Initialize a new founder data directory with one zone that replicates regular-file bodies.
+    /// The data directory must be absent. Start the daemon with this directory and declare its mount.
+    InitFileZone {
+        /// Name of the new data zone.
+        zone: String,
+    },
+    /// Read the running data zone's quorum-confirmed file publication using this Node's credentials.
+    FilePublication(zone_inspection::Args),
+    /// Read the running zone's quorum-confirmed physical mount target using this Node's credentials.
+    MountTarget(zone_inspection::Args),
+    /// Read the physical mount namespace of this zone through its quorum.
+    MountParent(zone_inspection::Args),
     /// Detach a local subtree into a new federation zone.
     ///
     /// The subtree under `<path>` (in the parent zone) is copied into a
@@ -890,11 +844,6 @@ enum Cmd {
     /// replica lag exist only in its memory, so each zone is read through its
     /// `ZoneStatus` (run in the daemon's environment, as this node).
     Doctor {
-        /// Path to the daemon's data directory (the one passed to
-        /// `--data-dir` at boot).  The doctor walks its subdirectories
-        /// looking for zones (presence of `<zone>/raft/raft.redb`).
-        #[arg(long)]
-        data_dir: PathBuf,
         /// Inspect this zone. A live audit queries its current status directly.
         /// Omitting the selector audits the zones discovered in the data directory.
         #[arg(long)]
@@ -903,6 +852,20 @@ enum Cmd {
         /// lag) instead of the stopped daemon's on-disk state.
         #[arg(long)]
         live: bool,
+        /// Print each stopped replica's physical volume and published mounts at its
+        /// local Raft commit. Select one zone for a single JSON object, or omit
+        /// the selector for an array covering the home.
+        #[arg(long, conflicts_with = "live")]
+        mounts: bool,
+        /// Print the regular-file records and local Raft position of a stopped zone as JSON.
+        #[arg(long, requires = "zone", conflicts_with_all = ["live", "mounts"])]
+        file_records: bool,
+        /// Verify the stopped zone's recorded regular files against trusted backup evidence.
+        #[arg(long, value_name = "MANIFEST", requires = "zone", conflicts_with_all = ["live", "mounts", "file_records"])]
+        verify_file_backup: Option<PathBuf>,
+        /// Verify an original target or the parent and target backups for selected mount paths.
+        #[arg(long, value_name = "MANIFEST", requires = "zone", conflicts_with_all = ["live", "mounts", "file_records", "verify_file_backup"])]
+        verify_mount_backup: Option<PathBuf>,
         /// With `--live`: how long a peer may hold Snapshot/Probe, or an
         /// index stand still behind the commit index, before it alarms.
         #[arg(long, default_value_t = nexus_raft::raft::REPLICATION_STALL.as_secs(), requires = "live")]
@@ -916,9 +879,6 @@ enum Cmd {
     /// leaves the node rejoining its OLD cluster with stale identity. Offline:
     /// run with the daemon stopped. Prints what it would remove unless `--yes`.
     Reset {
-        /// The daemon's data directory (same value passed to `--data-dir`).
-        #[arg(long)]
-        data_dir: PathBuf,
         /// Identity directory holding `identity.json`. Defaults to the platform
         /// user-data path (`%LOCALAPPDATA%\Nexus` / `~/Library/Application
         /// Support/Nexus` / `$XDG_DATA_HOME/nexus`) — the same location the
@@ -1284,13 +1244,52 @@ where
     // program — version, help, usage on a bad flag — names the binary the operator
     // actually ran.
     let matches = Args::command().name(binary_name).get_matches();
-    let args = match Args::from_arg_matches(&matches) {
+    let mut args = match Args::from_arg_matches(&matches) {
         Ok(args) => args,
         // `get_matches` has already handled --help / --version / a bad flag by exiting;
         // reaching here means the derive and the parsed matches disagree, which is a
         // build-time mismatch rather than operator input.
         Err(e) => e.exit(),
     };
+    if matches!(
+        args.cmd,
+        Some(
+            Cmd::Doctor { .. }
+                | Cmd::Reset { .. }
+                | Cmd::RecoverMounts(_)
+                | Cmd::EnrollMountTarget(_)
+                | Cmd::PublishFileBackup(_)
+        )
+    ) && args.common.node_home.is_none()
+    {
+        let selected = matches.subcommand().map(|(_, sub)| sub).unwrap_or(&matches);
+        anyhow::ensure!(
+            selected.value_source("data_dir") == Some(clap::parser::ValueSource::CommandLine),
+            "specify --data-dir or --node-home"
+        );
+    }
+    anyhow::ensure!(
+        !(args.common.node_home.is_some() && matches!(args.cmd, Some(Cmd::ServeUser { .. }))),
+        "--node-home selects cluster storage; serve-user takes its confined --data-dir"
+    );
+    if !matches!(
+        args.cmd,
+        Some(
+            Cmd::InitFileZone { .. }
+                | Cmd::StageMountBackup(_)
+                | Cmd::Doctor { .. }
+                | Cmd::Reset { .. }
+                | Cmd::ServeUser { .. }
+        )
+    ) {
+        let serving = matches!(args.cmd, None | Some(Cmd::ServeLocal { .. }));
+        let create = serving
+            || matches!(
+                args.cmd,
+                Some(Cmd::EnrollToken {} | Cmd::Enroll { .. } | Cmd::Join { .. })
+            );
+        args.common.resolve_node_storage(create, serving)?;
+    }
     // Held until this function returns so the non-blocking log writer
     // thread stays alive and flushes on shutdown. Subcommands log to
     // stderr — their stdout is data a caller captures. `serve-local` is
@@ -1334,6 +1333,24 @@ where
         .block_on(async move {
             match args.cmd {
                 None => run_daemon(args.common, build_decls).await,
+                Some(Cmd::InitFileZone { zone }) => {
+                    file_zone::initialize(&args.common, &zone).await
+                }
+                Some(Cmd::FilePublication(command)) => {
+                    command
+                        .inspect(&args.common, zone_inspection::Identity::FilePublication)
+                        .await
+                }
+                Some(Cmd::MountTarget(command)) => {
+                    command
+                        .inspect(&args.common, zone_inspection::Identity::MountTarget)
+                        .await
+                }
+                Some(Cmd::MountParent(command)) => {
+                    command
+                        .inspect(&args.common, zone_inspection::Identity::MountParent)
+                        .await
+                }
                 Some(Cmd::ServeUser {
                     owner,
                     credential,
@@ -1386,33 +1403,67 @@ where
                 }
                 Some(Cmd::Auth { action }) => run_auth(args.common, action).await,
                 Some(Cmd::ForeignCa { action }) => run_foreign_ca(args.common, action).await,
+                Some(Cmd::PublishFileBackup(request)) => {
+                    tokio::task::spawn_blocking(move || file_backup::publish(args.common, request))
+                        .await?
+                }
+                Some(Cmd::StageMountBackup(request)) => mount_recovery::staging::run(request),
+                Some(Cmd::EnrollMountTarget(request)) => {
+                    tokio::task::spawn_blocking(move || {
+                        mount_recovery::enroll(args.common, request)
+                    })
+                    .await?
+                }
+                Some(Cmd::RecoverMounts(request)) => {
+                    tokio::task::spawn_blocking(move || mount_recovery::run(args.common, request))
+                        .await?
+                }
                 Some(Cmd::Doctor {
-                    data_dir,
-                    zone,
-                    live: false,
+                    zone: Some(zone),
+                    verify_mount_backup: Some(manifest),
                     ..
-                }) => doctor::run(&data_dir, zone.as_deref()),
+                }) => doctor::verify_mount_backup(args.common.inspection_root()?, &zone, &manifest),
                 Some(Cmd::Doctor {
-                    data_dir,
+                    zone: Some(zone),
+                    verify_file_backup: Some(manifest),
+                    ..
+                }) => file_backup::verify_file_backup(
+                    args.common.inspection_root()?,
+                    &zone,
+                    &manifest,
+                ),
+                Some(Cmd::Doctor {
+                    zone, mounts: true, ..
+                }) => doctor::published_mounts(args.common.inspection_root()?, zone.as_deref()),
+                Some(Cmd::Doctor {
+                    zone: Some(zone),
+                    file_records: true,
+                    ..
+                }) => doctor::file_records(args.common.inspection_root()?, &zone),
+                Some(Cmd::Doctor {
+                    zone, live: false, ..
+                }) => doctor::run(args.common.inspection_root()?, zone.as_deref()),
+                Some(Cmd::Doctor {
                     zone,
                     live: true,
                     stall_secs,
+                    ..
                 }) => {
-                    let (endpoint, tls) = local_daemon_dial(&args.common, &data_dir)?;
+                    let data_dir = args.common.inspection_root()?;
+                    let host = nexus_raft::node_storage::host_directory(data_dir)?;
+                    let (endpoint, tls) = local_daemon_dial(&args.common, &host)?;
                     doctor::run_live(
                         &endpoint,
                         tls,
-                        &data_dir,
+                        data_dir,
                         zone.as_deref(),
                         Duration::from_secs(stall_secs),
                     )
                     .await
                 }
-                Some(Cmd::Reset {
-                    data_dir,
-                    identity_dir,
-                    yes,
-                }) => run_reset(&data_dir, identity_dir.as_deref(), yes),
+                Some(Cmd::Reset { identity_dir, yes }) => {
+                    run_reset(args.common.inspection_root()?, identity_dir.as_deref(), yes)
+                }
                 Some(Cmd::Join {
                     peer_addr,
                     remote_zone_id,
@@ -1883,7 +1934,7 @@ fn open_local_node(common: &CommonArgs) -> Result<LocalNode> {
 
     let hostname = resolve_hostname(common.hostname.as_deref());
     let zones_dir = common
-        .data_dir
+        .replicas()
         .to_str()
         .context("data_dir must be UTF-8")?
         .to_string();
@@ -2073,6 +2124,7 @@ fn open_zone_manager(
         Some(self_address.clone()),
         extra_grpc_services,
         load_policy,
+        common.allow_storage_upgrade,
     )
     .map_err(|e| zone_manager_error(common, "ZoneManager::with_node_id", e))?;
 
@@ -2107,20 +2159,11 @@ fn control_home(no_tls: bool) -> &'static str {
     }
 }
 
-/// Wire the deletion registry onto the zone manager's registry, over this
-/// node's replica of the epoch home (the control zone under TLS, the
-/// per-node root otherwise), and bring that replica to every deletion
-/// recorded before the call. The daemon's boot and the offline subcommands
-/// (`run_share`/`run_join`) share it, so every path that sets up a zone reads
-/// the same registry. `None` = this node hosts no epoch zone yet (a first
-/// boot founds or joins it later in boot).
-///
-/// A node that was stopped missed what the zone committed meanwhile, and each
-/// guard that reads the registry afterwards is only as current as the
-/// replica. A zone that confirms no read leaves the replica as it is: the
-/// guards then act on the records it already holds, and the periodic sweep
-/// removes what a later record outranks.
-async fn wire_deletion_registry(
+/// The deletion registry over this node's replica of the epoch home (the
+/// control zone under TLS, the per-node root otherwise), installed as the
+/// registry every zone setup reads. `None` = this node hosts no epoch zone
+/// yet (a first boot founds or joins it later in boot).
+fn install_deletion_registry(
     zm: &nexus_raft::ZoneManager,
     no_tls: bool,
     node_id: u64,
@@ -2134,6 +2177,25 @@ async fn wire_deletion_registry(
     zm.registry().set_deletion_epoch_source(
         Arc::clone(&registry) as Arc<dyn nexus_raft::DeletionEpochSource>
     );
+    Some(registry)
+}
+
+/// Install the deletion registry and bring its replica to every deletion
+/// recorded before the call. The daemon's boot and the offline subcommands
+/// (`run_share`/`run_join`) share it, so every path that sets up a zone reads
+/// the same registry.
+///
+/// A node that was stopped missed what the zone committed meanwhile, and each
+/// guard that reads the registry afterwards is only as current as the
+/// replica. A zone that confirms no read leaves the replica as it is: the
+/// guards then act on the records it already holds, and the periodic sweep
+/// removes what a later record outranks.
+async fn wire_deletion_registry(
+    zm: &nexus_raft::ZoneManager,
+    no_tls: bool,
+    node_id: u64,
+) -> Option<Arc<nexus_raft::ZoneDeletionRegistry>> {
+    let registry = install_deletion_registry(zm, no_tls, node_id)?;
     // The read blocks its thread until the zone answers, so it runs off the
     // async workers.
     let reader = Arc::clone(&registry);
@@ -2279,7 +2341,8 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // CLI `--peers`, `--cluster-init`) and dispatches through
     // `plan_boot_action`.  See `nexus_raft::bootstrap` for the full
     // decision matrix.
-    let data_dir_has_root = common.data_dir.join("root").join("raft").exists();
+    let data_dir_has_root =
+        parent_zone_storage_path(common.replicas(), contracts::ROOT_ZONE_ID).exists();
     let peers_non_empty = common.peers.split(',').any(|s| !s.trim().is_empty());
     tracing::info!(
         peers_non_empty,
@@ -2293,11 +2356,6 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // disk it is the first path segment of everything in that zone and can no
     // longer be changed.
     //
-    // `parse_zones_str` is pure (split, trim, dedupe) and is called again later
-    // where `init_zones` is bound for the boot plan. Parsing twice costs nothing
-    // on a flag-sized input and is preferable to moving that binding several
-    // hundred lines for the sake of this check.
-    //
     // Split on `data_dir_has_root`:
     //
     //   * FIRST boot — refuse. Nothing exists yet, so refusing costs nothing.
@@ -2310,26 +2368,17 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // list, and the TARGET of a mount. The second was the gap — a mount names a
     // zone that gets created at boot just as surely as `--cluster-init` does,
     // and it went through unchecked while the flag beside it was validated.
-    let declared_zones: Vec<String> =
-        nexus_raft::federation::parse_zones_str(&common.cluster_init.join(","))
-            .into_iter()
-            .chain(
-                nexus_raft::federation::parse_mounts_str(&common.cluster_init_mount.join(","))
-                    .mounts
-                    .into_values()
-                    // A mount TARGET may legitimately name a zone the kernel
-                    // owns: `/agents=root` mounts into the root zone, which
-                    // always exists and is not being created here. The format
-                    // rule is the tenant-facing one and refuses reserved ids, so
-                    // applying it to a target would refuse a mount that creates
-                    // nothing. Naming one in `--cluster-init` is the different
-                    // claim — "found this zone" — and stays refused.
-                    .filter(|zone| {
-                        zone != contracts::ROOT_ZONE_ID && zone != contracts::CONTROL_ZONE_ID
-                    }),
-            )
-            .collect();
-    for zone in &declared_zones {
+    let init_zones = nexus_raft::federation::parse_zones_str(&common.cluster_init.join(","));
+    let init_mounts =
+        nexus_raft::federation::parse_mounts_str(&common.cluster_init_mount.join(","));
+    let declared = declared_mount_targets(&init_mounts.mounts, &common.cluster_init_subtree)?;
+    // A mount may refer to an existing system zone. A request to found one
+    // still goes through tenant zone validation.
+    let targets = declared
+        .values()
+        .map(|m| m.zone.as_str())
+        .filter(|&zone| zone != contracts::ROOT_ZONE_ID && zone != contracts::CONTROL_ZONE_ID);
+    for zone in init_zones.iter().map(String::as_str).chain(targets) {
         if let Err(err) = contracts::zone_id::validate_zone_id(zone) {
             if data_dir_has_root {
                 tracing::warn!(
@@ -2562,7 +2611,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // until `mark_ready()` at the end of boot; see `DataPlaneReady` for why
     // answering them early is not "early" but WRONG.
     let data_plane_ready = transport::grpc::DataPlaneReady::pending();
-    let vfs_routes = transport::grpc::build_vfs_routes(
+    let (vfs_routes, peer_mounts) = transport::grpc::build_cluster_vfs_routes(
         Arc::clone(&kernel),
         Arc::clone(&vfs_auth),
         Arc::clone(&fca_verifier_slot),
@@ -2845,10 +2894,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // with raft's env-agnostic string parsers so the mount diagnostics below
     // still apply. This is the FOUNDER intent ("I am creating this cluster");
     // `--peers` is the JOINER intent — see the mutual-exclusion guard.
-    let init_zones = nexus_raft::federation::parse_zones_str(&common.cluster_init.join(","));
-    let init_mounts =
-        nexus_raft::federation::parse_mounts_str(&common.cluster_init_mount.join(","));
-    let founder_declared = !init_zones.is_empty() || !init_mounts.mounts.is_empty();
+    let founder_declared = !init_zones.is_empty() || !declared.is_empty();
 
     // --cluster-init ⊥ --peers — the found-vs-join hard互斥. `--cluster-init`
     // says "I am FOUNDING this cluster", `--peers` says "I am JOINING an
@@ -2924,7 +2970,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // and `founder_declared`, which was bound long before this line) — so an
     // auto-mount can never make a malformed or contradictory operator input
     // look valid. See `with_default_replicated_mounts`.
-    let federation_mounts = with_default_replicated_mounts(&init_mounts.mounts, &init_zones);
+    let federation_mounts = with_default_replicated_mounts(declared, &init_zones);
     refuse_aliased_subtrees(&federation_mounts)?;
 
     // S3 Phase G: single boot decision layer.  `plan_boot_action`
@@ -3014,22 +3060,17 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
             peers,
             zones,
             as_learner_per_zone,
-            mounts,
+            ..
         } => {
-            // Founder declarations and peer seeds are mutually exclusive in the boot matrix.
-            debug_assert!(mounts.is_empty());
-            // Matrix rows 3 + 4 — see `plan_boot_action` docstring.  Joiner
-            // path, two sub-cases:
-            //   (A) `zones` empty (no identity.zones snapshot yet) →
-            //       re-derive the topology from `--peers` via
-            //       `reconcile_federation_from_peers` (DiscoverZones).  The
-            //       empty/empty case (no zones, no peers) falls out as a
-            //       reconciled=0 log-only no-op: the daemon comes up
-            //       rootless-with-peers and zone joining continues via the
-            //       offline `nexusd-cluster join` sidecar or a later
-            //       ConfChange apply that populates identity.zones.
-            //   (B) `zones` came from identity.zones (Phase B reconnect) →
-            //       join those directly.
+            let peers = if peers.is_empty() {
+                NodeAddress::parse_peer_list_operator(
+                    &identity_persisted_peers.join(","),
+                    !common.no_tls,
+                )
+                .map_err(|e| anyhow::anyhow!("identity peers reparse: {e}"))?
+            } else {
+                peers
+            };
             if zones.is_empty() {
                 // Order-independent retry-join (the etcd / k3s / consul model a
                 // first-timer expects): a joiner started BEFORE its founder must
@@ -3049,9 +3090,9 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                         zm.clone(),
                         node_id,
                         self_address.clone(),
-                        common.data_dir.clone(),
+                        common.replicas().to_path_buf(),
                         peers.clone(),
-                        &Default::default(),
+                        &[],
                     )
                     .await?;
                     if n > 0 || peers.is_empty() || tokio::time::Instant::now() >= deadline {
@@ -3084,54 +3125,28 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                     );
                 }
             } else {
-                // Phase B row 4: `zones` came from identity.zones.  JoinZone
-                // targets: CLI --peers (operator override), else
-                // identity.peers (union widened at prior boot's persist).
-                let peers_for_join = if !peers.is_empty() {
-                    peers
-                } else {
-                    NodeAddress::parse_peer_list_operator(
-                        &identity_persisted_peers.join(","),
-                        !common.no_tls,
-                    )
-                    .map_err(|e| anyhow::anyhow!("identity peers reparse: {}", e))?
-                };
-                assert_eq!(
-                    as_learner_per_zone.len(),
-                    zones.len(),
-                    "Phase H parallel-vec invariant broken by BootAction dispatch",
-                );
+                // Identity remembers membership intent. The peer's root publishes
+                // the paths and subtrees that reach those zones.
                 join_zones_for_boot(
                     zm.clone(),
                     node_id,
                     self_address.clone(),
-                    peers_for_join,
+                    peers,
                     contracts::ROOT_ZONE_ID.to_string(),
-                    common.data_dir.clone(),
+                    common.replicas().to_path_buf(),
                     zones,
                     JoinMounts::FromPeers,
                     as_learner_per_zone,
+                    None,
                 )
                 .await?;
             }
         }
         nexus_raft::bootstrap::BootAction::Resume => {
-            // Row 0 (Phase G) — see `plan_boot_action` docstring.
-            // `data_dir_has_root=true` dominates: root was resumed above via
-            // `bootstrap_or_join_zone` Branch 1, and every zone with persisted
-            // redb state rehydrates on its own.  raft ConfState on disk is
-            // authoritative for zone MEMBERSHIP.
-            //
-            // But a federation MOUNT (`/agents -> sharedzone`) is NOT raft
-            // state — it is LOCAL DERIVED state cached from a peer's
-            // `DiscoverZones` topology (the SSOT).  A joiner dropped mid-join
-            // (after "Zone registered" but before `mount_async` persisted the
-            // DT_MOUNT into its solo root) resumes with the zone fully
-            // replicated yet the mount MISSING → `/agents/*` unroutable.  So
-            // re-derive federation mounts from peers on every boot — the
-            // `mount -a` model — idempotently (see
-            // `reconcile_federation_from_peers`).  Peer precedence mirrors the
-            // Join branch: CLI --peers → identity.peers.
+            // Raft resumes each hosted zone from its ConfState. Federation paths
+            // are materialized in this node's solo root and may be missing
+            // after a crash between membership admission and mount installation.
+            // Refresh the chosen zones' path and subtree from the seed nodes.
             let use_tls = !common.no_tls;
             let seed: Vec<String> = if !cli_peer_addrs.is_empty() {
                 cli_peer_addrs
@@ -3194,13 +3209,17 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
             }
             resumed_roles.remove(contracts::ROOT_ZONE_ID);
             resumed_roles.remove(contracts::CONTROL_ZONE_ID);
+            let resumed_intent: Vec<_> = resumed_roles
+                .into_iter()
+                .map(|(zone_id, as_role)| nexus_raft::identity::IdentityZone { zone_id, as_role })
+                .collect();
             let reconciled = reconcile_federation_from_peers(
                 zm.clone(),
                 node_id,
                 self_address.clone(),
-                common.data_dir.clone(),
+                common.replicas().to_path_buf(),
                 resume_peers,
-                &resumed_roles,
+                &resumed_intent,
             )
             .await?;
             tracing::info!(
@@ -3245,6 +3264,12 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         kernel.runtime().handle().clone(),
         cluster_tls.clone(),
     ));
+    peer_mounts
+        .set(transport::grpc::PeerMounts::new(
+            &zm.registry(),
+            federation_client.clone(),
+        ))
+        .map_err(|_| anyhow::anyhow!("native peer transport already installed"))?;
     transport::federation::runtime_directory::install(
         &kernel,
         Arc::clone(&federation_client),
@@ -3736,44 +3761,8 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     );
 
     // ── Driver-plugin mounts (§10) ───────────────────────────────────
-    // Parse `--mount-driver name:zone:vfs-path:config-json` and mount
-    // each entry through the kernel's normal mount surface.  Order
-    // contract:
-    //   1. `--plugin-dir` scan already loaded the dylibs above.
-    //   2. Federation static-topology bootstrap has staged the
-    //      declared zones + cross-zone mounts (`--cluster-init*`)
-    //      and `RaftDistributedCoordinator::install_with_kernel` has
-    //      just flipped `is_initialized` to true.  That gates the
-    //      `kernel.mount(..)` zone-create-on-mount path inside
-    //      `sys_setattr DT_MOUNT` — required when the operator names
-    //      a separate zone that doesn't yet exist.
-    //   3. PeerBlobClient is installed so cross-node fetches on
-    //      `last_writer_address` already-replicated bytes have a
-    //      transport to ride.
-    //   4. **Topology has fully converged** (the drain below).  Without
-    //      this gate, `--mount-driver`'s `dlc.mount` call runs while
-    //      the env-listed cross-zone mounts (e.g. `/shared=sharedzone`)
-    //      are still in `pending_mounts` — `vfs_router.route()` for the
-    //      driver's vfs-path then finds only `/` (root) as the parent,
-    //      so the DT_MOUNT entry lands in root's metastore (non-
-    //      federated, never replicated) instead of the operator-
-    //      specified target zone's state machine, and peers joining
-    //      later see `count=1` from `replay_mounts_for_zone` — only
-    //      the `/shared` mount itself, not the nested driver mount
-    //      operators installed under it.  The single sync drain
-    //      collapses the race deterministically.
-    //
-    // `vfs_path` must be non-`/` (the boot mount owns that point);
-    // `zone` is operator-supplied without further constraint — root
-    // is the single-canonical node-local case (same-zone routing
-    // keeps it strictly local), a separate raft zone is the case
-    // operators reach for when extending the mount across peers.
-
-    // Order step (4): drain pending mounts before any driver-mount
-    // runs.  `apply_topology_async` is idempotent + crash-safe; when
-    // `pending_mounts` is empty (no FEDERATION env, or topology
-    // already converged from a prior tick) this is a near-zero-cost
-    // no-op.
+    // Driver paths are resolved against the applied federation topology. Finish
+    // pending declarations before attaching plugins to the hosted zones.
     if !common.mount_drivers.is_empty() && !zm.pending_mounts().is_empty() {
         // Bounded retry: under contention the leader may not be elected
         // yet on the very first call.  Cap at 30 ticks of TOPOLOGY_TICK
@@ -3852,72 +3841,23 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                 )
             })?;
 
-        // Inherit the parent federation mount's `ZoneMetaStore` Arc so
-        // this driver mount sees the SAME path-translation anchor as
-        // every other surface on the same federated zone.
-        //
-        // Why: `coordinator.metastore_for_zone(zone)` (the auto-fallback
-        // `sys_setattr DT_MOUNT` would take on `(None, None)`) returns
-        // a fresh `ZoneMetaStore` rooted at canonical `/<zone_id>` — the
-        // raft-internal namespace.  But the federation mount (e.g.
-        // `/shared` → sharedzone) installed its own `ZoneMetaStore`
-        // rooted at the global path `/shared` via
-        // `wire_mount_core::install_metastore`.  Two different mount
-        // points = two different `to_zone_key` translations applied to
-        // the same state machine — writes through one anchor end up
-        // under keys reads through the other never look up.  The
-        // smoking-gun symptom: joiner serves bytes + `observe_backend_content`
-        // proposes metadata, raft replicates the entry, but founder's
-        // `vfs_stat` still reports `found=False` because its lookup
-        // translates the path differently from the writer's.
-        //
-        // The federation mount's metastore is the SSOT for the federated
-        // zone's namespace.  Look it up via `vfs_router.route()` against
-        // the parent directory (parent of `vfs_path`); the recursive
-        // descent (#48) routes through the federation mount and hands
-        // back its installed `metastore`.  Pass that exact `Arc` into
-        // `MountOptions.with_metastore` so `sys_setattr DT_MOUNT` takes
-        // the explicit-metastore branch and skips the auto-fallback
-        // entirely.
-        //
-        // Falls back to no override when the parent route has no
-        // metastore (driver mount under a non-federation parent, e.g.
-        // root with a `PathLocal` backend): `sys_setattr` will then take
-        // its `(None, _) => None` branch as before, which is correct —
-        // such mounts route to the kernel's global metastore where
-        // `to_zone_key` is a no-op.
-        let parent_metastore = {
-            let parent_dir = spec
-                .vfs_path
-                .rsplit_once('/')
-                .map(|(p, _)| p)
-                .unwrap_or("/");
-            let parent_dir = if parent_dir.is_empty() {
-                "/"
-            } else {
-                parent_dir
-            };
-            kernel
-                .vfs_router_arc()
-                .route(parent_dir, contracts::ROOT_ZONE_ID)
-                .and_then(|r| r.metastore)
-        };
-
-        let mut opts = MountOptions::new(&boot_ctx, &spec.name)
-            .with_backend(backend)
-            .with_zone(&spec.zone_id);
-        if let Some(ms) = parent_metastore {
-            opts = opts.with_metastore(ms);
-        }
-        kernel.mount(&spec.vfs_path, opts).map_err(|e| {
-            anyhow::anyhow!(
-                "mount driver '{}' at zone '{}' path '{}': {:?}",
-                spec.name,
-                spec.zone_id,
-                spec.vfs_path,
-                e,
+        kernel
+            .attach_backend(
+                &spec.vfs_path,
+                &boot_ctx,
+                &spec.zone_id,
+                &spec.name,
+                backend,
             )
-        })?;
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "mount driver '{}' at zone '{}' path '{}': {:?}",
+                    spec.name,
+                    spec.zone_id,
+                    spec.vfs_path,
+                    e,
+                )
+            })?;
         tracing::info!(
             driver = %spec.name,
             zone_id = %spec.zone_id,
@@ -3925,13 +3865,8 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
             "mounted driver plugin",
         );
 
-        // Passthrough connectors reference a host directory that content
-        // reaches out-of-band (e.g. `cc` writing task JSON directly,
-        // bypassing sys_write). Arm kernel-side metadata sync so the
-        // metastore stays authoritative for that content and peers see it
-        // via raft-replicated `metastore.list`. Gated on the connector
-        // driver — content-owning backends (CAS/S3) publish metadata
-        // through sys_write and don't opt in.
+        // A native connector exposes host files that may change outside VFS.
+        // Its owning metastore determines how the installed source is observed.
         if matches!(spec.name.as_str(), "local-connector" | "local_connector") {
             kernel.arm_metadata_sync(&spec.vfs_path, &spec.zone_id);
         }
@@ -4018,7 +3953,19 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                                      moment one is",
                                 );
                             }
-                            tokio::time::sleep(TOPOLOGY_TICK).await;
+                            // Readiness follows the election: look again
+                            // as soon as every resident zone has a leader,
+                            // and after a tick at the latest to say what is
+                            // still awaited.
+                            let next_report = tokio::time::Instant::now() + TOPOLOGY_TICK;
+                            while tokio::time::Instant::now() < next_report
+                                && !zm_for_loop
+                                    .registry()
+                                    .resident_zones_without_leader()
+                                    .is_empty()
+                            {
+                                tokio::time::sleep(LEADER_POLL).await;
+                            }
                             continue;
                         }
                         ready_for_loop.mark_ready();
@@ -4192,15 +4139,13 @@ async fn run_share(
     }
 
     if zm.get_zone(new_zone_id).is_none() {
-        zm.create_zone_async(new_zone_id)
-            .await
+        let manager = std::sync::Arc::clone(&zm);
+        let zone = new_zone_id.to_owned();
+        tokio::task::spawn_blocking(move || manager.found_federation_zone(&zone))
+            .await?
             .map_err(|e| anyhow::anyhow!("create_zone({}): {}", new_zone_id, e))?;
     }
 
-    // No leader-wait dance here — ``share_subtree_core`` owns its
-    // leadership precondition internally (waits on ``new_zone_id``,
-    // the actual write target).  Reads on ``parent_zone`` are local
-    // sequential-consistency, no leader required.
     let copied = zm
         .share_subtree_core_async(parent_zone, path, new_zone_id)
         .await
@@ -4289,91 +4234,8 @@ const JOINER_DISCOVERY_BUDGET: Duration = Duration::from_secs(60);
 /// / an etcd-style client — not a busy spin.
 const JOINER_DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
-/// How long a joiner waits for its PARENT zone to elect before proposing the
-/// declared mounts into it.
-///
-/// A raft election is campaign + votes + a term — tens to hundreds of
-/// milliseconds on a reachable quorum — so this is generous by two orders of
-/// magnitude and still finite. Flat on purpose: unlike log replay, an election
-/// does not take longer because the cluster has been busy, so a timeout here is
-/// evidence about reachability rather than about size.
-const PARENT_ZONE_ELECTION_BUDGET: Duration = Duration::from_secs(30);
-
-type FederationMounts = std::collections::BTreeMap<String, nexus_raft::zone_manager::MountDecl>;
-
-enum JoinMounts {
-    Resolved(FederationMounts),
-    FromPeers,
-}
-
-#[derive(Default)]
-struct PeerPublications {
-    // Preserve first-response order for the initial per-zone admission.
-    zones: Vec<String>,
-    mounts: FederationMounts,
-}
-
-async fn peer_publications(
-    zm: &ZoneManager,
-    peers: &[NodeAddress],
-) -> Result<Option<PeerPublications>> {
-    let mut reports = None;
-    let mut seen_zones = std::collections::BTreeSet::new();
-    for peer in peers {
-        match nexus_raft::transport::call_discover_zones_rpc(
-            &peer.endpoint,
-            zm.registry().tls_config().map_err(anyhow::Error::msg)?,
-            /* timeout */ 10,
-        )
-        .await
-        {
-            Ok(entries) if entries.is_empty() => {
-                reports.get_or_insert_with(PeerPublications::default);
-                // A reachable peer can have an empty publication set at this instant.
-                tracing::info!(
-                    peer = %peer.endpoint,
-                    "DiscoverZones: peer is reachable but publishes NO federation \
-                     zone — nothing for this node to join, and no joiner-side setting \
-                     changes that. The peer becomes joinable when a path in its root \
-                     zone is MOUNTED at a zone (on THAT node: \
-                     {HOW_TO_PUBLISH_A_ZONE}); a founder's own root zone is never \
-                     discoverable.",
-                );
-            }
-            Ok(entries) => {
-                tracing::info!(
-                    peer = %peer.endpoint,
-                    discovered = entries.len(),
-                    "DiscoverZones: peer reported federation zones",
-                );
-                let published = reports.get_or_insert_with(PeerPublications::default);
-                for entry in entries {
-                    if seen_zones.insert(entry.zone_id.clone()) {
-                        published.zones.push(entry.zone_id.clone());
-                    }
-                    published.mounts.insert(
-                        entry.mount_path,
-                        nexus_raft::zone_manager::MountDecl::subtree_of(
-                            &entry.zone_id,
-                            &entry.target_subtree,
-                        ),
-                    );
-                }
-            }
-            // Per-peer reachability detail (debug). A boot-time joiner whose
-            // founder isn't up yet retries at the STAGE level (see the
-            // `JOINER_DISCOVERY_BUDGET` loop at the fresh-`Join` call site),
-            // which emits the single user-facing "waiting for a founder…"
-            // guidance — so a transient miss here is expected, not a warning.
-            Err(e) => tracing::debug!(
-                peer = %peer.endpoint,
-                error = %e,
-                "DiscoverZones: peer not reachable this attempt",
-            ),
-        }
-    }
-    Ok(reports)
-}
+/// Wait for the local parent election and bound quorum-read retries for an explicit join command.
+const JOIN_QUORUM_WAIT: Duration = Duration::from_secs(30);
 
 /// Re-derive this joiner's federation topology from its peers and (re)wire it,
 /// idempotently.  Returns the number of zones reconciled (0 when no peer
@@ -4386,7 +4248,7 @@ async fn peer_publications(
 /// So, exactly like `mount -a` re-reading `/etc/fstab` on every boot, it must
 /// be re-established every boot from the SSOT rather than trusted from disk.
 /// A joiner dropped mid-join — after "Zone registered" but before
-/// `join_zones_for_boot`'s `mount_async` persisted the DT_MOUNT — otherwise
+/// the joined mount was committed — otherwise
 /// resumes with the zone fully replicated yet the mount MISSING, leaving
 /// `/agents/*` permanently unroutable because `BootAction::Resume` treats the
 /// on-disk state as complete.  This is the shared re-derivation the fresh
@@ -4403,40 +4265,43 @@ async fn reconcile_federation_from_peers(
     self_address: String,
     data_dir: PathBuf,
     peers: Vec<NodeAddress>,
-    roles: &std::collections::BTreeMap<String, nexus_raft::identity::IdentityZoneRole>,
+    intent: &[nexus_raft::identity::IdentityZone],
 ) -> Result<usize> {
-    if peers.is_empty() {
-        return Ok(0);
-    }
-    let Some(PeerPublications {
-        zones: mut discovered_zone_order,
-        mounts: mut discovered_mounts,
-    }) = peer_publications(&zm, &peers).await?
-    else {
+    let selected: Vec<_> = intent
+        .iter()
+        .filter(|zone| zone.zone_id != contracts::ROOT_ZONE_ID)
+        .map(|zone| zone.zone_id.clone())
+        .collect();
+    let scope = (!selected.is_empty()).then_some(selected.as_slice());
+    let Some(publication) = federation_mounts::discover(&zm, &peers, scope).await? else {
         return Ok(0);
     };
-    if !roles.is_empty() {
-        discovered_mounts.retain(|_, mount| roles.contains_key(&mount.zone));
-    }
-    // Multiple seeds may report the same path. Admit only targets that still
-    // have a route after the per-path merge and membership filter.
-    let targets: std::collections::BTreeSet<_> = discovered_mounts
-        .values()
-        .map(|mount| &mount.zone)
-        .collect();
-    discovered_zone_order.retain(|zone| targets.contains(zone));
+    let discovered_zone_order = publication.zones;
     if discovered_zone_order.is_empty() {
         return Ok(0);
     }
-    // An original discovery without federation membership keeps its default
-    // admission policy. A resumed zone uses its saved role.
+    let discovered_intent;
+    let intent = if scope.is_none() {
+        let dir = zm
+            .registry()
+            .identity_dir()
+            .context("missing boot identity directory")?;
+        discovered_intent =
+            nexus_raft::identity::remember_discovered_zones(&dir, &discovered_zone_order)
+                .map_err(anyhow::Error::msg)?;
+        &discovered_intent.zones[..]
+    } else {
+        intent
+    };
     let learners = discovered_zone_order
         .iter()
-        .map(|zone| {
-            matches!(
-                roles.get(zone),
-                Some(nexus_raft::identity::IdentityZoneRole::Learner)
-            )
+        .map(|id| {
+            intent
+                .iter()
+                .find(|zone| zone.zone_id == *id)
+                .expect("every selected zone has a durable role")
+                .as_role
+                == nexus_raft::identity::IdentityZoneRole::Learner
         })
         .collect();
     let reconciled = discovered_zone_order.len();
@@ -4448,11 +4313,17 @@ async fn reconcile_federation_from_peers(
         contracts::ROOT_ZONE_ID.to_string(),
         data_dir,
         discovered_zone_order,
-        JoinMounts::Resolved(discovered_mounts),
+        JoinMounts::Declared(publication.mounts),
         learners,
+        None,
     )
     .await?;
     Ok(reconciled)
+}
+
+enum JoinMounts {
+    Declared(std::collections::BTreeMap<String, nexus_raft::zone_manager::MountDecl>),
+    FromPeers,
 }
 
 /// Boot-time joiner primitive shared by the offline `join` sidecar
@@ -4466,8 +4337,8 @@ async fn reconcile_federation_from_peers(
 ///      Branch 1 resumes when ConfState is on disk.
 ///   2. `bootstrap_or_join_zone(zone, peers, bootstrap_new=false,
 ///      max_attempts=Some(BOUNDED_JOIN_ATTEMPTS), as_learner)` against the leader.
-///   3. If `mounts` maps a `local_path -> zone`, propose the DT_MOUNT
-///      entry via `zm.mount_async(parent_zone, local_path, zone, true)`.
+///   3. Install each declared subtree, reconciling its namespace slot and target grant
+///      before the daemon announces readiness or the join command returns success.
 ///
 /// `BOUNDED_JOIN_ATTEMPTS` is the bound every terminating join shares — ~30 s,
 /// long enough to absorb a leader election on the remote, short enough that a
@@ -4493,6 +4364,7 @@ async fn join_zones_for_boot(
     zone_ids: Vec<String>,
     mounts: JoinMounts,
     as_learner_per_zone: Vec<bool>,
+    mount_read_wait: Option<Duration>,
 ) -> Result<()> {
     assert_eq!(
         zone_ids.len(),
@@ -4565,48 +4437,23 @@ async fn join_zones_for_boot(
     }
 
     let mounts = match mounts {
-        JoinMounts::Resolved(mounts) => mounts,
+        JoinMounts::Declared(mounts) => mounts,
         JoinMounts::FromPeers => {
-            // Membership admission above uses the saved role. A peer can publish
-            // mount paths for additional zones which this node did not join.
-            let mut mounts = peer_publications(&zm, &peers)
+            federation_mounts::discover(&zm, &peers, Some(&zone_ids))
                 .await?
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "No peer answered federation mount discovery for the joined zones"
-                    )
-                })?
-                .mounts;
-
-            let joined: std::collections::BTreeSet<_> = zone_ids.iter().collect();
-            mounts.retain(|_, mount| joined.contains(&mount.zone));
-            mounts
+                .context("could not recover federation mounts: no seed answered DiscoverZones")?
+                .mounts
         }
     };
-    // Mounts are raft PROPOSALS into the parent zone, so they need a leader to
-    // propose to. On a fresh boot the parent is newly bootstrapped and is leader
-    // immediately, which is why this never showed up there; on a RESTART the
-    // parent resumes from its persisted ConfState and has to re-elect, and a
-    // proposal issued inside that window fails with `not leader, leader hint:
-    // None`.
-    //
-    // That failure used to be fatal here, one `?` per mount — so a restarting
-    // joiner hard-exited, and because the loop is sequential and mounting is
-    // idempotent, each restart got exactly one more mount in. A Mac joining a
-    // Windows founder took FIVE boots: died on /agents, then /conversations,
-    // then /sessions, then succeeded.
-    //
-    // Gating on leadership asks up front what the proposal was asking
-    // implicitly. The budget is flat because an election is bounded work, and a
-    // parent zone that cannot elect inside it is a real failure worth reporting
-    // as one.
+
+    // The parent must be able to accept namespace proposals after reopening.
     if !zm
         .registry()
-        .wait_for_zone_leader(&parent_zone, PARENT_ZONE_ELECTION_BUDGET)
+        .wait_for_zone_leader(&parent_zone, JOIN_QUORUM_WAIT)
     {
         anyhow::bail!(
             "parent zone '{parent_zone}' elected no leader within \
-             {PARENT_ZONE_ELECTION_BUDGET:?}, so the declared mounts ({}) have nothing to \
+             {JOIN_QUORUM_WAIT:?}, so the declared mounts ({}) have nothing to \
              propose to. The zone is resident but leaderless — check peer reachability and \
              quorum for it.",
             mounts.len(),
@@ -4614,7 +4461,7 @@ async fn join_zones_for_boot(
     }
 
     for (local_path, decl) in &mounts {
-        zm.mount_subtree_async(&parent_zone, local_path, &decl.zone, &decl.subtree, true)
+        zm.install_joined_mount(&parent_zone, local_path, decl, mount_read_wait)
             .await
             .map_err(|e| {
                 anyhow::anyhow!("mount({local_path} -> {}:{}): {e}", decl.zone, decl.subtree)
@@ -4700,10 +4547,11 @@ async fn run_join(
         self_address.clone(),
         peer_addrs.clone(),
         parent_zone.to_string(),
-        common.data_dir.clone(),
+        common.replicas().to_path_buf(),
         vec![remote_zone_id.to_string()],
-        JoinMounts::Resolved(mounts),
+        JoinMounts::Declared(mounts),
         vec![as_learner],
+        Some(JOIN_QUORUM_WAIT),
     )
     .await?;
 
@@ -5513,8 +5361,8 @@ fn open_auth_store(
 
     // Writes go through consensus, so this node has to be able to commit. The
     // zone is SOLO here (root per-node, or the founder's sole-voter control
-    // zone), so leadership is immediate -- but wait for it rather than race the
-    // campaign and fail with a confusing `not leader`.
+    // zone), so this node leads it from its opening; the wait names a zone
+    // that has no leader rather than let the write fail with `not leader`.
     if !cred_zone.wait_for_leader(std::time::Duration::from_secs(10)) {
         return Err(anyhow::anyhow!(
             "{auth_zone} zone has no leader after 10s -- cannot commit a credential"
@@ -7320,207 +7168,6 @@ mod tests {
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn mounts(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
-        pairs
-            .iter()
-            .map(|(p, z)| ((*p).to_string(), (*z).to_string()))
-            .collect()
-    }
-
-    /// An operator who SPELLS OUT a replicated prefix gets the same subtree the
-    /// injection would have given it.
-    ///
-    /// The documented duet recipe writes all three out
-    /// (`NEXUS_CLUSTER_INIT_MOUNTS='/agents=sharedzone,/conversations=sharedzone,…'`)
-    /// and so do the federation integration tests, so "operator wrote it" is
-    /// the COMMON case, not an exotic one. Treating those lines as whole-zone
-    /// left them aliasing exactly as before while the injected ones were
-    /// disjoint — and the boot guard refused the mixture, which is how this was
-    /// caught, in CI, on the commit that introduced it.
-    #[test]
-    fn a_spelled_out_prefix_gets_the_same_subtree_as_an_injected_one() {
-        let spelled = with_default_replicated_mounts(
-            &mounts(&[
-                (a2a::A2A_INBOX_BASE, "sharedzone"),
-                (a2a::CONVERSATIONS_BASE, "sharedzone"),
-                (contracts::SESSIONS_BASE, "sharedzone"),
-            ]),
-            &["sharedzone".to_string()],
-        );
-        for prefix in default_replicated_prefixes() {
-            assert_eq!(
-                spelled.get(prefix).map(|d| d.subtree.as_str()),
-                Some(prefix),
-                "{prefix} written out by an operator must get its own subtree, \
-                 not the whole zone"
-            );
-        }
-        // And the whole thing must therefore boot.
-        refuse_aliased_subtrees(&spelled).expect("the documented recipe must not be refused");
-
-        // A path that is NOT a replicated prefix still means the whole zone.
-        let other = with_default_replicated_mounts(&mounts(&[("/scratch", "other-zone")]), &[]);
-        assert_eq!(
-            other.get("/scratch").map(|d| d.subtree.as_str()),
-            Some("/"),
-            "an ordinary mount is still the whole zone"
-        );
-    }
-
-    /// Two operator mounts of ONE zone are refused, and the shipped topology is
-    /// accepted.
-    ///
-    /// The injected prefixes are disjoint by construction, so the guard exists
-    /// for what an operator can still write: two `--cluster-init-mount` lines
-    /// naming the same zone both mean the whole zone, and the two paths then
-    /// share one key space with nothing erroring anywhere.
-    ///
-    /// Both directions are asserted because a guard that refuses everything
-    /// also passes the first half — the shipped configuration going through is
-    /// the half that proves it discriminates.
-    #[test]
-    fn aliased_subtrees_on_one_zone_refuse_to_boot() {
-        // The configuration we actually ship: one zone, three prefixes, each
-        // declaring its own subtree.
-        let shipped = with_default_replicated_mounts(&mounts(&[]), &["sharedzone".to_string()]);
-        refuse_aliased_subtrees(&shipped).expect("the shipped topology is disjoint and must boot");
-
-        // Two operator lines naming one zone: both whole-zone, so they alias.
-        let aliased = with_default_replicated_mounts(
-            &mounts(&[("/x", "sharedzone"), ("/y", "sharedzone")]),
-            &[],
-        );
-        let err = refuse_aliased_subtrees(&aliased)
-            .expect_err("two whole-zone mounts of one zone must refuse to boot");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("/x") && msg.contains("/y") && msg.contains("sharedzone"),
-            "the error must name both mounts and the zone: {msg}"
-        );
-
-        // Different zones at the same subtree is fine — nothing is shared.
-        let distinct =
-            with_default_replicated_mounts(&mounts(&[("/x", "zone-a"), ("/y", "zone-b")]), &[]);
-        refuse_aliased_subtrees(&distinct).expect("different zones do not share a key space");
-
-        // NESTED subtrees of one zone overlap too: everything under `/a/b` is
-        // NESTED subtrees of one zone are ALLOWED, and that boundary was drawn
-        // by a real deployment: `--cluster-init-mount /shared=sharedzone`
-        // beside the injected `/agents` means "the whole zone here, and its
-        // `/agents` subtree there too". Two paths to one object, both of which
-        // the operator wrote. Refusing it rejected a working configuration —
-        // the integration suite caught that.
-        let nested: std::collections::BTreeMap<String, nexus_raft::zone_manager::MountDecl> = [
-            (
-                "/shared".to_string(),
-                nexus_raft::zone_manager::MountDecl::whole_zone("sharedzone"),
-            ),
-            (
-                a2a::A2A_INBOX_BASE.to_string(),
-                nexus_raft::zone_manager::MountDecl::subtree_of("sharedzone", a2a::A2A_INBOX_BASE),
-            ),
-        ]
-        .into_iter()
-        .collect();
-        refuse_aliased_subtrees(&nested)
-            .expect("a whole-zone mount beside a subtree mount of it is deliberate nesting");
-    }
-
-    /// A joiner must come back UNCHANGED, and this is not a "nothing to do".
-    ///
-    /// Injecting for a joiner would make `federation_mounts` non-empty, which
-    /// flips `zones_set` inside `plan_boot_action` and trips its row-6
-    /// split-brain arm ("both `--peers` AND founder intent") — turning an
-    /// operator-transparent convenience into "every joiner refuses to boot".
-    /// A joiner does not need it regardless: it re-derives the whole topology
-    /// from its peers' `DiscoverZones` on each boot.
-    #[test]
-    fn a_joiner_gets_no_injected_mounts() {
-        assert!(
-            with_default_replicated_mounts(&mounts(&[]), &[]).is_empty(),
-            "a node with no declared zones is a joiner — injecting would trip \
-             plan_boot_action's row-6 split-brain guard"
-        );
-    }
-
-    /// The common case: declare a zone, get a working A2A without knowing the
-    /// prefix list.
-    ///
-    /// Asserted by ITERATING `default_replicated_prefixes()` rather than
-    /// spelling the paths out, so a prefix added to a subsystem's declaration
-    /// is covered here the moment it is added — a hardcoded pair would keep
-    /// passing while the new prefix silently went unmounted.
-    #[test]
-    fn a_single_declared_zone_mounts_every_declared_prefix() {
-        let resolved = with_default_replicated_mounts(&mounts(&[]), &["sharedzone".to_string()]);
-        for prefix in default_replicated_prefixes() {
-            let decl = resolved
-                .get(prefix)
-                .unwrap_or_else(|| panic!("{prefix} must be mounted automatically"));
-            assert_eq!(
-                decl.zone, "sharedzone",
-                "{prefix} must be mounted on the declared zone automatically"
-            );
-            // And it must say WHICH subtree of that zone. Every injected prefix
-            // lands on the same zone, so without this they expose the zone's
-            // root three times over and `/agents/win-ai` and
-            // `/conversations/win-ai` become one key (nexi-lab/nexus-vfs#361).
-            assert_eq!(
-                decl.subtree, prefix,
-                "{prefix} must expose only its own subtree of the shared zone"
-            );
-        }
-        // Stated as a set, so the aliasing is impossible by construction rather
-        // than by three separate assertions that could each be right alone.
-        let subtrees: std::collections::BTreeSet<&str> =
-            resolved.values().map(|d| d.subtree.as_str()).collect();
-        assert_eq!(
-            subtrees.len(),
-            resolved.len(),
-            "two mounts of one zone sharing a subtree is the aliasing itself: {resolved:?}"
-        );
-        // The A2A addresses and the session store are all covered by that loop;
-        // name one of each so a reader sees what the list actually contains.
-        assert!(resolved.contains_key(a2a::A2A_INBOX_BASE));
-        assert!(resolved.contains_key(a2a::CONVERSATIONS_BASE));
-        assert!(resolved.contains_key(contracts::SESSIONS_BASE));
-    }
-
-    /// Several zones ⇒ unchanged. Guessing would silently route agent traffic
-    /// into the wrong tenant's zone, which is worse than making the operator
-    /// write it out.
-    #[test]
-    fn several_declared_zones_are_left_alone() {
-        let declared = mounts(&[]);
-        let resolved = with_default_replicated_mounts(
-            &declared,
-            &["tenant-a".to_string(), "tenant-b".to_string()],
-        );
-        assert!(
-            resolved.is_empty(),
-            "with two candidate zones there is no principled choice: {resolved:?}"
-        );
-    }
-
-    /// An explicit operator entry wins; injection only fills gaps.
-    #[test]
-    fn an_explicit_operator_mount_is_never_overridden() {
-        let declared = mounts(&[(a2a::A2A_INBOX_BASE, "other-zone")]);
-        let resolved = with_default_replicated_mounts(&declared, &["sharedzone".to_string()]);
-        assert_eq!(
-            resolved.get(a2a::A2A_INBOX_BASE).map(|d| d.zone.as_str()),
-            Some("other-zone"),
-            "the operator said where /agents goes; injection must not move it"
-        );
-        // …while the prefixes they did NOT mention are still filled in.
-        assert_eq!(
-            resolved
-                .get(a2a::CONVERSATIONS_BASE)
-                .map(|d| d.zone.as_str()),
-            Some("sharedzone"),
-        );
-    }
-
     /// `resolve_api_key_secret` under TLS — the (persisted-file, env) decision.
     /// The file is the secret (stability, like the persisted CA); a home that
     /// holds no file takes the env, used READ-ONLY; neither ⇒ `None`. Env
@@ -7945,7 +7592,6 @@ mod tests {
         let registry = nexus_raft::raft::ZoneRaftRegistry::new(tmp.path().to_path_buf(), 1);
         let runtime = tokio::runtime::Handle::current();
         let node = registry.create_zone("root", &runtime).expect("zone");
-        node.campaign().await.expect("campaign");
         let allow = Arc::new(RaftSessionMintAllowStore::new(node, runtime));
         *slot.write() = Some(Arc::clone(&allow));
 

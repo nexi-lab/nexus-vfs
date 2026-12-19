@@ -48,27 +48,27 @@ fn read_backend_object(
 
 /// Serve peer requests using the kernel that owns the mounted backends.
 pub struct KernelBlobFetcher {
-    kernel: ServingKernel,
+    kernel: FetcherKernel,
 }
 
-enum ServingKernel {
+enum FetcherKernel {
     Owned(Arc<Kernel>),
-    Installed(std::sync::Weak<Kernel>),
+    Mounted(std::sync::Weak<Kernel>),
 }
 
 impl KernelBlobFetcher {
     pub fn new(kernel: Arc<Kernel>) -> Self {
         Self {
-            kernel: ServingKernel::Owned(kernel),
+            kernel: FetcherKernel::Owned(kernel),
         }
     }
 
-    fn acquire_kernel(&self) -> Result<Arc<Kernel>, String> {
+    fn kernel(&self) -> Result<Arc<Kernel>, String> {
         match &self.kernel {
-            ServingKernel::Owned(kernel) => Ok(kernel.clone()),
-            ServingKernel::Installed(kernel) => kernel
+            FetcherKernel::Owned(kernel) => Ok(Arc::clone(kernel)),
+            FetcherKernel::Mounted(kernel) => kernel
                 .upgrade()
-                .ok_or_else(|| "peer filesystem is unavailable".into()),
+                .ok_or_else(|| "serving kernel retired".into()),
         }
     }
 }
@@ -76,7 +76,7 @@ impl KernelBlobFetcher {
 #[tonic::async_trait]
 impl BlobFetcher for KernelBlobFetcher {
     async fn read_in_zone(&self, zone_id: &str, content_id: &str) -> Result<Vec<u8>, String> {
-        let kernel = self.acquire_kernel()?;
+        let kernel = self.kernel()?;
         let zone = zone_id.to_owned();
         let content = content_id.to_owned();
         tokio::task::spawn_blocking(move || kernel.read_local_zone_content(&zone, &content))
@@ -110,10 +110,10 @@ impl BlobFetcher for KernelBlobFetcher {
     /// Either path the file ends at the same shared storage Arc, so
     /// fall-through is a thin extra try, not a heavy fan-out.
     async fn read(&self, content_id: &str) -> Result<Vec<u8>, String> {
+        let kernel = self.kernel()?;
         if content_id.is_empty() {
             return Err("empty content_id".to_string());
         }
-        let kernel = self.acquire_kernel()?;
         let mut ctx = OperationContext::new("system", contracts::ROOT_ZONE_ID, true, None, true);
         ctx.propagates_cross_node = true;
         if content_id.starts_with('/') {
@@ -167,8 +167,9 @@ pub fn install(kernel: &Arc<kernel::kernel::Kernel>) {
             return;
         }
     };
+    // The kernel owns its coordinator and server slot. Pin it only for a live read.
     let fetcher = Arc::new(KernelBlobFetcher {
-        kernel: ServingKernel::Installed(Arc::downgrade(kernel)),
+        kernel: FetcherKernel::Mounted(Arc::downgrade(kernel)),
     });
     *slot.write() = Some(fetcher as Arc<dyn BlobFetcher>);
 }

@@ -10,7 +10,7 @@ mod throttled_link;
 
 use std::time::Duration;
 
-use common::{bin, cli_binary, free_port, Daemon, Vfs, ZoneRuntime, LOG_FILTER};
+use common::{bin, cli_with_binary, free_port, Daemon, Vfs, ZoneRuntime, LOG_FILTER};
 use tokio::{
     io,
     net::{TcpListener, TcpStream},
@@ -86,7 +86,7 @@ async fn shared_pair_at(
         .wait_for_log("VFS data plane ready", BUDGET)
         .await
         .unwrap();
-    let (ok, _, err) = cli_binary(
+    let (ok, _, err) = cli_with_binary(
         &learner_binary,
         &jenv,
         &[

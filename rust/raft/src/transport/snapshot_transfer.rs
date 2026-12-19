@@ -218,7 +218,7 @@ impl Drop for ReportOnce {
             SendReport {
                 peer_id: self.peer_id,
                 payload: self.payload,
-                outcome: Some(outcome),
+                outcome: Some(outcome.map(|()| None)),
             },
         ));
     }

@@ -41,7 +41,7 @@ impl Drop for Runtime {
 }
 
 #[test]
-fn peer_discovery_reference_survives_raft_restart() {
+fn peer_reads_the_current_native_file_after_raft_restart() {
     use backends::storage::path_local::PathLocalBackend;
     use nexus_raft::blob_fetcher::BlobFetcher;
     use nexus_raft::blob_fetcher_handler::KernelBlobFetcher;
@@ -58,6 +58,18 @@ fn peer_discovery_reference_survives_raft_restart() {
 
     {
         let fixture = open();
+        let marker = "/catalog-marker";
+        fixture
+            .store
+            .put(
+                marker,
+                kernel::meta_store::FileMetadata {
+                    path: marker.into(),
+                    content_id: Some("committed-marker".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert!(fixture.store.get(path).unwrap().is_none());
         let fetcher = KernelBlobFetcher::new(fixture.kernel.clone());
         assert_eq!(
@@ -70,8 +82,19 @@ fn peer_discovery_reference_survives_raft_restart() {
             bytes
         );
     }
+    let updated = b"edited on the offline disk";
+    std::fs::write(disk.path().join("ledger"), updated).unwrap();
     let restored = open();
-    let persisted = restored.store.get(path).unwrap().unwrap();
+    assert_eq!(
+        restored
+            .store
+            .get("/catalog-marker")
+            .unwrap()
+            .unwrap()
+            .content_id
+            .as_deref(),
+        Some("committed-marker")
+    );
     let fetcher = KernelBlobFetcher::new(restored.kernel.clone());
     assert_eq!(
         restored
@@ -80,7 +103,7 @@ fn peer_discovery_reference_survives_raft_restart() {
             .runtime_handle()
             .block_on(fetcher.read_in_zone("root", path))
             .unwrap(),
-        bytes
+        updated
     );
     assert_eq!(
         restored
@@ -89,9 +112,9 @@ fn peer_discovery_reference_survives_raft_restart() {
             .unwrap()
             .data
             .as_deref(),
-        Some(bytes.as_slice())
+        Some(updated.as_slice())
     );
-    assert_eq!(persisted.content_id.as_deref(), Some("ledger"));
+    assert!(restored.store.get(path).unwrap().is_none());
 }
 
 #[cfg(target_os = "linux")]
@@ -103,6 +126,12 @@ fn image(content: &str) -> FileMetadata {
         ..Default::default()
     }
 }
+
+#[path = "record_wal_service/native_store.rs"]
+mod native_store;
+
+#[path = "record_wal_service/native_discovery.rs"]
+mod native_discovery;
 
 #[path = "record_wal_service/global_fallback.rs"]
 mod global_fallback;

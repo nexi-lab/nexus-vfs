@@ -127,7 +127,6 @@ mod tests {
         let registry = ZoneRaftRegistry::new(tmp.path().to_path_buf(), 1);
         let runtime = tokio::runtime::Handle::current();
         let node = registry.create_zone("root", &runtime).unwrap();
-        node.campaign().await.unwrap();
         let store = RaftReBACTupleStore::new(node, runtime);
         let key = "root|file:/sessions/original|reader|user|alice";
         store.put(key, b"").unwrap();
@@ -159,7 +158,6 @@ mod tests {
         let node = registry
             .create_zone("root", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
         let store = RaftReBACTupleStore::new(node, runtime);
 
         // Absent key resolves as `Ok(None)`, not `Err` — the enforcer
@@ -252,14 +250,17 @@ mod tests {
         let node = registry
             .create_zone("root", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
 
         let rebac = RaftReBACTupleStore::new(node.clone(), runtime.clone());
+        node.read_linearizable(|_| ()).await.expect("confirm root");
+        let files = nexus_raft::zone_meta_store::ZoneMetaStore::new(node, runtime, "/".to_string());
+        let root = files.get("/").expect("read root").expect("founded root");
+        assert_eq!(root.entry_type, kernel::meta_store::DT_DIR);
+        assert_eq!(root.path, "/");
+
         rebac
             .put("root|doc:a|reader|user|alice", b"grant")
             .expect("put grant");
-
-        let files = nexus_raft::zone_meta_store::ZoneMetaStore::new(node, runtime, "/".to_string());
         for spelling in [
             "root|doc:a|reader|user|alice",
             "/root|doc:a|reader|user|alice",
@@ -271,8 +272,9 @@ mod tests {
                 "rebac tuple leaked into the file-metadata tree at {spelling}"
             );
         }
-        assert!(
-            files.list("/").expect("metastore list").is_empty(),
+        assert_eq!(
+            files.list("/").expect("metastore list"),
+            vec![root],
             "rebac tuple leaked into a file-metadata listing"
         );
 
@@ -296,7 +298,6 @@ mod tests {
         let node = registry
             .create_zone("root", &runtime)
             .expect("create test zone");
-        node.campaign().await.expect("campaign test zone");
 
         let rebac = RaftReBACTupleStore::new(node.clone(), runtime.clone());
         let auth = RaftAuthKeyStore::new(node, runtime);
@@ -341,7 +342,6 @@ mod tests {
         let registry = ZoneRaftRegistry::new(tmp.path().to_path_buf(), 1);
         let runtime = tokio::runtime::Handle::current();
         let node = registry.create_zone("root", &runtime).unwrap();
-        node.campaign().await.unwrap();
         let store = Arc::new(RaftReBACTupleStore::new(node.clone(), runtime));
         let tuple = lib::types::ReBACTuple {
             object_type: "file".into(),

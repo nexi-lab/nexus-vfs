@@ -46,37 +46,61 @@ pub(crate) mod member_address;
 pub mod replication_log;
 mod state_machine;
 mod storage_protocol;
+pub use storage_protocol::MemberReader;
 #[cfg(all(feature = "grpc", has_protos))]
 pub mod zone_persistence;
 
+#[cfg(all(feature = "grpc", has_protos))]
+mod file_backup;
+#[cfg(all(feature = "grpc", has_protos))]
+mod file_founder;
 mod membership_policy;
 #[cfg(feature = "consensus")]
 pub mod message_bound;
 #[cfg(feature = "consensus")]
 mod node;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use node::MountSourceRead;
 #[cfg(feature = "consensus")]
 pub(crate) mod proposal;
+#[cfg(all(feature = "grpc", has_protos))]
+mod staging;
 #[cfg(feature = "consensus")]
 mod storage;
 #[cfg(all(feature = "grpc", has_protos))]
 mod zone_registry;
+#[cfg(all(feature = "grpc", has_protos))]
+pub use file_founder::{prepare_empty_node, prepare_file_founder};
 
 #[cfg(feature = "consensus")]
 pub use apply_observer::ApplySubscription;
 pub use error::{RaftError, Result};
+#[cfg(all(feature = "grpc", has_protos))]
+pub use file_versions::journal::{
+    Entry as FileChange, FileChangeKind, FileHistory, JournalPosition, VersionSide,
+};
 pub use replication_log::ReplicationLog;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use state_machine::file_versions;
+#[cfg(all(feature = "file-publication-test-support", has_protos))]
+#[doc(hidden)]
+pub mod file_publication_trials;
 #[cfg(feature = "grpc")]
 pub use state_machine::MountApplyEvent;
 pub use state_machine::MountDecl;
+#[cfg(feature = "grpc")]
+pub(crate) use state_machine::MountUpdate;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use state_machine::{metadata_image, namespace_view::NamespaceView};
 pub use state_machine::{
     AppliedEntry, ApplyObserver, Command, CommandResult, FullStateMachine, GuardedRecordMutation,
     HolderInfo, LockAcquireResult, LockEntry, LockInfo, LockState, ReplicaControlActivation,
     StateMachine, WitnessStateMachine, WitnessStateMachineInMemory,
 };
 
-pub use membership_policy::MembershipPolicy;
+pub use membership_policy::{MembershipPolicy, StorageReaders};
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) use node::REPLICA_READ_BUDGET;
+pub(crate) use node::{bounded_replica_read, REPLICA_READ_BUDGET};
 #[cfg(feature = "consensus")]
 pub use node::{
     LeaderCommit, Leadership, PeerReplication, RaftConfig, RaftMessageProtocol, RaftMsg,
@@ -85,17 +109,32 @@ pub use node::{
     RETAINED_LOG_THRESHOLDS,
 };
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) use node::{MemberRegistration, MembershipSnapshot};
+pub(crate) use node::{MemberRegistration, Membership, MembershipSnapshot};
 #[cfg(all(feature = "grpc", has_protos))]
 pub use node::{PreparedReplicaControl, ReplicaPreparationError};
 #[cfg(feature = "consensus")]
 pub(crate) use proposal::PROPOSAL_TIMEOUT_SECS;
+#[cfg(all(feature = "grpc", has_protos))]
+pub use state_machine::inspection::file_backup::{
+    verify_file_backup, FileBackupPublication, VerifiedBackupFile,
+};
+#[cfg(all(feature = "grpc", has_protos))]
+pub use state_machine::inspection::{visit_file_records, FileRecord, FileRecordSource};
+#[cfg(all(feature = "grpc", has_protos))]
+pub use state_machine::mount_backup;
 #[cfg(feature = "consensus")]
-pub use storage::RaftStorage;
+pub(crate) use state_machine::volume_identity::VolumeIdentity;
+pub use state_machine::{mount_parent, mount_references};
+#[cfg(feature = "consensus")]
+pub use storage::{RaftStorage, StorageUpgrade};
 #[cfg(all(feature = "grpc", has_protos))]
 pub use zone_persistence::{DeletionRecord, ZonePersistence};
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use zone_registry::wait_until_caught_up;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use zone_registry::NewZone;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use zone_registry::ReplicaRemoval;
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use zone_registry::RESUME_STALL_BUDGET;
 #[cfg(all(feature = "grpc", has_protos))]

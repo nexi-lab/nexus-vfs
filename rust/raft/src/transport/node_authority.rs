@@ -69,8 +69,12 @@ pub(super) fn current_replica_id(extensions: &http::Extensions) -> Result<Option
 pub(super) fn require_authenticated_control_node(
     extensions: &http::Extensions,
 ) -> Result<(), Status> {
+    control_node_id(extensions).map(|_| ())
+}
+
+pub(super) fn control_node_id(extensions: &http::Extensions) -> Result<u64, Status> {
     match authenticated_peer(extensions)? {
-        Some(AuthenticatedPeer::Node(_)) => Ok(()),
+        Some(AuthenticatedPeer::Node(id)) => Ok(id),
         _ => Err(Status::permission_denied(
             "operation requires a cluster Node mTLS connection",
         )),
@@ -165,6 +169,20 @@ pub(crate) fn prepared_local_replication_id(
         return Ok(id);
     }
     current_local_node_certificate(der, local_ca_der).map(|node| node.node_id)
+}
+
+pub(crate) fn local_mount_replica(
+    tls: &super::TlsConfig,
+) -> Result<Option<std::num::NonZeroU64>, String> {
+    use lib::transport_primitives::first_certificate_der;
+    let leaf = first_certificate_der(&tls.cert_pem, "replication peer")?;
+    let ca = first_certificate_der(&tls.ca_pem, "cluster CA")?;
+    match current_local_peer_certificate(&leaf, &ca)? {
+        AuthenticatedPeer::Replica(id) => std::num::NonZeroU64::new(id)
+            .map(Some)
+            .ok_or_else(|| "owner replica has no allocation identity".into()),
+        AuthenticatedPeer::Node(_) => Ok(None),
+    }
 }
 
 fn current_local_peer_certificate(
@@ -352,9 +370,11 @@ const REPLICA_DATA_METHODS: &[&str] = &[
     "Propose",
     "Query",
     "GetClusterInfo",
+    "GetLogCodecs",
     "JoinZone",
     "GetSearchCapabilities",
     "ReadZoneBlob",
+    "ApplyPrivateRootMount",
 ];
 
 /// These doors have their own current caller/allow-list/ownership policy in the

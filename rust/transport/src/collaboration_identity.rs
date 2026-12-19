@@ -522,7 +522,6 @@ mod tests {
         let node = registry
             .create_zone(contracts::CONTROL_ZONE_ID, &runtime)
             .unwrap();
-        node.campaign().await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !node.is_leader() || node.applied_index() < node.last_index() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -604,6 +603,7 @@ mod tests {
             slot,
             crate::grpc::DataPlaneReady::open(),
             "collaboration-tls-fixture",
+            contracts::MAX_GRPC_MESSAGE_BYTES,
             None,
         );
         let gate_verifier = verifier.clone();

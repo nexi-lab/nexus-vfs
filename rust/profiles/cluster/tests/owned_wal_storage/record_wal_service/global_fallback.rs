@@ -1,63 +1,14 @@
 //! Preserve captured native metadata, including absence, across actual I/O.
 
+use super::native_store::NativeStore;
 use super::service;
-use backends::storage::path_local::PathLocalBackend;
-use kernel::abc::object_store::{ObjectStore, StorageError, WriteResult};
+use kernel::abc::object_store::ObjectStore;
 use kernel::kernel::convenience::{KernelConvenience, MountOptions};
 use kernel::kernel::syscall::KernelSyscall;
-use kernel::kernel::{Kernel, OperationContext, ReadRequest};
+use kernel::kernel::{Kernel, ReadRequest};
 use kernel::meta_store::{FileMetadata, LocalMetaStore, MetaStore};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-
-struct NativeStore {
-    inner: PathLocalBackend,
-    reads: AtomicUsize,
-    writes: AtomicUsize,
-    after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-impl NativeStore {
-    fn open(path: &std::path::Path) -> Self {
-        Self {
-            inner: PathLocalBackend::new(path, true).unwrap(),
-            reads: AtomicUsize::new(0),
-            writes: AtomicUsize::new(0),
-            after_read: Mutex::new(None),
-        }
-    }
-}
-
-impl ObjectStore for NativeStore {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn write_content(
-        &self,
-        content: &[u8],
-        content_id: &str,
-        ctx: &OperationContext,
-        offset: u64,
-    ) -> Result<WriteResult, StorageError> {
-        self.writes.fetch_add(1, Ordering::SeqCst);
-        self.inner.write_content(content, content_id, ctx, offset)
-    }
-
-    fn read_content(
-        &self,
-        content_id: &str,
-        ctx: &OperationContext,
-    ) -> Result<Vec<u8>, StorageError> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        let result = self.inner.read_content(content_id, ctx)?;
-        let callback = self.after_read.lock().unwrap().take();
-        if let Some(callback) = callback {
-            callback();
-        }
-        Ok(result)
-    }
-}
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 fn seed_replacement(path: &std::path::Path, backend: Arc<NativeStore>) -> FileMetadata {
     let kernel = Kernel::new();
@@ -279,8 +230,7 @@ fn kernel_native_copy_requires_captured_destination_store_before_content_io() {
     assert_eq!(replacement.get("/ordinary").unwrap().unwrap(), b_image);
 }
 
-#[test]
-fn kernel_global_fallback_observes_captured_native_store_after_replacement() {
+fn check_peer_observation(replace_store: bool, replace_mount: bool) {
     let a_dir = tempfile::tempdir().unwrap();
     let b_dir = tempfile::tempdir().unwrap();
     let a_path = a_dir.path().join("metadata.redb");
@@ -333,15 +283,19 @@ fn kernel_global_fallback_observes_captured_native_store_after_replacement() {
     let replacement_backend = b_backend.clone();
     *a_backend.after_read.lock().unwrap() = Some(Box::new(move || {
         let kernel = weak.upgrade().unwrap();
-        kernel
-            .set_metastore_path(replacement_path.to_str().unwrap())
-            .unwrap();
-        kernel
-            .mount(
-                "/",
-                MountOptions::new(&service(), "local").with_backend(replacement_backend),
-            )
-            .unwrap();
+        if replace_store {
+            kernel
+                .set_metastore_path(replacement_path.to_str().unwrap())
+                .unwrap();
+        }
+        if replace_mount {
+            kernel
+                .mount(
+                    "/",
+                    MountOptions::new(&service(), "local").with_backend(replacement_backend),
+                )
+                .unwrap();
+        }
     }));
     let mut peer = service();
     peer.propagates_cross_node = true;
@@ -353,18 +307,37 @@ fn kernel_global_fallback_observes_captured_native_store_after_replacement() {
     );
     assert!(a_backend.after_read.lock().unwrap().is_none());
     assert_eq!(b_backend.reads.load(Ordering::SeqCst), b_reads);
+    let (live_backend, fresh_bytes): (_, &[u8]) = if replace_mount {
+        (&b_backend, b"new mount bytes")
+    } else {
+        (&a_backend, b"original mount bytes")
+    };
+    live_backend
+        .write_content(fresh_bytes, "fresh", &service(), 0)
+        .unwrap();
+    assert_eq!(
+        KernelSyscall::sys_read(a.as_ref(), "/fresh", &peer, 0, 0)
+            .unwrap()
+            .data
+            .as_deref(),
+        Some(fresh_bytes)
+    );
     a.release_metastores();
-    // Reopening the actual files also proves the old global snapshot drained.
+
     let original = LocalMetaStore::open(&a_path).unwrap();
     let replacement = LocalMetaStore::open(&b_path).unwrap();
     assert!(replacement.get("/raw").unwrap().is_none());
     assert_eq!(replacement.get("/ordinary").unwrap().unwrap(), b_image);
-    let observed = original.get("/raw").unwrap().unwrap();
-    assert_eq!(observed.content_id.as_deref(), Some("raw"));
-    assert_eq!(
-        a_backend
-            .read_content(observed.content_id.as_deref().unwrap(), &service())
-            .unwrap(),
-        b"native original A bytes"
-    );
+    assert!(original.get("/raw").unwrap().is_none());
+    assert!(original.get("/fresh").unwrap().is_none());
+    assert!(replacement.get("/fresh").unwrap().is_none());
+}
+
+#[test]
+fn peer_discovery_uses_the_live_global_store_and_mount() {
+    for replace_store in [false, true] {
+        for replace_mount in [false, true] {
+            check_peer_observation(replace_store, replace_mount);
+        }
+    }
 }

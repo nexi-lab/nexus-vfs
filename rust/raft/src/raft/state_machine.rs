@@ -23,14 +23,39 @@ use super::Result;
 
 mod conditional_metadata;
 mod crl_control;
+pub(super) mod file_format;
+mod file_namespace_guard;
+#[cfg(all(feature = "grpc", has_protos))]
+pub mod file_versions;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(super) mod inspection;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) mod metadata_image;
 mod metadata_rename;
+#[cfg(feature = "grpc")]
+mod mount_projection;
+#[cfg(feature = "grpc")]
+pub(crate) use mount_projection::MountUpdate;
+#[cfg(all(feature = "grpc", has_protos))]
+pub mod mount_backup;
+pub mod mount_parent;
+pub mod mount_references;
+mod mount_rows;
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) mod namespace_view;
 mod node_identity;
 mod protected_metadata;
 mod record_guard;
 mod replica_activation;
 mod replica_binding;
 mod replica_issuance;
+mod snapshot_image;
+#[cfg(feature = "consensus")]
+pub(crate) use snapshot_image::file_snapshot_image;
 mod storage_admission;
+#[cfg(feature = "consensus")]
+pub(crate) use storage_admission::snapshot_selects_metadata_presence;
+pub(crate) mod volume_identity;
 pub use conditional_metadata::VersionedMetadata;
 pub use record_guard::GuardedRecordMutation;
 #[cfg(all(feature = "grpc", has_protos))]
@@ -41,6 +66,8 @@ const OWNED_CONTROL_NAMESPACES: &[&str] = &[
     conditional_metadata::NAMESPACE,
     contracts::constants::CONTROL_NS_REPLICA,
     crl_control::NAMESPACE,
+    mount_references::NAMESPACE,
+    mount_parent::NAMESPACE,
 ];
 
 fn owned_control_namespace(namespace: &str) -> bool {
@@ -337,16 +364,90 @@ pub enum Command {
     /// receipt in the same transaction. Appended for log compatibility.
     ApplyReplicaIssuance(Box<contracts::replica_credential::ReplicaIssuanceRequest>),
     /// Commit the one-way reader-protocol activation and its original operation.
-    ActivateReplicaControl { operation_id: String },
+    ActivateReplicaControl {
+        operation_id: String,
+    },
     /// Native atomic signed-CRL transition. Existing command indices stay fixed.
     /// This has a separate storage admission domain and durable reader floor.
     ApplyCrlControl(Box<contracts::crl_control::CrlControlRequest>),
+    FileVersion(file_format::Operation),
+    EnableFileFormat,
+    MountReference(mount_references::Operation),
+    ParentMount(Box<mount_parent::Operation>),
+    /// Commit the minimum reader a member must offer for zone admission.
+    RequireMemberReader(super::MemberReader),
+    /// Insert only if the metadata row is absent at the applied Raft index.
+    CreateMetadata {
+        key: String,
+        value: Vec<u8>,
+    },
+}
+
+enum MetadataCondition {
+    Absent,
+    Version(u32),
+}
+
+impl MetadataCondition {
+    fn matches(self, observed: Option<u32>) -> bool {
+        match self {
+            Self::Absent => observed.is_none(),
+            Self::Version(version) => observed.unwrap_or(0) == version,
+        }
+    }
 }
 
 impl Command {
+    pub(crate) fn is_create_only(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateMetadata { .. }
+                | Self::CasSetMetadata {
+                    expected_version: 0,
+                    ..
+                }
+        )
+    }
+
+    pub(crate) fn zone_journal_write(&self) -> bool {
+        matches!(self, Self::PutControlState { namespace, .. } | Self::DeleteControlState { namespace, .. } if namespace == contracts::CONTROL_NS_ZONE_OPS)
+    }
+
+    #[cfg(feature = "consensus")]
+    pub(crate) fn unchecked_zone_decision(&self) -> bool {
+        self.zone_journal_write()
+            && !matches!(
+                self,
+                Self::PutControlState {
+                    if_absent: true,
+                    ..
+                }
+            )
+    }
+
     /// Advisory ownership can only be reported from an applied Raft decision.
     #[cfg(feature = "consensus")]
     pub(super) fn validate_ec_submission(&self) -> Result<()> {
+        if volume_identity::writes(self) {
+            return Err(super::RaftError::UnsupportedOperation(
+                "volume identity is assigned at founding",
+            ));
+        }
+        if matches!(self, Command::FileVersion(_)) {
+            return Err(super::RaftError::UnsupportedOperation(
+                "file operations require strong submission",
+            ));
+        }
+        if self.zone_journal_write() {
+            return Err(super::RaftError::UnsupportedOperation(
+                "zone operation journal requires a committed Raft decision",
+            ));
+        }
+        if self.is_create_only() {
+            return Err(super::RaftError::UnsupportedOperation(
+                "create-only metadata requires strong submission",
+            ));
+        }
         if self.is_lock_command() {
             return Err(super::RaftError::UnsupportedOperation(
                 "advisory lock mutations require a committed Raft result",
@@ -368,12 +469,22 @@ impl Command {
     /// Ordinary commands that replace, remove or reinterpret a metadata image.
     pub(super) fn ordinary_metadata_key(&self) -> Option<&str> {
         match self {
+            Self::FileVersion(operation) => operation.metadata_key(),
             Self::SetMetadata { key, .. }
             | Self::DeleteMetadata { key }
+            | Self::CreateMetadata { key, .. }
             | Self::CasSetMetadata { key, .. }
             | Self::AdjustCounter { key, .. } => Some(key),
             _ => None,
         }
+    }
+
+    #[cfg(feature = "consensus")]
+    pub(crate) fn frame_log_data(proposal: u64, payload: &[u8]) -> Vec<u8> {
+        let mut entry = Vec::with_capacity(8 + payload.len());
+        entry.extend_from_slice(&proposal.to_be_bytes());
+        entry.extend_from_slice(payload);
+        entry
     }
 
     /// Normal entries carry the proposal ID followed by the serialized command.
@@ -422,7 +533,10 @@ pub enum CommandResult {
     /// The path has no admitted conditional metadata image.
     ConditionalMetadataUnsupported,
     /// Adoption preserves the current image. A changed legacy image conflicts.
-    ProtectedMetadata { protected: bool },
+    ProtectedMetadata {
+        protected: bool,
+    },
+    ParentMount(mount_parent::Outcome),
 }
 
 // Advisory lock types — `HolderInfo`, `LockInfo`, `LockAcquireResult`,
@@ -443,6 +557,36 @@ pub enum CommandResult {
 /// File content is NOT stored in the state machine - it remains in
 /// the content-addressable storage (CAS) backend (S3, GCS, local).
 pub trait StateMachine: Send + Sync {
+    #[cfg(feature = "consensus")]
+    fn required_member_readers(&self) -> Result<u16> {
+        Ok(0)
+    }
+
+    #[cfg(feature = "consensus")]
+    fn parent_reader_active(&self, _reader: super::MemberReader) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn mount_target_initialized(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "consensus")]
+    fn needs_mount_founding(&self) -> Result<bool> {
+        Ok(!self.mount_target_initialized()?)
+    }
+
+    fn mount_reference_receipt(
+        &self,
+        _operation: mount_references::Operation,
+    ) -> Result<Option<mount_references::Receipt>> {
+        Ok(None)
+    }
+
+    fn file_format_enabled(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// The committed activation fact; a transport probe is not a stored fact.
     fn replica_control_activation(&self) -> Result<Option<ReplicaControlActivation>> {
         Ok(None)
@@ -467,7 +611,7 @@ pub trait StateMachine: Send + Sync {
     fn validate_storage_reader(
         &self,
         policy: super::MembershipPolicy,
-        _replica_reader: bool,
+        _readers: super::StorageReaders,
     ) -> Result<()> {
         self.validate_membership_policy(policy)
     }
@@ -477,7 +621,7 @@ pub trait StateMachine: Send + Sync {
         &self,
         data: &[u8],
         policy: super::MembershipPolicy,
-        _replica_reader: bool,
+        _readers: super::StorageReaders,
     ) -> Result<()> {
         self.validate_snapshot_membership(data, policy)
     }
@@ -488,12 +632,12 @@ pub trait StateMachine: Send + Sync {
         &self,
         image: &raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<()> {
         if image.data.is_empty() {
             return Ok(());
         }
-        self.validate_snapshot_reader(&image.data, policy, replica_reader)
+        self.validate_snapshot_reader(&image.data, policy, readers)
     }
 
     /// Recover the snapshot cut before consuming its committed suffix. Full replicas
@@ -503,9 +647,9 @@ pub trait StateMachine: Send + Sync {
         &mut self,
         image: &raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<HashMap<u64, Vec<u8>>> {
-        self.validate_raft_snapshot(image, policy, replica_reader)?;
+        self.validate_raft_snapshot(image, policy, readers)?;
         if self.last_applied_index() < image.get_metadata().index {
             self.restore_snapshot(&image.data)?;
         }
@@ -520,7 +664,9 @@ pub trait StateMachine: Send + Sync {
 
     /// Admission shared by EC origin, ingress and state-machine apply.
     fn requires_strong_consistency(&self, command: &Command) -> Result<bool> {
-        Ok(command.requires_conditional_sc()
+        Ok(volume_identity::writes(command)
+            || command.zone_journal_write()
+            || command.requires_conditional_sc()
             || command.requires_replica_sc()
             || super::member_address::is_record_command(command))
     }
@@ -554,6 +700,17 @@ pub trait StateMachine: Send + Sync {
     /// Called when a node receives a snapshot from the leader (typically
     /// when the node is far behind or just joined the cluster).
     fn restore_snapshot(&mut self, data: &[u8]) -> Result<()>;
+
+    /// Install a snapshot using the membership policy and readers of the receiving store.
+    fn restore_snapshot_for_reader(
+        &mut self,
+        data: &[u8],
+        policy: super::MembershipPolicy,
+        readers: super::StorageReaders,
+    ) -> Result<()> {
+        self.validate_snapshot_reader(data, policy, readers)?;
+        self.restore_snapshot(data)
+    }
 
     /// Apply the state-machine effect of a committed membership entry at
     /// `index`: the member-address `commands` derived from its ConfChange,
@@ -695,7 +852,7 @@ pub struct AppliedEntry<'a> {
     /// Key whose committed pre-image was a DT_MOUNT that this command
     /// removes / overwrites — captured before the write txn (the one
     /// fact not recomputable post-commit). ``None`` for everything else;
-    /// only the mount observer reads it.
+    /// ordinary metadata commands use this field for the replaced mount key.
     pub removed_mount_key: Option<&'a str>,
 }
 
@@ -717,7 +874,7 @@ pub type ApplyObserver = (
 );
 
 /// A DT_MOUNT apply event — the mount observer's internal representation,
-/// produced by [`FullStateMachine::mount_apply_event_from`].
+/// carrying the zone-relative key and its committed target.
 ///
 /// All payload fields derive from replicated state (raft log `Command` +
 /// state-machine `FileMetadata` proto), so every replica firing this
@@ -777,9 +934,9 @@ impl StateMachine for WitnessStateMachineInMemory {
         &self,
         data: &[u8],
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<()> {
-        storage_admission::validate_witness_image(data, policy, replica_reader, None)
+        storage_admission::validate_witness_image(data, policy, readers, None)
     }
 
     #[cfg(feature = "consensus")]
@@ -787,12 +944,12 @@ impl StateMachine for WitnessStateMachineInMemory {
         &self,
         image: &raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<()> {
         storage_admission::validate_witness_image(
             &image.data,
             policy,
-            replica_reader,
+            readers,
             Some(image.get_metadata().index),
         )
     }
@@ -898,9 +1055,9 @@ impl StateMachine for WitnessStateMachine {
         &self,
         data: &[u8],
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<()> {
-        storage_admission::validate_witness_image(data, policy, replica_reader, None)
+        storage_admission::validate_witness_image(data, policy, readers, None)
     }
 
     #[cfg(feature = "consensus")]
@@ -908,12 +1065,12 @@ impl StateMachine for WitnessStateMachine {
         &self,
         image: &raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<()> {
         storage_admission::validate_witness_image(
             &image.data,
             policy,
-            replica_reader,
+            readers,
             Some(image.get_metadata().index),
         )
     }
@@ -1063,6 +1220,18 @@ fn decode_segment_record(bytes: &[u8]) -> Option<SegmentRecord> {
 const TREE_CONTROL_STATE: &str = "sm_control_state";
 const KEY_LAST_APPLIED: &[u8] = b"__last_applied__";
 
+fn decode_last_applied(bytes: Option<&[u8]>) -> Result<u64> {
+    bytes
+        .map(|value| {
+            value
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| super::RaftError::Storage("invalid last_applied".into()))
+        })
+        .transpose()
+        .map(|index| index.unwrap_or(0))
+}
+
 /// Composite storage key for [`TREE_CONTROL_STATE`]: ``namespace \0 key``.
 /// Namespaces (`contracts::CONTROL_NS_*`) and keys (hex hashes, `agent:<name>`,
 /// anchor hashes) are NUL-free ASCII, so the separator is unambiguous and a
@@ -1177,6 +1346,11 @@ pub struct FullStateMachine {
     /// [`Self::get_control_state`] / [`Self::list_control_state`]. Keyed by
     /// ``namespace\0key``.
     control_state: RedbTree,
+    #[cfg(all(feature = "grpc", has_protos))]
+    mount_parent_active: std::sync::atomic::AtomicBool,
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) mount_withdrawal_wakeup: Arc<tokio::sync::Notify>,
+    file_versions: RedbTree,
     /// Advisory lock SSOT — shared with the kernel's `LockManager`.
     advisory: Arc<Mutex<LockState>>,
     /// Last applied metadata/Noop log index (persisted to redb).
@@ -1194,6 +1368,8 @@ pub struct FullStateMachine {
     last_applied: Arc<AtomicU64>,
     /// Identifies the current metadata table to mounted readers on this process.
     metadata_image: Arc<AtomicU64>,
+    #[cfg(feature = "grpc")]
+    mount_sink: parking_lot::RwLock<Option<mount_projection::MountSink>>,
     /// Unified apply-side observer list — shared ``Arc<RwLock<Vec<..>>>``
     /// so downstream owners can ``push`` observers *after* this state
     /// machine is moved into ``ZoneConsensus``.
@@ -1228,41 +1404,30 @@ pub struct FullStateMachine {
 /// mount path: `join <peer>:/<zone> <local-path>` lets two nodes mount one zone
 /// at different local paths, and deriving would make them disagree about that
 /// zone's own keys.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MountDecl {
-    /// Zone this mount points into.
-    pub zone: String,
-    /// Subtree of `zone` to expose; `"/"` for the whole zone.
-    pub subtree: String,
+pub use contracts::mount::MountDecl;
+
+#[cfg(all(feature = "grpc", has_protos))]
+fn has_metadata_children_in(txn: &redb::ReadTransaction, table: &str, path: &str) -> Result<bool> {
+    let rows = match txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(table)) {
+        Ok(rows) => rows,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(error) => return Err(super::RaftError::Storage(error.to_string())),
+    };
+    table_has_prefix(&rows, format!("{}/", path.trim_end_matches('/')).as_bytes())
 }
 
-impl MountDecl {
-    /// A mount exposing the whole zone — what every mount meant before
-    /// subtrees, and what an operator-declared `--cluster-init-mount
-    /// <path>=<zone>` still means.
-    ///
-    /// `&str` rather than `impl Into<String>`: these are called from several
-    /// crates with a mix of `&str`, `String` and `&String`, and a generic
-    /// parameter monomorphizes per combination — `subtree_of` would do it
-    /// across the CROSS PRODUCT of its two. The production binary has a size
-    /// budget measured in CI, and codegen for an ergonomic conversion is not
-    /// what it should be spent on.
-    #[must_use]
-    pub fn whole_zone(zone: &str) -> Self {
-        Self {
-            zone: zone.to_string(),
-            subtree: contracts::VFS_ROOT.to_string(),
-        }
-    }
-
-    /// A mount exposing only `subtree` of the zone.
-    #[must_use]
-    pub fn subtree_of(zone: &str, subtree: &str) -> Self {
-        Self {
-            zone: zone.to_string(),
-            subtree: subtree.to_string(),
-        }
-    }
+#[cfg(all(feature = "grpc", has_protos))]
+fn table_has_prefix(
+    rows: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
+    prefix: &[u8],
+) -> Result<bool> {
+    let storage_error = |e: redb::StorageError| super::RaftError::Storage(e.to_string());
+    let mut range = rows.range::<&[u8]>(prefix..).map_err(storage_error)?;
+    Ok(range
+        .next()
+        .transpose()
+        .map_err(storage_error)?
+        .is_some_and(|(key, _)| key.value().starts_with(prefix)))
 }
 
 impl FullStateMachine {
@@ -1284,17 +1449,10 @@ impl FullStateMachine {
         let metadata = store.tree(TREE_METADATA)?;
         let stream_entries = store.tree(TREE_STREAM_ENTRIES)?;
         let control_state = store.tree(TREE_CONTROL_STATE)?;
+        let file_versions = store.tree(file_format::TABLE)?;
 
         // Load last_applied from metadata tree.
-        let last_applied = match metadata.get(KEY_LAST_APPLIED)? {
-            Some(bytes) => {
-                let arr: [u8; 8] = bytes
-                    .try_into()
-                    .map_err(|_| super::RaftError::Storage("invalid last_applied".into()))?;
-                u64::from_be_bytes(arr)
-            }
-            None => 0,
-        };
+        let last_applied = decode_last_applied(metadata.get(KEY_LAST_APPLIED)?.as_deref())?;
 
         Ok(Self {
             #[cfg(all(feature = "grpc", has_protos))]
@@ -1305,10 +1463,19 @@ impl FullStateMachine {
             },
             metadata,
             stream_entries,
+            #[cfg(all(feature = "grpc", has_protos))]
+            mount_withdrawal_wakeup: Default::default(),
+            #[cfg(all(feature = "grpc", has_protos))]
+            mount_parent_active: std::sync::atomic::AtomicBool::new(
+                control_state.get(&mount_parent::identity_key())?.is_some(),
+            ),
             control_state,
+            file_versions,
             advisory,
             last_applied: Arc::new(AtomicU64::new(last_applied)),
             metadata_image: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "grpc")]
+            mount_sink: Default::default(),
             apply_observers: Arc::new(parking_lot::RwLock::new(Vec::new())),
         })
     }
@@ -1371,70 +1538,6 @@ impl FullStateMachine {
         }
     }
 
-    /// Translate a committed command into a [`MountApplyEvent`], or
-    /// ``None`` if it isn't a DT_MOUNT set / remove. The mount observer
-    /// calls this; the pre-image (``removed_mount_key``) is captured in
-    /// ``apply`` before the write txn (the one fact not recomputable
-    /// post-commit).
-    ///
-    /// - Set path: decode the ``SetMetadata`` value; if it's a DT_MOUNT
-    ///   with non-empty ``target_zone_id`` → ``Set``. Otherwise, if this
-    ///   overwrote a prior DT_MOUNT (``removed_mount_key == Some(key)``)
-    ///   → ``Delete`` (e.g. federation_unmount writes DT_DIR at the mount
-    ///   path). Else ``None``.
-    /// - Delete path: ``Delete`` iff ``removed_mount_key == Some(key)``.
-    /// - proto decode failure on Set → ``warn!`` + ``None`` (upstream
-    ///   writer wrote garbage; apply can't reject committed entries).
-    #[cfg(feature = "grpc")]
-    pub(crate) fn mount_apply_event_from(
-        command: &Command,
-        removed_mount_key: Option<&str>,
-    ) -> Option<MountApplyEvent> {
-        use crate::transport::proto::nexus::core::FileMetadata as ProtoFileMetadata;
-        use prost::Message as ProstMessage;
-
-        match command {
-            Command::SetMetadata { key, value } => {
-                let proto = match ProtoFileMetadata::decode(value.as_slice()) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!(
-                            path = %key,
-                            error = %e,
-                            "mount-apply: FileMetadata decode failed on apply (non-FileMetadata SetMetadata?)",
-                        );
-                        return None;
-                    }
-                };
-                const DT_MOUNT: i32 = 2;
-                if proto.entry_type == DT_MOUNT && !proto.target_zone_id.is_empty() {
-                    Some(MountApplyEvent::Set {
-                        key: key.clone(),
-                        target_zone_id: proto.target_zone_id,
-                        // Empty is a record written before subtrees existed,
-                        // which meant the whole zone.
-                        target_subtree: crate::zone_meta_store::subtree_or_whole_zone(
-                            &proto.target_subtree,
-                        )
-                        .to_owned(),
-                    })
-                } else if removed_mount_key == Some(key.as_str()) {
-                    // Overwrite of prior DT_MOUNT with a non-mount entry
-                    // (e.g. federation_unmount writes DT_DIR at the mount
-                    // path). Fire Delete so wire_federation_mount_impl
-                    // removes this mount from the local VFSRouter.
-                    Some(MountApplyEvent::Delete { key: key.clone() })
-                } else {
-                    None
-                }
-            }
-            Command::DeleteMetadata { key } if removed_mount_key == Some(key.as_str()) => {
-                Some(MountApplyEvent::Delete { key: key.clone() })
-            }
-            _ => None,
-        }
-    }
-
     /// Fire the unified apply-side observers for a committed command.
     ///
     /// Called once per committed metadata-path command, AFTER the apply
@@ -1451,6 +1554,20 @@ impl FullStateMachine {
         result: &CommandResult,
         removed_mount_key: Option<&str>,
     ) {
+        #[cfg(feature = "grpc")]
+        {
+            let sink = self.mount_sink.read().clone();
+            if let Some(sink) = sink {
+                mount_projection::publish_row(&sink, command, result);
+            }
+        }
+        #[cfg(all(feature = "grpc", has_protos))]
+        if matches!(command, Command::ParentMount(op) if matches!(**op,
+            mount_parent::Operation::Withdraw { .. } | mount_parent::Operation::Unlink { .. } | mount_parent::Operation::ReconcileDeclaration(_)))
+            && matches!(result, CommandResult::ParentMount(out) if out.status == mount_parent::Status::Pending)
+        {
+            self.mount_withdrawal_wakeup.notify_one();
+        }
         // Snapshot the observer vec under the read lock, release before
         // invoking — observers must never reacquire this lock (a future
         // installer would deadlock) and must stay short to not stall the
@@ -1495,59 +1612,58 @@ impl FullStateMachine {
         Ok(CommandResult::Value(new_val.to_be_bytes().to_vec()))
     }
 
-    /// Apply CasSetMetadata command — atomic compare-and-swap on version.
-    ///
-    /// Reads the current value and conditionally writes within a **single
-    /// redb WriteTransaction**. This prevents TOCTOU races: no concurrent
-    /// writer can observe the same version and succeed.
+    fn compare_metadata_in_txn(
+        &self,
+        txn: &redb::WriteTransaction,
+        key: &str,
+        value: &[u8],
+        condition: MetadataCondition,
+    ) -> Result<CommandResult> {
+        let failed = |error: redb::StorageError| {
+            super::RaftError::Storage(format!("compare metadata: {error}"))
+        };
+        let mut rows = txn
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                self.metadata.name(),
+            ))
+            .map_err(|e| super::RaftError::Storage(format!("open metadata: {e}")))?;
+        let observed = rows
+            .get(key.as_bytes())
+            .map_err(failed)?
+            .map(|bytes| Self::extract_version(bytes.value()));
+        let version = observed.unwrap_or(0);
+        if !condition.matches(observed) {
+            return Ok(CommandResult::CasResult {
+                success: false,
+                current_version: version,
+            });
+        }
+        self.refresh_tracked_version(txn, key)?;
+        rows.insert(key.as_bytes(), value).map_err(failed)?;
+        Ok(CommandResult::CasResult {
+            success: true,
+            current_version: version + 1,
+        })
+    }
+
     fn apply_cas_set_metadata(
         &self,
         key: &str,
         value: &[u8],
         expected_version: u32,
     ) -> Result<CommandResult> {
-        let db = self.metadata.raw_db();
-        let table_def = redb::TableDefinition::<&[u8], &[u8]>::new(self.metadata.name());
-        let write_txn = db
+        let txn = self
+            .metadata
+            .raw_db()
             .begin_write()
             .map_err(|e| super::RaftError::Storage(e.to_string()))?;
-
-        let result;
-        {
-            let mut table = write_txn
-                .open_table(table_def)
-                .map_err(|e| super::RaftError::Storage(e.to_string()))?;
-
-            let current_version = match table
-                .get(key.as_bytes())
-                .map_err(|e: redb::StorageError| super::RaftError::Storage(e.to_string()))?
-            {
-                Some(guard) => Self::extract_version(guard.value()),
-                None => 0,
-            };
-
-            if current_version != expected_version {
-                result = CommandResult::CasResult {
-                    success: false,
-                    current_version,
-                };
-            } else {
-                table
-                    .insert(key.as_bytes(), value)
-                    .map_err(|e| super::RaftError::Storage(e.to_string()))?;
-
-                // The new version is embedded in `value` (serialized by Python).
-                // Return expected_version + 1 as a hint, but the authoritative
-                // version is in the serialized bytes.
-                result = CommandResult::CasResult {
-                    success: true,
-                    current_version: expected_version + 1,
-                };
-            }
-        }
-
-        write_txn
-            .commit()
+        let result = self.compare_metadata_in_txn(
+            &txn,
+            key,
+            value,
+            MetadataCondition::Version(expected_version),
+        )?;
+        txn.commit()
             .map_err(|e| super::RaftError::Storage(e.to_string()))?;
         Ok(result)
     }
@@ -1555,7 +1671,7 @@ impl FullStateMachine {
     /// Extract the version field from serialized FileMetadata.
     ///
     /// Supports both protobuf (field 9, varint) and JSON formats.
-    /// Returns 0 if extraction fails (treat as "never written").
+    /// Returns 0 when the row has no recognizable version.
     fn extract_version(bytes: &[u8]) -> u32 {
         // Try protobuf first: field 9 = tag (9 << 3 | 0) = 72 = 0x48
         // Scan for tag byte 0x48 followed by a varint
@@ -1730,27 +1846,43 @@ impl FullStateMachine {
     /// Whether the metadata range for the directory contains at least one child.
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn has_metadata_children(&self, path: &str) -> Result<bool> {
-        let prefix = format!("{}/", path.trim_end_matches('/'));
-        let mut found = false;
-        self.metadata.for_each_prefix(prefix.as_bytes(), |_, _| {
-            found = true;
-            Ok(false)
-        })?;
-        Ok(found)
+        let txn = self
+            .metadata
+            .raw_db()
+            .begin_read()
+            .map_err(|e| super::RaftError::Storage(e.to_string()))?;
+        has_metadata_children_in(&txn, self.metadata.name(), path)
+    }
+
+    #[cfg(all(test, feature = "grpc", has_protos))]
+    pub(crate) fn metadata_tree_for_test(&self) -> RedbTree {
+        self.metadata.clone()
     }
 
     /// List all metadata with prefix.
     pub fn list_metadata(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        let txn = self
+            .metadata
+            .raw_db()
+            .begin_read()
+            .map_err(|e| super::RaftError::Storage(e.to_string()))?;
+        Self::list_metadata_in(&txn, self.metadata.name(), prefix)
+    }
+
+    fn list_metadata_in(
+        txn: &redb::ReadTransaction,
+        table: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
         let mut result = Vec::new();
-        for item in self.metadata.scan_prefix(prefix.as_bytes()) {
-            let (key, value) = item?;
-            if let Ok(path) = String::from_utf8(key) {
-                // Skip internal keys
+        RedbTree::for_each_prefix_in(txn, table, prefix.as_bytes(), |key, value| {
+            if let Ok(path) = std::str::from_utf8(key) {
                 if !path.starts_with("__") {
-                    result.push((path, value));
+                    result.push((path.to_owned(), value.to_vec()));
                 }
             }
-        }
+            Ok(true)
+        })?;
         Ok(result)
     }
 
@@ -1766,31 +1898,11 @@ impl FullStateMachine {
     /// or have an empty target_zone_id.
     #[cfg(feature = "grpc")]
     pub fn iter_dt_mount_entries(&self) -> Result<Vec<(String, MountDecl)>> {
-        use crate::transport::proto::nexus::core::FileMetadata as ProtoFileMetadata;
-        use prost::Message as ProstMessage;
-
-        let mut result = Vec::new();
-        for (key, bytes) in self.list_metadata("/")? {
-            let Ok(proto) = ProtoFileMetadata::decode(bytes.as_slice()) else {
-                continue;
-            };
-            const DT_MOUNT: i32 = 2;
-            if proto.entry_type == DT_MOUNT && !proto.target_zone_id.is_empty() {
-                result.push((
-                    key,
-                    MountDecl {
-                        zone: proto.target_zone_id,
-                        // Empty is what a record written before subtrees
-                        // existed holds, and it means the whole zone.
-                        subtree: crate::zone_meta_store::subtree_or_whole_zone(
-                            &proto.target_subtree,
-                        )
-                        .to_owned(),
-                    },
-                ));
-            }
-        }
-        Ok(result)
+        Ok(self
+            .mount_declarations()?
+            .into_iter()
+            .map(|(path, row)| (path, row.into_target()))
+            .collect())
     }
 
     /// Get a stream entry by key (R19.1b').
@@ -2048,6 +2160,8 @@ struct Snapshot<V> {
     /// (NUL is valid UTF-8, so it round-trips through the `String` map).
     #[serde(default)]
     control_state: HashMap<String, V>,
+    #[serde(skip)]
+    file_versions: snapshot_image::Rows<V>,
     /// Advisory lock SSOT at snapshot time (clone of the BTreeMap).
     advisory: LockState,
     /// Last applied index.
@@ -2103,10 +2217,11 @@ impl Serialize for SnapshotValue {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "grpc", has_protos))]
 pub(crate) fn assert_snapshots_equal(left: &[u8], right: &[u8]) {
-    let left: SnapshotView<'_> = bincode::deserialize(left).unwrap();
-    let right: SnapshotView<'_> = bincode::deserialize(right).unwrap();
+    let left = SnapshotView::decode(left).unwrap();
+    let right = SnapshotView::decode(right).unwrap();
+    assert_eq!(left.file_versions, right.file_versions);
     assert_eq!(left.metadata, right.metadata);
     assert_eq!(left.stream_entries, right.stream_entries);
     assert_eq!(left.control_state, right.control_state);
@@ -2124,6 +2239,9 @@ impl FullStateMachine {
     /// inside a caller-provided transaction for atomicity with `last_applied`.
     fn execute(&self, command: &Command) -> Result<CommandResult> {
         match command {
+            Command::ParentMount(_) => Err(super::RaftError::InvalidState("parent mounts require consensus".into())),
+            Command::CreateMetadata { .. } | Command::RequireMemberReader(_) | Command::MountReference(_) => Err(super::RaftError::InvalidState("member and mount formats require consensus".into())),
+            Command::FileVersion(_) | Command::EnableFileFormat => Err(super::RaftError::InvalidState("file publication requires consensus".into())),
             Command::SetMetadata { key, value } => self.apply_set_metadata(key, value),
             Command::CasSetMetadata {
                 key,
@@ -2216,9 +2334,28 @@ impl FullStateMachine {
     /// could cause non-idempotent commands (e.g. AdjustCounter) to replay.
     fn execute_metadata_in_txn(
         &self,
+        index: u64,
         txn: &redb::WriteTransaction,
         command: &Command,
     ) -> Result<CommandResult> {
+        if volume_identity::writes(command) && !volume_identity::is_founder_entry(index, command) {
+            return Ok(CommandResult::Error(
+                "volume identity is assigned at founding".into(),
+            ));
+        }
+        #[cfg(not(all(feature = "grpc", has_protos)))]
+        let _ = index;
+        #[cfg(all(feature = "grpc", has_protos))]
+        if self.refuses_parent_namespace_write(txn, command)? {
+            return Ok(CommandResult::Error(
+                "mount namespace modification requires its parent authority".into(),
+            ));
+        }
+        if self.requires_file_publisher(txn, command)? {
+            return Ok(CommandResult::Error(
+                "this zone requires replicated file publication".into(),
+            ));
+        }
         if let Some(refusal) = self.record_guard_refusal(txn, command)? {
             return Ok(refusal);
         }
@@ -2254,6 +2391,36 @@ impl FullStateMachine {
                 value,
                 incarnation,
             } => self.retire_record_guard_in_txn(txn, key, expected_version, value, *incarnation),
+            #[cfg(all(feature = "grpc", has_protos))]
+            Command::FileVersion(op) => self.apply_file_version(txn, index, op),
+            #[cfg(all(feature = "grpc", has_protos))]
+            Command::ParentMount(op) => {
+                let outcome = self.apply_parent_mount(txn, index, op)?;
+                if let Some((path, _)) = outcome.applied_row() {
+                    self.refresh_tracked_version(txn, path)?;
+                }
+                Ok(CommandResult::ParentMount(outcome))
+            }
+            #[cfg(not(all(feature = "grpc", has_protos)))]
+            Command::ParentMount(_) => Err(super::RaftError::UnsupportedOperation(
+                "parent mount codec unavailable",
+            )),
+            Command::RequireMemberReader(super::MemberReader::FoundingMountGrants) => {
+                Ok(CommandResult::Error(
+                    "founding volume grants require the recorded volume ID".into(),
+                ))
+            }
+            Command::RequireMemberReader(super::MemberReader::OriginalMountTarget) => Ok(
+                CommandResult::Error("original mount readers are selected by enrollment".into()),
+            ),
+            Command::RequireMemberReader(reader) => self.require_membership_reader(txn, *reader),
+            Command::MountReference(operation) => self.apply_mount_reference(txn, operation),
+            #[cfg(all(feature = "grpc", has_protos))]
+            Command::EnableFileFormat => self.enable_file_format(txn),
+            #[cfg(not(all(feature = "grpc", has_protos)))]
+            Command::FileVersion(_) | Command::EnableFileFormat => {
+                Err(file_format::unsupported_file_codec())
+            }
             Command::SetMetadata { key, value } => {
                 self.refresh_tracked_version(txn, key)?;
                 let mut table = txn
@@ -2265,37 +2432,19 @@ impl FullStateMachine {
                 Ok(CommandResult::Success)
             }
 
+            Command::CreateMetadata { key, value } => {
+                self.compare_metadata_in_txn(txn, key, value, MetadataCondition::Absent)
+            }
             Command::CasSetMetadata {
                 key,
                 value,
                 expected_version,
-            } => {
-                let mut table = txn
-                    .open_table(meta_def)
-                    .map_err(|e| super::RaftError::Storage(format!("open metadata: {e}")))?;
-                let current = table
-                    .get(key.as_bytes())
-                    .map_err(|e| super::RaftError::Storage(format!("get metadata: {e}")))?
-                    .map(|v| v.value().to_vec());
-                let current_version = match &current {
-                    Some(bytes) => Self::extract_version(bytes),
-                    None => 0,
-                };
-                if current_version != *expected_version {
-                    return Ok(CommandResult::CasResult {
-                        success: false,
-                        current_version,
-                    });
-                }
-                self.refresh_tracked_version(txn, key)?;
-                table
-                    .insert(key.as_bytes(), value.as_slice())
-                    .map_err(|e| super::RaftError::Storage(format!("insert metadata: {e}")))?;
-                Ok(CommandResult::CasResult {
-                    success: true,
-                    current_version: expected_version + 1,
-                })
-            }
+            } => self.compare_metadata_in_txn(
+                txn,
+                key,
+                value,
+                MetadataCondition::Version(*expected_version),
+            ),
 
             Command::DeleteMetadata { key } => {
                 self.refresh_tracked_version(txn, key)?;
@@ -2718,7 +2867,7 @@ impl FullStateMachine {
         index: u64,
         command: &Command,
     ) -> CommandResult {
-        match self.execute_metadata_in_txn(txn, command) {
+        match self.execute_metadata_in_txn(index, txn, command) {
             Ok(result) => result,
             Err(e) => {
                 panic!(
@@ -2732,22 +2881,57 @@ impl FullStateMachine {
 }
 
 impl StateMachine for FullStateMachine {
+    #[cfg(feature = "consensus")]
+    fn required_member_readers(&self) -> Result<u16> {
+        self.committed_membership_readers()
+    }
+
+    #[cfg(feature = "consensus")]
+    fn parent_reader_active(&self, reader: super::MemberReader) -> Result<bool> {
+        self.committed_parent_reader(reader)
+    }
+
+    fn mount_target_initialized(&self) -> Result<bool> {
+        Ok(self.grant_target()?.is_some())
+    }
+
+    #[cfg(feature = "consensus")]
+    fn needs_mount_founding(&self) -> Result<bool> {
+        if self.founding_volume()?.is_some() {
+            return Err(super::RaftError::UnsupportedOperation(
+                "the existing volume requires original mount enrollment",
+            ));
+        }
+        Ok(!self.mount_target_initialized()?)
+    }
+
+    fn mount_reference_receipt(
+        &self,
+        operation: mount_references::Operation,
+    ) -> Result<Option<mount_references::Receipt>> {
+        self.retained_mount_receipt(operation)
+    }
+
+    fn file_format_enabled(&self) -> Result<bool> {
+        self.read_file_format()
+    }
+
     fn validate_storage_reader(
         &self,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<()> {
-        self.validate_owned_storage_reader(policy, replica_reader)
+        self.validate_owned_storage_reader(policy, readers)
     }
 
     fn validate_snapshot_reader(
         &self,
         data: &[u8],
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<()> {
-        let snapshot: SnapshotView<'_> = bincode::deserialize(data)?;
-        self.validate_owned_snapshot_reader(&snapshot, policy, replica_reader)
+        let snapshot = SnapshotView::decode(data)?;
+        self.validate_owned_snapshot_reader(&snapshot, policy, readers)
     }
 
     #[cfg(feature = "consensus")]
@@ -2755,9 +2939,9 @@ impl StateMachine for FullStateMachine {
         &self,
         image: &raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<()> {
-        self.admit_raft_snapshot(image, policy, replica_reader)?;
+        self.admit_raft_snapshot(image, policy, readers)?;
         Ok(())
     }
 
@@ -2766,9 +2950,17 @@ impl StateMachine for FullStateMachine {
         &mut self,
         image: &raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<HashMap<u64, Vec<u8>>> {
-        let snapshot = self.admit_raft_snapshot(image, policy, replica_reader)?;
+        let snapshot = self.admit_raft_snapshot(image, policy, readers)?;
+        if self.file_format_enabled()?
+            && snapshot.file_versions.is_empty()
+            && snapshot.last_applied >= self.last_applied_index()
+        {
+            return Err(super::RaftError::InvalidState(
+                "stored snapshot drops the committed file format".into(),
+            ));
+        }
         let records = snapshot
             .control_state
             .iter()
@@ -2838,15 +3030,25 @@ impl StateMachine for FullStateMachine {
         data: &[u8],
         policy: super::MembershipPolicy,
     ) -> Result<()> {
-        let snapshot: SnapshotView<'_> = bincode::deserialize(data)?;
+        let snapshot = SnapshotView::decode(data)?;
         self.validate_owned_snapshot_policy(&snapshot, policy)
     }
 
     fn requires_strong_consistency(&self, command: &Command) -> Result<bool> {
-        Ok(command.requires_conditional_sc()
+        #[cfg(all(feature = "grpc", has_protos))]
+        if self.ec_requires_mount_parent(command)? {
+            return Ok(true);
+        }
+        Ok(volume_identity::writes(command)
+            || command.zone_journal_write()
+            || command.requires_conditional_sc()
             || command.requires_replica_sc()
             || super::member_address::is_record_command(command)
-            || self.ordinary_write_is_protected(command)?)
+            || self.ordinary_write_is_protected(command)?
+            || (command
+                .ordinary_metadata_key()
+                .is_some_and(|key| key.starts_with('/'))
+                && self.file_format_enabled()?))
     }
 
     fn apply_local(&mut self, command: &Command) -> Result<CommandResult> {
@@ -2979,24 +3181,37 @@ impl StateMachine for FullStateMachine {
     }
 
     fn ec_state_snapshot(&self) -> Result<Vec<Command>> {
-        // EC anti-entropy snapshot = metadata registers only. `list_metadata`
-        // skips internal `__` keys → SetMetadata. LWW-idempotent on the
-        // receiver; Sc-plane keys are byte-identical there so they no-op, only
-        // missed EC keys change. DT_STREAM entries are NOT here: streams are
-        // strong consistency (raft-committed), replicated via the log itself,
-        // never the EC plane.
+        // An eventually consistent image carries ordinary registers. A published
+        // mount and a directory awaiting release both belong to the parent log.
+        let replicated_files = self.file_format_enabled()?;
         let protected = self.protected_metadata_paths()?;
-        Ok(self
-            .list_metadata("")?
+        let txn = self
+            .metadata
+            .raw_db()
+            .begin_read()
+            .map_err(|e| super::RaftError::Storage(e.to_string()))?;
+        #[cfg(all(feature = "grpc", has_protos))]
+        let protected = {
+            let mut excluded = protected;
+            self.exclude_reserved_mount_paths(&txn, &mut excluded)?;
+            excluded
+        };
+        Ok(Self::list_metadata_in(&txn, self.metadata.name(), "")?
             .into_iter()
             .filter(|(key, _)| {
-                !conditional_metadata::is_managed_key(key) && !protected.contains(key)
+                !(replicated_files && key.starts_with('/'))
+                    && !conditional_metadata::is_managed_key(key)
+                    && !protected.contains(key)
             })
             .map(|(key, value)| Command::SetMetadata { key, value })
             .collect())
     }
 
     fn apply(&mut self, index: u64, command: &Command) -> Result<CommandResult> {
+        #[cfg(not(all(feature = "grpc", has_protos)))]
+        if command.storage_protocol() == Some(super::storage_protocol::StorageProtocol::Files) {
+            return Err(file_format::unsupported_file_codec());
+        }
         // Lock commands: mutate the in-memory advisory map under its
         // own mutex. They are idempotent under full log replay
         // (acquire/release cycles cancel out, TTL expiry is
@@ -3051,20 +3266,8 @@ impl StateMachine for FullStateMachine {
             return Ok(CommandResult::Success);
         }
 
-        // Capture pre-delete DT_MOUNT classification BEFORE the
-        // write txn removes the entry. Apply is serial, so no
-        // concurrent writer can slip in between this read and the txn
-        // that performs the delete. Only DeleteMetadata needs the
-        // pre-capture — for SetMetadata the proto is on the command
-        // itself, accessible from mount_apply_event_from. Threaded to
-        // observers as AppliedEntry::removed_mount_key.
-        //
-        // federation_unmount also writes a DT_DIR at the mount path
-        // to replace the DT_MOUNT entry — that's a SetMetadata, not a
-        // DeleteMetadata. We detect "previous entry was DT_MOUNT but
-        // the new one isn't" and fire a Delete event so
-        // wire_federation_mount_impl removes the mount from
-        // VFSRouter on every node.
+        // Retain the previous mount key in the public applied-entry notification
+        // when ordinary replacement or deletion removes an existing mount.
         #[cfg(feature = "grpc")]
         let delete_mount_key: Option<String> = match command {
             Command::DeleteMetadata { key } if self.peek_is_dt_mount(key) => Some(key.clone()),
@@ -3107,6 +3310,14 @@ impl StateMachine for FullStateMachine {
     fn apply_membership(&mut self, index: u64, commands: &[Command]) -> Result<()> {
         if index <= self.last_applied.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        if commands
+            .iter()
+            .any(|c| matches!(c, Command::ParentMount(_)))
+        {
+            return Err(super::RaftError::InvalidState(
+                "parent reservation needs its own log index".into(),
+            ));
         }
         let commands = if commands.is_empty() {
             std::slice::from_ref(&Command::Noop)
@@ -3156,18 +3367,38 @@ impl StateMachine for FullStateMachine {
             stream_entries,
             control_state,
             advisory,
+            file_versions: self
+                .file_versions
+                .iter()
+                .map(|row| row.map(|(key, value)| (key, SnapshotValue(value))))
+                .collect::<std::result::Result<_, _>>()?,
             last_applied: self.last_applied.load(Ordering::Relaxed),
         };
 
-        Ok(bincode::serialize(&snapshot)?)
+        snapshot.encode()
     }
 
     fn restore_snapshot(&mut self, data: &[u8]) -> Result<()> {
-        let snapshot: SnapshotView<'_> = bincode::deserialize(data)?;
+        self.restore_snapshot_for_reader(
+            data,
+            super::MembershipPolicy::FixedLocal,
+            Default::default(),
+        )
+    }
 
-        // Check the reader format and original activation before replacing any
-        // durable state. The owning driver also checks its membership policy.
-        self.validate_owned_snapshot_policy(&snapshot, super::MembershipPolicy::FixedLocal)?;
+    fn restore_snapshot_for_reader(
+        &mut self,
+        data: &[u8],
+        policy: super::MembershipPolicy,
+        readers: super::StorageReaders,
+    ) -> Result<()> {
+        let snapshot = SnapshotView::decode(data)?;
+        self.validate_owned_snapshot_reader(&snapshot, policy, readers)?;
+        if self.snapshot_predates_protected_history(snapshot.last_applied)? {
+            return Err(super::RaftError::InvalidState(
+                "snapshot predates committed mount or membership history".into(),
+            ));
+        }
 
         self.replace_snapshot(snapshot)
     }
@@ -3198,7 +3429,7 @@ impl FullStateMachine {
         &self,
         image: &'image raft::eraftpb::Snapshot,
         policy: super::MembershipPolicy,
-        replica_reader: bool,
+        readers: super::StorageReaders,
     ) -> Result<SnapshotView<'image>> {
         let index = image.get_metadata().index;
         if index == 0 || image.data.is_empty() {
@@ -3206,9 +3437,9 @@ impl FullStateMachine {
                 "missing full-member snapshot image or index (index {index})"
             )));
         }
-        let snapshot: SnapshotView<'_> = bincode::deserialize(&image.data)?;
+        let snapshot = SnapshotView::decode(&image.data)?;
         snapshot.validate_raft_cut(index)?;
-        self.validate_owned_snapshot_reader(&snapshot, policy, replica_reader)?;
+        self.validate_owned_snapshot_reader(&snapshot, policy, readers)?;
         Ok(snapshot)
     }
 
@@ -3227,6 +3458,12 @@ impl FullStateMachine {
     }
 
     fn replace_snapshot(&mut self, snapshot: SnapshotView<'_>) -> Result<()> {
+        #[cfg(feature = "grpc")]
+        let mount_changes = {
+            let sink = self.mount_sink.read().clone();
+            sink.map(|sink| (sink, Self::snapshot_mounts(&snapshot)))
+        };
+
         // Atomic restore for metadata: clear + repopulate in a single
         // redb transaction. Advisory locks are in-memory only — they
         // are replaced under their own mutex after the redb commit.
@@ -3294,6 +3531,20 @@ impl FullStateMachine {
             }
         }
 
+        let file_def = redb::TableDefinition::<&[u8], &[u8]>::new(self.file_versions.name());
+        write_txn
+            .delete_table(file_def)
+            .map_err(snapshot_image::storage_error)?;
+        {
+            let mut files = write_txn
+                .open_table(file_def)
+                .map_err(snapshot_image::storage_error)?;
+            for (key, value) in &snapshot.file_versions {
+                files
+                    .insert(key.as_slice(), *value)
+                    .map_err(snapshot_image::storage_error)?;
+            }
+        }
         write_txn
             .commit()
             .map_err(|e| super::RaftError::Storage(format!("commit snapshot restore: {e}")))?;
@@ -3307,10 +3558,19 @@ impl FullStateMachine {
             *guard = snapshot.advisory;
         }
 
+        #[cfg(feature = "grpc")]
+        if let Some((sink, image)) = mount_changes {
+            mount_projection::notify(&sink, MountUpdate::Image(image));
+        }
         self.invalidate_metadata_image();
+        #[cfg(all(feature = "grpc", has_protos))]
+        self.mount_parent_active
+            .store(self.mount_parent_identity()?.is_some(), Ordering::Release);
         // Update in-memory state only after both writes succeed.
         self.last_applied
             .store(snapshot.last_applied, Ordering::Release);
+        #[cfg(all(feature = "grpc", has_protos))]
+        self.mount_withdrawal_wakeup.notify_one();
 
         Ok(())
     }
@@ -3440,22 +3700,25 @@ mod tests {
         let store = RedbStore::open_temporary().unwrap();
         let sm = FullStateMachine::new(&store).unwrap();
         let events: Arc<StdMutex<Vec<MountApplyEvent>>> = Arc::new(StdMutex::new(Vec::new()));
-        let slot = sm
-            .apply_observers_slot()
-            .expect("FullStateMachine exposes an apply-observers slot");
-        let events_cb = Arc::clone(&events);
-        // Mirror the real mount installer: translate the applied entry
-        // to a MountApplyEvent and record it.
-        slot.write().push((
-            None,
-            Arc::new(move |entry: &AppliedEntry| {
-                if let Some(e) =
-                    FullStateMachine::mount_apply_event_from(entry.command, entry.removed_mount_key)
-                {
-                    events_cb.lock().unwrap().push(e);
-                }
-            }),
-        ));
+        let seen = Arc::clone(&events);
+        let declarations = kernel::vfs_router::MountDeclarations::default();
+        sm.install_mount_sink(Arc::new(move |event| match event {
+            MountUpdate::Image(rows) => declarations.replace(rows),
+            MountUpdate::Row { path, target } if declarations.update(path, target.as_ref()) => {
+                let key = path.to_owned();
+                let event = match target.map(|row| row.into_target()) {
+                    Some(decl) => MountApplyEvent::Set {
+                        key,
+                        target_zone_id: decl.zone,
+                        target_subtree: decl.subtree,
+                    },
+                    None => MountApplyEvent::Delete { key },
+                };
+                seen.lock().unwrap().push(event);
+            }
+            _ => {}
+        }))
+        .unwrap();
         let mut sm = sm;
 
         sm.apply(
@@ -3565,20 +3828,15 @@ mod tests {
 
         let store = RedbStore::open_temporary().unwrap();
         let sm = FullStateMachine::new(&store).unwrap();
-        let slot = sm.apply_observers_slot().unwrap();
-        slot.write().push((
-            None,
-            Arc::new(|entry: &AppliedEntry| {
-                // Only panic once the entry translates to a real mount
-                // event — mirrors the installer, which does nothing for
-                // non-mount commands.
-                if FullStateMachine::mount_apply_event_from(entry.command, entry.removed_mount_key)
-                    .is_some()
-                {
-                    panic!("intentional test panic");
-                }
-            }),
-        ));
+        sm.install_mount_sink(Arc::new(|event| {
+            if let MountUpdate::Row {
+                target: Some(_), ..
+            } = event
+            {
+                panic!("mount observer");
+            }
+        }))
+        .unwrap();
         let mut sm = sm;
 
         let value = ProtoFileMetadata {
@@ -3736,15 +3994,8 @@ mod tests {
             g.retain(|(k, _)| *k != Some("federation_mount"));
             g.push((
                 Some("federation_mount"),
-                Arc::new(move |entry: &AppliedEntry| {
-                    if FullStateMachine::mount_apply_event_from(
-                        entry.command,
-                        entry.removed_mount_key,
-                    )
-                    .is_some()
-                    {
-                        c.fetch_add(1, AtOrd::SeqCst);
-                    }
+                Arc::new(move |_| {
+                    c.fetch_add(1, AtOrd::SeqCst);
                 }),
             ));
         }
@@ -4472,6 +4723,74 @@ mod tests {
         let lock = sm2.get_lock("/rw/f").unwrap().unwrap();
         assert_eq!(lock.holders[0].lock_id, "r1");
         assert_eq!(lock.max_holders, 3);
+    }
+
+    #[test]
+    fn create_only_preserves_presence_and_replays_historical_zero_comparisons() {
+        // Released bincode encoding of CasSetMetadata("/x", b"old", 0).
+        let history = [
+            5, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, b'/', b'x', 3, 0, 0, 0, 0, 0, 0, 0, b'o', b'l',
+            b'd', 0, 0, 0, 0,
+        ];
+        let historical: Command = bincode::deserialize(&history).unwrap();
+        let store = RedbStore::open_temporary().unwrap();
+        let mut sm = FullStateMachine::new(&store).unwrap();
+        sm.apply(
+            1,
+            &Command::SetMetadata {
+                key: "/x".into(),
+                value: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            sm.apply(2, &historical).unwrap(),
+            CommandResult::CasResult {
+                success: true,
+                current_version: 1
+            }
+        ));
+        assert_eq!(
+            sm.get_metadata("/x").unwrap().as_deref(),
+            Some(b"old".as_slice())
+        );
+
+        for (index, value) in [
+            Vec::new(),
+            vec![0x48, 0],
+            br#"{"version":0}"#.to_vec(),
+            Vec::from("no version"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("/present-{index}");
+            sm.apply(3 + index as u64, &Command::SetMetadata { key, value })
+                .unwrap();
+        }
+        let snapshot = sm.snapshot().unwrap();
+        let restored_store = RedbStore::open_temporary().unwrap();
+        let mut restored = FullStateMachine::new(&restored_store).unwrap();
+        restored.restore_snapshot(&snapshot).unwrap();
+        for index in 0..4 {
+            let key = format!("/present-{index}");
+            let original = sm.get_metadata(&key).unwrap().unwrap();
+            let create = Command::CreateMetadata {
+                key: key.clone(),
+                value: b"new".to_vec(),
+            };
+            for state in [&mut sm, &mut restored] {
+                assert!(matches!(
+                    state.apply(7 + index, &create).unwrap(),
+                    CommandResult::CasResult {
+                        success: false,
+                        current_version: 0
+                    }
+                ));
+                assert_eq!(state.get_metadata(&key).unwrap().as_ref(), Some(&original));
+                assert!(state.apply_local(&create).is_err());
+            }
+        }
     }
 
     #[test]

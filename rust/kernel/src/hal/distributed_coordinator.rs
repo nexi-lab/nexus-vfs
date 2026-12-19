@@ -235,6 +235,18 @@ pub trait DistributedCoordinator: Send + Sync + 'static {
 
     // ── Mount wiring ──────────────────────────────────────────────────
 
+    /// Release the selected cross-zone mount through its physical parent.
+    /// A parent using plain directory entries leaves the unlink to its metastore.
+    fn release_mount(
+        &self,
+        _parent_zone: &str,
+        _store_id: usize,
+        _key: &str,
+        _target_zone: &str,
+    ) -> CoordinatorResult<bool> {
+        Ok(false)
+    }
+
     /// Wire a federation mount: register the dcache coherence callback,
     /// install the per-mount metastore, and seed the DCache entry.
     /// Leader-side fast-path; the apply-cb on the state machine is
@@ -354,18 +366,18 @@ pub trait DistributedCoordinator: Send + Sync + 'static {
         ))
     }
 
-    /// Enumerate children on the SSOT peer.  Pure-defer pattern.
-    /// Empty Vec is meaningful (real empty dir) — distinguish from
-    /// "not found" by always returning `Some(entries)` on transport
-    /// success.
+    /// A responding peer can supply an empty directory. Failure to observe
+    /// a remote directory is reported to the checked caller.
     #[allow(unused_variables)]
     fn peer_list_dir(
         &self,
         kernel: &crate::kernel::Kernel,
         target_zone: &str,
         peer_path: &str,
-    ) -> Option<Vec<(String, u8)>> {
-        None
+    ) -> Result<Vec<(String, u8)>, crate::kernel::KernelError> {
+        Err(crate::kernel::KernelError::Federation(
+            "peer directory listing is unavailable".into(),
+        ))
     }
 
     /// Delete a regular file on the SSOT peer.  Pure-defer pattern.

@@ -1,6 +1,8 @@
 //! `nexusd-cluster doctor`: a read-only health audit of a stopped daemon's
 //! data directory, aligned by construction with the checks daemon boot runs.
 
+pub(super) use crate::mount_recovery::verify_mount_backup;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -78,7 +80,7 @@ pub(super) fn run(data_dir: &Path, zone_filter: Option<&str>) -> Result<()> {
 /// validity window and CA facts around it explain a refusal, judged at `now`
 /// (Unix seconds). Returns the number of alarms written.
 fn audit_node_certificate(data_dir: &Path, now: i64, out: &mut impl Write) -> Result<usize> {
-    let tls_dir = data_dir.join("tls");
+    let tls_dir = nexus_raft::node_storage::host_directory(data_dir)?.join("tls");
     let (cert_path, ca_path) = (tls_dir.join("node.pem"), tls_dir.join("ca.pem"));
     writeln!(out, "## node certificate")?;
     let Some(cert_pem) = read_optional(&cert_path)? else {
@@ -278,6 +280,9 @@ fn discover_zones(data_dir: &Path, zone_filter: Option<&str>) -> Result<Vec<(Str
         .with_context(|| format!("doctor: read_dir({})", data_dir.display()))?
     {
         let entry = entry?;
+        if nexus_raft::node_storage::is_host_entry(data_dir, &entry.file_name())? {
+            continue;
+        }
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
@@ -294,6 +299,59 @@ fn discover_zones(data_dir: &Path, zone_filter: Option<&str>) -> Result<Vec<(Str
     }
     zones.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(zones)
+}
+
+pub(super) fn stopped_replica(
+    data_dir: &Path,
+    zone: &str,
+) -> Result<nexus_raft::raft::ZonePersistence> {
+    anyhow::ensure!(
+        !discover_zones(data_dir, Some(zone))?.is_empty(),
+        "no zone '{zone}' found under {}",
+        data_dir.display()
+    );
+    Ok(nexus_raft::raft::ZonePersistence::open(data_dir, zone)?)
+}
+
+pub(super) fn published_mounts(data_dir: &Path, selected: Option<&str>) -> Result<()> {
+    let mut images = Vec::new();
+    for (zone, _) in discover_zones(data_dir, selected)? {
+        let replica = nexus_raft::raft::ZonePersistence::open(data_dir, &zone)?;
+        let image = nexus_raft::raft::mount_parent::inspect_published_mounts(&replica)
+            .with_context(|| format!("inspect published mounts for '{zone}'"))?;
+        images.push(image);
+    }
+    let mut out = std::io::stdout().lock();
+    if let Some(zone) = selected {
+        let image = images
+            .first()
+            .with_context(|| format!("no zone '{zone}' found under {}", data_dir.display()))?;
+        serde_json::to_writer(&mut out, image)?;
+    } else {
+        serde_json::to_writer(&mut out, &images)?;
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
+pub(super) fn file_records(data_dir: &Path, zone: &str) -> Result<()> {
+    let replica = stopped_replica(data_dir, zone)?;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut started = false;
+    let source = nexus_raft::raft::visit_file_records(&replica, |row| {
+        out.write_all(if started { b"," } else { br#"{"files":["# })?;
+        started = true;
+        serde_json::to_writer(&mut out, &row)?;
+        Ok(())
+    })?;
+    if !started {
+        out.write_all(br#"{"files":["#)?;
+    }
+    out.write_all(br#"],"source":"#)?;
+    serde_json::to_writer(&mut out, &source)?;
+    out.write_all(b"}\n")?;
+    out.flush()?;
+    Ok(())
 }
 
 /// Audit each zone's persisted Raft state; returns the number alarmed.
@@ -322,34 +380,24 @@ fn audit_zones(
 
     let mut alarmed = 0usize;
     for (zone_id, raft_dir) in zones {
-        let storage = match RaftStorage::open_existing(&raft_dir) {
+        let disk = match RaftStorage::inspect(&raft_dir) {
             Ok(s) => s,
             Err(e) => {
                 println!("## zone '{zone_id}'");
-                let alarm = if matches!(e, nexus_raft::raft::RaftError::DataDirLocked(_)) {
-                    "STORAGE_LOCKED"
-                } else {
-                    "STORAGE_UNAVAILABLE"
-                };
-                println!("  ALARM  {alarm}: {e}");
+                match e {
+                    nexus_raft::raft::RaftError::DataDirLocked(_) => {
+                        println!("  ALARM  STORAGE_LOCKED: {e}");
+                    }
+                    _ => println!("  ALARM  STORAGE_UNREADABLE: {e}"),
+                }
                 println!();
                 alarmed += 1;
                 continue;
             }
         };
-        // RaftStorage exposes the storage state via inherent _impl
-        // methods (the raft-rs `Storage` trait methods all delegate
-        // to these); using them directly keeps the trait out of
-        // scope here.
-        let state = storage
-            .initial_state_impl()
-            .map_err(|e| anyhow::anyhow!("zone '{zone_id}': initial_state: {e:?}"))?;
-        let last_log_index = storage
-            .last_index_impl()
-            .map_err(|e| anyhow::anyhow!("zone '{zone_id}': last_index: {e:?}"))?;
-        let first_log_index = storage
-            .first_index_impl()
-            .map_err(|e| anyhow::anyhow!("zone '{zone_id}': first_index: {e:?}"))?;
+        let state = disk.state;
+        let last_log_index = disk.last_index;
+        let first_log_index = disk.first_index;
 
         println!("## zone '{zone_id}'");
         println!(
