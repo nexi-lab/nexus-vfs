@@ -4234,7 +4234,8 @@ const JOINER_DISCOVERY_BUDGET: Duration = Duration::from_secs(60);
 /// / an etcd-style client — not a busy spin.
 const JOINER_DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Wait for the local parent election and bound quorum-read retries for an explicit join command.
+/// Wait for the local parent election, and the longest an explicit join
+/// command waits for a mount's zones to answer under a leader.
 const JOIN_QUORUM_WAIT: Duration = Duration::from_secs(30);
 
 /// Re-derive this joiner's federation topology from its peers and (re)wire it,
@@ -4364,7 +4365,7 @@ async fn join_zones_for_boot(
     zone_ids: Vec<String>,
     mounts: JoinMounts,
     as_learner_per_zone: Vec<bool>,
-    mount_read_wait: Option<Duration>,
+    mount_quorum_wait: Option<Duration>,
 ) -> Result<()> {
     assert_eq!(
         zone_ids.len(),
@@ -4461,7 +4462,7 @@ async fn join_zones_for_boot(
     }
 
     for (local_path, decl) in &mounts {
-        zm.install_joined_mount(&parent_zone, local_path, decl, mount_read_wait)
+        zm.install_joined_mount(&parent_zone, local_path, decl, mount_quorum_wait)
             .await
             .map_err(|e| {
                 anyhow::anyhow!("mount({local_path} -> {}:{}): {e}", decl.zone, decl.subtree)

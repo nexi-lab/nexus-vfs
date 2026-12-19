@@ -97,8 +97,10 @@ pub use replication::{
 };
 mod member_admission;
 mod metadata_presence;
+mod term_leader;
 mod term_opening;
 pub use member_admission::MembershipSubmission;
+pub use term_leader::TermLeader;
 use term_opening::ConfigurationRequest;
 mod storage_activation;
 pub use storage_activation::{RaftMessageProtocol, StorageActivationView, StorageSubmission};
@@ -161,7 +163,6 @@ const READ_ROUNDS_BUDGET: Duration = Duration::from_secs(2);
 pub(crate) const REPLICA_READ_BUDGET: Duration =
     LONGEST_ELECTION_WAIT.saturating_add(READ_ROUNDS_BUDGET);
 
-#[cfg(all(feature = "grpc", has_protos))]
 pub(crate) async fn bounded_replica_read<T>(
     read: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
@@ -505,6 +506,11 @@ pub enum RaftMsg {
     /// commit index once raft-rs confirms it.
     LeaderCommit {
         tx: oneshot::Sender<Result<u64>>,
+    },
+    /// ReadIndex for the leadership itself: resolve `tx` with the term and
+    /// leader the driver holds once a quorum confirms the round.
+    ConfirmLeader {
+        tx: oneshot::Sender<Result<TermLeader>>,
     },
     /// Resolve `tx` once the local state machine has applied through
     /// `index`. The second half of ReadIndex, offered on its own to callers
@@ -2804,6 +2810,7 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
             }
             RaftMsg::ReadIndex { tx } => self.queue_read(ReadReply::Applied(tx)),
             RaftMsg::LeaderCommit { tx } => self.queue_read(ReadReply::Index(tx)),
+            RaftMsg::ConfirmLeader { tx } => self.queue_read(ReadReply::Leader(tx)),
             RaftMsg::AwaitApplied { index, tx } => {
                 // Apply runs only on this task, so the check cannot race it.
                 if self.applied_index_atom.load(Ordering::Acquire) >= index {
