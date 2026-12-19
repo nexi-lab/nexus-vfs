@@ -377,6 +377,16 @@ jobs:
           python3 scripts/check_named_tests.py
           python3 -m unittest discover -s scripts/tests -p test_named_tests.py
 
+  # workflow-lint.yml reads every workflow file, this one included. The same
+  # read from here covers workflow-lint.yml.
+  workflow-files:
+    name: Workflow files are accepted (from CI)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/workflow-lint
+
   check:
     name: cargo check
     runs-on: ubuntu-22.04
