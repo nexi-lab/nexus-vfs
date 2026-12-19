@@ -94,10 +94,12 @@ impl Reference {
         }
     }
 
-    /// Open the node directory at `directory` as a restart does. The node
-    /// has applied everything it holds committed, and its state and its
-    /// learners are the ones of that index. Returns the node, and how many
-    /// committed entries the directory held unapplied.
+    /// Open the node directory at `directory` as a restart does. The
+    /// directory holds a commit index that covers what it holds applied, and
+    /// the learner once its entry is applied. The node has applied
+    /// everything it holds committed, and its state and its learners are the
+    /// ones of that index. Returns the node, and how many committed entries
+    /// the directory held unapplied.
     async fn restart(
         &self,
         directory: &Path,
@@ -107,6 +109,15 @@ impl Reference {
         let (_, storage, store) = Disk::open(directory);
         let state = FullStateMachine::new(&store).unwrap();
         let stored = state.last_applied_index();
+        let found = storage.initial_state_impl().unwrap();
+        assert!(
+            stored <= found.hard_state.commit,
+            "the directory holds applied {stored} above its commit {}",
+            found.hard_state.commit
+        );
+        if stored >= self.membership {
+            assert_eq!(found.conf_state.learners, [learner], "stored at {stored}");
+        }
         let (handle, driver) = ZoneConsensus::new(config.clone(), storage, state, None).unwrap();
         let commit = driver.raw_node.raft.raft_log.committed;
         {
@@ -306,6 +317,71 @@ async fn a_follower_cut_after_any_flush_restarts_into_the_state_of_its_commit() 
     }
 }
 
+#[tokio::test]
+async fn a_membership_entry_raft_rs_refuses_applies_as_an_empty_command() {
+    let images = TempDir::new().unwrap();
+    let mut leader = Member::sole_leader().await;
+    leader.disk.record_images(images.path());
+    let handle = leader.handle.clone();
+    let queue = |command: Command| {
+        let mut request = Box::pin(handle.propose(command));
+        assert!(poll(&mut request).is_pending());
+        request
+    };
+    let mut requests = vec![queue(write("/before-the-refused-entry"))];
+    leader.take_messages();
+    // raft-rs appends the removal of the only voter and refuses it when the
+    // entry applies.
+    let mut removal = ConfChange::default();
+    removal.set_change_type(ConfChangeType::RemoveNode);
+    removal.node_id = 1;
+    leader
+        .driver
+        .raw_node
+        .propose_conf_change(vec![], removal)
+        .unwrap();
+    requests.push(queue(write("/after-the-refused-entry")));
+    // The run before the entry, then the entry with the command after it.
+    let (cost, _) = leader.round().await;
+    assert_eq!((cost.log, cost.state, cost.applied), (2, 2, 3));
+    for request in &mut requests {
+        assert!(matches!(poll(request), Poll::Ready(Ok(_))));
+    }
+    let voters = |driver: &Driver| driver.raw_node.store().conf_state().unwrap().voters;
+    assert_eq!(voters(&leader.driver), [1]);
+    let config = leader.driver.config().clone();
+    let (last, expected) = {
+        let state = leader.driver.state_machine.read().await;
+        (state.last_applied_index(), state.ordered_image().unwrap())
+    };
+    assert_eq!(last, handle.last_index());
+
+    // Every flush of the round is a cut: a restart replays the entries the
+    // directory holds committed into the state of the member that never
+    // stopped.
+    assert_eq!(leader.disk.images(), 4);
+    let mut unapplied = Vec::new();
+    for image in 1..=leader.disk.images() {
+        let (_, storage, store) = Disk::open(&images.path().join(image.to_string()));
+        let state = FullStateMachine::new(&store).unwrap();
+        let stored = state.last_applied_index();
+        let (_handle, driver) = ZoneConsensus::new(config.clone(), storage, state, None).unwrap();
+        let commit = driver.raw_node.raft.raft_log.committed;
+        unapplied.push(commit - stored);
+        assert_eq!(voters(&driver), [1], "image {image}");
+        if commit == last {
+            let state = driver.state_machine.read().await;
+            assert_eq!(state.last_applied_index(), last);
+            assert_same_image(
+                &state.ordered_image().unwrap(),
+                &expected,
+                &format!("image {image}"),
+            );
+        }
+    }
+    assert_eq!(unapplied, [0, 3, 2, 0]);
+}
+
 /// The round of [`a_flush_that_fails_stops_the_round`]: a membership entry
 /// between commands, in a log long enough to compact.
 const FLUSHES: [&str; 7] = [
@@ -378,9 +454,17 @@ async fn a_flush_that_fails_stops_the_round() {
                 let (outcome, _) = round.unwrap();
                 outcome.expect(name);
             }
-            // A state machine that cannot commit an apply ends the process.
+            // A state machine that cannot commit an apply panics, which
+            // ends the driver's task.
             _ => assert!(round.expect_err(name).is_panic(), "{name}"),
         }
+        // A proposer has its answer once the run of its command committed.
+        let answered = requests
+            .iter_mut()
+            .map(|request| matches!(poll(request), Poll::Ready(Ok(_))))
+            .filter(|answered| *answered)
+            .count();
+        assert_eq!(answered, [0, 0, 0, 1, 1, 1, 3][failing - 1], "{name}");
         drop(requests);
         drop((handle, node));
 

@@ -110,13 +110,15 @@ pub(super) fn recover<S: StateMachine>(
                     (pending || (rebuild_locks && command.is_lock_command())).then_some(command)
                 }
                 Committed::Membership(change) => {
+                    if pending {
+                        replay(&mut run, state)?;
+                    }
                     if projection.apply_conf_change(&change).is_ok() {
                         let effects = super::super::member_address::transition_effects(&change);
                         for effect in &effects {
                             super::super::member_address::replay_record(&mut addresses, effect);
                         }
                         if pending {
-                            replay(&mut run, state)?;
                             state.apply_membership(entry.index, &effects)?;
                         }
                         None

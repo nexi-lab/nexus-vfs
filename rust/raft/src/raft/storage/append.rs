@@ -20,7 +20,7 @@ fn decode_index(bytes: &[u8]) -> Result<u64> {
         .map_err(|_| storage_error("invalid stored index"))
 }
 
-/// What a round owes the log store at one of its steps: entries that
+/// What a round writes to the log store at one of its steps: entries that
 /// replace the log from their first index on, the hard state, the
 /// configuration state. Any subset.
 #[derive(Clone, Copy, Default)]

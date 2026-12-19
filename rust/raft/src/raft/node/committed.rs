@@ -4,7 +4,7 @@
 use super::{configuration_change, ProposalReply};
 use crate::raft::state_machine::StateMachine;
 use crate::raft::{Command, CommandResult, RaftError, Result};
-use raft::eraftpb::{ConfChangeV2, ConfState, Entry, EntryType, HardState};
+use raft::eraftpb::{ConfChangeV2, Entry, EntryType};
 
 /// Command bytes a run holds before it is applied. The commands of a run are
 /// decoded in memory together and commit in one transaction, and this bounds
@@ -92,13 +92,6 @@ impl<T> Run<T> {
             .collect();
         (applied, outcome)
     }
-}
-
-/// What the log store is owed before the state machine next commits.
-#[derive(Default)]
-pub(super) struct Owed {
-    pub(super) hard_state: Option<HardState>,
-    pub(super) conf_state: Option<ConfState>,
 }
 
 /// What the driver keeps for an entry while its run applies.
