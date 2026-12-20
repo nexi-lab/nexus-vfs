@@ -60,9 +60,19 @@ fi
 
 # A later deletion leaves the blobs in every full clone. Check merge parents,
 # too. Deletion-only cleanups of pre-existing output must remain possible.
-if [[ $# == 2 && $2 != 0000000000000000000000000000000000000000 ]]; then
-  introduced=$(git log -1 --format=%H -m --full-history --no-renames \
-    --diff-filter=AMT "$2..HEAD" -- "${artifacts[@]}")
+if [[ $# == 2 ]]; then
+  # After a history rewrite the push event's previous SHA may no longer be
+  # reachable from any branch. Inspect the entire replacement in that case.
+  if [[ $(git rev-parse --is-shallow-repository) == true ]]; then
+    echo "::error::History checks require a full commit graph. Fetch with --unshallow." >&2
+    exit 1
+  fi
+  range=HEAD
+  if git cat-file -e "$2^{commit}" 2>/dev/null; then
+    range="$2..HEAD"
+  fi
+  introduced=$(git log -1 --format=%H -m --root --full-history --no-renames \
+    --diff-filter=AMT "$range" -- "${artifacts[@]}")
   if [[ -n "$introduced" ]]; then
     echo "::error::Commit $introduced includes Cargo build output. Remove it from the commit that added it before merging." >&2
     echo "For earlier feedback run bash scripts/check-build-output.sh --install" >&2

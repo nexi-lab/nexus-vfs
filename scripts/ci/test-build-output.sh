@@ -27,6 +27,10 @@ touch target.rs
 git add target.rs
 git commit -qm clean
 base=$(git rev-parse HEAD)
+missing=1111111111111111111111111111111111111111
+bash "$guard" --base "$missing"
+git clone -q --depth 1 "file://$root/repo" "$root/shallow"
+(cd "$root/shallow" && reject 'full commit graph' bash "$guard" --base "$missing")
 for file in target/debug/app 'nested path/target/a' custom/out.rlib custom/out.rmeta custom/out.rcgu.o custom/out.rcgu.obj custom/.fingerprint/data; do
   mkdir -p "$(dirname "$file")"
   touch "$file"
@@ -42,6 +46,8 @@ git rm -q --cached target/debug/app
 git commit -qm cleanup
 bash "$guard" --base "$bad"
 reject "$bad" bash "$guard" --base "$base"
+reject "$bad" bash "$guard" --base "$missing"
+reject "$bad" bash "$guard" --base 0000000000000000000000000000000000000000
 
 echo 'exit 42' > .git/hooks/pre-commit
 reject 'Keeping existing' bash "$guard" --install
