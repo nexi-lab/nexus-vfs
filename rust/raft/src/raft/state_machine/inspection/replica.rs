@@ -1,6 +1,6 @@
 //! Pin a stopped log and state image to the checksums of the bytes inspected.
 use crate::raft::state_machine::{inspection, namespace_view::NamespaceView};
-use crate::raft::{storage::StoppedRaftState, RaftError, RaftStorage, Result, ZonePersistence};
+use crate::raft::{RaftError, RaftStorage, Result, ZonePersistence};
 use redb::{Database, ReadOnlyTable, ReadableDatabase};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,7 +12,7 @@ use std::{
 pub struct ReplicaImage {
     zone: String,
     backup: crate::raft::mount_backup::MountBackup,
-    log: StoppedRaftState,
+    log: inspection::StoppedLog,
     state: Database,
 }
 
@@ -64,7 +64,7 @@ impl ReplicaImage {
                 raft_sha256,
                 state_sha256,
             },
-            log: RaftStorage::inspect_transaction(txn)?,
+            log: inspection::StoppedLog::read(&txn)?,
             state: open(state)?,
         })
     }

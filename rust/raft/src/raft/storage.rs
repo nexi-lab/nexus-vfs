@@ -150,6 +150,18 @@ fn last_entry_index(first: u64, last_key: Option<&[u8]>) -> Result<u64> {
     }
 }
 
+/// A row of the entries table as the entry a contiguous log holds at `index`.
+fn entry_at(index: u64, key: &[u8], value: &[u8]) -> Result<Entry> {
+    let entry: Entry = protobuf::Message::parse_from_bytes(value)
+        .map_err(|error| RaftError::Serialization(error.to_string()))?;
+    if entry.index != index || key != entry.index.to_be_bytes() {
+        return Err(RaftError::Storage(format!(
+            "noncontiguous retained log at {index}"
+        )));
+    }
+    Ok(entry)
+}
+
 impl RaftStorage {
     /// Create a new Raft storage instance. Nothing governs its format until
     /// its node attaches a policy with [`Self::governed_by`].
@@ -205,12 +217,13 @@ impl RaftStorage {
     /// Read one durable image without initializing or repairing the source.
     #[cfg(all(feature = "grpc", has_protos))]
     pub fn inspect(path: &std::path::Path) -> Result<StoppedRaftState> {
-        super::zone_persistence::ColdRead::Audit
-            .read(&Self::database_path(path), Self::inspect_transaction)
+        super::zone_persistence::ColdRead::Audit.read(&Self::database_path(path), |txn| {
+            Self::inspect_transaction(&txn)
+        })
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
-    pub(super) fn inspect_transaction(txn: redb::ReadTransaction) -> Result<StoppedRaftState> {
+    pub(super) fn inspect_transaction(txn: &redb::ReadTransaction) -> Result<StoppedRaftState> {
         let db_error = |err: redb::StorageError| RaftError::Storage(err.to_string());
         let open = |name| {
             txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(name))
@@ -232,6 +245,43 @@ impl RaftStorage {
             first_index,
             last_index: last_entry_index(first_index, last.as_ref().map(|(key, _)| key.value()))?,
         })
+    }
+
+    /// The committed entries a stopped log retains, from the last one back,
+    /// for as long as `visit` asks for the one before.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn visit_committed_back(
+        txn: &redb::ReadTransaction,
+        disk: &StoppedRaftState,
+        mut visit: impl FnMut(&Entry) -> bool,
+    ) -> Result<()> {
+        let db_error = |err: redb::StorageError| RaftError::Storage(err.to_string());
+        let last = disk.state.hard_state.commit.min(disk.last_index);
+        if last < disk.first_index {
+            return Ok(());
+        }
+        let entries = txn
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(TREE_ENTRIES))
+            .map_err(|err| RaftError::Storage(err.to_string()))?;
+        let range = entries
+            .range::<&[u8]>(
+                disk.first_index.to_be_bytes().as_slice()..=last.to_be_bytes().as_slice(),
+            )
+            .map_err(db_error)?;
+        let mut index = last;
+        for row in range.rev() {
+            let (key, value) = row.map_err(db_error)?;
+            if !visit(&entry_at(index, key.value(), value.value())?) {
+                return Ok(());
+            }
+            index = index.wrapping_sub(1);
+        }
+        if index.wrapping_add(1) != disk.first_index {
+            return Err(RaftError::Storage(format!(
+                "missing retained log entry {index}"
+            )));
+        }
+        Ok(())
     }
 
     /// Inherent wrapper around `<Self as raft::Storage>::initial_state`
@@ -477,14 +527,7 @@ impl RaftStorage {
         let mut next = first;
         for row in range {
             let (key, value) = row.map_err(crate::storage::StorageError::from)?;
-            let entry: Entry = protobuf::Message::parse_from_bytes(value.value())
-                .map_err(|error| RaftError::Serialization(error.to_string()))?;
-            if entry.index != next || key.value() != entry.index.to_be_bytes() {
-                return Err(RaftError::Storage(format!(
-                    "noncontiguous retained log at {next}"
-                )));
-            }
-            visit(&entry)?;
+            visit(&entry_at(next, key.value(), value.value())?)?;
             next += 1;
         }
         if next != end {
@@ -761,6 +804,65 @@ mod tests {
         assert_eq!(retrieved.len(), 5);
         assert_eq!(retrieved[0].index, 1);
         assert_eq!(retrieved[4].index, 5);
+    }
+
+    #[cfg(all(feature = "grpc", has_protos))]
+    #[test]
+    fn committed_entries_are_visited_from_the_last_back_and_a_gap_is_an_error() {
+        let log = || {
+            let (storage, dir) = create_test_storage();
+            let entries: Vec<_> = (1..=5)
+                .map(|index| Entry {
+                    index,
+                    term: 1,
+                    ..Default::default()
+                })
+                .collect();
+            storage.write(LogWrite::entries(&entries)).unwrap();
+            let hard = HardState {
+                term: 1,
+                commit: 4,
+                ..Default::default()
+            };
+            storage.write(LogWrite::hard_state(&hard)).unwrap();
+            (storage, dir)
+        };
+        // The indices visited when the visitor asks on down to `until`.
+        let visited = |storage: &RaftStorage, until: u64| {
+            let txn = storage.state.raw_db().begin_read().unwrap();
+            let disk = RaftStorage::inspect_transaction(&txn).unwrap();
+            let mut seen = Vec::new();
+            RaftStorage::visit_committed_back(&txn, &disk, |entry| {
+                seen.push(entry.index);
+                entry.index > until
+            })
+            .map(|()| seen)
+        };
+        let remove = |storage: &RaftStorage, index: u64| {
+            let txn = storage.state.raw_db().begin_write().unwrap();
+            txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(TREE_ENTRIES))
+                .unwrap()
+                .remove(index.to_be_bytes().as_slice())
+                .unwrap();
+            txn.commit().unwrap();
+        };
+
+        let (storage, _dir) = log();
+        assert_eq!(visited(&storage, 3).unwrap(), [4, 3]);
+        assert_eq!(visited(&storage, 0).unwrap(), [4, 3, 2, 1]);
+        remove(&storage, 3);
+        assert_eq!(visited(&storage, 4).unwrap(), [4]);
+        let error = visited(&storage, 0).unwrap_err().to_string();
+        assert!(error.contains("noncontiguous retained log at 3"), "{error}");
+        remove(&storage, 2);
+        remove(&storage, 1);
+        let error = visited(&storage, 0).unwrap_err().to_string();
+        assert!(error.contains("missing retained log entry 3"), "{error}");
+
+        // A log compacted through its commit retains no committed entry.
+        let (storage, _dir) = log();
+        storage.compact(&make_snapshot(5, 1, &[1]), 6).unwrap();
+        assert!(visited(&storage, 0).unwrap().is_empty());
     }
 
     fn encoded(entry: &Entry) -> Vec<u8> {
