@@ -92,7 +92,7 @@ pub mod vfs {
 // Re-export low-level primitive types under the transport crate's
 // namespace so existing call sites keep working.
 pub use lib::transport_primitives::{
-    create_channel, hostname_to_node_id, ClientConfig, ConnectionPool, NodeAddress, PeerAddress,
-    TlsConfig, TransportError,
+    create_channel, hostname_to_node_id, ClientConfig, NodeAddress, PeerAddress, TlsConfig,
+    TransportError,
 };
 pub type Result<T> = lib::transport_primitives::Result<T>;
