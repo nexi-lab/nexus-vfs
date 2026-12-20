@@ -359,9 +359,15 @@ impl RedbTree {
 
     /// Get a value by key.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.read(key, <[u8]>::to_vec)
+    }
+
+    /// Hand the value at `key` to `read` where the database holds it, so a
+    /// reader that wants part of a value does not pay for a copy of it.
+    pub fn read<T>(&self, key: &[u8], read: impl FnOnce(&[u8]) -> T) -> Result<Option<T>> {
         let read_txn = self.db.begin_read()?;
         match read_txn.open_table(self.table_def()) {
-            Ok(table) => Ok(table.get(key)?.map(|v| v.value().to_vec())),
+            Ok(table) => Ok(table.get(key)?.map(|value| read(value.value()))),
             Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -494,21 +500,11 @@ impl RedbTree {
         }
     }
 
-    /// Get the last key-value pair (lexicographically largest key).
-    pub fn last(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    /// The lexicographically largest key.
+    pub fn last_key(&self) -> Result<Option<Vec<u8>>> {
         let read_txn = self.db.begin_read()?;
         match read_txn.open_table(self.table_def()) {
-            Ok(table) => {
-                let mut iter = table.iter()?;
-                match iter.next_back() {
-                    Some(Ok(entry)) => {
-                        let (k, v) = entry;
-                        Ok(Some((k.value().to_vec(), v.value().to_vec())))
-                    }
-                    Some(Err(e)) => Err(StorageError::Storage(e)),
-                    None => Ok(None),
-                }
-            }
+            Ok(table) => Ok(table.last()?.map(|(key, _)| key.value().to_vec())),
             Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -1130,13 +1126,25 @@ mod tests {
     }
 
     #[test]
+    fn a_value_is_read_where_the_database_holds_it() {
+        let store = RedbStore::open_temporary().unwrap();
+        let tree = store.tree("read_test").unwrap();
+        assert_eq!(tree.read(b"key", <[u8]>::len).unwrap(), None);
+        tree.set(b"key", b"value").unwrap();
+        assert_eq!(tree.read(b"key", <[u8]>::len).unwrap(), Some(5));
+        assert_eq!(tree.read(b"key", |value| value[0]).unwrap(), Some(b'v'));
+        assert_eq!(tree.read(b"other", <[u8]>::len).unwrap(), None);
+        assert_eq!(tree.get(b"key").unwrap(), Some(b"value".to_vec()));
+    }
+
+    #[test]
     fn test_first_last() {
         let store = RedbStore::open_temporary().unwrap();
         let tree = store.tree("first_last_test").unwrap();
 
         // Empty tree
         assert_eq!(tree.first().unwrap(), None);
-        assert_eq!(tree.last().unwrap(), None);
+        assert_eq!(tree.last_key().unwrap(), None);
 
         tree.set(b"b", b"2").unwrap();
         tree.set(b"a", b"1").unwrap();
@@ -1145,8 +1153,7 @@ mod tests {
         let first = tree.first().unwrap().unwrap();
         assert_eq!(first.0, b"a".to_vec());
 
-        let last = tree.last().unwrap().unwrap();
-        assert_eq!(last.0, b"c".to_vec());
+        assert_eq!(tree.last_key().unwrap(), Some(b"c".to_vec()));
     }
 
     #[test]
