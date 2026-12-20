@@ -74,23 +74,7 @@ jobs:
       - name: Forbid tracked build artifacts
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          set -euo pipefail
-          artifacts=':(glob)**/target/**'
-          tracked=$(git ls-files -- "$artifacts")
-          if [ -n "$tracked" ]; then
-            echo "::error::The checkout contains tracked build output under target/. Remove it from the commits that added it."
-            exit 1
-          fi
-          # Deleting artifacts later still leaves their blobs in every full
-          # clone. Check merge parents too, using just trees and path names.
-          # A deletion-only cleanup of a pre-existing directory remains valid.
-          if [[ "$BASE" != 0000000000000000000000000000000000000000 ]]; then
-            introduced=$(git log -1 --format=%H -m --full-history --no-renames \
-              --diff-filter=AMT "$BASE..HEAD" -- "$artifacts")
-            if [ -n "$introduced" ]; then
-              echo "::error::Commit $introduced includes target/ output. Remove it from the proposed history, including intermediate commits."
-              exit 1
-            fi
-          fi
-          echo "No tracked build artifacts in the checkout or proposed history."
+        run: bash scripts/check-build-output.sh --base "$BASE"
+
+      - name: Exercise the real Git hook and history check
+        run: bash scripts/ci/test-build-output.sh
