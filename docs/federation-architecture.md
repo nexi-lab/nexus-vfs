@@ -203,7 +203,7 @@ nexusd-cluster --node-home ./file-node --identity-dir ./file-identity --cluster-
 
 The initializer prints the node ID, zone name and publication lineage as JSON. It commits the physical mount target, reader format and file publication on a private Raft group before exclusively installing the complete data directory. Declaring or sharing a fresh federation data zone in an authenticated `--node-home` installation also gives it a physical mount identity. An existing flat installation retains its boot and rollback behavior. Each published alias acquires its own grant. Reopening a zone preserves its original on-disk identity and reader requirements. A single voter has one physical copy. Admit additional data-bearing voters to cover loss of that machine. `init-file-zone` requires an absent destination even when an existing directory is empty. After an interrupted initialization with no destination, rerun the same command. If the receipt stream closes after installation, stderr identifies the installed Node and publication and reports the output error. Repeating initialization refuses the occupied destination. To recover the current publication, use the installed node home and its normal service configuration, then query the zone leader using the Node credentials above. The query identifies the current selection. If two callers competed for the same destination and neither kept a receipt, it cannot identify which caller installed it. The initializer uses an OS lock and a private, reusable staging slot beside the destination. The filesystem must support locking, hard links and exclusive directory rename.
 
-To prepare independent file zones on a new node, list their names in one initialization. The initializer installs the directory after every zone has elected its founder and confirmed its publication. It prints one JSON receipt per zone in argument order. Retain each publication UUID.
+To prepare independent file zones on a new node, list their names in one initialization. The initializer installs the directory after every zone has elected its founder and confirmed its publication. It prints one JSON receipt per replicated zone in argument order. Retain each publication UUID.
 
 ```sh
 nexusd-cluster --node-home ./file-node init-file-zone alpha beta
@@ -211,6 +211,16 @@ nexusd-cluster --node-home ./file-node --cluster-init alpha,beta --cluster-init-
 ```
 
 An alias for `alpha` reads the same bodies as `/books`. A file at the same relative path under `/archive` belongs to `beta`. Use the initializer to provision replicated file bodies before declaring their mounts.
+
+A native volume serves bytes from the disk attached to an exporting member. Declare its zone when creating the node. The disk can first attach to a different member after that member joins. For example, this creates a replicated workspace and a target for a native disk in one installation.
+
+```sh
+nexusd-cluster --node-home ./file-node init-file-zone workspace --native disks
+```
+
+Each positional zone receives a `publication` UUID. Each `--native ZONE` receives the `native_target` UUID of its open physical mount target. The initializer emits the replicated receipts first, followed by native targets, preserving order within each group. To create only native targets, supply just the repeated `--native` option. Mount the zone and attach the signed disk connector on the member that owns the disk. If that member goes offline, reads of its disk depend on its return. Files in the replicated workspace follow the workspace's Raft quorum.
+
+If the initializer installed the home before its output was lost, start that home with the intended mount declarations. After it serves the mounts, inspect a stopped copy of its parent zone with `nexusd-cluster doctor --node-home <home> --zone <parent-zone> --mounts`. The entry for the native alias contains the original `native_target` UUID in `grant.target_id`. The disk can be attached later.
 
 Provisioning a fresh node does not import earlier files. In a flat installation, distinct mounted data zones can refer to the same relative key in the host's path-backed store. Before importing such files, reconcile each zone against a trusted original or backup. The surviving bytes and their length alone cannot establish both originals. [File isolation issue](https://github.com/nexi-lab/nexus-vfs/issues/760)
 

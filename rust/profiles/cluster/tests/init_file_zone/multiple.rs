@@ -122,7 +122,14 @@ async fn independent_file_zones_and_aliases_survive_a_restart() {
 fn invalid_zone_sets_leave_the_destination_available() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("node");
-    for zones in [&[][..], &["alpha", "alpha"][..], &["alpha", "root"][..]] {
+    for zones in [
+        &[][..],
+        &["alpha", "alpha"][..],
+        &["alpha", "root"][..],
+        &["alpha", "--native", "alpha"][..],
+        &["--native", "disks", "--native", "disks"][..],
+        &["--native", "root"][..],
+    ] {
         let result = operator(root.path(), &data)
             .arg("init-file-zone")
             .args(zones)
@@ -131,4 +138,36 @@ fn invalid_zone_sets_leave_the_destination_available() {
         assert!(!result.status.success() && result.stdout.is_empty());
         assert!(!data.exists());
     }
+}
+
+#[test]
+fn native_only_founder_reports_distinct_physical_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let result = operator(home, &home.join("node"))
+        .args(["init-file-zone", "--native", "left", "--native", "right"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let rows: Vec<serde_json::Value> = std::str::from_utf8(&result.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    let ids: Vec<_> = rows
+        .iter()
+        .zip(["left", "right"])
+        .map(|(row, expected)| {
+            assert_eq!(row["zone"], expected);
+            assert!(row.get("publication").is_none());
+            uuid::Uuid::parse_str(row["native_target"].as_str().unwrap()).unwrap()
+        })
+        .collect();
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(rows[0]["node_id"], rows[1]["node_id"]);
 }

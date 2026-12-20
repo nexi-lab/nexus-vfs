@@ -1,6 +1,7 @@
 use super::{
     file_versions::{ImportManifest, Operation},
-    Command, CommandResult, FullStateMachine, NewZone, RaftError, Result, ZoneRaftRegistry,
+    Command, CommandResult, FullStateMachine, NewZone, RaftError, Result, StateMachine,
+    ZoneRaftRegistry,
 };
 use std::{path::Path, time::Duration};
 
@@ -84,19 +85,33 @@ pub fn prepare_empty_node(destination: &Path, mount: Option<&Path>) -> Result<u6
     FreshNode::prepare(destination, mount)?.install()
 }
 
-/// Install a fresh node only after every named group has confirmed its own file publication.
-pub async fn prepare_file_zones<'a>(
+/// Identities confirmed by the original groups before their shared node home is installed.
+#[derive(Default)]
+pub struct FileVolumeReceipts<'a> {
+    pub publications: Vec<(&'a str, uuid::Uuid)>,
+    pub native_targets: Vec<(&'a str, uuid::Uuid)>,
+}
+
+#[derive(Clone, Copy)]
+enum FileSource {
+    Replicated,
+    Native,
+}
+
+/// Qualify the requested native targets and replicated file publications on a new node.
+pub async fn prepare_file_volumes<'a>(
     destination: &Path,
-    zones: &[&'a str],
+    replicated: &[&'a str],
+    native: &[&'a str],
     mount: Option<&Path>,
-) -> Result<(u64, Vec<(&'a str, uuid::Uuid)>)> {
-    if zones.is_empty() {
+) -> Result<(u64, FileVolumeReceipts<'a>)> {
+    if replicated.is_empty() && native.is_empty() {
         return Err(RaftError::Config(
             "at least one file zone is required".into(),
         ));
     }
     let mut names = std::collections::BTreeSet::new();
-    for zone in zones {
+    for &zone in replicated.iter().chain(native) {
         contracts::validate_zone_id(zone).map_err(|e| RaftError::Config(e.to_string()))?;
         if !names.insert(zone) {
             return Err(RaftError::Config(format!("duplicate file zone '{zone}'")));
@@ -105,29 +120,32 @@ pub async fn prepare_file_zones<'a>(
 
     let node = FreshNode::prepare(destination, mount)?;
     let root = node.data.as_path();
-    // This registry owns only the unpublished staging directory.
     let registry = ZoneRaftRegistry::new(root.to_path_buf(), node.id);
-    let result = confirm_publications(&registry, zones).await;
+    let volumes = replicated
+        .iter()
+        .map(|&zone| (zone, FileSource::Replicated))
+        .chain(native.iter().map(|&zone| (zone, FileSource::Native)));
+    let result = confirm_volumes(&registry, volumes).await;
     registry.shutdown().released().await;
     drop(registry);
-    let publications = result?;
+    let receipts = result?;
     #[cfg(unix)]
-    for zone in zones {
+    for zone in names {
         let disk = super::ZonePersistence::open(root, zone)
             .map_err(|e| RaftError::Storage(e.to_string()))?;
         lib::file_durability::sync_directory_ancestors(&disk.raft_path(), Some(root))
             .map_err(|e| RaftError::Storage(e.to_string()))?;
     }
-    Ok((node.install()?, publications))
+    Ok((node.install()?, receipts))
 }
 
-async fn confirm_publications<'a>(
+async fn confirm_volumes<'a>(
     registry: &ZoneRaftRegistry,
-    zones: &[&'a str],
-) -> Result<Vec<(&'a str, uuid::Uuid)>> {
-    // Start all the private groups before waiting for their elections.
-    let mut members = Vec::with_capacity(zones.len());
-    for &zone in zones {
+    volumes: impl Iterator<Item = (&'a str, FileSource)>,
+) -> Result<FileVolumeReceipts<'a>> {
+    // Start the private groups together so their elections can overlap.
+    let mut members = Vec::new();
+    for (zone, source) in volumes {
         let member = registry
             .create_zone_with(
                 zone,
@@ -135,10 +153,10 @@ async fn confirm_publications<'a>(
                 NewZone::MountTarget,
             )
             .map_err(|e| RaftError::Storage(e.to_string()))?;
-        members.push((zone, member));
+        members.push((zone, source, member));
     }
-    let mut publications = Vec::with_capacity(members.len());
-    for (zone, member) in members {
+    let mut receipts = FileVolumeReceipts::default();
+    for (zone, source, member) in members {
         let electing = member.clone();
         let elected =
             tokio::task::spawn_blocking(move || electing.wait_for_leader(Duration::from_secs(30)))
@@ -148,18 +166,53 @@ async fn confirm_publications<'a>(
             return Err(RaftError::Timeout(30));
         }
         require_success(member.enable_file_format().await?)?;
-        let select = Operation::activate_publication(ImportManifest::default().digest());
-        require_success(member.propose(Command::FileVersion(select)).await?)?;
-        let lineage = member
-            .read_linearizable(FullStateMachine::file_publication_lineage)
-            .await??
-            .map(uuid::Uuid::from_bytes)
-            .ok_or_else(|| {
-                RaftError::InvalidState(format!("zone '{zone}' has no selected file publication"))
-            })?;
-        publications.push((zone, lineage));
+        match source {
+            FileSource::Replicated => {
+                let select = Operation::activate_publication(ImportManifest::default().digest());
+                require_success(member.propose(Command::FileVersion(select)).await?)?;
+                let lineage = member
+                    .read_linearizable(FullStateMachine::file_publication_lineage)
+                    .await??
+                    .ok_or_else(|| {
+                        RaftError::InvalidState(format!(
+                            "zone '{zone}' has no selected file publication"
+                        ))
+                    })?;
+                receipts
+                    .publications
+                    .push((zone, uuid::Uuid::from_bytes(lineage)));
+            }
+            FileSource::Native => {
+                let target = member
+                    .read_linearizable(|sm| -> Result<_> {
+                        if sm.file_format_enabled()? && !sm.raft_publication_active()? {
+                            return sm
+                                .mount_target_for_declaration()
+                                .map(|target| target.and_then(|(id, open)| open.then_some(id)));
+                        }
+                        Ok(None)
+                    })
+                    .await??
+                    .ok_or_else(|| {
+                        RaftError::InvalidState(format!("zone '{zone}' has no open native target"))
+                    })?;
+                receipts
+                    .native_targets
+                    .push((zone, uuid::Uuid::from_bytes(target)));
+            }
+        }
     }
-    Ok(publications)
+    Ok(receipts)
+}
+
+/// Install a fresh node with replicated regular-file bodies in every requested zone.
+pub async fn prepare_file_zones<'a>(
+    destination: &Path,
+    zones: &[&'a str],
+    mount: Option<&Path>,
+) -> Result<(u64, Vec<(&'a str, uuid::Uuid)>)> {
+    let (node, receipts) = prepare_file_volumes(destination, zones, &[], mount).await?;
+    Ok((node, receipts.publications))
 }
 
 /// Install a single-zone founder and return its publication.

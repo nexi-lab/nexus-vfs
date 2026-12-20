@@ -62,12 +62,13 @@ fn agreed_membership(
 async fn await_voting_majority(all: [&str; 3], online: &[&str]) -> BTreeMap<String, u64> {
     let expected: BTreeSet<_> = all.iter().map(|addr| format!("http://{addr}")).collect();
     let endpoints = online.iter().map(|addr| format!("http://{addr}")).collect();
-    await_endpoints(expected, endpoints, ClientConfig::default())
+    await_endpoints(ZONE, expected, endpoints, ClientConfig::default())
         .await
         .members
 }
 
 async fn await_endpoints(
+    zone: &str,
     expected: BTreeSet<String>,
     online: Vec<String>,
     config: ClientConfig,
@@ -81,7 +82,7 @@ async fn await_endpoints(
                 .await
                 .expect("membership connection within budget")
                 .expect("connect to running daemon");
-        clients.push((endpoint.clone(), client.with_zone_id(ZONE.into())));
+        clients.push((endpoint.clone(), client.with_zone_id(zone.into())));
     }
     loop {
         let mut views = Vec::new();
@@ -100,7 +101,7 @@ async fn await_endpoints(
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "online voters must agree on the election and membership: {views:?}, errors: {errors:?}"
+            "online voters in {zone} must agree on the election and membership: {views:?}, errors: {errors:?}"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

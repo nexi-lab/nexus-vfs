@@ -64,7 +64,10 @@ mod storage;
 #[cfg(all(feature = "grpc", has_protos))]
 mod zone_registry;
 #[cfg(all(feature = "grpc", has_protos))]
-pub use file_founder::{prepare_empty_node, prepare_file_founder, prepare_file_zones};
+pub use file_founder::{
+    prepare_empty_node, prepare_file_founder, prepare_file_volumes, prepare_file_zones,
+    FileVolumeReceipts,
+};
 
 #[cfg(feature = "consensus")]
 pub use apply_observer::ApplySubscription;
