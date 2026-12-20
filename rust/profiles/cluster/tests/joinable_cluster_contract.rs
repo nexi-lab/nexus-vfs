@@ -466,6 +466,12 @@ async fn a_zone_stopped_after_a_lock_is_inventoried_at_its_commit() {
 
     let mut daemon = Daemon::spawn(&["--bind-addr", &addr], &env);
     daemon.wait_ready(BUDGET).await.unwrap();
+    // The mounted zone's last write of its own: after it, the locks are all
+    // that either zone commits.
+    daemon
+        .wait_for_log("member address registered", BUDGET)
+        .await
+        .unwrap();
     let mut client = common::Vfs::dial_ready(port, BUDGET).await;
     for path in ["/held".to_string(), format!("{MOUNT}/held")] {
         let held = client.try_lock(&path, "", 0).await.unwrap();
