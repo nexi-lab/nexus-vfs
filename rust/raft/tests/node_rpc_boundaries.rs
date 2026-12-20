@@ -52,10 +52,15 @@ use protobuf::Message as _;
 use std::{error::Error, sync::Arc, time::Duration};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
+/// A test client's own deadline for a call. It is longer than every budget
+/// a server answers within (4 s for a read, 10 s for a proposal), so a call
+/// ends with the server's answer.
+const CLIENT_DEADLINE: Duration = Duration::from_secs(30);
+
 async fn connect(address: &str, ca: &[u8], cert: Vec<u8>, key: Vec<u8>) -> Channel {
     Endpoint::from_shared(format!("https://{address}"))
         .unwrap()
-        .timeout(Duration::from_secs(5))
+        .timeout(CLIENT_DEADLINE)
         .tls_config(
             ClientTlsConfig::new()
                 .domain_name("localhost")
