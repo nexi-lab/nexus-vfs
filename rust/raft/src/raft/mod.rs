@@ -76,6 +76,8 @@ pub use file_versions::journal::{
 pub use replication_log::ReplicationLog;
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use state_machine::file_versions;
+#[cfg(all(feature = "grpc", has_protos))]
+pub use state_machine::inspection::{inspect_file_origins, ExternalFileHead, LocalReadPoint};
 #[cfg(all(feature = "file-publication-test-support", has_protos))]
 #[doc(hidden)]
 pub mod file_publication_trials;

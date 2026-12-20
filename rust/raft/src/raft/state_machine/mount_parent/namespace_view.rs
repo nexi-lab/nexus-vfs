@@ -18,18 +18,18 @@ impl FullStateMachine {
 }
 
 impl NamespaceView {
-    pub(super) fn open(txn: ReadTransaction) -> Result<Self> {
+    pub(in crate::raft::state_machine) fn open(txn: ReadTransaction) -> Result<Self> {
         let metadata = txn
             .open_table(TableDefinition::new(TREE_METADATA))
             .map_err(failed)?;
         Ok(Self { txn, metadata })
     }
 
-    pub(super) fn transaction(&self) -> &ReadTransaction {
+    pub(in crate::raft::state_machine) fn transaction(&self) -> &ReadTransaction {
         &self.txn
     }
 
-    pub(super) fn applied_index(&self) -> Result<u64> {
+    pub(in crate::raft::state_machine) fn applied_index(&self) -> Result<u64> {
         let value = self
             .metadata
             .get(super::super::KEY_LAST_APPLIED)
