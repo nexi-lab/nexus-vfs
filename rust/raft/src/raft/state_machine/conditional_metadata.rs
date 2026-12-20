@@ -37,7 +37,9 @@ impl Command {
 /// has no public revision, even though its internal tombstone is retained.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionedMetadata {
+    #[serde(with = "serde_bytes")]
     pub value: Option<Vec<u8>>,
+    #[serde(with = "serde_bytes")]
     pub version: Option<Vec<u8>>,
 }
 

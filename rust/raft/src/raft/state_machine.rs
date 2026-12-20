@@ -21,6 +21,8 @@ pub use contracts::lock_state::{HolderInfo, LockAcquireResult, LockEntry, LockIn
 
 use super::Result;
 
+#[cfg(test)]
+mod command_encoding_tests;
 mod conditional_metadata;
 mod crl_control;
 pub(super) mod file_format;
@@ -78,6 +80,10 @@ fn owned_control_namespace(namespace: &str) -> bool {
 ///
 /// Commands are serialized and stored in the Raft log, then applied
 /// to the state machine when committed.
+///
+/// A byte string is declared `#[serde(with = "serde_bytes")]`, here and in
+/// the types a command nests: the codec then moves it in one piece, and the
+/// bytes it encodes to are those of a sequence of `u8`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Command {
     /// Set a key-value pair in metadata.
@@ -85,6 +91,7 @@ pub enum Command {
         /// The key (typically a file path).
         key: String,
         /// The value (serialized metadata).
+        #[serde(with = "serde_bytes")]
         value: Vec<u8>,
     },
 
@@ -148,6 +155,7 @@ pub enum Command {
         /// The key (typically a file path).
         key: String,
         /// The value (serialized metadata).
+        #[serde(with = "serde_bytes")]
         value: Vec<u8>,
         /// Expected version (0 = create-only).
         expected_version: u32,
@@ -186,6 +194,7 @@ pub enum Command {
         /// concurrent writers and two writers can never collide on a seq.
         stream_prefix: String,
         /// Raw payload bytes — no encoding applied.
+        #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
 
@@ -227,6 +236,7 @@ pub enum Command {
         /// Lookup key within the namespace (not a secret).
         key: String,
         /// Opaque serialized value; the state machine never parses it.
+        #[serde(with = "serde_bytes")]
         value: Vec<u8>,
         /// CAS: reject if `(namespace, key)` already exists.
         if_absent: bool,
@@ -309,7 +319,9 @@ pub enum Command {
     /// The kernel must admit only immutable object storage before proposing it.
     WriteVersionedMetadata {
         key: String,
+        #[serde(with = "serde_bytes")]
         value: Vec<u8>,
+        #[serde(with = "serde_bytes")]
         expected: Option<Vec<u8>>,
         incarnation: [u8; 16],
     },
@@ -317,6 +329,7 @@ pub enum Command {
     /// The typed fixed-local storage door owns admission of this command.
     AdoptProtectedMetadata {
         key: String,
+        #[serde(with = "serde_bytes")]
         expected_image: Option<Vec<u8>>,
         incarnation: [u8; 16],
     },
@@ -330,14 +343,17 @@ pub enum Command {
     /// and conditional-only policy are permanent, including while absent.
     BindRecordGuard {
         key: String,
+        #[serde(with = "serde_bytes")]
         expected_image: Option<Vec<u8>>,
         guard_key: String,
+        #[serde(with = "serde_bytes")]
         guard_version: Vec<u8>,
         incarnation: [u8; 16],
     },
     /// Execute one typed record mutation and its owner comparison in the SAME
     /// apply transaction. This finite payload cannot contain nested commands.
     GuardedRecord {
+        #[serde(with = "serde_bytes")]
         guard_version: Vec<u8>,
         mutation: GuardedRecordMutation,
     },
@@ -345,13 +361,16 @@ pub enum Command {
     /// The retained retirement record is also durable cleanup intent.
     RetireRecordGuard {
         key: String,
+        #[serde(with = "serde_bytes")]
         expected_version: Vec<u8>,
+        #[serde(with = "serde_bytes")]
         value: Vec<u8>,
         incarnation: [u8; 16],
     },
     /// Enroll a fresh/quiescent owner in storage I/O lifetime tracking.
     AdmitRecordIoOwner {
         key: String,
+        #[serde(with = "serde_bytes")]
         expected_version: Vec<u8>,
     },
     /// Atomically update the native replica binding and its original-operation
@@ -379,6 +398,7 @@ pub enum Command {
     /// Insert only if the metadata row is absent at the applied Raft index.
     CreateMetadata {
         key: String,
+        #[serde(with = "serde_bytes")]
         value: Vec<u8>,
     },
 }
@@ -507,7 +527,7 @@ pub enum CommandResult {
     Success,
 
     /// Command succeeded with a value.
-    Value(Vec<u8>),
+    Value(#[serde(with = "serde_bytes")] Vec<u8>),
 
     /// Lock acquisition result.
     LockResult(LockAcquireResult),
