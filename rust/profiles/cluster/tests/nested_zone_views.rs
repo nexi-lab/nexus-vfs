@@ -35,6 +35,7 @@ use kernel::kernel::syscall::ReaddirOpts;
 use kernel::kernel::Kernel;
 use kernel::meta_store::{FileMetadata, MetaStore, DT_MOUNT, DT_STREAM};
 use nexus_raft::distributed_coordinator::{bootstrap_or_join_zone, RaftDistributedCoordinator};
+use nexus_raft::raft::RaftError;
 use nexus_raft::transport::NodeAddress;
 use nexus_raft::zone_meta_store::ZoneMetaStore;
 use nexus_raft::ZoneManager;
@@ -66,8 +67,7 @@ in_each_store_format!(
 fn stream_aliases_share_content_and_offsets(storage_upgrade: bool) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let addr = address();
-    let manager = node(41, dir.path(), &addr, storage_upgrade);
+    let (manager, addr) = node(41, dir.path(), storage_upgrade);
     rt.block_on(async {
         for zone in ["root", "contact-probe"] {
             manager.create_zone_async(zone).await.unwrap();
@@ -209,8 +209,7 @@ fn stream_aliases_share_content_and_offsets(storage_upgrade: bool) {
 fn stream_registry_separates_zones_and_uses_the_callers_namespace(storage_upgrade: bool) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let addr = address();
-    let manager = node(41, dir.path(), &addr, storage_upgrade);
+    let (manager, addr) = node(41, dir.path(), storage_upgrade);
     rt.block_on(async {
         for zone in ["root", "alice-data", "bob-data"] {
             manager.create_zone_async(zone).await.unwrap();
@@ -274,10 +273,8 @@ fn replicated_stream_append_wakes_a_reader_under_a_different_mount(storage_upgra
     let rt = tokio::runtime::Runtime::new().unwrap();
     let founder_dir = tempfile::tempdir().unwrap();
     let replica_dir = tempfile::tempdir().unwrap();
-    let founder_addr = address();
-    let replica_addr = address();
-    let founder = node(41, founder_dir.path(), &founder_addr, storage_upgrade);
-    let replica = node(42, replica_dir.path(), &replica_addr, storage_upgrade);
+    let (founder, founder_addr) = node(41, founder_dir.path(), storage_upgrade);
+    let (replica, replica_addr) = node(42, replica_dir.path(), storage_upgrade);
     rt.block_on(async {
         for (manager, zones) in [
             (&founder, vec!["root", "messages"]),
@@ -350,8 +347,7 @@ fn legacy_alias_wal_is_reported_instead_of_opening_an_empty_stream(storage_upgra
     use kernel::stream::StreamBackend;
     let rt = tokio::runtime::Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let addr = address();
-    let manager = node(41, dir.path(), &addr, storage_upgrade);
+    let (manager, addr) = node(41, dir.path(), storage_upgrade);
     rt.block_on(async {
         for zone in ["root", "legacy"] {
             manager.create_zone_async(zone).await.unwrap();
@@ -723,8 +719,7 @@ fn mounting_through_a_nested_alias_persists_in_its_parent_zone(storage_upgrade: 
 }
 
 fn mounted_library(dir: &Path, storage_upgrade: bool) -> (Arc<ZoneManager>, Arc<Kernel>) {
-    let addr = address();
-    let manager = node(41, dir, &addr, storage_upgrade);
+    let (manager, addr) = node(41, dir, storage_upgrade);
     for zone in ["root", "library", "books"] {
         manager.create_zone(zone).unwrap();
     }
@@ -738,8 +733,7 @@ fn mounted_library(dir: &Path, storage_upgrade: bool) -> (Arc<ZoneManager>, Arc<
 
 fn orderly_federation_shutdown_releases_kernel_and_reopens_the_root(storage_upgrade: bool) {
     let data = tempfile::tempdir().unwrap();
-    let addr = address();
-    let manager = node(41, data.path(), &addr, storage_upgrade);
+    let (manager, addr) = node(41, data.path(), storage_upgrade);
     assert!(manager
         .create_zone("root")
         .unwrap()
@@ -768,7 +762,9 @@ fn orderly_federation_shutdown_releases_kernel_and_reopens_the_root(storage_upgr
         manager_lifetime.upgrade().is_none(),
         "the stopped manager retained a strong owner"
     );
-    let recovered = node(41, data.path(), &addr, storage_upgrade);
+    // Reopening the same address is part of the shutdown contract.
+    let recovered =
+        node_at(41, data.path(), &addr, storage_upgrade).expect("rebind original address");
     assert!(recovered
         .get_zone("root")
         .unwrap()
@@ -788,9 +784,31 @@ fn orderly_federation_shutdown_releases_kernel_and_reopens_the_root(storage_upgr
     recovered.shutdown();
 }
 
-/// A node whose stores keep the format the previous release reads, or may
-/// leave it when `storage_upgrade` is set.
-fn node(id: u64, dir: &Path, addr: &str, storage_upgrade: bool) -> Arc<ZoneManager> {
+fn node(id: u64, dir: &Path, storage_upgrade: bool) -> (Arc<ZoneManager>, String) {
+    common::bind_port(|port| claim_node(id, dir, storage_upgrade, port))
+}
+
+fn claim_node(
+    id: u64,
+    dir: &Path,
+    storage_upgrade: bool,
+    port: u16,
+) -> Option<(Arc<ZoneManager>, String)> {
+    let addr = format!("127.0.0.1:{port}");
+    match node_at(id, dir, &addr, storage_upgrade) {
+        Ok(manager) => Some((manager, addr)),
+        // ZoneManager reserves the socket before opening any storage.
+        Err(RaftError::ListenerAddressInUse(_)) => None,
+        Err(error) => panic!("open node: {error}"),
+    }
+}
+
+fn node_at(
+    id: u64,
+    dir: &Path,
+    addr: &str,
+    storage_upgrade: bool,
+) -> Result<Arc<ZoneManager>, RaftError> {
     ZoneManager::with_node_id_opts(
         "nested-zone-views",
         id,
@@ -803,7 +821,27 @@ fn node(id: u64, dir: &Path, addr: &str, storage_upgrade: bool) -> Arc<ZoneManag
         nexus_raft::ZoneLoadPolicy::OnDemand,
         storage_upgrade,
     )
-    .unwrap_or_else(|error| panic!("open node: {error}"))
+}
+
+#[test]
+fn occupied_candidate_is_skipped_before_opening_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = occupied.local_addr().unwrap();
+    let mut first = true;
+    let (manager, addr) = common::bind_port(|port| {
+        if std::mem::take(&mut first) {
+            return claim_node(41, dir.path(), false, busy.port());
+        }
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+        claim_node(41, dir.path(), false, port)
+    });
+    assert_ne!(addr, busy.to_string());
+    assert!(matches!(
+        node_at(42, dir.path(), &addr, false),
+        Err(RaftError::ListenerAddressInUse(_))
+    ));
+    manager.shutdown();
 }
 
 fn store(manager: &ZoneManager, zone: &str) -> ZoneMetaStore {
@@ -973,11 +1011,10 @@ fn replicated_directory_zones_keep_separate_views_after_source_loss_and_restart(
     let source_dir = tempfile::tempdir().unwrap();
     let alice_dir = tempfile::tempdir().unwrap();
     let bob_dir = tempfile::tempdir().unwrap();
-    let source_addr = address();
     // The devices restart after the only voter of their zones is gone. They
     // route where they have applied, as a store does while it keeps the
     // format the previous release reads.
-    let source = node(41, source_dir.path(), &source_addr, false);
+    let (source, source_addr) = node(41, source_dir.path(), false);
     rt.block_on(async {
         for zone in [
             "root",
@@ -1050,8 +1087,7 @@ fn nested_view_device_worker() {
         (43, "alice")
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let addr = address();
-    let manager = node(id, Path::new(&dir), &addr, false);
+    let (manager, addr) = node(id, Path::new(&dir), false);
     let kernel = if !source.is_empty() {
         rt.block_on(async {
             manager.create_zone_async("root").await.unwrap();
@@ -1091,8 +1127,7 @@ fn public_discovery_can_exclude_private_zones_but_subtree_mounts_cannot_filter_r
 ) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let source_dir = tempfile::tempdir().unwrap();
-    let source_addr = address();
-    let source = node(41, source_dir.path(), &source_addr, storage_upgrade);
+    let (source, source_addr) = node(41, source_dir.path(), storage_upgrade);
     rt.block_on(async {
         for zone in ["root", "discovery", "data-alice", "data-bob"] {
             source.create_zone_async(zone).await.unwrap();
@@ -1169,8 +1204,7 @@ fn public_discovery_can_exclude_private_zones_but_subtree_mounts_cannot_filter_r
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let addr = address();
-        let target = node(id, dir.path(), &addr, storage_upgrade);
+        let (target, addr) = node(id, dir.path(), storage_upgrade);
         rt.block_on(async {
             target.create_zone_async("root").await.unwrap();
         });
