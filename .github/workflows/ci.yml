@@ -167,6 +167,8 @@ jobs:
       - name: "Runtime observations: Real RPC instance, ownership, expiry and partial-directory journeys"
         run: |
           .github/scripts/named-tests.sh core::agents::registry::runtime_observation::tests:: -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --no-default-features --lib
+          .github/scripts/named-tests.sh peer_identity::tests:: call_dispatch::tests:: -- cargo --config .github/ci/functional-tests.toml test --locked -p transport --all-features --lib
+          .github/scripts/named-tests.sh an_expired_session_certificate_cannot_keep_using_an_established_channel -- cargo --config .github/ci/functional-tests.toml test --locked -p transport --all-features --test user_runtime_scope -- --exact
           cargo --config .github/ci/functional-tests.toml test --locked --no-fail-fast -p transport --all-features --test runtime_observation_rpc --test managed_agent_grpc_auth -- --test-threads=1
       - name: "Process instances: cargo test -p kernel --no-default-features core::agents --lib"
         if: runner.os != 'Linux'

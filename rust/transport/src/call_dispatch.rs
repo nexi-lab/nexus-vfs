@@ -66,12 +66,50 @@ pub(crate) fn dispatch_with_limit(
     payload: &[u8],
     max_message_bytes: usize,
 ) -> Result<Response<CallResponse>, Status> {
-    let params: serde_json::Value =
-        serde_json::from_slice(payload).unwrap_or(serde_json::Value::Object(Default::default()));
+    if method == "get_mount_points" {
+        return mount_points::response(kernel, max_message_bytes);
+    }
+    // Service payloads belong to the service codec. They can be protobuf or
+    // JSON, and should never be parsed into a second tree by the transport.
+    let result = if let Some((service, operation)) = method.split_once('.') {
+        match kernel.dispatch_rust_call_ctx(ctx, service, operation, payload) {
+            Some(Ok(bytes)) => Ok(bytes),
+            Some(Err(RustCallError::PermissionDenied(message))) => Err(permission_err(&message)),
+            Some(Err(e)) => Err(call_err(
+                RpcErrorCode::InternalError,
+                &format!("{method}: {e}"),
+            )),
+            None => Err(call_err(
+                RpcErrorCode::InternalError,
+                &format!("service not found: {service}"),
+            )),
+        }
+    } else {
+        dispatch_builtin(kernel, ctx, method, payload)
+    };
 
-    let result = match method {
-        "get_mount_points" => return mount_points::response(kernel, max_message_bytes),
+    match result {
+        Ok(payload_bytes) => Ok(Response::new(CallResponse {
+            payload: payload_bytes,
+            is_error: false,
+        })),
+        Err(err_payload) => Ok(Response::new(CallResponse {
+            payload: err_payload,
+            is_error: true,
+        })),
+    }
+}
 
+fn dispatch_builtin(
+    kernel: &Arc<Kernel>,
+    ctx: &OperationContext,
+    method: &str,
+    payload: &[u8],
+) -> Result<Vec<u8>, Vec<u8>> {
+    let params: serde_json::Value = serde_json::from_slice(payload)
+        .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+
+    match method {
         // Service lifecycle — no-ops for subprocess mode (the Rust
         // binary manages its own service lifecycle).
         "service_start_all"
@@ -108,56 +146,10 @@ pub(crate) fn dispatch_with_limit(
         | "agent_runtime_get_v1"
         | "agent_runtime_list_v1" => runtime_observation::dispatch(kernel, ctx, method, params),
 
-        // Dot-notation: "service_name.method" → dispatch to registered
-        // RustService or dylib plugin via Kernel::dispatch_rust_call.
-        // Used by vault plugin ("password-vault.secret_put") and any
-        // future service plugins.
-        _ if method.contains('.') => {
-            if let Some((svc_name, svc_method)) = method.split_once('.') {
-                match kernel.dispatch_rust_call_ctx(ctx, svc_name, svc_method, payload) {
-                    Some(Ok(raw_bytes)) => {
-                        // Plugin dispatch returns raw protobuf bytes — pass
-                        // through without JSON wrapping.
-                        return Ok(Response::new(CallResponse {
-                            payload: raw_bytes,
-                            is_error: false,
-                        }));
-                    }
-                    Some(Err(RustCallError::PermissionDenied(message))) => {
-                        Err(permission_err(&message))
-                    }
-                    Some(Err(e)) => Err(call_err(
-                        RpcErrorCode::InternalError,
-                        &format!("{svc_name}.{svc_method}: {e}"),
-                    )),
-                    None => Err(call_err(
-                        RpcErrorCode::InternalError,
-                        &format!("service not found: {svc_name}"),
-                    )),
-                }
-            } else {
-                Err(call_err(
-                    RpcErrorCode::InternalError,
-                    &unknown_method_message(method),
-                ))
-            }
-        }
-
         _ => Err(call_err(
             RpcErrorCode::InternalError,
             &unknown_method_message(method),
         )),
-    };
-
-    match result {
-        Ok(payload_bytes) => Ok(Response::new(CallResponse {
-            payload: payload_bytes,
-            is_error: false,
-        })),
-        Err(err_payload) => Ok(Response::new(CallResponse {
-            payload: err_payload,
-            is_error: true,
-        })),
     }
 }
 

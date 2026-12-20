@@ -19,8 +19,8 @@ subprocess-host = ["dep:subprocess"]
 [dependencies]
 kernel = { workspace = true }
 contracts = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true, features = ["raw_value"] }
 dashmap = "6.1"
 uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"

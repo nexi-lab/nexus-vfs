@@ -278,6 +278,19 @@ fn classify_x509(
     Err(ClassifyError::UntrustedIssuer)
 }
 
+// Repeated HTTP/2 calls commonly carry the same signed leaf. Remember only a
+// successful signature check, keyed by both complete DER encodings. No identity,
+// validity, trust membership, scope, revocation or authorization is memoized.
+// One bounded entry per worker avoids a shared lock or a cache lifecycle.
+struct VerifiedSignature {
+    leaf: Box<[u8]>,
+    issuer: Box<[u8]>,
+}
+
+thread_local! {
+    static LAST_SIGNATURE: std::cell::RefCell<Option<VerifiedSignature>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Does `cert`'s signature verify under the public key in `ca_der`? nexus certs
 /// are signed directly by the zone CA (one hop, no intermediates), so this
 /// single check is the whole chain. Delegates to [`authorship::cert_signed_by`]
@@ -285,10 +298,21 @@ fn classify_x509(
 /// TLS-classify agree on "chains to CA". `false` if the CA DER does not parse.
 fn chains_to(cert: &x509_parser::certificate::X509Certificate, ca_der: &[u8]) -> bool {
     use x509_parser::prelude::*;
-    match X509Certificate::from_der(ca_der) {
-        Ok((_, ca)) => cert_signed_by(cert, &ca),
-        Err(_) => false,
+    let leaf = cert.as_raw();
+    if LAST_SIGNATURE.with_borrow(|last| {
+        last.as_ref()
+            .is_some_and(|pair| pair.leaf.as_ref() == leaf && pair.issuer.as_ref() == ca_der)
+    }) {
+        return true;
     }
+    let verified = X509Certificate::from_der(ca_der).is_ok_and(|(_, ca)| cert_signed_by(cert, &ca));
+    if verified && leaf.len().saturating_add(ca_der.len()) <= 16 * 1024 {
+        LAST_SIGNATURE.set(Some(VerifiedSignature {
+            leaf: leaf.into(),
+            issuer: ca_der.into(),
+        }));
+    }
+    verified
 }
 
 /// Classify a PEM-encoded certificate against a PEM-encoded cluster CA.
@@ -332,6 +356,29 @@ mod tests {
     use nexus_raft::transport::{
         generate_agent_cert, generate_node_cert, generate_session_agent_cert, generate_zone_ca,
     };
+
+    #[test]
+    fn repeated_signature_checks_still_require_the_exact_leaf_and_current_issuer() {
+        let (first, key) = generate_zone_ca("sharedzone").unwrap();
+        let (other, other_key) = generate_zone_ca("sharedzone").unwrap();
+        let (agent, _) = generate_agent_cert("reader", &first, &key).unwrap();
+        let (other_agent, _) = generate_agent_cert("reader", &other, &other_key).unwrap();
+        let (leaf, issuer, replacement) = (der(&agent), der(&first), der(&other));
+        for _ in 0..2 {
+            let id = classify_current_peer_cert(&leaf, &issuer, &[]).unwrap();
+            assert_eq!(id.agent_name.as_deref(), Some("reader"));
+        }
+        assert!(classify_current_peer_cert(&leaf, &replacement, &[]).is_none());
+        assert!(classify_current_peer_cert(&der(&other_agent), &issuer, &[]).is_none());
+        let mut changed_signature = leaf.clone();
+        *changed_signature.last_mut().unwrap() ^= 1;
+        assert!(classify_current_peer_cert(&changed_signature, &issuer, &[]).is_none());
+
+        let anchors = [ForeignCaAnchor::new("partner", issuer)];
+        let foreign = classify_current_peer_cert(&leaf, &replacement, &anchors).unwrap();
+        assert_eq!(foreign.trust_domain.as_deref(), Some("partner"));
+        assert!(classify_current_peer_cert(&leaf, &replacement, &[]).is_none());
+    }
 
     /// A real cert minted by certgen must round-trip through `from_der`
     /// with both its CN and its pinned node id — this is the contract
