@@ -118,6 +118,27 @@ fn decode_raft_state(hard: Option<&[u8]>, conf: Option<&[u8]>) -> Result<RaftSta
     })
 }
 
+/// The term of an encoded entry, read up to that field. An entry is encoded
+/// with its term ahead of its data, so the data is not read.
+fn entry_term(encoded: &[u8]) -> Result<u64> {
+    use protobuf::wire_format::WireType;
+    /// `term` in `eraftpb.Entry`.
+    const TERM: u32 = 2;
+    let malformed = |error: protobuf::ProtobufError| RaftError::Serialization(error.to_string());
+    let mut input = protobuf::CodedInputStream::from_bytes(encoded);
+    while !input.eof().map_err(malformed)? {
+        let (field, wire_type) = input.read_tag_unpack().map_err(malformed)?;
+        if field != TERM {
+            input.skip_field(wire_type).map_err(malformed)?;
+        } else if wire_type == WireType::WireTypeVarint {
+            return input.read_uint64().map_err(malformed);
+        } else {
+            return Err(malformed(protobuf::rt::unexpected_wire_type(wire_type)));
+        }
+    }
+    Ok(0)
+}
+
 fn last_entry_index(first: u64, last_key: Option<&[u8]>) -> Result<u64> {
     match last_key {
         Some(key) => {
@@ -271,8 +292,8 @@ impl RaftStorage {
     /// Get the last index in the log.
     pub fn last_index_impl(&self) -> Result<u64> {
         let first = self.first_index_impl()?;
-        let last = self.entries.last()?;
-        last_entry_index(first, last.as_ref().map(|(key, _)| key.as_slice()))
+        let last = self.entries.last_key()?;
+        last_entry_index(first, last.as_deref())
     }
 
     pub(super) fn membership_origin(&self) -> Result<Option<ConfState>> {
@@ -568,8 +589,12 @@ impl Storage for RaftStorage {
             return Err(RaftCoreError::Store(RaftStorageError::Compacted));
         }
 
-        match self.get_entry(idx).map_err(to_raft_error)? {
-            Some(entry) => Ok(entry.term),
+        match self
+            .entries
+            .read(&idx.to_be_bytes(), entry_term)
+            .map_err(to_raft_error)?
+        {
+            Some(term) => term.map_err(to_raft_error),
             None => Err(RaftCoreError::Store(RaftStorageError::Unavailable)),
         }
     }
@@ -736,6 +761,101 @@ mod tests {
         assert_eq!(retrieved.len(), 5);
         assert_eq!(retrieved[0].index, 1);
         assert_eq!(retrieved[4].index, 5);
+    }
+
+    fn encoded(entry: &Entry) -> Vec<u8> {
+        protobuf::Message::write_to_bytes(entry).unwrap()
+    }
+
+    #[test]
+    fn a_term_is_the_one_the_decoded_entry_carries() {
+        use raft::eraftpb::EntryType;
+        for entry_type in [
+            EntryType::EntryNormal,
+            EntryType::EntryConfChange,
+            EntryType::EntryConfChangeV2,
+        ] {
+            for term in [0, 1, 300, u64::MAX] {
+                for index in [0, 7] {
+                    for data in [0, 3, 70_000] {
+                        for context in [0, 5] {
+                            for sync_log in [false, true] {
+                                let entry = Entry {
+                                    entry_type,
+                                    term,
+                                    index,
+                                    data: vec![0xff; data].into(),
+                                    context: vec![0x10; context].into(),
+                                    sync_log,
+                                    ..Default::default()
+                                };
+                                let bytes = encoded(&entry);
+                                let decoded: Entry =
+                                    protobuf::Message::parse_from_bytes(&bytes).unwrap();
+                                assert_eq!(decoded.term, term);
+                                assert_eq!(entry_term(&bytes).unwrap(), term, "{entry:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_term_is_read_without_the_data_that_follows_it() {
+        let entry = Entry {
+            term: 9,
+            index: 4,
+            data: vec![7; 4096].into(),
+            ..Default::default()
+        };
+        let bytes = encoded(&entry);
+        // The tag and value of the term, with the rest of the entry cut off.
+        assert_eq!(entry_term(&bytes[..2]).unwrap(), 9);
+        // An encoding may carry its fields in any order.
+        let mut data_first = vec![0x22, 3, b'a', b'b', b'c'];
+        data_first.extend_from_slice(&[0x10, 9]);
+        let decoded: Entry = protobuf::Message::parse_from_bytes(&data_first).unwrap();
+        assert_eq!(decoded.term, 9);
+        assert_eq!(&decoded.data[..], b"abc");
+        assert_eq!(entry_term(&data_first).unwrap(), 9);
+    }
+
+    #[test]
+    fn a_term_cut_short_is_an_error() {
+        // The term's tag without its value, a field that ends early, and a
+        // term that is not a varint.
+        for bytes in [vec![0x10], vec![0x22, 3, b'a'], vec![0x12, 1, 9]] {
+            assert!(<Entry as protobuf::Message>::parse_from_bytes(&bytes).is_err());
+            assert!(
+                matches!(entry_term(&bytes), Err(RaftError::Serialization(_))),
+                "{bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_store_answers_the_terms_of_its_entries() {
+        let (storage, _dir) = create_test_storage();
+        let entries: Vec<Entry> = [(1, 1), (2, 1), (3, 4), (4, 4), (5, 9)]
+            .into_iter()
+            .map(|(index, term)| Entry {
+                index,
+                term,
+                data: vec![index as u8; 100_000].into(),
+                ..Default::default()
+            })
+            .collect();
+        storage.write(LogWrite::entries(&entries)).unwrap();
+        for entry in &entries {
+            assert_eq!(storage.term(entry.index).unwrap(), entry.term);
+        }
+        assert_eq!(storage.last_index().unwrap(), 5);
+        assert_eq!(
+            storage.term(6),
+            Err(RaftCoreError::Store(RaftStorageError::Unavailable))
+        );
     }
 
     #[test]

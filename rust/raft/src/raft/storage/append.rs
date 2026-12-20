@@ -339,11 +339,10 @@ impl RaftStorage {
                 let term = entries
                     .get(before.to_be_bytes().as_slice())
                     .map_err(|e| failed(&e))?
-                    .map(|value| <Entry as protobuf::Message>::parse_from_bytes(value.value()))
+                    .map(|value| entry_term(value.value()))
                     .transpose()
                     .map_err(|e| failed(&e))?
-                    .ok_or_else(|| failed(&format_args!("entry {before} is absent")))?
-                    .term;
+                    .ok_or_else(|| failed(&format_args!("entry {before} is absent")))?;
                 let mut record = [0u8; 16];
                 record[..8].copy_from_slice(&before.to_be_bytes());
                 record[8..].copy_from_slice(&term.to_be_bytes());
