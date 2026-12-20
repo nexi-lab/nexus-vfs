@@ -65,8 +65,9 @@ impl BackupImage {
         let state = verified_backend(&state_path, &bytes.state_sha256)?;
         let log = RedbStore::from_locked_backend(&history, log).map_err(storage)?;
         let state = RedbStore::from_locked_backend(&state_path, state).map_err(storage)?;
-        let disk = RaftStorage::inspect_transaction(log.raw().begin_read().map_err(storage)?)?;
-        if !disk.state.conf_state.voters.contains(&node_id) {
+        let stopped =
+            super::inspection::StoppedLog::read(&log.raw().begin_read().map_err(storage)?)?;
+        if !stopped.disk().state.conf_state.voters.contains(&node_id) {
             return Err(RaftError::InvalidState(
                 "original mount recovery requires a voter of the retained group".into(),
             ));
@@ -74,7 +75,7 @@ impl BackupImage {
         super::inspection::namespace_at(
             zone,
             state.raw().begin_read().map_err(storage)?,
-            &disk,
+            &stopped,
             |position, _, rows| {
                 if matches!(self, Self::Original(_)) {
                     position.require_local_commit()?;

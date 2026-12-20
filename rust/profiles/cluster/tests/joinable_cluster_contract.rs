@@ -449,6 +449,55 @@ async fn stopped_mount_inventory_requires_the_committed_parent_namespace() {
     );
 }
 
+/// A lock is in a zone's log and in no row of its store, so the store of a
+/// zone stopped after one is behind the zone's commit. The inventory reads
+/// that image at the commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zone_stopped_after_a_lock_is_inventoried_at_its_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mounts = format!("{MOUNT}={ZONE}");
+    let mut env = env(data.to_str().unwrap(), identity.to_str().unwrap(), &addr);
+    env.push(("NEXUS_CLUSTER_INIT", ZONE));
+    env.push(("NEXUS_CLUSTER_INIT_MOUNTS", &mounts));
+
+    let mut daemon = Daemon::spawn(&["--bind-addr", &addr], &env);
+    daemon.wait_ready(BUDGET).await.unwrap();
+    let mut client = common::Vfs::dial_ready(port, BUDGET).await;
+    for path in ["/held".to_string(), format!("{MOUNT}/held")] {
+        let held = client.try_lock(&path, "", 0).await.unwrap();
+        assert!(held.is_some(), "{path} was not locked");
+    }
+    drop(client);
+    daemon.stop().await;
+
+    for zone in ["root", ZONE] {
+        use nexus_raft::prelude::{FullStateMachine, RedbStore, StateMachine};
+        use nexus_raft::raft::{RaftStorage, ZonePersistence};
+        let disk = ZonePersistence::open(&data, zone).unwrap();
+        let commit = RaftStorage::inspect(&disk.raft_path())
+            .unwrap()
+            .state
+            .hard_state
+            .commit;
+        let store = RedbStore::open(disk.sm_path()).unwrap();
+        let stored = FullStateMachine::new(&store).unwrap().last_applied_index();
+        assert!(stored < commit, "{zone}: stored {stored}, commit {commit}");
+    }
+    let root = stopped_mounts(&data, &env, "root");
+    let declared = root["published_mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["path"] == MOUNT)
+        .count();
+    assert_eq!(declared, 1, "{root}");
+    stopped_mounts(&data, &env, ZONE);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
     let tmp = tempfile::tempdir().unwrap();
