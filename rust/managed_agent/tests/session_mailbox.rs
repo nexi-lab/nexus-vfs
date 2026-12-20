@@ -161,6 +161,18 @@ async fn live_acp_reports_retention_loss_and_batches_the_retained_tail() {
         let batch = controller.read(gap.earliest_sequence - 1);
         assert!(!batch.resync_required);
         assert!(batch.frames.len() > 1 && batch.frames.len() <= 128);
+        // Walk every retained sequence across the wrapped deque and batch
+        // boundaries. Re-reading the tail must still return the same result.
+        let mut cursor = gap.earliest_sequence - 1;
+        while cursor < gap.latest_sequence {
+            let page = controller.read(cursor);
+            assert!(!page.resync_required && !page.frames.is_empty());
+            for frame in page.frames {
+                cursor += 1;
+                assert_eq!(frame.sequence, cursor);
+            }
+        }
+        assert_eq!(cursor, gap.latest_sequence);
         let tail = controller.read(gap.latest_sequence - 1);
         let SessionPayload::Rpc { message } = &tail.frames[0].payload else {
             panic!("missing final burst response")
