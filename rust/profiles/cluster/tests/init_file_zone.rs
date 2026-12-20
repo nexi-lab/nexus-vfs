@@ -1,5 +1,9 @@
 //! Operator admission and concurrent installation into an unused data directory.
 mod common;
+#[path = "init_file_zone/multiple.rs"]
+mod multiple;
+#[path = "init_file_zone/native.rs"]
+mod native;
 #[path = "init_file_zone/publication.rs"]
 mod publication;
 
@@ -65,6 +69,16 @@ fn mint_reader(root: &Path, data: &Path) -> lib::transport_primitives::LoadedCre
 }
 
 fn serve_mount(root: &Path, data: &Path, zone: &str, address: &str) -> common::Daemon {
+    serve_mounts(root, data, zone, &format!("/shared={zone}"), address)
+}
+
+fn serve_mounts(
+    root: &Path,
+    data: &Path,
+    zones: &str,
+    mounts: &str,
+    address: &str,
+) -> common::Daemon {
     let child = operator(root, data)
         .env("RUST_LOG", "info")
         .args([
@@ -73,9 +87,9 @@ fn serve_mount(root: &Path, data: &Path, zone: &str, address: &str) -> common::D
             "--advertise-addr",
             address,
             "--cluster-init",
-            zone,
+            zones,
             "--cluster-init-mount",
-            &format!("/shared={zone}"),
+            mounts,
         ])
         .spawn()
         .unwrap();
@@ -156,21 +170,37 @@ async fn host_storage_names_remain_usable_as_zone_ids() {
 fn concurrent_initializers_install_one_complete_founder() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
-    let first = initialize(root.path(), &data).spawn().unwrap();
-    let second = initialize(root.path(), &data).spawn().unwrap();
-    let replies = [first, second].map(|p| p.wait_with_output().unwrap());
-    let winners: Vec<_> = replies.iter().filter(|r| r.status.success()).collect();
-    assert_eq!(winners.len(), 1, "{replies:?}");
-    let receipt: serde_json::Value = serde_json::from_slice(&winners[0].stdout).unwrap();
+    let launch = |extra| initialize(root.path(), &data).arg(extra).spawn().unwrap();
+    let replies = [launch("alpha"), launch("beta")].map(|p| p.wait_with_output().unwrap());
     let winner = nexus_raft::distributed_coordinator::read_node_id(&data)
         .unwrap()
         .unwrap();
-    assert_eq!(receipt["node_id"], winner.to_string());
-    assert_eq!(receipt["zone"], "library");
-    assert!(uuid::Uuid::parse_str(receipt["publication"].as_str().unwrap()).is_ok());
-    assert!(nexus_raft::raft::ZonePersistence::looks_like_zone_dir(
-        &data.join("library")
-    ));
+    assert_eq!(
+        replies.iter().filter(|r| r.status.success()).count(),
+        1,
+        "{replies:?}"
+    );
+    for (reply, extra) in replies.iter().zip(["alpha", "beta"]) {
+        assert_eq!(data.join(extra).exists(), reply.status.success());
+        if !reply.status.success() {
+            assert!(reply.stdout.is_empty());
+            continue;
+        }
+        let receipts: Vec<serde_json::Value> = std::str::from_utf8(&reply.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(receipts.len(), 2);
+        for (receipt, zone) in receipts.iter().zip(["library", extra]) {
+            assert_eq!(receipt["zone"], zone);
+            assert_eq!(receipt["node_id"], winner.to_string());
+            uuid::Uuid::parse_str(receipt["publication"].as_str().unwrap()).unwrap();
+            assert!(nexus_raft::raft::ZonePersistence::looks_like_zone_dir(
+                &data.join(zone)
+            ));
+        }
+    }
     assert!(!initialize(root.path(), &data).status().unwrap().success());
     assert_eq!(
         nexus_raft::distributed_coordinator::read_node_id(&data).unwrap(),
@@ -283,6 +313,7 @@ async fn retry_reclaims_an_interrupted_founder_before_publishing() {
             data.to_str().unwrap(),
             "init-file-zone",
             "library",
+            "records",
         ],
         &[
             ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
@@ -292,7 +323,7 @@ async fn retry_reclaims_an_interrupted_founder_before_publishing() {
     );
     first
         .wait_for_log(
-            "Zone 'library' registered",
+            "Zone 'records' registered",
             std::time::Duration::from_secs(30),
         )
         .await
@@ -300,11 +331,15 @@ async fn retry_reclaims_an_interrupted_founder_before_publishing() {
     drop(first);
     let slot = root.path().join(".nexus-founder-work/slot");
     assert!(slot.join("data/data/library/raft").is_dir());
+    assert!(slot.join("data/data/records/raft").is_dir());
     assert!(!data.exists());
     let interrupted_id = nexus_raft::distributed_coordinator::read_node_id(&slot.join("data/data"))
         .unwrap()
         .unwrap();
-    let result = initialize(root.path(), &data).output().unwrap();
+    let result = initialize(root.path(), &data)
+        .arg("records")
+        .output()
+        .unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -315,6 +350,7 @@ async fn retry_reclaims_an_interrupted_founder_before_publishing() {
         .unwrap()
         .unwrap();
     assert_ne!(installed, interrupted_id);
+    assert!(data.join("library/raft").is_dir() && data.join("records/raft").is_dir());
 }
 
 #[test]
@@ -379,7 +415,7 @@ fn serving_roots_are_checked_before_installation() {
 }
 
 #[tokio::test]
-async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
+async fn a_returning_learner_reads_each_founder_zone() {
     let founder = tempfile::tempdir().unwrap();
     let joiner = tempfile::tempdir().unwrap();
     let f = founder.path().join("node");
@@ -393,7 +429,7 @@ async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
         );
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     };
-    checked(operator(founder.path(), &f).args(["init-file-zone", "rootfs"]));
+    checked(operator(founder.path(), &f).args(["init-file-zone", "rootfs", "archive"]));
     let token = checked(operator(founder.path(), &f).arg("enroll-token"));
     let fp = common::free_port_pair();
     let jp = common::free_port_pair();
@@ -411,9 +447,9 @@ async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
                     &fa,
                     "--accept-enrollments",
                     "--cluster-init",
-                    "rootfs",
+                    "rootfs,archive",
                     "--cluster-init-mount",
-                    "/shared=rootfs",
+                    "/shared=rootfs,/other=archive",
                 ])
                 .spawn()
                 .unwrap(),
@@ -422,17 +458,7 @@ async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
     let mut serving = start();
     serving.wait_ready(budget).await.unwrap();
     drop(serving);
-    let bundle = checked(operator(founder.path(), &f).args([
-        "auth",
-        "mint",
-        "--subject-type",
-        "agent",
-        "--subject-id",
-        "reader",
-        "--name",
-        "reader",
-    ]));
-    let agent = common::agent_credential(Path::new(&bundle));
+    let agent = mint_reader(founder.path(), &f);
     let mut serving = start();
     serving.wait_ready(budget).await.unwrap();
     let mut origin = common::Vfs::connect_as_agent(fp, &agent, budget).await;
@@ -440,30 +466,55 @@ async fn an_empty_managed_joiner_enrolls_and_reads_the_founders_file() {
         .write_file("/shared/report", b"replicated from founder", "")
         .await
         .unwrap();
-    let mut member = common::Daemon::from_child(
-        operator(joiner.path(), &j)
-            .env("RUST_LOG", common::LOG_FILTER)
-            .args([
-                "--bind-addr",
-                &ja,
-                "--advertise-addr",
-                &ja,
-                "--peers",
-                &fa,
-                "--token",
-                &token,
-            ])
-            .spawn()
-            .unwrap(),
-    );
+    origin
+        .write_file("/other/report", b"archived", "")
+        .await
+        .unwrap();
+    let connect = |enroll: bool| {
+        let mut cmd = operator(joiner.path(), &j);
+        cmd.env("RUST_LOG", common::LOG_FILTER).args([
+            "--bind-addr",
+            &ja,
+            "--advertise-addr",
+            &ja,
+            "--peers",
+            &fa,
+        ]);
+        if enroll {
+            cmd.args(["--token", &token]);
+        }
+        common::Daemon::from_child(cmd.spawn().unwrap())
+    };
+    let mut member = connect(true);
     member.wait_ready(budget).await.unwrap();
     let mut reader = common::Vfs::connect_as_agent(jp, &agent, budget).await;
-    let bytes = reader.read_file("/shared/report", "").await.unwrap();
-    assert_eq!(bytes, b"replicated from founder");
     assert_eq!(
-        reader.stat("/shared/report", "").await.unwrap().zone_id,
-        "rootfs"
+        reader.read_file("/other/report", "").await.unwrap(),
+        b"archived"
     );
+    assert_eq!(
+        reader.read_file("/shared/report", "").await.unwrap(),
+        b"replicated from founder"
+    );
+    drop((reader, member));
+    origin
+        .write_file("/other/report", b"second revision", "")
+        .await
+        .unwrap();
+    let mut member = connect(false);
+    member.wait_ready(budget).await.unwrap();
+    let mut reader = common::Vfs::connect_as_agent(jp, &agent, budget).await;
+    for (path, zone, expected) in [
+        (
+            "/shared/report",
+            "rootfs",
+            b"replicated from founder".as_slice(),
+        ),
+        ("/other/report", "archive", b"second revision".as_slice()),
+    ] {
+        assert_eq!(reader.stat(path, "").await.unwrap().zone_id, zone);
+        assert_eq!(reader.read_file(path, "").await.unwrap(), expected);
+    }
     assert_ne!(
         nexus_raft::distributed_coordinator::read_node_id(&j).unwrap(),
         nexus_raft::distributed_coordinator::read_node_id(&f).unwrap()
