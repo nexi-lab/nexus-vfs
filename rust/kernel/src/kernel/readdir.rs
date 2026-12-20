@@ -110,10 +110,10 @@ impl Kernel {
         let rows = self.with_metastore_route(route, |ms| ms.list(&global_prefix));
         let rows = match rows {
             Some(Err(e)) => {
-                record_error(
-                    error,
-                    KernelError::from_metastore(&e, format!("list {global_prefix}: {e}")),
-                );
+                tracing::warn!(prefix = %global_prefix, error = %e, "metastore listing failed");
+                error.get_or_insert_with(|| {
+                    KernelError::from_metastore(&e, format!("list {global_prefix}: {e}"))
+                });
                 None
             }
             Some(Ok(rows)) => Some(rows),

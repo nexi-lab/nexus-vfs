@@ -3037,8 +3037,10 @@ impl FullStateMachine {
 
     fn replace_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
         #[cfg(feature = "grpc")]
-        let sink = self.mount_sink.read().clone();
-        let mount_changes = sink.map(|sink| (sink, Self::snapshot_mounts(&snapshot)));
+        let mount_changes = {
+            let sink = self.mount_sink.read().clone();
+            sink.map(|sink| (sink, Self::snapshot_mounts(&snapshot)))
+        };
 
         // Atomic restore for metadata: clear + repopulate in a single
         // redb transaction. Advisory locks are in-memory only — they

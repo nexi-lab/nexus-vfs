@@ -8,7 +8,29 @@ use super::{Kernel, OperationContext};
 
 const UNAVAILABLE: &str = "zone content is unavailable";
 
+/// File paths and the published content locator have distinct wire meanings.
+enum ZoneRead<'a> {
+    File(contracts::FileRange),
+    Blob(Option<crate::federation::ColdSegmentRead<'a>>),
+}
+
 impl Kernel {
+    /// A path addresses bytes on its writer. A content hash also identifies
+    /// the same bytes in another node's content-addressed store.
+    pub(super) fn needs_recorded_byte_host(
+        &self,
+        route: &crate::vfs_router::RouteResult,
+        row: &crate::meta_store::FileMetadata,
+    ) -> bool {
+        row.entry_type == DT_REG
+            && !route.is_cas
+            && row.last_writer_address.is_some()
+            && !super::syscall_impl::has_local_content_origin(
+                row,
+                self.self_address.read().as_deref(),
+            )
+    }
+
     /// Resolve a global peer request against one local mount. A metadata
     /// failure is returned to the peer before trying another content source.
     pub fn read_local_path_content(
@@ -28,6 +50,12 @@ impl Kernel {
             .transpose()
             .map_err(|error| error.to_string())?
             .flatten();
+        if row
+            .as_ref()
+            .is_some_and(|row| self.needs_recorded_byte_host(&route, row))
+        {
+            return Err(UNAVAILABLE.into());
+        }
 
         let read = if let Some(backend) = route.backend.as_ref() {
             let object = match row
@@ -71,22 +99,69 @@ impl Kernel {
     /// peer, or discovers an object by a cluster-wide hash. Transport admission
     /// must establish the requesting node's data-zone authority first.
     pub fn read_local_zone_content(&self, zone: &str, content: &str) -> Result<Vec<u8>, String> {
+        let segment = ColdSegmentAddress::parse_read(zone, content)?;
+        let path = segment
+            .as_ref()
+            .map_or(content, |read| read.address.stream_path);
+        self.read_local_zone_data(zone, path, ZoneRead::Blob(segment))
+    }
+
+    pub fn read_local_zone_file_range(
+        &self,
+        zone: &str,
+        content: &str,
+        range: contracts::FileRange,
+    ) -> Result<Vec<u8>, String> {
+        if ColdSegmentAddress::parse_read(zone, content)?.is_some() {
+            return Err(UNAVAILABLE.into());
+        }
+        self.read_local_zone_data(zone, content, ZoneRead::File(range))
+    }
+
+    fn read_local_zone_data(
+        &self,
+        zone: &str,
+        path: &str,
+        request: ZoneRead<'_>,
+    ) -> Result<Vec<u8>, String> {
         contracts::validate_zone_id_for(contracts::ZoneIdUse::ExistingRef, zone)
             .map_err(|_| UNAVAILABLE)?;
-        let segment_read = ColdSegmentAddress::parse_read(zone, content)?;
-        let segment = segment_read.as_ref().map(|read| &read.address);
-        let path = segment.map_or(content, |address| address.stream_path);
         contracts::validate_zone_path(path).map_err(|_| UNAVAILABLE)?;
-
-        let candidate = self
-            .vfs_router
-            .zone_routes(zone, path)
-            .next()
-            .transpose()
-            .map_err(|_| UNAVAILABLE)?
-            .ok_or(UNAVAILABLE)?;
-        let visible = candidate.visible;
-        let route = candidate.route;
+        let mounted_file = matches!(request, ZoneRead::Blob(None));
+        let (range, segment_read) = match request {
+            ZoneRead::File(range) => (range, None),
+            ZoneRead::Blob(segment) => (contracts::FileRange::WHOLE, segment),
+        };
+        let segment = segment_read.as_ref().map(|read| &read.address);
+        // ReadZoneBlob names a directly attached filesystem by its complete
+        // visible spelling. A zone-relative key with identical bytes may name
+        // another disk. The RPC selects the interpretation before any data I/O.
+        let mounted = if mounted_file {
+            self.vfs_router
+                .attached_filesystem_at(zone, path)
+                .map_err(|_| UNAVAILABLE)?
+        } else {
+            None
+        };
+        let (visible, route) = match mounted {
+            Some(route) => (path.to_owned(), route),
+            None => {
+                let candidate = self
+                    .vfs_router
+                    .zone_routes(zone, path)
+                    .next()
+                    .transpose()
+                    .map_err(|_| UNAVAILABLE)?
+                    .ok_or(UNAVAILABLE)?;
+                if mounted_file
+                    && candidate.route.has_attached_zone_filesystem()
+                    && candidate.visible != path
+                {
+                    return Err(UNAVAILABLE.into());
+                }
+                (candidate.visible, candidate.route)
+            }
+        };
         // A different zone cannot borrow the root's global metadata slot.
         if route.metastore.is_none() && zone != contracts::ROOT_ZONE_ID {
             return Err(UNAVAILABLE.into());
@@ -96,6 +171,13 @@ impl Kernel {
             .map_err(|error| error.to_string())?;
         let store = route.metastore.as_ref().ok_or(UNAVAILABLE)?;
         let metadata = store.get(&visible).map_err(|_| UNAVAILABLE)?;
+        if segment.is_none()
+            && metadata
+                .as_ref()
+                .is_some_and(|row| self.needs_recorded_byte_host(&route, row))
+        {
+            return Err(UNAVAILABLE.into());
+        }
         let ctx = OperationContext::new("system", zone, true, None, true);
 
         let mut local_origin = metadata
@@ -148,21 +230,21 @@ impl Kernel {
                     .flatten()
             })
             .ok_or(UNAVAILABLE)?;
-        let bytes = backend
-            .read_content(&object, &ctx)
+        let read = backend
+            .read_content_range(&object, &ctx, range)
             .map_err(|_| UNAVAILABLE)?;
         if segment.is_none() && metadata.is_none() {
             let mut observed = ctx;
             observed.propagates_cross_node = true;
             self.observe_backend_content(
                 &visible,
-                bytes.len() as u64,
+                read.size,
                 Some(object),
                 zone,
                 &observed,
                 store.as_ref(),
             );
         }
-        Ok(bytes)
+        Ok(read.bytes)
     }
 }

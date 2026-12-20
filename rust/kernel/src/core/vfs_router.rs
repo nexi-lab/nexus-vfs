@@ -237,6 +237,13 @@ pub struct RouteResult {
 }
 
 impl RouteResult {
+    /// A published native mount with a local filesystem attached at this site.
+    pub(crate) fn has_attached_zone_filesystem(&self) -> bool {
+        self.driver_zone_path.is_some()
+            && self.target_zone_id.is_none()
+            && self.namespace_backend().is_some()
+    }
+
     /// Zone-local metadata key for this visible spelling.
     pub(crate) fn logical_path<'a>(&'a self, visible: &'a str) -> std::borrow::Cow<'a, str> {
         if let Some(path) = &self.driver_zone_path {

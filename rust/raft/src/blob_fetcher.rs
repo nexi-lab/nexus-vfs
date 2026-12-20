@@ -29,6 +29,15 @@ pub trait BlobFetcher: Send + Sync {
     async fn read_in_zone(&self, _zone_id: &str, _content_id: &str) -> Result<Vec<u8>, String> {
         Err("zone content storage is unavailable".into())
     }
+    /// Read an interval of an admitted zone's logical file.
+    async fn read_file_range(
+        &self,
+        _zone: &str,
+        _path: &str,
+        _range: contracts::FileRange,
+    ) -> Result<Vec<u8>, String> {
+        Err("zone file storage is unavailable".into())
+    }
 }
 
 /// Late-bindable slot for the fetcher.
