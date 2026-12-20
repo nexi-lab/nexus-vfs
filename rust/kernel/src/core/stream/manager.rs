@@ -400,21 +400,35 @@ impl StreamManager {
     /// backends for the `collect_all + CAS persist` pattern after the
     /// producer finishes pumping tokens.
     pub fn collect_all_payloads(&self, path: &str) -> Result<Vec<u8>, StreamManagerError> {
+        self.read_payload_range(path, contracts::FileRange::WHOLE)
+    }
+
+    /// Read bytes of the retained payloads. Backends advance their own frame
+    /// cursors, which can count records or include framing bytes.
+    pub(crate) fn read_payload_range(
+        &self,
+        path: &str,
+        mut range: contracts::FileRange,
+    ) -> Result<Vec<u8>, StreamManagerError> {
         let buf = self
             .resolve(path)?
             .ok_or_else(|| StreamManagerError::NotFound(path.to_string()))?;
-        let tail = buf.tail_offset();
-        let mut out = Vec::with_capacity(tail);
-        let mut offset = buf.earliest_offset();
-        loop {
-            match buf.read_at(offset) {
-                Ok((data, next)) => {
-                    out.extend_from_slice(&data);
-                    offset = next;
-                }
+        let mut out = Vec::new();
+        let mut cursor = buf.earliest_offset();
+        while range.length != Some(0) {
+            let (frame, next) = match buf.read_at(cursor) {
+                Ok(record) => record,
                 Err(StreamError::Empty) | Err(StreamError::ClosedEmpty) => break,
                 Err(e) => return Err(StreamManagerError::Backend(e)),
+            };
+            let size = frame.len() as u64;
+            let span = range.within(size);
+            out.extend_from_slice(&frame[span.start as usize..span.end as usize]);
+            range.offset = range.offset.saturating_sub(size);
+            if let Some(remaining) = &mut range.length {
+                *remaining -= span.end - span.start;
             }
+            cursor = next;
         }
         Ok(out)
     }

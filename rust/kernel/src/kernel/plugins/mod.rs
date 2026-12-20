@@ -50,7 +50,9 @@ impl Kernel {
     /// Driver plugins are not yet supported.
     pub fn load_plugin(self: &Arc<Self>, path: &Path) -> Result<String, String> {
         let handle = self.build_kernel_handle();
-        let (name, kind) = self.plugin_loader.load(path, &handle)?;
+        let (name, kind) = self
+            .plugin_loader
+            .load(path, &handle, kernel_cb_sys_read_range)?;
 
         match kind {
             PluginKind::Service => {
@@ -208,36 +210,49 @@ unsafe extern "C" fn kernel_cb_sys_read(
     out_buf: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
+    service_read(kernel, path, contracts::FileRange::WHOLE, out_buf, out_len)
+}
+
+unsafe extern "C" fn kernel_cb_sys_read_range(
+    kernel: *const std::os::raw::c_void,
+    path: *const std::ffi::c_char,
+    offset: u64,
+    length: u64,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    service_read(
+        kernel,
+        path,
+        contracts::FileRange {
+            offset,
+            length: Some(length),
+        },
+        out_buf,
+        out_len,
+    )
+}
+
+unsafe fn service_read(
+    kernel: *const std::os::raw::c_void,
+    path: *const std::ffi::c_char,
+    range: contracts::FileRange,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
     let kernel = &*(kernel as *const Kernel);
-    let path = match std::ffi::CStr::from_ptr(path).to_str() {
-        Ok(s) => s,
-        Err(_) => return -2, // InvalidArgument
+    let Ok(path) = std::ffi::CStr::from_ptr(path).to_str() else {
+        return -2;
     };
-    let ctx = system_ctx();
-    match kernel.sys_read_single(path, &ctx, 1, 5000, 0) {
-        Ok(result) => {
-            // The C-ABI `sys_read` is a bulk "content at this path" read — it has
-            // NO offset parameter. For a DT_STREAM the content is the WHOLE log,
-            // not the single frame `sys_read_single` returns at offset 0: a
-            // plugin walking the VFS for search (grep / index) wants the full
-            // log, exactly as it gets a file's full bytes. Re-read a stream via
-            // `stream_collect_all` (which starts at the retention floor, so a
-            // trimmed log yields its surviving content, never a Truncated error).
-            // Files — the common case — are unaffected; only a stream pays the
-            // extra cheap one-frame probe above. No ABI change: the plugin keeps
-            // calling `sys_read` and simply stops skipping stream entries.
-            let data = if result.entry_type == crate::meta_store::DT_STREAM {
-                match kernel.stream_collect_all(path) {
-                    Ok(bytes) => bytes,
-                    Err(_) => return -3, // Internal
-                }
-            } else {
-                result.data.unwrap_or_default()
-            };
+    match kernel.read_service_bytes(path, &system_ctx(), range) {
+        Ok(data) => {
             yield_host_buf(data, out_buf, out_len);
             0
         }
-        Err(_) => -3, // Internal
+        Err(crate::kernel::KernelError::FileNotFound(_)) if range.length.is_some() => {
+            nexus_plugin_abi::PluginResult::NotFound as i32
+        }
+        Err(_) => -3,
     }
 }
 
