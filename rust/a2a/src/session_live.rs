@@ -21,15 +21,17 @@ pub struct SubmitSessionRequest {
     pub payload: SessionPayload,
 }
 
+/// The service can replay an already encoded payload. Readers use the default
+/// typed payload with exactly the same JSON envelope and sequence fields.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DeliveryFrame {
+pub struct DeliveryFrame<P = SessionPayload> {
     pub sequence: u64,
-    pub payload: SessionPayload,
+    pub payload: P,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ReadSessionResponse {
-    pub frames: Vec<DeliveryFrame>,
+pub struct ReadSessionResponse<P = SessionPayload> {
+    pub frames: Vec<DeliveryFrame<P>>,
     pub earliest_sequence: u64,
     pub latest_sequence: u64,
     pub accepted_sequence: u64,
