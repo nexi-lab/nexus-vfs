@@ -1397,7 +1397,10 @@ impl Kernel {
         route: Option<&crate::vfs_router::RouteResult>,
     ) -> Result<Option<String>, KernelError> {
         Self::first_directory_link(path, 0, route, |ancestor| {
-            Ok(match self.vfs_router.route(ancestor, zone_id) {
+            let selected = self.vfs_router.try_route(ancestor, zone_id).map_err(|e| {
+                KernelError::from_metastore(&e, format!("route ancestor {ancestor}: {e}"))
+            })?;
+            Ok(match selected {
                 Some(route) => self
                     .with_metastore_route(&route, |ms| ms.get(ancestor))
                     .transpose()
@@ -2769,6 +2772,45 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn directory_link_lookup_preserves_the_ancestor_visibility_receipt() {
+        use crate::meta_store::{MetaStoreError, MetadataVisibility, VisibilityError};
+        use crate::vfs_router::MountNamespace;
+
+        let kernel = Kernel::new();
+        let namespace = MountNamespace::new(
+            Default::default(),
+            Box::new(|_, _| {
+                Err(MetaStoreError::Visibility(VisibilityError {
+                    reason: MetadataVisibility::ReplicaBehind {
+                        required: 8,
+                        applied: 7,
+                    },
+                    message: "mount declarations are catching up".into(),
+                }))
+            }),
+        );
+        assert!(kernel
+            .vfs_router
+            .mount_namespace
+            .set(Arc::new(namespace))
+            .is_ok());
+        let error = kernel
+            .directory_link_target("/library/edition", contracts::ROOT_ZONE_ID)
+            .unwrap_err();
+        let KernelError::MetadataVisibility(receipt) = error else {
+            panic!("expected the ancestor visibility receipt, got {error}");
+        };
+        assert_eq!(
+            receipt.reason,
+            MetadataVisibility::ReplicaBehind {
+                required: 8,
+                applied: 7
+            }
+        );
+        assert!(receipt.message.contains("/library"));
+    }
 
     #[derive(Default)]
     struct TestObjectStore {
