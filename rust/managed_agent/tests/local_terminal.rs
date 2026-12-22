@@ -60,6 +60,11 @@ async fn local_terminal_uses_managed_authorization_control_and_instance_retireme
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        let attention_path = "/agents/terminal-worker/state";
+        assert!(control_kernel
+            .try_stat(attention_path, "root")
+            .unwrap()
+            .is_none());
         let mut codec = SessionCodec::new(endpoint.clone(), SessionSide::Controller).unwrap();
         let mut offset = 0;
         send(
@@ -75,28 +80,36 @@ async fn local_terminal_uses_managed_authorization_control_and_instance_retireme
         );
         // Native and cohost transitions use the same registry writer; private
         // lifecycle notifications must not leak into the controller's ACP lane.
-        for (id, state) in [(2, "busy"), (3, "awaiting_input"), (4, "ready")] {
+        for (id, state, reason) in [
+            (2, "busy", None),
+            (3, "awaiting_input", Some("permission")),
+            (4, "awaiting_input", Some("question")),
+            (5, "ready", None),
+            (6, "busy", None),
+            (7, "awaiting_input", Some("question")),
+        ] {
             send(
                 &control_kernel,
                 &endpoint,
                 &mut codec,
-                json!({"jsonrpc":"2.0","id":id,"method":"fixture/state","params":{"state":state}}),
+                json!({"jsonrpc":"2.0","id":id,"method":"fixture/state","params":{"state":state,"reason":reason}}),
             );
             let reply = receive(&control_kernel, &endpoint, &mut codec, &mut offset);
             assert_eq!(reply["id"], id);
             let snapshot =
                 call(&control_kernel, "get_session_v1", json!({"session_id":pid})).unwrap();
             assert_eq!(snapshot["state"], state);
+            assert_eq!(snapshot["reason"], json!(reason));
             assert_eq!(snapshot["durable_session_id"], "terminal-durable-fixture");
         }
         send(
             &control_kernel,
             &endpoint,
             &mut codec,
-            json!({"jsonrpc":"2.0","id":5,"method":"fixture/session","params":{"session_id":"terminal-replaced-fixture"}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"fixture/session","params":{"session_id":"terminal-replaced-fixture"}}),
         );
         let reply = receive(&control_kernel, &endpoint, &mut codec, &mut offset);
-        assert_eq!(reply["id"], 5);
+        assert_eq!(reply["id"], 8);
         let snapshot = call(&control_kernel, "get_session_v1", json!({"session_id":pid})).unwrap();
         assert_eq!(snapshot["durable_session_id"], "terminal-replaced-fixture");
         assert_eq!(snapshot["session_endpoint"], started["session_endpoint"]);
@@ -107,6 +120,14 @@ async fn local_terminal_uses_managed_authorization_control_and_instance_retireme
         )
         .unwrap();
         assert_eq!(stopped["cancelled"], true);
+        assert!(control_kernel
+            .try_stat(attention_path, "root")
+            .unwrap()
+            .is_none());
+        assert!(control_kernel
+            .try_stat(&endpoint.transcript, "root")
+            .unwrap()
+            .is_some());
         assert!(call(&control_kernel, "get_session_v1", json!({"session_id":pid})).is_err());
     });
     let (stream, grant) = host.accept().await.unwrap();
@@ -133,7 +154,7 @@ async fn serve_native(stream: tokio::net::TcpStream, grant: Value) {
         let request: Value = serde_json::from_str(&line).unwrap();
         if request["method"] == "fixture/state" {
             let state = json!({"jsonrpc":"2.0","method":contracts::local_host::HOST_STATE_METHOD,
-                    "params":{"state":request["params"]["state"],"reason":null}});
+                    "params":{"state":request["params"]["state"],"reason":request["params"]["reason"]}});
             writer
                 .write_all(format!("{state}\n").as_bytes())
                 .await
