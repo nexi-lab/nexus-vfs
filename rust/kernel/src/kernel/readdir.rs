@@ -217,10 +217,12 @@ impl Kernel {
                 let entry_type = if has_local_references && meta.entry_type == DT_REG {
                     backend_key.truncate(key_prefix);
                     backend_key.push_str(&meta.path[global_prefix.len()..]);
-                    let local_origin = super::syscall_impl::has_local_content_origin(
+                    let local_origin = super::peer_content::remote_content_origin(
+                        &route.zone_id,
                         &meta,
                         local_address.as_deref(),
-                    );
+                    )
+                    .is_none();
                     match native_lookup::file_attributes(route, &backend_key, &meta, local_origin) {
                         Some(Ok(attrs)) if attrs.basic().is_dir => DT_DIR,
                         Some(Ok(_)) | None => meta.entry_type,

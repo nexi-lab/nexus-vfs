@@ -1,13 +1,29 @@
-//! Local-only serving of content already admitted by the peer transport.
+//! File origin selection and local serving of content admitted by the peer transport.
 
 use crate::core::stream::wal::wal_stream_prefix;
 use crate::federation::ColdSegmentAddress;
-use crate::meta_store::{DT_REG, DT_STREAM};
+use crate::meta_store::{FileMetadata, DT_REG, DT_STREAM};
 use crate::vfs_router::RouteResult;
 
 use super::{Kernel, OperationContext};
 
 const UNAVAILABLE: &str = "zone content is unavailable";
+
+/// Root belongs to one node for its entire lifetime. A previous listener
+/// address in that node's metadata can never identify a peer. Use the
+/// resolved zone so a shared mount reached through root still follows its writer.
+pub(super) fn remote_content_origin<'a>(
+    zone: &str,
+    row: &'a FileMetadata,
+    local_address: Option<&str>,
+) -> Option<&'a str> {
+    if zone == contracts::ROOT_ZONE_ID {
+        return None;
+    }
+    row.last_writer_address
+        .as_deref()
+        .filter(|writer| !writer.is_empty() && Some(*writer) != local_address)
+}
 
 /// Only an explicitly mounted path-addressed filesystem can supply a native name.
 fn exposes_native_names(route: &RouteResult) -> bool {
@@ -39,19 +55,13 @@ fn published_file(route: &RouteResult, path: &str) -> Result<Option<Vec<u8>>, St
 }
 
 impl Kernel {
-    /// A path in a native filesystem identifies bytes only on its recorded host.
-    pub(super) fn needs_recorded_byte_host(
-        &self,
-        route: &RouteResult,
-        row: &crate::meta_store::FileMetadata,
-    ) -> bool {
+    /// A path in a shared native filesystem identifies bytes only on its recorded host.
+    pub(super) fn needs_recorded_byte_host(&self, route: &RouteResult, row: &FileMetadata) -> bool {
         row.entry_type == DT_REG
             && !route.is_cas
             && row.last_writer_address.is_some()
-            && !super::syscall_impl::has_local_content_origin(
-                row,
-                self.self_address.read().as_deref(),
-            )
+            && remote_content_origin(&route.zone_id, row, self.self_address.read().as_deref())
+                .is_some()
     }
 
     /// Resolve a global peer request against one local mount. A metadata

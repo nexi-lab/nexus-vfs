@@ -44,10 +44,9 @@ pub const DT_LINK: u8 = 6;
 ///   `path - mount_prefix`, and for content-addressed backends `content_id` is
 ///   the key.
 /// - `last_writer_address` records `host:port` of the node that performed
-///   the most recent write (overwritten on every successful write). Pure
-///   descriptive metadata — the kernel does not interpret it. Higher
-///   layers (e.g. federation) compare it against the local node address
-///   to route content fetches. There is no per-record `backend_name`:
+///   the most recent write (overwritten on every successful write). Shared
+///   zones use it to route content fetches. The node-local root retains
+///   this history even when its listener changes. There is no per-record `backend_name`:
 ///   each node picks its backend from its own mount table.
 ///
 /// `PartialEq` is for the cross-encoding guard in
