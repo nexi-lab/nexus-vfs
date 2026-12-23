@@ -150,11 +150,54 @@ fn stat_revalidates_reference_files_without_rewriting_durable_metadata() {
 }
 
 #[test]
-fn replicated_reference_metadata_is_not_replaced_by_this_nodes_filesystem() {
+fn a_new_listener_keeps_native_permissions_and_directory_entries_local() {
     let root = tempfile::tempdir().unwrap();
     let (kernel, context) = setup(root.path());
-    kernel.set_self_address("writer:2126");
-    kernel
+    let path = "/before-restart";
+    kernel.set_self_address("localhost:2126");
+    assert!(kernel.write(path, &context, b"local", 0).unwrap().hit);
+    kernel.set_self_address("localhost:3126");
+    kernel.set_file_mode(path, &context, 0o700).unwrap();
+    let row = kernel.sys_stat(path, "root").unwrap();
+    assert_eq!(row.mode, 0o700);
+    assert_eq!(row.last_writer_address.as_deref(), Some("localhost:2126"));
+    let listed = || {
+        kernel
+            .sys_readdir("/", "root", false, Default::default())
+            .iter()
+            .any(|(name, _)| name == path)
+    };
+    assert!(listed());
+    std::fs::remove_file(root.path().join("before-restart")).unwrap();
+    assert!(!listed());
+}
+
+#[test]
+fn replicated_reference_metadata_is_not_replaced_by_this_nodes_filesystem() {
+    use kernel::meta_store::LocalMetaStore;
+    use kernel::vfs_router::MountEntry;
+
+    // Only the shared zone's inode is replicated. Each node has its own
+    // root, address and native disk, even though both mount the zone at /.
+    let store = Arc::new(LocalMetaStore::in_memory().unwrap());
+    let member = |address: &str, disk: &Path| {
+        let kernel = Kernel::new();
+        kernel.set_self_address(address);
+        let router = kernel.vfs_router_arc();
+        let backend = Arc::new(PathLocalBackend::new(disk, false).unwrap());
+        router.add(
+            "/",
+            "root",
+            MountEntry::new(Some(backend)).with_target_zone("library"),
+        );
+        router.install_metastore(&Kernel::canonical_mount_key("/", "root"), store.clone());
+        kernel
+    };
+    let source = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let context = OperationContext::new("owner", "root", false, None, false);
+    let writer = member("writer:2126", source.path());
+    writer
         .sys_write(
             &[WriteRequest {
                 path: "/replicated.txt".into(),
@@ -168,9 +211,10 @@ fn replicated_reference_metadata_is_not_replaced_by_this_nodes_filesystem() {
         .unwrap();
 
     // The same replicated inode on another node need not have local bytes.
-    kernel.set_self_address("reader:2126");
-    std::fs::remove_file(root.path().join("replicated.txt")).unwrap();
+    let kernel = member("reader:2126", root.path());
+    assert!(!root.path().join("replicated.txt").exists());
     let remote = kernel.sys_stat("/replicated.txt", "root").unwrap();
+    assert_eq!(remote.zone_id.as_deref(), Some("library"));
     assert_eq!(remote.size, 14);
     assert_eq!(remote.last_writer_address.as_deref(), Some("writer:2126"));
     assert!(kernel
@@ -180,6 +224,11 @@ fn replicated_reference_metadata_is_not_replaced_by_this_nodes_filesystem() {
 
     // Even an unrelated local collision cannot replace the writer's facts.
     std::fs::write(root.path().join("replicated.txt"), b"x").unwrap();
+    std::fs::set_permissions(
+        root.path().join("replicated.txt"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
     assert_eq!(kernel.sys_stat("/replicated.txt", "root").unwrap().size, 14);
     assert!(kernel
         .set_file_mode("/replicated.txt", &context, 0o700)
