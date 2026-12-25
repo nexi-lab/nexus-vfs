@@ -304,12 +304,16 @@ impl Kernel {
             Some(route) => Some(route),
             None => {
                 let location = self.locate_file_path(path, &ctx.zone_id)?;
-                // Another member serves the mount. A read is decided by the
-                // policy of the zone that owns the path, which the selection
-                // names; every other operation needs the route this node
-                // does not hold.
+                // Another member serves the mount. A read of the mount point
+                // is decided by the policy of the zone its mount row names,
+                // so a listing of the parent can name the mount. Below the
+                // mount point the owner is the mounted zone's to name, and
+                // every other operation needs the route this node does not
+                // hold: the selection's outcome is the answer.
                 if let (PathLocation::Remote(mount), Permission::Read) = (&location, permission) {
-                    return provider.check_published_read(path, &mount.target_zone, ctx);
+                    if let Some(owner) = mount.owner_at_mount_point() {
+                        return provider.check_published_read(path, owner, ctx);
+                    }
                 }
                 resolved = location
                     .local()

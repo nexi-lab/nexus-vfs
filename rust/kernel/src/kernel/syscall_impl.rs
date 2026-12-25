@@ -2985,9 +2985,7 @@ impl Kernel {
             None,
         );
         // 7. Atomic commit via the per-mount metastore Arc on RouteResult.
-        self.with_metastore_route(&route, |ms| ms.put(path, meta))
-            .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?
-            .map_err(|e| KernelError::from_metastore(&e, format!("metastore_put({path}): {e}")))?;
+        self.on_selected_metastore(Some(&route), "metastore_put", path, |ms| ms.put(path, meta))?;
 
         // 8. OBSERVE-phase dispatch (§11 OBSERVE): queue DirCreate.
         // Only fires on the newly-created path — the early return at
@@ -3095,13 +3093,10 @@ impl Kernel {
             .ok_or_else(|| KernelError::FileNotFound(path.to_string()))?;
 
         // 3. Get metadata (per-mount or global) — full path
-        let entry_type = self
-            .with_metastore_route(&route, |ms| {
-                ms.get(path)
-                    .map(|entry| entry.map_or(DT_DIR, |m| m.entry_type))
-            })
-            .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?
-            .map_err(|e| KernelError::from_metastore(&e, format!("metastore_get({path}): {e}")))?;
+        let entry_type = self.on_selected_metastore(Some(&route), "metastore_get", path, |ms| {
+            ms.get(path)
+                .map(|entry| entry.map_or(DT_DIR, |m| m.entry_type))
+        })?;
 
         // DT_MOUNT(2) / DT_EXTERNAL_STORAGE(5) → Python handles unmount
         if entry_type == 2 || entry_type == 5 {
@@ -3186,13 +3181,9 @@ impl Kernel {
 
         // 7. Delete the parent row only after the backend accepted removal.
         // Metastore implementations invalidate their own cached metadata.
-        let delete_result = self
-            .with_metastore_route(&route, |ms| ms.delete(path))
-            .ok_or_else(|| KernelError::IOError("no metastore wired".into()))
-            .and_then(|result| {
-                result.map_err(|e| {
-                    KernelError::from_metastore(&e, format!("metastore_delete({path}): {e}"))
-                })
+        let delete_result =
+            self.on_selected_metastore(Some(&route), "metastore_delete", path, |ms| {
+                ms.delete(path)
             });
         if let Err(err) = delete_result {
             self.lock_manager.do_release(lock_handle);
@@ -4556,10 +4547,15 @@ mod read_batch_tests {
         let k = kernel_with_backend();
         let c = ctx();
         let meta = FileMetadata {
+            path: "/fake_pipe".into(),
             entry_type: DT_PIPE,
             ..FileMetadata::default()
         };
-        k.metastore_put("/fake_pipe", meta).expect("put");
+        let route = k
+            .select_route("/fake_pipe", contracts::ROOT_ZONE_ID)
+            .expect("route");
+        k.put_selected(route.as_ref(), "/fake_pipe", meta)
+            .expect("put");
         // Need 2+ reqs to hit batch path (single req goes through sys_read_single)
         let reqs2 = vec![rreq("/fake_pipe", 0, None), rreq("/fake_pipe", 0, None)];
         let out = k.sys_read(&reqs2, &c);

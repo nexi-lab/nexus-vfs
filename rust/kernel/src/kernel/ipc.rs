@@ -50,10 +50,8 @@ impl Kernel {
         route: Option<&RouteResult>,
         path: &str,
     ) -> Result<(), KernelError> {
-        let had_inode = self
-            .with_selected_metastore(route, |ms| ms.delete(path))
-            .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?
-            .map_err(|e| KernelError::from_metastore(&e, format!("pipe inode: {e}")))?;
+        let had_inode =
+            self.on_selected_metastore(route, "metastore_delete", path, |ms| ms.delete(path))?;
         match self.pipe_manager.destroy(path) {
             Err(crate::pipe_manager::PipeManagerError::NotFound(_)) if had_inode => Ok(()),
             outcome => outcome.map_err(pipe_mgr_err),
@@ -160,9 +158,7 @@ impl Kernel {
         zone: &str,
     ) -> Result<(), KernelError> {
         let address = super::StreamAddress::from_route(path, zone, route);
-        self.with_selected_metastore(route, |ms| ms.delete(path))
-            .ok_or_else(|| KernelError::IOError("no stream metastore wired".into()))?
-            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+        self.on_selected_metastore(route, "metastore_delete", path, |ms| ms.delete(path))?;
         match self.stream_manager.destroy(&address.key()) {
             Ok(()) | Err(crate::stream_manager::StreamManagerError::NotFound(_)) => Ok(()),
             Err(error) => Err(stream_mgr_err(error)),

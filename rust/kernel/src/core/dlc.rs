@@ -279,7 +279,7 @@ impl DriverLifecycleCoordinator {
                         format!("DT_MOUNT metadata persist failed for {mount_point}: {e:?}"),
                     ));
                 }
-                // `with_metastore` falls back to the kernel global metastore,
+                // `with_metastore_route` falls back to the kernel global metastore,
                 // so None means no per-mount AND no global store (possible
                 // only between release_metastores and re-wiring). Same fail-
                 // closed rationale as the write-failure arm.

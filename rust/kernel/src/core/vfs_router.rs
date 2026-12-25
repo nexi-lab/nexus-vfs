@@ -262,10 +262,7 @@ impl PathLocation {
     pub(crate) fn local(self) -> Result<Option<RouteResult>, crate::meta_store::MetaStoreError> {
         match self {
             Self::Local(route) => Ok(route),
-            Self::Remote(mount) => Err(crate::meta_store::MetaStoreError::Unavailable(format!(
-                "mount '{}:{}' selects remote volume '{}'",
-                mount.parent_zone, mount.slot, mount.target_zone
-            ))),
+            Self::Remote(mount) => Err(mount.not_served_here()),
         }
     }
 }

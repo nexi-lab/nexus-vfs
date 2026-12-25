@@ -279,8 +279,8 @@ impl ZoneMetaStore {
     ///
     /// ``mount_point`` is mandatory: every caller is a VFS mount.
     /// The value should be the canonical form
-    /// (e.g. ``"/corp"``, ``"/"`` for the root zone) — the same key
-    /// ``Kernel::with_metastore`` routes against.
+    /// (e.g. ``"/corp"``, ``"/"`` for the root zone) — the key of the mount
+    /// whose route carries this store.
     ///
     /// Self-registers an apply-side invalidator on ``node`` so the
     /// internal cache stays coherent with raft commits — see the

@@ -1179,6 +1179,23 @@ impl Kernel {
         }
     }
 
+    /// Run `f` on the metastore of a completed selection, with the store's
+    /// refusal in the kernel's error type. An operation that needs a store
+    /// is refused where none is wired.
+    fn on_selected_metastore<T>(
+        &self,
+        route: Option<&crate::vfs_router::RouteResult>,
+        operation: &str,
+        path: &str,
+        f: impl FnOnce(
+            &dyn crate::meta_store::MetaStore,
+        ) -> Result<T, crate::meta_store::MetaStoreError>,
+    ) -> Result<T, KernelError> {
+        self.with_selected_metastore(route, f)
+            .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?
+            .map_err(|e| KernelError::from_metastore(&e, format!("{operation}({path}): {e}")))
+    }
+
     /// Select the route of `path` and run `f` on its metastore.
     fn in_selected_metastore<T>(
         &self,
@@ -1190,9 +1207,7 @@ impl Kernel {
         ) -> Result<T, crate::meta_store::MetaStoreError>,
     ) -> Result<T, KernelError> {
         let route = self.select_route(path, zone_id)?;
-        self.with_selected_metastore(route.as_ref(), f)
-            .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?
-            .map_err(|e| KernelError::from_metastore(&e, format!("{operation}({path}): {e}")))
+        self.on_selected_metastore(route.as_ref(), operation, path, f)
     }
 
     /// Build a `FileMetadata` record for `path` under the given zone, with
@@ -1268,25 +1283,18 @@ impl Kernel {
         })
     }
 
-    /// Persist a metadata row.
-    ///
-    /// Routing zone is derived from ``metadata.zone_id`` — the row IS the
-    /// SSOT for which zone owns it, so callers don't pass a separate zone
-    /// parameter. ``None``/``"root"`` falls back to the root namespace.
-    pub(crate) fn metastore_put(
+    /// Read a metadata row from the metastore of a completed selection. A
+    /// kernel without a metastore holds no row; a read that failed is the
+    /// answer, never an absent row.
+    fn get_selected(
         &self,
+        route: Option<&crate::vfs_router::RouteResult>,
         path: &str,
-        mut metadata: crate::meta_store::FileMetadata,
-    ) -> Result<(), KernelError> {
-        let route = self.select_route(
-            path,
-            metadata
-                .zone_id
-                .as_deref()
-                .unwrap_or(contracts::ROOT_ZONE_ID),
-        )?;
-        metadata.path = path.to_string();
-        self.put_selected(route.as_ref(), path, metadata)
+    ) -> Result<Option<crate::meta_store::FileMetadata>, KernelError> {
+        self.with_selected_metastore(route, |ms| ms.get(path))
+            .transpose()
+            .map(Option::flatten)
+            .map_err(|e| KernelError::from_metastore(&e, format!("metastore_get({path}): {e}")))
     }
 
     /// Persist a metadata row in the metastore of a completed selection.
@@ -1296,9 +1304,9 @@ impl Kernel {
         path: &str,
         metadata: crate::meta_store::FileMetadata,
     ) -> Result<(), KernelError> {
-        self.with_selected_metastore(route, move |ms| ms.put(path, metadata))
-            .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?
-            .map_err(|e| KernelError::from_metastore(&e, format!("metastore_put({path}): {e}")))
+        self.on_selected_metastore(route, "metastore_put", path, move |ms| {
+            ms.put(path, metadata)
+        })
     }
 
     pub(crate) fn metastore_set_file_metadata(
@@ -1649,8 +1657,13 @@ impl Kernel {
                 "sys_setattr(DT_LINK): link_target must be absolute, got {link_target:?}"
             )));
         }
+        // One selection serves the lookup and the row. A lookup that failed
+        // is reported: read as "no link here" it would let this call replace
+        // a link that points elsewhere.
+        let route = self.select_route(path, zone_id)?;
+        let route = route.as_ref();
         // Idempotent open: existing DT_LINK with the same target is OK.
-        if let Some(existing) = self.metastore_get(path).ok().flatten() {
+        if let Some(existing) = self.get_selected(route, path)? {
             if existing.entry_type == DT_LINK
                 && existing.link_target.as_deref() == Some(link_target)
             {
@@ -1691,7 +1704,7 @@ impl Kernel {
             link_target: Some(link_target.to_string()),
             owner_id: None,
         };
-        self.metastore_put(path, meta)?;
+        self.put_selected(route, path, meta)?;
         // The metastore impl populates its own internal cache during
         // ``put`` — no separate kernel-side cache to seed.
         Ok(SysSetAttrResult {
@@ -1733,16 +1746,15 @@ impl Kernel {
         // One selection serves the lookup, the registration and the inode.
         let route = self.select_route(path, contracts::ROOT_ZONE_ID)?;
         let route = route.as_ref();
-        let existing = self
-            .with_selected_metastore(route, |ms| ms.get(path))
-            .transpose()
-            .map_err(|e| KernelError::from_metastore(&e, format!("metastore_get({path}): {e}")))?
-            .flatten();
-        // Idempotent open: if DT_PIPE already exists, re-create buffer if lost
-        if let Some(meta) = existing {
+        // Idempotent open: the inode is the pipe, and its buffer lives in
+        // this process, so a pipe found without one gets a buffer and its
+        // inode stays as it is.
+        if let Some(meta) = self.get_selected(route, path)? {
             if meta.entry_type == DT_PIPE {
                 if !self.has_pipe(path) {
-                    self.create_pipe_at(route, path, capacity)?;
+                    self.pipe_manager
+                        .create(path, capacity)
+                        .map_err(pipe_mgr_err)?;
                 }
                 return Ok(SysSetAttrResult {
                     path: path.to_string(),
@@ -1770,8 +1782,9 @@ impl Kernel {
                     crate::shm_pipe::SharedMemoryPipeBackend::create_native(capacity)?;
                 self.pipe_manager
                     .register(path, Arc::new(backend))
-                    .map_err(pipe_mgr_err)?;
-                self.keep_pipe_with_inode(route, path, capacity)?;
+                    .map_err(pipe_mgr_err)
+                    .and_then(|()| self.keep_pipe_with_inode(route, path, capacity))
+                    .inspect_err(|_| Self::release_shared_memory(&shm, &[dfd, sfd]))?;
                 (Some(shm), Some(dfd), Some(sfd))
             }
             #[cfg(not(unix))]
@@ -1849,12 +1862,7 @@ impl Kernel {
             .select_route(path, zone)?
             .map(|route| self.capture_metastore_route(route));
         let address = StreamAddress::from_route(path, zone, route.as_ref());
-        let meta = self
-            .with_selected_metastore(route.as_ref(), |ms| ms.get(path))
-            .transpose()
-            .map_err(|e| KernelError::from_metastore(&e, format!("stream inode: {e}")))?
-            .flatten();
-        if let Some(meta) = meta {
+        if let Some(meta) = self.get_selected(route.as_ref(), path)? {
             if meta.entry_type == DT_STREAM {
                 if !self.stream_manager.has(&address.key()) {
                     // Reconstruct the SAME backend the creator installed — run
@@ -1894,7 +1902,13 @@ impl Kernel {
 
         let (shm_path, data_rd_fd) =
             self.install_stream_backend(&address, capacity, io_profile, path, route.as_ref())?;
-        self.keep_stream_with_inode(route.as_ref(), &address, path, capacity)?;
+        self.keep_stream_with_inode(route.as_ref(), &address, path, capacity)
+            .inspect_err(|_| {
+                #[cfg(unix)]
+                if let Some(shm) = &shm_path {
+                    Self::release_shared_memory(shm, data_rd_fd.as_slice());
+                }
+            })?;
 
         Ok(SysSetAttrResult {
             path: path.to_string(),
@@ -2132,9 +2146,29 @@ impl Kernel {
         )))
     }
 
+    /// Give back what a shared-memory creation opened for its caller: the read
+    /// ends of its notification pipes and its mapped file. A creation that is
+    /// taken back hands them to nobody, and nothing else knows them.
+    #[cfg(unix)]
+    fn release_shared_memory(shm_path: &str, read_ends: &[i32]) {
+        for read_end in read_ends {
+            // SAFETY: the creation this call takes back opened the descriptor
+            // and gave it to nobody.
+            unsafe { libc::close(*read_end) };
+        }
+        let _ = std::fs::remove_file(shm_path);
+    }
+
     /// Write the inode of a pipe that was just registered, in the metastore
     /// of the selection the registration followed. A pipe exists with its
     /// inode, so a refused inode takes the registration back.
+    ///
+    /// The registration goes on every refusal, an answer that leaves the
+    /// write open included. It is this process's handle and holds nothing
+    /// yet; an inode that was stored after all is a pipe without its buffer,
+    /// the state every restart leaves and the next open completes. Kept, the
+    /// handle of a pipe whose inode was not stored would refuse that open as
+    /// a pipe that exists.
     fn keep_pipe_with_inode(
         &self,
         route: Option<&crate::vfs_router::RouteResult>,
@@ -2162,7 +2196,8 @@ impl Kernel {
 
     /// Write the inode of a stream whose backend was just installed at
     /// `address`. A stream exists with its inode, so a refused inode takes
-    /// this node's handle back.
+    /// this node's handle back, on every refusal and for the reason
+    /// [`Self::keep_pipe_with_inode`] gives.
     fn keep_stream_with_inode(
         &self,
         route: Option<&crate::vfs_router::RouteResult>,
@@ -2198,9 +2233,7 @@ impl Kernel {
             None,
             None,
         );
-        self.with_selected_metastore(route, |ms| ms.put(path, meta))
-            .ok_or_else(|| KernelError::IOError("no stream metastore wired".into()))?
-            .map_err(|e| KernelError::from_metastore(&e, format!("stream inode: {e}")))
+        self.put_selected(route, path, meta)
     }
 
     /// DT_DIR: create directory inode via metastore.
@@ -2214,12 +2247,7 @@ impl Kernel {
         // ``mkdir(exist_ok=True)`` semantics — a mount creates the directory
         // slot, so a follow-up mkdir on the same path shouldn't fail.
         let route = self.select_route(path, zone_id)?;
-        let existing = self
-            .with_selected_metastore(route.as_ref(), |ms| ms.get(path))
-            .transpose()
-            .map_err(|e| KernelError::from_metastore(&e, format!("metastore_get({path}): {e}")))?
-            .flatten();
-        if let Some(meta) = existing {
+        if let Some(meta) = self.get_selected(route.as_ref(), path)? {
             if meta.entry_type == DT_DIR || meta.entry_type == DT_MOUNT {
                 return Ok(SysSetAttrResult {
                     path: path.to_string(),
@@ -2275,8 +2303,6 @@ impl Kernel {
     ///
     /// When the metastore has no entry for `path`, a new DT_REG is created
     /// with the supplied fields (mirrors `setattr_create_dir` semantics).
-    /// This eliminates the need for Python callers to use `metastore_put`
-    /// to create file metadata entries.
     #[allow(clippy::too_many_arguments)]
     fn setattr_update(
         &self,
@@ -2334,10 +2360,7 @@ impl Kernel {
         );
         let apply =
             |store: &dyn crate::meta_store::MetaStore| store.set_file_attributes(defaults, &update);
-        let outcome = self
-            .with_selected_metastore(route.as_ref(), apply)
-            .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?
-            .map_err(|e| KernelError::from_metastore(&e, format!("setattr({path}): {e}")))?;
+        let outcome = self.on_selected_metastore(route.as_ref(), "setattr", path, apply)?;
         Ok(SysSetAttrResult {
             path: path.into(),
             created: outcome.is_none(),
@@ -2886,6 +2909,12 @@ mod tests {
         }
     }
 
+    /// Place `row` at `path` in the store a root-zone selection names.
+    fn put_row(kernel: &Kernel, path: &str, row: crate::meta_store::FileMetadata) {
+        let route = kernel.select_route(path, contracts::ROOT_ZONE_ID).unwrap();
+        kernel.put_selected(route.as_ref(), path, row).unwrap();
+    }
+
     fn kernel_with_root_backend() -> Kernel {
         let k = Kernel::new();
         let backend: std::sync::Arc<dyn ObjectStore> =
@@ -3076,7 +3105,7 @@ mod tests {
 
         let mut dst_meta = k.metastore_get("/dst.txt").unwrap().unwrap();
         dst_meta.created_at_ms = Some(123);
-        k.metastore_put("/dst.txt", dst_meta).unwrap();
+        put_row(&k, "/dst.txt", dst_meta);
 
         k.sys_copy("/src.txt", "/dst.txt", &ctx).unwrap();
         let dst = k.sys_stat("/dst.txt", "root").unwrap();
@@ -3098,7 +3127,7 @@ mod tests {
 
         let mut dst_meta = k.metastore_get("/dst.txt").unwrap().unwrap();
         dst_meta.content_id = Some("/missing-destination-content.txt".to_string());
-        k.metastore_put("/dst.txt", dst_meta).unwrap();
+        put_row(&k, "/dst.txt", dst_meta);
 
         assert!(matches!(
             k.sys_copy("/src.txt", "/dst.txt", &ctx),
@@ -3861,7 +3890,8 @@ mod tests {
     fn sys_setattr_update_mime_type() {
         let k = Kernel::new();
         // Write a file via metastore so UPDATE has something to find
-        k.metastore_put(
+        put_row(
+            &k,
             "/update-test.txt",
             crate::meta_store::FileMetadata {
                 path: "/update-test.txt".to_string(),
@@ -3880,8 +3910,7 @@ mod tests {
                 link_target: None,
                 owner_id: None,
             },
-        )
-        .unwrap();
+        );
 
         // UPDATE with mime_type
         let r = k

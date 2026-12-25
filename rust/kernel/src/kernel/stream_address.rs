@@ -140,19 +140,10 @@ impl Kernel {
             let target = self.directory_link_target(&path, &ctx.zone_id)?;
             let target = match target {
                 Some(target) => Some(target),
-                None => {
-                    let entry = self
-                        .with_selected_metastore(route.as_ref(), |ms| ms.get(&path))
-                        .transpose()
-                        .map_err(|e| {
-                            KernelError::from_metastore(&e, format!("path metadata: {e}"))
-                        })?
-                        .flatten();
-                    match entry {
-                        Some(entry) => Self::dt_link_target(&path, &entry)?.map(str::to_owned),
-                        None => None,
-                    }
-                }
+                None => match self.get_selected(route.as_ref(), &path)? {
+                    Some(entry) => Self::dt_link_target(&path, &entry)?.map(str::to_owned),
+                    None => None,
+                },
             };
             if let Some(target) = target {
                 if hops == 1 {

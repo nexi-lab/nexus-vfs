@@ -3,6 +3,7 @@
 //! consulted nor changed on its behalf.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 
 use super::conditional_content::ConditionalContentError;
 use super::*;
@@ -74,9 +75,13 @@ fn declare_mount_of_a_zone(
 /// store, which is neither the default metastore nor an entry of the mount
 /// table.
 fn mounted_in_its_own_store() -> (Kernel, Arc<LocalMetaStore>) {
-    let kernel = Kernel::new();
     let store = Arc::new(LocalMetaStore::in_memory().unwrap());
-    let rows = store.clone();
+    (mounted_in(store.clone()), store)
+}
+
+/// The mounted zone is open on this node and keeps its rows in `rows`.
+fn mounted_in(rows: Arc<dyn MetaStore>) -> Kernel {
+    let kernel = Kernel::new();
     let image = Arc::new(MountDeclarations::for_store(
         Default::default(),
         None,
@@ -89,7 +94,57 @@ fn mounted_in_its_own_store() -> (Kernel, Arc<LocalMetaStore>) {
     ));
     image.replace(BTreeMap::new());
     declare_mount_of_a_zone(&kernel, move |_| Ok(ZoneImage::Ready(image.clone())));
-    (kernel, store)
+    kernel
+}
+
+/// The mounted zone's store, with a count of the rows put and a row read
+/// that can be left unanswered.
+struct Watched {
+    rows: LocalMetaStore,
+    puts: AtomicUsize,
+    reads_fail: AtomicBool,
+}
+
+impl Watched {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            rows: LocalMetaStore::in_memory().unwrap(),
+            puts: AtomicUsize::new(0),
+            reads_fail: AtomicBool::new(false),
+        })
+    }
+
+    fn puts(&self) -> usize {
+        self.puts.load(Ordering::SeqCst)
+    }
+}
+
+impl MetaStore for Watched {
+    fn get(&self, path: &str) -> Result<Option<FileMetadata>, MetaStoreError> {
+        if self.reads_fail.load(Ordering::SeqCst) {
+            return Err(MetaStoreError::Unavailable(
+                "the row read was not answered".into(),
+            ));
+        }
+        self.rows.get(path)
+    }
+
+    fn put(&self, path: &str, metadata: FileMetadata) -> Result<(), MetaStoreError> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        self.rows.put(path, metadata)
+    }
+
+    fn delete(&self, path: &str) -> Result<bool, MetaStoreError> {
+        self.rows.delete(path)
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<FileMetadata>, MetaStoreError> {
+        self.rows.list(prefix)
+    }
+
+    fn exists(&self, path: &str) -> Result<bool, MetaStoreError> {
+        self.rows.exists(path)
+    }
 }
 
 /// Another member serves the mounted zone's volume.
@@ -266,6 +321,77 @@ fn destroying_a_pipe_that_kept_only_its_inode_removes_the_inode() {
     assert!(mounted.get(pipe).unwrap().is_none());
 }
 
+/// The inode is the pipe and its buffer lives in this process. A pipe found
+/// without a buffer gets one, and its inode is not written again.
+#[test]
+fn reopening_a_pipe_gives_it_a_buffer_and_leaves_its_inode() {
+    let store = Watched::new();
+    let kernel = mounted_in(store.clone());
+    let pipe = "/agents/pipe";
+    let open = || kernel.setattr_pipe(pipe, 64, "memory", None, None, ROOT);
+    assert!(open().unwrap().created);
+    assert_eq!(store.puts(), 1);
+
+    kernel.pipe_manager.destroy(pipe).unwrap();
+    assert!(!open().unwrap().created);
+    assert!(kernel.has_pipe(pipe));
+    assert_eq!(store.puts(), 1);
+}
+
+/// A link is created through one selection, and a lookup that was not
+/// answered is not "no link here": read that way, the call would point an
+/// existing link somewhere else.
+#[test]
+fn a_link_is_not_created_over_a_lookup_that_failed() {
+    let store = Watched::new();
+    let kernel = mounted_in(store.clone());
+    let link = "/agents/link";
+    assert!(
+        kernel
+            .setattr_create_link(link, ROOT, "/agents/first")
+            .unwrap()
+            .created
+    );
+    assert_eq!(store.puts(), 1);
+    assert!(default_row(&kernel, link).is_none());
+
+    store.reads_fail.store(true, Ordering::SeqCst);
+    match kernel.setattr_create_link(link, ROOT, "/agents/second") {
+        Err(KernelError::WouldBlock(message)) => {
+            assert!(
+                message.contains("the row read was not answered"),
+                "{message}"
+            );
+        }
+        Err(other) => panic!("expected the failed lookup, got {other:?}"),
+        Ok(_) => panic!("the link was created over a failed lookup"),
+    }
+    assert_eq!(store.puts(), 1);
+    assert_eq!(
+        store.rows.get(link).unwrap().unwrap().link_target,
+        Some("/agents/first".to_owned())
+    );
+}
+
+/// A creation that is taken back hands its shared memory to nobody, so it
+/// gives the file back.
+#[cfg(unix)]
+#[test]
+fn a_taken_back_shared_memory_pipe_leaves_nothing_registered_and_no_file() {
+    let (backend, file, data, space) =
+        crate::shm_pipe::SharedMemoryPipeBackend::create_native(64).unwrap();
+    drop(backend);
+    Kernel::release_shared_memory(&file, &[data, space]);
+    assert!(!std::path::Path::new(&file).exists());
+
+    let kernel = Kernel::new();
+    kernel.release_metastores();
+    assert!(kernel
+        .setattr_pipe(LOCAL, 64, "shared_memory", None, None, ROOT)
+        .is_err());
+    assert!(!kernel.has_pipe(LOCAL));
+}
+
 /// The selection names the store. A row below a mount is kept in the store of
 /// the route that was selected, whatever the mount table or the default
 /// metastore hold under the same spelling.
@@ -275,13 +401,11 @@ fn rows_below_a_mount_are_kept_in_the_store_of_the_selected_route() {
     let row = |path: &str| mounted.get(path).unwrap();
 
     let fresh = "/agents/fresh";
-    kernel
-        .metastore_put(fresh, stream_row(&kernel, fresh))
-        .unwrap();
-    assert_eq!(row(fresh).unwrap().entry_type, DT_STREAM);
+    kernel.setattr_create_dir(fresh, ROOT).unwrap();
+    assert_eq!(row(fresh).unwrap().entry_type, DT_DIR);
     assert_eq!(
         kernel.metastore_get(fresh).unwrap().unwrap().entry_type,
-        DT_STREAM
+        DT_DIR
     );
     kernel
         .metastore_set_file_metadata(fresh, "owner", "alice".into())
@@ -424,17 +548,14 @@ fn metastore_proxies_report_the_receipt_and_leave_the_default_store_alone() {
         None
     );
 
-    let fresh = "/agents/fresh";
-    refused(kernel.metastore_put(fresh, stream_row(&kernel, fresh)));
     refused(kernel.create_pipe("/agents/pipe", 64));
     refused(kernel.setattr_create_dir("/agents/dir", ROOT));
-    for path in [fresh, "/agents/pipe", "/agents/dir"] {
+    for path in ["/agents/pipe", "/agents/dir"] {
         assert!(default_row(&kernel, path).is_none(), "{path}");
     }
 
     let kernel = behind_without_default_store();
     refused(kernel.metastore_get(INBOX));
-    refused(kernel.metastore_put(INBOX, stream_row(&kernel, INBOX)));
     refused(kernel.destroy_pipe(INBOX));
     refused(kernel.setattr_create_dir("/agents/dir", ROOT));
 }
@@ -478,11 +599,13 @@ fn the_permission_provider_is_not_asked_about_an_unselected_route() {
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
-/// A mount that another member serves has an owner: the zone its selection
-/// names. A read is decided by that zone's policy, so a listing can name the
-/// mount. Every other operation needs the route this node does not hold.
+/// A mount that another member serves has an owner the parent's mount row
+/// names. A read of the mount point is decided by that zone's policy, so a
+/// listing of the parent can name the mount. Below the mount point the owner
+/// is the mounted zone's to name, and every other operation needs the route
+/// this node does not hold: there the selection's outcome is the answer.
 #[test]
-fn a_read_of_a_mount_another_member_serves_is_decided_by_its_owning_zone() {
+fn a_read_of_a_mount_point_another_member_serves_is_decided_by_its_owning_zone() {
     #[derive(Default)]
     struct Published {
         routed: AtomicUsize,
@@ -517,29 +640,39 @@ fn a_read_of_a_mount_another_member_serves_is_decided_by_its_owning_zone() {
     }
 
     let kernel = served_by_another_member();
-    assert!(matches!(
-        kernel.vfs_router.locate_path(INBOX, ROOT),
-        Ok(PathLocation::Remote(mount)) if mount.target_zone == "library"
-    ));
+    let mount_point = "/agents";
+    for (path, owner) in [(mount_point, Some("library")), (INBOX, None)] {
+        assert!(matches!(
+            kernel.vfs_router.locate_path(path, ROOT),
+            Ok(PathLocation::Remote(mount))
+                if mount.target_zone == "library" && mount.owner_at_mount_point() == owner
+        ));
+    }
     let asked = Arc::new(Published::default());
     for allows in [true, false] {
         kernel.set_permission_provider(Arc::new(
             Box::new(Policy(asked.clone(), allows)) as Box<dyn PermissionProvider>
         ));
-        let read = kernel.check_metadata_permission(INBOX, Permission::Read, &caller());
+        let read = kernel.check_metadata_permission(mount_point, Permission::Read, &caller());
         if allows {
             read.unwrap();
         } else {
             assert!(matches!(read, Err(KernelError::PermissionDenied(_))));
         }
-        match kernel.check_permission(INBOX, Permission::Write, &caller()) {
-            Err(KernelError::WouldBlock(message)) => {
-                assert!(
-                    message.contains("selects remote volume 'library'"),
-                    "{message}"
-                );
+        for (path, permission) in [
+            (mount_point, Permission::Write),
+            (INBOX, Permission::Read),
+            (INBOX, Permission::Write),
+        ] {
+            match kernel.check_permission(path, permission, &caller()) {
+                Err(KernelError::WouldBlock(message)) => {
+                    assert!(
+                        message.contains("selects remote volume 'library'"),
+                        "{message}"
+                    );
+                }
+                other => panic!("expected the selection's outcome, got {other:?}"),
             }
-            other => panic!("expected the selection's outcome, got {other:?}"),
         }
     }
     assert_eq!(*asked.owners.lock(), ["library", "library"]);

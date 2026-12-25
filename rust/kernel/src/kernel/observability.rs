@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::dispatch::{FileEvent, FileEventType, MutationObserver};
 
-use super::{Kernel, OperationContext, RwLockExt};
+use super::{Kernel, KernelError, OperationContext, RwLockExt};
 
 impl Kernel {
     // ── Observer registry ─────────────────────────────────────────────
@@ -115,6 +115,8 @@ impl Kernel {
             Ok(entry) => {
                 entry.is_some_and(|entry| entry.entry_type == crate::meta_store::DT_STREAM)
             }
+            // A pattern that is not a path names no entry.
+            Err(KernelError::InvalidPath(_)) => false,
             // The entry could not be observed, so this call cannot tell a
             // stream from a pattern. It receives the events published under
             // the visible path; an append applied from a peer wakes by
