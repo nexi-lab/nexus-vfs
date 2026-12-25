@@ -80,6 +80,10 @@ mod test_peer;
 /// actually took (Tailscale direct vs DERP relay vs unknown) and
 /// warns operators when their bytes traverse a third-party relay.
 pub mod transport_observer;
+/// The owner's grants for the Vault of a confined user runtime.
+pub mod vault_grants;
+/// The use of the Vault's secrets by the agents of a confined user runtime.
+pub mod vault_use;
 pub mod zone_runtime;
 
 /// Out-bound VFS gRPC client. Re-exported from `kernel::rpc_transport`

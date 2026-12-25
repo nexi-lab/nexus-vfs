@@ -84,6 +84,70 @@ this file and the runtime credential through volatile storage. Reapply the same
 configuration on restart to reopen durable model content. Ordinary delegated
 callers remain unable to create mounts through the administrator RPC.
 
+### Vault use
+
+When `--plugin-dir` loads a signed Vault, the Vault's own services answer only
+the runtime's own credential. An agent of the owner cannot read, write or list
+a secret, either through the plugin's gRPC services or through the generic
+`Call` RPC. Secrets are stored with the runtime credential.
+
+An agent uses a secret through an operation the owner granted it.
+`serve-user --vault-grants <local-json-file>` names the owner's file of
+operations and grants:
+
+```json
+{
+  "version": 1,
+  "owner": "alice",
+  "operations": [{
+    "kind": "http",
+    "id": "create-charge",
+    "ref": "payments/api-key",
+    "method": "POST",
+    "origin": "https://api.example.com",
+    "path": "/v1/charges",
+    "header": "Authorization",
+    "scheme": "Bearer",
+    "redirect": "deny",
+    "body": {"amount": "^[0-9]{1,6}$", "currency": "^(usd|eur)$"},
+    "response": {"headers": ["Request-Id"], "jsonFields": ["/id"], "maxBytes": 16384}
+  }],
+  "grants": [
+    {"agent": "session-7", "operation": "create-charge", "expiresAt": "2027-01-01T00:00:00Z"}
+  ]
+}
+```
+
+An operation is one HTTP request with one secret (`ref` is `namespace/key`): a
+fixed method, origin and path, and the header that carries the secret, after
+`scheme` when one is given. The origin uses https, or http only to a loopback
+host, and an ASCII host name. The path is sent as written, so characters a
+request line cannot carry (a space, non-ASCII) are percent-encoded. `body` names the JSON string fields the agent supplies, each with a
+pattern its whole value must match. `response` names what a use returns:
+headers and fields of a JSON body of at most `maxBytes` (65,536 by default and
+at most), never the body itself.
+
+Agents call `nexus.vault.v1.VaultUseService`
+(`rust/proto/nexus/vault/v1/use.proto`):
+
+- `ListOperations` returns the caller's unexpired operations, without secrets.
+- `Use` checks the caller's grant and the body, reads the secret inside the
+  runtime, sends the request without following redirects and returns the
+  status and the named parts of the response. A named part in which the target
+  returned the secret is withheld.
+
+`Use` answers `PERMISSION_DENIED`, `INVALID_ARGUMENT` or `FAILED_PRECONDITION`
+only when it sent nothing. `OK` means the target answered. Any other outcome
+means the request may have been performed.
+
+The runtime reads the file again for every call, so a grant removed from it
+refuses the next call; replace the file atomically. A file that is not valid
+stops the runtime at startup. While the option is absent, or the file is
+missing or no longer valid, nothing is granted. The request is HTTP/1.1 on a
+connection of its own, never through a proxy. An https target is verified
+against the platform's trusted root certificates, or against those in
+`SSL_CERT_FILE` and `SSL_CERT_DIR` when either is set.
+
 ### Binary measurements
 
 The standalone binary includes the confined profile alongside the cluster CLI.
