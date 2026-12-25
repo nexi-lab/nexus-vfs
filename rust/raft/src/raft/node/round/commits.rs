@@ -421,6 +421,48 @@ async fn compaction_adds_one_log_flush() {
     assert_eq!(compacting, Some((3, 1)));
 }
 
+/// A lock command applies without a state flush. The round that cuts the log
+/// at one stores the index of the cut, and the store holds it after a stop.
+#[tokio::test]
+async fn compaction_at_a_lock_command_adds_one_flush_to_each_store() {
+    let mut leader = Member::sole_leader().await;
+    leader.driver.set_snapshot_threshold(4);
+    let handle = leader.handle.clone();
+    let mut cut = None;
+    for n in 0..12 {
+        let first = leader.driver.raw_node.store().first_index_impl().unwrap();
+        let mut lock = Box::pin(handle.propose(Command::AcquireLock {
+            path: format!("/locked-{n}"),
+            lock_id: "holder".into(),
+            max_holders: 1,
+            ttl_secs: 60,
+            holder_info: String::new(),
+            now_secs: 0,
+        }));
+        assert!(poll(&mut lock).is_pending());
+        let (cost, _) = leader.round().await;
+        if leader.driver.raw_node.store().first_index_impl().unwrap() > first {
+            assert_eq!((cost.log, cost.state), (3, 1));
+            cut = Some(handle.applied_index());
+            break;
+        }
+        assert_eq!((cost.log, cost.state), (2, 0));
+    }
+    let cut = cut.expect("twelve lock commands reach a threshold of four");
+    drop(handle);
+    let Member {
+        handle,
+        driver,
+        directory,
+        ..
+    } = leader;
+    drop((handle, driver));
+    let (_, storage, store) = Disk::open(directory.path());
+    assert_eq!(storage.first_index_impl().unwrap(), cut + 1);
+    let state = FullStateMachine::new(&store).unwrap();
+    assert_eq!(state.last_applied_index(), cut);
+}
+
 #[tokio::test]
 async fn a_restart_applies_its_pending_entries_in_one_state_flush() {
     const PENDING: usize = 5;
