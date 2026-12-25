@@ -504,6 +504,62 @@ async fn a_zone_stopped_after_a_lock_is_inventoried_at_its_commit() {
     stopped_mounts(&data, &env, ZONE);
 }
 
+/// A node that cuts its log at a lock stores the index of the cut, so the
+/// zone is inventoried as it stopped: the locks its log retains are all
+/// that follows what its store holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zone_whose_log_was_cut_at_a_lock_is_inventoried_at_its_commit() {
+    const THRESHOLD: u64 = 4;
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let identity = tmp.path().join("identity");
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mounts = format!("{MOUNT}={ZONE}");
+    let threshold = THRESHOLD.to_string();
+    let mut env = env(data.to_str().unwrap(), identity.to_str().unwrap(), &addr);
+    env.push(("NEXUS_CLUSTER_INIT", ZONE));
+    env.push(("NEXUS_CLUSTER_INIT_MOUNTS", &mounts));
+    env.push(("NEXUS_SC_SNAPSHOT_THRESHOLD", &threshold));
+
+    let mut daemon = Daemon::spawn(&["--bind-addr", &addr], &env);
+    daemon.wait_ready(BUDGET).await.unwrap();
+    // The mounted zone's last write of its own: after it, the locks are all
+    // that either zone commits.
+    daemon
+        .wait_for_log("member address registered", BUDGET)
+        .await
+        .unwrap();
+    let mut client = common::Vfs::dial_ready(port, BUDGET).await;
+    // Twice the threshold, one at a time: the last cut of each zone's log
+    // is at one of its last four entries, all of them locks.
+    for holder in 0..2 * THRESHOLD {
+        for path in [format!("/held-{holder}"), format!("{MOUNT}/held-{holder}")] {
+            let held = client.try_lock(&path, "", 0).await.unwrap();
+            assert!(held.is_some(), "{path} was not locked");
+        }
+    }
+    drop(client);
+    daemon.stop().await;
+
+    for zone in ["root", ZONE] {
+        use nexus_raft::prelude::{FullStateMachine, RedbStore, StateMachine};
+        use nexus_raft::raft::{RaftStorage, ZonePersistence};
+        let disk = ZonePersistence::open(&data, zone).unwrap();
+        let log = RaftStorage::inspect(&disk.raft_path()).unwrap();
+        let commit = log.state.hard_state.commit;
+        let store = RedbStore::open(disk.sm_path()).unwrap();
+        let stored = FullStateMachine::new(&store).unwrap().last_applied_index();
+        assert!(
+            commit < log.first_index + THRESHOLD - 1 && stored + 1 == log.first_index,
+            "{zone}: stored {stored}, first {}, commit {commit}",
+            log.first_index
+        );
+    }
+    stopped_mounts(&data, &env, "root");
+    stopped_mounts(&data, &env, ZONE);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_share_preserves_a_nested_target_across_restart_and_retry() {
     let tmp = tempfile::tempdir().unwrap();

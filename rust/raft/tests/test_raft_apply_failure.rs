@@ -37,6 +37,9 @@ impl StateMachine for ApplyFault {
     fn store_commits(&self) -> u64 {
         self.inner.store_commits()
     }
+    fn store_applied_index(&mut self) -> Result<()> {
+        self.inner.store_applied_index()
+    }
     fn snapshot(&self) -> Result<Vec<u8>> {
         self.inner.snapshot()
     }

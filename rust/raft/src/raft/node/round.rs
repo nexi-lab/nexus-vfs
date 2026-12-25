@@ -12,7 +12,8 @@ pub struct Round {
     pub log_commits: u64,
     /// Applying committed entries to the state machine.
     pub apply: Duration,
-    /// State-machine transactions of the entries the round applied.
+    /// State-machine transactions of the entries the round applied and of
+    /// its compaction.
     pub state_commits: u64,
     /// Entries applied.
     pub applied: usize,
