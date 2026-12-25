@@ -70,6 +70,64 @@ async fn elected_zone(data: &Path, port: u16, zone: &str) -> nexus_raft::transpo
     client
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_local_files_survive_a_change_of_listener() {
+    use common::{free_port, Daemon, Vfs};
+    use kernel::kernel::vfs_proto::ReadRequest;
+
+    let state = tempfile::tempdir().unwrap();
+    let data = state.path().join("data");
+    let identity = state.path().join("identity");
+    let disk = state.path().join("disk");
+    let start = |port: u16| {
+        Daemon::spawn(
+            &["serve-local", "--port", &port.to_string()],
+            &[
+                ("NEXUS_DATA_DIR", data.to_str().unwrap()),
+                ("NEXUS_IDENTITY_DIR", identity.to_str().unwrap()),
+                ("NEXUS_ROOT_FS", disk.to_str().unwrap()),
+                ("NEXUS_ADVERTISE_ADDR", &format!("127.0.0.1:{port}")),
+                ("RUST_LOG", common::LOG_FILTER),
+            ],
+        )
+    };
+    let path = "/ledger";
+    let port = free_port();
+    let mut first = start(port);
+    first.wait_ready(BUDGET).await.unwrap();
+    let mut writer = Vfs::dial_ready(port, BUDGET).await;
+    writer.write_file(path, b"original", "").await.unwrap();
+    let next = free_port();
+    drop(writer);
+    first.stop().await;
+
+    let mut second = start(next);
+    second.wait_ready(BUDGET).await.unwrap();
+    let mut reader = Vfs::dial_ready(next, BUDGET).await;
+    assert_eq!(reader.read_file(path, "").await.unwrap(), b"original");
+    let updated = b"updated on disk";
+    fs::write(disk.join("ledger"), updated).unwrap();
+    let stat = reader.stat(path, "").await.unwrap();
+    assert!(stat.found && !stat.is_error);
+    assert_eq!(stat.size, updated.len() as i64);
+    assert_eq!(reader.read_file(path, "").await.unwrap(), updated);
+
+    // A local miss must not send a request to whoever now owns the old port.
+    fs::remove_file(disk.join("ledger")).unwrap();
+    let missing = reader
+        .rpc()
+        .read(ReadRequest {
+            path: path.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(missing.is_error);
+    let error: serde_json::Value = serde_json::from_slice(&missing.error_payload).unwrap();
+    assert_eq!(error["code"], contracts::constants::RPC_FILE_NOT_FOUND);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_zone_backed_by_each_nodes_root_reads_from_the_last_writer() {
     use common::{free_port, Daemon, Vfs};

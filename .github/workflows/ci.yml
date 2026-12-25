@@ -60,10 +60,10 @@ jobs:
         run: .github/scripts/named-tests.sh learner -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_async_bootstrap
       - name: Plaintext operator mount, file I/O and member admission
         run: .github/scripts/named-tests.sh typed_zone_lifecycle_returns_real_receipts -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test zone_runtime_receipts -- --exact
-      - name: First public mount and remote file read on authenticated flat and managed nodes
+      - name: Local file recovery, shared byte ownership and first public mount
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' }}
         run: |
-          .github/scripts/named-tests.sh first_mount:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin -- --test-threads=1
+          .github/scripts/named-tests.sh node_local_files_survive_a_change_of_listener a_zone_backed_by_each_nodes_root_reads_from_the_last_writer first_mount:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_byte_origin -- --test-threads=1
       - name: Recover a joined mount after losing its target quorum
         run: '.github/scripts/named-tests.sh quorum:: -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test federation_survives_joiner_restart'
       - name: Recover membership without the gRPC transport
