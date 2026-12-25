@@ -241,12 +241,8 @@ pub(crate) async fn mount_reader_prepared_at(
     endpoint: &str,
     zone_id: &str,
 ) -> crate::raft::Result<bool> {
-    let info = match cluster_info_at(config, endpoint, zone_id).await? {
-        Ok(info) => info,
-        Err(TransportError::Status(status)) if status.code() == tonic::Code::NotFound => {
-            return Ok(false)
-        }
-        Err(error) => return Err(crate::raft::RaftError::Transport(error.to_string())),
+    let Some(info) = held_replica_info_at(config, endpoint, zone_id).await? else {
+        return Ok(false);
     };
     let mount_reader =
         proto::StorageReader::from(crate::raft::MemberReader::MountReferences) as i32;
@@ -255,21 +251,37 @@ pub(crate) async fn mount_reader_prepared_at(
         .is_some_and(|readers| readers.prepared.contains(&mount_reader)))
 }
 
-/// Have the node at `endpoint` bring up the replica of `zone_id` it holds.
-/// A node answers `GetClusterInfo` from the zone's own Raft node, which it
-/// opens for the answer; the answer itself is not used, and leadership and
-/// read authority come from this node's own Raft state alone. A node that
-/// holds no replica of the zone answers `NotFound` and opens nothing.
+/// Have the node at `endpoint` bring up the replica of `zone_id` it holds,
+/// and say whether it holds one. A node answers `GetClusterInfo` from the
+/// zone's own Raft node, which it opens for the answer; nothing else of the
+/// answer is used, and leadership and read authority come from this node's
+/// own Raft state alone. A node that holds no replica of the zone answers
+/// `NotFound` and opens nothing. Every other outcome is an error: the node
+/// was not reached, or did not say.
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) async fn open_replica_at(
     config: &ClientConfig,
     endpoint: &str,
     zone_id: &str,
-) -> crate::raft::Result<()> {
-    cluster_info_at(config, endpoint, zone_id)
+) -> crate::raft::Result<bool> {
+    Ok(held_replica_info_at(config, endpoint, zone_id)
         .await?
-        .map(|_| ())
-        .map_err(|e| crate::raft::RaftError::Transport(e.to_string()))
+        .is_some())
+}
+
+/// The cluster info of the replica of `zone_id` that the node at `endpoint`
+/// holds, and `None` when it answers that it holds none.
+#[cfg(all(feature = "grpc", has_protos))]
+async fn held_replica_info_at(
+    config: &ClientConfig,
+    endpoint: &str,
+    zone_id: &str,
+) -> crate::raft::Result<Option<ClusterInfoResult>> {
+    match cluster_info_at(config, endpoint, zone_id).await? {
+        Ok(info) => Ok(Some(info)),
+        Err(TransportError::Status(status)) if status.code() == tonic::Code::NotFound => Ok(None),
+        Err(error) => Err(crate::raft::RaftError::Transport(error.to_string())),
+    }
 }
 
 /// What the node at `endpoint` answers to `GetClusterInfo` for `zone_id`,

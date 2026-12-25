@@ -348,35 +348,6 @@ struct LeaderContact {
     last: AtomicU64,
 }
 
-/// The operations this node is forwarding to its zone's leader, counted in
-/// memory: each holds its place from before it waits for a leader until it
-/// returns or is cancelled. The driver reads whether there is any.
-#[cfg(all(feature = "grpc", has_protos))]
-#[derive(Default)]
-struct LeaderDemand(std::sync::atomic::AtomicUsize);
-
-#[cfg(all(feature = "grpc", has_protos))]
-struct HeldLeaderDemand<'a>(&'a LeaderDemand);
-
-#[cfg(all(feature = "grpc", has_protos))]
-impl LeaderDemand {
-    fn hold(&self) -> HeldLeaderDemand<'_> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        HeldLeaderDemand(self)
-    }
-
-    fn any(&self) -> bool {
-        self.0.load(Ordering::Relaxed) != 0
-    }
-}
-
-#[cfg(all(feature = "grpc", has_protos))]
-impl Drop for HeldLeaderDemand<'_> {
-    fn drop(&mut self) {
-        self.0 .0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 impl LeaderContact {
     fn new() -> Self {
         Self {
@@ -634,9 +605,6 @@ pub struct ZoneConsensus<S: StateMachine + 'static> {
     cached_membership: Arc<parking_lot::RwLock<MembershipSnapshot>>,
     /// Last contact from the current leader, written by the driver.
     leader_contact: Arc<LeaderContact>,
-    /// The operations this handle is forwarding, read by the driver.
-    #[cfg(all(feature = "grpc", has_protos))]
-    leader_demand: Arc<LeaderDemand>,
     /// Replication observations published by the driver (memory only).
     replication: Arc<parking_lot::RwLock<ReplicationView>>,
     /// The highest index a write submitted through this node is known to
@@ -742,8 +710,6 @@ impl<S: StateMachine + 'static> Clone for ZoneConsensus<S> {
             cached_last_index: self.cached_last_index.clone(),
             cached_membership: self.cached_membership.clone(),
             leader_contact: self.leader_contact.clone(),
-            #[cfg(all(feature = "grpc", has_protos))]
-            leader_demand: self.leader_demand.clone(),
             replication: self.replication.clone(),
             own_write_floor: self.own_write_floor.clone(),
             applied_index_atom: self.applied_index_atom.clone(),
@@ -838,9 +804,6 @@ pub struct ZoneConsensusDriver<S: StateMachine + 'static> {
     cached_membership: Arc<parking_lot::RwLock<MembershipSnapshot>>,
     /// Last contact from the current leader, shared with the handle.
     leader_contact: Arc<LeaderContact>,
-    /// The operations the handle is forwarding, shared with it.
-    #[cfg(all(feature = "grpc", has_protos))]
-    leader_demand: Arc<LeaderDemand>,
     /// Replication observations, shared with the handle.
     replication: Arc<parking_lot::RwLock<ReplicationView>>,
     /// A follower's outstanding ReadIndex for the leader's commit index.
@@ -1004,8 +967,6 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         let cached_last_index = Arc::new(AtomicU64::new(0));
         let cached_membership = Arc::new(parking_lot::RwLock::new(MembershipSnapshot::default()));
         let leader_contact = Arc::new(LeaderContact::new());
-        #[cfg(all(feature = "grpc", has_protos))]
-        let leader_demand = Arc::new(LeaderDemand::default());
         let replication = Arc::new(parking_lot::RwLock::new(ReplicationView::default()));
         refresh_cached_status_from_raw_node(
             &raw_node,
@@ -1038,8 +999,6 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             cached_last_index: cached_last_index.clone(),
             cached_membership: cached_membership.clone(),
             leader_contact: leader_contact.clone(),
-            #[cfg(all(feature = "grpc", has_protos))]
-            leader_demand: leader_demand.clone(),
             replication: replication.clone(),
             own_write_floor: Arc::new(AtomicU64::new(0)),
             applied_index_atom: applied_index_atom.clone(),
@@ -1098,8 +1057,6 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             cached_last_index,
             cached_membership,
             leader_contact,
-            #[cfg(all(feature = "grpc", has_protos))]
-            leader_demand,
             replication,
             commit_probe: CommitProbe::default(),
             #[cfg(all(feature = "grpc", has_protos))]
@@ -2024,7 +1981,6 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             // Refused here rather than by the leader: a forward the bound
             // cannot carry would fail in transit, reading as an unknown outcome.
             super::message_bound::admit_entry(8 + bincode::serialized_size(&command)? as usize)?;
-            let _demand = self.leader_demand.hold();
             let election_deadline = deadline
                 .min(tokio::time::Instant::now() + super::proposal::LEADER_DISCOVERY_TIMEOUT);
             while self.leader_id().is_none() {
@@ -2529,16 +2485,14 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         self.state_machine.clone()
     }
 
-    /// Whether this node is a learner whose local operations wait for a
-    /// leader it does not hear: quorum reads or forwarded operations are
-    /// pending, and the zone names no leader or the one it names has been
-    /// silent for an election timeout. A learner cannot campaign, so the wait
-    /// ends only when the zone's voters elect.
+    /// Whether this node is a learner that hears no leader: the zone names
+    /// none, or the one it names has been silent for an election timeout. A
+    /// voter in that position campaigns. A learner cannot, so it hears a
+    /// leader again only when the zone's voters elect.
     #[cfg(all(feature = "grpc", has_protos))]
-    pub(crate) fn learner_waits_for_a_leader(&self) -> bool {
+    pub(crate) fn learner_hears_no_leader(&self) -> bool {
         let raft = &self.raw_node.raft;
         (raft.leader_id == 0 || raft.election_elapsed >= raft.election_timeout())
-            && (!self.pending_reads_by_ctx.is_empty() || self.leader_demand.any())
             && raft.prs().conf().learners().contains(&self.config.id)
     }
 

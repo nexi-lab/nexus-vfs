@@ -4050,9 +4050,9 @@ mod tests {
         registry.shutdown().released().await;
     }
 
-    /// A member that waits for a zone's leader asks the zone's voters for
-    /// their cluster information to have their replicas running: the answer
-    /// comes from the zone's own Raft node, which the node opens for it.
+    /// A learner that hears no leader asks the zone's voters for their
+    /// cluster information to have their replicas running: the answer comes
+    /// from the zone's own Raft node, which the node opens for it.
     #[tokio::test]
     async fn cluster_information_is_answered_by_the_zone_it_opens_for_the_answer() {
         use crate::raft::ZoneLoadPolicy;

@@ -1,45 +1,47 @@
-//! A learner whose local operations wait for a leader asks the zone's voters
-//! to open their replicas: a voter that restarted holds the zone without
-//! having opened it, and a learner cannot campaign for it.
+//! A learner that hears no leader asks the zone's voters to open their
+//! replicas: a voter that restarted holds the zone without having opened it,
+//! and a learner cannot campaign for it. A learner's replica follows, so it
+//! asks whether or not an operation waits on it: what its voters committed
+//! while it was away reaches it only from a leader.
 use super::{ClientConfig, SharedPeerMap, StateMachine, ZoneConsensusDriver};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// The wait between the starts of two asks of one voter. It doubles with each
-/// ask of a wait for a leader, up to the longest.
-const FIRST_INTERVAL: Duration = Duration::from_secs(1);
-const LONGEST_INTERVAL: Duration = Duration::from_secs(8);
+/// The wait between the starts of two asks of a voter that has not answered.
+/// It is short of the time an operation on the learner waits for a leader, in
+/// which a voter that returned is asked and the voters elect.
+const UNANSWERED_WAIT: Duration = Duration::from_secs(1);
+/// The wait after an ask the voter answered: it has opened its replica or
+/// holds none, and is asked again in case it restarted since.
+const ANSWERED_WAIT: Duration = Duration::from_secs(8);
 
-fn interval(asks: u32) -> Duration {
-    FIRST_INTERVAL
-        .saturating_mul(1 << asks.saturating_sub(1).min(8))
-        .min(LONGEST_INTERVAL)
+/// The ask of one voter last started in the current silence.
+struct Ask {
+    task: tokio::task::AbortHandle,
+    started: Instant,
+    /// Whether the voter answered, known once the ask has been collected.
+    answered: bool,
 }
 
-/// One voter in the current wait for a leader.
-#[derive(Default)]
-struct Voter {
-    /// The ask last started.
-    ask: Option<tokio::task::AbortHandle>,
-    /// Asks started in this wait.
-    asks: u32,
-    /// When the next ask may start.
-    next: Option<Instant>,
-}
-
-impl Voter {
-    fn is_being_asked(&self) -> bool {
-        self.ask.as_ref().is_some_and(|ask| !ask.is_finished())
+impl Ask {
+    fn next(&self) -> Instant {
+        let wait = if self.answered {
+            ANSWERED_WAIT
+        } else {
+            UNANSWERED_WAIT
+        };
+        self.started + wait
     }
 }
 
 /// The asks of one zone's voters. Each voter is asked on its own schedule, so
 /// one that does not answer delays no other; at most one ask of a voter is
-/// outstanding. The asks end with the loop that owns them.
+/// outstanding. The asks end with the silence, and with the loop that owns
+/// them.
 #[derive(Default)]
 pub(super) struct VoterContact {
-    voters: HashMap<u64, Voter>,
-    requests: tokio::task::JoinSet<()>,
+    asks: HashMap<u64, Ask>,
+    requests: tokio::task::JoinSet<(u64, bool)>,
 }
 
 impl VoterContact {
@@ -50,38 +52,51 @@ impl VoterContact {
         config: &ClientConfig,
         zone: &str,
     ) {
-        while self.requests.try_join_next().is_some() {}
-        if !driver.learner_waits_for_a_leader() {
-            // The next wait starts its schedule anew, behind any ask still outstanding.
-            self.voters.retain(|_, voter| voter.is_being_asked());
-            for voter in self.voters.values_mut() {
-                (voter.asks, voter.next) = (0, None);
+        while let Some(ended) = self.requests.try_join_next() {
+            if let Ok((voter, answered)) = ended {
+                if let Some(ask) = self.asks.get_mut(&voter) {
+                    ask.answered = answered;
+                }
+            }
+        }
+        if !driver.learner_hears_no_leader() {
+            if !self.asks.is_empty() {
+                self.requests.abort_all();
+                self.asks.clear();
             }
             return;
         }
 
         let now = Instant::now();
         let voters = driver.voter_ids();
-        self.voters.retain(|id, _| voters.contains(id));
+        self.asks.retain(|id, _| voters.contains(id));
         let book = peers.read().unwrap();
         for address in voters.into_iter().filter_map(|id| book.member_address(id)) {
-            let voter = self.voters.entry(address.id).or_default();
-            if voter.is_being_asked() || voter.next.is_some_and(|next| now < next) {
+            if self
+                .asks
+                .get(&address.id)
+                .is_some_and(|ask| !ask.task.is_finished() || now < ask.next())
+            {
                 continue;
             }
-            voter.asks = voter.asks.saturating_add(1);
-            voter.next = Some(now + interval(voter.asks));
             let (config, zone) = (config.clone(), zone.to_owned());
-            voter.ask = Some(self.requests.spawn(async move {
+            let task = self.requests.spawn(async move {
                 let result =
                     crate::transport::open_replica_at(&config, &address.endpoint, &zone).await;
                 tracing::debug!(
                     voter = address.id,
                     %zone,
                     ?result,
-                    "asked a voter to open its replica for a waiting local operation"
+                    "asked a voter to open its replica for a learner that hears no leader"
                 );
-            }));
+                (address.id, result.is_ok())
+            });
+            let ask = Ask {
+                task,
+                started: now,
+                answered: false,
+            };
+            self.asks.insert(address.id, ask);
         }
     }
 }
@@ -92,22 +107,11 @@ mod tests {
     use super::*;
     use crate::transport::{NodeAddress, PeerMap};
     use raft::eraftpb::ConfState;
-    use std::{
-        future::{poll_fn, Future},
-        sync::{Arc, RwLock},
-        task::Poll,
-    };
+    use std::sync::{Arc, RwLock};
     use tokio::{net::TcpListener, time::timeout};
 
-    #[test]
-    fn the_wait_between_asks_doubles_to_its_longest() {
-        let waits: Vec<_> = (1..=6).map(|asks| interval(asks).as_secs()).collect();
-        assert_eq!(waits, [1, 2, 4, 8, 8, 8]);
-        assert_eq!(interval(u32::MAX), LONGEST_INTERVAL);
-    }
-
     #[tokio::test]
-    async fn each_voter_is_asked_on_its_own_schedule_while_local_readers_wait() {
+    async fn each_voter_is_asked_on_its_own_schedule_while_the_learner_hears_no_leader() {
         let (_dir, node, mut transport) = membership_fixture(ConfState {
             voters: vec![2, 3],
             learners: vec![1, 4],
@@ -127,31 +131,21 @@ mod tests {
         let peers = Arc::new(RwLock::new(book));
         let config = ClientConfig::default();
         let mut contact = VoterContact::default();
-        let asks = |contact: &VoterContact, voter: u64| {
-            contact.voters.get(&voter).map_or(0, |voter| voter.asks)
+        // How long an ask takes is the platform's, so the test sets how long
+        // ago a voter's ask started, and reads whether a later one replaced it.
+        let started = |contact: &mut VoterContact, voter: u64, ago: Duration| {
+            let at = Instant::now().checked_sub(ago).unwrap();
+            contact.asks.get_mut(&voter).unwrap().started = at;
+            at
         };
+        let ended = |contact: &VoterContact, voter: u64| contact.asks[&voter].task.is_finished();
 
-        // Without a local operation that waits, no voter is asked.
+        // The learner names no leader, and no operation waits on it. Each
+        // voter is asked, and no learner is.
         contact.poll(&transport.driver, &peers, &config, "library");
-        assert!(contact.voters.is_empty() && contact.requests.is_empty());
-
-        let mut reads: Vec<_> = (0..32)
-            .map(|_| Box::pin(node.leader_commit_index()))
-            .collect();
-        poll_fn(|cx| {
-            for read in &mut reads {
-                assert!(read.as_mut().poll(cx).is_pending());
-            }
-            Poll::Ready(())
-        })
-        .await;
-        transport.driver.process_messages();
-        transport.driver.advance().await.unwrap();
-
-        // The readers share one ask of each voter, and no learner is asked.
-        contact.poll(&transport.driver, &peers, &config, "library");
-        assert_eq!((asks(&contact, 2), asks(&contact, 3)), (1, 1));
-        assert_eq!(contact.voters.len(), 2);
+        let mut asked: Vec<_> = contact.asks.keys().copied().collect();
+        asked.sort_unstable();
+        assert_eq!(asked, [2, 3]);
         let _held = timeout(Duration::from_secs(10), silent_voter.accept())
             .await
             .expect("the silent voter is asked")
@@ -160,40 +154,62 @@ mod tests {
             .await
             .is_err());
 
-        // The voter that refused is asked again when its wait has passed,
-        // while the silent voter's ask is outstanding for as long as the
-        // voter leaves it unanswered.
-        contact.voters.get_mut(&2).unwrap().ask =
-            Some(contact.requests.spawn(std::future::pending()));
+        // The silent voter's ask is outstanding for as long as the voter
+        // leaves it unanswered, and no other ask of it starts.
+        contact.asks.get_mut(&2).unwrap().task = contact.requests.spawn(std::future::pending());
+        let silent = started(&mut contact, 2, ANSWERED_WAIT);
+        // The voter that refused did not answer. It is asked again when the
+        // wait of an unanswered ask has passed.
         timeout(Duration::from_secs(10), async {
-            while contact.voters[&3].is_being_asked() {
+            while !ended(&contact, 3) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("a refused ask ends");
-        assert!(contact.voters[&2].is_being_asked());
-        // How long a refusal takes is the platform's, so the test sets the
-        // wait it observes.
-        contact.voters.get_mut(&3).unwrap().next = Some(Instant::now() + LONGEST_INTERVAL);
+        let early = started(&mut contact, 3, UNANSWERED_WAIT / 2);
         contact.poll(&transport.driver, &peers, &config, "library");
-        assert_eq!((asks(&contact, 2), asks(&contact, 3)), (1, 1));
-        contact.voters.get_mut(&3).unwrap().next = Some(Instant::now());
+        assert!(!contact.asks[&3].answered);
+        assert_eq!(contact.asks[&3].started, early);
+        let due = started(&mut contact, 3, UNANSWERED_WAIT);
         contact.poll(&transport.driver, &peers, &config, "library");
-        assert_eq!((asks(&contact, 2), asks(&contact, 3)), (1, 2));
-        assert!(contact.voters[&2].is_being_asked());
+        assert!(contact.asks[&3].started > due);
+        assert_eq!(contact.asks[&2].started, silent);
+        assert!(!ended(&contact, 2));
 
-        // When no reader waits, no ask starts, and the next wait starts anew.
-        drop(reads);
-        transport.driver.advance().await.unwrap();
-        contact.voters.get_mut(&3).unwrap().next = Some(Instant::now());
+        // A voter that answered is asked again when the longer wait has
+        // passed.
+        contact.asks[&3].task.abort();
+        contact.asks.get_mut(&3).unwrap().task = contact.requests.spawn(async { (3, true) });
+        timeout(Duration::from_secs(10), async {
+            while !ended(&contact, 3) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the answer arrives");
+        let early = started(&mut contact, 3, UNANSWERED_WAIT);
         contact.poll(&transport.driver, &peers, &config, "library");
-        assert_eq!(asks(&contact, 2), 0);
-        assert!(contact.voters[&2].is_being_asked());
-        assert!(contact
-            .voters
-            .get(&3)
-            .is_none_or(|voter| voter.asks == 0 && voter.next.is_none()));
-        contact.requests.shutdown().await;
+        assert!(contact.asks[&3].answered);
+        assert_eq!(contact.asks[&3].started, early);
+        let due = started(&mut contact, 3, ANSWERED_WAIT);
+        contact.poll(&transport.driver, &peers, &config, "library");
+        assert!(contact.asks[&3].started > due);
+        assert!(!contact.asks[&3].answered);
+
+        // When the leader is heard, the asks end, and none starts.
+        let mut heartbeat = raft::eraftpb::Message::default();
+        heartbeat.set_msg_type(raft::eraftpb::MessageType::MsgHeartbeat);
+        (heartbeat.from, heartbeat.to, heartbeat.term) = (2, 1, 1);
+        node.step(heartbeat).await.unwrap();
+        transport.driver.process_messages();
+        transport.driver.advance().await.unwrap();
+        contact.poll(&transport.driver, &peers, &config, "library");
+        assert!(contact.asks.is_empty());
+        while let Some(ask) = contact.requests.join_next().await {
+            assert!(ask.is_err_and(|error| error.is_cancelled()));
+        }
+        contact.poll(&transport.driver, &peers, &config, "library");
+        assert!(contact.asks.is_empty() && contact.requests.is_empty());
     }
 }
