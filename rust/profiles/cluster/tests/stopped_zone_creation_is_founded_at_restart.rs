@@ -157,17 +157,17 @@ fn written_in(zone: &str) -> String {
 async fn a_node_stopped_while_creating_its_zones_founds_them_at_the_next_start() {
     let node = Node::stopped_at_its_first_start();
     let first = node.start(BOOKS, &[]).await;
-    node.assert_founded(&FIRST_ZONES);
     node.write_through(&[BOOKS]).await;
+    node.assert_founded(&FIRST_ZONES);
     first.stop().await;
 
     // The node has its identity, its credentials and its first zones. It was
     // then started as the founder of one more zone and stopped while creating it.
     node.leave_stopped_creation(FILMS, true);
     let later = node.start(&format!("{BOOKS},{FILMS}"), &[]).await;
-    node.assert_founded(&[FILMS]);
     node.assert_serves(&[BOOKS]).await;
     node.write_through(&[FILMS]).await;
+    node.assert_founded(&[FILMS]);
     later.stop().await;
 }
 
@@ -176,12 +176,12 @@ async fn a_forced_start_founds_a_stopped_creation_and_the_next_start_resumes_it(
     let node = Node::stopped_at_its_first_start();
     let forced = node.start(BOOKS, &["--force"]).await;
     assert!(forced.log_contains("--force: re-founding registry-deleted zones is ENABLED"));
-    node.assert_founded(&FIRST_ZONES);
     node.write_through(&[BOOKS]).await;
+    node.assert_founded(&FIRST_ZONES);
     forced.stop().await;
 
     let resumed = node.start(BOOKS, &[]).await;
-    node.assert_founded(&FIRST_ZONES);
     node.assert_serves(&[BOOKS]).await;
+    node.assert_founded(&FIRST_ZONES);
     resumed.stop().await;
 }
