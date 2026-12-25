@@ -222,11 +222,16 @@ pub(super) async fn serve(
     credential_path: PathBuf,
     backend_config: Option<PathBuf>,
     crl: CrlSource,
+    vault_grants: Option<PathBuf>,
 ) -> Result<()> {
     super::refuse_retired_env_vars()?;
     validate_options(&common)?;
     let allow_storage_upgrade = common.allow_storage_upgrade;
     let backends = super::runtime_backends::RuntimeBackends::load(backend_config.as_deref())?;
+    let vault_grants = vault_grants
+        .map(|path| transport::vault_grants::GrantBook::open(path, &owner).map(Arc::new))
+        .transpose()
+        .map_err(|error| anyhow::anyhow!("Vault grants: {error}"))?;
     let scope = RuntimeScope::new(owner.clone(), [])?;
     let initial = AgentCredential::load(&credential_path).map_err(anyhow::Error::msg)?;
     let verifier = FederatedClientCertVerifier::new(&initial.ca_pem).map_err(anyhow::Error::msg)?;
@@ -288,7 +293,9 @@ pub(super) async fn serve(
     verifier_slot
         .set(Arc::clone(&verifier))
         .map_err(|_| anyhow::anyhow!("runtime verifier already installed"))?;
-    let scope = scope.with_server_identity(identity.clone());
+    let scope = scope
+        .with_server_identity(identity.clone())
+        .with_reserved_services(super::plugin_loading::secret_plugins(&kernel));
     let ready = DataPlaneReady::pending();
     let zone_ops: transport::zone_runtime::ZoneRuntimeOpsSlot =
         Arc::new(std::sync::OnceLock::new());
@@ -314,6 +321,23 @@ pub(super) async fn serve(
         contracts::MAX_GRPC_MESSAGE_BYTES,
     );
     let routes = tonic::service::Routes::from(routes.into_axum_router().merge(zone_routes));
+    let routes = match super::plugin_loading::vault_secrets(&kernel) {
+        Some(vault) => tonic::service::Routes::from(routes.into_axum_router().merge(
+            transport::vault_use::build_vault_use_routes(
+                Arc::clone(&auth),
+                Arc::clone(&ready),
+                Arc::clone(&verifier_slot),
+                scope.clone(),
+                vault_grants,
+                vault.service,
+                contracts::MAX_GRPC_MESSAGE_BYTES,
+            ),
+        )),
+        None if vault_grants.is_some() => {
+            bail!("--vault-grants needs a Vault plugin in --plugin-dir")
+        }
+        None => routes,
+    };
     let routes = super::plugin_loading::routes(
         routes,
         &kernel,
