@@ -841,50 +841,28 @@ against the Raft-replicated Metastore to find locally-held orphans.
    `federation_client` + peer-blob fetcher bound to the kernel
 4. `transport::transport_observer::install(&kernel)` — post-transport observability armed
 
-**The port answers as soon as (1) completes**, so a client that races the
-daemon boot between (1) and (3) can hit VFS handlers before DT_MOUNT
-entries for federation sub-mounts have been re-wired. Read semantics
-during that window are safe by construction (missing sub-mount ⇒ path
-resolves to the parent mount ⇒ `NotFound` for the not-yet-replayed
-sub-path — the correct answer under eventual consistency). **Write
-semantics have a narrow physical-layout race**: a `sys_write` to a
-sub-mount path that has not yet been replayed lands on the parent
-mount's backend (typically `data_dir/root_fs/…`) instead of the
-federation sub-mount's backend (typically `data_dir/<zone>/…`), so a
-subsequent read after replay resolves via the sub-mount route and sees
-`NotFound` even though the bytes exist at the wrong physical location.
+**The port answers as soon as (1) completes.** A VFS request that arrives
+before the declared topology is applied is held, for up to 60 seconds, and
+refused if the node is not ready by then (`DataPlaneReady` in
+`rust/transport/src/grpc.rs`). A write admitted earlier could land on the
+parent mount's backend (typically `data_dir/root_fs/…`) instead of the
+sub-mount's (typically `data_dir/<zone>/…`), where a read through the
+sub-mount route does not find it.
 
-**Client contract**: mutating RPCs (`Write`, `Delete`, `Setattr`,
-`Mkdir`, `Rename`, `Copy`, `Lock`, `SetXattr`, `BatchWrite`, `Call`,
-stream/pipe close, `StreamWriteNowait`) must wait for the
-`"transport_observer armed"` info-level log line (or an equivalent
-readiness signal that fires only after step 4) before issuing the
-first write. Read-only RPCs (`Read`, `Stat`, `Readdir`, `BatchRead`,
-`BatchStat`, `GetXattr`, `Watch`, `Ping`, stream/pipe read) can be
-issued as soon as the port is dialable — a boot-window `NotFound` is
-a legitimate eventual-consistency answer that the client should
-tolerate + retry.
+**Readiness** is announced with the log line `VFS data plane ready` when the
+root exists and every declared mount is applied. That is what a node decides
+by itself, so a node cut off from the other members becomes ready and serves
+every zone it leads.
 
-Same-machine clients (FUSE mount, `sudocode`, `moss`) already respect
-this by waiting on daemon-side log tails or on named-pipe readiness
-handshakes before issuing writes. Cross-machine clients cannot reach
-us in the (1)→(3) window because their routes to us come from this
-zone's member-address records and our own outbound messages, which start
-after `install_with_kernel`, so they inherit the invariant for free. `grpcurl` and other ad-hoc clients
-issuing writes during boot are responsible for waiting on the log
-signal themselves — this is the client-side half of the boot-serving
-contract, deliberately kept out of the handler layer to avoid a
-readiness-flag check on every hot-path VFS RPC.
-
-Tracked at [issue #44](https://github.com/nexi-lab/nexus-vfs/issues/44):
-the alternative of gating every mutating handler on an `Arc<AtomicBool>`
-`ready` flag was considered and rejected — the race window is narrow
-(seconds), no production trigger has been observed, and a
-docker-compose-based E2E test tight enough to reproduce the natural
-timing would be flaky by construction (either passes without the fix
-by luck, or requires an artificial boot delay that itself becomes
-test-only code). Documented invariant wins over test-only-observable
-gate.
+**A zone's availability is answered by each operation.** A zone this node
+only learns, or votes in with others, has no leader while those members are
+unreachable, at boot and at any time after it. An operation that needs the
+leader is answered unavailable within a bound, and is served again from the
+moment the zone's voters elect, without a restart. Ahead of the readiness
+line the node names each resident zone that has no leader (`serving without a
+leader for this zone`, with the zone, its voter count and whether this node
+votes in it). A client waits for readiness once and handles an unavailable
+zone on every operation.
 
 ### 7j. DT_PIPE / DT_STREAM Federation Design
 

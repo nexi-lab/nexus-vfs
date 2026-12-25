@@ -287,6 +287,16 @@ impl Setup {
     }
 }
 
+/// A resident zone that has no leader.
+pub struct LeaderlessZone {
+    pub zone: String,
+    /// The voters the zone's configuration names, this node included when it
+    /// is one.
+    pub voters: usize,
+    /// This node is one of them.
+    pub votes_here: bool,
+}
+
 /// Registry of multiple Raft zones running in a single process.
 ///
 /// Thread-safe: all operations are safe to call from multiple threads concurrently.
@@ -1927,11 +1937,22 @@ impl ZoneRaftRegistry {
     /// and therefore no leader, and reporting it as leaderless would describe a node
     /// that is working perfectly as broken. A write to such a zone materializes it
     /// first, so leadership is that path's concern.
-    pub fn resident_zones_without_leader(&self) -> Vec<String> {
+    ///
+    /// Each zone comes with the voters its configuration names, read in the same
+    /// pass: an election that needs this node alone has one voter, this node; any
+    /// other waits for other members.
+    pub fn resident_zones_without_leader(&self) -> Vec<LeaderlessZone> {
         self.zones
             .iter()
             .filter(|e| e.node.leader_id().is_none())
-            .map(|e| e.key().clone())
+            .map(|e| {
+                let voters = e.node.voters();
+                LeaderlessZone {
+                    zone: e.key().clone(),
+                    voters: voters.len(),
+                    votes_here: voters.contains(&e.node.id()),
+                }
+            })
             .collect()
     }
 
