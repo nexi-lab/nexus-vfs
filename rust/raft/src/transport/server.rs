@@ -420,14 +420,14 @@ impl RaftGrpcServer {
             router
                 .serve_with_incoming_shutdown(tls.incoming(listener), shutdown)
                 .await
-                .map_err(TransportError::Tonic)?;
+                .map_err(TransportError::from)?;
         } else {
             let incoming =
                 tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
             router
                 .serve_with_incoming_shutdown(incoming, shutdown)
                 .await
-                .map_err(TransportError::Tonic)?;
+                .map_err(TransportError::from)?;
         }
         Ok(())
     }
@@ -3170,7 +3170,7 @@ pub async fn serve_node_enrollment(
         .add_service(bounded!(NodeEnrollmentServiceServer::new(svc)))
         .serve_with_shutdown(addr, shutdown)
         .await
-        .map_err(TransportError::Tonic)?;
+        .map_err(TransportError::from)?;
     Ok(())
 }
 
@@ -3597,12 +3597,12 @@ impl RaftWitnessServer {
                 router
                     .serve_with_incoming_shutdown(incoming, shutdown)
                     .await
-                    .map_err(TransportError::Tonic)?;
+                    .map_err(TransportError::from)?;
             } else {
                 router
                     .serve_with_shutdown(addr, shutdown)
                     .await
-                    .map_err(TransportError::Tonic)?;
+                    .map_err(TransportError::from)?;
             }
             Ok(())
         }

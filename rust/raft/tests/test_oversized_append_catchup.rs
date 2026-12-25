@@ -81,6 +81,31 @@ async fn value_len(node: &ZoneConsensus<FullStateMachine>, key: &str) -> Option<
         .map(|value| value.len())
 }
 
+/// Propose a write of `key` on `leader` and return how long the leader took
+/// to apply it. A proposal waits 10 s for its commit whatever its rounds
+/// cost. Where they cost more (an unoptimised build, a slow disk, 64 MiB to
+/// write or to read back from the end of the log) the wait ends first and
+/// the entry commits after it: admitted means applied.
+async fn admitted(
+    leader: &ZoneConsensus<FullStateMachine>,
+    key: &str,
+    command: Command,
+) -> Duration {
+    let proposed = Instant::now();
+    match leader.propose(command).await {
+        Ok(_) | Err(RaftError::Timeout(_)) => {}
+        other => panic!("{key} is admitted, got {other:?}"),
+    }
+    while value_len(leader, key).await.is_none() {
+        assert!(
+            proposed.elapsed() < BUDGET,
+            "the leader applies {key} within {BUDGET:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    proposed.elapsed()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_learner_behind_appends_beyond_four_mib_catches_up_and_an_over_bound_entry_is_refused() {
     let (leader_dir, leader_id) = node_dir();
@@ -152,28 +177,13 @@ async fn a_learner_behind_appends_beyond_four_mib_catches_up_and_an_over_bound_e
         "the leader answered three 6 MiB entries in {:?}",
         started.elapsed()
     );
-    // A proposal waits 10 s for its commit whatever its size. Where writing
-    // 64 MiB takes longer (an unoptimised build, a slow disk) the wait ends
-    // first and the entry commits after it: admitted means applied.
-    let proposed = Instant::now();
-    match leader
-        .propose(entry_of("/at-the-bound", MAX_ENTRY_BYTES))
-        .await
-    {
-        Ok(_) | Err(RaftError::Timeout(_)) => {}
-        other => panic!("an entry exactly at the bound is admitted, got {other:?}"),
-    }
-    while value_len(&leader, "/at-the-bound").await.is_none() {
-        assert!(
-            proposed.elapsed() < BUDGET,
-            "the leader applies the entry at the bound within {BUDGET:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    eprintln!(
-        "the leader applied the entry at the bound {:?} after its proposal",
-        proposed.elapsed()
-    );
+    let applied = admitted(
+        &leader,
+        "/at-the-bound",
+        entry_of("/at-the-bound", MAX_ENTRY_BYTES),
+    )
+    .await;
+    eprintln!("the leader applied the entry at the bound {applied:?} after its proposal");
 
     // One byte more can never be replicated: refused before the log, on the
     // leader and on the learner (which must not forward it).
@@ -211,7 +221,10 @@ async fn a_learner_behind_appends_beyond_four_mib_catches_up_and_an_over_bound_e
     );
     assert_eq!(value_len(&learner, "/over-the-bound").await, None);
 
-    leader.propose(set("/after", 16)).await.expect("write");
+    // The log's last entry is still the one at the bound, and the leader
+    // answers the learner's queued replies before it takes this write.
+    let applied = admitted(&leader, "/after", set("/after", 16)).await;
+    eprintln!("the leader applied the write after the catch-up {applied:?} after its proposal");
     eventually(
         "the leader sees the learner replicating, sends healthy",
         || {

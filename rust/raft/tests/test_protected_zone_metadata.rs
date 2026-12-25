@@ -5,7 +5,7 @@ use kernel::meta_store::{
     ConditionalMetadataResult, FileMetadata, MetaStore, RecordProtection, RecordProtectionResult,
 };
 use nexus_raft::prelude::{Command, CommandResult, FullStateMachine, StateMachine};
-use nexus_raft::raft::{RaftConfig, RaftStorage, ZoneConsensus, ZonePersistence};
+use nexus_raft::raft::{LogWrite, RaftConfig, RaftStorage, ZoneConsensus, ZonePersistence};
 use nexus_raft::storage::RedbStore;
 use nexus_raft::zone_meta_store::ZoneMetaStore;
 use nexus_raft::ZoneManager;
@@ -825,7 +825,9 @@ fn managed_startup_refuses_an_unapplied_protection_in_the_retained_log() {
     let storage = RaftStorage::open(persistence.raft_path()).unwrap();
     let last = storage.last_index_impl().unwrap();
     let term = storage.initial_state_impl().unwrap().hard_state.term;
-    storage.append(&[adoption_entry(last + 1, term)]).unwrap();
+    storage
+        .write(LogWrite::entries(&[adoption_entry(last + 1, term)]))
+        .unwrap();
     let store = RedbStore::open(persistence.sm_path()).unwrap();
     let state = FullStateMachine::new(&store).unwrap();
     let result = ZoneConsensus::new(
