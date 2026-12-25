@@ -3,8 +3,12 @@ use kernel::{abc::meta_store::DT_DIR, kernel::vfs_proto::zone_status_response::P
 use nexus_raft::transport::{
     generate_zone_ca,
     proto::nexus::{core::FileMetadata, raft::raft_query_response},
+    TransportError,
 };
 use std::time::Duration;
+
+/// A second zone of the same members, in which no operation waits.
+const IDLE: &str = "archive";
 
 fn directory(path: &str) -> FileMetadata {
     FileMetadata {
@@ -39,33 +43,56 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
     let mut daemons = Vec::new();
     for member in &members {
         daemons.push(member.start(binary, "personal", BUDGET).await);
-        if member.id == founder.id {
-            founder
-                .operator(BUDGET)
-                .await
-                .zone_create(ZONE, "create-library", "")
-                .await
-                .unwrap();
-        } else {
-            member.join(&founder.endpoint(), ZONE, true, BUDGET).await;
-            if member.id != learner.id {
-                member.join(&founder.endpoint(), ZONE, false, BUDGET).await;
+        for zone in [ZONE, IDLE] {
+            if member.id == founder.id {
+                founder
+                    .operator(BUDGET)
+                    .await
+                    .zone_create(zone, &format!("create-{zone}"), "")
+                    .await
+                    .unwrap();
+            } else {
+                member.join(&founder.endpoint(), zone, true, BUDGET).await;
+                if member.id != learner.id {
+                    member.join(&founder.endpoint(), zone, false, BUDGET).await;
+                }
             }
         }
     }
     let initial = directory("/before");
     let mut owner = view(founder, ZONE).await;
     assert!(owner.put_metadata(initial.clone()).await.unwrap().success);
-    for member in &members {
-        let mut api = view(member, ZONE).await;
+    for (member, zone) in members.iter().flat_map(|m| [(m, ZONE), (m, IDLE)]) {
+        let mut api = view(member, zone).await;
         tokio::time::timeout(BUDGET, async {
             loop {
-                let info = api.get_cluster_info().await.unwrap().config.unwrap();
-                let mut ids: Vec<_> = info.voters.iter().map(|v| v.id).collect();
-                ids.sort_unstable();
-                if ids == [41, 42, 43]
-                    && info.learners.iter().any(|m| m.id == learner.id)
-                    && read_directory(&mut api, "/before", false).await == Some(initial.clone())
+                // A member holds a zone from the first message of its leader,
+                // which may still be on its way.
+                let applied = match api.get_cluster_info().await {
+                    Ok(info) => {
+                        let info = info.config.unwrap();
+                        let mut ids: Vec<_> = info.voters.iter().map(|v| v.id).collect();
+                        ids.sort_unstable();
+                        // The learner's address record is applied too: a member
+                        // that finds its record on restart sends nothing to
+                        // register it.
+                        ids == [41, 42, 43]
+                            && info
+                                .learners
+                                .iter()
+                                .any(|m| m.id == learner.id && !m.address.is_empty())
+                    }
+                    Err(TransportError::Status(status))
+                        if status.code() == tonic::Code::NotFound =>
+                    {
+                        false
+                    }
+                    Err(error) => panic!("{zone} on member {}: {error}", member.id),
+                };
+                if applied
+                    && (zone == IDLE
+                        || read_directory(&mut api, "/before", false).await
+                            == Some(initial.clone()))
                 {
                     break;
                 }
@@ -79,9 +106,26 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
     let _minority = second.start(binary, "personal", BUDGET).await;
     let _ingress = learner.start(binary, "personal", BUDGET).await;
     let mut monitor = second.operator(BUDGET).await;
+    for zone in [ZONE, IDLE] {
+        assert_eq!(
+            monitor.zone_status(zone, "").await.unwrap().presence,
+            Presence::HostedNotResident as i32,
+            "{zone}"
+        );
+    }
+    // The learner opens both zones and names no leader in either. Its
+    // operations wait in one of them.
+    let idle = view(learner, IDLE).await.get_cluster_info().await.unwrap();
+    assert_eq!(idle.leader_id, 0);
     assert_eq!(
-        monitor.zone_status(ZONE, "").await.unwrap().presence,
-        Presence::HostedNotResident as i32
+        learner
+            .operator(BUDGET)
+            .await
+            .zone_status(IDLE, "")
+            .await
+            .unwrap()
+            .presence,
+        Presence::Resident as i32
     );
 
     let api = view(learner, ZONE).await;
@@ -98,10 +142,18 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
         let reply = attempt.unwrap();
         assert!(!reply.success, "minority acknowledged a write: {reply:?}");
     }
-    assert_eq!(
-        monitor.zone_status(ZONE, "").await.unwrap().presence,
-        Presence::Resident as i32
-    );
+    // The voter was asked about the zone with waiting operations, and about
+    // no other.
+    for (zone, presence) in [
+        (ZONE, Presence::Resident),
+        (IDLE, Presence::HostedNotResident),
+    ] {
+        assert_eq!(
+            monitor.zone_status(zone, "").await.unwrap().presence,
+            presence as i32,
+            "{zone}"
+        );
+    }
 
     let _majority = third.start(binary, "personal", BUDGET).await;
     let mut api = api;
@@ -135,9 +187,12 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
     drop((_minority, _majority));
     // Open both listeners before awaiting service readiness. A returning
     // voter may already be receiving election traffic from the other two nodes.
-    let mut voters: Vec<_> = [founder, second, third]
+    let returned: Vec<_> = [founder, second, third]
         .into_iter()
         .filter(|m| m.id != last_leader)
+        .collect();
+    let mut voters: Vec<_> = returned
+        .iter()
         .map(|m| m.spawn(binary, ("NEXUS_CLUSTER_INIT", "personal")))
         .collect();
     for voter in &mut voters {
@@ -147,16 +202,30 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
             .unwrap();
     }
 
-    // The original learner remains online. Each write below is a distinct
+    // The original learner remains online and names the leader that is gone.
+    // Its first write waits for another leader, and that wait asks the voters
+    // that returned: each has opened the zone when the write ends, whether or
+    // not their election ended within it. Each write below is a distinct
     // operation, including after a transport error with an uncertain outcome.
     let mut landed = None;
     for n in 0..3 {
         let row = directory(&format!("/after-second-election-{n}"));
-        if api
+        let written = api
             .put_metadata(row.clone())
             .await
-            .is_ok_and(|r| r.success && r.applied_index.is_some())
-        {
+            .is_ok_and(|r| r.success && r.applied_index.is_some());
+        if n == 0 {
+            for member in &returned {
+                let status = member.operator(BUDGET).await.zone_status(ZONE, "").await;
+                assert_eq!(
+                    status.unwrap().presence,
+                    Presence::Resident as i32,
+                    "voter {}",
+                    member.id
+                );
+            }
+        }
+        if written {
             landed = Some(row);
             break;
         }

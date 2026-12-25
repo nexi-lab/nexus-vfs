@@ -90,6 +90,7 @@ impl ZoneConsensus<FullStateMachine> {
                 leader_hint: self.leader_hint_addr(),
             });
         };
+        let _demand = self.leader_demand.hold();
         let committed = crate::raft::proposal::retry_leader_refusals(
             deadline,
             || self.leader_id(),

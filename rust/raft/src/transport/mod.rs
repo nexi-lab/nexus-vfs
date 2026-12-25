@@ -210,11 +210,8 @@ pub(crate) async fn member_addresses_at(
     endpoint: &str,
     zone_id: &str,
 ) -> crate::raft::Result<Vec<(u64, String)>> {
-    let info = connect_api_client(config, endpoint)
+    let info = cluster_info_at(config, endpoint, zone_id)
         .await?
-        .with_zone_id(zone_id.to_string())
-        .get_cluster_info()
-        .await
         .map_err(|e| crate::raft::RaftError::Transport(e.to_string()))?;
     let Some(members) = info.config else {
         return Ok(Vec::new());
@@ -244,12 +241,7 @@ pub(crate) async fn mount_reader_prepared_at(
     endpoint: &str,
     zone_id: &str,
 ) -> crate::raft::Result<bool> {
-    let answer = connect_api_client(config, endpoint)
-        .await?
-        .with_zone_id(zone_id.to_string())
-        .get_cluster_info()
-        .await;
-    let info = match answer {
+    let info = match cluster_info_at(config, endpoint, zone_id).await? {
         Ok(info) => info,
         Err(TransportError::Status(status)) if status.code() == tonic::Code::NotFound => {
             return Ok(false)
@@ -261,6 +253,40 @@ pub(crate) async fn mount_reader_prepared_at(
     Ok(info
         .storage_readers
         .is_some_and(|readers| readers.prepared.contains(&mount_reader)))
+}
+
+/// Have the node at `endpoint` bring up the replica of `zone_id` it holds.
+/// A node answers `GetClusterInfo` from the zone's own Raft node, which it
+/// opens for the answer; the answer itself is not used, and leadership and
+/// read authority come from this node's own Raft state alone. A node that
+/// holds no replica of the zone answers `NotFound` and opens nothing.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) async fn open_replica_at(
+    config: &ClientConfig,
+    endpoint: &str,
+    zone_id: &str,
+) -> crate::raft::Result<()> {
+    cluster_info_at(config, endpoint, zone_id)
+        .await?
+        .map(|_| ())
+        .map_err(|e| crate::raft::RaftError::Transport(e.to_string()))
+}
+
+/// What the node at `endpoint` answers to `GetClusterInfo` for `zone_id`,
+/// over a connection made for this call. The outer error is a node that
+/// could not be connected to ([`crate::raft::RaftError::NotSubmitted`]); the
+/// inner one is that node's answer.
+#[cfg(all(feature = "grpc", has_protos))]
+async fn cluster_info_at(
+    config: &ClientConfig,
+    endpoint: &str,
+    zone_id: &str,
+) -> crate::raft::Result<Result<ClusterInfoResult>> {
+    Ok(connect_api_client(config, endpoint)
+        .await?
+        .with_zone_id(zone_id.to_string())
+        .get_cluster_info()
+        .await)
 }
 
 /// Connect an API client with short timeouts — fail fast on an unreachable

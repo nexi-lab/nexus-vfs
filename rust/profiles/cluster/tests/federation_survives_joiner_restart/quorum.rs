@@ -124,17 +124,9 @@ async fn counts_its_link_once_under(voter_binary: &str) {
     );
     assert!(setup.wait_exit(Duration::from_millis(150)).await.is_none());
 
+    // The restarted voter holds the target without having opened it. The
+    // waiting learner asks it to, and nothing else reads the zone there.
     let _leader = voter.start(voter_binary, "sharedzone", BUDGET).await;
-    // The operator-created group opens on demand after the voter restarts.
-    assert_eq!(
-        voter
-            .files(BUDGET)
-            .await
-            .read_file("/catalog/ledger", "")
-            .await
-            .unwrap(),
-        payload
-    );
     let output = setup
         .wait_exit(BUDGET)
         .await
@@ -181,9 +173,6 @@ async fn a_joined_learner_finishes_its_original_mount_when_the_target_quorum_ret
     std::fs::remove_file(learner.data.join("tls/ca-key.pem")).unwrap();
     let leader = voter.start(bin, "sharedzone", BUDGET).await;
     let mut api = voter.operator(BUDGET).await;
-    api.zone_create("unrelated", "create-unrelated", "")
-        .await
-        .unwrap();
     api.zone_create(ZONE, "create-library", "").await.unwrap();
     let made = api
         .zone_mount("root", "/catalog", ZONE, "publish-library", "")
@@ -222,14 +211,6 @@ async fn a_joined_learner_finishes_its_original_mount_when_the_target_quorum_ret
     assert_eq!(
         restored.zone_status(ZONE, "").await.unwrap().presence,
         Presence::Resident as i32
-    );
-    assert_eq!(
-        restored
-            .zone_status("unrelated", "")
-            .await
-            .unwrap()
-            .presence,
-        Presence::HostedNotResident as i32
     );
     let mut repeat = join(&learner, &voter);
     let output = repeat

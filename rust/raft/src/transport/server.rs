@@ -4050,6 +4050,57 @@ mod tests {
         registry.shutdown().released().await;
     }
 
+    /// A member that waits for a zone's leader asks the zone's voters for
+    /// their cluster information to have their replicas running: the answer
+    /// comes from the zone's own Raft node, which the node opens for it.
+    #[tokio::test]
+    async fn cluster_information_is_answered_by_the_zone_it_opens_for_the_answer() {
+        use crate::raft::ZoneLoadPolicy;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let earlier = ZoneRaftRegistry::new(tmp.path().into(), 1);
+        for zone in ["corp", "idle"] {
+            earlier.create_zone(zone, &runtime).unwrap();
+        }
+        earlier.shutdown().released().await;
+        drop(earlier);
+
+        let registry = Arc::new(ZoneRaftRegistry::new(tmp.path().into(), 1));
+        assert_eq!(registry.index_persisted_zones().unwrap(), 2);
+        registry.arm_materialization(runtime, ZoneLoadPolicy::OnDemand);
+        let api = ZoneApiServiceImpl {
+            registry: registry.clone(),
+            blob_fetcher_slot: None,
+            search_capabilities_slot: None,
+            ca_issuer_slot: None,
+            key_minter_slot: None,
+            foreign_ca_registrar_slot: None,
+            session_mint_admin_slot: None,
+            local_node_renewer_slot: None,
+        };
+        let ask = |zone: &str| {
+            api.get_cluster_info(Request::new(GetClusterInfoRequest {
+                zone_id: zone.to_string(),
+            }))
+        };
+        assert!(registry.resident_zones().is_empty());
+
+        let answer = ask("corp").await.unwrap().into_inner();
+        assert_eq!(answer.node_id, registry.node_id_for_zone("corp"));
+        // The zone that was asked about runs; the node's other zone stays closed.
+        assert_eq!(registry.resident_zones(), vec!["corp".to_string()]);
+
+        // A zone the node does not hold is not found, and nothing opens for it.
+        assert_eq!(
+            ask("missing").await.unwrap_err().code(),
+            tonic::Code::NotFound
+        );
+        assert_eq!(registry.resident_zones(), vec!["corp".to_string()]);
+        registry.shutdown().released().await;
+    }
+
     #[tokio::test]
     async fn a_peers_message_waits_for_the_recorded_deletions_before_it_opens_a_zone() {
         use crate::raft::ZoneLoadPolicy;

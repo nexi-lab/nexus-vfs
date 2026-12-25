@@ -6,7 +6,7 @@ pub(crate) const PROPOSAL_TIMEOUT_SECS: u64 = 10;
 /// How long a proposal waits for its zone to name a leader: the longest
 /// election wait twice, and a second for the rounds of votes.
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) const LEADER_DISCOVERY_TIMEOUT: std::time::Duration = super::node::LONGEST_ELECTION_WAIT
+pub(super) const LEADER_DISCOVERY_TIMEOUT: std::time::Duration = super::node::LONGEST_ELECTION_WAIT
     .saturating_mul(2)
     .saturating_add(std::time::Duration::from_secs(1));
 

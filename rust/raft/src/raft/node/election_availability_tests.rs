@@ -1,5 +1,5 @@
 use super::{
-    test_cluster::{campaign, node, Cluster},
+    test_cluster::{campaign, node, poll, Cluster},
     Command, CommandResult, RaftConfig, RaftMsg, ZoneConsensus,
 };
 use crate::raft::state_machine::FullStateMachine;
@@ -193,6 +193,82 @@ async fn a_member_late_for_its_round_counts_one_tick_after_what_it_was_sent() {
     assert_eq!(driver.raw_node.raft.state, StateRole::Follower);
     assert_eq!(driver.raw_node.raft.leader_id, 2);
     assert_eq!(driver.raw_node.raft.election_elapsed, 1);
+}
+
+/// A learner cannot campaign. Its local operations wait for a leader while
+/// the zone names none, or names one that has been silent for an election
+/// timeout. A voter in the same position campaigns.
+#[cfg(all(feature = "grpc", has_protos))]
+#[tokio::test]
+async fn a_learner_waits_for_a_leader_its_local_operations_cannot_hear() {
+    let member = |id: u64| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = RaftStorage::open(dir.path()).unwrap();
+        storage
+            .write(LogWrite::conf_state(&ConfState {
+                voters: vec![2, 3],
+                learners: vec![1],
+                ..Default::default()
+            }))
+            .unwrap();
+        let store = RedbStore::open(dir.path().join("sm")).unwrap();
+        let config = RaftConfig {
+            id,
+            skip_bootstrap: true,
+            ..Default::default()
+        };
+        let state = FullStateMachine::new(&store).unwrap();
+        let (handle, driver) = ZoneConsensus::new(config, storage, state, None).unwrap();
+        (dir, handle, driver)
+    };
+    let (_dir, learner, mut driver) = member(1);
+    let silence = driver.raw_node.raft.election_timeout();
+
+    // No local operation waits.
+    assert!(!driver.learner_waits_for_a_leader());
+
+    // A forwarded operation waits and the zone names no leader.
+    let forwarded = learner.leader_demand.hold();
+    assert!(driver.learner_waits_for_a_leader());
+
+    // The leader is heard.
+    let mut heartbeat = Message::default();
+    heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+    heartbeat.from = 2;
+    heartbeat.to = 1;
+    heartbeat.term = 1;
+    learner
+        .msg_tx
+        .try_send(RaftMsg::Step { msg: heartbeat })
+        .unwrap();
+    driver.process_messages();
+    driver.advance().await.unwrap();
+    assert_eq!(driver.raw_node.raft.leader_id, 2);
+    assert!(!driver.learner_waits_for_a_leader());
+
+    // The zone still names its leader, silent for an election timeout.
+    driver.raw_node.raft.election_elapsed = silence - 1;
+    assert!(!driver.learner_waits_for_a_leader());
+    driver.raw_node.raft.election_elapsed = silence;
+    assert_eq!(driver.raw_node.raft.leader_id, 2);
+    assert!(driver.learner_waits_for_a_leader());
+
+    // The forwarded operation returns, and a quorum read waits in its place.
+    drop(forwarded);
+    assert!(!driver.learner_waits_for_a_leader());
+    let mut read = Box::pin(learner.leader_commit_index());
+    assert!(poll(&mut read).is_pending());
+    driver.process_messages();
+    driver.advance().await.unwrap();
+    assert!(driver.raw_node.raft.election_elapsed >= silence);
+    assert!(driver.learner_waits_for_a_leader());
+    drop(read);
+
+    // A voter with a waiting operation and no leader campaigns for itself.
+    let (_dir, voter, driver) = member(2);
+    let _forwarded = voter.leader_demand.hold();
+    assert_eq!(driver.raw_node.raft.leader_id, 0);
+    assert!(!driver.learner_waits_for_a_leader());
 }
 
 /// A zone's only voter that gave up its term has nobody to hear from. Its
