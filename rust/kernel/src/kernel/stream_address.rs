@@ -141,17 +141,13 @@ impl Kernel {
             let target = match target {
                 Some(target) => Some(target),
                 None => {
-                    let entry = match route.as_ref() {
-                        Some(route) => {
-                            Self::with_captured_metastore_route(route, |ms| ms.get(&path))
-                                .transpose()
-                                .map_err(|e| {
-                                    KernelError::from_metastore(&e, format!("path metadata: {e}"))
-                                })?
-                                .flatten()
-                        }
-                        None => self.metastore_get(&path).ok().flatten(),
-                    };
+                    let entry = self
+                        .with_selected_metastore(route.as_ref(), |ms| ms.get(&path))
+                        .transpose()
+                        .map_err(|e| {
+                            KernelError::from_metastore(&e, format!("path metadata: {e}"))
+                        })?
+                        .flatten();
                     match entry {
                         Some(entry) => Self::dt_link_target(&path, &entry)?.map(str::to_owned),
                         None => None,

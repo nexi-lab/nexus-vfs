@@ -257,7 +257,9 @@ pub enum PathLocation {
 }
 
 impl PathLocation {
-    fn local(self) -> Result<Option<RouteResult>, crate::meta_store::MetaStoreError> {
+    /// The route this node serves the path from. A mount that another volume
+    /// serves has none here, and that is the error.
+    pub(crate) fn local(self) -> Result<Option<RouteResult>, crate::meta_store::MetaStoreError> {
         match self {
             Self::Local(route) => Ok(route),
             Self::Remote(mount) => Err(crate::meta_store::MetaStoreError::Unavailable(format!(

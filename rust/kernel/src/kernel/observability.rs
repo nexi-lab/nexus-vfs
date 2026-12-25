@@ -111,10 +111,20 @@ impl Kernel {
     /// sys_watch — block until a file event matching the pattern arrives, or timeout.
     /// Tier 1 syscall (inotify equivalent). Returns matching FileEvent or None on timeout.
     pub fn sys_watch(&self, pattern: &str, timeout_ms: u64) -> Option<FileEvent> {
-        if self
-            .sys_stat(pattern, contracts::ROOT_ZONE_ID)
-            .is_some_and(|entry| entry.entry_type == crate::meta_store::DT_STREAM)
-        {
+        let stream = match self.try_stat(pattern, contracts::ROOT_ZONE_ID) {
+            Ok(entry) => {
+                entry.is_some_and(|entry| entry.entry_type == crate::meta_store::DT_STREAM)
+            }
+            // The entry could not be observed, so this call cannot tell a
+            // stream from a pattern. It receives the events published under
+            // the visible path; an append applied from a peer wakes by
+            // address, so the call then ends at its timeout like an idle watch.
+            Err(error) => {
+                tracing::warn!(%error, pattern, "sys_watch: the watched entry was not observed");
+                false
+            }
+        };
+        if stream {
             match self.stream_address(pattern, contracts::ROOT_ZONE_ID) {
                 Ok(address) => {
                     return self
@@ -125,10 +135,6 @@ impl Kernel {
                             event
                         });
                 }
-                // Without a selected address this call can only receive events
-                // published under the visible path. An append applied from a
-                // peer wakes by address, so the call then ends at its timeout
-                // like an idle watch.
                 Err(error) => {
                     tracing::warn!(%error, pattern, "sys_watch: route selection failed");
                 }
@@ -139,8 +145,8 @@ impl Kernel {
 
     /// Wake any `sys_watch` parked on `path` — one of the two replica-side
     /// (apply) wake primitives for cross-machine A2A (§A); its twin,
-    /// [`Self::wake_stream_waiters`], wakes the DT_STREAM blocking tail that
-    /// the A2A mailbox actually uses.
+    /// [`Self::wake_stream_waiters_in_zone`], wakes the DT_STREAM blocking
+    /// tail that the A2A mailbox actually uses.
     ///
     /// On the node that ran the write syscall, `dispatch_observers` already
     /// fires `notify_match` inline. But on a **replica** the local syscall
@@ -166,34 +172,19 @@ impl Kernel {
     }
 
     /// Wake any `StreamReadAt`-blocking reader parked on the DT_STREAM at
-    /// `path` — the replica-side (apply) wake for the OTHER cross-machine
-    /// wait primitive.
+    /// `path` of `zone` — the replica-side (apply) wake for the OTHER
+    /// cross-machine wait primitive, and the twin of [`Self::wake_file_watch`].
     ///
-    /// Twin of [`Self::wake_file_watch`]. A DT_STREAM mailbox tail
-    /// (`stream_read_at_blocking` → `StreamManager::read_at_blocking` — the
-    /// primitive the A2A mailbox tail and hydra's `watch` use) parks on the
-    /// StreamManager per-path condvar, NOT the `FileWatchRegistry`. On the
-    /// writer node the local write path signals that condvar inline; on a
-    /// **replica** the entry lands via the raft apply loop, so the
-    /// stream-wakeup observer must signal it here after the entry is durably
-    /// applied. Cheap + non-blocking (one `DashMap` get + a condvar notify);
-    /// a no-op when no reader is parked on `path`.
+    /// A DT_STREAM mailbox tail (`stream_read_at_blocking` →
+    /// `StreamManager::read_at_blocking` — the primitive the A2A mailbox tail
+    /// and hydra's `watch` use) parks on the StreamManager per-path condvar,
+    /// NOT the `FileWatchRegistry`. On the writer node the local write path
+    /// signals that condvar inline; on a **replica** the entry lands via the
+    /// raft apply loop, so the stream-wakeup observer signals it here after
+    /// the entry is durably applied. Cheap + non-blocking (one `DashMap` get +
+    /// a condvar notify); a no-op when no reader is parked.
     ///
-    /// A reader parks at a selected address. When the route selection does not
-    /// complete no address is known, so nothing is woken and the reader's own
-    /// timeout bounds its wait.
-    pub fn wake_stream_waiters(&self, path: &str) {
-        match self.stream_address(path, contracts::ROOT_ZONE_ID) {
-            Ok(address) => {
-                self.stream_manager.wake_waiters(&address.key());
-            }
-            Err(error) => {
-                tracing::warn!(%error, path, "wake_stream_waiters: route selection failed");
-            }
-        }
-    }
-
-    /// Apply-side notification: `path` is already relative to the committed zone.
+    /// `path` is already relative to the committed zone.
     /// Never route or read the metastore while the Raft apply lock is held.
     pub fn wake_stream_waiters_in_zone(&self, path: &str, zone: &str) {
         let key = super::StreamAddress {

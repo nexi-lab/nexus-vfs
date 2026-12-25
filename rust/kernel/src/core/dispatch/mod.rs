@@ -403,12 +403,10 @@ impl Permission {
 /// * Return `Ok(())` for allow, `Err(KernelError::PermissionDenied(_))`
 ///   for deny.  Any other error is treated as an internal policy
 ///   failure and equally denies.
-/// * `route` is `Some` when the syscall body has already resolved the
-///   VFSRouter entry for `path` (the common case for I/O syscalls) and
-///   `None` otherwise.  Impls should prefer `route.zone_id` when
-///   present to avoid a redundant `VFSRouter::try_route` call — the
-///   `check_permission_with_route` kernel hook wires this per-syscall
-///   so path→zone extraction happens exactly once per request.
+/// * `route` is the mount that owns `path`, and `route.zone_id` the zone
+///   whose policy decides. The gate (`check_permission_with_route`) takes
+///   it from the syscall body or selects it, so `None` says that no mount
+///   covers the path and an impl never selects a route of its own.
 /// * Runs on every syscall on gate-armed profiles. Checks must use the
 ///   current identity, grants, owning zone and requested permission;
 ///   the hot-path budget is on the order of hundreds of nanoseconds.

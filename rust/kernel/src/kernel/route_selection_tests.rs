@@ -6,8 +6,13 @@ use std::collections::BTreeMap;
 
 use super::conditional_content::ConditionalContentError;
 use super::*;
-use crate::meta_store::{FileMetadata, MetaStoreError, MetadataVisibility, VisibilityError};
-use crate::vfs_router::{AppliedMount, MountDeclarations, MountNamespace, ZoneImage};
+use crate::meta_store::{
+    FileMetadata, MetaStore, MetaStoreError, MetadataVisibility, VisibilityError,
+};
+use crate::vfs_router::{
+    AppliedMount, MountBinding, MountDeclarations, MountNamespace, MountedStorage, PathLocation,
+    ZoneImage,
+};
 use crate::{Permission, PermissionProvider};
 
 const ROOT: &str = contracts::ROOT_ZONE_ID;
@@ -35,6 +40,15 @@ fn declare_mount_of_a_replica_that_is_behind(kernel: &Kernel) {
 /// Root declares `/agents` as a mount of zone `library`, and opening that
 /// zone on this node ends with `refusal`.
 fn declare_mount_of_a_zone_that_refuses(kernel: &Kernel, refusal: fn(&str) -> MetaStoreError) {
+    declare_mount_of_a_zone(kernel, move |zone| Err(refusal(zone)));
+}
+
+/// Root declares `/agents` as a mount of zone `library`, and `open` says what
+/// this node holds of that zone.
+fn declare_mount_of_a_zone(
+    kernel: &Kernel,
+    open: impl Fn(&str) -> Result<ZoneImage, MetaStoreError> + Send + Sync + 'static,
+) {
     let root = Arc::new(MountDeclarations::default());
     root.replace(BTreeMap::from([(
         "/agents".to_owned(),
@@ -46,7 +60,7 @@ fn declare_mount_of_a_zone_that_refuses(kernel: &Kernel, refusal: fn(&str) -> Me
             if zone == ROOT {
                 return Ok(ZoneImage::Ready(root.clone()));
             }
-            Err(refusal(zone))
+            open(zone)
         }),
     );
     assert!(kernel
@@ -54,6 +68,41 @@ fn declare_mount_of_a_zone_that_refuses(kernel: &Kernel, refusal: fn(&str) -> Me
         .mount_namespace
         .set(Arc::new(namespace))
         .is_ok());
+}
+
+/// The mounted zone is open on this node and keeps its rows in the returned
+/// store, which is neither the default metastore nor an entry of the mount
+/// table.
+fn mounted_in_its_own_store() -> (Kernel, Arc<LocalMetaStore>) {
+    let kernel = Kernel::new();
+    let store = Arc::new(LocalMetaStore::in_memory().unwrap());
+    let rows = store.clone();
+    let image = Arc::new(MountDeclarations::for_store(
+        Default::default(),
+        None,
+        Box::new(move |_, _| {
+            Ok(MountedStorage {
+                metadata: rows.clone(),
+                publisher: None,
+            })
+        }),
+    ));
+    image.replace(BTreeMap::new());
+    declare_mount_of_a_zone(&kernel, move |_| Ok(ZoneImage::Ready(image.clone())));
+    (kernel, store)
+}
+
+/// Another member serves the mounted zone's volume.
+fn served_by_another_member() -> Kernel {
+    let kernel = Kernel::new();
+    declare_mount_of_a_zone(&kernel, |_| {
+        Ok(ZoneImage::Remote(MountBinding {
+            parent_id: [1; 16],
+            generation: 1,
+            target_id: [2; 16],
+        }))
+    });
+    kernel
 }
 
 /// The operation stopped at the selection and kept its receipt.
@@ -147,14 +196,144 @@ fn opening_a_stream_does_not_answer_from_a_default_store_inode() {
     assert!(!kernel.stream_manager.has(INBOX));
 }
 
+/// A pipe or stream exists with its inode. One whose inode is refused is not
+/// left registered, so the creation can be asked again.
 #[test]
-fn writing_a_stream_inode_reports_the_receipt_and_writes_nothing() {
-    let kernel = behind();
-    refused(kernel.write_stream_inode_at(INBOX, ROOT, 4096));
-    assert!(default_row(&kernel, INBOX).is_none());
+fn a_refused_inode_leaves_no_pipe_or_stream_registered() {
+    let kernel = Kernel::new();
+    kernel.release_metastores();
+    for _ in 0..2 {
+        match kernel.create_pipe(LOCAL, 64) {
+            Err(KernelError::IOError(message)) => assert!(message.contains("metastore wired")),
+            other => panic!("expected the refused inode, got {other:?}"),
+        }
+        assert!(!kernel.has_pipe(LOCAL));
+        match kernel.setattr_pipe(LOCAL, 64, "memory", None, None, ROOT) {
+            Err(KernelError::IOError(message)) => assert!(message.contains("metastore wired")),
+            other => panic!("expected the refused inode, got {other:?}"),
+        }
+        assert!(!kernel.has_pipe(LOCAL));
+        match kernel.create_stream(LOCAL, 4096) {
+            Err(KernelError::IOError(message)) => assert!(message.contains("metastore wired")),
+            other => panic!("expected the refused inode, got {other:?}"),
+        }
+        assert!(!kernel.stream_manager.has(LOCAL));
+        match kernel.setattr_stream(LOCAL, 4096, "memory", ROOT) {
+            Err(KernelError::IOError(message)) => assert!(message.contains("metastore wired")),
+            other => panic!("expected the refused inode, got {other:?}"),
+        }
+        assert!(!kernel.stream_manager.has(LOCAL));
+    }
+}
 
-    let kernel = behind_without_default_store();
-    refused(kernel.write_stream_inode_at(INBOX, ROOT, 4096));
+/// The inode goes first, so a pipe whose inode cannot be deleted is still the
+/// pipe it was.
+#[test]
+fn a_refused_destroy_leaves_the_pipe_registered() {
+    let kernel = Kernel::new();
+    kernel.create_pipe(LOCAL, 64).unwrap();
+    kernel.release_metastores();
+    assert!(kernel.destroy_pipe(LOCAL).is_err());
+    assert!(kernel.has_pipe(LOCAL));
+}
+
+/// A pipe's buffer lives in this process and its inode outlives it.
+#[test]
+fn destroying_a_pipe_that_kept_only_its_inode_removes_the_inode() {
+    let kernel = Kernel::new();
+    kernel.create_pipe(LOCAL, 64).unwrap();
+    kernel.pipe_manager.destroy(LOCAL).unwrap();
+    kernel.destroy_pipe(LOCAL).unwrap();
+    assert!(default_row(&kernel, LOCAL).is_none());
+    assert!(matches!(
+        kernel.destroy_pipe(LOCAL),
+        Err(KernelError::PipeNotFound(_))
+    ));
+
+    // The same through the syscall, which deletes in the store it read from.
+    let (kernel, mounted) = mounted_in_its_own_store();
+    let pipe = "/agents/pipe";
+    kernel.create_pipe(pipe, 64).unwrap();
+    kernel.pipe_manager.destroy(pipe).unwrap();
+    let request = UnlinkRequest {
+        path: pipe.to_owned(),
+        recursive: false,
+    };
+    let unlinked = kernel.sys_unlink(&[request], &caller()).pop().unwrap();
+    let unlinked = unlinked.unwrap();
+    assert!(unlinked.hit);
+    assert_eq!(unlinked.entry_type, DT_PIPE);
+    assert!(mounted.get(pipe).unwrap().is_none());
+}
+
+/// The selection names the store. A row below a mount is kept in the store of
+/// the route that was selected, whatever the mount table or the default
+/// metastore hold under the same spelling.
+#[test]
+fn rows_below_a_mount_are_kept_in_the_store_of_the_selected_route() {
+    let (kernel, mounted) = mounted_in_its_own_store();
+    let row = |path: &str| mounted.get(path).unwrap();
+
+    let fresh = "/agents/fresh";
+    kernel
+        .metastore_put(fresh, stream_row(&kernel, fresh))
+        .unwrap();
+    assert_eq!(row(fresh).unwrap().entry_type, DT_STREAM);
+    assert_eq!(
+        kernel.metastore_get(fresh).unwrap().unwrap().entry_type,
+        DT_STREAM
+    );
+    kernel
+        .metastore_set_file_metadata(fresh, "owner", "alice".into())
+        .unwrap();
+    assert_eq!(
+        kernel.metastore_get_file_metadata(fresh, "owner").unwrap(),
+        Some("alice".into())
+    );
+    // One request may name paths below different mounts.
+    default_store(&kernel)
+        .put(LOCAL, stream_row(&kernel, LOCAL))
+        .unwrap();
+    kernel
+        .metastore_set_file_metadata(LOCAL, "owner", "bob".into())
+        .unwrap();
+    assert_eq!(
+        kernel
+            .metastore_get_file_metadata_bulk(&[fresh.into(), LOCAL.into()], "owner")
+            .unwrap(),
+        [
+            (fresh.to_owned(), Some("alice".to_owned())),
+            (LOCAL.to_owned(), Some("bob".to_owned())),
+        ]
+    );
+
+    kernel.create_pipe("/agents/pipe", 64).unwrap();
+    assert_eq!(row("/agents/pipe").unwrap().entry_type, DT_PIPE);
+    kernel.destroy_pipe("/agents/pipe").unwrap();
+    assert!(row("/agents/pipe").is_none());
+
+    assert!(
+        kernel
+            .setattr_create_dir("/agents/dir", ROOT)
+            .unwrap()
+            .created
+    );
+    assert_eq!(row("/agents/dir").unwrap().entry_type, DT_DIR);
+    assert!(
+        !kernel
+            .setattr_create_dir("/agents/dir", ROOT)
+            .unwrap()
+            .created
+    );
+
+    kernel.create_stream(INBOX, 4096).unwrap();
+    assert_eq!(row(INBOX).unwrap().entry_type, DT_STREAM);
+    kernel.destroy_stream(INBOX).unwrap();
+    assert!(row(INBOX).is_none());
+
+    for path in [fresh, "/agents/pipe", "/agents/dir", INBOX] {
+        assert!(default_row(&kernel, path).is_none(), "{path}");
+    }
 }
 
 #[test]
@@ -233,9 +412,10 @@ fn metastore_proxies_report_the_receipt_and_leave_the_default_store_alone() {
     assert!(seeded.is_some());
 
     refused(kernel.metastore_get(INBOX));
-    refused(kernel.metastore_delete(INBOX));
     refused(kernel.metastore_set_file_metadata(INBOX, "owner", "alice".into()));
     refused(kernel.metastore_get_file_metadata(INBOX, "owner"));
+    refused(kernel.metastore_get_file_metadata_bulk(&[LOCAL.into(), INBOX.into()], "owner"));
+    refused(kernel.destroy_pipe(INBOX));
     assert_eq!(default_row(&kernel, INBOX), seeded);
     assert_eq!(
         default_store(&kernel)
@@ -254,8 +434,8 @@ fn metastore_proxies_report_the_receipt_and_leave_the_default_store_alone() {
 
     let kernel = behind_without_default_store();
     refused(kernel.metastore_get(INBOX));
-    refused(kernel.metastore_delete(INBOX));
     refused(kernel.metastore_put(INBOX, stream_row(&kernel, INBOX)));
+    refused(kernel.destroy_pipe(INBOX));
     refused(kernel.setattr_create_dir("/agents/dir", ROOT));
 }
 
@@ -296,6 +476,74 @@ fn the_permission_provider_is_not_asked_about_an_unselected_route() {
         .check_permission(LOCAL, Permission::Read, &caller())
         .unwrap();
     assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// A mount that another member serves has an owner: the zone its selection
+/// names. A read is decided by that zone's policy, so a listing can name the
+/// mount. Every other operation needs the route this node does not hold.
+#[test]
+fn a_read_of_a_mount_another_member_serves_is_decided_by_its_owning_zone() {
+    #[derive(Default)]
+    struct Published {
+        routed: AtomicUsize,
+        owners: parking_lot::Mutex<Vec<String>>,
+    }
+    struct Policy(Arc<Published>, bool);
+    impl PermissionProvider for Policy {
+        fn check(
+            &self,
+            _path: &str,
+            _route: Option<&crate::vfs_router::RouteResult>,
+            _permission: Permission,
+            _ctx: &OperationContext,
+        ) -> Result<(), KernelError> {
+            self.0.routed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn check_published_read(
+            &self,
+            path: &str,
+            owner_zone: &str,
+            _ctx: &OperationContext,
+        ) -> Result<(), KernelError> {
+            self.0.owners.lock().push(owner_zone.to_owned());
+            if self.1 {
+                Ok(())
+            } else {
+                Err(KernelError::PermissionDenied(path.to_owned()))
+            }
+        }
+    }
+
+    let kernel = served_by_another_member();
+    assert!(matches!(
+        kernel.vfs_router.locate_path(INBOX, ROOT),
+        Ok(PathLocation::Remote(mount)) if mount.target_zone == "library"
+    ));
+    let asked = Arc::new(Published::default());
+    for allows in [true, false] {
+        kernel.set_permission_provider(Arc::new(
+            Box::new(Policy(asked.clone(), allows)) as Box<dyn PermissionProvider>
+        ));
+        let read = kernel.check_metadata_permission(INBOX, Permission::Read, &caller());
+        if allows {
+            read.unwrap();
+        } else {
+            assert!(matches!(read, Err(KernelError::PermissionDenied(_))));
+        }
+        match kernel.check_permission(INBOX, Permission::Write, &caller()) {
+            Err(KernelError::WouldBlock(message)) => {
+                assert!(
+                    message.contains("selects remote volume 'library'"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected the selection's outcome, got {other:?}"),
+        }
+    }
+    assert_eq!(*asked.owners.lock(), ["library", "library"]);
+    assert_eq!(asked.routed.load(Ordering::SeqCst), 0);
 }
 
 #[test]

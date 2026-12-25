@@ -463,9 +463,10 @@ impl Kernel {
     ///
     /// The §13 gate + delegation to the pure `ipc` mechanism, so the external
     /// stream-read RPC funnels through the kernel gate the same way `sys_read`
-    /// does — `Kernel::stream_read_at` stays authz-free mechanism. Semantics
-    /// match the pre-gate handler exactly: a non-blocking miss is `Ok(None)`
-    /// (eof/empty); a blocking timeout is the `stream_read_at_blocking` error.
+    /// does — `Kernel::stream_read_at` stays authz-free mechanism. A
+    /// non-blocking miss is `Ok(None)` (eof/empty), and `WouldBlock` is a
+    /// blocking wait that ended with no frame. A stream whose address did not
+    /// resolve is neither, and is an error of another kind.
     pub fn sys_stream_read_at(
         &self,
         path: &str,
@@ -1621,11 +1622,7 @@ impl Kernel {
         }))?;
 
         // 2. Route (check write access)
-        let route = match self
-            .vfs_router
-            .try_route(path, &ctx.zone_id)
-            .map_err(|error| KernelError::from_metastore(&error, error.to_string()))?
-        {
+        let route = match self.select_route(path, &ctx.zone_id)? {
             Some(r) => self.capture_metastore_route(r),
             None => return miss(0),
         };
@@ -1816,8 +1813,8 @@ impl Kernel {
         // 4. Entry-type dispatch
         match entry.entry_type {
             DT_PIPE => {
-                // Destroy pipe buffer + metastore/dcache cleanup (Rust-native)
-                let _ = self.destroy_pipe(path);
+                // The inode was read through this route, so it is deleted there.
+                self.destroy_pipe_at(Some(&route), path)?;
                 return Ok(SysUnlinkResult {
                     hit: true,
                     entry_type: DT_PIPE,
@@ -1828,8 +1825,8 @@ impl Kernel {
                 });
             }
             DT_STREAM => {
-                // Destroy stream buffer + metastore/dcache cleanup (Rust-native)
-                self.destroy_stream_in_zone(path, &ctx.zone_id)?;
+                // The inode was read through this route, so it is deleted there.
+                self.destroy_stream_at(Some(&route), path, &ctx.zone_id)?;
                 return Ok(SysUnlinkResult {
                     hit: true,
                     entry_type: DT_STREAM,
@@ -2058,19 +2055,11 @@ impl Kernel {
         }))?;
 
         // 2. Route both
-        let old_route = match self
-            .vfs_router
-            .try_route(old_path, &ctx.zone_id)
-            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
-        {
+        let old_route = match self.select_route(old_path, &ctx.zone_id)? {
             Some(route) => self.capture_metastore_route(route),
             None => return miss(),
         };
-        let new_route = match self
-            .vfs_router
-            .try_route(new_path, &ctx.zone_id)
-            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
-        {
+        let new_route = match self.select_route(new_path, &ctx.zone_id)? {
             Some(route) => self.capture_metastore_route(route),
             None => return miss(),
         };
@@ -2235,17 +2224,16 @@ impl Kernel {
         // whose `insert` overwrites. Anything involving a directory is refused
         // with the errno POSIX specifies, because a directory's children live
         // under its key prefix and replacing it would strand every one of them.
-        let new_meta = self
-            .with_metastore(&new_route.mount_point, |ms| ms.get(new_path).ok().flatten())
-            .flatten();
+        let new_meta =
+            Self::with_captured_metastore_route(&new_route, |ms| ms.get(new_path).ok().flatten())
+                .flatten();
         let new_is_dir = match &new_meta {
             Some(m) => m.entry_type == DT_DIR,
-            None => self
-                .with_metastore(&new_route.mount_point, |ms| {
-                    let prefix = format!("{}/", new_path.trim_end_matches('/'));
-                    ms.list(&prefix).map(|v| !v.is_empty()).unwrap_or(false)
-                })
-                .unwrap_or(false),
+            None => Self::with_captured_metastore_route(&new_route, |ms| {
+                let prefix = format!("{}/", new_path.trim_end_matches('/'));
+                ms.list(&prefix).map(|v| !v.is_empty()).unwrap_or(false)
+            })
+            .unwrap_or(false),
         };
         let replacing = new_meta.is_some() || new_is_dir;
 
@@ -2328,16 +2316,15 @@ impl Kernel {
 
             // Commit metadata after PAS bytes are moved (or immediately for CAS).
             // Use full VFS paths — metastore entries written by sys_write use full paths.
-            let rename_result = self
-                .with_metastore(&old_route.mount_point, |ms| {
-                    ms.rename_path(old_path, new_path, !old_route.is_cas)
-                })
-                .ok_or_else(|| {
-                    KernelError::IOError(format!(
-                        "sys_rename: no metastore for {}",
-                        old_route.mount_point
-                    ))
-                })?;
+            let rename_result = Self::with_captured_metastore_route(&old_route, |ms| {
+                ms.rename_path(old_path, new_path, !old_route.is_cas)
+            })
+            .ok_or_else(|| {
+                KernelError::IOError(format!(
+                    "sys_rename: no metastore for {}",
+                    old_route.mount_point
+                ))
+            })?;
             if let Err(meta_err) = rename_result {
                 // PAS: bytes already moved to new path — try to roll back so the
                 // file is accessible again. If rollback also fails, report both
@@ -3029,10 +3016,7 @@ impl Kernel {
             if parent.is_empty() {
                 break;
             }
-            let route = self
-                .vfs_router
-                .try_route(parent, &ctx.zone_id)
-                .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+            let route = self.select_route(parent, &ctx.zone_id)?;
             if let Some(route) = &route {
                 let (_, surface) =
                     crate::vfs_router::extract_zone_from_canonical(&route.mount_point);

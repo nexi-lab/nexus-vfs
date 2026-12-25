@@ -5,8 +5,8 @@
 
 use std::sync::Arc;
 
+use crate::core::vfs_router::RouteResult;
 use crate::extensions::llm_streaming::StreamSink;
-use crate::meta_store::DT_PIPE;
 
 use super::{pipe_mgr_err, stream_mgr_err, Kernel, KernelError, OperationContext};
 
@@ -18,34 +18,46 @@ impl Kernel {
     /// PipeManager owns the buffer; Kernel persists DT_PIPE inode so
     /// sys_read/sys_write dispatch to IPC fast-path.
     pub fn create_pipe(&self, path: &str, capacity: usize) -> Result<(), KernelError> {
+        let route = self.select_route(path, contracts::ROOT_ZONE_ID)?;
+        self.create_pipe_at(route.as_ref(), path, capacity)
+    }
+
+    /// Create the buffer and its inode on a completed selection.
+    pub(super) fn create_pipe_at(
+        &self,
+        route: Option<&RouteResult>,
+        path: &str,
+        capacity: usize,
+    ) -> Result<(), KernelError> {
         self.pipe_manager
             .create(path, capacity)
             .map_err(pipe_mgr_err)?;
-
-        let meta = self.build_metadata(
-            path,
-            contracts::ROOT_ZONE_ID,
-            DT_PIPE,
-            capacity as u64,
-            None,
-            0,
-            1,
-            None,
-            None,
-            None,
-        );
-        self.metastore_put(path, meta)?;
-
-        Ok(())
+        self.keep_pipe_with_inode(route, path, capacity)
     }
 
-    /// Destroy a pipe buffer.
+    /// Destroy a pipe: its inode, then its buffer.
     pub fn destroy_pipe(&self, path: &str) -> Result<(), KernelError> {
-        self.pipe_manager.destroy(path).map_err(pipe_mgr_err)?;
+        let route = self.select_route(path, contracts::ROOT_ZONE_ID)?;
+        self.destroy_pipe_at(route.as_ref(), path)
+    }
 
-        self.metastore_delete(path)?;
-
-        Ok(())
+    /// Destroy a pipe on a completed selection. The inode goes first, so a
+    /// refused delete leaves the pipe as it was. The buffer lives in this
+    /// process and the inode outlives it, so a pipe that had only its inode
+    /// is destroyed too.
+    pub(super) fn destroy_pipe_at(
+        &self,
+        route: Option<&RouteResult>,
+        path: &str,
+    ) -> Result<(), KernelError> {
+        let had_inode = self
+            .with_selected_metastore(route, |ms| ms.delete(path))
+            .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?
+            .map_err(|e| KernelError::from_metastore(&e, format!("pipe inode: {e}")))?;
+        match self.pipe_manager.destroy(path) {
+            Err(crate::pipe_manager::PipeManagerError::NotFound(_)) if had_inode => Ok(()),
+            outcome => outcome.map_err(pipe_mgr_err),
+        }
     }
 
     /// Close a pipe (signal close, keep in registry for drain).
@@ -120,14 +132,13 @@ impl Kernel {
 
     /// Create a stream buffer in the IPC registry.
     pub fn create_stream(&self, path: &str, capacity: usize) -> Result<(), KernelError> {
-        let address = self.stream_address(path, contracts::ROOT_ZONE_ID)?;
+        let route = self.select_route(path, contracts::ROOT_ZONE_ID)?;
+        let address =
+            super::StreamAddress::from_route(path, contracts::ROOT_ZONE_ID, route.as_ref());
         self.stream_manager
             .create(&address.key(), capacity)
             .map_err(stream_mgr_err)?;
-
-        self.write_stream_inode(path, capacity)?;
-
-        Ok(())
+        self.keep_stream_with_inode(route.as_ref(), &address, path, capacity)
     }
 
     /// Destroy a stream buffer.
@@ -137,14 +148,21 @@ impl Kernel {
 
     pub(super) fn destroy_stream_in_zone(&self, path: &str, zone: &str) -> Result<(), KernelError> {
         let route = self.select_route(path, zone)?;
-        let address = super::StreamAddress::from_route(path, zone, route.as_ref());
-        if let Some(route) = route {
-            self.with_metastore_route(&route, |ms| ms.delete(path))
-                .ok_or_else(|| KernelError::IOError("no stream metastore wired".into()))?
-                .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
-        } else {
-            self.metastore_delete(path)?;
-        }
+        self.destroy_stream_at(route.as_ref(), path, zone)
+    }
+
+    /// Destroy a stream on a completed selection: its inode, then this
+    /// node's handle.
+    pub(super) fn destroy_stream_at(
+        &self,
+        route: Option<&RouteResult>,
+        path: &str,
+        zone: &str,
+    ) -> Result<(), KernelError> {
+        let address = super::StreamAddress::from_route(path, zone, route);
+        self.with_selected_metastore(route, |ms| ms.delete(path))
+            .ok_or_else(|| KernelError::IOError("no stream metastore wired".into()))?
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
         match self.stream_manager.destroy(&address.key()) {
             Ok(()) | Err(crate::stream_manager::StreamManagerError::NotFound(_)) => Ok(()),
             Err(error) => Err(stream_mgr_err(error)),

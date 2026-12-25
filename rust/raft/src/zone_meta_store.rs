@@ -1,8 +1,8 @@
 //! Kernel ``MetaStore`` impl backed by a Raft ``ZoneConsensus``.
 //!
 //! Federation mounts install a ``ZoneMetaStore`` on the kernel's per-mount
-//! metastore slot so ``Kernel::with_metastore(mount_point)`` hits the
-//! zone's Raft state machine on cold-dcache lookups. Writes go through
+//! metastore slot so a route selected through the mount hits the zone's
+//! Raft state machine on cold-dcache lookups. Writes go through
 //! ``propose`` (Raft consensus); reads hit the local state machine
 //! directly.
 //!

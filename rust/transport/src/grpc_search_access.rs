@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use kernel::kernel::{validate_path_fast, Kernel, KernelError, OperationContext};
+use kernel::vfs_router::PathLocation;
 use kernel::Permission;
 use nexus_search_common::delegation::from_metadata;
 use nexus_search_common::{
@@ -323,24 +324,29 @@ pub fn search_zone_for_path(
 ) -> Result<String, Status> {
     let path = if path.is_empty() { "/" } else { path };
     validate_path_fast(path).map_err(|error| Status::invalid_argument(error.to_string()))?;
-    Ok(owning_route(router, path, &ctx.zone_id)?
-        .as_ref()
-        .map(|route| route.zone_id.as_str())
-        .unwrap_or(&ctx.zone_id)
-        .to_owned())
+    let owner = owning_location(router, path, &ctx.zone_id)?;
+    Ok(owning_zone(&owner).unwrap_or(&ctx.zone_id).to_owned())
 }
 
 /// Select the mount that owns `path` for an access decision. A selection that
 /// did not complete is refused with its visibility receipt: only a completed
 /// one can say that no mount, and so the caller's own zone, owns the path.
-fn owning_route(
+fn owning_location(
     router: &kernel::vfs_router::VFSRouter,
     path: &str,
     zone: &str,
-) -> Result<Option<kernel::vfs_router::RouteResult>, Status> {
-    router.try_route(path, zone).map_err(|error| {
+) -> Result<PathLocation, Status> {
+    router.locate_path(path, zone).map_err(|error| {
         crate::grpc::stat_status(KernelError::from_metastore(&error, error.to_string()))
     })
+}
+
+/// The zone of the mount that owns the path, whichever member serves it.
+fn owning_zone(owner: &PathLocation) -> Option<&str> {
+    match owner {
+        PathLocation::Local(route) => route.as_ref().map(|route| route.zone_id.as_str()),
+        PathLocation::Remote(mount) => Some(&mount.target_zone),
+    }
 }
 
 fn privileged(ctx: &OperationContext) -> bool {
@@ -425,11 +431,8 @@ impl ReadView {
             };
             validate_path_fast(&path)
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
-            let route = owning_route(&self.kernel.vfs_router_arc(), &path, &self.zone)?;
-            if route
-                .as_ref()
-                .is_some_and(|route| route.zone_id != self.zone)
-            {
+            let owner = owning_location(&self.kernel.vfs_router_arc(), &path, &self.zone)?;
+            if owning_zone(&owner).is_some_and(|zone| zone != self.zone) {
                 return Err(Status::permission_denied(
                     "working set crosses search zones",
                 ));
@@ -468,20 +471,24 @@ impl ReadView {
         {
             return Ok(false);
         }
-        let route = owning_route(&self.kernel.vfs_router_arc(), path, &self.zone)?;
-        if !privileged(&self.ctx)
-            && route
-                .as_ref()
-                .is_some_and(|route| route.zone_id != self.zone)
-        {
+        let owner = owning_location(&self.kernel.vfs_router_arc(), path, &self.zone)?;
+        if !privileged(&self.ctx) && owning_zone(&owner).is_some_and(|zone| zone != self.zone) {
             return Ok(false);
         }
-        match self.kernel.check_permission_with_route(
-            path,
-            route.as_ref(),
-            Permission::Read,
-            &self.ctx,
-        ) {
+        let allowed = match &owner {
+            PathLocation::Local(route) => self.kernel.check_permission_with_route(
+                path,
+                route.as_ref(),
+                Permission::Read,
+                &self.ctx,
+            ),
+            // Another member serves the mount; the owning zone's policy decides.
+            PathLocation::Remote(mount) => {
+                self.kernel
+                    .check_published_read(path, &mount.target_zone, &self.ctx)
+            }
+        };
+        match allowed {
             Ok(()) => Ok(true),
             Err(KernelError::PermissionDenied(_)) => Ok(false),
             Err(error) => Err(Status::internal(format!(

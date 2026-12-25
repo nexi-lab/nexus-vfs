@@ -113,10 +113,10 @@ impl DriverLifecycleCoordinator {
         // on the parent zone fires on each follower's apply, calling
         // `wire_mount_core` so cross-zone routing lands on every node.
         //
-        // `with_metastore(mount_point)` does an exact-match lookup, so
-        // it would NOT find the right (parent) zone — use `try_route()`'s
-        // longest-prefix walk to find the enclosing mount, then write
-        // through that mount's metastore with the full path as the key.
+        // An exact-match lookup of `mount_point` would NOT find the right
+        // (parent) zone — use `try_route()`'s longest-prefix walk to find
+        // the enclosing mount, then write through that mount's metastore
+        // with the full path as the key.
         // Symmetric with `unmount()`: looking up `mount_point` itself
         // routes through an EXISTING mount at that exact path (the
         // remount/rebind case) and would persist the DT_MOUNT row into
@@ -765,7 +765,7 @@ mod dt_mount_idempotency_tests {
         );
 
         // Parent mount carries the leaderless store; the child's persist
-        // routes here via `with_metastore("/shared")`.
+        // routes here through the route selected for `/shared`.
         kernel
             .dlc
             .mount(

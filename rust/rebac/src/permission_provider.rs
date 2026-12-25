@@ -228,11 +228,9 @@ impl RebacPermissionProvider {
 
     /// Extract the effective zone id for the check.
     ///
-    /// Prefer `route.zone_id` when available (the syscall body has
-    /// already resolved the mount → zone mapping — cheaper than a
-    /// re-lookup and correct across zone-remap edge cases).  Fall
-    /// back to `ctx.zone_id` for calls where the router has not
-    /// been consulted yet.
+    /// `route.zone_id` is the zone of the mount the kernel gate selected
+    /// for the path.  A path that no mount covers has no route and is
+    /// checked in `ctx.zone_id`.
     #[inline]
     fn zone_of<'a>(ctx: &'a OperationContext, route: Option<&'a RouteResult>) -> &'a str {
         route.map(|r| r.zone_id.as_str()).unwrap_or(&ctx.zone_id)

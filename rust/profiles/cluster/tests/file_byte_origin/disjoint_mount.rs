@@ -716,6 +716,15 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
         .write_file(catalog_file, b"parent edition", "")
         .await
         .unwrap();
+    // The parent lists its own directory, the mount another member serves
+    // included: the mount has an owning zone, and its policy admits the name.
+    let listed = files.readdir_names("/agents/catalog", "").await.unwrap();
+    for name in ["edition", "books"] {
+        assert!(
+            listed.iter().any(|entry| entry.ends_with(name)),
+            "{name} in {listed:?}"
+        );
+    }
     for (link, destination) in [
         ("index", catalog_file),
         ("catalog", "/agents/catalog"),

@@ -100,8 +100,8 @@ pub struct FileMetadata {
     pub target_subtree: Option<String>,
     /// For `entry_type == DT_LINK (6)`: absolute or workspace-relative
     /// VFS path the link resolves to.  `Some` only when entry_type is
-    /// DT_LINK.  One-hop resolution at `try_route()` time with self-loop
-    /// rejection at `sys_setattr` write time.  See
+    /// DT_LINK.  The syscall that selected the route follows it one hop,
+    /// with self-loop rejection at `sys_setattr` write time.  See
     /// `KERNEL-ARCHITECTURE.html` "DT_LINK — Path-Internal Symlink".
     pub link_target: Option<String>,
     /// User/agent identity that owns this file. Set by the application
