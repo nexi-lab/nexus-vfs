@@ -114,7 +114,7 @@ pub struct MountEntry {
     /// exposes. `None` or `"/"` is the whole zone.
     ///
     /// The other half of a mount's target identity, and it lives here with
-    /// `target_zone_id` because [`VFSRouter::route`] is what turns a caller
+    /// `target_zone_id` because [`VFSRouter::try_route`] is what turns a caller
     /// path into a zone-relative one. Several mounts of ONE zone are
     /// indistinguishable without it: stripping the mount prefix alone maps
     /// `/agents/win-ai` and `/conversations/win-ai` both to `win-ai`, so the
@@ -170,7 +170,7 @@ impl MountEntry {
 
     /// Builder-style setter for the subtree of the target zone this mount
     /// exposes. `"/"` records `None` — the whole zone — so a whole-zone mount
-    /// and a pre-subtree mount are the same thing to [`VFSRouter::route`].
+    /// and a pre-subtree mount are the same thing to [`VFSRouter::try_route`].
     #[must_use]
     pub fn with_target_subtree(mut self, target_subtree: &str) -> Self {
         self.target_subtree = if target_subtree == "/" || target_subtree.is_empty() {
@@ -189,7 +189,7 @@ impl MountEntry {
 }
 
 // ---------------------------------------------------------------------------
-// RouteResult — returned by VFSRouter::route
+// RouteResult — returned by VFSRouter::try_route
 // ---------------------------------------------------------------------------
 
 /// Result of a successful LPM route lookup.
@@ -229,8 +229,7 @@ pub struct RouteResult {
     ///
     /// Carried inline so the syscall hot path does not perform a second
     /// `VFSRouter::get_canonical` lookup just to fetch the metastore Arc
-    /// after `route()` already did one. Same hot-path cost as the legacy
-    /// `route() + dcache.get_entry()` pair.
+    /// after `try_route()` already did one.
     pub metastore: Option<Arc<dyn MetaStore>>,
     /// Per-mount backend Arc, populated from the same DashMap lookup that
     /// produced the routing result. `None` when the mount has no Rust
@@ -989,17 +988,16 @@ impl VFSRouter {
     /// (federation or standalone). Pure routing — access control
     /// (read-only, admin-only, RBAC) lives in rebac, not here.
     ///
-    /// Returns `None` when no mount covers the path. The miss reason is
+    /// `Ok(None)` means no mount covers the path. The miss reason is
     /// always the same ("no mount"), so callers construct their own
     /// caller-shaped error (`KernelError::FileNotFound`,
-    /// `KernelError::PermissionDenied`, …) at the call site — eliminates
-    /// the eager `format!` that the previous `RouteError::NotMounted`
-    /// wrapper paid for every miss, including `.ok()` callers that
-    /// discarded it.
-    pub fn route(&self, path: &str, zone_id: &str) -> Option<RouteResult> {
-        self.try_route(path, zone_id).ok().flatten()
-    }
-
+    /// `KernelError::PermissionDenied`, …) at the call site.
+    ///
+    /// `Err` means this node has no route to give: a zone is still opening,
+    /// mount declarations are not applied yet, the replica is behind, or
+    /// another volume serves the mount ([`Self::locate_path`] names it). It
+    /// never means that the path is unmounted, so a caller reports it and
+    /// does not continue as if no mount covered the path.
     pub fn try_route(
         &self,
         path: &str,
@@ -1246,7 +1244,7 @@ impl VFSRouter {
     }
 
     // Backend-operation dispatch happens at the call site through the
-    // pre-resolved ``RouteResult::backend`` Arc (see ``route()``).  The
+    // pre-resolved ``RouteResult::backend`` Arc (see ``try_route()``).  The
     // syscall layer in ``kernel/io.rs`` always has a fresh ``RouteResult``
     // in scope, so no second DashMap lookup is needed to reach the
     // backend trait method.
@@ -1364,7 +1362,7 @@ pub fn mount_relative_path<'a>(path: &'a str, mount_point: &str) -> &'a str {
 /// the path reduces to its mount-relative form, which is what every mount did
 /// before subtrees existed.
 ///
-/// One allocation on either branch. `route` calls this for every syscall, and
+/// One allocation on either branch. `try_route` calls this for every syscall, and
 /// stripping to an owned mount-relative path before joining the subtree onto it
 /// would allocate twice — hence [`mount_relative_path`] borrows.
 #[must_use]
@@ -1527,7 +1525,10 @@ mod tests {
         table.add("/", "root", entry());
         table.add("/workspace", "root", entry());
 
-        let r = table.route("/workspace/file.txt", "root").unwrap();
+        let r = table
+            .try_route("/workspace/file.txt", "root")
+            .unwrap()
+            .unwrap();
         assert_eq!(r.mount_point, "/root/workspace");
         assert_eq!(r.backend_path, "file.txt");
     }
@@ -1537,7 +1538,7 @@ mod tests {
         let table = VFSRouter::new();
         table.add("/", "root", entry());
 
-        let r = table.route("/unknown/path", "root").unwrap();
+        let r = table.try_route("/unknown/path", "root").unwrap().unwrap();
         assert_eq!(r.mount_point, "/root");
         assert_eq!(r.backend_path, "unknown/path");
     }
@@ -1549,11 +1550,17 @@ mod tests {
         table.add("/shared", "zone-beta", entry());
 
         // root zone falls back to root mount
-        let r = table.route("/workspace/file.txt", "root").unwrap();
+        let r = table
+            .try_route("/workspace/file.txt", "root")
+            .unwrap()
+            .unwrap();
         assert_eq!(r.mount_point, "/root");
 
         // zone-beta sees its own mount
-        let r = table.route("/shared/doc.txt", "zone-beta").unwrap();
+        let r = table
+            .try_route("/shared/doc.txt", "zone-beta")
+            .unwrap()
+            .unwrap();
         assert_eq!(r.mount_point, "/zone-beta/shared");
     }
 
@@ -1652,7 +1659,7 @@ mod tests {
         table.add("/corp", "root", entry());
 
         let global = "/corp/eng/foo.txt";
-        let route = table.route(global, "root").unwrap();
+        let route = table.try_route(global, "root").unwrap().unwrap();
         let zone_path = if route.backend_path.is_empty() {
             "/".to_string()
         } else {

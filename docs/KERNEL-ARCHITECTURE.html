@@ -226,7 +226,7 @@ graph LR
 <table>
   <thead><tr><th>Tier</th><th>Swap time</th><th>Nexus examples</th><th>Syscall handle</th><th>Linux analogue</th></tr></thead>
   <tbody>
-    <tr><td>Static kernel</td><td><em>never</em></td><td>MetastoreABC, VFS <code>route()</code>, syscall dispatch</td><td>&mdash;</td><td><code>vmlinuz</code> core (scheduler, mm, VFS)</td></tr>
+    <tr><td>Static kernel</td><td><em>never</em></td><td>MetastoreABC, VFS <code>try_route()</code>, syscall dispatch</td><td>&mdash;</td><td><code>vmlinuz</code> core (scheduler, mm, VFS)</td></tr>
     <tr><td>Drivers</td><td>Runtime mount/unmount</td><td>redb, S3, PostgreSQL, Dragonfly, SearchBrick</td><td><code>sys_setattr(DT_MOUNT)</code> / <code>rmdir</code></td><td><code>mount</code> / <code>umount</code></td></tr>
     <tr><td>Services</td><td>Runtime register/swap</td><td>40+ protocols (ReBAC, Mount, Auth, Agents, Search, Skills, &hellip;)</td><td><code>sys_setattr("/__sys__/services/X")</code> / <code>sys_unlink</code></td><td><code>insmod</code> / <code>rmmod</code></td></tr>
   </tbody>
@@ -481,7 +481,7 @@ graph LR
   <tbody>
     <tr><td>Mutating (write, unlink, rename, copy)</td><td>VFSRouter &rarr; VFSLock &rarr; KernelDispatch (3-phase) &rarr; Metastore &rarr; FileEvent</td></tr>
     <tr><td>DT_PIPE / DT_STREAM I/O</td><td>Routed metastore detects entry_type early &rarr; dispatches to PipeManager/StreamManager inline. No VFS lock, no metastore update, no observer dispatch (matches Linux <code>write(2)</code> on a pipe not triggering inotify)</td></tr>
-    <tr><td>DT_LINK</td><td><code>route()</code> follows link target one hop with self-loop rejection (&sect;4.4); hooks fire on the resolved target path</td></tr>
+    <tr><td>DT_LINK</td><td><code>try_route()</code> follows link target one hop with self-loop rejection (&sect;4.4); hooks fire on the resolved target path</td></tr>
     <tr><td>Read</td><td>Same pipeline as mutating minus FileEvent (reads are not mutations)</td></tr>
     <tr><td>Read-only metadata (stat, access, readdir, is_directory)</td><td>Direct Metastore lookup only &mdash; no routing, locking, or dispatch</td></tr>
     <tr><td><code>setattr</code></td><td>Metastore-only. DT_REG upsert (creates if absent, updates metadata if present). Tier 2 <code>mkdir</code> adds routing + hooks</td></tr>
@@ -1185,7 +1185,7 @@ graph TB
 <pre class="mermaid">
 graph LR
     C["sys_* on path P (P is DT_LINK)"]
-    C --> RT["VFSRouter::route(P)"]
+    C --> RT["VFSRouter::try_route(P)"]
     RT --> RS{{"Read link_target"}}
     RS -->|"target is DT_LINK"| ELOOP[["ELOOP"]]
     RS -->|"target == self"| REJ[["rejected at sys_setattr time"]]

@@ -67,12 +67,16 @@ impl PermissionProvider for ClusterPermissionProvider {
             // Reuse an existing route and preserve the privileged fast path.
             let resolved;
             let route = if route.is_none() && !ctx.is_admin && !ctx.is_system {
-                resolved = self.router.route(path, &ctx.zone_id).ok_or_else(|| {
-                    KernelError::PermissionDenied(format!(
-                        "rebac: no mount owns {path} in zone {}",
-                        ctx.zone_id
-                    ))
-                })?;
+                resolved = self
+                    .router
+                    .try_route(path, &ctx.zone_id)
+                    .map_err(|error| KernelError::from_metastore(&error, error.to_string()))?
+                    .ok_or_else(|| {
+                        KernelError::PermissionDenied(format!(
+                            "rebac: no mount owns {path} in zone {}",
+                            ctx.zone_id
+                        ))
+                    })?;
                 Some(&resolved)
             } else {
                 route

@@ -424,16 +424,6 @@ impl Kernel {
         }
     }
 
-    fn file_route(
-        &self,
-        path: &str,
-        ctx: &OperationContext,
-    ) -> Result<Option<RouteResult>, KernelError> {
-        self.vfs_router
-            .try_route(path, &ctx.zone_id)
-            .map_err(|error| KernelError::from_metastore(&error, error.to_string()))
-    }
-
     /// Phase B fan-out read — routing + metastore + backend, no auth/hooks.
     ///
     /// Auth was already done in Phase A. DT_LINK targets force re-auth
@@ -970,7 +960,7 @@ impl Kernel {
         }
 
         // 2. Route (check write access)
-        let route = match self.file_route(path, ctx)? {
+        let route = match self.select_route(path, &ctx.zone_id)? {
             Some(r) => r,
             None => return miss(),
         };
@@ -1504,8 +1494,7 @@ impl Kernel {
             ));
         }
         let route = self
-            .vfs_router
-            .route(path, &ctx.zone_id)
+            .select_route(path, &ctx.zone_id)?
             .ok_or_else(|| KernelError::FileNotFound(path.to_string()))?;
         self.check_permission_with_route(path, Some(&route), Permission::Write, ctx)?;
         if self
@@ -2494,7 +2483,7 @@ impl Kernel {
         self.check_permission(dst_path, Permission::Write, ctx)?;
 
         // 2. Route both (read access for src, write access for dst)
-        let src_route = match self.vfs_router.route(src_path, &ctx.zone_id) {
+        let src_route = match self.select_route(src_path, &ctx.zone_id)? {
             Some(r) => r,
             None => return miss(),
         };
@@ -2538,7 +2527,7 @@ impl Kernel {
             )));
         }
 
-        let dst_route = match self.vfs_router.route(dst_path, &ctx.zone_id) {
+        let dst_route = match self.select_route(dst_path, &ctx.zone_id)? {
             Some(r) => r,
             None => return miss(),
         };
@@ -2902,8 +2891,7 @@ impl Kernel {
 
         // 2. Route (check write access)
         let route = self
-            .vfs_router
-            .route(path, &ctx.zone_id)
+            .select_route(path, &ctx.zone_id)?
             .ok_or_else(|| KernelError::FileNotFound(path.to_string()))?;
 
         // 2.5. mkdir on a mount point itself: the mount IS the
@@ -3111,8 +3099,7 @@ impl Kernel {
 
         // 2. Route (check write access)
         let route = self
-            .vfs_router
-            .route(path, &ctx.zone_id)
+            .select_route(path, &ctx.zone_id)?
             .ok_or_else(|| KernelError::FileNotFound(path.to_string()))?;
 
         // 3. Get metadata (per-mount or global) — full path
@@ -3247,13 +3234,20 @@ impl Kernel {
     /// when the row is in the impl's internal cache, authoritative
     /// on a cache miss — no false negatives like the legacy
     /// dcache-only check produced.
+    ///
+    /// `true` is a confirmed entry. A route selection that did not complete
+    /// confirms none, exactly as an unreadable row does.
     pub fn access(&self, path: &str, zone_id: &str) -> bool {
         if validate_path_fast(path).is_err() {
             return false;
         }
-        let route = match self.vfs_router.route(path, zone_id) {
-            Some(r) => r,
-            None => return false,
+        let route = match self.vfs_router.try_route(path, zone_id) {
+            Ok(Some(r)) => r,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(%error, path, "access: route selection failed");
+                return false;
+            }
         };
         self.with_metastore_route(&route, |ms| ms.exists(path).unwrap_or(false))
             .unwrap_or(false)
@@ -3262,12 +3256,24 @@ impl Kernel {
     /// True when some mount covers `path` in `zone_id`.
     ///
     /// Pure routing: it answers whether the namespace is here, NOT whether a
-    /// file exists (that is `access`). `route` returning `None` is the one
-    /// signal that no mount covers the path, and the caller decides what a
-    /// miss means — a reader can turn an unmounted path into a clear
-    /// "outside your mounts" error instead of an ambiguous not-found.
+    /// file exists (that is `access`). A completed selection that finds no
+    /// mount is the one signal that no mount covers the path, and the caller
+    /// decides what a miss means — a reader can turn an unmounted path into a
+    /// clear "outside your mounts" error instead of an ambiguous not-found.
+    ///
+    /// A selection that did not complete is not that signal, so the answer
+    /// stays `true` and the operation on the path reports the failure.
     pub fn is_mounted(&self, path: &str, zone_id: &str) -> bool {
-        validate_path_fast(path).is_ok() && self.vfs_router.route(path, zone_id).is_some()
+        if validate_path_fast(path).is_err() {
+            return false;
+        }
+        match self.vfs_router.try_route(path, zone_id) {
+            Ok(route) => route.is_some(),
+            Err(error) => {
+                tracing::warn!(%error, path, "is_mounted: route selection failed");
+                true
+            }
+        }
     }
 
     // ── Internal batch functions (not Tier 1 syscalls) ────────────────
@@ -3365,7 +3371,7 @@ impl Kernel {
         let global_store = self.boot_metastore();
         let routes: Vec<_> = reqs
             .iter()
-            .map(|req| self.file_route(&req.path, ctx))
+            .map(|req| self.select_route(&req.path, &ctx.zone_id))
             .collect();
 
         // 3. Sorted VFS lock acquisition for all paths

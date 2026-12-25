@@ -368,7 +368,8 @@ async fn file_reads_preserve_the_metadata_refusal_with_local_bytes_present() {
     let ctx = OperationContext::new("setup", "root", true, None, true);
     let backend = kernel
         .vfs_router_arc()
-        .route("/", "root")
+        .try_route("/", "root")
+        .unwrap()
         .unwrap()
         .backend
         .unwrap();
@@ -495,7 +496,8 @@ async fn file_writes_over_tcp_return_the_refused_revision_lookup() {
     let kernel = Arc::new(kernel_with_mem_backend());
     let backend = kernel
         .vfs_router_arc()
-        .route("/", "root")
+        .try_route("/", "root")
+        .unwrap()
         .unwrap()
         .backend
         .unwrap();

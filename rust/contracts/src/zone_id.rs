@@ -16,9 +16,9 @@
 //!
 //! # Where this is NOT used
 //!
-//! Not on `route()`. Typing zones to enforce their rules in the type system was
+//! Not on `try_route()`. Typing zones to enforce their rules in the type system was
 //! considered and deferred as YAGNI (see `constants::ROOT_ZONE_ID`), partly
-//! because `route().zone_id` is on the file read/write path. Nothing here
+//! because `RouteResult::zone_id` is on the file read/write path. Nothing here
 //! changes that: this validates at admission — where an id is first accepted
 //! from an operator, an API, or a config string — and never on the hot path. An
 //! id that reached storage was validated once, at the boundary.

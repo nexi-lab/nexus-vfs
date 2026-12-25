@@ -115,14 +115,24 @@ impl Kernel {
             .sys_stat(pattern, contracts::ROOT_ZONE_ID)
             .is_some_and(|entry| entry.entry_type == crate::meta_store::DT_STREAM)
         {
-            let key = self.stream_address(pattern, contracts::ROOT_ZONE_ID).key();
-            return self
-                .file_watches
-                .wait_for_event(&key, timeout_ms)
-                .map(|mut event| {
-                    event.path = pattern.to_owned();
-                    event
-                });
+            match self.stream_address(pattern, contracts::ROOT_ZONE_ID) {
+                Ok(address) => {
+                    return self
+                        .file_watches
+                        .wait_for_event(&address.key(), timeout_ms)
+                        .map(|mut event| {
+                            event.path = pattern.to_owned();
+                            event
+                        });
+                }
+                // Without a selected address this call can only receive events
+                // published under the visible path. An append applied from a
+                // peer wakes by address, so the call then ends at its timeout
+                // like an idle watch.
+                Err(error) => {
+                    tracing::warn!(%error, pattern, "sys_watch: route selection failed");
+                }
+            }
         }
         self.file_watches.wait_for_event(pattern, timeout_ms)
     }
@@ -168,9 +178,19 @@ impl Kernel {
     /// stream-wakeup observer must signal it here after the entry is durably
     /// applied. Cheap + non-blocking (one `DashMap` get + a condvar notify);
     /// a no-op when no reader is parked on `path`.
+    ///
+    /// A reader parks at a selected address. When the route selection does not
+    /// complete no address is known, so nothing is woken and the reader's own
+    /// timeout bounds its wait.
     pub fn wake_stream_waiters(&self, path: &str) {
-        self.stream_manager
-            .wake_waiters(&self.stream_address(path, contracts::ROOT_ZONE_ID).key());
+        match self.stream_address(path, contracts::ROOT_ZONE_ID) {
+            Ok(address) => {
+                self.stream_manager.wake_waiters(&address.key());
+            }
+            Err(error) => {
+                tracing::warn!(%error, path, "wake_stream_waiters: route selection failed");
+            }
+        }
     }
 
     /// Apply-side notification: `path` is already relative to the committed zone.

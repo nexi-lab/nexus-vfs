@@ -406,7 +406,7 @@ impl Permission {
 /// * `route` is `Some` when the syscall body has already resolved the
 ///   VFSRouter entry for `path` (the common case for I/O syscalls) and
 ///   `None` otherwise.  Impls should prefer `route.zone_id` when
-///   present to avoid a redundant `VFSRouter::route` call — the
+///   present to avoid a redundant `VFSRouter::try_route` call — the
 ///   `check_permission_with_route` kernel hook wires this per-syscall
 ///   so path→zone extraction happens exactly once per request.
 /// * Runs on every syscall on gate-armed profiles. Checks must use the

@@ -195,7 +195,7 @@ impl Kernel {
     /// Use [`Self::check_permission_with_route`] from syscall bodies
     /// that have already resolved a `RouteResult` — the provider can
     /// then read the path's owning zone from the route instead of
-    /// running a second `VFSRouter::route()` internally.
+    /// running a second `VFSRouter::try_route()` internally.
     #[inline]
     pub fn check_permission(
         &self,
@@ -270,7 +270,7 @@ impl Kernel {
     /// Variant of [`Self::check_permission`] that passes a
     /// pre-computed `RouteResult` through to the provider.  Callers
     /// that route for I/O anyway should prefer this to avoid a
-    /// duplicate `VFSRouter::route` inside the provider.
+    /// duplicate `VFSRouter::try_route` inside the provider.
     #[inline]
     pub fn check_permission_with_route(
         &self,
@@ -300,7 +300,7 @@ impl Kernel {
         let route = match route {
             Some(route) => Some(route),
             None => {
-                resolved = self.vfs_router.route(path, &ctx.zone_id);
+                resolved = self.select_route(path, &ctx.zone_id)?;
                 resolved.as_ref()
             }
         };

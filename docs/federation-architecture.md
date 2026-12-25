@@ -740,7 +740,7 @@ what the router hands back.
 
 | Plane | Mechanism |
 |-------|-----------|
-| **Metadata** | The mount carries `target_zone_id` + `target_subtree`; `VFSRouter::route` resolves to the target zone and the mount's per-zone `ZoneMetaStore` keys the entry raft-replicated. |
+| **Metadata** | The mount carries `target_zone_id` + `target_subtree`; `VFSRouter::try_route` resolves to the target zone and the mount's per-zone `ZoneMetaStore` keys the entry raft-replicated. |
 | **Content** | `RouteResult.backend_path` addresses bytes in the mount's backend. When metadata selects another byte host, `Kernel::try_remote_fetch` requests the canonical zone path from the recorded writer with `ReadZoneBlob`. |
 
 **One rule for both.** `vfs_router::zone_relative_path(path, mount_point,

@@ -62,8 +62,13 @@ impl StreamAddress {
 }
 
 impl Kernel {
-    pub(super) fn stream_address(&self, path: &str, zone: &str) -> StreamAddress {
-        StreamAddress::from_route(path, zone, self.vfs_router.route(path, zone).as_ref())
+    pub(super) fn stream_address(
+        &self,
+        path: &str,
+        zone: &str,
+    ) -> Result<StreamAddress, KernelError> {
+        let route = self.select_route(path, zone)?;
+        Ok(StreamAddress::from_route(path, zone, route.as_ref()))
     }
 
     /// Enforce ownership in the caller's captured store before generic I/O.
@@ -75,8 +80,7 @@ impl Kernel {
         zone: &str,
     ) -> Result<StreamAddress, KernelError> {
         let route = self
-            .vfs_router
-            .route(path, zone)
+            .select_route(path, zone)?
             .map(|route| self.capture_metastore_route(route));
         if let Some(route) = route.as_ref() {
             self.check_unscoped_content_io(path, route)?;
@@ -130,8 +134,7 @@ impl Kernel {
         for hops in 0..=1 {
             validate_path_fast(&path)?;
             let route = self
-                .vfs_router
-                .route(&path, &ctx.zone_id)
+                .select_route(&path, &ctx.zone_id)?
                 .map(|route| self.capture_metastore_route(route));
             gate(&path, route.as_ref(), ctx)?;
             let target = self.directory_link_target(&path, &ctx.zone_id)?;

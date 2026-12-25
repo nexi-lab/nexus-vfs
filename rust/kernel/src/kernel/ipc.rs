@@ -120,7 +120,7 @@ impl Kernel {
 
     /// Create a stream buffer in the IPC registry.
     pub fn create_stream(&self, path: &str, capacity: usize) -> Result<(), KernelError> {
-        let address = self.stream_address(path, contracts::ROOT_ZONE_ID);
+        let address = self.stream_address(path, contracts::ROOT_ZONE_ID)?;
         self.stream_manager
             .create(&address.key(), capacity)
             .map_err(stream_mgr_err)?;
@@ -136,7 +136,7 @@ impl Kernel {
     }
 
     pub(super) fn destroy_stream_in_zone(&self, path: &str, zone: &str) -> Result<(), KernelError> {
-        let route = self.vfs_router.route(path, zone);
+        let route = self.select_route(path, zone)?;
         let address = super::StreamAddress::from_route(path, zone, route.as_ref());
         if let Some(route) = route {
             self.with_metastore_route(&route, |ms| ms.delete(path))
@@ -162,20 +162,37 @@ impl Kernel {
     /// unlike the write, there is nothing here to inspect or rewrite.
     pub fn close_stream(&self, path: &str) -> Result<(), KernelError> {
         self.stream_manager
-            .close(&self.stream_address(path, contracts::ROOT_ZONE_ID).key())
+            .close(&self.stream_address(path, contracts::ROOT_ZONE_ID)?.key())
             .map_err(stream_mgr_err)
     }
 
     /// Check if a stream exists.
+    ///
+    /// A stream is reported only at an address this node selected. A route
+    /// selection that did not complete names no stream, so the answer is
+    /// `false` and the creation or read that follows reports the failure.
     pub fn has_stream(&self, path: &str) -> bool {
-        self.stream_manager
-            .has(&self.stream_address(path, contracts::ROOT_ZONE_ID).key())
+        match self.stream_address(path, contracts::ROOT_ZONE_ID) {
+            Ok(address) => self.stream_manager.has(&address.key()),
+            Err(error) => {
+                tracing::warn!(%error, path, "has_stream: route selection failed");
+                false
+            }
+        }
     }
 
     /// Number of readers currently parked on this stream's notification.
+    ///
+    /// A reader parks at a selected address, so none is counted for a path
+    /// whose route selection did not complete.
     pub fn stream_parked_readers(&self, path: &str, zone: &str) -> usize {
-        self.stream_manager
-            .parked_readers(&self.stream_address(path, zone).key())
+        match self.stream_address(path, zone) {
+            Ok(address) => self.stream_manager.parked_readers(&address.key()),
+            Err(error) => {
+                tracing::warn!(%error, path, "stream_parked_readers: route selection failed");
+                0
+            }
+        }
     }
 
     /// Current tail (write offset) of a DT_STREAM.
@@ -187,7 +204,7 @@ impl Kernel {
     /// helper: read-only probe, no syscall dispatch.
     pub fn stream_tail(&self, path: &str) -> Result<usize, KernelError> {
         self.stream_manager
-            .tail(&self.stream_address(path, contracts::ROOT_ZONE_ID).key())
+            .tail(&self.stream_address(path, contracts::ROOT_ZONE_ID)?.key())
             .ok_or_else(|| KernelError::FileNotFound(path.to_string()))
     }
 
@@ -359,9 +376,13 @@ impl StreamSink for KernelStreamSink {
     }
 
     fn close(&self, path: &str) -> Result<(), String> {
+        let address = self
+            .kernel
+            .stream_address(path, &self.ctx.zone_id)
+            .map_err(|e| format!("{e:?}"))?;
         self.kernel
             .stream_manager
-            .close(&self.kernel.stream_address(path, &self.ctx.zone_id).key())
+            .close(&address.key())
             .map_err(|e| format!("{e:?}"))
     }
 }

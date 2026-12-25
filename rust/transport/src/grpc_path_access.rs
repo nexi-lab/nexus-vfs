@@ -30,6 +30,11 @@ impl VfsServiceImpl {
             .map_err(|error| match error {
                 KernelError::InvalidPath(_) => Status::invalid_argument(error.to_string()),
                 KernelError::PermissionDenied(_) => Status::permission_denied(error.to_string()),
+                // The route to authorize against was not selected. The caller
+                // retries, and the visibility receipt says how far behind.
+                KernelError::WouldBlock(_) | KernelError::MetadataVisibility(_) => {
+                    crate::grpc::stat_status(error)
+                }
                 _ => Status::internal(error.to_string()),
             })
     }

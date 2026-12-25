@@ -683,7 +683,7 @@ pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Result<Vec<u8>, Meta
         // both mean.
         target_subtree: target_subtree.clone().unwrap_or_default(),
         // For DT_LINK entries this carries the link target path the
-        // route() one-hop resolver follows. Empty for non-DT_LINK entries.
+        // try_route() one-hop resolver follows. Empty for non-DT_LINK entries.
         link_target: link_target.clone().unwrap_or_default(),
         owner_id: owner_id.clone().unwrap_or_default(),
         ..Default::default()

@@ -141,6 +141,8 @@ mod pre_image;
 mod readdir;
 pub use readdir::{NativeDirectoryObservation, PeerDirectory, SelectedDirectory};
 mod rename_drain;
+#[cfg(test)]
+mod route_selection_tests;
 mod stat;
 pub use stat::PreparedStat;
 pub use syscall_impl::{MountedFileRead, PreparedRead};
@@ -205,10 +207,7 @@ impl KernelError {
     ///
     /// Preserve the authority's outcome and local visibility for this metadata
     /// step. A syscall may have other effects before it reaches this step.
-    pub(crate) fn from_metastore(
-        error: &crate::meta_store::MetaStoreError,
-        message: String,
-    ) -> Self {
+    pub fn from_metastore(error: &crate::meta_store::MetaStoreError, message: String) -> Self {
         match error {
             crate::meta_store::MetaStoreError::Visibility(detail) => {
                 Self::MetadataVisibility(crate::meta_store::VisibilityError {
@@ -1021,13 +1020,26 @@ impl Kernel {
 
     /// Register the filesystem at this mount with its owning data zone.
     pub fn arm_metadata_sync(self: &Arc<Kernel>, mount_point: &str, zone_id: &str) {
-        let Some(route) = self.vfs_router.route(mount_point, zone_id) else {
-            tracing::warn!(
-                target: "kernel::metadata_sync",
-                mount = mount_point,
-                "arm_metadata_sync: no route for mount",
-            );
-            return;
+        let route = match self.vfs_router.try_route(mount_point, zone_id) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                tracing::warn!(
+                    target: "kernel::metadata_sync",
+                    mount = mount_point,
+                    "arm_metadata_sync: no route for mount",
+                );
+                return;
+            }
+            // Nothing is armed against a store the selection did not name.
+            Err(error) => {
+                tracing::error!(
+                    target: "kernel::metadata_sync",
+                    mount = mount_point,
+                    %error,
+                    "arm_metadata_sync: route selection failed; the mount is not armed",
+                );
+                return;
+            }
         };
         let route = self.capture_metastore_route(route);
         crate::core::metadata_sync::arm(route, mount_point);
@@ -1084,7 +1096,7 @@ impl Kernel {
     ///
     /// In federation mode each mount has its own state machine (Raft-backed
     /// zone store). Standalone mode uses a single global metastore.
-    /// `mount_point` must be the zone-canonical key from `vfs_router.route()`.
+    /// `mount_point` must be the zone-canonical key from `vfs_router.try_route()`.
     pub(crate) fn with_metastore<F, R>(&self, mount_point: &str, f: F) -> Option<R>
     where
         F: FnOnce(&dyn crate::meta_store::MetaStore) -> R,
@@ -1106,7 +1118,7 @@ impl Kernel {
     /// Same as [`Self::with_metastore`], but consumes the per-mount
     /// metastore Arc already populated on [`crate::vfs_router::RouteResult`]
     /// — saves the second `get_canonical` lookup `with_metastore`
-    /// otherwise performs on top of `route()`. Operations that retain a route
+    /// otherwise performs on top of `try_route()`. Operations that retain a route
     /// across I/O must capture its fallback and use `with_captured_metastore_route`.
     pub(crate) fn with_metastore_route<F, R>(
         &self,
@@ -1155,15 +1167,31 @@ impl Kernel {
     // directly. There is no longer a kernel-side "is per-mount"
     // branch — we just resolve the right metastore and forward.
 
+    /// Select the mount serving `path`, in the kernel's error type.
+    ///
+    /// `Ok(None)` alone means no mount covers the path. A selection that did
+    /// not complete keeps its outcome and visibility receipt, so a caller can
+    /// neither read it as a miss nor continue in the default metastore.
+    #[inline]
+    fn select_route(
+        &self,
+        path: &str,
+        zone_id: &str,
+    ) -> Result<Option<crate::vfs_router::RouteResult>, KernelError> {
+        self.vfs_router
+            .try_route(path, zone_id)
+            .map_err(|error| KernelError::from_metastore(&error, error.to_string()))
+    }
+
     /// Resolve the canonical mount point for a global path.
     ///
     /// Returns ``""`` when no mount covers the path (caller decides
     /// whether to fall back to the global metastore).
-    fn resolve_mount_point(&self, path: &str, zone_id: &str) -> String {
-        self.vfs_router
-            .route(path, zone_id)
+    fn resolve_mount_point(&self, path: &str, zone_id: &str) -> Result<String, KernelError> {
+        Ok(self
+            .select_route(path, zone_id)?
             .map(|r| r.mount_point)
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     /// Build a `FileMetadata` record for `path` under the given zone, with
@@ -1220,7 +1248,7 @@ impl Kernel {
 
     // ── MetaStore proxy methods (for Python RustMetastoreProxy) ────────
     //
-    // These route via ``vfs_router.route(path, ROOT_ZONE_ID, ...)`` so a
+    // These route via ``vfs_router.try_route(path, ROOT_ZONE_ID)`` so a
     // lookup under a federation mount (e.g. ``/corp/eng/foo.txt``) lands on
     // the corresponding per-mount ``ZoneMetaStore`` installed by
     // ``attach_raft_zone_to_kernel``. Without this, every Python-side
@@ -1234,7 +1262,7 @@ impl Kernel {
         &self,
         path: &str,
     ) -> Result<Option<crate::meta_store::FileMetadata>, KernelError> {
-        let mount_point = self.resolve_mount_point(path, contracts::ROOT_ZONE_ID);
+        let mount_point = self.resolve_mount_point(path, contracts::ROOT_ZONE_ID)?;
         match self.with_metastore(&mount_point, |ms| ms.get(path)) {
             Some(result) => result.map_err(|e| {
                 KernelError::from_metastore(&e, format!("metastore_get({path}): {e}"))
@@ -1257,7 +1285,7 @@ impl Kernel {
             .zone_id
             .as_deref()
             .unwrap_or(contracts::ROOT_ZONE_ID);
-        let mount_point = self.resolve_mount_point(path, zone);
+        let mount_point = self.resolve_mount_point(path, zone)?;
         metadata.path = path.to_string();
         match self.with_metastore(&mount_point, move |ms| ms.put(path, metadata)) {
             Some(result) => result.map_err(|e| {
@@ -1268,7 +1296,7 @@ impl Kernel {
     }
 
     pub(crate) fn metastore_delete(&self, path: &str) -> Result<bool, KernelError> {
-        let mount_point = self.resolve_mount_point(path, contracts::ROOT_ZONE_ID);
+        let mount_point = self.resolve_mount_point(path, contracts::ROOT_ZONE_ID)?;
         match self.with_metastore(&mount_point, |ms| ms.delete(path)) {
             Some(result) => result.map_err(|e| {
                 KernelError::from_metastore(&e, format!("metastore_delete({path}): {e}"))
@@ -1294,7 +1322,7 @@ impl Kernel {
         key: &str,
         value: String,
     ) -> Result<(), KernelError> {
-        let mount_point = self.resolve_mount_point(path, contracts::ROOT_ZONE_ID);
+        let mount_point = self.resolve_mount_point(path, contracts::ROOT_ZONE_ID)?;
         match self.with_metastore(&mount_point, move |ms| {
             ms.set_file_metadata(path, key, value)
         }) {
@@ -1313,7 +1341,7 @@ impl Kernel {
         path: &str,
         key: &str,
     ) -> Result<Option<String>, KernelError> {
-        let mount_point = self.resolve_mount_point(path, contracts::ROOT_ZONE_ID);
+        let mount_point = self.resolve_mount_point(path, contracts::ROOT_ZONE_ID)?;
         match self.with_metastore(&mount_point, |ms| ms.get_file_metadata(path, key)) {
             Some(result) => result.map_err(|e| {
                 KernelError::from_metastore(
@@ -1397,7 +1425,10 @@ impl Kernel {
         route: Option<&crate::vfs_router::RouteResult>,
     ) -> Result<Option<String>, KernelError> {
         Self::first_directory_link(path, 0, route, |ancestor| {
-            Ok(match self.vfs_router.route(ancestor, zone_id) {
+            let selected = self.vfs_router.try_route(ancestor, zone_id).map_err(|e| {
+                KernelError::from_metastore(&e, format!("route ancestor {ancestor}: {e}"))
+            })?;
+            Ok(match selected {
                 Some(route) => self
                     .with_metastore_route(&route, |ms| ms.get(ancestor))
                     .transpose()
@@ -1640,7 +1671,7 @@ impl Kernel {
             )));
         }
         // Reject relative targets — DT_LINK semantics require absolute
-        // paths so the resolver can route() without a contextual base.
+        // paths so the resolver can try_route() without a contextual base.
         if !link_target.starts_with('/') {
             return Err(KernelError::PermissionDenied(format!(
                 "sys_setattr(DT_LINK): link_target must be absolute, got {link_target:?}"
@@ -1834,11 +1865,10 @@ impl Kernel {
         io_profile: &str,
         zone: &str,
     ) -> Result<SysSetAttrResult, KernelError> {
-        let address = self.stream_address(path, zone);
         let route = self
-            .vfs_router
-            .route(path, zone)
+            .select_route(path, zone)?
             .map(|route| self.capture_metastore_route(route));
+        let address = StreamAddress::from_route(path, zone, route.as_ref());
         let meta = match route.as_ref() {
             Some(route) => Self::with_captured_metastore_route(route, |ms| ms.get(path))
                 .transpose()
@@ -1925,7 +1955,7 @@ impl Kernel {
     /// `message stream` under a federation mount (`/agents=<zone>`) has to propose
     /// its `AppendStreamEntry` to THAT zone's raft so it replicates to peers.
     /// Backing it with root (node-local) would silently never cross machines.
-    /// `route().zone_id` is the resolved destination zone (the routing SSOT) —
+    /// `RouteResult::zone_id` is the resolved destination zone (the routing SSOT) —
     /// root for an unmounted path, the federation zone for a mount. The SAME
     /// resolution runs on every member, so a reopen on a replica composes a
     /// `WalStreamCore` over that replica's own metastore.
@@ -2152,7 +2182,7 @@ impl Kernel {
         zone: &str,
         capacity: usize,
     ) -> Result<(), KernelError> {
-        let route = self.vfs_router.route(path, zone);
+        let route = self.select_route(path, zone)?;
         let address = StreamAddress::from_route(path, zone, route.as_ref());
         let meta = self.build_metadata(
             path,
@@ -2185,7 +2215,7 @@ impl Kernel {
         // a mount point IS a directory) already exists, no-op. This matches
         // ``mkdir(exist_ok=True)`` semantics — a mount creates the directory
         // slot, so a follow-up mkdir on the same path shouldn't fail.
-        let mount_point = self.resolve_mount_point(path, zone_id);
+        let mount_point = self.resolve_mount_point(path, zone_id)?;
         let existing = self
             .with_metastore(&mount_point, |ms| ms.get(path).ok().flatten())
             .flatten();
@@ -2310,7 +2340,7 @@ impl Kernel {
             |store: &dyn crate::meta_store::MetaStore| store.set_file_attributes(defaults, &update);
         let outcome = match &route {
             Some(r) => Self::with_captured_metastore_route(r, apply),
-            None => self.with_metastore(&self.resolve_mount_point(path, target_zone), apply),
+            None => self.with_metastore(&self.resolve_mount_point(path, target_zone)?, apply),
         }
         .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?
         .map_err(|e| KernelError::from_metastore(&e, format!("setattr({path}): {e}")))?;
@@ -2462,11 +2492,19 @@ impl Kernel {
     /// route, per-mount metastore lookup, ``content_id`` non-empty
     /// filter) and returns the value the local backend expects: CAS
     /// hash for content-addressed mounts, backend-relative path for
-    /// path-addressed mounts. Returns ``None`` on routing failure,
-    /// missing metadata, or empty content_id.
+    /// path-addressed mounts. Returns ``None`` when no mount covers the
+    /// path, on missing metadata, or on an empty content_id.
     ///
+    /// The answer names content this node can serve now. A route selection
+    /// that did not complete names none, exactly as an unreadable row does.
     pub fn lookup_content_id(&self, path: &str, zone_id: &str) -> Option<String> {
-        let route = self.vfs_router.route(path, zone_id)?;
+        let route = match self.vfs_router.try_route(path, zone_id) {
+            Ok(route) => route?,
+            Err(error) => {
+                tracing::warn!(%error, path, "lookup_content_id: route selection failed");
+                return None;
+            }
+        };
         self.with_metastore_route(&route, |ms| ms.get(path).ok().flatten())
             .flatten()
             .and_then(|m| m.content_id)
@@ -2511,7 +2549,7 @@ impl Kernel {
         zone_id: &str,
         stream_path: &str,
     ) -> Result<Arc<crate::core::stream::wal::WalStreamCore>, KernelError> {
-        let address = self.stream_address(stream_path, zone_id);
+        let address = self.stream_address(stream_path, zone_id)?;
         if address.zone != zone_id {
             return Err(KernelError::IOError(format!(
                 "audit stream {stream_path} must be mounted in zone {zone_id}"
@@ -4219,20 +4257,25 @@ mod tests {
         // resolver `write_stream_inode` (inode) and `wal_backend_for` (content)
         // both use, so inode and backend can't land in different zones.
         assert_eq!(
-            k.stream_address("/agents/w2m/transcript", "root").zone,
+            k.stream_address("/agents/w2m/transcript", "root")
+                .unwrap()
+                .zone,
             "sharedzone",
             "an A2A stream under a federation mount must own the mount's target zone"
         );
-        assert_eq!(k.stream_address("/agents", "root").zone, "sharedzone");
+        assert_eq!(
+            k.stream_address("/agents", "root").unwrap().zone,
+            "sharedzone"
+        );
         // An unmounted path stays node-local root (e.g. a /proc pipe-stream) —
         // the fix must not federate everything, only mounted paths.
         assert_eq!(
-            k.stream_address("/proc/p1/fd/1", "root").zone,
+            k.stream_address("/proc/p1/fd/1", "root").unwrap().zone,
             contracts::ROOT_ZONE_ID,
             "an unmounted stream path stays node-local root"
         );
         assert_eq!(
-            k.stream_address("/nowhere/x", "root").zone,
+            k.stream_address("/nowhere/x", "root").unwrap().zone,
             contracts::ROOT_ZONE_ID
         );
     }
