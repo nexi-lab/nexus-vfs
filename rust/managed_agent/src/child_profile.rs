@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 
 use kernel::kernel::syscall::KernelSyscall;
 use kernel::kernel::OperationContext;
+use kernel::meta_store::{DT_DIR, DT_MOUNT};
 use serde::Deserialize;
 
 use crate::bootstrap::BootstrapConnection;
+use crate::workspace_boundary_hook::WORKSPACE_SEGMENT;
 use crate::SpawnSpec;
 
 #[derive(Clone, Deserialize)]
@@ -56,8 +58,27 @@ impl ManagedChildProfile {
         kernel: &K,
         ctx: &OperationContext,
     ) -> Result<String, String> {
-        let root = format!("{}/{}/workspace", a2a::A2A_INBOX_BASE, self.agent);
-        crate::proc_entry::create_dt_dir(kernel, ctx, &root)?;
+        if ctx.agent_id.as_deref() != Some(self.agent.as_str())
+            || ctx.user_id != self.owner
+            || ctx.zone_id != self.zone
+        {
+            return Err("managed workspace identity mismatch".into());
+        }
+        let base = a2a::A2A_INBOX_BASE;
+        let agent = format!("{base}/{}", self.agent);
+        let root = format!("{agent}/{WORKSPACE_SEGMENT}");
+        // Creation is not recursive. Reusing a provisioned parent must not
+        // require the child to hold write permission on the entire namespace.
+        for path in [base, agent.as_str(), root.as_str()] {
+            match kernel
+                .try_stat(path, &ctx.zone_id)
+                .map_err(|e| e.to_string())?
+            {
+                Some(entry) if matches!(entry.entry_type, DT_DIR | DT_MOUNT) => {}
+                Some(_) => return Err(format!("not a workspace directory: {path}")),
+                None => crate::proc_entry::create_dt_dir(kernel, ctx, path)?,
+            }
+        }
         Ok(root)
     }
 
@@ -105,11 +126,19 @@ mod tests {
         crate::proc_entry::register_proc_entry(&kernel, &desc).unwrap();
         let path = profile.workspace(&kernel, &ctx).unwrap();
         assert_eq!(path, "/agents/ops/workspace");
+        assert!(kernel.sys_stat("/agents/ops", "root").is_some());
+        let mut unbound = ctx.clone();
+        unbound.user_id = "other-owner".into();
+        assert!(profile.workspace(&kernel, &unbound).is_err());
+        unbound = ctx.clone();
+        unbound.zone_id = "other-zone".into();
+        assert!(profile.workspace(&kernel, &unbound).is_err());
         crate::proc_entry::unregister_proc_entry(&kernel, &desc);
         assert!(kernel.sys_stat(&path, "root").is_some());
         assert_eq!(profile.workspace(&kernel, &ctx).unwrap(), path);
         profile.agent = "other".into();
         let other = OperationContext::new("owner", "root", false, Some("other"), false);
+        assert!(profile.workspace(&kernel, &ctx).is_err());
         assert_ne!(profile.workspace(&kernel, &other).unwrap(), path);
     }
 
