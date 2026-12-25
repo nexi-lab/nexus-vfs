@@ -407,21 +407,21 @@ impl Kernel {
             }
             (location, _) => location,
         };
-        let route = match &location {
-            Ok(PathLocation::Local(route)) => route.as_ref(),
-            _ => None,
+        // A selection that names no route on this node is the answer: the
+        // gate and the read hooks act on the route a read is served from.
+        let route = match location? {
+            PathLocation::Local(route) => route,
+            PathLocation::Remote(_) => {
+                return Err(KernelError::WouldBlock(
+                    "read requires the published volume".into(),
+                ))
+            }
         };
-        self.check_permission_with_route(path, route, Permission::Read, ctx)?;
+        self.check_permission_with_route(path, route.as_ref(), Permission::Read, ctx)?;
         self.dispatch_read_hook(path, ctx)?;
-        match location {
-            Err(error) => Err(error),
-            Ok(PathLocation::Local(route)) => Ok(ReadLocation::Local(
-                route.ok_or_else(|| KernelError::FileNotFound(path.into())),
-            )),
-            Ok(PathLocation::Remote(_)) => Err(KernelError::WouldBlock(
-                "read requires the published volume".into(),
-            )),
-        }
+        Ok(ReadLocation::Local(
+            route.ok_or_else(|| KernelError::FileNotFound(path.into())),
+        ))
     }
 
     /// Phase B fan-out read — routing + metastore + backend, no auth/hooks.
@@ -473,9 +473,17 @@ impl Kernel {
         timeout_ms: u64,
         ctx: &OperationContext,
     ) -> Result<Option<(Vec<u8>, usize)>, KernelError> {
-        let address = self.resolve_stream_address(path, ctx, |path, route, ctx| {
-            self.check_permission_with_route(path, route, Permission::Read, ctx)
-        })?;
+        let address = self
+            .resolve_stream_address(path, ctx, |path, route, ctx| {
+                self.check_permission_with_route(path, route, Permission::Read, ctx)
+            })
+            // From this syscall `WouldBlock` says the wait below ended with no
+            // frame, and a reader polls again. An address that did not resolve
+            // is a failure of the read, so it does not leave under that name.
+            .map_err(|error| match error {
+                KernelError::WouldBlock(message) => KernelError::IOError(message),
+                error => error,
+            })?;
         let key = address.key();
         if timeout_ms == 0 {
             self.stream_manager

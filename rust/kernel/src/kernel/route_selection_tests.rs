@@ -24,6 +24,17 @@ const LOCAL: &str = "/notes/inbox";
 /// replica of that zone is behind. Selecting a route at or below `/agents`
 /// ends with the receipt; every other path selects as on a single node.
 fn declare_mount_of_a_replica_that_is_behind(kernel: &Kernel) {
+    declare_mount_of_a_zone_that_refuses(kernel, |zone| {
+        MetaStoreError::Visibility(VisibilityError {
+            reason: BEHIND,
+            message: format!("zone {zone} is catching up"),
+        })
+    });
+}
+
+/// Root declares `/agents` as a mount of zone `library`, and opening that
+/// zone on this node ends with `refusal`.
+fn declare_mount_of_a_zone_that_refuses(kernel: &Kernel, refusal: fn(&str) -> MetaStoreError) {
     let root = Arc::new(MountDeclarations::default());
     root.replace(BTreeMap::from([(
         "/agents".to_owned(),
@@ -35,10 +46,7 @@ fn declare_mount_of_a_replica_that_is_behind(kernel: &Kernel) {
             if zone == ROOT {
                 return Ok(ZoneImage::Ready(root.clone()));
             }
-            Err(MetaStoreError::Visibility(VisibilityError {
-                reason: BEHIND,
-                message: format!("zone {zone} is catching up"),
-            }))
+            Err(refusal(zone))
         }),
     );
     assert!(kernel
@@ -178,6 +186,31 @@ fn stream_io_does_not_reach_a_node_local_stream_of_the_same_spelling() {
     let sink = Arc::new(kernel).stream_sink(caller());
     assert!(sink.close(INBOX).unwrap_err().contains("catching up"));
     assert!(sink.append(INBOX, b"new").is_err());
+}
+
+/// `WouldBlock` from the gated stream read is a wait that ended with no frame:
+/// the transport answers it as an idle stream and the reader polls again at
+/// once. A stream whose route was not selected is not idle.
+#[test]
+fn a_stream_read_does_not_report_an_unselected_route_as_an_expired_wait() {
+    let kernel = Kernel::new();
+    declare_mount_of_a_zone_that_refuses(&kernel, |zone| {
+        MetaStoreError::Unavailable(format!("zone {zone} is opening"))
+    });
+    assert!(matches!(
+        kernel.vfs_router.try_route(INBOX, ROOT),
+        Err(MetaStoreError::Unavailable(_))
+    ));
+    for timeout_ms in [0, 50] {
+        match kernel.sys_stream_read_at(INBOX, 0, timeout_ms, &caller()) {
+            Err(KernelError::IOError(message)) => {
+                assert!(message.contains("is opening"), "{message}");
+            }
+            other => panic!("expected the selection's failure, got {other:?}"),
+        }
+    }
+
+    refused(behind().sys_stream_read_at(INBOX, 0, 50, &caller()));
 }
 
 #[test]

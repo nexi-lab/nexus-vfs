@@ -3711,6 +3711,62 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_stream_read_on_an_unselected_route_is_a_wire_error_not_an_idle_tail() {
+        // The reply for an expired wait tells a tail-follow to poll again from
+        // the same cursor. A stream below a mount this node has not selected is
+        // not an idle stream: answered that way, a reader spins on it and never
+        // learns why nothing arrives.
+        use kernel::meta_store::MetaStoreError;
+        use kernel::vfs_router::{AppliedMount, MountDeclarations, MountNamespace, ZoneImage};
+
+        let kernel = kernel_with_mem_backend();
+        let root = std::sync::Arc::new(MountDeclarations::default());
+        root.replace(std::collections::BTreeMap::from([(
+            "/agents".to_owned(),
+            AppliedMount::from_row("library".into(), "/agents".into()),
+        )]));
+        let namespace = MountNamespace::new(
+            Default::default(),
+            Box::new(move |zone, _| {
+                if zone == contracts::ROOT_ZONE_ID {
+                    return Ok(ZoneImage::Ready(root.clone()));
+                }
+                Err(MetaStoreError::Unavailable(format!(
+                    "zone {zone} is opening"
+                )))
+            }),
+        );
+        assert!(kernel
+            .vfs_router_arc()
+            .mount_namespace
+            .set(std::sync::Arc::new(namespace))
+            .is_ok());
+        let svc = VfsServiceImpl::for_test(std::sync::Arc::new(kernel));
+
+        for blocking in [false, true] {
+            let resp = svc
+                .stream_read_at(tonic::Request::new(StreamReadAtRequest {
+                    path: "/agents/inbox".into(),
+                    auth_token: "test-key".into(),
+                    offset: 0,
+                    blocking,
+                    timeout_ms: if blocking { 300 } else { 0 },
+                }))
+                .await
+                .expect("stream_read_at rpc ok")
+                .into_inner();
+            assert!(
+                resp.is_error && !resp.timed_out && !resp.eof,
+                "blocking={blocking}: {resp:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&resp.error_payload).contains("is opening"),
+                "blocking={blocking}: {resp:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn write_acknowledgements_distinguish_empty_files_from_unhandled_writes() {
         use kernel::kernel::vfs_proto::BatchWriteItemRequest;
         use kernel::lock_manager::LockMode;

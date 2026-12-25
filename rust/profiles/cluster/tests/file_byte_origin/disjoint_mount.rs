@@ -745,9 +745,14 @@ async fn a_parent_only_member_stats_a_file_through_its_own_alias() {
         .await
         .is_err());
     let ambiguous = "/agents/catalog//books/first edition";
+    // The spelling is refused as a spelling. An answer that says the mount is
+    // served elsewhere would invite the caller to ask again.
     let refused = files.stat(ambiguous, "").await.unwrap();
     assert!(refused.is_error && !refused.found);
-    assert!(files.read_file(ambiguous, "").await.is_err());
+    let refusal = String::from_utf8_lossy(&refused.error_payload).into_owned();
+    assert!(refusal.contains("invalid path"), "{refusal}");
+    let unread = files.read_file(ambiguous, "").await.unwrap_err();
+    assert!(unread.contains("invalid path"), "{unread}");
     let missing = files
         .stat("/agents/catalog/books/missing", "")
         .await
