@@ -1098,7 +1098,9 @@ impl ZoneRaftRegistry {
     /// instead of 10k raft-group openings.
     ///
     /// Finishes any interrupted removal it finds (a tombstoned dir from a crash
-    /// mid-`remove_zone`), which is where that cleanup has always happened.
+    /// mid-`remove_zone`), which is where that cleanup has always happened, and
+    /// removes the staged history of any stopped creation. It runs before this
+    /// registry creates a zone.
     ///
     /// Idempotent. Returns the number of hosted zones now indexed.
     #[allow(clippy::result_large_err)]
@@ -1128,6 +1130,13 @@ impl ZoneRaftRegistry {
                 continue;
             }
             let zone_id = entry.file_name().to_string_lossy().into_owned();
+            if let Err(error) = ZonePersistence::discard_staged_history(&entry.path()) {
+                tracing::warn!(
+                    zone = %zone_id,
+                    %error,
+                    "Failed to remove a stopped creation's staged history at startup",
+                );
+            }
             if ZonePersistence::looks_like_zone_dir(&entry.path()) {
                 self.storage_policy.membership(&zone_id)?;
             }
@@ -1332,12 +1341,13 @@ impl ZoneRaftRegistry {
                     .map_err(|e| TransportError::Connection(e.to_string()))?;
             }
         }
+        let found = |history: &RaftStorage| origin.found(history, &config, zone_id);
         let mode = if matches!(origin, Setup::Create(_)) && !self.hosted.contains(zone_id) {
-            ReplicaOpen::CreateIfVacant
+            ReplicaOpen::CreateIfVacant(&found)
         } else {
             ReplicaOpen::Existing
         };
-        let is_fresh_zone = mode == ReplicaOpen::CreateIfVacant
+        let is_fresh_zone = matches!(mode, ReplicaOpen::CreateIfVacant(_))
             && !zone_dir.try_exists().map_err(|error| {
                 TransportError::Connection(format!(
                     "cannot inspect {}: {error}",
@@ -1360,32 +1370,27 @@ impl ZoneRaftRegistry {
             })?
         };
         let upgrade = self.storage_upgrade.clone();
-        // Set when this call creates the replica's history: the epoch a
-        // recorded deletion must exceed to outrank the replica. A re-found
-        // dates the replica now, after every deletion recorded so far. Any
-        // other replica is dated 0: this node can vouch for the records it has
-        // read and for no others, so a deletion it reads later outranks the
-        // replica and the sweep removes it.
-        let mut created_at = None;
-        let (raft_storage, store) = match origin {
+        let (raft_storage, store, created) = match origin {
             Setup::Verify(backup, role) => {
                 let (history, store) = backup
                     .open_stores(&persistence, zone_id, node_id, role)
                     .map_err(|e| TransportError::Connection(e.to_string()))?;
-                (history.governed_by(upgrade), store)
+                (history.governed_by(upgrade), store, false)
             }
-            _ => crate::transport::open_zone_stores(
-                persistence.zone_path(),
-                mode,
-                upgrade,
-                |history| {
-                    created_at = Some(if refounds { now_ms() } else { 0 });
-                    origin.found(history, &config, zone_id)
-                },
-            )?,
+            _ => {
+                let stores =
+                    crate::transport::open_zone_stores(persistence.zone_path(), mode, upgrade)?;
+                (stores.history, stores.machine, stores.created)
+            }
         };
-        // Best-effort: a missing marker reads as epoch 0.
-        if let Some(epoch) = created_at {
+        // A history this call installed is dated: the epoch a recorded
+        // deletion must exceed to outrank the replica. A re-found dates the
+        // replica now, after every deletion recorded so far. Any other replica
+        // is dated 0: this node can vouch for the records it has read and for
+        // no others, so a deletion it reads later outranks the replica and the
+        // sweep removes it. Best-effort: a missing marker reads as epoch 0.
+        if created {
+            let epoch = if refounds { now_ms() } else { 0 };
             if let Err(e) = persistence.write_creation_epoch(epoch) {
                 tracing::warn!(
                     zone = %zone_id,
@@ -2043,64 +2048,104 @@ mod tests {
         let raft = zone.join("raft");
         let open = |found: &dyn Fn(&RaftStorage) -> Result<(), TransportError>| {
             let upgrade = crate::raft::StorageUpgrade::refused();
-            open_zone_stores(&zone, ReplicaOpen::CreateIfVacant, upgrade, found)
+            open_zone_stores(&zone, ReplicaOpen::CreateIfVacant(found), upgrade)
         };
 
         // A founding that fails leaves neither a history nor its staging.
         assert!(open(&|_| Err(TransportError::Connection("refused".into()))).is_err());
         assert!(std::fs::read_dir(&zone).unwrap().next().is_none());
 
-        let (history, machine) = open(&|staged| {
+        let stores = open(&|staged| {
             assert!(!raft.exists(), "the history is named before it is founded");
             staged
                 .bootstrap_empty_store(7, None, None)
                 .map_err(|e| TransportError::Connection(e.to_string()))
         })
         .unwrap();
-        assert_eq!(history.initial_state_impl().unwrap().conf_state.voters, [7]);
-        drop((history, machine));
+        assert!(stores.created);
+        let membership = stores.history.initial_state_impl().unwrap().conf_state;
+        assert_eq!(membership.voters, [7]);
+        drop(stores);
 
         // An allocated replica resumes its history; it is founded once.
-        let (history, machine) = open(&|_| panic!("an existing history is founded")).unwrap();
-        assert_eq!(history.last_index_impl().unwrap(), 1);
-        drop((history, machine));
+        let stores = open(&|_| panic!("an existing history is founded")).unwrap();
+        assert!(!stores.created);
+        assert_eq!(stores.history.last_index_impl().unwrap(), 1);
+        drop(stores);
         std::fs::remove_file(RaftStorage::database_path(&raft)).unwrap();
         assert!(open(&|_| panic!("a lost history is founded")).is_err());
     }
 
     #[tokio::test]
     async fn a_creation_stopped_before_its_history_is_installed_is_founded_by_the_next() {
+        use crate::raft::zone_persistence::StoppedCreation;
         use crate::raft::Command;
         let root = contracts::ROOT_ZONE_ID;
-        // The zone's directory as the stop leaves it: empty, or holding the staged history.
-        for staged in [false, true] {
+        // A registry indexes at its start; a creation finds the same without it.
+        for (stop, indexed) in StoppedCreation::ALL
+            .into_iter()
+            .flat_map(|stop| [(stop, false), (stop, true)])
+        {
             let tmp = TempDir::new().unwrap();
-            let zone = tmp.path().join(root);
-            std::fs::create_dir(&zone).unwrap();
+            let zone = stop.leave(tmp.path(), root);
             let staging = zone.join(".raft-staged");
-            if staged {
-                std::fs::create_dir(&staging).unwrap();
-                std::fs::write(RaftStorage::database_path(&staging), b"stopped").unwrap();
-            }
 
             let reg = ZoneRaftRegistry::new(tmp.path().into(), 1);
-            assert_eq!(reg.index_persisted_zones().unwrap(), 0);
+            if indexed {
+                assert_eq!(reg.index_persisted_zones().unwrap(), 0, "{stop:?}");
+                assert!(!staging.exists(), "{stop:?}: the index keeps a staging");
+            }
             let founder = reg.node_id_for_zone(root);
+            assert_ne!(founder, StoppedCreation::STAGED_FOUNDER);
             reg.create_zone(root, &tokio::runtime::Handle::current())
                 .unwrap();
             reg.shutdown().released().await;
             drop(reg);
 
-            assert!(!staging.exists());
-            assert!(ZonePersistence::read_creation_epoch(tmp.path(), root).is_some());
+            assert!(!staging.exists(), "{stop:?}");
+            assert_eq!(
+                ZonePersistence::read_creation_epoch(tmp.path(), root),
+                Some(0),
+                "{stop:?}"
+            );
             let history = RaftStorage::open(zone.join("raft")).unwrap();
             let membership = history.initial_state_impl().unwrap().conf_state;
-            assert_eq!(membership.voters, [founder]);
+            assert_eq!(membership.voters, [founder], "{stop:?}");
             let namespace_root = history.get_entry(2).unwrap().unwrap();
             assert!(matches!(
                 Command::from_log_data(&namespace_root.data).unwrap().1,
                 Command::SetMetadata { key, .. } if key == contracts::VFS_ROOT
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_join_stopped_before_its_history_is_installed_starts_empty_at_the_next() {
+        use crate::raft::zone_persistence::StoppedCreation;
+        for stop in StoppedCreation::ALL {
+            let tmp = TempDir::new().unwrap();
+            let zone = stop.leave(tmp.path(), "books");
+
+            let reg = ZoneRaftRegistry::new(tmp.path().into(), 1);
+            reg.allow_storage_upgrade();
+            assert_eq!(reg.index_persisted_zones().unwrap(), 0, "{stop:?}");
+            let joiner = reg
+                .join_zone("books", true, &tokio::runtime::Handle::current())
+                .unwrap();
+            // The zone's leader supplies a joiner's membership and entries.
+            assert!(joiner.voters().is_empty(), "{stop:?}: a staged founding");
+            assert_eq!(joiner.last_index(), 0, "{stop:?}");
+            drop(joiner);
+            reg.shutdown().released().await;
+            drop(reg);
+
+            assert!(ZonePersistence::has_history(&zone).unwrap(), "{stop:?}");
+            assert!(!zone.join(".raft-staged").exists(), "{stop:?}");
+            assert_eq!(
+                ZonePersistence::read_creation_epoch(tmp.path(), "books"),
+                Some(0),
+                "{stop:?}"
+            );
         }
     }
 

@@ -2,24 +2,12 @@ use std::{io, path::Path};
 
 /// Install a prepared directory on the same filesystem, preserving any existing destination.
 /// Callers synchronize staged contents before installation and the parent afterward.
-///
-/// The rename is exclusive where the filesystem has one. A filesystem that
-/// has none says so (a sandbox's shared view of a host directory does), and
-/// the directory is installed with [`install_at_vacant_name`]. Callers are
-/// the only writer of the destination's name while they install.
 pub fn install_new_directory(staged: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     {
         use rustix::fs::{renameat_with, RenameFlags, CWD};
-        // What each system answers when the filesystem lacks the flag.
-        #[cfg(target_vendor = "apple")]
-        const NO_EXCLUSIVE_RENAME: rustix::io::Errno = rustix::io::Errno::NOTSUP;
-        #[cfg(not(target_vendor = "apple"))]
-        const NO_EXCLUSIVE_RENAME: rustix::io::Errno = rustix::io::Errno::INVAL;
-        match renameat_with(CWD, staged, CWD, destination, RenameFlags::NOREPLACE) {
-            Err(NO_EXCLUSIVE_RENAME) => install_at_vacant_name(staged, destination),
-            installed => Ok(installed?),
-        }
+        renameat_with(CWD, staged, CWD, destination, RenameFlags::NOREPLACE)?;
+        Ok(())
     }
     #[cfg(windows)]
     {
@@ -59,14 +47,20 @@ pub fn install_new_directory(staged: &Path, destination: &Path) -> io::Result<()
     }
 }
 
-/// Install where the filesystem has no exclusive rename: look at the name,
-/// then rename. The installation is still one step, so a stop leaves the
-/// destination absent or complete. A destination that exists is preserved.
-/// The caller is the only writer of this name, so none appears between the
-/// look and the rename; the rename itself preserves anything but an empty
-/// directory.
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-fn install_at_vacant_name(staged: &Path, destination: &Path) -> io::Result<()> {
+/// Install a prepared directory at a name only the caller writes: the caller
+/// serializes its own writers of `destination`, and no other program creates
+/// that name. The installation is one rename, so a stop leaves the destination
+/// absent or complete, and a destination found in place is preserved. It asks
+/// the filesystem for no exclusive rename, which a sandbox's shared view of a
+/// host directory lacks.
+/// Callers synchronize staged contents before installation and the parent afterward.
+pub fn install_directory_at_owned_name(staged: &Path, destination: &Path) -> io::Result<()> {
+    // The native move is exclusive and reaches the disk before it returns.
+    #[cfg(windows)]
+    {
+        install_new_directory(staged, destination)
+    }
+    #[cfg(not(windows))]
     match destination.symlink_metadata() {
         Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => {
@@ -88,7 +82,7 @@ fn install_at_vacant_name(staged: &Path, destination: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    fn a_competing_destination_survives(install: fn(&Path, &Path) -> io::Result<()>) {
+    fn a_destination_in_place_survives(install: fn(&Path, &Path) -> io::Result<()>) {
         let root = tempfile::tempdir().unwrap();
         let staged = root.path().join("staged");
         let destination = root.path().join("destination");
@@ -108,12 +102,11 @@ mod tests {
 
     #[test]
     fn a_competing_empty_or_populated_destination_survives_installation() {
-        a_competing_destination_survives(install_new_directory);
+        a_destination_in_place_survives(install_new_directory);
     }
 
-    #[cfg(not(windows))]
     #[test]
-    fn a_filesystem_without_an_exclusive_rename_installs_at_a_vacant_name_only() {
-        a_competing_destination_survives(install_at_vacant_name);
+    fn an_empty_or_populated_destination_at_an_owned_name_survives_installation() {
+        a_destination_in_place_survives(install_directory_at_owned_name);
     }
 }

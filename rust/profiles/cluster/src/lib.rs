@@ -2341,8 +2341,10 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // CLI `--peers`, `--cluster-init`) and dispatches through
     // `plan_boot_action`.  See `nexus_raft::bootstrap` for the full
     // decision matrix.
-    let data_dir_has_root =
-        parent_zone_storage_path(common.replicas(), contracts::ROOT_ZONE_ID).exists();
+    let data_dir_has_root = nexus_raft::raft::ZonePersistence::has_history(
+        &common.replicas().join(contracts::ROOT_ZONE_ID),
+    )
+    .context("inspect the root zone's replica")?;
     let peers_non_empty = common.peers.split(',').any(|s| !s.trim().is_empty());
     tracing::info!(
         peers_non_empty,
@@ -4375,8 +4377,9 @@ async fn join_zones_for_boot(
         zone_ids.len(),
         as_learner_per_zone.len(),
     );
-    let parent_zone_dir = parent_zone_storage_path(&data_dir, &parent_zone);
-    let parent_zone_loaded = parent_zone_dir.exists();
+    let parent_zone_loaded =
+        nexus_raft::raft::ZonePersistence::has_history(&data_dir.join(&parent_zone))
+            .with_context(|| format!("inspect the replica of parent zone '{parent_zone}'"))?;
     if !parent_zone_loaded {
         tracing::info!(
             parent_zone = %parent_zone,
@@ -4786,15 +4789,6 @@ fn install_tracing(logs_to_stderr: bool) -> tracing_appender::non_blocking::Work
         .with_writer(non_blocking)
         .init();
     guard
-}
-
-/// Filesystem path the daemon (and `bootstrap_or_join_zone`) uses to
-/// detect whether `<zone_id>` has persisted raft state in `data_dir`.
-/// Mirrors the `data_dir_has_root` check in `run_daemon` so the join
-/// sidecar's "should I bootstrap this parent zone?" decision aligns
-/// with the daemon's later "should I resume from disk?" check.
-fn parent_zone_storage_path(data_dir: &std::path::Path, zone_id: &str) -> PathBuf {
-    data_dir.join(zone_id).join("raft")
 }
 
 fn resolve_hostname(cli: Option<&str>) -> String {
@@ -8620,28 +8614,6 @@ mod tests {
         )
         .expect("a dotted FQDN warns but is allowed (may resolve on the operator's net)");
         assert_eq!(resolved, "public.example.com:443");
-    }
-
-    // ── parent_zone_storage_path tests ────────────────────────────────
-
-    #[test]
-    fn parent_zone_storage_path_matches_run_daemon_check() {
-        // The join sidecar's "should I bootstrap parent_zone?" gate
-        // MUST point at the same path run_daemon uses to detect
-        // `data_dir_has_root` — otherwise the two sides of the
-        // contract drift and one re-creates state the other expects
-        // to load.
-        let data_dir = std::path::Path::new("/data");
-        assert_eq!(
-            parent_zone_storage_path(data_dir, "root"),
-            PathBuf::from("/data/root/raft"),
-            "parent zone storage path must match the run_daemon \
-             data_dir_has_root probe (<data_dir>/<zone>/raft)",
-        );
-        assert_eq!(
-            parent_zone_storage_path(data_dir, "sharedzone"),
-            PathBuf::from("/data/sharedzone/raft"),
-        );
     }
 
     // ── --advertise-addr CLI surface tests ────────────────────────────

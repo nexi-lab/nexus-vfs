@@ -1237,44 +1237,40 @@ impl ZoneManager {
     /// already visible — a node whose control replica was behind would
     /// otherwise be torn down once it catches up).
     ///
+    /// Only a replica is dated: the epoch marks its dir as a replica's. A dir
+    /// without a history is missing or left by a stopped creation, and the
+    /// creation in `setup_zone` dates the history it installs.
+    ///
     /// Best-effort, mirroring `setup_zone`'s marker write: a failure only
-    /// degrades the resurrection check back to the old epoch. A missing
-    /// zone dir is fine — the fresh-create path in `setup_zone` stamps the
-    /// new epoch itself.
+    /// degrades the resurrection check back to the old epoch.
     pub fn bump_creation_epoch(&self, zone_id: &str) {
+        use crate::raft::ZonePersistence;
         // Wall-clock ms — the same epoch space `.creation-epoch` and the
         // replicated deletion epochs live in.
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        match crate::raft::ZonePersistence::open(self.registry.base_path(), zone_id) {
-            Ok(persistence) => {
-                if let Err(e) = persistence.write_creation_epoch(now_ms) {
-                    tracing::warn!(
-                        zone = %zone_id,
-                        error = %e,
-                        "--force re-found: failed to bump creation-epoch (resurrection \
-                         check keeps the old epoch for this replica)",
-                    );
-                } else {
-                    tracing::info!(
-                        zone = %zone_id,
-                        "--force re-found: creation-epoch bumped — recorded deletion no \
-                         longer outranks this replica",
-                    );
-                }
+        let base = self.registry.base_path();
+        let dated = ZonePersistence::has_history(&base.join(zone_id)).and_then(|replica| {
+            if replica {
+                ZonePersistence::open(base, zone_id)?.write_creation_epoch(now_ms)?;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // No dir yet: the fresh-create path stamps the epoch.
-            }
-            Err(e) => {
-                tracing::warn!(
-                    zone = %zone_id,
-                    error = %e,
-                    "--force re-found: could not open zone dir to bump creation-epoch",
-                );
-            }
+            Ok(replica)
+        });
+        match dated {
+            Ok(true) => tracing::info!(
+                zone = %zone_id,
+                "--force re-found: creation-epoch bumped — recorded deletion no \
+                 longer outranks this replica",
+            ),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                zone = %zone_id,
+                error = %e,
+                "--force re-found: failed to bump creation-epoch (resurrection \
+                 check keeps the old epoch for this replica)",
+            ),
         }
     }
 
@@ -2971,6 +2967,45 @@ mod tests {
         // (empty) peer list must hit the idempotency branch.
         assert!(zm.get_zone("z1").is_some(), "zone reloaded from disk");
         let _ = zm.create_zone("z1").expect("create idempotent on restart");
+    }
+
+    #[test]
+    fn a_forced_start_dates_a_replica_and_no_stopped_creation() {
+        use crate::raft::zone_persistence::StoppedCreation;
+        use crate::raft::ZonePersistence;
+        let manager = |path: &str| {
+            ZoneManager::with_node_id("h1", 1, path, vec![], "127.0.0.1:0", None, None, None)
+                .expect("zone manager")
+        };
+        // The stop precedes the start, whose index removes a staged history,
+        // or follows it, and the creation meets the staged history itself.
+        for (stop, indexed) in StoppedCreation::ALL
+            .into_iter()
+            .flat_map(|stop| [(stop, false), (stop, true)])
+        {
+            let dir = TempDir::new().expect("tempdir");
+            let path = dir.path().to_str().expect("utf-8").to_string();
+            let epoch = || ZonePersistence::read_creation_epoch(dir.path(), "z1");
+            let stopped = || stop.leave(dir.path(), "z1");
+            {
+                let before = indexed.then(stopped);
+                let zm = manager(&path);
+                let zone_dir = before.unwrap_or_else(stopped);
+                // A start with `--force` dates each zone before it creates it.
+                zm.bump_creation_epoch("z1");
+                assert!(
+                    !ZonePersistence::has_replica_record(&zone_dir).unwrap(),
+                    "{stop:?}: a stopped creation is dated"
+                );
+                zm.create_zone("z1")
+                    .expect("the stopped creation is founded");
+                assert_eq!(epoch(), Some(0), "{stop:?}");
+                zm.bump_creation_epoch("z1");
+                assert!(epoch() > Some(0), "{stop:?}: the replica is not dated");
+            }
+            let zm = manager(&path);
+            assert!(zm.get_zone("z1").is_some(), "{stop:?}: the zone resumes");
+        }
     }
 }
 

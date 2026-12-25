@@ -410,33 +410,41 @@ pub use lib::transport_primitives::{
 #[cfg(feature = "grpc")]
 pub type Result<T> = lib::transport_primitives::Result<T>;
 
+/// How a zone dir's replica is opened.
 #[cfg(all(feature = "grpc", has_protos))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReplicaOpen {
+#[derive(Clone, Copy)]
+pub(crate) enum ReplicaOpen<'a> {
+    /// This node holds the replica and resumes its history.
     Existing,
-    CreateIfVacant,
+    /// A dir without a replica receives a new history, which the function
+    /// founds before the history is installed. A dir with one resumes it.
+    CreateIfVacant(&'a dyn Fn(&crate::raft::RaftStorage) -> Result<()>),
 }
 
-/// Where a new consensus history is completed before it takes the name `raft`.
+/// A replica's two stores.
 #[cfg(all(feature = "grpc", has_protos))]
-const HISTORY_STAGING: &str = ".raft-staged";
+pub(crate) struct ZoneStores {
+    pub(crate) history: crate::raft::RaftStorage,
+    pub(crate) machine: crate::storage::RedbStore,
+    /// This opening installed the history.
+    pub(crate) created: bool,
+}
 
 /// Open the consensus history before the state machine on both full replicas and
 /// witnesses. An allocated replica must resume its original consensus history.
-/// A vacant directory receives a new one, which `found` completes before it is
-/// installed, so the name `raft` always holds a founded history.
+/// A new history has its name only once it holds everything its replica starts
+/// with: a founder's founding, and nothing where the zone's leader supplies it.
 /// `upgrade` says whether the history may leave the format the previous
 /// release reads.
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) fn open_zone_stores(
     zone_dir: &std::path::Path,
-    mode: ReplicaOpen,
+    mode: ReplicaOpen<'_>,
     upgrade: crate::raft::StorageUpgrade,
-    found: impl FnOnce(&crate::raft::RaftStorage) -> Result<()>,
-) -> Result<(crate::raft::RaftStorage, crate::storage::RedbStore)> {
-    use crate::{raft::RaftStorage, storage::RedbStore};
-    let raft_dir = zone_dir.join("raft");
-    let history = RaftStorage::database_path(&raft_dir);
+) -> Result<ZoneStores> {
+    use crate::raft::{zone_persistence::StagedHistory, RaftStorage, ZonePersistence};
+    use crate::storage::RedbStore;
+    let history = RaftStorage::database_path(&ZonePersistence::history_dir(zone_dir));
     let sm_path = zone_dir.join("sm");
     let inspect_error = |error| {
         TransportError::Connection(format!(
@@ -444,61 +452,35 @@ pub(crate) fn open_zone_stores(
             zone_dir.display()
         ))
     };
-    let existing = mode == ReplicaOpen::Existing
-        || crate::raft::ZonePersistence::has_replica_record(zone_dir).map_err(inspect_error)?
-        || sm_path.try_exists().map_err(inspect_error)?;
-    if !existing {
-        install_history(zone_dir, &raft_dir, &upgrade, found)?;
+    let founder = match mode {
+        ReplicaOpen::CreateIfVacant(found)
+            if !ZonePersistence::has_replica_record(zone_dir).map_err(inspect_error)?
+                && !sm_path.try_exists().map_err(inspect_error)? =>
+        {
+            Some(found)
+        }
+        _ => None,
+    };
+    if let Some(found) = founder {
+        let install_error = |error: std::io::Error| {
+            TransportError::Connection(format!(
+                "cannot install a history in {}: {error}",
+                zone_dir.display()
+            ))
+        };
+        let staged = StagedHistory::begin(zone_dir).map_err(install_error)?;
+        let database = RaftStorage::database_path(staged.directory());
+        // The database is closed when this statement ends, ahead of the rename.
+        found(&open_history(&database, RedbStore::open(&database))?.governed_by(upgrade.clone()))?;
+        staged.install().map_err(install_error)?;
     }
     let raft = open_history(&history, RedbStore::open_existing(&history))?;
     let machine = RedbStore::open(&sm_path).map_err(|error| open_error(&sm_path, error))?;
-    Ok((raft.governed_by(upgrade), machine))
-}
-
-/// Complete a new history in a private directory of the zone and install that
-/// directory as `raft_dir`. A creation stopped at any point leaves no `raft_dir`.
-#[cfg(all(feature = "grpc", has_protos))]
-fn install_history(
-    zone_dir: &std::path::Path,
-    raft_dir: &std::path::Path,
-    upgrade: &crate::raft::StorageUpgrade,
-    found: impl FnOnce(&crate::raft::RaftStorage) -> Result<()>,
-) -> Result<()> {
-    use crate::{raft::RaftStorage, storage::RedbStore};
-    let staging = zone_dir.join(HISTORY_STAGING);
-    let staging_error = |error: std::io::Error| {
-        TransportError::Connection(format!("cannot stage {}: {error}", raft_dir.display()))
-    };
-    // Only a creation that stopped before its installation leaves this directory.
-    match std::fs::remove_dir_all(&staging) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(staging_error(error))
-        }
-        _ => {}
-    }
-    std::fs::create_dir_all(zone_dir).map_err(staging_error)?;
-    std::fs::create_dir(&staging).map_err(staging_error)?;
-    let staged = RaftStorage::database_path(&staging);
-    let installed = open_history(&staged, RedbStore::open(&staged))
-        // The history is closed when `found` returns, ahead of the rename.
-        .and_then(|history| found(&history.governed_by(upgrade.clone())))
-        .and_then(|()| {
-            #[cfg(unix)]
-            lib::file_durability::sync_directory(&staging).map_err(staging_error)?;
-            lib::file_durability::install_new_directory(&staging, raft_dir).map_err(|error| {
-                TransportError::Connection(format!(
-                    "cannot install {}: {error}",
-                    raft_dir.display()
-                ))
-            })?;
-            #[cfg(unix)]
-            lib::file_durability::sync_directory(zone_dir).map_err(staging_error)?;
-            Ok(())
-        });
-    if installed.is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
-    }
-    installed
+    Ok(ZoneStores {
+        history: raft.governed_by(upgrade),
+        machine,
+        created: founder.is_some(),
+    })
 }
 
 #[cfg(all(feature = "grpc", has_protos))]

@@ -3439,9 +3439,10 @@ impl WitnessZoneRegistry {
         self.setup_witness_zone(zone_id, RaftConfig::witness(self.node_id), runtime_handle)
     }
 
-    /// Whether this witness holds `zone_id`'s raft state on disk.
+    /// Whether this witness holds `zone_id`'s raft state on disk. A dir that
+    /// cannot be inspected reads as not held, and opening it reports why.
     fn holds_zone(&self, zone_id: &str) -> bool {
-        self.base_path.join(zone_id).join("raft").exists()
+        crate::raft::ZonePersistence::has_history(&self.base_path.join(zone_id)).unwrap_or(false)
     }
 
     /// Internal: open storage, create ZoneConsensus + driver, start the zone
@@ -3455,11 +3456,14 @@ impl WitnessZoneRegistry {
     ) -> Result<ZoneConsensus<WitnessStateMachine>> {
         let zone_path = self.base_path.join(zone_id);
         // A witness is admitted by the zone's leader and founds nothing itself.
-        let (raft_storage, store) = super::open_zone_stores(
+        let super::ZoneStores {
+            history: raft_storage,
+            machine: store,
+            ..
+        } = super::open_zone_stores(
             &zone_path,
-            super::ReplicaOpen::CreateIfVacant,
+            super::ReplicaOpen::CreateIfVacant(&|_| Ok(())),
             self.storage_upgrade.clone(),
-            |_| Ok(()),
         )?;
         let state_machine = WitnessStateMachine::new(&store).map_err(|e| {
             TransportError::Connection(format!("Failed to create witness state machine: {}", e))
@@ -4123,6 +4127,34 @@ mod tests {
         assert_eq!(node.last_index(), 0, "no bootstrap entry");
 
         runtime.block_on(registry.shutdown().released());
+    }
+
+    /// A witness stopped while it opened a zone opens it at the next start,
+    /// and takes nothing from the stopped creation.
+    #[test]
+    fn a_witness_opens_a_zone_over_a_stopped_creation() {
+        use crate::raft::zone_persistence::StoppedCreation;
+        use tempfile::TempDir;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let witness_id = NodeAddress::parse("witness:2126", false).unwrap().id;
+        for stop in StoppedCreation::ALL {
+            let tmp_dir = TempDir::new().unwrap();
+            let zone_dir = stop.leave(tmp_dir.path(), "corp-eng");
+            let registry = WitnessZoneRegistry::new(tmp_dir.path().to_path_buf(), witness_id, None);
+            registry.allow_storage_upgrade();
+            assert!(!registry.holds_zone("corp-eng"), "{stop:?}");
+
+            let node = registry
+                .auto_join_zone("corp-eng", runtime.handle())
+                .expect("witness opens the zone");
+            assert!(node.voters().is_empty(), "{stop:?}: a staged founding");
+            assert_eq!(node.last_index(), 0, "{stop:?}");
+            assert!(registry.holds_zone("corp-eng"), "{stop:?}");
+            assert!(!zone_dir.join(".raft-staged").exists(), "{stop:?}");
+
+            runtime.block_on(registry.shutdown().released());
+        }
     }
 
     // ---------------------------------------------------------------
