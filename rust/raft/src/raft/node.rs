@@ -3314,6 +3314,16 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         }
         snapshot.data = data.into();
 
+        // The store takes the index of the cut first. A lock command applies
+        // without a store transaction, and a log cut at one keeps no entry
+        // to show what followed the index the store holds.
+        {
+            let mut sm = self.state_machine.write().await;
+            let commits = sm.store_commits();
+            sm.store_applied_index()?;
+            self.round.state_commits += sm.store_commits() - commits;
+        }
+
         // Persist the snapshot (advances HardState.commit/term to cover it) and
         // compact, in one transaction. Storage keeps `term(first_index - 1)`
         // answerable across the compaction, so the leader stays appendable and

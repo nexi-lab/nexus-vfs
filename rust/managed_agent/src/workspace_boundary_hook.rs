@@ -1,23 +1,6 @@
-//! WorkspaceBoundaryHook — INTERCEPT pre-write hook that enforces the
-//! "you cannot write into another agent's workspace" convention.
-//!
-//! Path layout (sudowork/docs/tech/nexus-integration-architecture.md §3.4):
-//!
-//! ```text
-//! /proc/{owner_pid}/workspace/...   ← owned by the pid named in the path
-//! ```
-//!
-//! When a write target falls under that prefix, the hook resolves the owner
-//! pid (extracted from the path) to its agent through the `AgentRegistry` and
-//! compares that against the caller's `agent_id`. On mismatch the hook returns `Err` with a structured
-//! teaching payload pointing at where messages DO go, so the caller (an
-//! LLM) learns the convention from the error itself rather than from its
-//! system prompt or memory.
-//!
-//! The boundary admits nobody but the owner. Messages are addressed by agent
-//! name, in the conversation the two participants share, and a conversation
-//! lives outside every workspace — so there is nothing inside one that a
-//! non-owner needs to write.
+//! Agent-attributed writes are private to the workspace owner. Process paths
+//! identify that owner by pid, while durable paths name the agent directly.
+//! Conversation and mailbox paths have their own authorization.
 
 use std::sync::Arc;
 
@@ -25,19 +8,17 @@ use contracts::is_system_path;
 use kernel::core::agents::registry::AgentRegistry;
 use kernel::core::dispatch::{HookContext, HookOutcome, NativeInterceptHook};
 
-/// Path prefix that scopes this hook. Anything under `/proc/{pid}/workspace/`
-/// is governed by the workspace boundary check. Other paths short-circuit
-/// in `is_workspace_path` so the hook is zero-cost outside its scope.
-const WORKSPACE_PREFIX: &str = "/proc/";
-const WORKSPACE_SEGMENT: &str = "/workspace/";
+pub(crate) const WORKSPACE_SEGMENT: &str = "workspace";
 
-/// INTERCEPT pre-write hook scoped to `/proc/{pid}/workspace/`.
-///
-/// One instance covers every workspace in the kernel: the owner comes from the
-/// path and the caller from the dispatch context. It holds the registry
-/// because those two are not the same kind of name — the path carries a PID,
-/// the context carries an agent NAME — and only the registry maps one to the
-/// other.
+/// Only match the exact directory or its descendants. Skip unrelated writes
+/// before consulting the registry or allocating a string.
+fn workspace_owner<'a>(path: &'a str, namespace: &str) -> Option<&'a str> {
+    let tail = path.strip_prefix(namespace)?.strip_prefix('/')?;
+    let (owner, relative) = tail.split_once('/')?;
+    let first = relative.split('/').next()?;
+    (!owner.is_empty() && first == WORKSPACE_SEGMENT).then_some(owner)
+}
+
 pub(crate) struct WorkspaceBoundaryHook {
     agents: Arc<AgentRegistry>,
 }
@@ -47,20 +28,26 @@ impl WorkspaceBoundaryHook {
         Self { agents }
     }
 
-    /// Extract the workspace owner pid from a path. Returns `Some(pid)`
-    /// when the path is `/proc/{pid}/workspace/...`, `None` otherwise.
-    fn owner_pid(path: &str) -> Option<&str> {
-        let after_proc = path.strip_prefix(WORKSPACE_PREFIX)?;
-        let slash = after_proc.find('/')?;
-        let pid = &after_proc[..slash];
-        let rest = &after_proc[slash..];
-        if !rest.starts_with(WORKSPACE_SEGMENT) {
-            return None;
+    fn check(&self, path: &str, caller: &str) -> Result<(), String> {
+        if is_system_path(path) {
+            return Ok(());
         }
-        if pid.is_empty() {
-            return None;
+        if let Some(owner) = workspace_owner(path, a2a::A2A_INBOX_BASE) {
+            return if owner == caller {
+                Ok(())
+            } else {
+                Err(Self::teaching_error(path, owner, caller))
+            };
         }
-        Some(pid)
+        let Some(pid) = workspace_owner(path, "/proc") else {
+            return Ok(());
+        };
+        // A process with no live descriptor cannot authorize a writer.
+        match self.agents.name_of(pid) {
+            Some(owner) if owner == caller => Ok(()),
+            Some(owner) => Err(Self::teaching_error(path, &owner, caller)),
+            None => Err(Self::teaching_error(path, pid, caller)),
+        }
     }
 
     /// Build the structured teaching error the hook returns on cross-owner
@@ -86,48 +73,20 @@ impl NativeInterceptHook for WorkspaceBoundaryHook {
     }
 
     fn on_pre(&self, ctx: &HookContext) -> Result<HookOutcome, String> {
-        // Native (unnamed) hook contract — short-circuit kernel-internal
-        // paths so any future sys_read/sys_write inside this hook body
-        // cannot recurse. Mirrors PermissionHook._is_system_path() in
-        // Python (see `contracts::SYSTEM_PATH_PREFIX`). `/__sys__/`
-        // paths are not under `/proc/{pid}/workspace/` so they pass
-        // through naturally — the explicit check is the contract every
-        // native hook follows.
-        if is_system_path(ctx.path()) {
-            return Ok(HookOutcome::Pass);
-        }
-        // Only mutating-write contexts gate the boundary; reads, stat, and
-        // other no-mutation ops walk through.
-        let path = match ctx {
-            HookContext::Write(_) | HookContext::Delete(_) | HookContext::Rename(_) => ctx.path(),
-            _ => return Ok(HookOutcome::Pass),
-        };
-
-        let owner_pid = match Self::owner_pid(path) {
-            Some(p) => p,
-            None => return Ok(HookOutcome::Pass),
-        };
-
-        // A bare/system context (kernel-internal provisioning, including
-        // `proc_entry` stamping this very subtree) carries no agent and is not
-        // subject to the boundary.
         let caller = &ctx.identity().agent_id;
+        // Unattributed infrastructure operations retain their own policy.
         if caller.is_empty() {
             return Ok(HookOutcome::Pass);
         }
-
-        // The path names a PID; the caller names an AGENT. They are different
-        // namespaces, so they are compared through the registry rather than
-        // directly — and the lookup reads the name alone, because this runs
-        // before every write under a workspace.
-        //
-        // Fails CLOSED on an unknown pid: a workspace whose owner has no
-        // descriptor is nobody's to write.
-        match self.agents.name_of(owner_pid) {
-            Some(owner) if owner == *caller => Ok(HookOutcome::Pass),
-            Some(owner) => Err(Self::teaching_error(path, &owner, caller)),
-            None => Err(Self::teaching_error(path, owner_pid, caller)),
+        match ctx {
+            HookContext::Read(_) => (),
+            HookContext::Write(_) | HookContext::Delete(_) => self.check(ctx.path(), caller)?,
+            HookContext::Rename(rename) => {
+                self.check(&rename.old_path, caller)?;
+                self.check(&rename.new_path, caller)?;
+            }
         }
+        Ok(HookOutcome::Pass)
     }
 }
 
@@ -170,14 +129,45 @@ mod tests {
         })
     }
 
-    /// The owner may write its own workspace.
-    ///
-    /// This is the case that was broken: the hook compared the caller's agent
-    /// NAME to the PID in the path, so the owner never matched and was refused
-    /// from its own workspace. Nothing noticed because no production code
-    /// writes these VFS paths — agents work against a host cwd — but a gate
-    /// that refuses the one party it must admit is wrong whether or not it is
-    /// currently reached.
+    #[test]
+    fn durable_workspace_is_private_across_process_lifetimes() {
+        use kernel::core::dispatch::{DeleteHookCtx, RenameHookCtx};
+        let hook = hook_with_p1();
+        let own = "/agents/owner-agent/workspace";
+        let peer = "/agents/other/workspace/file";
+        let write = ctx(own, "owner-agent");
+        assert!(hook.on_pre(&write).is_ok());
+        assert!(hook.on_pre(&ctx(own, "other")).is_err());
+        assert!(hook.on_pre(&ctx(peer, "owner-agent")).is_err());
+        assert!(hook
+            .on_pre(&ctx("/agents/other/workspaces-a", "owner-agent"))
+            .is_ok());
+        assert!(hook
+            .on_pre(&ctx(
+                "/agents/other/conversations/owner-agent",
+                "owner-agent"
+            ))
+            .is_ok());
+        assert!(hook
+            .on_pre(&HookContext::Delete(DeleteHookCtx {
+                path: peer.into(),
+                identity: write.identity().clone(),
+            }))
+            .is_err());
+        let rename = |from: &str, to: &str| {
+            hook.on_pre(&HookContext::Rename(RenameHookCtx {
+                old_path: from.into(),
+                new_path: to.into(),
+                identity: write.identity().clone(),
+                is_directory: false,
+            }))
+        };
+        let file = "/agents/owner-agent/workspace/file";
+        assert!(rename(file, peer).is_err());
+        assert!(rename(peer, file).is_err());
+        assert!(rename(file, "/proc/p1/workspace/new").is_ok());
+    }
+
     #[test]
     fn passes_when_caller_owns_workspace() {
         let hook = hook_with_p1();
