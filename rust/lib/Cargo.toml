@@ -13,14 +13,13 @@ name = "runtime_bridge"
 required-features = ["runtime-bridge"]
 
 [features]
-# Brings `lib::transport_primitives` (TLS, pool, addressing, TOFU trust
+# Brings `lib::transport_primitives` (TLS, addressing, TOFU trust
 # store, PeerBlobClient trait). Enabled by every peer crate that speaks
 # raft or VFS gRPC. WASM / pure-algo callers skip it.
 transport = [
     "dep:http-body",
     "dep:tonic",
     "dep:tokio",
-    "dep:dashmap",
     "dep:parking_lot",
     "dep:thiserror",
     "dep:tracing",
@@ -87,7 +86,6 @@ tokio-stream = { version = "0.1", optional = true }
 # Atomic hot-swap of the client-cert trust roots when a foreign CA is
 # registered / revoked, with no rebuild of the running server.
 arc-swap = { version = "1.9", optional = true }
-dashmap = { version = "6.1", optional = true }
 parking_lot = { version = "0.12", optional = true }
 thiserror = { version = "2", optional = true }
 tracing = { version = "0.1", optional = true }

@@ -10,12 +10,14 @@ pub(super) const ZONE_PUBLICATION: &[u8] = b"format/raft-publication-v7";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImportPage {
     pub key: String,
+    #[serde(with = "serde_bytes")]
     pub attributes: Vec<u8>,
     pub created_at_ms: Option<i64>,
     pub modified_at_ms: Option<i64>,
     pub source_root: [u8; 32],
     pub next_page_hash: [u8; 32],
     pub offset: u64,
+    #[serde(with = "serde_bytes")]
     pub bytes: Vec<u8>,
 }
 
@@ -28,6 +30,7 @@ pub struct BodyRef {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileAttributePatch {
     pub key: String,
+    #[serde(with = "serde_bytes")]
     pub defaults: Vec<u8>,
     pub update: kernel::abc::meta_store::FileAttributeUpdate,
 }
@@ -58,6 +61,7 @@ pub enum VersionSide {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VersionImage {
+    #[serde(with = "serde_bytes")]
     metadata: Vec<u8>,
     pub imported: Option<[u8; 32]>,
 }
@@ -146,14 +150,16 @@ impl FileActivation {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Operation {
-    Start(Vec<u8>),
+    Start(#[serde(with = "serde_bytes")] Vec<u8>),
     Extend {
         stage: u64,
         offset: u64,
+        #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
     Publish {
         key: String,
+        #[serde(with = "serde_bytes")]
         attributes: Vec<u8>,
         stage: u64,
         size: u64,

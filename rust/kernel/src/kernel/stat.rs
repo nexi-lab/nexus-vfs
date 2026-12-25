@@ -1,7 +1,7 @@
 //! Metadata observation for point and grouped Stat calls.
 use super::file_mount::{open_read_view, BatchFileViews};
 use super::native_lookup::{file_attributes, FileAttributes};
-use super::syscall_impl::has_local_content_origin;
+use super::peer_content::remote_content_origin;
 use super::{validate_path_fast, Kernel, KernelError, StatResult};
 use crate::abc::meta_store::{
     FileMetadata, MetaStore, MetaStoreError, NativeReadSources, SharedStatLookup, StatLookup,
@@ -394,7 +394,9 @@ impl Kernel {
     ) -> Result<Option<StatResult>, KernelError> {
         // A replicated inode can name another node's bytes. That node's
         // durable metadata remains authoritative over this node's filesystem.
-        let local_origin = has_local_content_origin(&entry, self.self_address.read().as_deref());
+        let local_origin =
+            remote_content_origin(&route.zone_id, &entry, self.self_address.read().as_deref())
+                .is_none();
         if let Some(observation) =
             file_attributes(&route, &route.backend_path, &entry, local_origin)
         {

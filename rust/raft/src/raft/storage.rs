@@ -118,6 +118,27 @@ fn decode_raft_state(hard: Option<&[u8]>, conf: Option<&[u8]>) -> Result<RaftSta
     })
 }
 
+/// The term of an encoded entry, read up to that field. An entry is encoded
+/// with its term ahead of its data, so the data is not read.
+fn entry_term(encoded: &[u8]) -> Result<u64> {
+    use protobuf::wire_format::WireType;
+    /// `term` in `eraftpb.Entry`.
+    const TERM: u32 = 2;
+    let malformed = |error: protobuf::ProtobufError| RaftError::Serialization(error.to_string());
+    let mut input = protobuf::CodedInputStream::from_bytes(encoded);
+    while !input.eof().map_err(malformed)? {
+        let (field, wire_type) = input.read_tag_unpack().map_err(malformed)?;
+        if field != TERM {
+            input.skip_field(wire_type).map_err(malformed)?;
+        } else if wire_type == WireType::WireTypeVarint {
+            return input.read_uint64().map_err(malformed);
+        } else {
+            return Err(malformed(protobuf::rt::unexpected_wire_type(wire_type)));
+        }
+    }
+    Ok(0)
+}
+
 fn last_entry_index(first: u64, last_key: Option<&[u8]>) -> Result<u64> {
     match last_key {
         Some(key) => {
@@ -127,6 +148,18 @@ fn last_entry_index(first: u64, last_key: Option<&[u8]>) -> Result<u64> {
         }
         None => Ok(first.saturating_sub(1)),
     }
+}
+
+/// A row of the entries table as the entry a contiguous log holds at `index`.
+fn entry_at(index: u64, key: &[u8], value: &[u8]) -> Result<Entry> {
+    let entry: Entry = protobuf::Message::parse_from_bytes(value)
+        .map_err(|error| RaftError::Serialization(error.to_string()))?;
+    if entry.index != index || key != entry.index.to_be_bytes() {
+        return Err(RaftError::Storage(format!(
+            "noncontiguous retained log at {index}"
+        )));
+    }
+    Ok(entry)
 }
 
 impl RaftStorage {
@@ -184,12 +217,13 @@ impl RaftStorage {
     /// Read one durable image without initializing or repairing the source.
     #[cfg(all(feature = "grpc", has_protos))]
     pub fn inspect(path: &std::path::Path) -> Result<StoppedRaftState> {
-        super::zone_persistence::ColdRead::Audit
-            .read(&Self::database_path(path), Self::inspect_transaction)
+        super::zone_persistence::ColdRead::Audit.read(&Self::database_path(path), |txn| {
+            Self::inspect_transaction(&txn)
+        })
     }
 
     #[cfg(all(feature = "grpc", has_protos))]
-    pub(super) fn inspect_transaction(txn: redb::ReadTransaction) -> Result<StoppedRaftState> {
+    pub(super) fn inspect_transaction(txn: &redb::ReadTransaction) -> Result<StoppedRaftState> {
         let db_error = |err: redb::StorageError| RaftError::Storage(err.to_string());
         let open = |name| {
             txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(name))
@@ -211,6 +245,43 @@ impl RaftStorage {
             first_index,
             last_index: last_entry_index(first_index, last.as_ref().map(|(key, _)| key.value()))?,
         })
+    }
+
+    /// The committed entries a stopped log retains, from the last one back,
+    /// for as long as `visit` asks for the one before.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(super) fn visit_committed_back(
+        txn: &redb::ReadTransaction,
+        disk: &StoppedRaftState,
+        mut visit: impl FnMut(&Entry) -> bool,
+    ) -> Result<()> {
+        let db_error = |err: redb::StorageError| RaftError::Storage(err.to_string());
+        let last = disk.state.hard_state.commit.min(disk.last_index);
+        if last < disk.first_index {
+            return Ok(());
+        }
+        let entries = txn
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(TREE_ENTRIES))
+            .map_err(|err| RaftError::Storage(err.to_string()))?;
+        let range = entries
+            .range::<&[u8]>(
+                disk.first_index.to_be_bytes().as_slice()..=last.to_be_bytes().as_slice(),
+            )
+            .map_err(db_error)?;
+        let mut index = last;
+        for row in range.rev() {
+            let (key, value) = row.map_err(db_error)?;
+            if !visit(&entry_at(index, key.value(), value.value())?) {
+                return Ok(());
+            }
+            index = index.wrapping_sub(1);
+        }
+        if index.wrapping_add(1) != disk.first_index {
+            return Err(RaftError::Storage(format!(
+                "missing retained log entry {index}"
+            )));
+        }
+        Ok(())
     }
 
     /// Inherent wrapper around `<Self as raft::Storage>::initial_state`
@@ -271,21 +342,8 @@ impl RaftStorage {
     /// Get the last index in the log.
     pub fn last_index_impl(&self) -> Result<u64> {
         let first = self.first_index_impl()?;
-        let last = self.entries.last()?;
-        last_entry_index(first, last.as_ref().map(|(key, _)| key.as_slice()))
-    }
-
-    /// Replace the uncommitted suffix and append its new entries atomically.
-    pub fn append(&self, entries: &[Entry]) -> Result<()> {
-        self.replace_suffix(entries)
-    }
-
-    /// Set the hard state.
-    pub fn set_hard_state(&self, hs: &HardState) -> Result<()> {
-        let value = protobuf::Message::write_to_bytes(hs)
-            .map_err(|e| RaftError::Serialization(e.to_string()))?;
-        self.state.set(KEY_HARD_STATE, &value)?;
-        Ok(())
+        let last = self.entries.last_key()?;
+        last_entry_index(first, last.as_deref())
     }
 
     pub(super) fn membership_origin(&self) -> Result<Option<ConfState>> {
@@ -317,99 +375,17 @@ impl RaftStorage {
         Ok(())
     }
 
-    /// Set the conf state.
-    pub fn set_conf_state(&self, cs: &ConfState) -> Result<()> {
-        let value = protobuf::Message::write_to_bytes(cs)
-            .map_err(|e| RaftError::Serialization(e.to_string()))?;
-        self.state.set(KEY_CONF_STATE, &value)?;
-        Ok(())
-    }
-
-    /// Read the persisted `ConfState` — the membership SSOT `set_conf_state`
-    /// maintains and `initial_state` returns. Every applied `ConfChange` writes
-    /// it, so at snapshot-create time (right after applying up to the applied
-    /// index) it reflects the membership as of that index — exactly what a
-    /// snapshot's `metadata.conf_state` must carry.
+    /// Read the persisted `ConfState` — the membership SSOT `initial_state`
+    /// returns. Every applied `ConfChange` writes it, so at snapshot-create
+    /// time (right after applying up to the applied index) it reflects the
+    /// membership as of that index — exactly what a snapshot's
+    /// `metadata.conf_state` must carry.
     pub fn conf_state(&self) -> Result<ConfState> {
         match self.state.get(KEY_CONF_STATE)? {
             Some(bytes) => protobuf::Message::parse_from_bytes(&bytes)
                 .map_err(|e| RaftError::Serialization(e.to_string())),
             None => Ok(ConfState::default()),
         }
-    }
-
-    /// Store a snapshot without clearing existing entries.
-    ///
-    /// Used by the leader after ConfChange(AddNode/AddLearnerNode) to
-    /// prepare a snapshot that raft-rs sends to lagging followers via
-    /// `Storage::snapshot()`.  Unlike [`apply_snapshot`], this
-    /// preserves existing log entries (the leader still needs them
-    /// for other followers).
-    ///
-    /// Both the snapshot bytes and the `HardState` advance are
-    /// committed in a **single redb WriteTransaction** so an abrupt
-    /// termination (Ctrl+C, OOM kill, power loss, SIGKILL) between
-    /// the two cannot leave storage with a persisted snapshot at
-    /// index N but a `HardState.commit < N`.  raft-rs panics at
-    /// `RaftLog::commit_to` (`hs.commit X is out of range
-    /// [first_index, last_index]`) on the next restart when this
-    /// invariant breaks — surfaced today during cross-machine
-    /// federation testing on the **leader** side (F7's atomic
-    /// `apply_snapshot` closed the symmetrical receiver-side window).
-    ///
-    /// `HardState.vote` is preserved verbatim — a snapshot carries no
-    /// vote information.
-    pub fn store_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
-        let meta = snapshot.get_metadata();
-        let snapshot_bytes = protobuf::Message::write_to_bytes(snapshot)
-            .map_err(|e| RaftError::Serialization(e.to_string()))?;
-
-        let db = self.state.raw_db();
-        let state_def = redb::TableDefinition::<&[u8], &[u8]>::new(self.state.name());
-
-        let write_txn = db
-            .begin_write()
-            .map_err(|e| RaftError::Storage(e.to_string()))?;
-        {
-            let mut state_table = write_txn
-                .open_table(state_def)
-                .map_err(|e| RaftError::Storage(e.to_string()))?;
-
-            state_table
-                .insert(KEY_SNAPSHOT, snapshot_bytes.as_slice())
-                .map_err(|e| RaftError::Storage(e.to_string()))?;
-
-            // Read current HardState within this txn, advance term and
-            // commit to at least the snapshot's, preserve vote, write
-            // back atomically.  A snapshot represents committed state
-            // by definition, so persisting it without simultaneously
-            // advancing `hs.commit` would violate the raft protocol
-            // invariant on the next restart.
-            let mut hs: HardState = match state_table
-                .get(KEY_HARD_STATE)
-                .map_err(|e| RaftError::Storage(e.to_string()))?
-            {
-                Some(bytes) => protobuf::Message::parse_from_bytes(bytes.value())
-                    .map_err(|e| RaftError::Serialization(e.to_string()))?,
-                None => HardState::default(),
-            };
-            if hs.commit < meta.index {
-                hs.commit = meta.index;
-            }
-            if hs.term < meta.term {
-                hs.term = meta.term;
-            }
-            let hs_bytes = protobuf::Message::write_to_bytes(&hs)
-                .map_err(|e| RaftError::Serialization(e.to_string()))?;
-            state_table
-                .insert(KEY_HARD_STATE, hs_bytes.as_slice())
-                .map_err(|e| RaftError::Storage(e.to_string()))?;
-        }
-        write_txn
-            .commit()
-            .map_err(|e| RaftError::Storage(e.to_string()))?;
-
-        Ok(())
     }
 
     /// Apply a snapshot (receiver side — clears log and updates state).
@@ -431,10 +407,9 @@ impl RaftStorage {
     /// must not lag the snapshot index across a restart.  Without this
     /// atomic write, raft-rs panics on the next boot at
     /// `RaftLog::commit_to` with `hs.commit X is out of range [first, last]`.
-    /// The driver's subsequent `set_hard_state` from the same Ready
-    /// would normally fix this, but a crash *between* the two writes
-    /// strands storage in the panic state.  Pulling the invariant into
-    /// the same txn closes the window entirely.
+    /// The Ready that carries the snapshot writes its own hard state in a
+    /// later transaction; this one leaves the store openable at every point
+    /// between the two.
     ///
     /// `HardState.vote` is preserved verbatim — a snapshot carries no
     /// vote information.
@@ -519,42 +494,6 @@ impl RaftStorage {
         Ok(())
     }
 
-    /// Compact the log up to the given index.
-    ///
-    /// Removes all entries before `compact_index` and updates first_index,
-    /// keeping the term of the entry at `compact_index - 1` answerable.
-    pub fn compact(&self, compact_index: u64) -> Result<()> {
-        let first = self.first_index_impl()?;
-        if compact_index <= first {
-            return Ok(()); // Nothing to compact
-        }
-
-        // Record the new boundary's term before anything is removed. A crash
-        // before `first_index` moves leaves the record for an index that is
-        // not yet `first_index - 1`, so it is not consulted.
-        let boundary = compact_index - 1;
-        let term = self
-            .get_entry(boundary)?
-            .map(|entry| entry.term)
-            .ok_or_else(|| RaftError::Storage(format!("compact: entry {boundary} is absent")))?;
-        let mut record = [0u8; 16];
-        record[..8].copy_from_slice(&boundary.to_be_bytes());
-        record[8..].copy_from_slice(&term.to_be_bytes());
-        self.state.set(KEY_LOG_BOUNDARY_TERM, &record)?;
-
-        // Remove entries [first, compact_index)
-        let mut batch = self.entries.batch();
-        for idx in first..compact_index {
-            batch.remove(&idx.to_be_bytes());
-        }
-        batch.apply()?;
-
-        // Update first_index
-        self.set_first_index(compact_index)?;
-
-        Ok(())
-    }
-
     /// Flush all data to disk.
     pub fn flush(&self) -> Result<()> {
         self.store.flush()?;
@@ -588,14 +527,7 @@ impl RaftStorage {
         let mut next = first;
         for row in range {
             let (key, value) = row.map_err(crate::storage::StorageError::from)?;
-            let entry: Entry = protobuf::Message::parse_from_bytes(value.value())
-                .map_err(|error| RaftError::Serialization(error.to_string()))?;
-            if entry.index != next || key.value() != entry.index.to_be_bytes() {
-                return Err(RaftError::Storage(format!(
-                    "noncontiguous retained log at {next}"
-                )));
-            }
-            visit(&entry)?;
+            visit(&entry_at(next, key.value(), value.value())?)?;
             next += 1;
         }
         if next != end {
@@ -620,6 +552,7 @@ impl RaftStorage {
 
 mod append;
 mod reader_format;
+pub use append::LogWrite;
 
 impl Storage for RaftStorage {
     fn initial_state(&self) -> raft::Result<RaftState> {
@@ -699,8 +632,12 @@ impl Storage for RaftStorage {
             return Err(RaftCoreError::Store(RaftStorageError::Compacted));
         }
 
-        match self.get_entry(idx).map_err(to_raft_error)? {
-            Some(entry) => Ok(entry.term),
+        match self
+            .entries
+            .read(&idx.to_be_bytes(), entry_term)
+            .map_err(to_raft_error)?
+        {
+            Some(term) => term.map_err(to_raft_error),
             None => Err(RaftCoreError::Store(RaftStorageError::Unavailable)),
         }
     }
@@ -854,7 +791,7 @@ mod tests {
         }
 
         // Append
-        storage.append(&entries).unwrap();
+        storage.write(LogWrite::entries(&entries)).unwrap();
 
         // Check indices
         assert_eq!(storage.first_index().unwrap(), 1);
@@ -869,6 +806,160 @@ mod tests {
         assert_eq!(retrieved[4].index, 5);
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
+    #[test]
+    fn committed_entries_are_visited_from_the_last_back_and_a_gap_is_an_error() {
+        let log = || {
+            let (storage, dir) = create_test_storage();
+            let entries: Vec<_> = (1..=5)
+                .map(|index| Entry {
+                    index,
+                    term: 1,
+                    ..Default::default()
+                })
+                .collect();
+            storage.write(LogWrite::entries(&entries)).unwrap();
+            let hard = HardState {
+                term: 1,
+                commit: 4,
+                ..Default::default()
+            };
+            storage.write(LogWrite::hard_state(&hard)).unwrap();
+            (storage, dir)
+        };
+        // The indices visited when the visitor asks on down to `until`.
+        let visited = |storage: &RaftStorage, until: u64| {
+            let txn = storage.state.raw_db().begin_read().unwrap();
+            let disk = RaftStorage::inspect_transaction(&txn).unwrap();
+            let mut seen = Vec::new();
+            RaftStorage::visit_committed_back(&txn, &disk, |entry| {
+                seen.push(entry.index);
+                entry.index > until
+            })
+            .map(|()| seen)
+        };
+        let remove = |storage: &RaftStorage, index: u64| {
+            let txn = storage.state.raw_db().begin_write().unwrap();
+            txn.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(TREE_ENTRIES))
+                .unwrap()
+                .remove(index.to_be_bytes().as_slice())
+                .unwrap();
+            txn.commit().unwrap();
+        };
+
+        let (storage, _dir) = log();
+        assert_eq!(visited(&storage, 3).unwrap(), [4, 3]);
+        assert_eq!(visited(&storage, 0).unwrap(), [4, 3, 2, 1]);
+        remove(&storage, 3);
+        assert_eq!(visited(&storage, 4).unwrap(), [4]);
+        let error = visited(&storage, 0).unwrap_err().to_string();
+        assert!(error.contains("noncontiguous retained log at 3"), "{error}");
+        remove(&storage, 2);
+        remove(&storage, 1);
+        let error = visited(&storage, 0).unwrap_err().to_string();
+        assert!(error.contains("missing retained log entry 3"), "{error}");
+
+        // A log compacted through its commit retains no committed entry.
+        let (storage, _dir) = log();
+        storage.compact(&make_snapshot(5, 1, &[1]), 6).unwrap();
+        assert!(visited(&storage, 0).unwrap().is_empty());
+    }
+
+    fn encoded(entry: &Entry) -> Vec<u8> {
+        protobuf::Message::write_to_bytes(entry).unwrap()
+    }
+
+    #[test]
+    fn a_term_is_the_one_the_decoded_entry_carries() {
+        use raft::eraftpb::EntryType;
+        for entry_type in [
+            EntryType::EntryNormal,
+            EntryType::EntryConfChange,
+            EntryType::EntryConfChangeV2,
+        ] {
+            for term in [0, 1, 300, u64::MAX] {
+                for index in [0, 7] {
+                    for data in [0, 3, 70_000] {
+                        for context in [0, 5] {
+                            for sync_log in [false, true] {
+                                let entry = Entry {
+                                    entry_type,
+                                    term,
+                                    index,
+                                    data: vec![0xff; data].into(),
+                                    context: vec![0x10; context].into(),
+                                    sync_log,
+                                    ..Default::default()
+                                };
+                                let bytes = encoded(&entry);
+                                let decoded: Entry =
+                                    protobuf::Message::parse_from_bytes(&bytes).unwrap();
+                                assert_eq!(decoded.term, term);
+                                assert_eq!(entry_term(&bytes).unwrap(), term, "{entry:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_term_is_read_without_the_data_that_follows_it() {
+        let entry = Entry {
+            term: 9,
+            index: 4,
+            data: vec![7; 4096].into(),
+            ..Default::default()
+        };
+        let bytes = encoded(&entry);
+        // The tag and value of the term, with the rest of the entry cut off.
+        assert_eq!(entry_term(&bytes[..2]).unwrap(), 9);
+        // An encoding may carry its fields in any order.
+        let mut data_first = vec![0x22, 3, b'a', b'b', b'c'];
+        data_first.extend_from_slice(&[0x10, 9]);
+        let decoded: Entry = protobuf::Message::parse_from_bytes(&data_first).unwrap();
+        assert_eq!(decoded.term, 9);
+        assert_eq!(&decoded.data[..], b"abc");
+        assert_eq!(entry_term(&data_first).unwrap(), 9);
+    }
+
+    #[test]
+    fn a_term_cut_short_is_an_error() {
+        // The term's tag without its value, a field that ends early, and a
+        // term that is not a varint.
+        for bytes in [vec![0x10], vec![0x22, 3, b'a'], vec![0x12, 1, 9]] {
+            assert!(<Entry as protobuf::Message>::parse_from_bytes(&bytes).is_err());
+            assert!(
+                matches!(entry_term(&bytes), Err(RaftError::Serialization(_))),
+                "{bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_store_answers_the_terms_of_its_entries() {
+        let (storage, _dir) = create_test_storage();
+        let entries: Vec<Entry> = [(1, 1), (2, 1), (3, 4), (4, 4), (5, 9)]
+            .into_iter()
+            .map(|(index, term)| Entry {
+                index,
+                term,
+                data: vec![index as u8; 100_000].into(),
+                ..Default::default()
+            })
+            .collect();
+        storage.write(LogWrite::entries(&entries)).unwrap();
+        for entry in &entries {
+            assert_eq!(storage.term(entry.index).unwrap(), entry.term);
+        }
+        assert_eq!(storage.last_index().unwrap(), 5);
+        assert_eq!(
+            storage.term(6),
+            Err(RaftCoreError::Store(RaftStorageError::Unavailable))
+        );
+    }
+
     #[test]
     fn test_hard_state() {
         let (storage, _dir) = create_test_storage();
@@ -880,7 +971,7 @@ mod tests {
             ..Default::default()
         };
 
-        storage.set_hard_state(&hs).unwrap();
+        storage.write(LogWrite::hard_state(&hs)).unwrap();
 
         let state = storage.initial_state().unwrap();
         assert_eq!(state.hard_state.term, 5);
@@ -902,10 +993,10 @@ mod tests {
             };
             entries.push(entry);
         }
-        storage.append(&entries).unwrap();
+        storage.write(LogWrite::entries(&entries)).unwrap();
 
         // Compact up to index 5
-        storage.compact(5).unwrap();
+        storage.compact(&make_snapshot(4, 1, &[1]), 5).unwrap();
 
         // First index should now be 5
         assert_eq!(storage.first_index().unwrap(), 5);
@@ -944,7 +1035,7 @@ mod tests {
         ));
         // Store a snapshot at index 10.
         storage
-            .store_snapshot(&make_snapshot(10, 3, &[1, 2, 3]))
+            .compact(&make_snapshot(10, 3, &[1, 2, 3]), 0)
             .unwrap();
         assert_eq!(storage.snapshot(0, 0).unwrap().get_metadata().index, 10);
         assert_eq!(storage.snapshot(10, 0).unwrap().get_metadata().index, 10);
@@ -970,10 +1061,9 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        storage.append(&entries).unwrap();
+        storage.write(LogWrite::entries(&entries)).unwrap();
 
-        storage.store_snapshot(&make_snapshot(15, 4, &[1])).unwrap();
-        storage.compact(16).unwrap();
+        storage.compact(&make_snapshot(15, 4, &[1]), 16).unwrap();
 
         // Log bounded: first advanced, pre-16 entries gone, 16..=20 kept.
         assert_eq!(storage.first_index().unwrap(), 16);
@@ -1012,10 +1102,9 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        storage.append(&entries).unwrap();
+        storage.write(LogWrite::entries(&entries)).unwrap();
 
-        storage.store_snapshot(&make_snapshot(18, 4, &[1])).unwrap();
-        storage.compact(13).unwrap();
+        storage.compact(&make_snapshot(18, 4, &[1]), 13).unwrap();
 
         assert_eq!(storage.first_index().unwrap(), 13);
         assert_eq!(storage.last_index().unwrap(), 20);
@@ -1031,7 +1120,9 @@ mod tests {
         ));
 
         // An older binary's compaction moves first_index without the record.
-        storage.set_first_index(16).unwrap();
+        let boundary = storage.state.get(KEY_FIRST_INDEX).unwrap();
+        let moved = storage.first_index_bytes(boundary.as_deref(), 16).unwrap();
+        storage.state.set(KEY_FIRST_INDEX, &moved).unwrap();
         assert!(
             matches!(
                 storage.term(15),
@@ -1051,7 +1142,7 @@ mod tests {
             learners: vec![4],
             ..Default::default()
         };
-        storage.set_conf_state(&cs).unwrap();
+        storage.write(LogWrite::conf_state(&cs)).unwrap();
         assert_eq!(storage.conf_state().unwrap(), cs);
     }
 
@@ -1105,7 +1196,7 @@ mod tests {
             };
             entries.push(entry);
         }
-        storage.append(&entries).unwrap();
+        storage.write(LogWrite::entries(&entries)).unwrap();
         assert_eq!(storage.last_index().unwrap(), 5);
 
         // Apply snapshot at index 10 — should clear all entries
@@ -1175,7 +1266,7 @@ mod tests {
             voters: vec![1, 2],
             ..Default::default()
         };
-        storage.set_conf_state(&cs).unwrap();
+        storage.write(LogWrite::conf_state(&cs)).unwrap();
 
         let cfg = Config {
             id: 1,
@@ -1302,9 +1393,9 @@ mod tests {
                     ..Default::default()
                 })
                 .collect();
-            storage.append(&entries).unwrap();
+            storage.write(LogWrite::entries(&entries)).unwrap();
             let snap = make_snapshot(6, 2, &[100]);
-            storage.store_snapshot(&snap).unwrap();
+            storage.compact(&snap, 0).unwrap();
         }
 
         {

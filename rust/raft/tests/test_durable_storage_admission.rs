@@ -10,7 +10,7 @@ use contracts::replica_binding::{
 use kernel::meta_store::{ConditionalMetadataResult, FileMetadata, MetaStore};
 use nexus_raft::{
     raft::{
-        FullStateMachine, RaftConfig, RaftStorage, StateMachine, WitnessStateMachine,
+        FullStateMachine, LogWrite, RaftConfig, RaftStorage, StateMachine, WitnessStateMachine,
         ZoneConsensus, ZonePersistence,
     },
     replica_binding_store::RaftReplicaBindingStore,
@@ -306,10 +306,12 @@ fn reader_floor_fixtures(destination: &Path, reader: Reader) {
         snapshot.data = full.snapshot().unwrap().into();
         snapshot.mut_metadata().mut_conf_state().voters = vec![1, 2];
         storage
-            .set_conf_state(snapshot.get_metadata().get_conf_state())
+            .write(LogWrite::conf_state(
+                snapshot.get_metadata().get_conf_state(),
+            ))
             .unwrap();
         storage
-            .append(
+            .write(LogWrite::entries(
                 &(1..=3)
                     .map(|index| Entry {
                         index,
@@ -317,15 +319,15 @@ fn reader_floor_fixtures(destination: &Path, reader: Reader) {
                         ..Default::default()
                     })
                     .collect::<Vec<_>>(),
-            )
+            ))
             .unwrap();
         storage
-            .set_hard_state(&HardState {
+            .write(LogWrite::hard_state(&HardState {
                 term: 2,
                 vote: 1,
                 commit: 3,
                 ..Default::default()
-            })
+            }))
             .unwrap();
         match reader {
             Reader::ReplicaControl => storage.prepare_replica_control_reader().unwrap(),
@@ -333,8 +335,7 @@ fn reader_floor_fixtures(destination: &Path, reader: Reader) {
             Reader::MountReferences => storage.prepare_mount_reference_reader().unwrap(),
         }
         if phase == "compacted" {
-            storage.store_snapshot(&snapshot).unwrap();
-            storage.compact(4).unwrap();
+            storage.compact(&snapshot, 4).unwrap();
         } else if phase == "snapshot" {
             storage.apply_snapshot(&snapshot).unwrap();
         }

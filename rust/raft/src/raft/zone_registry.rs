@@ -24,7 +24,7 @@ use crate::raft::{
 use crate::transport::{
     NodeAddress, ReplicaOpen, SharedPeerMap, TlsConfig, TransportError, ZoneTasks, ZonesStopped,
 };
-use crate::zone_deletion_registry::{DeletionEpochSource, ReplicaDeletion};
+use crate::zone_deletion_registry::{now_ms, DeletionEpochSource, ReplicaDeletion};
 use dashmap::DashMap;
 use lib::rt::block_on_via as bridge_block_on;
 use std::collections::HashMap;
@@ -35,16 +35,6 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-
-/// Wall-clock ms — the epoch space both the creation marker and the
-/// replicated deletion epoch live in (strictly increasing via
-/// `mark_deleted`'s `max(prev + 1, now)`).
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 /// Per-zone concurrent-op guard. Prevents concurrent `setup_zone` and
 /// `remove_zone` calls for the same zone_id from interleaving their

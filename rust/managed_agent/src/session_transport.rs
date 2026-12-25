@@ -19,6 +19,7 @@ use contracts::{OperationContext, RustCallError};
 use kernel::core::agents::registry::AgentDescriptor;
 use kernel::kernel::syscall::KernelSyscall;
 use parking_lot::{Condvar, Mutex};
+use serde_json::value::{to_raw_value, RawValue};
 
 const BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const REPLAY_FRAMES: usize = 1024;
@@ -121,15 +122,13 @@ impl<K: KernelSyscall> HostSessionIo<K> {
     }
 }
 
-#[derive(Debug)]
-struct BufferedFrame {
-    frame: DeliveryFrame,
-    bytes: usize,
-}
+// Only validated, locally encoded payloads enter replay. The encoded length
+// is also the byte budget, and readers share the allocation after unlocking.
+type EncodedPayload = Arc<RawValue>;
 
 #[derive(Debug, Default)]
 struct State {
-    output: VecDeque<BufferedFrame>,
+    output: VecDeque<DeliveryFrame<EncodedPayload>>,
     output_bytes: usize,
     input: VecDeque<(SessionPayload, usize)>,
     input_bytes: usize,
@@ -152,15 +151,13 @@ pub struct LiveSession {
     output_ready: Condvar,
 }
 
-fn payload_bytes(payload: &SessionPayload) -> Result<usize, String> {
+fn encode_payload(payload: &SessionPayload) -> Result<Box<RawValue>, String> {
     validate_payload(payload)?;
-    let bytes = serde_json::to_vec(payload)
-        .map_err(|error| error.to_string())?
-        .len();
-    if bytes > MAX_SESSION_FRAME_BYTES {
+    let encoded = to_raw_value(payload).map_err(|error| error.to_string())?;
+    if encoded.get().len() > MAX_SESSION_FRAME_BYTES {
         return Err("session payload exceeds the size limit".into());
     }
-    Ok(bytes)
+    Ok(encoded)
 }
 
 impl LiveSession {
@@ -179,7 +176,7 @@ impl LiveSession {
     }
 
     pub(crate) fn submit(&self, sequence: u64, payload: SessionPayload) -> Result<(), String> {
-        let bytes = payload_bytes(&payload)?;
+        let bytes = encode_payload(&payload)?.get().len();
         let mut state = self.state.lock();
         if state.retired || state.closed {
             return Err("live ACP attachment no longer accepts input".into());
@@ -222,7 +219,8 @@ impl LiveSession {
     }
 
     fn publish(&self, payload: SessionPayload) -> Result<(), String> {
-        let bytes = payload_bytes(&payload)?;
+        let closed = matches!(payload, SessionPayload::Closed { .. });
+        let payload: EncodedPayload = encode_payload(&payload)?.into();
         let mut state = self.state.lock();
         if state.closed || state.sent >= MAX_SEQUENCE {
             return Err("live ACP output is closed".into());
@@ -230,22 +228,23 @@ impl LiveSession {
         // Retirement does not truncate a final response already draining from
         // the original host. Only that host owns this capability.
         state.sent += 1;
-        state.closed = matches!(payload, SessionPayload::Closed { .. });
+        state.closed = closed;
         let sequence = state.sent;
-        state.output.push_back(BufferedFrame {
-            frame: DeliveryFrame { sequence, payload },
-            bytes,
-        });
-        state.output_bytes += bytes;
+        state.output_bytes += payload.get().len();
+        state.output.push_back(DeliveryFrame { sequence, payload });
         while state.output.len() > REPLAY_FRAMES || state.output_bytes > BUFFER_BYTES {
             let removed = state.output.pop_front().expect("nonempty replay");
-            state.output_bytes -= removed.bytes;
+            state.output_bytes -= removed.payload.get().len();
         }
         self.output_ready.notify_all();
         Ok(())
     }
 
-    pub(crate) fn read(&self, after: u64, timeout_ms: u64) -> Result<ReadSessionResponse, String> {
+    pub(crate) fn read(
+        &self,
+        after: u64,
+        timeout_ms: u64,
+    ) -> Result<ReadSessionResponse<EncodedPayload>, String> {
         if timeout_ms > 1000 {
             return Err("live ACP read timeout must not exceed 1000 ms".into());
         }
@@ -254,7 +253,7 @@ impl LiveSession {
         if after > state.sent {
             return Err("live ACP cursor is ahead of this attachment".into());
         }
-        while state.sent == after && !state.closed {
+        while timeout_ms != 0 && state.sent == after && !state.closed {
             if self
                 .output_ready
                 .wait_until(&mut state, deadline)
@@ -266,26 +265,26 @@ impl LiveSession {
         let earliest = state
             .output
             .front()
-            .map_or(state.sent + 1, |item| item.frame.sequence);
+            .map_or(state.sent + 1, |item| item.sequence);
         let resync_required = after + 1 < earliest;
         let mut bytes = 0;
         let frames = if resync_required {
             Vec::new()
         } else {
+            // Output is contiguous and only evicted at the front. The cursor
+            // checks above bound this offset by the retained queue length.
+            let start = (after + 1 - earliest) as usize;
             state
                 .output
-                .iter()
-                .filter(|item| item.frame.sequence > after)
+                .range(start..)
                 .take(BATCH_FRAMES)
                 .take_while(|item| {
                     // A single legal large frame must still make progress.
-                    let accept = bytes == 0 || bytes + item.bytes <= BATCH_BYTES;
-                    if accept {
-                        bytes += item.bytes;
-                    }
-                    accept
+                    let first = bytes == 0;
+                    bytes += item.payload.get().len();
+                    first || bytes <= BATCH_BYTES
                 })
-                .map(|item| item.frame.clone())
+                .cloned()
                 .collect()
         };
         Ok(ReadSessionResponse {
@@ -338,25 +337,71 @@ impl RetiredSessions {
 }
 
 #[cfg(test)]
-mod retirement_tests {
+mod tests {
     use super::*;
     use crate::tests::{req, ScriptedSpawn};
     use crate::{ManagedAgentService, RustService};
     use dashmap::try_result::TryResult;
     use kernel::kernel::Kernel;
 
-    #[test]
-    fn final_delivery_remains_addressable_during_host_retirement() {
-        let kernel = Arc::new(Kernel::new());
+    fn open_live(
+        kernel: &Arc<Kernel>,
+        name: &str,
+    ) -> (
+        Arc<ManagedAgentService<Kernel>>,
+        OperationContext,
+        Arc<LiveSession>,
+    ) {
         let svc =
-            ManagedAgentService::install_returning(&kernel, Some(Arc::new(ScriptedSpawn))).unwrap();
-        let mut request = req("receipt-handoff");
+            ManagedAgentService::install_returning(kernel, Some(Arc::new(ScriptedSpawn))).unwrap();
+        let mut request = req(name);
         request.session_protocol = Some(LIVE_SESSION_PROTOCOL.into());
         let started = svc.start_session_for(request, Some("operator")).unwrap();
         let channel = started.session_endpoint.unwrap().channel_id;
-        let pid = started.session_id;
         let ctx = OperationContext::new("ethan", "root", false, Some("operator"), false);
-        let live = svc.live_session(&pid, &channel, &ctx, false).unwrap();
+        let live = svc
+            .live_session(&started.session_id, &channel, &ctx, false)
+            .unwrap();
+        (svc, ctx, live)
+    }
+
+    #[test]
+    fn encoded_replay_preserves_json_and_large_frame_progress() {
+        let kernel = Arc::new(Kernel::new());
+        let (_svc, _, live) = open_live(&kernel, "replay-bytes");
+        let read = |after| -> ReadSessionResponse {
+            let response = live.read(after, 0).unwrap();
+            serde_json::from_slice(&serde_json::to_vec(&response).unwrap()).unwrap()
+        };
+        let rpc = |text: &str| SessionPayload::Rpc {
+            message: serde_json::json!({"jsonrpc":"2.0", "id":0, "result":{"text":text}}),
+        };
+        assert!(read(0).frames.is_empty());
+        assert!(live.read(1, 0).is_err());
+        assert!(live
+            .publish(rpc(&"x".repeat(MAX_SESSION_FRAME_BYTES)))
+            .is_err());
+        let text = rpc("中文 🦀 \"quoted\"\n");
+        let large = rpc(&"x".repeat(BATCH_BYTES));
+        for payload in [&text, &large, &text] {
+            live.publish(payload.clone()).unwrap();
+        }
+        for after in [0, 1, 2, 0] {
+            let response = read(after);
+            assert_eq!(response.frames.len(), 1);
+            assert_eq!(response.frames[0].sequence, after + 1);
+            let expected = if after == 1 { &large } else { &text };
+            assert_eq!(&response.frames[0].payload, expected);
+        }
+        assert!(read(3).frames.is_empty());
+    }
+
+    #[test]
+    fn final_delivery_remains_addressable_during_host_retirement() {
+        let kernel = Arc::new(Kernel::new());
+        let (svc, ctx, live) = open_live(&kernel, "receipt-handoff");
+        let pid = live.pid.clone();
+        let channel = &live.channel;
         live.publish(SessionPayload::Closed {
             reason: "finished".into(),
         })

@@ -38,6 +38,7 @@ fn read_metadata(
 }
 
 use super::file_mount::{file_publisher, open_read_view, BatchFileViews};
+use super::peer_content::remote_content_origin;
 use super::readdir::DirectoryScan;
 use crate::abc::object_store::FileReadView;
 use crate::core::vfs_router::{PathLocation, RemoteMountPath, RouteResult};
@@ -63,16 +64,6 @@ impl ReadMount {
             None => read_metadata(self.route.metastore.as_deref(), path),
         }
     }
-}
-
-/// Only materialized path references use live filesystem attributes. A
-/// metadata-only regular entry, stream, pipe, or link keeps its VFS meaning.
-pub(super) fn has_local_content_origin(entry: &FileMetadata, local_address: Option<&str>) -> bool {
-    entry
-        .last_writer_address
-        .as_deref()
-        .filter(|writer| !writer.is_empty())
-        .is_none_or(|writer| Some(writer) == local_address)
 }
 
 fn materialize_reference_directory(
@@ -811,19 +802,9 @@ impl Kernel {
         address: &super::StreamAddress,
         entry: &FileMetadata,
     ) -> Result<SysReadResult, KernelError> {
-        let not_found = || KernelError::FileNotFound(path.to_string());
-
-        let origin = match entry.last_writer_address.as_deref() {
-            Some(s) if !s.is_empty() => s,
-            _ => return Err(not_found()),
-        };
-
-        // Don't loop back to self — we're the writer, blob is truly missing.
-        if let Some(addr) = self.self_address.read().as_deref() {
-            if origin == addr {
-                return Err(not_found());
-            }
-        }
+        let origin =
+            remote_content_origin(&address.zone, entry, self.self_address.read().as_deref())
+                .ok_or_else(|| KernelError::FileNotFound(path.to_string()))?;
 
         // Retain the owning zone from the authorized route. Its backing path
         // is independent of either node's visible mount spelling.
@@ -1532,7 +1513,12 @@ impl Kernel {
             .flatten()
             .is_some_and(|entry| {
                 (entry.entry_type != DT_REG && entry.entry_type != DT_DIR)
-                    || !has_local_content_origin(&entry, self.self_address.read().as_deref())
+                    || remote_content_origin(
+                        &route.zone_id,
+                        &entry,
+                        self.self_address.read().as_deref(),
+                    )
+                    .is_some()
             })
         {
             return Err(KernelError::InvalidPath(

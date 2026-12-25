@@ -100,12 +100,12 @@ pub use state_machine::{
 
 pub use membership_policy::{MembershipPolicy, StorageReaders};
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) use node::{bounded_replica_read, REPLICA_READ_BUDGET};
+pub(crate) use node::{bounded_replica_read, LONGEST_ELECTION_WAIT, REPLICA_READ_BUDGET};
 #[cfg(feature = "consensus")]
 pub use node::{
     LeaderCommit, Leadership, PeerReplication, RaftConfig, RaftMessageProtocol, RaftMsg,
     ReplicationState, ReplicationStatus, Round, StorageActivationView, StorageSubmission,
-    ZoneConsensus, ZoneConsensusDriver, PROGRESS_WINDOW, REPLICATION_STALL,
+    TermLeader, ZoneConsensus, ZoneConsensusDriver, PROGRESS_WINDOW, REPLICATION_STALL,
     RETAINED_LOG_THRESHOLDS,
 };
 #[cfg(all(feature = "grpc", has_protos))]
@@ -126,7 +126,7 @@ pub use state_machine::mount_backup;
 pub(crate) use state_machine::volume_identity::VolumeIdentity;
 pub use state_machine::{mount_parent, mount_references};
 #[cfg(feature = "consensus")]
-pub use storage::{RaftStorage, StorageUpgrade};
+pub use storage::{LogWrite, RaftStorage, StorageUpgrade};
 #[cfg(all(feature = "grpc", has_protos))]
 pub use zone_persistence::{DeletionRecord, ZonePersistence};
 #[cfg(all(feature = "grpc", has_protos))]

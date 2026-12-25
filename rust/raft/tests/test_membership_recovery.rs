@@ -2,7 +2,9 @@
 #![cfg(feature = "consensus")]
 
 use nexus_raft::{
-    raft::{Command, FullStateMachine, RaftConfig, RaftStorage, StateMachine, ZoneConsensus},
+    raft::{
+        Command, FullStateMachine, LogWrite, RaftConfig, RaftStorage, StateMachine, ZoneConsensus,
+    },
     storage::RedbStore,
 };
 use protobuf::Message;
@@ -96,8 +98,11 @@ fn legacy_light_ready_recovers_only_a_provable_applied_prefix() {
         snap.mut_metadata().set_conf_state(conf);
         log.apply_snapshot(&snap).unwrap();
         if let Some(suffix) = suffix {
-            log.append(&[suffix, normal(3, &address(b"uncommitted:9000", false))])
-                .unwrap();
+            log.write(LogWrite::entries(&[
+                suffix,
+                normal(3, &address(b"uncommitted:9000", false)),
+            ]))
+            .unwrap();
         }
         let hard = HardState {
             term: 2,
@@ -105,12 +110,12 @@ fn legacy_light_ready_recovers_only_a_provable_applied_prefix() {
             commit: 1,
             ..Default::default()
         };
-        log.set_hard_state(&hard).unwrap();
+        log.write(LogWrite::hard_state(&hard)).unwrap();
         // Even a persisted singleton cache cannot supply the outgoing quorum.
-        log.set_conf_state(&ConfState {
+        log.write(LogWrite::conf_state(&ConfState {
             voters: vec![1],
             ..Default::default()
-        })
+        }))
         .unwrap();
         app.apply(2, &business).unwrap();
         let config = RaftConfig {
@@ -196,7 +201,8 @@ async fn snapshot_rebuilds_locks_and_keeps_newer_working_data() {
             (7, Command::Noop),
         ];
         for (index, command) in tail {
-            log.append(&[normal(index, &command)]).unwrap();
+            log.write(LogWrite::entries(&[normal(index, &command)]))
+                .unwrap();
             app.apply(index, &command).unwrap();
         }
         // A release reached this disk but did not reach a quorum.
@@ -204,12 +210,13 @@ async fn snapshot_rebuilds_locks_and_keeps_newer_working_data() {
             path: "/before".into(),
             lock_id: "replacement".into(),
         };
-        log.append(&[normal(8, &uncommitted)]).unwrap();
-        log.set_hard_state(&HardState {
+        log.write(LogWrite::entries(&[normal(8, &uncommitted)]))
+            .unwrap();
+        log.write(LogWrite::hard_state(&HardState {
             commit: 7,
             term: 2,
             ..Default::default()
-        })
+        }))
         .unwrap();
         app.apply_local(&Command::SetMetadata {
             key: "/working".into(),
@@ -222,11 +229,11 @@ async fn snapshot_rebuilds_locks_and_keeps_newer_working_data() {
         if committed == 8 {
             RaftStorage::open(dir.path())
                 .unwrap()
-                .set_hard_state(&HardState {
+                .write(LogWrite::hard_state(&HardState {
                     commit: committed,
                     term: 2,
                     ..Default::default()
-                })
+                }))
                 .unwrap();
         }
         for _ in 0..2 {
@@ -344,18 +351,18 @@ async fn committed_member_address_respects_subsequent_registration_and_removal()
             app.apply(index, cmd).unwrap();
         }
         let commit = entries.last().unwrap().index;
-        log.append(&entries).unwrap();
-        log.set_hard_state(&HardState {
+        log.write(LogWrite::entries(&entries)).unwrap();
+        log.write(LogWrite::hard_state(&HardState {
             commit,
             term: 2,
             ..Default::default()
-        })
+        }))
         .unwrap();
-        log.set_conf_state(&ConfState {
+        log.write(LogWrite::conf_state(&ConfState {
             voters: vec![1, 2],
             voters_outgoing: vec![1],
             ..Default::default()
-        })
+        }))
         .unwrap();
         let (node, _driver) = ZoneConsensus::new(
             RaftConfig {
@@ -410,17 +417,17 @@ fn founding_request_checks_committed_membership_before_applying_or_bootstrapping
                 },
             ),
         ];
-        log.append(&entries).unwrap();
-        log.set_hard_state(&HardState {
+        log.write(LogWrite::entries(&entries)).unwrap();
+        log.write(LogWrite::hard_state(&HardState {
             term: 2,
             commit: 2,
             ..Default::default()
-        })
+        }))
         .unwrap();
-        log.set_conf_state(&ConfState {
+        log.write(LogWrite::conf_state(&ConfState {
             voters: cached.clone(),
             ..Default::default()
-        })
+        }))
         .unwrap();
         let opened = ZoneConsensus::new(
             RaftConfig {
@@ -486,7 +493,7 @@ async fn unjournaled_joint_requires_an_authoritative_starting_membership() {
         voters_outgoing: vec![1],
         ..Default::default()
     };
-    log.append(&[
+    log.write(LogWrite::entries(&[
         normal(1, &Command::Noop),
         Entry {
             index: 2,
@@ -495,14 +502,14 @@ async fn unjournaled_joint_requires_an_authoritative_starting_membership() {
             data: joint.write_to_bytes().unwrap().into(),
             ..Default::default()
         },
-    ])
+    ]))
     .unwrap();
-    log.set_conf_state(&conf).unwrap();
-    log.set_hard_state(&HardState {
+    log.write(LogWrite::conf_state(&conf)).unwrap();
+    log.write(LogWrite::hard_state(&HardState {
         term: 2,
         commit: 2,
         ..Default::default()
-    })
+    }))
     .unwrap();
     let mut local = FullStateMachine::new(&db).unwrap();
     local.apply(2, &Command::Noop).unwrap();
@@ -544,10 +551,10 @@ fn full_member_needs_the_file_codec_to_reopen_prepared_storage() {
     for prepared in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let log = RaftStorage::open(directory.path()).unwrap();
-        log.set_conf_state(&ConfState {
+        log.write(LogWrite::conf_state(&ConfState {
             voters: vec![1],
             ..Default::default()
-        })
+        }))
         .unwrap();
         if prepared {
             log.prepare_file_reader().unwrap();

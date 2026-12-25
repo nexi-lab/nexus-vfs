@@ -229,10 +229,272 @@ pub fn inspect_original_mount_backup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raft::RaftStorage;
     use crate::raft::{Command, CommandResult, FullStateMachine, StateMachine};
+    use crate::raft::{LogWrite, RaftConfig, RaftStorage, ZoneConsensus, ZoneConsensusDriver};
     use crate::storage::RedbStore;
-    use raft::eraftpb::{Entry, HardState};
+    use raft::eraftpb::{Entry, HardState, Snapshot};
+    use std::time::Duration;
+
+    /// A stopped parent whose log holds `commands` from index 1, with what
+    /// the tests below do to it between inspections.
+    struct Stopped {
+        _home: tempfile::TempDir,
+        group: ZonePersistence,
+    }
+
+    impl Stopped {
+        fn with_log(commands: &[&Command]) -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let mut group = ZonePersistence::create(home.path(), "parent").unwrap();
+            group.commit();
+            let entries: Vec<_> = (1..)
+                .zip(commands)
+                .map(|(index, command)| Entry {
+                    index,
+                    term: 1,
+                    data: Command::frame_log_data(index, &bincode::serialize(command).unwrap())
+                        .into(),
+                    ..Default::default()
+                })
+                .collect();
+            let log = RaftStorage::open(group.raft_path()).unwrap();
+            log.write(LogWrite::entries(&entries)).unwrap();
+            Self { _home: home, group }
+        }
+
+        fn log(&self) -> RaftStorage {
+            RaftStorage::open(self.group.raft_path()).unwrap()
+        }
+
+        fn commit(&self, index: u64) {
+            self.log()
+                .write(LogWrite::hard_state(&HardState {
+                    term: 1,
+                    commit: index,
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+
+        /// Commit an entry that carries `data` where a command's bytes go.
+        fn commit_data(&self, index: u64, data: &[u8]) {
+            let entry = Entry {
+                index,
+                term: 1,
+                data: data.to_vec().into(),
+                ..Default::default()
+            };
+            self.log().write(LogWrite::entries(&[entry])).unwrap();
+            self.commit(index);
+        }
+
+        fn store(&self, index: u64, command: &Command) {
+            let store = RedbStore::open(self.group.sm_path()).unwrap();
+            let mut sm = FullStateMachine::new(&store).unwrap();
+            assert!(matches!(
+                sm.apply(index, command).unwrap(),
+                CommandResult::Success
+            ));
+        }
+
+        /// The inventory's `(applied, commit)` and its number of mounts.
+        fn inventory(&self) -> (u64, u64, usize) {
+            let observed = inspect_published_mounts(&self.group).unwrap();
+            (
+                observed.position.local_applied_index,
+                observed.position.local_commit_index,
+                observed.published_mounts.len(),
+            )
+        }
+
+        /// The inventory's refusal, and the applied index the file records
+        /// report for the same image.
+        fn awaited(&self) -> (String, u64) {
+            let refusal = inspect_published_mounts(&self.group).err().unwrap();
+            let source = inspection::visit_file_records(&self.group, |_| Ok(())).unwrap();
+            let source = serde_json::to_value(source).unwrap();
+            (
+                refusal.to_string(),
+                source["local_applied_index"].as_u64().unwrap(),
+            )
+        }
+    }
+
+    fn mount(path: &str) -> Command {
+        Command::SetMetadata {
+            key: path.into(),
+            value: crate::zone_manager::encode_mount_metadata(path, "parent", "books", "/editions"),
+        }
+    }
+
+    fn lock() -> Command {
+        Command::AcquireLock {
+            path: "/locked".into(),
+            lock_id: "holder".into(),
+            max_holders: 1,
+            ttl_secs: 60,
+            holder_info: String::new(),
+            now_secs: 0,
+        }
+    }
+
+    #[test]
+    fn lock_commands_after_the_stored_index_leave_the_image_at_its_commit() {
+        let (first, second, lock) = (mount("/first"), mount("/second"), lock());
+        let stopped = Stopped::with_log(&[&first, &lock, &lock, &second, &lock]);
+        stopped.store(1, &first);
+        for commit in 1..=3 {
+            stopped.commit(commit);
+            assert_eq!(stopped.inventory(), (commit, commit, 1));
+        }
+        // The second mount is awaited behind the locks before it, and under
+        // the lock after it.
+        for commit in 4..=5 {
+            stopped.commit(commit);
+            let (refusal, applied) = stopped.awaited();
+            assert!(
+                refusal.contains(&format!("applied 1, local commit {commit}")),
+                "{refusal}"
+            );
+            assert_eq!(applied, 1);
+        }
+        stopped.store(4, &second);
+        assert_eq!(stopped.inventory(), (5, 5, 2));
+        let source = inspection::visit_file_records(&stopped.group, |_| Ok(())).unwrap();
+        let source = serde_json::to_value(source).unwrap();
+        assert_eq!(source["local_applied_index"], 5);
+        assert_eq!(source["local_commit_index"], 5);
+        // A term's empty entry is awaited, and so is an entry whose command
+        // this reader cannot decode: the store holds both once applied.
+        let mut stored = 4;
+        for (index, data) in [(6, vec![]), (7, vec![0xff; 12])] {
+            stopped.commit_data(index, &data);
+            let (refusal, applied) = stopped.awaited();
+            assert!(
+                refusal.contains(&format!("applied {stored}, local commit {index}")),
+                "{refusal}"
+            );
+            assert_eq!(applied, stored);
+            stopped.store(index, &Command::Noop);
+            assert_eq!(stopped.inventory(), (index, index, 2));
+            stored = index;
+        }
+    }
+
+    #[test]
+    fn lock_commands_the_log_no_longer_retains_are_awaited() {
+        let (first, lock) = (mount("/first"), lock());
+        let stopped = Stopped::with_log(&[&first, &lock, &lock]);
+        stopped.store(1, &first);
+        let mut cut = Snapshot::default();
+        cut.mut_metadata().index = 2;
+        cut.mut_metadata().term = 1;
+        cut.mut_metadata().mut_conf_state().voters = vec![1];
+        stopped.log().compact(&cut, 3).unwrap();
+        stopped.commit(3);
+        // Entry 2 is gone from the log, so nothing here shows it was a lock.
+        let (refusal, applied) = stopped.awaited();
+        assert!(refusal.contains("applied 1, local commit 3"), "{refusal}");
+        assert_eq!(applied, 1);
+        // A start restores the store from the snapshot, to the snapshot's index.
+        stopped.store(2, &Command::Noop);
+        assert_eq!(stopped.inventory(), (3, 3, 1));
+    }
+
+    type Voter = (
+        ZoneConsensus<FullStateMachine>,
+        ZoneConsensusDriver<FullStateMachine>,
+    );
+
+    /// The zone's only voter over the replica's own log and store.
+    fn voter(group: &ZonePersistence) -> Voter {
+        let storage = RaftStorage::open(group.raft_path()).unwrap();
+        let store = RedbStore::open(group.sm_path()).unwrap();
+        let config = RaftConfig {
+            id: 1,
+            ..Default::default()
+        };
+        ZoneConsensus::new(
+            config,
+            storage,
+            FullStateMachine::new(&store).unwrap(),
+            None,
+        )
+        .unwrap()
+    }
+
+    async fn drive(driver: &mut ZoneConsensusDriver<FullStateMachine>, done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !done() {
+                driver.process_messages();
+                driver.advance().await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_log_cut_at_a_lock_command_is_awaited_until_a_start_restores_the_store() {
+        let home = tempfile::tempdir().unwrap();
+        let mut group = ZonePersistence::create(home.path(), "parent").unwrap();
+        group.commit();
+        {
+            let (node, mut driver) = voter(&group);
+            driver.set_snapshot_threshold(4);
+            drive(&mut driver, || {
+                node.is_leader() && node.applied_index() == node.last_index()
+            })
+            .await;
+            let caller = node.clone();
+            let requests = tokio::spawn(async move {
+                caller.propose(mount("/alias")).await.unwrap();
+                for holder in 0..8 {
+                    let lock = Command::AcquireLock {
+                        path: format!("/locked-{holder}"),
+                        lock_id: "holder".into(),
+                        max_holders: 1,
+                        ttl_secs: 60,
+                        holder_info: String::new(),
+                        now_secs: 0,
+                    };
+                    caller.propose(lock).await.unwrap();
+                }
+            });
+            drive(&mut driver, || requests.is_finished()).await;
+            requests.await.unwrap();
+        }
+        // The voter cut its log at a lock command: the entries after the
+        // store's index are no longer there to be read.
+        let refusal = inspect_published_mounts(&group).err().unwrap().to_string();
+        assert!(refusal.contains("awaiting application"), "{refusal}");
+        let source = inspection::visit_file_records(&group, |_| Ok(())).unwrap();
+        let source = serde_json::to_value(source).unwrap();
+        let log = RaftStorage::inspect(&group.raft_path()).unwrap();
+        let commit = log.state.hard_state.commit;
+        assert!(
+            source["local_applied_index"].as_u64().unwrap() + 1 < log.first_index
+                && log.first_index <= commit,
+            "{source} first {}",
+            log.first_index
+        );
+        // A start restores the store from the snapshot of the cut, to the
+        // entry before the log's first. This one ends before its first
+        // round, so it adds no entry: the lock commands the log retains are
+        // all that follows.
+        drop(voter(&group));
+        let observed = inspect_published_mounts(&group).unwrap();
+        assert_eq!(
+            (
+                observed.position.local_applied_index,
+                observed.position.local_commit_index,
+                observed.position.local_last_log_index
+            ),
+            (commit, commit, log.last_index)
+        );
+        assert_eq!(observed.published_mounts.len(), 1);
+    }
 
     #[test]
     fn inventory_uses_the_local_commit_and_refuses_bad_indices_and_rows() {
@@ -252,12 +514,12 @@ mod tests {
             })
             .collect();
         entries[2].data = Command::frame_log_data(3, &bincode::serialize(&pending).unwrap()).into();
-        log.append(&entries).unwrap();
-        log.set_hard_state(&HardState {
+        log.write(LogWrite::entries(&entries)).unwrap();
+        log.write(LogWrite::hard_state(&HardState {
             term: 1,
             commit: 1,
             ..Default::default()
-        })
+        }))
         .unwrap();
         drop(log);
         let apply = |index: u64, key: &str, value: Vec<u8>| {
@@ -295,11 +557,11 @@ mod tests {
             blake3::hash(&image).to_hex().as_str()
         );
         let log = RaftStorage::open(group.raft_path()).unwrap();
-        log.set_hard_state(&HardState {
+        log.write(LogWrite::hard_state(&HardState {
             term: 1,
             commit: 2,
             ..Default::default()
-        })
+        }))
         .unwrap();
         drop(log);
         let err = inspect_published_mounts(&group).err().unwrap();
@@ -322,11 +584,11 @@ mod tests {
         let err = inspect_published_mounts(&group).err().unwrap();
         assert!(err.to_string().contains("parent:/broken"), "{err}");
         let log = RaftStorage::open(group.raft_path()).unwrap();
-        log.set_hard_state(&HardState {
+        log.write(LogWrite::hard_state(&HardState {
             term: 1,
             commit: 4,
             ..Default::default()
-        })
+        }))
         .unwrap();
         drop(log);
         let err = inspect_published_mounts(&group).err().unwrap();

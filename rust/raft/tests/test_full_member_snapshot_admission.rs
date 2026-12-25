@@ -2,7 +2,8 @@
 #![cfg(all(feature = "grpc", has_protos))]
 
 use nexus_raft::raft::{
-    Command, FullStateMachine, RaftStorage, StateMachine, ZonePersistence, ZoneRaftRegistry,
+    Command, FullStateMachine, LogWrite, RaftStorage, StateMachine, ZonePersistence,
+    ZoneRaftRegistry,
 };
 use nexus_raft::storage::RedbStore;
 use raft::eraftpb::{ConfState, Snapshot};
@@ -56,7 +57,7 @@ async fn refused(image: InvalidImage) {
     };
     {
         let log = RaftStorage::open(&raft_path).unwrap();
-        log.set_conf_state(&conf).unwrap();
+        log.write(LogWrite::conf_state(&conf)).unwrap();
         if matches!(image, InvalidImage::WrongIndex) {
             snapshot.mut_metadata().index = 5;
         }
@@ -74,7 +75,7 @@ async fn refused(image: InvalidImage) {
             } else {
                 5
             };
-            log.set_hard_state(&hs).unwrap();
+            log.write(LogWrite::hard_state(&hs)).unwrap();
         }
     }
     if matches!(
@@ -146,7 +147,7 @@ async fn check_full_member_snapshot(prepared_files: bool) {
         voters: vec![1, 2, 3],
         ..Default::default()
     };
-    log.set_conf_state(&conf).unwrap();
+    log.write(LogWrite::conf_state(&conf)).unwrap();
     let store = RedbStore::open(root.path().join("sm")).unwrap();
     let app = FullStateMachine::new(&store).unwrap();
     let (handle, mut driver) = ZoneConsensus::new(

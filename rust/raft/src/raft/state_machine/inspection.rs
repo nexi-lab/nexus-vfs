@@ -1,20 +1,60 @@
 //! Read-only inspection of a stopped replica's applied namespace.
 use super::{
-    file_format, namespace_view::NamespaceView, storage_admission, volume_identity,
+    file_format, namespace_view::NamespaceView, storage_admission, volume_identity, Command,
     TREE_CONTROL_STATE,
 };
-use crate::raft::{zone_persistence::ColdRead, RaftError, RaftStorage, Result, ZonePersistence};
+use crate::raft::{
+    storage::StoppedRaftState, zone_persistence::ColdRead, RaftError, RaftStorage, Result,
+    ZonePersistence,
+};
 use crate::transport::proto::nexus::core::{DirEntryType, FileMetadata};
 use crate::zone_manager::{decode_file_metadata, DT_REG};
+use raft::eraftpb::EntryType;
 use redb::{ReadOnlyTable, TableDefinition};
 use serde::Serialize;
 
 pub(crate) mod file_backup;
 pub(super) mod replica;
 
+/// A stopped log and the last of its committed entries that writes to the
+/// state-machine store.
+pub(super) struct StoppedLog {
+    disk: StoppedRaftState,
+    last_stored: u64,
+}
+
+impl StoppedLog {
+    /// A lock command changes the advisory map and nothing stored: applying
+    /// one leaves the store's index where it was. Every other entry is one
+    /// the store holds once it is applied, an entry this reader cannot
+    /// decode included. `last_stored` is the last committed entry that is
+    /// not a lock command, or the entry before the log's first when every
+    /// committed entry the log retains is one.
+    pub(super) fn read(txn: &redb::ReadTransaction) -> Result<Self> {
+        let disk = RaftStorage::inspect_transaction(txn)?;
+        let mut last_stored = disk.first_index.saturating_sub(1);
+        RaftStorage::visit_committed_back(txn, &disk, |entry| {
+            let lock = entry.get_entry_type() == EntryType::EntryNormal
+                && Command::from_log_data(&entry.data)
+                    .is_ok_and(|(_, command)| command.is_lock_command());
+            if !lock {
+                last_stored = entry.index;
+            }
+            lock
+        })?;
+        Ok(Self { disk, last_stored })
+    }
+
+    pub(super) fn disk(&self) -> &StoppedRaftState {
+        &self.disk
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct Position {
     pub(super) zone: String,
+    /// The log index the stored image reflects: the commit, once the store
+    /// holds the last committed entry that writes to it.
     pub(super) local_applied_index: u64,
     pub(super) local_commit_index: u64,
     pub(super) local_last_log_index: u64,
@@ -52,15 +92,18 @@ pub(super) fn with_namespace<T>(
         .ok_or_else(|| failed("invalid zone directory name"))?;
     ColdRead::Audit.read(&replica.sm_path(), |txn| {
         // The state machine stays locked while reading the companion log.
-        let disk = RaftStorage::inspect(&replica.raft_path())?;
-        namespace_at(zone, txn, &disk, inspect)
+        let log = ColdRead::Audit
+            .read(&RaftStorage::database_path(&replica.raft_path()), |log| {
+                StoppedLog::read(&log)
+            })?;
+        namespace_at(zone, txn, &log, inspect)
     })
 }
 
 pub(super) fn namespace_at<T>(
     zone: &str,
     txn: redb::ReadTransaction,
-    disk: &crate::raft::storage::StoppedRaftState,
+    log: &StoppedLog,
     inspect: impl FnOnce(
         Position,
         &NamespaceView,
@@ -68,11 +111,12 @@ pub(super) fn namespace_at<T>(
     ) -> Result<T>,
 ) -> Result<T> {
     let view = NamespaceView::open(txn)?;
-    let applied = view.applied_index()?;
+    let stored = view.applied_index()?;
+    let disk = &log.disk;
     let commit = disk.state.hard_state.commit;
-    if applied > commit || commit > disk.last_index {
+    if stored > commit || commit > disk.last_index {
         return Err(failed(format!(
-            "inconsistent indices for '{zone}': applied {applied}, commit {commit}, last log {}",
+            "inconsistent indices for '{zone}': applied {stored}, commit {commit}, last log {}",
             disk.last_index
         )));
     }
@@ -86,7 +130,11 @@ pub(super) fn namespace_at<T>(
     storage_admission::StorageFormat::decode(marker.as_ref().map(|row| row.value()))?;
     let position = Position {
         zone: zone.into(),
-        local_applied_index: applied,
+        local_applied_index: if stored >= log.last_stored {
+            commit
+        } else {
+            stored
+        },
         local_commit_index: commit,
         local_last_log_index: disk.last_index,
     };
