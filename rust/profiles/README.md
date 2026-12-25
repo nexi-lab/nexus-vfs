@@ -242,6 +242,30 @@ of the stripped measurements, rounded up to 64 KiB.
 The measured source is `5e233d98f` ([run 50273810464](https://github.com/nexi-lab/nexus-vfs/actions/runs/50273810464)).
 The Windows cap is the managed-child measurement above.
 
+### Vault use service
+
+With the same pinned Rust 1.99.0 toolchain, the Vault use service, its grants
+file and its HTTP/1.1 client add 316–476 KB (1.9–2.2%) over protected main.
+The client runs on the hyper and rustls the binary already links for gRPC;
+linking reqwest for the same requests had cost 1,274,776 bytes on a Linux
+release build. The Windows candidate exceeded its cap by 287,232 bytes, and the
+other three would have kept 47,664–121,176 bytes (0.3–0.7%), so all four caps
+are refreshed. They replace the caps given in the two sections above.
+
+| Target | Protected main bytes | Vault use candidate bytes | Increase | Refreshed cap bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Linux x86_64 | 18,142,728 | 18,491,048 | 348,320 | 19,070,976 |
+| macOS ARM64 | 14,643,728 | 14,960,080 | 316,352 | 15,466,496 |
+| macOS x86_64 | 16,558,408 | 16,905,032 | 346,624 | 17,432,576 |
+| Windows x86_64 | 22,028,288 | 22,503,936 | 475,648 | 23,199,744 |
+
+Protected main is `5d8f09b50` ([run 51778350368](https://github.com/nexi-lab/nexus-vfs/actions/runs/51778350368))
+for Linux and Windows. No runner picked up that run's macOS jobs, so the macOS
+rows use `dd6fbe2db` ([run 51325723170](https://github.com/nexi-lab/nexus-vfs/actions/runs/51325723170)),
+where Linux measured 5,264 bytes less than on `5d8f09b50`. The candidate source
+is `5e657da6a` ([run 51843576781](https://github.com/nexi-lab/nexus-vfs/actions/runs/51843576781)).
+Caps are fixed at 103% of these observations, rounded up to 64 KiB. The
+workflow limits above remain the SSOT.
 ## Adding a new dependency
 
 Add it to **`profiles/cluster/Cargo.toml`** only. It flows to every binary
