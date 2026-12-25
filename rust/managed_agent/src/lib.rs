@@ -14,8 +14,8 @@
 //! sudo-code-specific):
 //!
 //!   * On `install`, register `WorkspaceBoundaryHook` into the kernel's
-//!     `KernelDispatch` so every cross-owner `/proc/{pid}/workspace/`
-//!     write is rejected. The mailbox `from`-stamp hook now lives in the
+//!     `KernelDispatch` to protect both the process workspace and
+//!     `/agents/{name}/workspace/`. The mailbox `from`-stamp hook lives in the
 //!     `a2a` messaging substrate (nexus-vfs), armed once at cluster boot
 //!     — every message-log write is stamped there, for all writers.
 //!   * On `enlist_rust`, take the place in the registry that

@@ -373,6 +373,12 @@ impl KernelRawSpawn {
             Some(&desc.name),
             false,
         );
+        let bootstrap = bootstrap
+            .map(|profile| {
+                let root = profile.workspace(self.kernel.as_ref(), &ctx)?;
+                Ok::<_, String>((profile, root))
+            })
+            .transpose()?;
         let mailbox = Arc::new(transport.open(Arc::clone(&self.kernel), ctx)?);
         let endpoint = transport.endpoint();
         let ProcessIo {
@@ -387,12 +393,12 @@ impl KernelRawSpawn {
                 let (mut stdin, stdout, stderr) = child
                     .take_stdio_for_connection()
                     .map_err(|error| format!("take subprocess stdio: {error}"))?;
-                let stdout: Reader = if let Some(profile) = bootstrap {
+                let stdout: Reader = if let Some((profile, workspace_vfs_root)) = bootstrap {
                     let frame = ManagedBootstrap {
                         kind: BootstrapKind::V1,
                         descriptor: desc.clone(),
                         child_os_pid: os_pid.ok_or("managed child has no OS PID")?,
-                        workspace_vfs_root: format!("/proc/{}/workspace", desc.pid),
+                        workspace_vfs_root,
                         shell_root: Some(profile.shell_root()),
                         connection: profile.connection,
                         authenticated_senders: true,
