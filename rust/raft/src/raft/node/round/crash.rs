@@ -59,8 +59,8 @@ fn assert_same_image(found: &[u8], expected: &[u8], what: &str) {
 struct Reference {
     /// The state machine's image after each entry, applied one at a time.
     states: BTreeMap<u64, Vec<u8>>,
-    /// Index of the membership entry.
-    membership: u64,
+    /// Index of the membership entry, when the history has one.
+    membership: Option<u64>,
 }
 
 impl Reference {
@@ -88,15 +88,13 @@ impl Reference {
             }
             states.insert(*index, state.ordered_image().unwrap());
         }
-        Self {
-            states,
-            membership: membership.expect("the history has a membership entry"),
-        }
+        Self { states, membership }
     }
 
     /// Open the node directory at `directory` as a restart does. The
-    /// directory holds a commit index that covers what it holds applied, and
-    /// the learner once its entry is applied. The node has applied
+    /// directory holds a commit index that covers what it holds applied, a
+    /// store that has reached the entry before its log's first, and the
+    /// learner once its entry is applied. The node has applied
     /// everything it holds committed, and its state and its learners are the
     /// ones of that index. Returns the node, and how many committed entries
     /// the directory held unapplied.
@@ -115,7 +113,12 @@ impl Reference {
             "the directory holds applied {stored} above its commit {}",
             found.hard_state.commit
         );
-        if stored >= self.membership {
+        let first = storage.first_index_impl().unwrap();
+        assert!(
+            stored + 1 >= first,
+            "the directory holds applied {stored} behind its log's first entry {first}"
+        );
+        if self.membership.is_some_and(|at| stored >= at) {
             assert_eq!(found.conf_state.learners, [learner], "stored at {stored}");
         }
         let (handle, driver) = ZoneConsensus::new(config.clone(), storage, state, None).unwrap();
@@ -130,7 +133,7 @@ impl Reference {
             );
         }
         let learners = driver.raw_node.store().conf_state().unwrap().learners;
-        let expected = if commit >= self.membership {
+        let expected = if self.membership.is_some_and(|at| commit >= at) {
             vec![learner]
         } else {
             Vec::new()
@@ -228,6 +231,15 @@ async fn a_sole_voter_cut_after_any_flush_restarts_into_the_state_of_its_commit(
     let (cost, _) = leader.round().await;
     assert_eq!((cost.log, cost.state, cost.applied), (3, 1, 1));
     assert!(leader.driver.raw_node.store().first_index_impl().unwrap() > first);
+
+    // A round that compacts at a lock command: the store takes the index of
+    // the cut, then the log is cut.
+    leader.driver.set_snapshot_threshold(1);
+    let first = leader.driver.raw_node.store().first_index_impl().unwrap();
+    requests.push(queue(lock("third")));
+    let (cost, _) = leader.round().await;
+    assert_eq!((cost.log, cost.state, cost.applied), (3, 1, 1));
+    assert!(leader.driver.raw_node.store().first_index_impl().unwrap() > first);
     leader.driver.set_snapshot_threshold(0);
 
     // A membership entry between two commands: the light ready's hard
@@ -263,7 +275,7 @@ async fn a_sole_voter_cut_after_any_flush_restarts_into_the_state_of_its_commit(
         );
     }
     // Every flush of the rounds above is a cut.
-    assert_eq!(leader.disk.images(), 20);
+    assert_eq!(leader.disk.images(), 24);
     let mut unapplied = Vec::new();
     for image in 1..=leader.disk.images() {
         let directory = images.path().join(image.to_string());
@@ -274,6 +286,101 @@ async fn a_sole_voter_cut_after_any_flush_restarts_into_the_state_of_its_commit(
     // Cuts fall before an apply, between the runs of one, and after it.
     for pending in [0, 1, 2, 3, 4] {
         assert!(unapplied.contains(&pending), "{unapplied:?}");
+    }
+}
+
+/// A log's first compaction, at a lock command: there is no earlier
+/// snapshot to recover the store from. After each flush of these rounds the
+/// store has reached the entry before the log's first, and a restart holds
+/// the state of its commit.
+#[tokio::test]
+async fn a_cut_at_a_lock_command_never_leaves_the_store_behind_the_log_s_first_entry() {
+    let images = TempDir::new().unwrap();
+    let mut leader = Member::sole_leader().await;
+    leader.driver.set_snapshot_threshold(4);
+    leader.disk.record_images(images.path());
+    let handle = leader.handle.clone();
+    let mut cut = None;
+    for n in 0..12 {
+        let first = leader.driver.raw_node.store().first_index_impl().unwrap();
+        let mut request = Box::pin(handle.propose(lock(&format!("holder-{n}"))));
+        assert!(poll(&mut request).is_pending());
+        let (cost, _) = leader.round().await;
+        assert!(matches!(poll(&mut request), Poll::Ready(Ok(_))));
+        if leader.driver.raw_node.store().first_index_impl().unwrap() > first {
+            cut = Some((cost.log, cost.state));
+            break;
+        }
+    }
+    assert_eq!(cut, Some((3, 1)));
+    for image in 1..=leader.disk.images() {
+        let (_, storage, store) = Disk::open(&images.path().join(image.to_string()));
+        let stored = FullStateMachine::new(&store).unwrap().last_applied_index();
+        let first = storage.first_index_impl().unwrap();
+        assert!(
+            stored + 1 >= first,
+            "image {image}: applied {stored} behind the log's first entry {first}"
+        );
+    }
+    restart_each_image(images.path(), &leader).await;
+}
+
+/// A state store that cannot take the index of a cut ends the driver, as it
+/// does when it cannot take a command. The log keeps its entries, and a
+/// restart holds the state of its commit.
+#[tokio::test]
+async fn a_store_that_refuses_the_index_of_a_cut_ends_the_driver_with_its_log_whole() {
+    const THRESHOLD: u64 = 4;
+    // The index the round applies and cuts at, from the run nothing refuses.
+    let mut cut = None;
+    for refused in [false, true] {
+        let mut leader = Member::sole_leader().await;
+        leader.driver.set_snapshot_threshold(THRESHOLD);
+        let handle = leader.handle.clone();
+        let first = leader.driver.raw_node.store().first_index_impl().unwrap();
+        // Lock rounds up to the one whose lock reaches the threshold.
+        while handle.applied_index() + 1 < THRESHOLD {
+            let mut request = Box::pin(handle.propose(lock("holder")));
+            assert!(poll(&mut request).is_pending());
+            let (cost, _) = leader.round().await;
+            assert!(matches!(poll(&mut request), Poll::Ready(Ok(_))));
+            assert_eq!((cost.log, cost.state, cost.applied), (2, 0, 1));
+        }
+        let mut request = Box::pin(handle.propose(lock("holder")));
+        assert!(poll(&mut request).is_pending());
+        if !refused {
+            let (cost, _) = leader.round().await;
+            assert_eq!((cost.log, cost.state, cost.applied), (3, 1, 1));
+            assert!(leader.driver.raw_node.store().first_index_impl().unwrap() > first);
+            cut = Some(handle.applied_index());
+            continue;
+        }
+        // The entry and its commit go to the log; the third flush is the
+        // state store's.
+        leader.take_messages();
+        leader.disk.fail_flush(3);
+        let reference = Reference::of(&leader.history);
+        let config = leader.driver.config().clone();
+        let Member {
+            handle: node,
+            mut driver,
+            directory,
+            ..
+        } = leader;
+        let round = tokio::spawn(async move { driver.advance().await.map(drop) }).await;
+        assert!(round
+            .expect_err("the round ends in the store's failure")
+            .is_panic());
+        drop(request);
+        drop((handle, node));
+
+        {
+            let (_, storage, _) = Disk::open(directory.path());
+            assert_eq!(storage.first_index_impl().unwrap(), first);
+        }
+        // The history adds no learner.
+        let (_handle, driver, _) = reference.restart(directory.path(), &config, 0).await;
+        assert_eq!(Some(driver.raw_node.raft.raft_log.committed), cut);
     }
 }
 

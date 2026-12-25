@@ -436,7 +436,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_log_cut_at_a_lock_command_is_awaited_until_a_start_restores_the_store() {
+    async fn a_log_cut_at_a_lock_command_leaves_its_store_at_the_cut() {
         let home = tempfile::tempdir().unwrap();
         let mut group = ZonePersistence::create(home.path(), "parent").unwrap();
         group.commit();
@@ -465,25 +465,20 @@ mod tests {
             drive(&mut driver, || requests.is_finished()).await;
             requests.await.unwrap();
         }
-        // The voter cut its log at a lock command: the entries after the
-        // store's index are no longer there to be read.
-        let refusal = inspect_published_mounts(&group).err().unwrap().to_string();
-        assert!(refusal.contains("awaiting application"), "{refusal}");
-        let source = inspection::visit_file_records(&group, |_| Ok(())).unwrap();
-        let source = serde_json::to_value(source).unwrap();
+        // The voter cut its log at a lock command and its store took the
+        // index of the cut: the lock commands the log retains are all that
+        // follows it.
         let log = RaftStorage::inspect(&group.raft_path()).unwrap();
         let commit = log.state.hard_state.commit;
+        let stored = {
+            let store = RedbStore::open(group.sm_path()).unwrap();
+            FullStateMachine::new(&store).unwrap().last_applied_index()
+        };
         assert!(
-            source["local_applied_index"].as_u64().unwrap() + 1 < log.first_index
-                && log.first_index <= commit,
-            "{source} first {}",
+            stored + 1 == log.first_index && log.first_index <= commit,
+            "stored {stored}, first {}, commit {commit}",
             log.first_index
         );
-        // A start restores the store from the snapshot of the cut, to the
-        // entry before the log's first. This one ends before its first
-        // round, so it adds no entry: the lock commands the log retains are
-        // all that follows.
-        drop(voter(&group));
         let observed = inspect_published_mounts(&group).unwrap();
         assert_eq!(
             (

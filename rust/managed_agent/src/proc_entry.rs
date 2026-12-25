@@ -104,20 +104,34 @@ pub(crate) fn unregister_proc_entry<K: KernelSyscall>(kernel: &K, desc: &AgentDe
     }
 }
 
-fn create_dt_dir<K: KernelSyscall>(
+pub(crate) fn create_dt_dir<K: KernelSyscall>(
     kernel: &K,
     ctx: &OperationContext,
     path: &str,
 ) -> Result<(), String> {
     kernel
         .sys_setattr(
-            path, ctx, DT_DIR, /* backend_name */ "", /* backend */ None,
-            /* metastore */ None, /* raft_backend */ None,
-            /* io_profile */ "memory", /* zone_id */ "root",
-            /* is_external */ false, /* capacity */ 0, /* read_fd */ None,
-            /* write_fd */ None, /* mime_type */ None, /* modified_at_ms */ None,
-            /* content_id */ None, /* size */ None, /* version */ None,
-            /* created_at_ms */ None, /* link_target */ None, /* source */ None,
+            path,
+            ctx,
+            DT_DIR,
+            /* backend_name */ "",
+            /* backend */ None,
+            /* metastore */ None,
+            /* raft_backend */ None,
+            /* io_profile */ "memory",
+            /* zone_id */ &ctx.zone_id,
+            /* is_external */ false,
+            /* capacity */ 0,
+            /* read_fd */ None,
+            /* write_fd */ None,
+            /* mime_type */ None,
+            /* modified_at_ms */ None,
+            /* content_id */ None,
+            /* size */ None,
+            /* version */ None,
+            /* created_at_ms */ None,
+            /* link_target */ None,
+            /* source */ None,
             /* remote_metastore */ None,
         )
         .map(|_| ())

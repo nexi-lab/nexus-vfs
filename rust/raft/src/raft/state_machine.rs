@@ -721,6 +721,17 @@ pub trait StateMachine: Send + Sync {
         0
     }
 
+    /// Store the applied index. A snapshot at it is about to become the
+    /// base of the log, which then drops entries up to it, and an index that
+    /// lock commands advanced is in no store transaction yet. A store that
+    /// cannot take the index fails as it does in an apply step.
+    ///
+    /// Default: a state machine that applies without a store has none to
+    /// bring up to date.
+    fn store_applied_index(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Create a snapshot of the current state.
     ///
     /// Snapshots are used to compact the Raft log and for catch-up of
@@ -3353,8 +3364,9 @@ impl StateMachine for FullStateMachine {
                         break;
                     }
                 }
-                // A lock command moves the published index only: the store
-                // keeps the index of the last entry it holds.
+                // A lock command moves the published index only. The store
+                // takes it with the next entry it holds, or when the log is
+                // cut at it.
                 if index > self.last_applied.load(Ordering::Relaxed) {
                     self.last_applied.store(index, Ordering::Release);
                 }
@@ -3388,6 +3400,18 @@ impl StateMachine for FullStateMachine {
 
     fn store_commits(&self) -> u64 {
         self.store_commits.load(Ordering::Relaxed)
+    }
+
+    fn store_applied_index(&mut self) -> Result<()> {
+        let applied = self.last_applied.load(Ordering::Relaxed);
+        if decode_last_applied(self.metadata.get(KEY_LAST_APPLIED)?.as_deref())? < applied {
+            // An apply step's transaction with no command in it. redb
+            // answers nothing more from a database after a write or a
+            // flush failed, so this one cannot be asked again: the store
+            // that fails here ends the driver as it does under a command.
+            self.finish_apply(self.begin_apply(applied), applied, || {});
+        }
+        Ok(())
     }
 
     fn apply_membership(&mut self, index: u64, commands: &[Command]) -> Result<()> {
