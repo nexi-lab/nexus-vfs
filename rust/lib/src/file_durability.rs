@@ -10,7 +10,7 @@ use std::path::Path;
 mod replacement;
 pub use replacement::replace_file;
 mod directory_install;
-pub use directory_install::install_new_directory;
+pub use directory_install::{install_directory_at_owned_name, install_new_directory};
 
 /// Synchronize a directory's entries using the native filesystem barrier.
 pub fn sync_directory(path: &Path) -> io::Result<()> {

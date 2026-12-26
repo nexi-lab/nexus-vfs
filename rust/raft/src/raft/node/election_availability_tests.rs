@@ -195,6 +195,89 @@ async fn a_member_late_for_its_round_counts_one_tick_after_what_it_was_sent() {
     assert_eq!(driver.raw_node.raft.election_elapsed, 1);
 }
 
+/// A learner cannot campaign. It hears no leader while the zone names none,
+/// and when the one it names has sent nothing for the shortest election wait:
+/// its rounds count that silence and nothing but the leader ends the count. A
+/// voter in the same position campaigns.
+#[cfg(all(feature = "grpc", has_protos))]
+#[tokio::test]
+async fn a_learner_hears_no_leader_until_one_reaches_it() {
+    let member = |id: u64| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = RaftStorage::open(dir.path()).unwrap();
+        storage
+            .write(LogWrite::conf_state(&ConfState {
+                voters: vec![2, 3],
+                learners: vec![1],
+                ..Default::default()
+            }))
+            .unwrap();
+        let store = RedbStore::open(dir.path().join("sm")).unwrap();
+        let config = RaftConfig {
+            id,
+            skip_bootstrap: true,
+            ..Default::default()
+        };
+        let state = FullStateMachine::new(&store).unwrap();
+        let (handle, driver) = ZoneConsensus::new(config, storage, state, None).unwrap();
+        (dir, handle, driver)
+    };
+    let (_dir, learner, mut driver) = member(1);
+    let silence = driver.raw_node.raft.election_timeout();
+    let heartbeat = || {
+        let mut heartbeat = Message::default();
+        heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+        heartbeat.from = 2;
+        heartbeat.to = 1;
+        heartbeat.term = 1;
+        RaftMsg::Step { msg: heartbeat }
+    };
+
+    // The zone names no leader.
+    assert_eq!(driver.raw_node.raft.leader_id, 0);
+    assert!(driver.learner_hears_no_leader());
+
+    // The leader is heard.
+    learner.msg_tx.try_send(heartbeat()).unwrap();
+    driver.process_messages();
+    driver.advance().await.unwrap();
+    assert_eq!(driver.raw_node.raft.leader_id, 2);
+    assert!(!driver.learner_hears_no_leader());
+
+    // The leader sends nothing more. Each round that is due counts a tick,
+    // and the learner hears no leader when they make an election timeout.
+    let tick = driver.config.tick_interval;
+    while driver.raw_node.raft.election_elapsed < silence {
+        assert!(!driver.learner_hears_no_leader());
+        driver.last_tick = driver.last_tick.checked_sub(tick).unwrap();
+        driver.process_messages();
+        driver.advance().await.unwrap();
+    }
+    assert_eq!(driver.raw_node.raft.election_elapsed, silence);
+    assert_eq!(driver.raw_node.raft.leader_id, 2);
+    assert!(driver.learner_hears_no_leader());
+    // The count goes on: a learner's own wait running out starts nothing.
+    for _ in 0..silence {
+        driver.last_tick = driver.last_tick.checked_sub(tick).unwrap();
+        driver.process_messages();
+        let sent = driver.advance().await.unwrap();
+        assert!(sent.is_empty());
+    }
+    assert_eq!(driver.raw_node.raft.election_elapsed, 2 * silence);
+    assert!(driver.learner_hears_no_leader());
+
+    // The same leader is heard again.
+    learner.msg_tx.try_send(heartbeat()).unwrap();
+    driver.process_messages();
+    driver.advance().await.unwrap();
+    assert!(!driver.learner_hears_no_leader());
+
+    // A voter that names no leader campaigns for itself.
+    let (_dir, _voter, driver) = member(2);
+    assert_eq!(driver.raw_node.raft.leader_id, 0);
+    assert!(!driver.learner_hears_no_leader());
+}
+
 /// A zone's only voter that gave up its term has nobody to hear from. Its
 /// wait runs out and it leads again.
 #[tokio::test]
