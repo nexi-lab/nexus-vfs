@@ -61,25 +61,13 @@
 //! Cargo feature, and reads its deployment settings with
 //! [`GateConfig::from_env`].
 
-pub mod classifier;
-pub mod combine;
-pub mod credentials;
 pub mod dynamic;
-pub mod enforce;
 pub mod hook;
-mod json_layout;
-#[cfg(feature = "presidio")]
-pub mod presidio;
-pub mod rules;
 
-pub use classifier::{
-    Classification, Confidence, EgressClassifier, EgressRequest, Finding, FindingKind,
-};
-pub use combine::AllOf;
-pub use credentials::CredentialRules;
-pub use enforce::{redact, Action, GatePolicy, Redacted};
+// Preserve the public Nexus hook API while sharing the exact detectors and
+// enforcement implementation with hosts that do not run a Nexus kernel.
+pub use egress_core::*;
 pub use hook::{EgressContentHook, EgressPlane, DEFAULT_EGRESS_SUFFIXES};
-pub use rules::DeterministicRules;
 
 use std::sync::Arc;
 

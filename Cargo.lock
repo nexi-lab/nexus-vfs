@@ -1179,13 +1179,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "egress-core"
+version = "0.1.0"
+dependencies = [
+ "httparse",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "egress-gate"
 version = "0.1.0"
 dependencies = [
  "a2a",
  "backends",
  "contracts",
- "httparse",
+ "egress-core",
  "kernel",
  "llm-mount",
  "serde",
