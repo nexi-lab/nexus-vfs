@@ -1,0 +1,706 @@
+//! Home zones: every node of a cluster owns one zone, which it leads alone,
+//! and holds a learner replica of every other member's, mounted at the owner's
+//! path.
+//!
+//! Real daemons over mTLS, because the rule is about what a node does by
+//! itself: found its zone before it is ready, follow a member that enrolled
+//! after it started, stay ready while another owner is away, keep writing
+//! its zone while the link to every other member is down, come back from a
+//! lost data directory as another node with another zone, and leave the id
+//! of a zone whose store alone was lost as it is. One journey starts on the
+//! released daemon and moves a cluster to this build one node at a time.
+
+mod common;
+#[path = "../../../raft/tests/common/throttled_link.rs"]
+mod throttled_link;
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use common::{
+    await_replicated, cli_with_binary, free_port, free_port_pair, Daemon, Vfs, LOG_FILTER,
+};
+use lib::transport_primitives::{SharedTlsConfig, TlsConfig};
+use nexus_raft::transport::{call_discover_zones_rpc, ClientConfig, RaftApiClient};
+use throttled_link::ThrottledLink;
+
+const ZONE: &str = "sharedzone";
+const MOUNT: &str = "/agents";
+const BUDGET: Duration = Duration::from_secs(120);
+/// How long a node may take to answer an append to its own home zone while
+/// it reaches no other member. No election and no other node is involved.
+const CUT_OFF_ANSWER: Duration = Duration::from_secs(10);
+const READY: &str = "VFS data plane ready";
+/// What a node logs at every boot once its own home zone is held and mounted.
+const OWN_SETTLED: &str = "home zone of this node held and mounted";
+/// What it logs instead when the root mounts its home zone and it holds none.
+const OWN_UNSETTLED: &str = "home zone of this node is mounted and did not settle";
+/// What the pass logs the first time a home zone does not settle.
+const PASS_UNSETTLED: &str = "home zone not settled, it is tried again";
+/// What a member is answered when it addresses a home zone's owner that holds
+/// no replica of the zone.
+const OWN_NOT_JOINED: &str = "home zone, which it founds and does not join";
+
+/// What a node logs when it begins to hold and mount the home zone of `owner`.
+fn follows(owner: u64) -> String {
+    format!(
+        "home zone held and mounted zone={} ",
+        contracts::home_zone_id(owner)
+    )
+}
+
+/// The two shapes of an installation. They found and mount a zone
+/// differently: a node home records each mount as a grant in its target.
+const DATA_DIR: &str = "--data-dir";
+const NODE_HOME: &str = "--node-home";
+
+struct Node {
+    /// [`DATA_DIR`] or [`NODE_HOME`], the flag that names `data`.
+    storage: &'static str,
+    data: String,
+    identity: String,
+    /// Where the node listens.
+    address: String,
+    /// Where it tells the other members to reach it.
+    advertised: String,
+    port: u16,
+    role: Vec<(&'static str, String)>,
+}
+
+impl Node {
+    fn new(
+        root: &Path,
+        name: &str,
+        port: u16,
+        storage: &'static str,
+        role: Vec<(&'static str, String)>,
+    ) -> Self {
+        let dir = |kind: &str| {
+            root.join(format!("{name}-{kind}"))
+                .to_string_lossy()
+                .into_owned()
+        };
+        Self {
+            storage,
+            data: dir("data"),
+            identity: dir("id"),
+            address: format!("127.0.0.1:{port}"),
+            advertised: format!("127.0.0.1:{port}"),
+            port,
+            role,
+        }
+    }
+
+    /// A node that enrolls with `founder` when it has no certificate.
+    fn joiner(root: &Path, name: &str, founder: &Node, token: &str) -> Self {
+        let port = loop {
+            let port = free_port();
+            // The founder's enrollment listener takes the port after its own.
+            if port != founder.port && port != founder.port + 1 {
+                break port;
+            }
+        };
+        let role = vec![
+            ("NEXUS_PEERS", founder.address.clone()),
+            ("NEXUS_JOIN_TOKEN", token.to_owned()),
+        ];
+        Self::new(root, name, port, founder.storage, role)
+    }
+
+    /// Have the other members reach this node through `link`, which a test
+    /// can cut. The seed a joiner is given stays the founder's own address:
+    /// enrollment asks the port next to it, and a node asks its seed only to
+    /// enroll and for membership, both of which are done by then.
+    fn behind(mut self, link: &ThrottledLink) -> Self {
+        self.advertised = link.address().to_string();
+        self
+    }
+
+    fn env(&self) -> Vec<(&str, &str)> {
+        let mut env = vec![
+            ("NEXUS_IDENTITY_DIR", self.identity.as_str()),
+            ("NEXUS_ADVERTISE_ADDR", self.advertised.as_str()),
+            ("RUST_LOG", LOG_FILTER),
+        ];
+        env.extend(
+            self.role
+                .iter()
+                .map(|(name, value)| (*name, value.as_str())),
+        );
+        env
+    }
+
+    async fn start(&self) -> Daemon {
+        self.start_binary(common::bin()).await
+    }
+
+    /// Start the node with the daemon at `binary`, this build's or a released one.
+    async fn start_binary(&self, binary: &str) -> Daemon {
+        let args = [self.storage, &self.data, "--bind-addr", &self.address];
+        let mut daemon = Daemon::spawn_binary(binary, &args, &self.env());
+        daemon
+            .wait_for_log(READY, BUDGET)
+            .await
+            .unwrap_or_else(|error| panic!("the node at {} serves: {error}", self.address));
+        daemon
+    }
+
+    /// Start the node and check what every boot owes: its home zone first.
+    async fn serve(&self) -> Daemon {
+        let daemon = self.start().await;
+        assert!(
+            daemon
+                .logged_between(OWN_SETTLED, READY)
+                .is_some_and(|after| after >= 0.0),
+            "the node at {} holds and mounts its home zone before it is ready",
+            self.address
+        );
+        daemon
+    }
+
+    fn id(&self) -> u64 {
+        nexus_raft::distributed_coordinator::read_node_id(Path::new(&self.data))
+            .expect("read the node id")
+            .expect("a node that started persisted its id")
+    }
+
+    fn home(&self) -> String {
+        contracts::home_zone_id(self.id())
+    }
+
+    fn tls(&self) -> TlsConfig {
+        let host = nexus_raft::node_storage::host_directory(Path::new(&self.data))
+            .expect("the directory of the node's credentials");
+        let pem = |name: &str| {
+            std::fs::read(host.join("tls").join(name))
+                .unwrap_or_else(|error| panic!("read tls/{name} of {}: {error}", self.address))
+        };
+        TlsConfig {
+            ca_pem: pem("ca.pem"),
+            cert_pem: pem("node.pem"),
+            key_pem: pem("node-key.pem"),
+        }
+    }
+
+    async fn vfs(&self) -> Vfs {
+        let tls = self.tls();
+        Vfs::connect_mtls(self.port, &tls.ca_pem, &tls.cert_pem, &tls.key_pem, BUDGET).await
+    }
+
+    /// The voters and the learners of `zone` as this node's replica applied
+    /// them, each sorted; `None` while the node does not answer for the zone.
+    async fn members(&self, zone: &str) -> Option<(Vec<u64>, Vec<u64>)> {
+        let config = ClientConfig {
+            tls: SharedTlsConfig::new(Some(self.tls())),
+            ..Default::default()
+        };
+        let mut client = RaftApiClient::connect(&format!("https://{}", self.address), config)
+            .await
+            .ok()?
+            .with_zone_id(zone.into());
+        let members = client.get_cluster_info().await.ok()?.config?;
+        let mut voters: Vec<u64> = members.voters.iter().map(|node| node.id).collect();
+        let mut learners: Vec<u64> = members.learners.iter().map(|node| node.id).collect();
+        voters.sort_unstable();
+        learners.sort_unstable();
+        Some((voters, learners))
+    }
+}
+
+/// The node that founds a cluster, serves [`ZONE`] and accepts enrollments,
+/// before its first start, and the join token the daemon at `binary` mints.
+fn new_founder(root: &Path, binary: &str, storage: &'static str) -> (Node, String) {
+    let role = vec![
+        ("NEXUS_ACCEPT_ENROLLMENTS", "true".to_owned()),
+        ("NEXUS_CLUSTER_INIT", ZONE.to_owned()),
+        ("NEXUS_CLUSTER_INIT_MOUNTS", format!("{MOUNT}={ZONE}")),
+    ];
+    let founder = Node::new(root, "founder", free_port_pair(), storage, role);
+    let mint = [founder.storage, &founder.data, "enroll-token"];
+    let (ok, token, error) = cli_with_binary(binary, &founder.env(), &mint);
+    assert!(ok, "enroll-token: {error}");
+    (founder, token.trim().to_owned())
+}
+
+/// A started founder of this build in a data directory, and its join token.
+async fn found(root: &Path) -> (Node, Daemon, String) {
+    found_in(root, DATA_DIR).await
+}
+
+/// As [`found`], in the installation shape `storage` names.
+async fn found_in(root: &Path, storage: &'static str) -> (Node, Daemon, String) {
+    let (founder, token) = new_founder(root, common::bin(), storage);
+    let daemon = founder.serve().await;
+    (founder, daemon, token)
+}
+
+/// Every node of `cluster` holds and mounts the home zone of every other.
+async fn all_follow_each_other(cluster: &mut [(&Node, &mut Daemon)]) {
+    let owners: Vec<(u64, String)> = cluster
+        .iter()
+        .map(|(node, _)| (node.id(), node.address.clone()))
+        .collect();
+    for (node, daemon) in cluster.iter_mut() {
+        for (owner, address) in owners.iter().filter(|(owner, _)| *owner != node.id()) {
+            daemon
+                .wait_for_log(&follows(*owner), BUDGET)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "the node at {} follows the home zone of the node at {address}: {error}",
+                        node.address
+                    )
+                });
+        }
+    }
+}
+
+/// Poll until `asked`'s replica of `zone` has `owner` as its only voter and
+/// exactly `learners`.
+async fn await_members(asked: &Node, zone: &str, owner: u64, learners: &[u64]) {
+    let mut learners = learners.to_vec();
+    learners.sort_unstable();
+    let expected = (vec![owner], learners);
+    let deadline = Instant::now() + BUDGET;
+    loop {
+        let seen = asked.members(zone).await;
+        if seen.as_ref() == Some(&expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{zone} at the node at {}: expected voters and learners {expected:?}, last saw {seen:?}",
+            asked.address
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Ask again while the zone of `request` elects, as a zone does after a start.
+async fn when_led<T>(what: &str, mut request: impl AsyncFnMut() -> Result<T, String>) -> T {
+    let deadline = Instant::now() + BUDGET;
+    loop {
+        match request().await {
+            Ok(answer) => return answer,
+            Err(error) => assert!(Instant::now() < deadline, "{what}: {error}"),
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Write `body` at `path` through `owner`, once its zone is led.
+async fn write_when_led(owner: &Node, path: &str, body: &[u8]) {
+    let mut client = owner.vfs().await;
+    let what = format!("write {path} at the node at {}", owner.address);
+    when_led(&what, async || client.write_file(path, body, "").await).await;
+}
+
+/// The frames of the stream at `path` as the node of `reader` holds them.
+async fn frames(reader: &mut Vfs, path: &str) -> Result<Vec<Vec<u8>>, String> {
+    let mut frames = Vec::new();
+    let mut offset = 0;
+    loop {
+        let read = reader.stream_read_at(path, offset, "").await?;
+        if read.is_error {
+            return Err(read.error_payload);
+        }
+        if read.data.is_empty() {
+            return Ok(frames);
+        }
+        frames.push(read.data);
+        offset = read.next_offset;
+    }
+}
+
+/// Poll until the node of `reader` holds exactly `expected` at `path`.
+async fn await_frames(reader: &mut Vfs, path: &str, expected: &[&[u8]]) {
+    let deadline = Instant::now() + BUDGET;
+    loop {
+        let held = frames(reader, path).await;
+        let reached = held
+            .as_ref()
+            .is_ok_and(|held| held.iter().map(Vec::as_slice).eq(expected.iter().copied()));
+        if reached {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{path}: expected {} frames, last read {held:?}",
+            expected.len()
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_node_leads_its_home_zone_and_follows_each_member() {
+    each_leads_its_own_and_follows_the_others(DATA_DIR).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_node_with_a_node_home_leads_its_home_zone_and_follows_each_member() {
+    each_leads_its_own_and_follows_the_others(NODE_HOME).await;
+}
+
+async fn each_leads_its_own_and_follows_the_others(storage: &'static str) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (founder, mut f, token) = found_in(tmp.path(), storage).await;
+    let second = Node::joiner(tmp.path(), "second", &founder, &token);
+    let mut s = second.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s)]).await;
+
+    // A member that enrolls while the other two run is followed by both, and
+    // neither is restarted for it.
+    let third = Node::joiner(tmp.path(), "third", &founder, &token);
+    let mut t = third.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s), (&third, &mut t)]).await;
+
+    let nodes = [&founder, &second, &third];
+    for owner in nodes {
+        let learners: Vec<u64> = nodes
+            .iter()
+            .map(|node| node.id())
+            .filter(|id| *id != owner.id())
+            .collect();
+        for asked in nodes {
+            await_members(asked, &owner.home(), owner.id(), &learners).await;
+        }
+    }
+
+    // What an owner writes in its home zone is read at the same path on the
+    // other members, and that path is the owner's zone there too.
+    let notes = format!("{}/notes.txt", contracts::home_path(second.id()));
+    write_when_led(&second, &notes, b"from the second node").await;
+    for reader in [&founder, &third] {
+        let mut client = reader.vfs().await;
+        await_replicated(&mut client, &notes, "", BUDGET).await;
+        assert_eq!(
+            client.stat_zone(&notes, "").await,
+            Some(second.home()),
+            "the zone of {notes} at the node at {}",
+            reader.address
+        );
+        assert_eq!(
+            client.read_file(&notes, "").await.expect("read the notes"),
+            b"from the second node"
+        );
+    }
+
+    // A home zone is mounted and not offered to a joiner, and no node
+    // remembers one to rejoin.
+    let offered: Vec<(String, String)> = call_discover_zones_rpc(
+        &format!("https://{}", founder.address),
+        Some(founder.tls()),
+        5,
+    )
+    .await
+    .expect("DiscoverZones at the founder")
+    .into_iter()
+    .map(|zone| (zone.mount_path, zone.zone_id))
+    .collect();
+    assert!(
+        offered.contains(&(MOUNT.to_owned(), ZONE.to_owned())),
+        "the founder offers its declared zone: {offered:?}"
+    );
+    assert!(
+        offered
+            .iter()
+            .all(|(_, zone)| contracts::home_zone_owner(zone).is_none()),
+        "the founder offers no home zone: {offered:?}"
+    );
+    for node in nodes {
+        let remembered = nexus_raft::identity::load(Path::new(&node.identity))
+            .expect("the node's identity file")
+            .zones;
+        assert!(
+            remembered
+                .iter()
+                .all(|zone| contracts::home_zone_owner(&zone.zone_id).is_none()),
+            "the node at {} remembers no home zone: {remembered:?}",
+            node.address
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_restarted_while_an_owner_is_away_is_ready_and_hears_the_owner_when_it_returns() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (founder, mut f, token) = found(tmp.path()).await;
+    let second = Node::joiner(tmp.path(), "second", &founder, &token);
+    let mut s = second.serve().await;
+    let third = Node::joiner(tmp.path(), "third", &founder, &token);
+    let mut t = third.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s), (&third, &mut t)]).await;
+
+    // The second node keeps a stream in its home zone, as a mailbox is kept.
+    let log = format!("{}/log", contracts::home_path(second.id()));
+    let (early, late): (&[u8], &[u8]) = (b"before the owner left", b"after the owner returned");
+    let mut owner = second.vfs().await;
+    when_led("create the stream", async || {
+        owner.create_stream(&log, "").await
+    })
+    .await;
+    when_led("append to the stream", async || {
+        owner.stream_write(&log, early, "").await
+    })
+    .await;
+    await_frames(&mut third.vfs().await, &log, &[early]).await;
+
+    // The owner of a home zone goes away and another member restarts. Its
+    // readiness waits for no zone it only learns, and its replica still
+    // holds the frames the owner had replicated.
+    drop(owner);
+    drop(s);
+    drop(t);
+    let _t = third.serve().await;
+    let mut reader = third.vfs().await;
+    await_frames(&mut reader, &log, &[early]).await;
+
+    // The owner returns. Nothing asks it for its home zone but the members
+    // that learn it, and what it appends then reaches the node that restarted.
+    let _s = second.serve().await;
+    let mut owner = second.vfs().await;
+    when_led("append to the stream", async || {
+        owner.stream_write(&log, late, "").await
+    })
+    .await;
+    await_frames(&mut reader, &log, &[early, late]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_lost_its_data_directory_returns_as_another_node_with_another_home_zone() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (founder, mut f, token) = found(tmp.path()).await;
+    let second = Node::joiner(tmp.path(), "second", &founder, &token);
+    let mut s = second.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s)]).await;
+
+    let lost = second.id();
+    let lost_home = second.home();
+    let kept = format!("{}/kept.txt", contracts::home_path(lost));
+    write_when_led(&second, &kept, b"kept").await;
+    let mut at_founder = founder.vfs().await;
+    await_replicated(&mut at_founder, &kept, "", BUDGET).await;
+
+    // The data directory is gone: the node id, the certificate and every
+    // store with it. The identity directory, which names the seed and the
+    // zones to rejoin, is kept.
+    drop(s);
+    std::fs::remove_dir_all(&second.data).expect("remove the data directory");
+    let mut s = second.serve().await;
+    let returned = second.id();
+    assert_ne!(
+        returned, lost,
+        "a node id is minted with the data directory"
+    );
+
+    // It founded the home zone of its new id, and the founder follows that
+    // one. The lost node's zone has no voter left; the founder keeps its
+    // replica and still answers for what was replicated.
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s)]).await;
+    await_members(&founder, &second.home(), returned, &[founder.id()]).await;
+    await_members(&second, &second.home(), returned, &[founder.id()]).await;
+    assert_ne!(second.home(), lost_home);
+    assert!(
+        at_founder.stat_found(&kept, "").await,
+        "the founder answers for {kept} from its replica of the lost node's home zone"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_zone_whose_store_is_lost_is_reported_and_not_founded_again() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (founder, mut f, token) = found(tmp.path()).await;
+    let second = Node::joiner(tmp.path(), "second", &founder, &token);
+    let mut s = second.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s)]).await;
+
+    let owner = second.id();
+    let home = second.home();
+    let kept = format!("{}/kept.txt", contracts::home_path(owner));
+    write_when_led(&second, &kept, b"kept").await;
+    let mut at_founder = founder.vfs().await;
+    await_replicated(&mut at_founder, &kept, "", BUDGET).await;
+
+    // The store of the home zone is gone. The rest of the data directory is
+    // kept: the node id, and the root zone, which mounts the home zone.
+    drop(s);
+    let store = Path::new(&second.data).join(&home);
+    std::fs::remove_dir_all(&store).expect("remove the store of the home zone");
+    let mut s = second.start().await;
+    assert_eq!(
+        second.id(),
+        owner,
+        "the node id stays with the data directory"
+    );
+    assert!(
+        s.logged_between(OWN_UNSETTLED, READY)
+            .is_some_and(|after| after >= 0.0),
+        "the node reports its home zone before it is ready"
+    );
+
+    // One founding per zone id: the founder holds a replica of the history
+    // this id was founded with, so the node does not found it again. The
+    // founder's replica still addresses the zone's voter, and the node begins
+    // no replica from that either. The founder's replica keeps its members
+    // and answers for what it holds.
+    s.wait_for_log(PASS_UNSETTLED, BUDGET)
+        .await
+        .expect("the pass reports the home zone too");
+    f.wait_for_log(OWN_NOT_JOINED, BUDGET)
+        .await
+        .expect("the founder's message for the lost zone is refused");
+    assert!(
+        !store.exists(),
+        "no replica of the home zone is begun under its id"
+    );
+    assert_eq!(
+        founder.members(&home).await,
+        Some((vec![owner], vec![founder.id()])),
+        "the members of {home} at the founder"
+    );
+    assert!(
+        at_founder.stat_found(&kept, "").await,
+        "the founder answers for {kept} from its replica"
+    );
+
+    // The path is still the home zone's. A write there is refused; it does
+    // not land in the root zone.
+    let stray = format!("{}/stray.txt", contracts::home_path(owner));
+    let mut client = second.vfs().await;
+    let written = tokio::time::timeout(BUDGET, client.write_file(&stray, b"stray", ""))
+        .await
+        .expect("the write to the lost home zone is answered");
+    assert!(written.is_err(), "the write of {stray} is refused");
+    assert_ne!(
+        client.stat_zone(&stray, "").await.as_deref(),
+        Some(contracts::ROOT_ZONE_ID),
+        "{stray} is not a row of the root zone"
+    );
+}
+
+/// A cluster moves to this release one node at a time, so for a while a node
+/// with a home zone has members that know of none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn a_rolling_upgrade_ends_with_every_home_zone_followed_and_a_node_can_go_back() {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (founder, token) = new_founder(tmp.path(), &released, DATA_DIR);
+    let f = founder.start_binary(&released).await;
+    let second = Node::joiner(tmp.path(), "second", &founder, &token);
+    let s = second.start_binary(&released).await;
+
+    // The member moves first. It is ready with a home zone of its own, which
+    // it writes, while the founder's daemon answers that it holds no zone of
+    // the id the member asks it for.
+    drop(s);
+    let mut s = second.serve().await;
+    s.wait_for_log(PASS_UNSETTLED, BUDGET)
+        .await
+        .expect("the member reports the founder it cannot follow yet");
+    let early = format!("{}/early.txt", contracts::home_path(second.id()));
+    write_when_led(&second, &early, b"before the founder moved").await;
+
+    // The founder moves. Each follows the other without being told to: the
+    // founder in its first pass, the member when it asks again.
+    drop(f);
+    let mut f = founder.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s)]).await;
+    for (owner, learner) in [(&founder, &second), (&second, &founder)] {
+        for asked in [&founder, &second] {
+            await_members(asked, &owner.home(), owner.id(), &[learner.id()]).await;
+        }
+    }
+    let mut at_founder = founder.vfs().await;
+    await_replicated(&mut at_founder, &early, "", BUDGET).await;
+
+    // The way back: the released daemon opens the data directory this
+    // release wrote, leads the zone it finds there, and the founder's replica
+    // still follows it.
+    drop(s);
+    let _s = second.start_binary(&released).await;
+    let mut at_second = second.vfs().await;
+    assert_eq!(
+        at_second
+            .read_file(&early, "")
+            .await
+            .expect("read what the member wrote before the founder moved"),
+        b"before the founder moved"
+    );
+    let late = format!("{}/late.txt", contracts::home_path(second.id()));
+    write_when_led(&second, &late, b"after the member went back").await;
+    await_replicated(&mut at_founder, &late, "", BUDGET).await;
+}
+
+/// The end the topology is for: two running nodes that cannot reach each
+/// other. Each still writes the zone it owns, and holds what the other had
+/// replicated; when the link returns, each receives the other's log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nodes_cut_off_from_each_other_write_their_home_zones_and_exchange_them_when_rejoined() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (founder, token) = new_founder(tmp.path(), common::bin(), DATA_DIR);
+    let to_founder = ThrottledLink::start(&founder.address, 0).await;
+    let founder = founder.behind(&to_founder);
+    let mut f = founder.serve().await;
+    let second = Node::joiner(tmp.path(), "second", &founder, &token);
+    let to_second = ThrottledLink::start(&second.address, 0).await;
+    let second = second.behind(&to_second);
+    let mut s = second.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s)]).await;
+
+    // Each node keeps a stream in its home zone, and holds the other's.
+    let logs = [&founder, &second].map(|node| format!("{}/log", contracts::home_path(node.id())));
+    let mut clients = [founder.vfs().await, second.vfs().await];
+    for (client, log) in clients.iter_mut().zip(&logs) {
+        when_led("create the stream", async || {
+            client.create_stream(log, "").await
+        })
+        .await;
+        when_led("append to the stream", async || {
+            client.stream_write(log, b"connected", "").await
+        })
+        .await;
+    }
+    await_frames(&mut clients[0], &logs[1], &[b"connected"]).await;
+    await_frames(&mut clients[1], &logs[0], &[b"connected"]).await;
+    assert!(
+        to_founder.connections() > 0 && to_second.connections() > 0,
+        "the two nodes reach each other through the links"
+    );
+
+    // The link goes down in both directions. Each node leads its own zone
+    // alone, so its append is answered at once.
+    to_founder.set_down(true);
+    to_second.set_down(true);
+    for (client, log) in clients.iter_mut().zip(&logs) {
+        tokio::time::timeout(CUT_OFF_ANSWER, client.stream_write(log, b"cut off", ""))
+            .await
+            .expect("a node cut off from the others answers an append to its home zone")
+            .expect("the append to the node's own home zone");
+        await_frames(client, log, &[b"connected", b"cut off"]).await;
+    }
+    // Neither append crosses the cut, and each node still answers for the
+    // other's zone with what its replica held.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for (reader, other) in [(0, 1), (1, 0)] {
+        assert_eq!(
+            frames(&mut clients[reader], &logs[other]).await,
+            Ok(vec![b"connected".to_vec()]),
+            "the replica of the other node's home zone while the link is down"
+        );
+    }
+
+    // The link returns. Each owner's log reaches the other by the ordinary
+    // append flow: every zone had one writer throughout, so nothing is merged.
+    to_founder.set_down(false);
+    to_second.set_down(false);
+    for (reader, other) in [(0, 1), (1, 0)] {
+        await_frames(
+            &mut clients[reader],
+            &logs[other],
+            &[b"connected", b"cut off"],
+        )
+        .await;
+    }
+}

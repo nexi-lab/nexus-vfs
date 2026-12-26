@@ -43,6 +43,7 @@ mod federation_mounts;
 mod file_backup;
 mod file_zone;
 mod founder_mounts;
+mod home_zones;
 mod mount_recovery;
 mod replica_recovery;
 mod zone_inspection;
@@ -3349,6 +3350,18 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         );
     }
 
+    // Home zones: this node's own is founded and mounted here, ahead of
+    // readiness, because its mount is a route this node decides by itself and
+    // a write to that path admitted before the mount would land in `root`.
+    // The other members' are followed by the pass started below, at any time
+    // after boot. Only where a control zone exists: its members are the nodes
+    // to follow.
+    let home_zones =
+        (!common.no_tls).then(|| home_zones::HomeZones::new(Arc::clone(&zm), self_address.clone()));
+    if let Some(home) = &home_zones {
+        home.settle_own().await?;
+    }
+
     // Auth-key store (Control-Plane HAL §3.B.3) + the cache eviction that
     // makes a revocation take effect without waiting out a TTL.
     //
@@ -3958,6 +3971,8 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         tokio::spawn(renewal.run())
     });
 
+    let home_zones_handle = home_zones.map(|home| tokio::spawn(home.run()));
+
     // R12 runtime self-heal: re-run the deletion purge on a timer. The
     // boot sweep only sees the LOCAL control-zone replica; a node whose
     // replica was behind at boot can have resumed a deleted zone in that
@@ -3988,6 +4003,9 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     topology_handle.abort();
     sweep_handle.abort();
     if let Some(handle) = renewal_handle {
+        handle.abort();
+    }
+    if let Some(handle) = home_zones_handle {
         handle.abort();
     }
 

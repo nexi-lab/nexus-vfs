@@ -299,6 +299,73 @@ async fn discover_zones_reports_a_locked_hosted_root_and_recovers_on_retry() {
     reader.shutdown_async().await;
 }
 
+/// A home zone is followed by every member from the control zone's
+/// membership, so its mount is recorded in the root and offered to no joiner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_zone_is_mounted_and_not_published() {
+    let dir = TempDir::new().expect("dir");
+    let id = mint_random_id();
+    write_node_id(dir.path(), id);
+    let (zm, bind) = make_node(id, dir.path()).await;
+    assert!(zm.create_zone("root").expect("create root").is_leader());
+
+    let declared = BTreeMap::from([("/shared".to_string(), MountDecl::whole_zone("sharedzone"))]);
+    zm.bootstrap_static_async(vec!["sharedzone".to_string()], declared)
+        .await
+        .expect("bootstrap_static_async");
+    drive_apply_topology_to_convergence(&zm, "root").await;
+
+    let home = contracts::home_zone_id(id);
+    let path = contracts::home_path(id);
+    let founded = zm
+        .found_federation_zone(&home)
+        .expect("found the home zone");
+    assert!(founded.wait_for_leader(Duration::from_secs(10)));
+    zm.install_joined_mount(
+        "root",
+        &path,
+        &MountDecl::whole_zone(&home),
+        Some(Duration::from_secs(10)),
+    )
+    .await
+    .expect("mount the home zone");
+
+    let registry = zm.registry();
+    assert_eq!(
+        registry.root_mount_at(&path).await.expect("read the root"),
+        Some(MountDecl::whole_zone(&home))
+    );
+    assert_eq!(
+        registry
+            .root_mount_at("/shared")
+            .await
+            .expect("read the root"),
+        Some(MountDecl::whole_zone("sharedzone"))
+    );
+    // The directory above the mount holds no row, and a path nothing was
+    // written at holds none either.
+    for unmounted in [contracts::HOME_BASE, "/absent"] {
+        assert_eq!(
+            registry
+                .root_mount_at(unmounted)
+                .await
+                .expect("read the root"),
+            None,
+            "{unmounted}"
+        );
+    }
+
+    let offered: Vec<(String, String)> =
+        call_discover_zones_rpc(&format!("http://{bind}"), None, 5)
+            .await
+            .expect("RPC")
+            .into_iter()
+            .map(|zone| (zone.mount_path, zone.zone_id))
+            .collect();
+    assert_eq!(offered, [("/shared".to_string(), "sharedzone".to_string())]);
+    zm.shutdown_async().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn discover_zones_picks_up_dt_mount_entries_added_at_runtime() {
     // Phase F contract: runtime-added mounts (via `mount()` or a

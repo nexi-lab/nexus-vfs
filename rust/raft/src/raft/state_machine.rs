@@ -1965,6 +1965,18 @@ impl FullStateMachine {
             .collect())
     }
 
+    /// The mount this state machine records at `path`; `None` when the path
+    /// holds no row or a row of another kind.
+    #[cfg(feature = "grpc")]
+    pub fn mount_at(&self, path: &str) -> Result<Option<MountDecl>> {
+        let Some(row) = self.get_metadata(path)? else {
+            return Ok(None);
+        };
+        let mount = mount_projection::decode(&row)
+            .map_err(|error| super::RaftError::Storage(format!("mount row at {path}: {error}")))?;
+        Ok(mount.map(|mount| mount.into_target()))
+    }
+
     /// Get a stream entry by key (R19.1b').
     ///
     /// Looks up the opaque bytes previously stored by

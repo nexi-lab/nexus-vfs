@@ -928,6 +928,14 @@ impl ZoneRaftRegistry {
             .membership(zone_id)?
             .require_managed()
             .map_err(|error| TransportError::Connection(error.to_string()))?;
+        // The owner of a home zone is its only voter and holds it from the
+        // founding. A replica it began by a join would have no leader to
+        // receive the zone from, and would stand where a lost store stood.
+        if contracts::home_zone_owner(zone_id) == Some(self.node_id) {
+            return Err(SetupError::Refused(format!(
+                "zone '{zone_id}' is this node's home zone, which it founds and does not join"
+            )));
+        }
         // Per raft contract: joining nodes start uninitialized (empty ConfState).
         // The leader will send a snapshot with the correct voter set after
         // the ConfChange(AddNode/AddLearnerNode) is committed.
@@ -1431,7 +1439,10 @@ impl ZoneRaftRegistry {
 
         // Record the DURABLE role intent — the SSOT for "what role do I
         // want" that boot reads to reissue JoinZone after a data-dir wipe.
-        if let Some(id_dir) = self.identity_dir() {
+        // A home zone has none to record: which ones a node holds, and in
+        // which role, follows from its node id and the control zone's members.
+        let remembered = contracts::home_zone_owner(zone_id).is_none();
+        if let Some(id_dir) = self.identity_dir().filter(|_| remembered) {
             match crate::identity::load(&id_dir) {
                 Ok(existing) => {
                     if let Err(e) = crate::identity::persist_zone_intent(
@@ -1556,23 +1567,43 @@ impl ZoneRaftRegistry {
     /// Founding one (`--cluster-init <zone>`) without mounting it
     /// (`--cluster-init-mount <path>=<zone>`) publishes nothing.
     ///
+    /// A home zone is mounted and not published: every member follows it from
+    /// the control zone's membership, so its mount offers a joiner nothing.
+    ///
     /// A node serving no root publishes an empty list. Opening or reading a
     /// served root can fail, in which case its published mounts are unknown.
     pub async fn published_federation_mounts(
         &self,
     ) -> super::Result<Vec<(String, crate::raft::state_machine::MountDecl)>> {
-        let Some(root) = self
-            .try_get_node(contracts::ROOT_ZONE_ID)
-            .map_err(|error| super::RaftError::zone_open(error, "open federation root"))?
-        else {
+        let Some(root) = self.served_root()? else {
             return Ok(Vec::new());
         };
         let mut mounts = root
             .with_state_machine(|sm: &FullStateMachine| sm.iter_dt_mount_entries())
             .await?;
+        mounts.retain(|(_, mount)| contracts::home_zone_owner(&mount.zone).is_none());
         // A joiner applies each parent mount before its descendants.
         mounts.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(mounts)
+    }
+
+    /// The mount this node's root records at `path`, published or not; `None`
+    /// when the path holds no mount or the node serves no root. It reads the
+    /// root's applied state: nothing is proposed and no target is opened.
+    pub async fn root_mount_at(
+        &self,
+        path: &str,
+    ) -> super::Result<Option<crate::raft::state_machine::MountDecl>> {
+        let Some(root) = self.served_root()? else {
+            return Ok(None);
+        };
+        root.with_state_machine(|sm: &FullStateMachine| sm.mount_at(path))
+            .await
+    }
+
+    fn served_root(&self) -> super::Result<Option<ZoneConsensus<FullStateMachine>>> {
+        self.try_get_node(contracts::ROOT_ZONE_ID)
+            .map_err(|error| super::RaftError::zone_open(error, "open federation root"))
     }
 
     /// Slow path of [`Self::get_node`]: open a hosted-but-not-resident zone.
@@ -2409,6 +2440,39 @@ mod tests {
         }
         assert!(!base.join("victim").exists(), "no replica was laid down");
         assert!(reg.resident_zones().is_empty());
+        reg.shutdown().released().await;
+    }
+
+    /// A home zone's owner holds it from the founding. Neither a request on
+    /// the owner nor a member's Raft message begins a replica of it there by
+    /// a join, which is how every other node comes to hold it.
+    #[tokio::test]
+    async fn the_owner_of_a_home_zone_founds_it_and_does_not_join_it() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        let reg = ZoneRaftRegistry::new(base.clone(), 7);
+        let handle = tokio::runtime::Handle::current();
+        let own = contracts::home_zone_id(7);
+        let refusal = "which it founds and does not join";
+
+        let asked = reg.join_zone(&own, true, &handle);
+        let error = asked.err().expect("the owner asked to join").to_string();
+        assert!(error.contains(refusal), "{error}");
+        let messaged = reg.join_zone_from_ingress(&own, false, &handle);
+        assert!(
+            matches!(&messaged, Err(SetupError::Refused(why)) if why.contains(refusal)),
+            "{:?}",
+            messaged.err()
+        );
+        assert!(!base.join(&own).exists(), "no replica was laid down");
+        assert!(!reg.hosts(&own));
+
+        let followed = contracts::home_zone_id(8);
+        reg.join_zone_from_ingress(&followed, true, &handle)
+            .expect("another node's home zone is joined");
+        reg.create_zone(&own, &handle)
+            .expect("the owner founds its home zone");
+        assert!(reg.hosts(&own) && reg.hosts(&followed));
         reg.shutdown().released().await;
     }
 
