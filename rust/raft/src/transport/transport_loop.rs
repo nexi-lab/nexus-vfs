@@ -908,12 +908,8 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
                 }
             }
             self.end_unawaited_snapshot_transfers();
-            self.voter_contact.poll(
-                &self.driver,
-                &self.peers,
-                self.client_pool.config(),
-                &self.zone_id,
-            );
+            self.voter_contact
+                .poll(&self.driver, &self.peers, &self.client_pool, &self.zone_id);
 
             // 3. EC Phase C: fire-and-forget replication to peers.  Each
             //    peer's send runs as a detached task; completion lands

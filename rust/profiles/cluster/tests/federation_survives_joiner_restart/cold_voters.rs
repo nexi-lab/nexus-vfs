@@ -25,6 +25,17 @@ async fn presence(node: &mut common::ZoneRuntime, zone: &str) -> Presence {
     node.zone_status(zone, "").await.unwrap().presence()
 }
 
+/// Wait for a node to run its replica of a zone.
+async fn runs(node: &mut common::ZoneRuntime, zone: &str) {
+    tokio::time::timeout(BUDGET, async {
+        while presence(node, zone).await != Presence::Resident {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("a voter opens {zone}, in which its learner hears no leader"));
+}
+
 /// The voters a member's own replica has applied, and whether it has applied
 /// the learner's address record: a member that finds its record on restart
 /// sends nothing to register it. `None` until the member holds the zone,
@@ -61,7 +72,7 @@ async fn read_directory(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_majority() {
+async fn a_learner_wakes_cold_voters_and_its_writes_require_the_original_majority() {
     let root = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
     let members = [41, 42, 43, 44].map(|id| Member::new(root.path(), id, &ca, &key));
@@ -119,19 +130,13 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
             "{zone}"
         );
     }
-    // The learner opens one zone and names no leader in it. No operation
-    // waits there, and the learner asks the zone's voters all the same: the
-    // voter that runs opens its replica.
+    // The learner opens one zone, names no leader in it and starts nothing
+    // there. It asks the zone's voters, and the voter that runs opens its
+    // replica.
     let idle = view(learner, IDLE).await.get_cluster_info().await.unwrap();
     assert_eq!(idle.leader_id, 0);
     let mut ingress = learner.operator(BUDGET).await;
-    tokio::time::timeout(BUDGET, async {
-        while presence(&mut monitor, IDLE).await != Presence::Resident {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-    })
-    .await
-    .expect("a voter opens the zone its learner hears no leader in");
+    runs(&mut monitor, IDLE).await;
     // The learner asks about the zones it has opened, and about no other.
     assert_eq!(presence(&mut ingress, IDLE).await, Presence::Resident);
     for node in [&mut ingress, &mut monitor] {
@@ -153,10 +158,19 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
         assert!(!reply.success, "minority acknowledged a write: {reply:?}");
     }
     // The learner opened the zone for its writes, and the voter was asked.
-    assert_eq!(presence(&mut monitor, ZONE).await, Presence::Resident);
+    runs(&mut monitor, ZONE).await;
 
+    // With a second voter back the two elect once the learner has asked it,
+    // before the learner starts anything more.
     let _majority = third.start(binary, "personal", BUDGET).await;
     let mut api = api;
+    tokio::time::timeout(BUDGET, async {
+        while api.get_cluster_info().await.unwrap().leader_id == 0 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("the returned majority elects");
     let accepted = directory("/after");
     let reply = api.put_metadata(accepted.clone()).await.unwrap();
     assert!(reply.success && reply.applied_index.is_some(), "{reply:?}");
@@ -204,11 +218,13 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
 
     // The original learner remains online and names the leader that is gone.
     // When that leader has been silent for an election timeout the learner
-    // asks the zone's voters, and its first write waits for another leader:
-    // each voter that returned has opened the zone when the write ends,
-    // whether or not their election ended within it. Each write below is a
-    // distinct operation, including after a transport error with an uncertain
-    // outcome.
+    // asks the zone's voters, and each one that returned opens the zone.
+    for member in &returned {
+        runs(&mut member.operator(BUDGET).await, ZONE).await;
+    }
+    // A write may still arrive before their election ends. Each write below
+    // is a distinct operation, including after a transport error with an
+    // uncertain outcome.
     let mut landed = None;
     for n in 0..3 {
         let row = directory(&format!("/after-second-election-{n}"));
@@ -216,16 +232,6 @@ async fn a_learners_first_writes_wake_cold_voters_and_require_the_original_major
             .put_metadata(row.clone())
             .await
             .is_ok_and(|r| r.success && r.applied_index.is_some());
-        if n == 0 {
-            for member in &returned {
-                assert_eq!(
-                    presence(&mut member.operator(BUDGET).await, ZONE).await,
-                    Presence::Resident,
-                    "voter {}",
-                    member.id
-                );
-            }
-        }
         if written {
             landed = Some(row);
             break;

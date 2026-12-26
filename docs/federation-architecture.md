@@ -137,6 +137,12 @@ Security (GDPR data sovereignty), space (millions of users), latency (cross-cont
 
 **Spanner comparison**: Spanner Universe → Federation, Spanner Zone → Zone, Paxos Group → Raft group. Key difference: Spanner's Paxos Group and Zone are orthogonal; in NexusFS, Zone and Raft group are 1:1 (Multi-Raft sharding within a zone possible later).
 
+#### A zone after its members restart
+
+A member that restarts holds its Raft groups on disk and opens one when it is used: by a local operation, or by a message from another member of the group. Voters open each other's replicas with their vote requests. A learner sends no vote request and cannot campaign, so a learner that hears no leader in a group it has opened asks the group's voters to open their replicas. It hears no leader when the group names none, or when the one it names has sent nothing for the shortest election wait. What the voters committed while the learner was away reaches its replica only from a leader, so the learner asks for as long as it hears none.
+
+The ask is `GetClusterInfo`, which a node answers from the group it opens for the answer. The learner uses nothing of the answer, and completes its callers by the ordinary Raft rules: leader observation, ReadIndex and apply. The ask goes over the connection the learner keeps to that member for Raft messages. The learner asks in rounds, one a second: each voter it has a route to, except a voter whose previous ask is outstanding, so a voter that does not answer delays no other. An ask is given two seconds. A round a second keeps the ask of a voter that returned inside the four to five seconds an operation on the learner waits for a leader. The rounds end when the learner hears a leader, or is no longer a learner of the group. A group the learner has not opened is not asked about. A witness does not serve `GetClusterInfo`; the vote request of a voter that was asked opens it.
+
 ### 6.2 Mount = Create New Zone, Operator-Chosen Membership Role
 
 **NFS-style UX:**
@@ -196,8 +202,6 @@ cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster -
 ```
 
 A joining daemon completes its discovered mounts before opening the data plane. When an installation finds the parent or the target group without a leader (a quorum read expires, or the group changes its leader while the installation is in progress), the joiner keeps the original parent and target groups and asks for the same declaration again once the longest election wait has passed since its last ask. An answer both groups gave under leaders that held throughout the ask is the installation's result. The explicit `join` command waits 30 seconds for that answer. The command reports success after the mount settles.
-
-A voter that restarts holds its Raft groups without opening them until they are used. A learner cannot campaign, so a learner that hears no leader in a group it has opened (the group names none, or names one that has been silent for an election timeout) asks the group's voters to open their replicas. It asks whether or not an operation waits on it: what the voters committed while the learner was away reaches its replica only from a leader. The ask is `GetClusterInfo`, which a node answers from the group it opens for the answer. Each voter is asked on its own schedule: a voter that does not answer delays no other, and at most one ask of a voter is outstanding. A voter that did not answer is asked again after one second, within the time an operation on the learner waits for a leader. A voter that answered has opened its replica, or holds none, and is asked again after eight seconds in case it restarted. The asks end when the learner hears a leader. The learner completes its callers by the ordinary Raft rules: leader observation, ReadIndex and apply. A group the learner has not opened is not asked about.
 
 To qualify independent machines, use a disposable group with three full-storage voters and addresses each pair can reach directly.
 

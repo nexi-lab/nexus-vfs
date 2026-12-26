@@ -125,7 +125,8 @@ async fn counts_its_link_once_under(voter_binary: &str) {
     assert!(setup.wait_exit(Duration::from_millis(150)).await.is_none());
 
     // The restarted voter holds the target without having opened it. The
-    // waiting learner asks it to, and nothing else reads the zone there.
+    // learner hears no leader there and asks it to, and nothing else reads
+    // the zone on the voter before the join has finished.
     let _leader = voter.start(voter_binary, "sharedzone", BUDGET).await;
     let output = setup
         .wait_exit(BUDGET)
@@ -134,6 +135,11 @@ async fn counts_its_link_once_under(voter_binary: &str) {
     assert!(
         output.contains("Joined remote zone 'library' as learner"),
         "{output}"
+    );
+    let mut origin = voter.files(BUDGET).await;
+    assert_eq!(
+        origin.read_file("/catalog/ledger", "").await.unwrap(),
+        payload
     );
     let _services = learner.discover(bin, &voter, BUDGET).await;
     let unmount = learner
@@ -207,10 +213,9 @@ async fn a_joined_learner_finishes_its_original_mount_when_the_target_quorum_ret
         "{output}"
     );
     let mut restored = voter.operator(BUDGET).await;
-    use kernel::kernel::vfs_proto::zone_status_response::Presence;
     assert_eq!(
-        restored.zone_status(ZONE, "").await.unwrap().presence,
-        Presence::Resident as i32
+        restored.zone_status(ZONE, "").await.unwrap().presence(),
+        kernel::kernel::vfs_proto::zone_status_response::Presence::Resident
     );
     let mut repeat = join(&learner, &voter);
     let output = repeat

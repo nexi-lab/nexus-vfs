@@ -2486,9 +2486,9 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     }
 
     /// Whether this node is a learner that hears no leader: the zone names
-    /// none, or the one it names has been silent for an election timeout. A
-    /// voter in that position campaigns. A learner cannot, so it hears a
-    /// leader again only when the zone's voters elect.
+    /// none, or the one it names has sent nothing for the shortest election
+    /// wait. A voter that hears none for its own wait campaigns. A learner
+    /// cannot, and depends on the zone's voters running.
     #[cfg(all(feature = "grpc", has_protos))]
     pub(crate) fn learner_hears_no_leader(&self) -> bool {
         let raft = &self.raw_node.raft;
