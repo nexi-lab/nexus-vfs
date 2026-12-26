@@ -62,6 +62,18 @@ http-body = "1"
 http-body-util = "0.1"
 axum = { version = "0.8", default-features = false }
 tower = { version = "0.5", default-features = false }
+# Vault operations of a user runtime (`vault_grants`, `vault_use`): the body
+# patterns of the grants file, the service's server stubs, and the one HTTP/1.1
+# request a use sends. That request runs on the hyper and rustls this binary's
+# gRPC already links; of these, only reading the platform's root certificates
+# is new to it.
+regex = { workspace = true }
+tonic-prost = { workspace = true }
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls-native-certs = "0.8"
 
 [build-dependencies]
 tonic-prost-build = "0.14"
@@ -72,10 +84,6 @@ auth = { workspace = true }
 managed-agent = { workspace = true }
 tempfile = "3"
 rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
-# E2E: real tonic client round-trips a request through PluginProxyService.
-# tonic-prost provides ProstCodec for the raw unary path; prost emits the
-# Message derive for the inline EchoMsg type the test exchanges.
-tonic-prost = { version = "0.14" }
 tokio-stream = { version = "0.1", features = ["net"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

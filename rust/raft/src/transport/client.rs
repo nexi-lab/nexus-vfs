@@ -547,7 +547,8 @@ pub struct RaftClient {
     tls_snapshot: TlsSnapshot,
     inner: ZoneTransportServiceClient<Channel>,
     authenticated_peer: Option<(std::num::NonZeroU64, PeerRole)>,
-    node_channel: Option<Channel>,
+    /// The connection `inner` speaks over, for the zone API on the same one.
+    channel: Channel,
 }
 
 fn require_current_credentials(config: &ClientConfig, snapshot: &TlsSnapshot) -> Result<()> {
@@ -661,8 +662,7 @@ impl RaftClient {
             }
             None => lib::transport_primitives::create_channel(endpoint, &channel_config).await?,
         };
-        let node_channel = matches!(expected, Some((_, PeerRole::Node))).then(|| channel.clone());
-        let inner = bounded!(ZoneTransportServiceClient::new(channel));
+        let inner = bounded!(ZoneTransportServiceClient::new(channel.clone()));
         if !config.tls.is_current(&tls_snapshot) {
             return Err(TransportError::Connection(
                 "Raft TLS configuration changed while connecting".into(),
@@ -675,7 +675,7 @@ impl RaftClient {
             tls_snapshot,
             inner,
             authenticated_peer: expected,
-            node_channel,
+            channel,
         })
     }
 
@@ -684,17 +684,22 @@ impl RaftClient {
     }
 
     pub(super) fn into_mount_api(self, zone_id: String) -> Result<RaftApiClient> {
-        let channel = self.node_channel.ok_or_else(|| {
-            TransportError::Connection(
+        if !self.is_node_channel() {
+            return Err(TransportError::Connection(
                 "mount discovery requires an exact cluster Node channel".into(),
-            )
-        })?;
+            ));
+        }
+        self.into_zone_api(zone_id)
+    }
+
+    /// The zone API of `zone_id` at this peer, over this client's connection.
+    pub(super) fn into_zone_api(self, zone_id: String) -> Result<RaftApiClient> {
         require_current_credentials(&self.config, &self.tls_snapshot)?;
         Ok(RaftApiClient {
             endpoint: self.endpoint,
             config: self.config,
             tls_snapshot: self.tls_snapshot,
-            inner: zone_api_client(channel),
+            inner: zone_api_client(self.channel),
             zone_id,
         })
     }
@@ -2695,9 +2700,9 @@ mod tests {
             endpoint: "http://[::1]:1".to_string(),
             tls_snapshot: config.tls.snapshot(),
             config,
-            inner: bounded!(ZoneTransportServiceClient::new(channel)),
+            inner: bounded!(ZoneTransportServiceClient::new(channel.clone())),
             authenticated_peer: None,
-            node_channel: None,
+            channel,
         }
     }
 }
