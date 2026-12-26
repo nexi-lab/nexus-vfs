@@ -2,12 +2,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use kernel::kernel::Kernel;
+use kernel::kernel::{Kernel, PluginGrpcEndpoint};
 use transport::auth::AuthProvider;
 use transport::grpc::{DataPlaneReady, ForeignCaVerifierSlot};
 use transport::grpc_plugin_access::{AuthenticatedPlugin, PluginGrpcPolicy, RuntimeScopedPlugin};
 use transport::grpc_search_access::{SearchGrpcPolicy, SERVICE_NAME};
 use transport::runtime_scope::RuntimeScope;
+use transport::vault_use::SECRETS_SERVICE;
 
 /// Load the deployment's signed plugins into the selected durable kernel.
 pub(super) fn load(kernel: &Arc<Kernel>, directory: Option<&Path>) -> Result<()> {
@@ -26,6 +27,32 @@ pub(super) fn load(kernel: &Arc<Kernel>, directory: Option<&Path>) -> Result<()>
         );
     }
     Ok(())
+}
+
+/// The services of the Vault. A plugin that serves either one holds the owner's
+/// secrets, which a user runtime releases only through a granted operation.
+const SECRET_SERVICES: [&str; 2] = [
+    SECRETS_SERVICE,
+    "nexus.password_vault.v1.PasswordVaultService",
+];
+
+/// The names the loaded plugins holding secrets are dispatched by.
+pub(super) fn secret_plugins(kernel: &Kernel) -> Vec<String> {
+    kernel
+        .plugin_grpc_endpoints()
+        .into_iter()
+        .filter(|endpoint| SECRET_SERVICES.contains(&endpoint.service_name.as_str()))
+        .map(|endpoint| endpoint.plugin_name)
+        .collect()
+}
+
+/// The loaded Vault's secrets endpoint, through which a user runtime reads the
+/// secret of an operation it performs.
+pub(super) fn vault_secrets(kernel: &Kernel) -> Option<PluginGrpcEndpoint> {
+    kernel
+        .plugin_grpc_endpoints()
+        .into_iter()
+        .find(|endpoint| endpoint.service_name == SECRETS_SERVICE)
 }
 
 /// Register each signed plugin with its service policy and the endpoint's scope.
@@ -57,6 +84,7 @@ pub(super) fn routes(
                     policy,
                     Arc::clone(auth),
                     Arc::clone(scope),
+                    endpoint.plugin_name.clone(),
                 )),
                 None => policy,
             }

@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,6 +14,10 @@ use lib::transport_primitives::{user_runtime_server_name, AgentCredential, Loade
 use nexus_raft::transport::{
     add_revoked_serial, call_get_crl, generate_session_agent_cert, generate_user_runtime_cert,
     generate_zone_ca, serial_from_cert_pem, serve_node_enrollment,
+};
+use transport::vault_use::proto::{
+    JsonFields, ListOperationsRequest, ListOperationsResponse, Operation as GrantedOperation,
+    UseRequest, UseResponse,
 };
 
 const BUDGET: Duration = Duration::from_secs(90);
@@ -266,21 +271,126 @@ async fn dial_channel(
 #[derive(Clone, PartialEq, prost::Message)]
 struct EmptyMessage {}
 
-async fn list_vault_metadata(
+/// `PutSecretRequest` and `GetSecretResponse` of the Vault's `secrets.proto`
+/// carry these three fields. Without a value it is a `GetSecretRequest`.
+#[derive(Clone, PartialEq, prost::Message)]
+struct VaultSecret {
+    #[prost(string, tag = "1")]
+    namespace: String,
+    #[prost(string, tag = "2")]
+    key: String,
+    #[prost(string, tag = "3")]
+    value: String,
+}
+
+/// One unary call on a gRPC service of the runtime.
+async fn unary<Request, Response>(
     port: u16,
     credential: &LoadedCredential,
-) -> Result<tonic::Response<EmptyMessage>, tonic::Status> {
+    path: &str,
+    request: Request,
+) -> Result<Response, tonic::Status>
+where
+    Request: prost::Message + 'static,
+    Response: prost::Message + Default + 'static,
+{
     let channel = dial_channel(port, credential).await.unwrap();
     let mut grpc = tonic::client::Grpc::new(channel);
     grpc.ready().await.unwrap();
     grpc.unary(
-        tonic::Request::new(EmptyMessage {}),
-        "/nexus.secrets.v1.GenericSecretsService/ListSecrets"
-            .parse()
-            .unwrap(),
+        tonic::Request::new(request),
+        path.parse().unwrap(),
         tonic_prost::ProstCodec::default(),
     )
     .await
+    .map(tonic::Response::into_inner)
+}
+
+/// The Vault's own secrets service.
+const SECRETS: &str = "/nexus.secrets.v1.GenericSecretsService";
+/// The runtime's service through which agents use the Vault.
+const VAULT_USE: &str = "/nexus.vault.v1.VaultUseService";
+
+async fn list_vault_metadata(
+    port: u16,
+    credential: &LoadedCredential,
+) -> Result<EmptyMessage, tonic::Status> {
+    unary(
+        port,
+        credential,
+        &format!("{SECRETS}/ListSecrets"),
+        EmptyMessage {},
+    )
+    .await
+}
+
+async fn granted_operations(
+    port: u16,
+    credential: &LoadedCredential,
+) -> Result<Vec<GrantedOperation>, tonic::Status> {
+    unary::<_, ListOperationsResponse>(
+        port,
+        credential,
+        &format!("{VAULT_USE}/ListOperations"),
+        ListOperationsRequest {},
+    )
+    .await
+    .map(|listed| listed.operations)
+}
+
+async fn use_operation(
+    port: u16,
+    credential: &LoadedCredential,
+    operation: &str,
+    body: &[(&str, &str)],
+) -> Result<UseResponse, tonic::Status> {
+    let request = UseRequest {
+        operation: operation.to_owned(),
+        body: body
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+    };
+    unary(port, credential, &format!("{VAULT_USE}/Use"), request).await
+}
+
+fn assert_status<T: std::fmt::Debug>(
+    result: Result<T, tonic::Status>,
+    code: tonic::Code,
+    message: &str,
+) {
+    let status = result.expect_err(message);
+    assert_eq!((status.code(), status.message()), (code, message));
+}
+
+/// Call the Vault through the generic `Call` RPC, which dispatches it by its
+/// plugin name.
+async fn vault_call(
+    port: u16,
+    credential: &LoadedCredential,
+    method: &str,
+    request: &impl prost::Message,
+) -> Result<Vec<u8>, tonic::Status> {
+    let result = dial_client(port, credential)
+        .await
+        .unwrap()
+        .call(CallRequest {
+            method: format!("password-vault.{method}"),
+            payload: request.encode_to_vec(),
+            auth_token: String::new(),
+        })
+        .await?
+        .into_inner();
+    assert!(!result.is_error, "{method}: {result:?}");
+    Ok(result.payload)
+}
+
+const RESERVED: &str = "this service is reserved for the runtime's own credential";
+
+fn assert_reserved<T: std::fmt::Debug>(result: Result<T, tonic::Status>, what: &str) {
+    let refusal = result.expect_err(what);
+    assert_eq!(refusal.code(), tonic::Code::PermissionDenied, "{what}");
+    assert_eq!(refusal.message(), RESERVED, "{what}");
 }
 
 fn assert_owner_refusal(is_error: bool, payload: &[u8]) {
@@ -1249,6 +1359,11 @@ async fn signed_vault_uses_the_owned_data_root_and_keeps_the_owner_boundary() {
     );
     let runtime_client = AgentCredential::load(&credential).unwrap();
     list_vault_metadata(port, &runtime_client).await.unwrap();
+    // An empty protobuf ListSecretsRequest asks the actual Vault for its metadata.
+    let listed = vault_call(port, &runtime_client, "secret_list", &EmptyMessage {})
+        .await
+        .unwrap();
+    assert!(listed.is_empty(), "a fresh Vault contains no secrets");
     for owner in ["alice", "bob"] {
         let (cert, key) =
             generate_session_agent_cert("session-reader", owner, 300, &ca, &ca_key).unwrap();
@@ -1260,41 +1375,1325 @@ async fn signed_vault_uses_the_owned_data_root_and_keeps_the_owner_boundary() {
             &cert,
             &key,
         );
-        let mut client = dial_client(port, &client_bundle).await.unwrap();
-        // An empty protobuf ListSecretsRequest asks the actual Vault for its metadata.
-        let result = client
-            .call(CallRequest {
-                method: "password-vault.secret_list".into(),
-                payload: Vec::new(),
-                auth_token: String::new(),
-            })
-            .await;
+        let called = vault_call(port, &client_bundle, "secret_list", &EmptyMessage {}).await;
+        let native = list_vault_metadata(port, &client_bundle).await;
         if owner == "alice" {
-            let result = result.unwrap().into_inner();
-            assert!(!result.is_error, "{result:?}");
-            assert!(
-                result.payload.is_empty(),
-                "a fresh Vault contains no secrets"
-            );
+            // The owner's agents reach secrets through granted operations only.
+            assert_reserved(called, "an agent lists through the Call RPC");
+            assert_reserved(native, "an agent lists through the Vault's own service");
         } else {
-            let refusal = result.unwrap_err();
-            assert_eq!(refusal.code(), tonic::Code::PermissionDenied);
-            assert_eq!(
-                refusal.message(),
-                "request does not belong to this user runtime"
-            );
-        }
-        let native_result = list_vault_metadata(port, &client_bundle).await;
-        if owner == "alice" {
-            native_result.unwrap();
-        } else {
-            assert_eq!(
-                native_result.unwrap_err().code(),
-                tonic::Code::PermissionDenied
-            );
+            for refusal in [called.unwrap_err(), native.unwrap_err()] {
+                assert_eq!(refusal.code(), tonic::Code::PermissionDenied);
+                assert_eq!(
+                    refusal.message(),
+                    "request does not belong to this user runtime"
+                );
+            }
         }
     }
     drop(daemon);
+}
+
+/// A confined runtime of `alice` that has loaded the signed Vault.
+struct VaultRuntime {
+    root: tempfile::TempDir,
+    ca: Vec<u8>,
+    ca_key: Vec<u8>,
+    _issuer: Issuer,
+    daemon: Daemon,
+    port: u16,
+    /// The runtime's own credential.
+    runtime: LoadedCredential,
+}
+
+impl VaultRuntime {
+    /// Start the runtime, with `grants` as its Vault grants file when given.
+    async fn start(grants: Option<&serde_json::Value>, env: &[(&str, &str)]) -> Self {
+        let plugins =
+            std::env::var("NEXUS_VAULT_PLUGIN_DIR").expect("signed Vault fixture directory");
+        let root = tempfile::tempdir().unwrap();
+        let (ca, ca_key) = generate_zone_ca("root").unwrap();
+        let issuer = Issuer::start(&ca, &ca_key).await;
+        let (cert, key) =
+            generate_user_runtime_cert("runtime-alice", "alice", 300, &ca, &ca_key).unwrap();
+        let credential = root.path().join("server");
+        let runtime = bundle(&credential, "runtime-alice", "alice", &ca, &cert, &key);
+        let port = free_port();
+        let bind = format!("127.0.0.1:{port}");
+        let data = root.path().join("data");
+        let grants_file = root.path().join("grants.json");
+        let mut arguments = vec![
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--plugin-dir",
+            &plugins,
+            "--bind-addr",
+            &bind,
+            "serve-user",
+            "--owner",
+            "alice",
+            "--credential",
+            credential.to_str().unwrap(),
+            "--crl-endpoint",
+            issuer.address(),
+        ];
+        if let Some(grants) = grants {
+            std::fs::write(&grants_file, grants.to_string()).unwrap();
+            arguments.extend(["--vault-grants", grants_file.to_str().unwrap()]);
+        }
+        let mut environment = vec![("RUST_LOG", LOG_FILTER)];
+        environment.extend_from_slice(env);
+        let mut daemon = Daemon::spawn(&arguments, &environment);
+        daemon
+            .wait_for_log("confined user runtime ready", BUDGET)
+            .await
+            .unwrap();
+        Self {
+            root,
+            ca,
+            ca_key,
+            _issuer: issuer,
+            daemon,
+            port,
+            runtime,
+        }
+    }
+
+    fn grants_file(&self) -> std::path::PathBuf {
+        self.root.path().join("grants.json")
+    }
+
+    /// A session agent `name` of `owner`, dialing this runtime.
+    fn agent_of(&self, owner: &str, name: &str) -> LoadedCredential {
+        let (cert, key) =
+            generate_session_agent_cert(name, owner, 300, &self.ca, &self.ca_key).unwrap();
+        bundle(
+            &self.root.path().join(format!("{owner}-{name}")),
+            name,
+            "alice",
+            &self.ca,
+            &cert,
+            &key,
+        )
+    }
+
+    /// A session agent of the runtime's owner.
+    fn agent(&self, name: &str) -> LoadedCredential {
+        self.agent_of("alice", name)
+    }
+
+    /// Store the secret `live/<key>` with the runtime's credential.
+    async fn store(&self, key: &str, value: &str) {
+        let secret = VaultSecret {
+            namespace: "live".into(),
+            key: key.into(),
+            value: value.into(),
+        };
+        vault_call(self.port, &self.runtime, "secret_put", &secret)
+            .await
+            .unwrap();
+    }
+
+    /// Store `live/canary` and return its value.
+    async fn store_canary(&self) -> String {
+        let value = format!("canary-{}-{}", self.port, std::process::id());
+        self.store("canary", &value).await;
+        value
+    }
+}
+
+/// The runtime's own credential stores and reads secrets on both paths to the
+/// Vault. An agent of the same owner reads, writes and lists nothing on either,
+/// and with no grants file the runtime performs nothing for it.
+#[tokio::test]
+#[ignore = "requires NEXUS_VAULT_PLUGIN_DIR containing the signed release library"]
+async fn signed_vault_secrets_reach_only_the_runtime_credential() {
+    let runtime = VaultRuntime::start(None, &[]).await;
+    let (port, owner) = (runtime.port, &runtime.runtime);
+    let agent = runtime.agent("session-reader");
+    let attempt = VaultSecret {
+        namespace: "live".into(),
+        key: "canary".into(),
+        value: "written-by-an-agent".into(),
+    };
+    let wanted = VaultSecret {
+        value: String::new(),
+        ..attempt.clone()
+    };
+
+    // Before anything is stored, an agent cannot create the secret either.
+    assert_reserved(
+        vault_call(port, &agent, "secret_put", &attempt).await,
+        "an agent writes through the Call RPC",
+    );
+    assert_reserved(
+        unary::<_, EmptyMessage>(port, &agent, &format!("{SECRETS}/PutSecret"), attempt).await,
+        "an agent writes through the Vault's own service",
+    );
+
+    let canary = runtime.store_canary().await;
+    let read: VaultSecret = unary(port, owner, &format!("{SECRETS}/GetSecret"), wanted.clone())
+        .await
+        .unwrap();
+    assert_eq!(read.value, canary, "written by Call, read natively");
+    let read: VaultSecret = prost::Message::decode(
+        vault_call(port, owner, "secret_get", &wanted)
+            .await
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(read.value, canary, "read through the Call RPC");
+
+    for method in [
+        "secret_get",
+        "secret_list",
+        "secret_list_versions",
+        "secret_delete",
+    ] {
+        assert_reserved(
+            vault_call(port, &agent, method, &wanted).await,
+            &format!("an agent calls {method} through the Call RPC"),
+        );
+    }
+    for path in [
+        format!("{SECRETS}/GetSecret"),
+        format!("{SECRETS}/ListSecrets"),
+        format!("{SECRETS}/ListSecretVersions"),
+        format!("{SECRETS}/DeleteSecret"),
+        // The password service of the same plugin is reserved with it.
+        "/nexus.password_vault.v1.PasswordVaultService/ListEntries".to_owned(),
+    ] {
+        assert_reserved(
+            unary::<_, EmptyMessage>(port, &agent, &path, wanted.clone()).await,
+            &format!("an agent calls {path}"),
+        );
+    }
+
+    // Another owner's runtime credential is not this runtime's own.
+    let (cert, key) =
+        generate_user_runtime_cert("runtime-bob", "bob", 300, &runtime.ca, &runtime.ca_key)
+            .unwrap();
+    let foreign = bundle(
+        &runtime.root.path().join("runtime-bob"),
+        "runtime-bob",
+        "alice",
+        &runtime.ca,
+        &cert,
+        &key,
+    );
+    const ELSEWHERE: &str = "user runtime credential belongs to another endpoint";
+    assert_status(
+        vault_call(port, &foreign, "secret_get", &wanted).await,
+        tonic::Code::PermissionDenied,
+        ELSEWHERE,
+    );
+    assert_status(
+        unary::<_, VaultSecret>(
+            port,
+            &foreign,
+            &format!("{SECRETS}/GetSecret"),
+            wanted.clone(),
+        )
+        .await,
+        tonic::Code::PermissionDenied,
+        ELSEWHERE,
+    );
+
+    const NO_GRANTS: &str = "this runtime has no Vault grants";
+    assert_status(
+        granted_operations(port, &agent).await,
+        tonic::Code::PermissionDenied,
+        NO_GRANTS,
+    );
+    assert_status(
+        use_operation(port, &agent, "charge", &[]).await,
+        tonic::Code::PermissionDenied,
+        NO_GRANTS,
+    );
+
+    // Nothing an agent was refused changed what the runtime reads back.
+    let read: VaultSecret = unary(port, owner, &format!("{SECRETS}/GetSecret"), wanted)
+        .await
+        .unwrap();
+    assert_eq!(read.value, canary);
+    assert!(
+        !runtime.daemon.log_contains(&canary),
+        "the runtime log carried the secret"
+    );
+}
+
+/// A stand-in for the service an operation calls. It keeps what it received.
+#[derive(Clone, Default)]
+struct Target {
+    received: std::sync::Arc<std::sync::Mutex<Vec<Received>>>,
+}
+
+#[derive(Clone, Debug)]
+struct Received {
+    method: String,
+    path: String,
+    host: Option<String>,
+    authorization: Option<String>,
+    api_key: Option<String>,
+    content_type: Option<String>,
+    body: String,
+}
+
+impl Target {
+    /// Serve on a loopback port; returns the target and its origin.
+    async fn start() -> (Self, String) {
+        let target = Self::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .fallback(target_answer)
+            .with_state(target.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (target, origin)
+    }
+
+    fn received(&self) -> Vec<Received> {
+        self.received.lock().unwrap().clone()
+    }
+}
+
+async fn target_answer(
+    axum::extract::State(target): axum::extract::State<Target>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .map(|value| value.to_str().unwrap().to_owned())
+    };
+    let authorization = header("authorization");
+    target.received.lock().unwrap().push(Received {
+        method: method.to_string(),
+        path: uri.path().to_owned(),
+        host: header("host"),
+        authorization: authorization.clone(),
+        api_key: header("x-api-key"),
+        content_type: header("content-type"),
+        body,
+    });
+    match uri.path() {
+        // Answers with parts no operation names, a header sent twice, and the
+        // credential it was sent.
+        "/v1/charge" => {
+            let echo = authorization.clone().unwrap_or_default();
+            let mut answer = (
+                StatusCode::CREATED,
+                axum::Json(serde_json::json!({
+                    "id": "ch_1",
+                    "unnamed": "internal",
+                    "echo": {"authorization": authorization},
+                })),
+            )
+                .into_response();
+            for (name, value) in [
+                ("x-request-id", "req-7"),
+                ("x-unnamed", "internal"),
+                ("x-multi", "one"),
+                ("x-multi", "two"),
+                ("x-echo", echo.as_str()),
+            ] {
+                answer.headers_mut().append(name, value.parse().unwrap());
+            }
+            answer
+        }
+        "/v1/large" => axum::Json(serde_json::json!({"id": "x".repeat(200)})).into_response(),
+        "/v1/text" => "not json".into_response(),
+        "/v1/moved" => (
+            StatusCode::FOUND,
+            [(
+                "location",
+                format!("http://{}/v1/elsewhere", header("host").unwrap()),
+            )],
+        )
+            .into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// A loopback listener that reads one request head per connection, writes
+/// `reply`, and then closes the connection or, when it `stalls`, keeps it open
+/// in silence. Returns its origin and everything it read.
+async fn raw_target(
+    reply: &'static [u8],
+    stalls: bool,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = std::sync::Arc::clone(&heard);
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match socket.read(&mut chunk).await {
+                    Ok(count) if count > 0 => request.extend_from_slice(&chunk[..count]),
+                    _ => break,
+                }
+            }
+            kept.lock().unwrap().extend_from_slice(&request);
+            socket.write_all(reply).await.unwrap();
+            if stalls {
+                open.push(socket);
+            }
+        }
+    });
+    (origin, heard)
+}
+
+/// A certificate authority for https targets.
+struct TargetCa {
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    pem: String,
+}
+
+impl TargetCa {
+    fn new() -> Self {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let pem = params.self_signed(&key).unwrap().pem();
+        Self {
+            issuer: rcgen::Issuer::new(params, key),
+            pem,
+        }
+    }
+
+    /// A server certificate for `name`, an IP address or a DNS name.
+    fn server(&self, name: &str) -> rustls::ServerConfig {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let certificate = params.signed_by(&key, &self.issuer).unwrap();
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap()
+    }
+}
+
+/// An https target on a loopback port with the certificate of `config`. It
+/// answers each request it can read with `{"id":"tls"}`. Returns its origin and
+/// the head of each request it read.
+async fn tls_target(
+    config: rustls::ServerConfig,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("https://{}", listener.local_addr().unwrap());
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = std::sync::Arc::clone(&heard);
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let Ok(mut stream) = acceptor.accept(socket).await else {
+                continue;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk).await {
+                    Ok(count) if count > 0 => request.extend_from_slice(&chunk[..count]),
+                    _ => break,
+                }
+            }
+            kept.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&request).into_owned());
+            let body = r#"{"id":"tls"}"#;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(answer.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (origin, heard)
+}
+
+/// An http operation of a grants file. It carries `live/canary` as a bearer
+/// token and names no part of the response.
+fn operation(id: &str, method: &str, origin: &str, path: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "http",
+        "id": id,
+        "ref": "live/canary",
+        "method": method,
+        "origin": origin,
+        "path": path,
+        "header": "Authorization",
+        "scheme": "Bearer",
+        "redirect": "deny",
+        "response": {"headers": [], "jsonFields": []},
+    })
+}
+
+/// A grants file of `alice`; each grant is `(agent, operation, expiresAt)`.
+fn grants_file(
+    operations: &[serde_json::Value],
+    grants: &[(&str, &str, &str)],
+) -> serde_json::Value {
+    let grants: Vec<_> = grants
+        .iter()
+        .map(|(agent, operation, expires_at)| {
+            serde_json::json!({"agent": agent, "operation": operation, "expiresAt": expires_at})
+        })
+        .collect();
+    serde_json::json!({"version": 1, "owner": "alice", "operations": operations, "grants": grants})
+}
+
+const LATER: &str = "2099-01-01T00:00:00Z";
+const EARLIER: &str = "2020-01-01T00:00:00Z";
+
+fn strings<const N: usize>(pairs: [(&str, &str); N]) -> HashMap<String, String> {
+    pairs
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// An agent sees and uses exactly the operations the owner's file grants it
+/// now: not another agent's, not an expired one, and none once the grant leaves
+/// the file or the file stops being valid.
+#[tokio::test]
+#[ignore = "requires NEXUS_VAULT_PLUGIN_DIR containing the signed release library"]
+async fn signed_vault_operations_follow_the_owners_grants_file() {
+    use tonic::Code::{FailedPrecondition, InvalidArgument, PermissionDenied};
+    let (target, origin) = Target::start().await;
+    let mut charge = operation("charge", "POST", &origin, "/v1/charge");
+    // The currency pattern alternates between its anchors: it admits the two
+    // values only because a pattern must match the whole of a value.
+    charge["body"] = serde_json::json!({"amount": "^[0-9]{1,6}$", "currency": "^usd|eur$"});
+    charge["response"] = serde_json::json!({
+        "headers": ["X-Request-Id", "X-Multi", "X-Absent"],
+        "jsonFields": ["/id", "/absent"],
+    });
+    let operations = [
+        charge,
+        operation("refund", "POST", &origin, "/v1/refund"),
+        operation("lapsed", "POST", &origin, "/v1/lapsed"),
+    ];
+    let all = [
+        ("session-reader", "charge", LATER),
+        ("session-reader", "lapsed", EARLIER),
+        ("session-other", "refund", LATER),
+    ];
+    let runtime = VaultRuntime::start(Some(&grants_file(&operations, &all)), &[]).await;
+    let port = runtime.port;
+    let reader = runtime.agent("session-reader");
+    let other = runtime.agent("session-other");
+    let canary = runtime.store_canary().await;
+    let ids = |listed: Vec<GrantedOperation>| -> Vec<String> {
+        listed.into_iter().map(|operation| operation.id).collect()
+    };
+
+    let listed = granted_operations(port, &reader).await.unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let charge = &listed[0];
+    assert_eq!(
+        [
+            charge.id.as_str(),
+            charge.secret_ref.as_str(),
+            charge.method.as_str(),
+            charge.origin.as_str(),
+            charge.path.as_str(),
+            charge.expires_at.as_str(),
+        ],
+        [
+            "charge",
+            "live/canary",
+            "POST",
+            origin.as_str(),
+            "/v1/charge",
+            LATER
+        ]
+    );
+    assert_eq!(
+        charge.body,
+        strings([("amount", "^[0-9]{1,6}$"), ("currency", "^usd|eur$")])
+    );
+    assert_eq!(
+        charge.response_headers,
+        ["X-Request-Id", "X-Multi", "X-Absent"]
+    );
+    assert_eq!(charge.response_json_fields, ["/id", "/absent"]);
+    assert_eq!(
+        ids(granted_operations(port, &other).await.unwrap()),
+        ["refund"]
+    );
+    assert!(granted_operations(port, &runtime.agent("session-new"))
+        .await
+        .unwrap()
+        .is_empty());
+    // Another owner's agent of the same name is not this owner's agent.
+    assert_status(
+        granted_operations(port, &runtime.agent_of("bob", "session-reader")).await,
+        PermissionDenied,
+        "request does not belong to this user runtime",
+    );
+
+    let amount = [("amount", "42"), ("currency", "usd")];
+    let paid = use_operation(port, &reader, "charge", &amount)
+        .await
+        .unwrap();
+    assert_eq!(paid.status, 201);
+    assert_eq!(
+        paid.headers,
+        strings([("x-request-id", "req-7"), ("x-multi", "one, two")])
+    );
+    assert_eq!(paid.json_fields, strings([("/id", "\"ch_1\"")]));
+    assert_eq!(paid.json(), JsonFields::Read);
+    assert!(paid.withheld.is_empty(), "{paid:?}");
+    let received = target.received();
+    assert_eq!(received.len(), 1, "{received:?}");
+    assert_eq!(
+        (received[0].method.as_str(), received[0].path.as_str()),
+        ("POST", "/v1/charge")
+    );
+    assert_eq!(received[0].authorization, Some(format!("Bearer {canary}")));
+    assert_eq!(
+        received[0].content_type.as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&received[0].body).unwrap(),
+        serde_json::json!({"amount": "42", "currency": "usd"})
+    );
+
+    let not_granted = |id: &str| format!("operation `{id}` is not granted to this agent");
+    assert_status(
+        use_operation(port, &other, "charge", &amount).await,
+        PermissionDenied,
+        &not_granted("charge"),
+    );
+    for id in ["refund", "lapsed", "undefined"] {
+        assert_status(
+            use_operation(port, &reader, id, &[]).await,
+            PermissionDenied,
+            &not_granted(id),
+        );
+    }
+    for (body, message) in [
+        (
+            &[("amount", "42 "), ("currency", "usd")][..],
+            "operation `charge` body `amount` does not match its declared pattern",
+        ),
+        (
+            &[("amount", "42"), ("currency", "usdx")][..],
+            "operation `charge` body `currency` does not match its declared pattern",
+        ),
+        (
+            &[("amount", "42")][..],
+            "operation `charge` requires body `currency`",
+        ),
+        (
+            &[("amount", "42"), ("currency", "usd"), ("to", "x")][..],
+            "operation `charge` declares no body `to`",
+        ),
+    ] {
+        assert_status(
+            use_operation(port, &reader, "charge", body).await,
+            InvalidArgument,
+            message,
+        );
+    }
+    assert_eq!(
+        target.received().len(),
+        1,
+        "a refused use reached the target"
+    );
+
+    // The grant leaves the file: the next call is refused, with no restart.
+    let write = |grants: &[(&str, &str, &str)]| {
+        std::fs::write(
+            runtime.grants_file(),
+            grants_file(&operations, grants).to_string(),
+        )
+        .unwrap();
+    };
+    write(&all[2..]);
+    assert_status(
+        use_operation(port, &reader, "charge", &amount).await,
+        PermissionDenied,
+        &not_granted("charge"),
+    );
+    assert!(granted_operations(port, &reader).await.unwrap().is_empty());
+    assert_eq!(
+        ids(granted_operations(port, &other).await.unwrap()),
+        ["refund"]
+    );
+
+    // From a file that grants, one that is no longer valid and one that is
+    // missing each grant nothing to anyone.
+    const UNREADABLE: &str = "the Vault grants of this runtime cannot be read; nothing is granted";
+    for is_missing in [false, true] {
+        write(&all[2..]);
+        assert_eq!(
+            ids(granted_operations(port, &other).await.unwrap()),
+            ["refund"]
+        );
+        if is_missing {
+            std::fs::remove_file(runtime.grants_file()).unwrap();
+        } else {
+            std::fs::write(runtime.grants_file(), "{").unwrap();
+        }
+        for _ in 0..2 {
+            assert_status(
+                granted_operations(port, &other).await,
+                FailedPrecondition,
+                UNREADABLE,
+            );
+            assert_status(
+                use_operation(port, &other, "refund", &[]).await,
+                FailedPrecondition,
+                UNREADABLE,
+            );
+        }
+    }
+    assert_eq!(target.received().len(), 1);
+
+    // The owner's file returns, and so do its grants.
+    write(&all);
+    let paid = use_operation(port, &reader, "charge", &amount)
+        .await
+        .unwrap();
+    assert_eq!(paid.status, 201);
+    assert_eq!(target.received().len(), 2);
+
+    // The runtime parsed the file again once for each change, and reported
+    // each state in which it could grant nothing once.
+    let log = runtime.daemon.stop().await;
+    for (line, count) in [
+        ("Vault grants read again", 3),
+        ("Vault grants file is not valid; nothing is granted", 1),
+        ("Vault grants file cannot be read; nothing is granted", 1),
+    ] {
+        assert_eq!(log.matches(line).count(), count, "{line}: {log}");
+    }
+    assert!(!log.contains(&canary), "the runtime log carried the secret");
+}
+
+/// A use reports what happened at the target: nothing sent, an answer, or an
+/// outcome that is not known. The secret goes to the granted target only, and
+/// comes back in no part of the answer.
+#[tokio::test]
+#[ignore = "requires NEXUS_VAULT_PLUGIN_DIR containing the signed release library"]
+async fn signed_vault_use_sends_the_secret_to_its_target_and_returns_only_named_parts() {
+    use tonic::Code::{FailedPrecondition, Unknown};
+    let (target, origin) = Target::start().await;
+    let (hangup, heard) = raw_target(b"", false).await;
+    let (stalled, stalled_heard) = raw_target(b"", true).await;
+    let (cut, _) = raw_target(
+        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{\"id\":",
+        false,
+    )
+    .await;
+    let closed = format!("http://127.0.0.1:{}", free_port());
+    // https targets: one whose certificate the runtime's roots issued, one from
+    // another authority, and one issued for another name.
+    let roots = TargetCa::new();
+    let (trusted, trusted_heard) = tls_target(roots.server("127.0.0.1")).await;
+    let (untrusted, untrusted_heard) = tls_target(TargetCa::new().server("127.0.0.1")).await;
+    let (misnamed, misnamed_heard) = tls_target(roots.server("elsewhere.example")).await;
+    let trust = tempfile::tempdir().unwrap();
+    let roots_file = trust.path().join("roots.pem");
+    std::fs::write(&roots_file, &roots.pem).unwrap();
+    // A proxy named by the environment, which must see no loopback request.
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let proxied = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&proxied);
+    tokio::spawn(async move {
+        while proxy.accept().await.is_ok() {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let mut echo = operation("echo", "POST", &origin, "/v1/charge");
+    echo["response"] = serde_json::json!({
+        "headers": ["X-Echo", "X-Request-Id"],
+        "jsonFields": ["/echo/authorization", "/echo", "/id"],
+    });
+    let mut key = operation("key", "GET", &origin, "/v1/charge");
+    key["header"] = serde_json::json!("X-Api-Key");
+    key.as_object_mut().unwrap().remove("scheme");
+    let mut large = operation("large", "GET", &origin, "/v1/large");
+    large["response"] = serde_json::json!({"headers": [], "jsonFields": ["/id"], "maxBytes": 64});
+    let mut text = operation("text", "GET", &origin, "/v1/text");
+    text["response"] = serde_json::json!({"headers": [], "jsonFields": ["/id"]});
+    let mut moved = operation("moved", "GET", &origin, "/v1/moved");
+    moved["response"] = serde_json::json!({"headers": ["Location"], "jsonFields": []});
+    let mut short = operation("cut", "GET", &cut, "/");
+    short["response"] = serde_json::json!({"headers": [], "jsonFields": ["/id"]});
+    let mut secured = operation("secured", "GET", &trusted, "/v1/secured");
+    secured["response"] = serde_json::json!({"headers": [], "jsonFields": ["/id"]});
+    // Operations whose secret is another one, or none.
+    let with_secret = |key: &str| {
+        let mut operation = operation(key, "POST", &origin, "/v1/charge");
+        operation["ref"] = serde_json::json!(format!("live/{key}"));
+        operation["response"] =
+            serde_json::json!({"headers": [], "jsonFields": ["/echo/authorization"]});
+        operation
+    };
+    let operations = [
+        echo,
+        key,
+        large,
+        text,
+        moved,
+        short,
+        secured,
+        operation("untrusted", "GET", &untrusted, "/"),
+        operation("misnamed", "GET", &misnamed, "/"),
+        with_secret("absent"),
+        with_secret("empty"),
+        with_secret("lines"),
+        with_secret("quoted"),
+        operation("closed", "GET", &closed, "/"),
+        operation("hangup", "GET", &hangup, "/"),
+        operation("stalled", "GET", &stalled, "/"),
+        // An address reserved for documentation: nothing answers there.
+        operation("far", "GET", "https://192.0.2.1", "/"),
+    ];
+    let grants: Vec<_> = operations
+        .iter()
+        .map(|operation| ("session-reader", operation["id"].as_str().unwrap(), LATER))
+        .collect();
+    let runtime = VaultRuntime::start(
+        Some(&grants_file(&operations, &grants)),
+        &[
+            ("HTTP_PROXY", proxy_url.as_str()),
+            ("http_proxy", proxy_url.as_str()),
+            ("NO_PROXY", ""),
+            ("no_proxy", ""),
+            ("SSL_CERT_FILE", roots_file.to_str().unwrap()),
+            ("SSL_CERT_DIR", ""),
+        ],
+    )
+    .await;
+    let port = runtime.port;
+    let reader = runtime.agent("session-reader");
+    let canary = runtime.store_canary().await;
+
+    // The target echoes the credential. The named parts that carry it are
+    // withheld; the others are returned.
+    let echoed = use_operation(port, &reader, "echo", &[]).await.unwrap();
+    assert_eq!(echoed.status, 201);
+    assert_eq!(echoed.headers, strings([("x-request-id", "req-7")]));
+    assert_eq!(echoed.json_fields, strings([("/id", "\"ch_1\"")]));
+    assert_eq!(echoed.withheld, ["X-Echo", "/echo/authorization", "/echo"]);
+    assert!(!format!("{echoed:?}").contains(&canary), "{echoed:?}");
+
+    // A header without a scheme carries the bare secret; no body is sent.
+    let keyed = use_operation(port, &reader, "key", &[]).await.unwrap();
+    assert_eq!(keyed.status, 201);
+    let received = target.received();
+    assert_eq!(received.len(), 2, "{received:?}");
+    assert_eq!(received[0].authorization, Some(format!("Bearer {canary}")));
+    assert_eq!(received[0].host.as_deref(), origin.strip_prefix("http://"));
+    assert_eq!(
+        (
+            received[1].method.as_str(),
+            received[1].api_key.as_deref(),
+            received[1].authorization.as_deref(),
+            received[1].content_type.as_deref(),
+            received[1].body.as_str(),
+        ),
+        ("GET", Some(canary.as_str()), None, None, "")
+    );
+
+    let large = use_operation(port, &reader, "large", &[]).await.unwrap();
+    assert_eq!(
+        (large.status, large.json(), large.json_fields.len()),
+        (200, JsonFields::BodyTooLarge, 0)
+    );
+    // A body that is not JSON, and one the target cut short.
+    for id in ["text", "cut"] {
+        let unread = use_operation(port, &reader, id, &[]).await.unwrap();
+        assert_eq!(
+            (unread.status, unread.json(), unread.json_fields.len()),
+            (200, JsonFields::BodyUnreadable, 0),
+            "{id}"
+        );
+    }
+
+    // A redirect is an answer, not a second request.
+    let moved = use_operation(port, &reader, "moved", &[]).await.unwrap();
+    assert_eq!(moved.status, 302);
+    assert_eq!(
+        moved.headers,
+        strings([("location", format!("{origin}/v1/elsewhere").as_str())])
+    );
+    let received = target.received();
+    assert_eq!(received.len(), 5, "{received:?}");
+    assert_eq!(received[4].path, "/v1/moved");
+
+    // An https target is verified, and its request carries the secret and the
+    // origin's host.
+    let answered = use_operation(port, &reader, "secured", &[]).await.unwrap();
+    assert_eq!(
+        (answered.status, answered.json_fields.clone()),
+        (200, strings([("/id", "\"tls\"")]))
+    );
+    let heads = trusted_heard.lock().unwrap().clone();
+    assert_eq!(heads.len(), 1, "{heads:?}");
+    let head = heads[0].to_ascii_lowercase();
+    assert!(head.starts_with("get /v1/secured http/1.1\r\n"), "{head}");
+    assert!(
+        head.contains(&format!("\r\nauthorization: bearer {canary}\r\n")),
+        "{head}"
+    );
+    let authority = trusted.strip_prefix("https://").unwrap();
+    assert!(
+        head.contains(&format!("\r\nhost: {authority}\r\n")),
+        "{head}"
+    );
+
+    // A secret with characters JSON text escapes is still found in a field.
+    let quoted = format!("q\"uo\\te-{port}");
+    runtime.store("quoted", &quoted).await;
+    let returned = use_operation(port, &reader, "quoted", &[]).await.unwrap();
+    assert_eq!(returned.status, 201);
+    assert_eq!(returned.withheld, ["/echo/authorization"]);
+    assert!(returned.json_fields.is_empty(), "{returned:?}");
+    let received = target.received();
+    assert_eq!(received.len(), 6, "{received:?}");
+    assert_eq!(received[5].authorization, Some(format!("Bearer {quoted}")));
+
+    // Without a secret a header can carry, or a reachable target, nothing is
+    // sent.
+    runtime.store("empty", "").await;
+    runtime.store("lines", "first\nsecond").await;
+    for (id, refusal) in [
+        (
+            "absent",
+            "the secret of operation `absent` cannot be read from the Vault",
+        ),
+        ("empty", "the secret of operation `empty` is empty"),
+        (
+            "lines",
+            "operation `lines`: its secret cannot be carried in an HTTP header",
+        ),
+        (
+            "closed",
+            "operation `closed`: its target could not be reached; nothing was sent",
+        ),
+        (
+            "untrusted",
+            "operation `untrusted`: its target could not be reached; nothing was sent",
+        ),
+        (
+            "misnamed",
+            "operation `misnamed`: its target could not be reached; nothing was sent",
+        ),
+    ] {
+        assert_status(
+            use_operation(port, &reader, id, &[]).await,
+            FailedPrecondition,
+            refusal,
+        );
+    }
+    assert_eq!(target.received().len(), 6);
+    for heads in [&untrusted_heard, &misnamed_heard] {
+        assert!(
+            heads.lock().unwrap().is_empty(),
+            "an https target that failed verification was sent a request"
+        );
+    }
+
+    // A target that takes the request and does not answer leaves the outcome
+    // unknown: the request had arrived. One that hangs up says so at once; one
+    // that stalls, when the request's deadline passes. A target that cannot be
+    // connected to is given up on sooner, and nothing was sent to it.
+    let unknown = |id: &str| {
+        format!("operation `{id}`: the request may have been performed; its outcome is unknown")
+    };
+    assert_status(
+        use_operation(port, &reader, "hangup", &[]).await,
+        Unknown,
+        &unknown("hangup"),
+    );
+    let within = |seconds: u64, id: &'static str| {
+        let reader = &reader;
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(seconds),
+                use_operation(port, reader, id, &[]),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("`{id}` was not given up on within {seconds} s"))
+        }
+    };
+    let (stalled, far) = tokio::join!(within(45, "stalled"), within(25, "far"));
+    assert_status(stalled, Unknown, &unknown("stalled"));
+    assert_status(
+        far,
+        FailedPrecondition,
+        "operation `far`: its target could not be reached; nothing was sent",
+    );
+    for heard in [&heard, &stalled_heard] {
+        assert!(
+            String::from_utf8_lossy(&heard.lock().unwrap()).contains(&format!("Bearer {canary}")),
+            "the request did not reach the target that did not answer"
+        );
+    }
+
+    assert_eq!(
+        proxied.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a loopback target was reached through the environment's proxy"
+    );
+    assert!(
+        !runtime.daemon.log_contains(&canary),
+        "the runtime log carried the secret"
+    );
+}
+
+/// A grants file that is not valid stops the runtime before it touches the
+/// owner's storage, and the refusal names what is at fault.
+#[tokio::test]
+async fn a_vault_grants_file_that_is_not_valid_fails_before_touching_owner_storage() {
+    let root = tempfile::tempdir().unwrap();
+    let (ca, ca_key) = generate_zone_ca("root").unwrap();
+    let issuer = Issuer::start(&ca, &ca_key).await;
+    let (cert, key) =
+        generate_user_runtime_cert("runtime-alice", "alice", 300, &ca, &ca_key).unwrap();
+    let credential = root.path().join("credential");
+    bundle(&credential, "runtime-alice", "alice", &ca, &cert, &key);
+    let charge = operation("charge", "POST", "https://api.example.com", "/v1/charge");
+    // The valid file also holds each form of a loopback origin.
+    let valid = grants_file(
+        &[
+            charge.clone(),
+            operation("local-name", "GET", "http://localhost:8080", "/"),
+            operation("local-v6", "GET", "http://[::1]:8080", "/"),
+        ],
+        &[("session-reader", "charge", LATER)],
+    );
+    // The valid file with the member at `pointer` set to `value`.
+    let with = |pointer: &str, value: serde_json::Value| {
+        let (parent, member) = pointer.rsplit_once('/').unwrap();
+        let mut file = valid.clone();
+        file.pointer_mut(parent).unwrap()[member] = value;
+        file
+    };
+    let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+    let origin = "operation `charge`: origin must be scheme://host[:port] using https, or http \
+                  only to a loopback host";
+    let path = "operation `charge`: path must start with `/` and contain no `..`, `?` or `#`";
+    let carried = "operation `charge`: path must be one an HTTP request line can carry; \
+                   percent-encode other characters";
+    let max_bytes = "operation `charge`: response.maxBytes must be an integer from 1 to 65536";
+    let secret = "operation `charge`: ref must be exactly `namespace/key`";
+    let header = "operation `charge`: header must be an HTTP token other than Host";
+    let returned = "must be an HTTP token other than Set-Cookie";
+    let anchors = "operation `charge`: body `amount`: pattern must start with `^` and end with `$`";
+    let agent = ": agent is not a valid identity";
+    let cases = [
+        (with("/version", json("2")), "version must be 1"),
+        (
+            with("/owner", json(r#""bob""#)),
+            "the file is for owner `bob`, this runtime belongs to `alice`",
+        ),
+        (with("/unknown", json("1")), "unknown field `unknown`"),
+        (
+            with("/operations/0/unknown", json("1")),
+            "unknown field `unknown`",
+        ),
+        (
+            with("/operations/0/kind", json(r#""exec""#)),
+            "unknown variant `exec`",
+        ),
+        (
+            with("/operations/0/id", json(r#""Charge""#)),
+            "operation `Charge`: id must match ^[a-z0-9][a-z0-9_-]{0,63}$",
+        ),
+        (
+            with("/operations/0/id", json(r#""charge!""#)),
+            "operation `charge!`: id must match",
+        ),
+        (
+            with("/operations/0/id", serde_json::json!("a".repeat(65))),
+            "`: id must match",
+        ),
+        (with("/operations/0/ref", json(r#""live""#)), secret),
+        (with("/operations/0/ref", json(r#""/key""#)), secret),
+        (with("/operations/0/ref", json(r#""live/""#)), secret),
+        (with("/operations/0/ref", json(r#""live/a/b""#)), secret),
+        (
+            with("/operations/0/method", json(r#""TRACE""#)),
+            "operation `charge`: method must be one of GET, POST, PUT, PATCH, DELETE",
+        ),
+        (
+            with("/operations/0/origin", json(r#""http://api.example.com""#)),
+            origin,
+        ),
+        (
+            with(
+                "/operations/0/origin",
+                json(r#""https://user@api.example.com""#),
+            ),
+            origin,
+        ),
+        (
+            with(
+                "/operations/0/origin",
+                json(r#""https://api.example.com/""#),
+            ),
+            origin,
+        ),
+        (
+            with(
+                "/operations/0/origin",
+                json(r#""https://api.example.com/v1""#),
+            ),
+            origin,
+        ),
+        (
+            with(
+                "/operations/0/origin",
+                json(r#""https://:pw@api.example.com""#),
+            ),
+            origin,
+        ),
+        (
+            with(
+                "/operations/0/origin",
+                json(r#""https://api.example.com?x=1""#),
+            ),
+            origin,
+        ),
+        (
+            with(
+                "/operations/0/origin",
+                json(r#""https://api.example.com#f""#),
+            ),
+            origin,
+        ),
+        (
+            with("/operations/0/origin", json(r#""ftp://api.example.com""#)),
+            origin,
+        ),
+        (
+            with("/operations/0/origin", json(r#""http://10.0.0.1:8080""#)),
+            origin,
+        ),
+        (
+            with(
+                "/operations/0/origin",
+                json(r#""https://api.example.com:""#),
+            ),
+            origin,
+        ),
+        (
+            with("/operations/0/origin", json(r#""https://bücher.example""#)),
+            origin,
+        ),
+        (with("/operations/0/path", json(r#""v1/charge""#)), path),
+        (with("/operations/0/path", json(r#""/v1/../admin""#)), path),
+        (
+            with("/operations/0/path", json(r#""/v1/charge?to=x""#)),
+            path,
+        ),
+        (with("/operations/0/path", json(r#""/v1/charge#f""#)), path),
+        (with("/operations/0/path", json(r#""/v1/a b""#)), carried),
+        (with("/operations/0/path", json(r#""/v1/<a>""#)), carried),
+        (with("/operations/0/path", json(r#""/v1/bücher""#)), carried),
+        (with("/operations/0/path", json(r#""/v1/\u007f""#)), carried),
+        (with("/operations/0/header", json(r#""Host""#)), header),
+        (with("/operations/0/header", json(r#""X Api""#)), header),
+        (
+            with("/operations/0/header", json(r#""Content-Length""#)),
+            header,
+        ),
+        (
+            with("/operations/0/header", json(r#""Transfer-Encoding""#)),
+            header,
+        ),
+        (
+            with("/operations/0/header", json(r#""Connection""#)),
+            header,
+        ),
+        (
+            with("/operations/0/scheme", json(r#""Bearer token""#)),
+            "operation `charge`: scheme must be an HTTP token",
+        ),
+        (
+            with("/operations/0/redirect", json(r#""follow""#)),
+            "operation `charge`: redirect must be \"deny\"",
+        ),
+        (
+            with("/operations/0/response/headers", json(r#"["Set-Cookie"]"#)),
+            "operation `charge`: response.headers `Set-Cookie` must be an HTTP token other than",
+        ),
+        (
+            with("/operations/0/response/headers", json(r#"["X Echo"]"#)),
+            returned,
+        ),
+        (
+            with(
+                "/operations/0/response/headers",
+                json(r#"["Authorization"]"#),
+            ),
+            returned,
+        ),
+        (
+            with(
+                "/operations/0/response/headers",
+                json(r#"["Proxy-Authorization"]"#),
+            ),
+            returned,
+        ),
+        (
+            with("/operations/0/response/headers", json(r#"["Cookie"]"#)),
+            returned,
+        ),
+        (
+            with("/operations/0/response/unknown", json("1")),
+            "unknown field `unknown`",
+        ),
+        (
+            with("/operations/0/response/jsonFields", json(r#"["id"]"#)),
+            "operation `charge`: response.jsonFields `id` must be a JSON Pointer",
+        ),
+        (
+            with("/operations/0/response/jsonFields", json(r#"["/a~2b"]"#)),
+            "operation `charge`: response.jsonFields `/a~2b` must be a JSON Pointer",
+        ),
+        (
+            with("/operations/0/response/maxBytes", json("0")),
+            max_bytes,
+        ),
+        (
+            with("/operations/0/response/maxBytes", json("65537")),
+            max_bytes,
+        ),
+        (
+            with("/operations/0/body", json(r#"{"amount": "[0-9]+$"}"#)),
+            anchors,
+        ),
+        (
+            with("/operations/0/body", json(r#"{"amount": "^[0-9]+"}"#)),
+            anchors,
+        ),
+        (
+            with("/operations/0/body", json(r#"{"amount": "^[0-9$"}"#)),
+            "operation `charge`: body `amount`: pattern does not compile",
+        ),
+        (
+            with(
+                "/operations",
+                serde_json::json!([charge.clone(), charge.clone()]),
+            ),
+            "operation id `charge` is not unique",
+        ),
+        (
+            with("/grants/0/operation", json(r#""refund""#)),
+            "grant of `refund` to `session-reader`: no such operation is defined",
+        ),
+        (
+            with("/grants/0/agent", json(r#""alice""#)),
+            "grant of `charge` to `alice`: a grant names an agent, not the owner",
+        ),
+        (with("/grants/0/agent", json(r#""""#)), agent),
+        (
+            with("/grants/0/agent", serde_json::json!("a".repeat(257))),
+            agent,
+        ),
+        (
+            with("/grants/0/agent", serde_json::json!("bell\u{7}agent")),
+            agent,
+        ),
+        (
+            with("/grants/0/unknown", json("1")),
+            "unknown field `unknown`",
+        ),
+        (
+            with("/grants/0/expiresAt", json(r#""tomorrow""#)),
+            "grant of `charge` to `session-reader`: expiresAt must be an RFC 3339 timestamp",
+        ),
+        (
+            with(
+                "/grants",
+                serde_json::json!([valid["grants"][0], valid["grants"][0]]),
+            ),
+            "grant of `charge` to `session-reader`: the grant is repeated",
+        ),
+    ];
+    let serve = |data: &Path, grants: &Path| {
+        Daemon::spawn(
+            &[
+                "--data-dir",
+                data.to_str().unwrap(),
+                "serve-user",
+                "--owner",
+                "alice",
+                "--credential",
+                credential.to_str().unwrap(),
+                "--crl-endpoint",
+                issuer.address(),
+                "--vault-grants",
+                grants.to_str().unwrap(),
+            ],
+            &[("RUST_LOG", LOG_FILTER)],
+        )
+    };
+    for (index, (file, fault)) in cases.into_iter().enumerate() {
+        let data = root.path().join(format!("data-{index}"));
+        let grants = root.path().join(format!("grants-{index}.json"));
+        std::fs::write(&grants, file.to_string()).unwrap();
+        let log = serve(&data, &grants)
+            .wait_exit(BUDGET)
+            .await
+            .expect("a grants file that is not valid must refuse startup");
+        assert!(!data.exists(), "case {index} touched storage: {log}");
+        assert!(log.contains("Vault grants: "), "case {index}: {log}");
+        assert!(log.contains(fault), "case {index} ({fault}): {log}");
+    }
+
+    let data = root.path().join("data-missing");
+    let log = serve(&data, &root.path().join("no-such-file.json"))
+        .wait_exit(BUDGET)
+        .await
+        .expect("a missing grants file must refuse startup");
+    assert!(!data.exists(), "{log}");
+    assert!(log.contains("Vault grants: read "), "{log}");
+
+    // A valid file needs the Vault it grants the use of.
+    let grants = root.path().join("grants-valid.json");
+    std::fs::write(&grants, valid.to_string()).unwrap();
+    let log = serve(&root.path().join("data-valid"), &grants)
+        .wait_exit(BUDGET)
+        .await
+        .expect("grants without a Vault plugin must refuse startup");
+    assert!(
+        log.contains("--vault-grants needs a Vault plugin in --plugin-dir"),
+        "{log}"
+    );
 }
 
 #[tokio::test]
