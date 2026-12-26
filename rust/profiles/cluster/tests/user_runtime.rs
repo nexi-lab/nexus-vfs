@@ -2644,11 +2644,16 @@ async fn a_vault_grants_file_that_is_not_valid_fails_before_touching_owner_stora
             "grant of `charge` to `session-reader`: the grant is repeated",
         ),
     ];
+    // A valid file gets as far as the listener, so each start binds a port
+    // this test picked.
+    let bind = format!("127.0.0.1:{}", free_port());
     let serve = |data: &Path, grants: &Path| {
         Daemon::spawn(
             &[
                 "--data-dir",
                 data.to_str().unwrap(),
+                "--bind-addr",
+                &bind,
                 "serve-user",
                 "--owner",
                 "alice",
