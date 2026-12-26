@@ -2,6 +2,8 @@ use crate::{common, raft_member::Member, BUDGET};
 use nexus_raft::transport::{generate_zone_ca, RaftApiClient};
 use std::time::Duration;
 
+mod cold_voters;
+
 const ZONE: &str = "library";
 const ALIAS: &str = "/reports";
 /// What a member logs when a joined mount's zones gave it no leader.
@@ -122,17 +124,10 @@ async fn counts_its_link_once_under(voter_binary: &str) {
     );
     assert!(setup.wait_exit(Duration::from_millis(150)).await.is_none());
 
+    // The restarted voter holds the target without having opened it. The
+    // learner hears no leader there and asks it to, and nothing else reads
+    // the zone on the voter before the join has finished.
     let _leader = voter.start(voter_binary, "sharedzone", BUDGET).await;
-    // The operator-created group opens on demand after the voter restarts.
-    assert_eq!(
-        voter
-            .files(BUDGET)
-            .await
-            .read_file("/catalog/ledger", "")
-            .await
-            .unwrap(),
-        payload
-    );
     let output = setup
         .wait_exit(BUDGET)
         .await
@@ -140,6 +135,11 @@ async fn counts_its_link_once_under(voter_binary: &str) {
     assert!(
         output.contains("Joined remote zone 'library' as learner"),
         "{output}"
+    );
+    let mut origin = voter.files(BUDGET).await;
+    assert_eq!(
+        origin.read_file("/catalog/ledger", "").await.unwrap(),
+        payload
     );
     let _services = learner.discover(bin, &voter, BUDGET).await;
     let unmount = learner
@@ -204,12 +204,6 @@ async fn a_joined_learner_finishes_its_original_mount_when_the_target_quorum_ret
     assert!(setup.wait_exit(Duration::from_millis(150)).await.is_none());
 
     let _leader = voter.start(bin, "sharedzone", BUDGET).await;
-    // The operator-created group opens on demand after the voter restarts.
-    let mut origin = voter.files(BUDGET).await;
-    assert_eq!(
-        origin.read_file("/catalog/ledger", "").await.unwrap(),
-        payload
-    );
     let output = setup
         .wait_exit(BUDGET)
         .await
@@ -217,6 +211,11 @@ async fn a_joined_learner_finishes_its_original_mount_when_the_target_quorum_ret
     assert!(
         output.contains("Joined remote zone 'library' as learner"),
         "{output}"
+    );
+    let mut restored = voter.operator(BUDGET).await;
+    assert_eq!(
+        restored.zone_status(ZONE, "").await.unwrap().presence(),
+        kernel::kernel::vfs_proto::zone_status_response::Presence::Resident
     );
     let mut repeat = join(&learner, &voter);
     let output = repeat

@@ -589,7 +589,11 @@ fn driver_binding_belongs_to_one_kernel_and_one_live_zone(storage_upgrade: bool)
     let backend = Arc::new(PathLocalBackend::new(disk.path(), false).unwrap());
     let weak = Arc::downgrade(&backend);
     let ctx = kernel::kernel::OperationContext::new("owner", "root", true, None, true);
-    let parent = host.vfs_router_arc().route("/old", "root").unwrap();
+    let parent = host
+        .vfs_router_arc()
+        .try_route("/old", "root")
+        .unwrap()
+        .unwrap();
     host.mount(
         "/old/shelf",
         MountOptions::new(&ctx, "path-local")
@@ -872,7 +876,11 @@ fn seed_agent(manager: &ZoneManager, name: &str) {
 }
 
 fn assert_view(kernel: &Kernel, manager: &ZoneManager, user: &str, other: &str) {
-    let route = kernel.vfs_router_arc().route("/agents", "root").unwrap();
+    let route = kernel
+        .vfs_router_arc()
+        .try_route("/agents", "root")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         route.target_zone_id.as_deref(),
         Some(format!("directory-{user}").as_str())
@@ -933,7 +941,11 @@ fn assert_view(kernel: &Kernel, manager: &ZoneManager, user: &str, other: &str) 
         .is_none());
     for name in [user, "team"] {
         let link = format!("/agents/{name}/sessions/sid-{name}");
-        let route = kernel.vfs_router_arc().route(&link, "root").unwrap();
+        let route = kernel
+            .vfs_router_arc()
+            .try_route(&link, "root")
+            .unwrap()
+            .unwrap();
         assert_eq!(
             route.target_zone_id.as_deref(),
             Some(format!("data-{name}").as_str())
@@ -1321,7 +1333,11 @@ fn native_disk_and_registered_source_follow_the_driver_after_an_alias_is_removed
         nexus_raft::raft::CommandResult::Success
     ));
     let ctx = kernel::kernel::OperationContext::new("librarian", "root", true, None, true);
-    let parent = kernel.vfs_router_arc().route("/old", "root").unwrap();
+    let parent = kernel
+        .vfs_router_arc()
+        .try_route("/old", "root")
+        .unwrap()
+        .unwrap();
     kernel
         .mount(
             "/old/shelf",
@@ -1337,7 +1353,8 @@ fn native_disk_and_registered_source_follow_the_driver_after_an_alias_is_removed
     let revision = loop {
         if let Some(revision) = kernel
             .vfs_router_arc()
-            .route("/old/shelf", "root")
+            .try_route("/old/shelf", "root")
+            .unwrap()
             .unwrap()
             .observer
             .confirmed_revision()
@@ -1390,7 +1407,8 @@ fn native_disk_and_registered_source_follow_the_driver_after_an_alias_is_removed
     assert_eq!(
         kernel
             .vfs_router_arc()
-            .route("/current/shelf", "root")
+            .try_route("/current/shelf", "root")
+            .unwrap()
             .unwrap()
             .observer
             .confirmed_revision(),
@@ -1487,7 +1505,8 @@ fn hidden_declarations_are_neither_armed_nor_acknowledged_as_visible_mounts(stor
     std::fs::write(disk.path().join("annex/ledger"), b"outer disk").unwrap();
     let view = kernel
         .vfs_router_arc()
-        .route("/old", "root")
+        .try_route("/old", "root")
+        .unwrap()
         .unwrap()
         .metastore
         .unwrap();

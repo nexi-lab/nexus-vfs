@@ -88,7 +88,7 @@ impl BlobFetcher for KernelBlobFetcher {
     ///
     /// Absolute paths request logical files; other addresses request objects.
     ///
-    /// 1. **Path-style local read** — if ``vfs_router.route()`` resolves
+    /// 1. **Path-style local read** — if ``vfs_router.try_route()`` resolves
     ///    ``content_id`` to a mount, try reading from that mount with
     ///    the local ``FileMetadata.content_id`` (or the route's
     ///    ``backend_path`` as a cold-cache fallback). This handles

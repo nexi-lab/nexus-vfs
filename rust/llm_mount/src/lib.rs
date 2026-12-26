@@ -142,7 +142,7 @@ use kernel::kernel::Kernel;
 ///
 /// And it keeps this hook off the critical path. The hook is consulted after
 /// EVERY write in the system, and deciding "is this an LLM mount?" means a
-/// `VFSRouter::route` call — a longest-prefix-match walk that allocates a
+/// `VFSRouter::try_route` call — a longest-prefix-match walk that allocates a
 /// `RouteResult`. Asking that of every write in order to serve the few that
 /// are prompts is the wrong trade. With a marker the common answer is a
 /// suffix compare against seven bytes, and the router is only consulted for
@@ -273,10 +273,21 @@ impl NativeInterceptHook for LlmMountHook {
         let route = match self
             .kernel
             .vfs_router_arc()
-            .route(&w.path, &w.identity.zone_id)
+            .try_route(&w.path, &w.identity.zone_id)
         {
-            Some(r) => r,
-            None => return,
+            Ok(Some(r)) => r,
+            Ok(None) => return,
+            // The write is committed and a post-hook returns nothing. Whether
+            // this path is a prompt is unknown, so no completion starts.
+            Err(error) => {
+                tracing::warn!(
+                    target: "nexus::llm_mount",
+                    path = %w.path,
+                    %error,
+                    "llm: route selection failed; no completion started"
+                );
+                return;
+            }
         };
         let Some(backend) = route.backend.clone() else {
             return;
