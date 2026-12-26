@@ -3351,15 +3351,15 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     }
 
     // Home zones: this node's own is founded and mounted here, ahead of
-    // readiness, because its mount is a route this node decides by itself and
-    // a write to that path admitted before the mount would land in `root`.
-    // The other members' are followed by the pass started below, at any time
-    // after boot. Only where a control zone exists: its members are the nodes
-    // to follow.
-    let home_zones =
+    // readiness, so a node whose root takes the mount serves its home path
+    // from the first request. A root that takes no mount for now does not
+    // hold the boot: the pass started below settles this node's zone and the
+    // other members', at any time after boot. Only where a control zone
+    // exists: its members are the nodes to follow.
+    let mut home_zones =
         (!common.no_tls).then(|| home_zones::HomeZones::new(Arc::clone(&zm), self_address.clone()));
-    if let Some(home) = &home_zones {
-        home.settle_own().await?;
+    if let Some(home) = &mut home_zones {
+        home.settle_own().await;
     }
 
     // Auth-key store (Control-Plane HAL §3.B.3) + the cache eviction that

@@ -2,23 +2,23 @@
 //! replica of every other member's.
 //!
 //! A node founds its home zone ([`contracts::home_zone_id`]) with itself as
-//! the only voter and mounts it at [`contracts::home_path`] before it
-//! announces readiness. It leads that zone whatever happens to the other
-//! members, so what it writes there never waits for one of them. It follows
-//! each other member of the control zone: it joins that member's home zone as
-//! a learner, through that member, and mounts it at that member's path. What
-//! a node holds is thereby a function of its node id and of the control
-//! zone's membership, and nothing else records it.
+//! the only voter, once, and mounts it at [`contracts::home_path`]. It leads
+//! that zone whatever happens to the other members, so what it writes there
+//! never waits for one of them. It follows each other member of the control
+//! zone: it joins that member's home zone as a learner, through that member,
+//! and mounts it at that member's path. What a node holds is thereby a
+//! function of its node id and of the control zone's membership.
 //!
-//! Following is the node's own repeated work, not a step of its boot: a member
-//! that is away, or that enrolled after this node started, is followed by a
-//! later pass.
+//! Holding these zones is the node's own repeated work. Its boot makes the
+//! first attempt at its own and goes on whatever the outcome: a root that
+//! takes no mount for now, a member that is away, and a member that enrolled
+//! after this node started are each settled by a later pass.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use nexus_raft::distributed_coordinator::join_zone_via_peers;
 use nexus_raft::transport::NodeAddress;
 use nexus_raft::zone_manager::MountDecl;
@@ -51,6 +51,8 @@ pub(super) struct HomeZones {
     node_id: u64,
     /// The address this node asks a leader to reach it at as a member.
     advertise: String,
+    /// The home zones that did not settle, by owner.
+    retries: HashMap<u64, Retry>,
 }
 
 impl HomeZones {
@@ -59,41 +61,37 @@ impl HomeZones {
             node_id: zm.node_id(),
             zm,
             advertise,
+            retries: HashMap::new(),
         }
     }
 
-    /// Found this node's home zone if it holds none, and mount it.
+    /// Found this node's home zone if this installation founded none, and
+    /// mount it.
     ///
-    /// An error means the root does not mount the home zone at this node's
-    /// path, so a write there would land in `root`: the node is not to serve.
-    /// A home zone that did not settle while the root mounts it is reported
-    /// and is no error here: its path reaches no other zone, and the node's
-    /// other zones do not wait for this one. The pass tries it again.
-    pub(super) async fn settle_own(&self) -> Result<()> {
-        let zone = contracts::home_zone_id(self.node_id);
-        let path = contracts::home_path(self.node_id);
-        let Err(error) = self.settle(self.node_id, None).await else {
-            tracing::info!(%zone, %path, "home zone of this node held and mounted");
-            return Ok(());
-        };
-        let mounted = self.zm.registry().root_mount_at(&path).await;
-        if !mounted.is_ok_and(|mount| mount.is_some_and(|mount| mount.zone == zone)) {
-            return Err(error.context(format!("settle the home zone '{zone}' at {path}")));
+    /// The boot goes on whatever the outcome. A root that has no leader in
+    /// reach, or whose mounts wait for their operator, takes no mount for
+    /// now, and the node serves its other zones meanwhile. A home zone that
+    /// did not settle is reported, and the pass tries it again.
+    pub(super) async fn settle_own(&mut self) {
+        let outcome = self.settle(self.node_id, None).await;
+        if self.account(self.node_id, outcome).is_some() {
+            tracing::info!(
+                zone = %contracts::home_zone_id(self.node_id),
+                path = %contracts::home_path(self.node_id),
+                "home zone of this node held and mounted"
+            );
         }
-        tracing::error!(%zone, %path, "home zone of this node is mounted and did not settle: {error:#}");
-        Ok(())
     }
 
     /// Compare the control zone's members with what this node holds, forever.
-    pub(super) async fn run(self) {
-        let mut retries = HashMap::new();
+    pub(super) async fn run(mut self) {
         loop {
-            self.pass(&mut retries).await;
+            self.pass().await;
             tokio::time::sleep(PASS_INTERVAL).await;
         }
     }
 
-    async fn pass(&self, retries: &mut HashMap<u64, Retry>) {
+    async fn pass(&mut self) {
         let mut others: Vec<(u64, NodeAddress)> = self
             .zm
             .registry()
@@ -106,52 +104,66 @@ impl HomeZones {
         let owners: Vec<(u64, Option<NodeAddress>)> = std::iter::once((self.node_id, None))
             .chain(others.into_iter().map(|(member, at)| (member, Some(at))))
             .collect();
-        retries.retain(|waiting, _| owners.iter().any(|(owner, _)| owner == waiting));
+        self.retries
+            .retain(|waiting, _| owners.iter().any(|(owner, _)| owner == waiting));
 
         for (owner, address) in owners {
-            if retries
+            if self
+                .retries
                 .get(&owner)
                 .is_some_and(|retry| Instant::now() < retry.at)
             {
                 continue;
             }
-            let zone = contracts::home_zone_id(owner);
-            match self.settle(owner, address.as_ref()).await {
-                Ok(settled) => {
-                    let waited = retries.remove(&owner).is_some();
-                    if settled || waited {
-                        tracing::info!(
-                            %zone,
-                            path = %contracts::home_path(owner),
-                            own = owner == self.node_id,
-                            "home zone held and mounted"
-                        );
-                    }
-                }
-                Err(error) => {
-                    let waited = retries.get(&owner).map(|retry| retry.wait);
-                    let wait = retry_wait(waited);
-                    // The first refusal is the news; the ones after it repeat it.
-                    if waited.is_none() {
-                        tracing::warn!(
-                            %zone,
-                            own = owner == self.node_id,
-                            retry_in = ?wait,
-                            "home zone not settled, it is tried again: {error:#}"
-                        );
-                    } else {
-                        tracing::debug!(%zone, retry_in = ?wait, "home zone not settled: {error:#}");
-                    }
-                    retries.insert(
-                        owner,
-                        Retry {
-                            at: Instant::now() + wait,
-                            wait,
-                        },
-                    );
-                }
+            let outcome = self.settle(owner, address.as_ref()).await;
+            if self.account(owner, outcome) == Some(true) {
+                tracing::info!(
+                    zone = %contracts::home_zone_id(owner),
+                    path = %contracts::home_path(owner),
+                    own = owner == self.node_id,
+                    "home zone held and mounted"
+                );
             }
         }
+    }
+
+    /// Take the outcome of settling the home zone of `owner`: end its wait,
+    /// or report the failure and set the next attempt. `Some` when the zone
+    /// is held and mounted, and `Some(true)` when that is news: the attempt
+    /// made it so, or ended a wait.
+    fn account(&mut self, owner: u64, outcome: Result<bool>) -> Option<bool> {
+        let error = match outcome {
+            Ok(settled) => return Some(self.retries.remove(&owner).is_some() || settled),
+            Err(error) => error,
+        };
+        let zone = contracts::home_zone_id(owner);
+        let waited = self.retries.get(&owner).map(|retry| retry.wait);
+        let wait = retry_wait(waited);
+        // The first refusal is the news; the ones after it repeat it. A node's
+        // own home zone is the one its operator answers for.
+        match (waited, owner == self.node_id) {
+            (Some(_), _) => {
+                tracing::debug!(%zone, retry_in = ?wait, "home zone not settled: {error:#}");
+            }
+            (None, true) => tracing::error!(
+                %zone,
+                retry_in = ?wait,
+                "home zone of this node not settled, it is tried again: {error:#}"
+            ),
+            (None, false) => tracing::warn!(
+                %zone,
+                retry_in = ?wait,
+                "home zone not settled, it is tried again: {error:#}"
+            ),
+        }
+        self.retries.insert(
+            owner,
+            Retry {
+                at: Instant::now() + wait,
+                wait,
+            },
+        );
+        None
     }
 
     /// Hold the home zone of `owner` on this node and mount it at the owner's
@@ -161,35 +173,22 @@ impl HomeZones {
         let zone = contracts::home_zone_id(owner);
         let path = contracts::home_path(owner);
         let hosted = self.zm.hosts_zone(&zone);
-        let recorded = self
+        let mounted = self
             .zm
             .registry()
             .root_mount_at(&path)
             .await
-            .map_err(|error| anyhow!("read the root's row at {path}: {error}"))?;
-        if hosted && recorded.as_ref().is_some_and(|mount| mount.zone == zone) {
+            .map_err(|error| anyhow!("read the root's row at {path}: {error}"))?
+            .is_some_and(|mount| mount.zone == zone);
+        if hosted && mounted {
             return Ok(false);
         }
-        if !hosted {
-            match address {
-                Some(owner_address) => self.join(&zone, owner_address).await?,
-                None => {
-                    // One founding per zone id. A mount at this path was made
-                    // after a founding, so a store that is absent now was lost,
-                    // and the other members hold replicas of its history. It
-                    // stays absent: the registry refuses this node a join of
-                    // its own home zone, whoever asks for one.
-                    if let Some(mount) = recorded {
-                        bail!(
-                            "the root zone mounts '{}' at {path} and this node holds no store \
-                             of '{zone}'; a home zone is founded once, so it is not founded \
-                             again under this id",
-                            mount.zone
-                        );
-                    }
-                    self.found(&zone).await?;
-                }
-            }
+        match address {
+            // Asked whenever the zone is not settled: a zone this node holds
+            // is left as it is, and one whose store is gone stays gone.
+            None => self.found().await?,
+            Some(owner_address) if !hosted => self.join(&zone, owner_address).await?,
+            Some(_) => {}
         }
         self.zm
             .install_joined_mount(
@@ -203,13 +202,12 @@ impl HomeZones {
         Ok(true)
     }
 
-    async fn found(&self, zone: &str) -> Result<()> {
+    async fn found(&self) -> Result<()> {
         let zm = Arc::clone(&self.zm);
-        let id = zone.to_owned();
-        tokio::task::spawn_blocking(move || zm.found_federation_zone(&id).map(drop))
+        tokio::task::spawn_blocking(move || zm.found_home_zone())
             .await
             .context("home zone founding task")?
-            .map_err(|error| anyhow!("found '{zone}': {error}"))
+            .map_err(|error| anyhow!("found the home zone: {error}"))
     }
 
     /// One round of the join every member of a zone goes through, asked of the

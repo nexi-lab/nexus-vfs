@@ -1200,6 +1200,40 @@ impl ZoneManager {
         self.create_zone_with(zone_id, origin)
     }
 
+    /// Hold this node's home zone: found it if this installation never
+    /// founded one, and leave a zone it holds as it is.
+    ///
+    /// Raft has one founding per zone id, and the other members hold replicas
+    /// of the history this id was founded with. The founding is therefore
+    /// recorded beside the node id the zone is named after
+    /// ([`crate::node_storage::founded_home_zone`]), and an installation whose
+    /// record names a home zone it holds no store of has lost that store: the
+    /// zone is not founded again. The record follows the founding, so a
+    /// process that stopped between the two writes it on its next call.
+    pub fn found_home_zone(&self) -> Result<()> {
+        use crate::node_storage::{founded_home_zone, record_home_zone};
+
+        let zone = contracts::home_zone_id(self.node_id);
+        let storage = self.registry.base_path();
+        let record = |error: std::io::Error| {
+            RaftError::Storage(format!("founding record of '{zone}': {error}"))
+        };
+        let recorded = founded_home_zone(storage).map_err(record)?.as_deref() == Some(&*zone);
+        match (self.hosts_zone(&zone), recorded) {
+            (true, true) => Ok(()),
+            (false, true) => Err(RaftError::InvalidState(format!(
+                "this node founded '{zone}' and holds no store of it; a home zone is founded \
+                 once, so it is not founded again under this id"
+            ))),
+            (held, false) => {
+                if !held {
+                    self.found_federation_zone(&zone)?;
+                }
+                record_home_zone(storage, &zone).map_err(record)
+            }
+        }
+    }
+
     /// The network replica ID. Per-zone status reports the root's local ID.
     pub fn node_id(&self) -> u64 {
         self.node_id
@@ -2647,6 +2681,53 @@ mod tests {
         .expect("ZoneManager");
         zm.allow_storage_upgrade();
         (zm, dir)
+    }
+
+    /// A node id has one home zone founding. Its record lies outside the
+    /// zone's store, so a store that is gone is told from a zone that never
+    /// was. The record follows the founding: a process that stopped between
+    /// the two holds the zone without it, and writes it when it next looks.
+    #[test]
+    fn a_home_zone_is_founded_once_and_its_lost_store_is_not_replaced() {
+        let zone = contracts::home_zone_id(7);
+        for stopped_before_the_record in [false, true] {
+            let dir = TempDir::new().expect("tempdir");
+            let path = dir.path().to_str().expect("utf-8").to_string();
+            let manager = || {
+                ZoneManager::with_node_id("h1", 7, &path, vec![], "127.0.0.1:0", None, None, None)
+                    .expect("zone manager")
+            };
+            let founder = manager();
+            if stopped_before_the_record {
+                founder.found_federation_zone(&zone).expect("the founding");
+            } else {
+                founder
+                    .found_home_zone()
+                    .expect("the founding and its record");
+                founder.found_home_zone().expect("a held home zone stays");
+            }
+            assert!(founder.hosts_zone(&zone));
+            founder.shutdown();
+            drop(founder);
+
+            let restarted = manager();
+            restarted
+                .found_home_zone()
+                .expect("a home zone held after a restart stays");
+            restarted.shutdown();
+            drop(restarted);
+
+            std::fs::remove_dir_all(dir.path().join(&zone)).expect("lose the store");
+            let bereft = manager();
+            let refused = bereft
+                .found_home_zone()
+                .expect_err("a founded home zone is not founded again")
+                .to_string();
+            assert!(refused.contains("is founded once"), "{refused}");
+            assert!(!bereft.hosts_zone(&zone));
+            assert!(!dir.path().join(&zone).exists(), "no store was laid down");
+            bereft.shutdown();
+        }
     }
 
     #[test]

@@ -7,8 +7,9 @@
 //! after it started, stay ready while another owner is away, keep writing
 //! its zone while the link to every other member is down, come back from a
 //! lost data directory as another node with another zone, and leave the id
-//! of a zone whose store alone was lost as it is. One journey starts on the
-//! released daemon and moves a cluster to this build one node at a time.
+//! of a zone whose store alone was lost as it is. Two journeys start on the
+//! released daemon: one moves a cluster to this build one node at a time,
+//! and one opens a root whose mounts wait for their operator.
 
 mod common;
 #[path = "../../../raft/tests/common/throttled_link.rs"]
@@ -33,10 +34,15 @@ const CUT_OFF_ANSWER: Duration = Duration::from_secs(10);
 const READY: &str = "VFS data plane ready";
 /// What a node logs at every boot once its own home zone is held and mounted.
 const OWN_SETTLED: &str = "home zone of this node held and mounted";
-/// What it logs instead when the root mounts its home zone and it holds none.
-const OWN_UNSETTLED: &str = "home zone of this node is mounted and did not settle";
-/// What the pass logs the first time a home zone does not settle.
-const PASS_UNSETTLED: &str = "home zone not settled, it is tried again";
+/// What it logs instead, and goes on to serve, when that zone does not settle.
+const OWN_UNSETTLED: &str = "home zone of this node not settled, it is tried again";
+/// Why, when the root holds mounts of the released daemon that its operator
+/// has yet to enroll.
+const ROOT_AWAITS_ENROLLMENT: &str = "requires parent enrollment";
+/// Why, when the node founded its home zone and holds no store of it.
+const STORE_LOST: &str = "holds no store of it; a home zone is founded once";
+/// What a node logs the first time another member's home zone does not settle.
+const OTHER_UNSETTLED: &str = "home zone not settled, it is tried again";
 /// What a member is answered when it addresses a home zone's owner that holds
 /// no replica of the zone.
 const OWN_NOT_JOINED: &str = "home zone, which it founds and does not join";
@@ -527,7 +533,7 @@ async fn a_home_zone_whose_store_is_lost_is_reported_and_not_founded_again() {
     drop(s);
     let store = Path::new(&second.data).join(&home);
     std::fs::remove_dir_all(&store).expect("remove the store of the home zone");
-    let mut s = second.start().await;
+    let s = second.start().await;
     assert_eq!(
         second.id(),
         owner,
@@ -535,7 +541,8 @@ async fn a_home_zone_whose_store_is_lost_is_reported_and_not_founded_again() {
     );
     assert!(
         s.logged_between(OWN_UNSETTLED, READY)
-            .is_some_and(|after| after >= 0.0),
+            .is_some_and(|after| after >= 0.0)
+            && s.log_contains(STORE_LOST),
         "the node reports its home zone before it is ready"
     );
 
@@ -544,9 +551,6 @@ async fn a_home_zone_whose_store_is_lost_is_reported_and_not_founded_again() {
     // founder's replica still addresses the zone's voter, and the node begins
     // no replica from that either. The founder's replica keeps its members
     // and answers for what it holds.
-    s.wait_for_log(PASS_UNSETTLED, BUDGET)
-        .await
-        .expect("the pass reports the home zone too");
     f.wait_for_log(OWN_NOT_JOINED, BUDGET)
         .await
         .expect("the founder's message for the lost zone is refused");
@@ -596,7 +600,7 @@ async fn a_rolling_upgrade_ends_with_every_home_zone_followed_and_a_node_can_go_
     // the id the member asks it for.
     drop(s);
     let mut s = second.serve().await;
-    s.wait_for_log(PASS_UNSETTLED, BUDGET)
+    s.wait_for_log(OTHER_UNSETTLED, BUDGET)
         .await
         .expect("the member reports the founder it cannot follow yet");
     let early = format!("{}/early.txt", contracts::home_path(second.id()));
@@ -631,6 +635,62 @@ async fn a_rolling_upgrade_ends_with_every_home_zone_followed_and_a_node_can_go_
     let late = format!("{}/late.txt", contracts::home_path(second.id()));
     write_when_led(&second, &late, b"after the member went back").await;
     await_replicated(&mut at_founder, &late, "", BUDGET).await;
+}
+
+/// A root that holds mounts the released daemon made takes no other mount
+/// once its operator has allowed the storage upgrade, until the operator has
+/// enrolled them. The node serves meanwhile, and its home zone is founded
+/// once: what tells a founded zone from a lost one is recorded beside the
+/// node id, since no mount records it here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn a_root_that_takes_no_mount_yet_is_served_and_its_home_zone_is_founded_once() {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (mut founder, _token) = new_founder(tmp.path(), &released, DATA_DIR);
+    drop(founder.start_binary(&released).await);
+    founder
+        .role
+        .push((common::STORAGE_UPGRADE, "true".to_owned()));
+
+    // The node is ready on this build and reports why its home path is not
+    // its home zone. The zone is founded, with the node its only member. A
+    // restart finds that zone and founds none. The path stays the root's
+    // meanwhile, as `stat` tells whoever asks.
+    let home = founder.home();
+    let path = format!("{}/notes.txt", contracts::home_path(founder.id()));
+    for _boot in 0..2 {
+        let f = founder.start().await;
+        assert!(
+            f.logged_between(OWN_UNSETTLED, READY)
+                .is_some_and(|after| after >= 0.0)
+                && f.log_contains(ROOT_AWAITS_ENROLLMENT),
+            "the node reports its home zone before it is ready"
+        );
+        await_members(&founder, &home, founder.id(), &[]).await;
+        write_when_led(&founder, &path, b"in the root").await;
+        assert_eq!(
+            founder.vfs().await.stat_zone(&path, "").await.as_deref(),
+            Some(contracts::ROOT_ZONE_ID),
+            "the zone of {path} while the root does not mount the home zone"
+        );
+    }
+
+    // The store is lost while no mount names the zone. The node still knows
+    // it founded one, and founds no other under the id.
+    let store = Path::new(&founder.data).join(&home);
+    std::fs::remove_dir_all(&store).expect("remove the store of the home zone");
+    let f = founder.start().await;
+    assert!(
+        f.logged_between(OWN_UNSETTLED, READY)
+            .is_some_and(|after| after >= 0.0)
+            && f.log_contains(STORE_LOST),
+        "the node reports the lost store before it is ready"
+    );
+    assert!(
+        !store.exists(),
+        "no home zone is founded again under the id"
+    );
 }
 
 /// The end the topology is for: two running nodes that cannot reach each
