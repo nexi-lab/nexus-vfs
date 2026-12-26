@@ -1761,11 +1761,13 @@ pub enum JoinRound {
     /// The leader at `endpoint` admitted this node: its membership change
     /// committed there.
     Admitted { endpoint: String },
-    /// No endpoint admitted this node. `catching_up` is the
-    /// `(commit_index, applied_index)` a leader reported while still
-    /// replicating to it as a learner.
+    /// No endpoint admitted this node. `refusals` is what each endpoint
+    /// answered, in the order asked: a member that does not hold the zone
+    /// says so, and its answer must not stand for the member that does.
+    /// `catching_up` is the `(commit_index, applied_index)` a leader reported
+    /// while still replicating to it as a learner.
     Refused {
-        last_error: String,
+        refusals: String,
         catching_up: Option<(u64, u64)>,
     },
 }
@@ -1784,7 +1786,7 @@ pub async fn join_zone_round(
     credentials: &lib::transport_primitives::SharedTlsConfig,
     timeout_secs: u64,
 ) -> JoinRound {
-    let mut last_error = String::from("no endpoint to request membership from");
+    let mut refusals = Vec::new();
     let mut catching_up = None;
     for seed in endpoints {
         let mut endpoint = seed;
@@ -1795,7 +1797,7 @@ pub async fn join_zone_round(
                 Ok(tls) => tls.cloned(),
                 Err(error) => {
                     return JoinRound::Refused {
-                        last_error: error.to_owned(),
+                        refusals: error.to_owned(),
                         catching_up,
                     };
                 }
@@ -1830,16 +1832,25 @@ pub async fn join_zone_round(
                     if result.catching_up {
                         catching_up = Some((result.commit_index, result.applied_index));
                     }
-                    last_error = format!("{endpoint}: {}", result.error.unwrap_or_default());
+                    refusals.push(format!("{endpoint}: {}", result.error.unwrap_or_default()));
                 }
-                Err(error) => last_error = format!("{endpoint}: {error}"),
+                Err(error) => refusals.push(format!("{endpoint}: {error}")),
             }
-            tracing::debug!(zone = %zone_id, error = %last_error, "JoinZone not admitted; next endpoint");
+            tracing::debug!(
+                zone = %zone_id,
+                error = refusals.last().map(String::as_str),
+                "JoinZone not admitted; next endpoint"
+            );
             break;
         }
     }
+    let refusals = if refusals.is_empty() {
+        String::from("no endpoint to request membership from")
+    } else {
+        refusals.join("; ")
+    };
     JoinRound::Refused {
-        last_error,
+        refusals,
         catching_up,
     }
 }
@@ -2489,6 +2500,40 @@ mod tests {
         };
         assert_eq!(query.encode_to_vec(), [0x2a, 0]); // query 5
         assert_eq!(reply.encode_to_vec(), [0x3a, 0]); // result 7
+    }
+
+    /// A round that no endpoint admits reports what each endpoint answered,
+    /// in the order asked. A member that does not hold the zone can be asked
+    /// last, and its answer does not stand for the others.
+    #[tokio::test]
+    async fn a_refused_join_round_reports_every_endpoint() {
+        let closed = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let endpoints = closed
+            .each_ref()
+            .map(|listener| format!("http://{}", listener.local_addr().unwrap()));
+        drop(closed);
+
+        let credentials = lib::transport_primitives::SharedTlsConfig::new(None);
+        let round = join_zone_round(
+            endpoints.clone(),
+            "library",
+            7,
+            "127.0.0.1:1",
+            true,
+            &credentials,
+            5,
+        )
+        .await;
+        let JoinRound::Refused {
+            refusals,
+            catching_up,
+        } = round
+        else {
+            panic!("an endpoint that is closed admitted a member");
+        };
+        assert!(catching_up.is_none());
+        let asked = endpoints.each_ref().map(|endpoint| refusals.find(endpoint));
+        assert!(asked[0].is_some() && asked[0] < asked[1], "{refusals}");
     }
 
     /// The dial `held` holds, when it is the one listed for `key`.

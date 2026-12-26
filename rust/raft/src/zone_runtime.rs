@@ -322,8 +322,9 @@ impl ZoneRuntimeBackend {
     }
 
     /// Join an existing zone (R9/D2): host its replica and request membership
-    /// through JoinZone against the operator seeds — the same join loop as
-    /// boot and the offline `join` CLI
+    /// through JoinZone against the members of this node's cluster
+    /// ([`ZoneManager::membership_targets`]) — the same join loop as boot and
+    /// the offline `join` CLI
     /// ([`crate::distributed_coordinator::join_zone_via_peers`]). JOINED means
     /// this node's applied ConfState names it as the requested learner or
     /// voter. There is NO founder fallback: a join no leader admits is
@@ -365,12 +366,14 @@ impl ZoneRuntimeBackend {
             );
             return self.fail(&header.operation_id, refusal, "join", &req.zone_id);
         }
-        let seeds =
-            crate::distributed_coordinator::peers_excluding_self(&self.zm.seed_peers(), &advertise);
-        if seeds.is_empty() {
+        let targets = crate::distributed_coordinator::peers_excluding_self(
+            &self.zm.membership_targets(),
+            &advertise,
+        );
+        if targets.is_empty() {
             let refusal = ZoneRuntimeError::Conflict(format!(
-                "no seed address to request membership of '{}' through; a join never founds \
-                 the zone",
+                "no member to request membership of '{}' through: this node has no seed address \
+                 and knows no other member of its cluster; a join never founds the zone",
                 req.zone_id
             ));
             return self.fail(&header.operation_id, refusal, "join", &req.zone_id);
@@ -381,7 +384,7 @@ impl ZoneRuntimeBackend {
             &req.zone_id,
             node_id,
             &advertise,
-            &seeds,
+            &targets,
             Some(crate::distributed_coordinator::BOUNDED_JOIN_ATTEMPTS),
             req.learner,
         ) {

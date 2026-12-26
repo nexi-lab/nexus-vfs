@@ -290,7 +290,7 @@ impl Member {
                         catching_up: Some(_),
                         ..
                     } if !learner => {}
-                    JoinRound::Refused { last_error, .. } => panic!("join {zone}: {last_error}"),
+                    JoinRound::Refused { refusals, .. } => panic!("join {zone}: {refusals}"),
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }

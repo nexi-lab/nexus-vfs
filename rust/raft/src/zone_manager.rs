@@ -1157,6 +1157,32 @@ impl ZoneManager {
         self.registry.seeds()
     }
 
+    /// The members of this node's cluster that a request for membership of a
+    /// zone is sent to: the operator seed addresses, then the members of the
+    /// control zone this node has a route to, each address once. A node that
+    /// founded its cluster has no seed and knows the other members through
+    /// that zone, which is where a mount finds the member that holds its
+    /// target too ([`crate::transport::MountAuthority`]). They are RPC
+    /// targets, never zone routes: a member that does not hold the zone says
+    /// so, and the next is asked.
+    pub fn membership_targets(&self) -> Vec<NodeAddress> {
+        let mut targets = self.registry.seeds();
+        let mut members: Vec<NodeAddress> = self
+            .registry
+            .get_peers(contracts::CONTROL_ZONE_ID)
+            .unwrap_or_default()
+            .into_values()
+            .collect();
+        members.sort_unstable_by_key(|member| member.id);
+        for member in members {
+            let known = |target: &NodeAddress| target.grpc_target() == member.grpc_target();
+            if !targets.iter().any(known) {
+                targets.push(member);
+            }
+        }
+        targets
+    }
+
     /// Open an existing Raft group or create one with its ordinary initial format.
     pub fn get_or_create_zone(&self, zone_id: &str) -> Result<Arc<ZoneHandle>> {
         self.create_zone(zone_id)

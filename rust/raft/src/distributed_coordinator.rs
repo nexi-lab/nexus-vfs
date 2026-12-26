@@ -1094,10 +1094,10 @@ fn attempt_join_zone_round(
             Ok(())
         }
         crate::transport::JoinRound::Refused {
-            last_error,
+            refusals,
             catching_up,
         } => Err(JoinRoundFailure {
-            message: last_error,
+            message: refusals,
             progress: catching_up.map(|(commit_index, applied_index)| LearnerCatchUp {
                 commit_index,
                 applied_index,
