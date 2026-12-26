@@ -2035,6 +2035,24 @@ impl ZoneApiService for ZoneApiServiceImpl {
             return self.read_replica_join(request, replica_id).await;
         }
         let req = request.into_inner();
+        // A home zone has one voter, the node it is named after, so what that
+        // node writes there waits for no other member. Every other node
+        // follows it as a learner.
+        if !req.as_learner && contracts::home_zone_owner(&req.zone_id).is_some() {
+            return Ok(Response::new(JoinZoneResponse {
+                success: false,
+                error: Some(format!(
+                    "zone '{}' is a home zone, in which its owner alone votes; join it as a \
+                     learner",
+                    req.zone_id
+                )),
+                leader_address: None,
+                config: None,
+                catching_up: false,
+                commit_index: 0,
+                applied_index: 0,
+            }));
+        }
         let node = get_zone_node(&self.registry, &req.zone_id)?;
 
         // Only leader can process JoinZone — redirect followers

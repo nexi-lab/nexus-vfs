@@ -8,7 +8,7 @@ use std::{
 pub(crate) const ID_FILE: &str = ".node_id";
 pub(crate) const HOST: &str = ".node-state";
 #[cfg(all(feature = "grpc", has_protos))]
-const HOME_ZONE_FILE: &str = ".home_zone";
+pub(crate) const HOME_ZONE_FILE: &str = ".home_zone";
 const MANAGED: &[u8] = b"NEXUS-NODE-LAYOUT-1\n";
 
 fn stored_id(path: &Path, record: &[u8]) -> io::Result<u64> {
@@ -95,7 +95,7 @@ pub(crate) fn initialize_private(root: &Path) -> io::Result<u64> {
 /// founds another zone. It is what tells a home zone that was never founded
 /// from one whose store is gone.
 #[cfg(all(feature = "grpc", has_protos))]
-pub fn founded_home_zone(root: &Path) -> io::Result<Option<String>> {
+pub(crate) fn founded_home_zone(root: &Path) -> io::Result<Option<String>> {
     match fs::read_to_string(host_directory(root)?.join(HOME_ZONE_FILE)) {
         Ok(zone) => Ok(Some(zone.trim_end().to_owned())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -105,7 +105,7 @@ pub fn founded_home_zone(root: &Path) -> io::Result<Option<String>> {
 
 /// Record that this installation founded `zone` as its home zone.
 #[cfg(all(feature = "grpc", has_protos))]
-pub fn record_home_zone(root: &Path, zone: &str) -> io::Result<()> {
+pub(crate) fn record_home_zone(root: &Path, zone: &str) -> io::Result<()> {
     use std::io::Write;
 
     let host = host_directory(root)?;

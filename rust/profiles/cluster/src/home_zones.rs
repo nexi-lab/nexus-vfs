@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use nexus_raft::distributed_coordinator::join_zone_via_peers;
+use nexus_raft::prelude::{FullStateMachine, ZoneConsensus};
 use nexus_raft::transport::NodeAddress;
 use nexus_raft::zone_manager::MountDecl;
 use nexus_raft::ZoneManager;
@@ -44,6 +45,31 @@ struct Retry {
 
 fn retry_wait(previous: Option<Duration>) -> Duration {
     previous.map_or(FIRST_RETRY_WAIT, |wait| (wait * 2).min(LONGEST_RETRY_WAIT))
+}
+
+/// Whether `voters` is what the home zone of `owner` has: its owner alone.
+fn owner_alone(zone: &str, owner: u64, voters: &[u64]) -> Result<()> {
+    if voters == [owner] {
+        return Ok(());
+    }
+    // There are votes to remove only beside the owner's own.
+    let rest = if voters.contains(&owner) {
+        "so remove the others from its voters"
+    } else {
+        "and this replica does not name its owner one"
+    };
+    Err(anyhow!(
+        "'{zone}' has the voters {voters:?}; in a home zone its owner alone votes, {rest}"
+    ))
+}
+
+/// What one attempt found amiss, all of it: the first report of a zone is the
+/// one an operator reads.
+fn both(first: Result<()>, second: Result<()>) -> Result<()> {
+    match (first, second) {
+        (Err(first), Err(second)) => Err(anyhow!("{first:#}; {second:#}")),
+        (first, second) => first.and(second),
+    }
 }
 
 pub(super) struct HomeZones {
@@ -169,10 +195,16 @@ impl HomeZones {
     /// Hold the home zone of `owner` on this node and mount it at the owner's
     /// path. This node founds its own; another member's is joined as a learner
     /// through that member, at `address`. Returns whether anything was done.
+    ///
+    /// A zone is settled once this node's replica names the node a member and
+    /// the root mounts the zone. A replica begun by a join that stopped before
+    /// the owner answered names nobody, and the owner is asked again.
     async fn settle(&self, owner: u64, address: Option<&NodeAddress>) -> Result<bool> {
         let zone = contracts::home_zone_id(owner);
         let path = contracts::home_path(owner);
-        let hosted = self.zm.hosts_zone(&zone);
+        let member = self
+            .replica(&zone)
+            .is_some_and(|replica| replica.is_replication_member(self.node_id));
         let mounted = self
             .zm
             .registry()
@@ -180,34 +212,67 @@ impl HomeZones {
             .await
             .map_err(|error| anyhow!("read the root's row at {path}: {error}"))?
             .is_some_and(|mount| mount.zone == zone);
-        if hosted && mounted {
-            return Ok(false);
+        let settled = member && mounted;
+        if !settled {
+            match address {
+                // Asked whenever the zone is not settled: a zone this node
+                // holds is left as it is, and one whose store is gone stays
+                // gone.
+                None => self.found(&zone).await?,
+                Some(owner_address) if !member => self.join(&zone, owner_address).await?,
+                Some(_) => {}
+            }
         }
-        match address {
-            // Asked whenever the zone is not settled: a zone this node holds
-            // is left as it is, and one whose store is gone stays gone.
-            None => self.found().await?,
-            Some(owner_address) if !hosted => self.join(&zone, owner_address).await?,
-            Some(_) => {}
-        }
-        self.zm
-            .install_joined_mount(
-                contracts::ROOT_ZONE_ID,
-                &path,
-                &MountDecl::whole_zone(&zone),
-                Some(super::JOIN_QUORUM_WAIT),
-            )
-            .await
-            .map_err(|error| anyhow!("mount {path} -> {zone}: {error}"))?;
-        Ok(true)
+        // The owner's report on the zone it holds, whether or not its root
+        // takes the mount.
+        let votes = match address {
+            None => self.owner_alone_votes(&zone),
+            Some(_) => Ok(()),
+        };
+        let mount = if settled {
+            Ok(())
+        } else {
+            self.zm
+                .install_joined_mount(
+                    contracts::ROOT_ZONE_ID,
+                    &path,
+                    &MountDecl::whole_zone(&zone),
+                    Some(super::JOIN_QUORUM_WAIT),
+                )
+                .await
+                .map_err(|error| anyhow!("mount {path} -> {zone}: {error}"))
+        };
+        both(mount, votes)?;
+        Ok(!settled)
     }
 
-    async fn found(&self) -> Result<()> {
+    /// This node's replica of `zone`, if it holds one that opens.
+    fn replica(&self, zone: &str) -> Option<ZoneConsensus<FullStateMachine>> {
+        self.zm
+            .get_zone(zone)
+            .map(|replica| replica.consensus_node())
+    }
+
+    /// A home zone has one voter, so what its owner writes waits for no other
+    /// member. This build grants no second vote. The released daemon does,
+    /// and a vote it granted while the owner ran it stays until an operator
+    /// removes it.
+    fn owner_alone_votes(&self, zone: &str) -> Result<()> {
+        let Some(replica) = self.replica(zone) else {
+            return Ok(());
+        };
+        owner_alone(zone, self.node_id, &replica.voters())
+    }
+
+    /// Found this node's home zone, or keep the one it holds. The registry
+    /// founds one zone under the id and none after it.
+    async fn found(&self, zone: &str) -> Result<()> {
         let zm = Arc::clone(&self.zm);
-        tokio::task::spawn_blocking(move || zm.found_home_zone())
+        let id = zone.to_owned();
+        tokio::task::spawn_blocking(move || zm.found_federation_zone(&id).map(|_| ()))
             .await
             .context("home zone founding task")?
-            .map_err(|error| anyhow!("found the home zone: {error}"))
+            .map_err(|error| anyhow!("found '{zone}': {error}"))
     }
 
     /// One round of the join every member of a zone goes through, asked of the
@@ -241,5 +306,42 @@ mod tests {
             wait = Some(next);
         }
         assert_eq!(waits, [10, 20, 40, 80, 160, 320, 600, 600]);
+    }
+
+    #[test]
+    fn a_home_zone_has_its_owner_for_its_only_voter() {
+        let refusal = |voters: &[u64]| {
+            owner_alone("home-7", 7, voters)
+                .err()
+                .map(|refusal| refusal.to_string())
+        };
+        assert_eq!(refusal(&[7]), None);
+        let beside = refusal(&[3, 7]).expect("a second voter is reported");
+        assert!(
+            beside.contains("[3, 7]") && beside.contains("remove the others"),
+            "{beside}"
+        );
+        let without_the_owner: [&[u64]; 2] = [&[], &[3]];
+        for voters in without_the_owner {
+            let unnamed = refusal(voters).expect("a replica without its owner's vote is reported");
+            assert!(
+                unnamed.contains("does not name its owner") && !unnamed.contains("remove"),
+                "{unnamed}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_attempt_reports_everything_it_found_amiss() {
+        let amiss = |what: &str| -> Result<()> { Err(anyhow!("{what}")) };
+        let report =
+            |first: Result<()>, second: Result<()>| both(first, second).unwrap_err().to_string();
+        assert!(both(Ok(()), Ok(())).is_ok());
+        assert_eq!(report(amiss("no mount"), Ok(())), "no mount");
+        assert_eq!(report(Ok(()), amiss("two voters")), "two voters");
+        assert_eq!(
+            report(amiss("no mount"), amiss("two voters")),
+            "no mount; two voters"
+        );
     }
 }

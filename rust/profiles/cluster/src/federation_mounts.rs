@@ -14,6 +14,10 @@ pub(super) struct Publication {
 
 /// A successful empty publication describes a peer with no matching exports.
 /// If every seed is unavailable, no publication was observed.
+///
+/// A home zone is taken from no publication: a node holds one by its own id
+/// or by the control zone's membership. The released daemon publishes every
+/// mount of its root, the home mounts a later release left there included.
 pub(super) async fn discover(
     manager: &ZoneManager,
     peers: &[NodeAddress],
@@ -41,14 +45,12 @@ pub(super) async fn discover(
                 super::HOW_TO_PUBLISH_A_ZONE);
         }
         for entry in entries {
-            if entry.zone_id == contracts::ROOT_ZONE_ID
-                || selected
-                    .as_ref()
-                    .is_some_and(|zones| !zones.contains(&entry.zone_id))
-            {
-                continue;
+            let wanted = selected
+                .as_ref()
+                .is_none_or(|zones| zones.contains(&entry.zone_id));
+            if wanted && nexus_raft::identity::selects_membership(&entry.zone_id) {
+                result.insert(&mut seen, entry)?;
             }
-            result.insert(&mut seen, entry)?;
         }
     }
     Ok(publication)

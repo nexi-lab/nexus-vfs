@@ -4,12 +4,15 @@
 //!
 //! Real daemons over mTLS, because the rule is about what a node does by
 //! itself: found its zone before it is ready, follow a member that enrolled
-//! after it started, stay ready while another owner is away, keep writing
-//! its zone while the link to every other member is down, come back from a
-//! lost data directory as another node with another zone, and leave the id
-//! of a zone whose store alone was lost as it is. Two journeys start on the
-//! released daemon: one moves a cluster to this build one node at a time,
-//! and one opens a root whose mounts wait for their operator.
+//! after it started, ask an owner again after a join that stopped half way,
+//! stay ready while another owner is away, keep writing its zone while the
+//! link to every other member is down, come back from a lost data directory
+//! as another node with another zone, and leave the id of a zone whose store
+//! alone was lost as it is, whoever asks for it. Four journeys run the
+//! released daemon: one moves a cluster to this build one node at a time, one
+//! opens a root whose mounts wait for their operator, and two meet what a node
+//! that went back to it brings forward, home zones it remembers and a second
+//! voter it granted.
 
 mod common;
 #[path = "../../../raft/tests/common/throttled_link.rs"]
@@ -23,7 +26,9 @@ use common::{
     LOG_FILTER,
 };
 use lib::transport_primitives::{SharedTlsConfig, TlsConfig};
-use nexus_raft::transport::{call_discover_zones_rpc, ClientConfig, RaftApiClient};
+use nexus_raft::transport::{
+    call_discover_zones_rpc, call_join_zone_rpc, ClientConfig, ClusterInfoResult, RaftApiClient,
+};
 use throttled_link::ThrottledLink;
 
 const ZONE: &str = "sharedzone";
@@ -47,6 +52,10 @@ const OTHER_UNSETTLED: &str = "home zone not settled, it is tried again";
 /// What a member is answered when it addresses a home zone's owner that holds
 /// no replica of the zone.
 const OWN_NOT_JOINED: &str = "home zone, which it founds and does not join";
+/// What a node is answered when it asks for a vote in a home zone.
+const ONE_VOTER: &str = "in which its owner alone votes";
+/// Why an owner's home zone does not settle while another member votes in it.
+const ANOTHER_VOTER: &str = "in a home zone its owner alone votes";
 
 /// What a node logs when it begins to hold and mount the home zone of `owner`.
 fn follows(owner: u64) -> String {
@@ -72,6 +81,8 @@ struct Node {
     advertised: String,
     port: u16,
     role: Vec<(&'static str, String)>,
+    /// How long a start may take to be ready.
+    ready_within: Duration,
 }
 
 impl Node {
@@ -95,6 +106,7 @@ impl Node {
             advertised: format!("127.0.0.1:{port}"),
             port,
             role,
+            ready_within: BUDGET,
         }
     }
 
@@ -146,7 +158,7 @@ impl Node {
         let args = [self.storage, &self.data, "--bind-addr", &self.address];
         let mut daemon = Daemon::spawn_binary(binary, &args, &self.env());
         daemon
-            .wait_for_log(READY, BUDGET)
+            .wait_for_log(READY, self.ready_within)
             .await
             .unwrap_or_else(|error| panic!("the node at {} serves: {error}", self.address));
         daemon
@@ -194,9 +206,9 @@ impl Node {
         Vfs::connect_mtls(self.port, &tls.ca_pem, &tls.cert_pem, &tls.key_pem, BUDGET).await
     }
 
-    /// The voters and the learners of `zone` as this node's replica applied
-    /// them, each sorted; `None` while the node does not answer for the zone.
-    async fn members(&self, zone: &str) -> Option<(Vec<u64>, Vec<u64>)> {
+    /// What this node's replica of `zone` reports of itself; `None` while the
+    /// node does not answer for the zone.
+    async fn replica(&self, zone: &str) -> Option<ClusterInfoResult> {
         let config = ClientConfig {
             tls: SharedTlsConfig::new(Some(self.tls())),
             ..Default::default()
@@ -205,7 +217,13 @@ impl Node {
             .await
             .ok()?
             .with_zone_id(zone.into());
-        let members = client.get_cluster_info().await.ok()?.config?;
+        client.get_cluster_info().await.ok()
+    }
+
+    /// The voters and the learners of `zone` as this node's replica applied
+    /// them, each sorted; `None` while the node does not answer for the zone.
+    async fn members(&self, zone: &str) -> Option<(Vec<u64>, Vec<u64>)> {
+        let members = self.replica(zone).await?.config?;
         let mut voters: Vec<u64> = members.voters.iter().map(|node| node.id).collect();
         let mut learners: Vec<u64> = members.learners.iter().map(|node| node.id).collect();
         voters.sort_unstable();
@@ -260,6 +278,20 @@ async fn all_follow_each_other(cluster: &mut [(&Node, &mut Daemon)]) {
                 });
         }
     }
+}
+
+/// The identity file of `node` names no home zone to rejoin.
+fn remembers_no_home_zone(node: &Node) {
+    let remembered = nexus_raft::identity::load(Path::new(&node.identity))
+        .expect("the node's identity file")
+        .zones;
+    assert!(
+        remembered
+            .iter()
+            .all(|zone| contracts::home_zone_owner(&zone.zone_id).is_none()),
+        "the node at {} remembers no home zone: {remembered:?}",
+        node.address
+    );
 }
 
 /// Poll until `asked`'s replica of `zone` has `owner` as its only voter and
@@ -441,17 +473,33 @@ async fn each_leads_its_own_and_follows_the_others(storage: &'static str) {
             "{refused}"
         );
     }
+    // A home zone has one voter. A member that asks the owner for a vote in
+    // it is refused, and stays the learner it was.
+    let asked = call_join_zone_rpc(
+        &format!("https://{}", second.address),
+        &second.home(),
+        founder.id(),
+        &founder.advertised,
+        false,
+        Some(founder.tls()),
+        5,
+    )
+    .await
+    .expect("the owner answers a request for a vote");
+    assert!(
+        !asked.success
+            && asked
+                .error
+                .as_deref()
+                .is_some_and(|why| why.contains(ONE_VOTER)),
+        "{asked:?}"
+    );
+    for asked in nodes {
+        let learners = [founder.id(), third.id()];
+        await_members(asked, &second.home(), second.id(), &learners).await;
+    }
     for node in nodes {
-        let remembered = nexus_raft::identity::load(Path::new(&node.identity))
-            .expect("the node's identity file")
-            .zones;
-        assert!(
-            remembered
-                .iter()
-                .all(|zone| contracts::home_zone_owner(&zone.zone_id).is_none()),
-            "the node at {} remembers no home zone: {remembered:?}",
-            node.address
-        );
+        remembers_no_home_zone(node);
     }
 }
 
@@ -595,19 +643,186 @@ async fn a_home_zone_whose_store_is_lost_is_reported_and_not_founded_again() {
         "the founder answers for {kept} from its replica"
     );
 
-    // The path is still the home zone's. A write there is refused; it does
-    // not land in the root zone.
-    let stray = format!("{}/stray.txt", contracts::home_path(owner));
+    // The path is still the home zone's. The node writes its root as before,
+    // and a write under the home path is refused: nothing lies there after.
     let mut client = second.vfs().await;
+    let beside = "/beside-the-home-path.txt";
+    write_when_led(&second, beside, b"in the root").await;
+    assert_eq!(
+        client.stat_zone(beside, "").await.as_deref(),
+        Some(contracts::ROOT_ZONE_ID),
+        "the zone of {beside}"
+    );
+    let stray = format!("{}/stray.txt", contracts::home_path(owner));
     let written = tokio::time::timeout(BUDGET, client.write_file(&stray, b"stray", ""))
         .await
         .expect("the write to the lost home zone is answered");
-    assert!(written.is_err(), "the write of {stray} is refused");
-    assert_ne!(
-        client.stat_zone(&stray, "").await.as_deref(),
-        Some(contracts::ROOT_ZONE_ID),
-        "{stray} is not a row of the root zone"
+    assert!(
+        written.is_err(),
+        "the write of {stray} is refused: {written:?}"
     );
+    assert!(
+        !client.stat_found(&stray, "").await,
+        "nothing lies at {stray}"
+    );
+}
+
+/// One founding per home zone id holds for an operator's declaration as it
+/// does for the node's own pass: a node that lost the store and is started
+/// with its home id among the zones it founds ends that start with the
+/// refusal, and lays down no store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_home_zone_is_not_founded_again_by_declaring_it() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (mut founder, f, _token) = found(tmp.path()).await;
+    let home = founder.home();
+    drop(f);
+    let store = Path::new(&founder.data).join(&home);
+    std::fs::remove_dir_all(&store).expect("remove the store of the home zone");
+
+    let declared = founder
+        .role
+        .iter_mut()
+        .find(|(name, _)| *name == "NEXUS_CLUSTER_INIT")
+        .expect("the zones the founder declares");
+    declared.1 = format!("{ZONE},{home}");
+    let args = [
+        founder.storage,
+        &founder.data,
+        "--bind-addr",
+        &founder.address,
+    ];
+    let log = Daemon::spawn(&args, &founder.env())
+        .wait_exit(BUDGET)
+        .await
+        .expect("the start ends");
+    assert!(log.contains(STORE_LOST), "{log}");
+    assert!(
+        !store.exists(),
+        "no home zone is founded again under the id"
+    );
+}
+
+/// A join that stopped before the owner answered leaves a replica that names
+/// no member. The node asks the owner again when it next runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_that_stopped_before_the_owner_answered_is_asked_again() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (founder, mut f, token) = found(tmp.path()).await;
+    let second = Node::joiner(tmp.path(), "second", &founder, &token);
+    let mut s = second.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s)]).await;
+
+    // A member enrolls while the second node is stopped, so the second node
+    // holds nothing of that member's home zone.
+    drop(s);
+    let third = Node::joiner(tmp.path(), "third", &founder, &token);
+    let mut t = third.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&third, &mut t)]).await;
+
+    // The second node begins to join that zone and stops before an owner
+    // answered: the join command, pointed at an address nobody listens on,
+    // is ended once its replica is registered. A daemon that stops in the
+    // middle of its pass leaves the same replica.
+    let followed = third.home();
+    let nobody = format!("127.0.0.1:{}", free_port());
+    let path = contracts::home_path(third.id());
+    let join = [
+        second.storage,
+        &second.data,
+        "join",
+        &nobody,
+        &followed,
+        &path,
+        "--as",
+        "learner",
+    ];
+    let mut asking = Daemon::spawn(&join, &second.env());
+    asking
+        .wait_for_log(&format!("Zone '{followed}' registered"), BUDGET)
+        .await
+        .expect("the join registers its replica");
+    drop(asking);
+    assert!(
+        Path::new(&second.data).join(&followed).exists(),
+        "the replica the join began lies in the data directory"
+    );
+
+    // The node holds a replica it is no member of. It asks the owner, and
+    // then follows the zone like every other member.
+    let mut s = second.serve().await;
+    s.wait_for_log(&follows(third.id()), BUDGET)
+        .await
+        .expect("the node follows the home zone it had begun to join");
+    for asked in [&founder, &second, &third] {
+        let learners = [founder.id(), second.id()];
+        await_members(asked, &followed, third.id(), &learners).await;
+    }
+}
+
+/// A first start is where an operator chooses the ids of the zones a node
+/// founds. An id of the home form is refused there, before anything is laid
+/// down under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_start_refuses_a_declared_zone_id_of_the_home_form() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let chosen = "home-7";
+    let role = vec![("NEXUS_CLUSTER_INIT", chosen.to_owned())];
+    let node = Node::new(tmp.path(), "founder", free_port_pair(), DATA_DIR, role);
+    let args = [node.storage, &node.data, "--bind-addr", &node.address];
+    let log = Daemon::spawn(&args, &node.env())
+        .wait_exit(BUDGET)
+        .await
+        .expect("the start ends");
+    assert!(log.contains("followed by a number"), "{log}");
+    assert!(
+        !Path::new(&node.data).join(chosen).exists(),
+        "no zone is founded under {chosen}"
+    );
+}
+
+/// A node that chose no zone takes the ones its seed publishes, at every
+/// start. The home zones it holds by rule are no choice of its own, so a
+/// node that holds only those still takes a zone its seed publishes later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_chose_no_zone_takes_the_one_its_seed_publishes_later() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (mut founder, token) = new_founder(tmp.path(), common::bin(), DATA_DIR);
+    // The founder accepts enrollments and declares no zone yet.
+    let declared: Vec<_> = founder.role.drain(1..).collect();
+    let mut f = founder.serve().await;
+    // A first start asks its seed for a minute before it serves without a
+    // published zone.
+    let mut second = Node::joiner(tmp.path(), "second", &founder, &token);
+    second.ready_within += Duration::from_secs(60);
+    let mut s = second.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s)]).await;
+    assert_eq!(
+        second.members(ZONE).await,
+        None,
+        "the node holds no {ZONE} yet"
+    );
+
+    // The founder founds the zone, mounts it and so publishes it.
+    drop(f);
+    founder.role.extend(declared);
+    let _f = founder.serve().await;
+    let later = format!("{MOUNT}/published-later.txt");
+    write_when_led(&founder, &later, b"published later").await;
+
+    // The node restarts holding its own home zone and the founder's, and
+    // takes the published zone as it would have at its first start.
+    drop(s);
+    let _s = second.serve().await;
+    await_members(&second, ZONE, founder.id(), &[second.id()]).await;
+    let mut at_second = second.vfs().await;
+    await_replicated(&mut at_second, &later, "", BUDGET).await;
+    assert_eq!(
+        at_second.stat_zone(&later, "").await.as_deref(),
+        Some(ZONE),
+        "the zone of {later} at the node"
+    );
+    remembers_no_home_zone(&second);
 }
 
 /// A cluster moves to this release one node at a time, so for a while a node
@@ -662,6 +877,25 @@ async fn a_rolling_upgrade_ends_with_every_home_zone_followed_and_a_node_can_go_
     let late = format!("{}/late.txt", contracts::home_path(second.id()));
     write_when_led(&second, &late, b"after the member went back").await;
     await_replicated(&mut at_founder, &late, "", BUDGET).await;
+
+    // A node that enrolls now is offered the home mounts as well: the
+    // released daemon publishes every mount of its root. It takes none of
+    // them from the publication. It remembers no home zone, and it follows
+    // the founder's as a learner, like the member before it.
+    let mut third = Node::joiner(tmp.path(), "third", &founder, &token);
+    let seeds = third
+        .role
+        .iter_mut()
+        .find(|(name, _)| *name == "NEXUS_PEERS")
+        .expect("the seeds of a joiner");
+    seeds.1 = format!("{},{}", founder.address, second.address);
+    let mut t = third.serve().await;
+    t.wait_for_log(&follows(founder.id()), BUDGET)
+        .await
+        .expect("the node follows the founder's home zone");
+    let learners = [second.id(), third.id()];
+    await_members(&founder, &founder.home(), founder.id(), &learners).await;
+    remembers_no_home_zone(&third);
 }
 
 /// A root that holds mounts the released daemon made takes no other mount
@@ -686,6 +920,7 @@ async fn a_root_that_takes_no_mount_yet_is_served_and_its_home_zone_is_founded_o
     // meanwhile, as `stat` tells whoever asks.
     let home = founder.home();
     let path = format!("{}/notes.txt", contracts::home_path(founder.id()));
+    let mut terms = Vec::new();
     for _boot in 0..2 {
         let f = founder.start().await;
         assert!(
@@ -695,6 +930,8 @@ async fn a_root_that_takes_no_mount_yet_is_served_and_its_home_zone_is_founded_o
             "the node reports its home zone before it is ready"
         );
         await_members(&founder, &home, founder.id(), &[]).await;
+        let replica = founder.replica(&home).await;
+        terms.push(replica.expect("the home zone answers").term);
         write_when_led(&founder, &path, b"in the root").await;
         assert_eq!(
             founder.vfs().await.stat_zone(&path, "").await.as_deref(),
@@ -702,6 +939,11 @@ async fn a_root_that_takes_no_mount_yet_is_served_and_its_home_zone_is_founded_o
             "the zone of {path} while the root does not mount the home zone"
         );
     }
+
+    // The second boot opened the history the first founded, and its only
+    // voter began another term of it. A zone founded again would begin at
+    // the first term.
+    assert!(terms[1] > terms[0], "the terms of {home}: {terms:?}");
 
     // The store is lost while no mount names the zone. The node still knows
     // it founded one, and founds no other under the id.
@@ -717,6 +959,111 @@ async fn a_root_that_takes_no_mount_yet_is_served_and_its_home_zone_is_founded_o
     assert!(
         !store.exists(),
         "no home zone is founded again under the id"
+    );
+}
+
+/// The released daemon remembers every zone it opens, the home zones this
+/// build left in its data directory among them. A node that went back to it
+/// and then lost its data directory still returns on this build as another
+/// node: a remembered home zone selects no join, least of all the zone of the
+/// lost id, which nobody leads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn a_node_that_went_back_and_lost_its_data_directory_returns_as_another_node() {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (founder, mut f, token) = found(tmp.path()).await;
+    let second = Node::joiner(tmp.path(), "second", &founder, &token);
+    let mut s = second.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s)]).await;
+    remembers_no_home_zone(&second);
+
+    // The node goes back and writes its home zone there, so the released
+    // daemon has opened that zone, and remembers it.
+    drop(s);
+    let s = second.start_binary(&released).await;
+    let lost = second.id();
+    let kept = format!("{}/kept.txt", contracts::home_path(lost));
+    write_when_led(&second, &kept, b"kept").await;
+    await_replicated(&mut founder.vfs().await, &kept, "", BUDGET).await;
+    drop(s);
+    let remembered = nexus_raft::identity::load(Path::new(&second.identity))
+        .expect("the node's identity file")
+        .zones;
+    assert!(
+        remembered
+            .iter()
+            .any(|zone| zone.zone_id == contracts::home_zone_id(lost)),
+        "the released daemon remembers the home zone it opened: {remembered:?}"
+    );
+
+    // The data directory is gone and the identity directory is kept. The
+    // node moves to this build and is ready as another node, which the
+    // founder follows.
+    std::fs::remove_dir_all(&second.data).expect("remove the data directory");
+    let mut s = second.serve().await;
+    let returned = second.id();
+    assert_ne!(
+        returned, lost,
+        "a node id is minted with the data directory"
+    );
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s)]).await;
+    await_members(&founder, &second.home(), returned, &[founder.id()]).await;
+}
+
+/// A home zone has one voter, and this build grants no other. The released
+/// daemon grants a vote to a member that asks, so a home zone whose owner
+/// went back to it can come forward with two voters, and its owner's writes
+/// then wait for the other one. The owner reports that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the released daemon in NEXUS_E2E_BASELINE_CLUSTER_BINARY"]
+async fn a_vote_the_released_daemon_granted_in_a_home_zone_is_reported_by_its_owner() {
+    let released = std::env::var("NEXUS_E2E_BASELINE_CLUSTER_BINARY").unwrap();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (founder, mut f, token) = found(tmp.path()).await;
+    let second = Node::joiner(tmp.path(), "second", &founder, &token);
+    let mut s = second.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s)]).await;
+    let home = second.home();
+
+    // The owner goes back, and a member asks it for a vote in its home zone
+    // until the zone has both as voters.
+    drop(s);
+    let s = second.start_binary(&released).await;
+    let mut both = vec![founder.id(), second.id()];
+    both.sort_unstable();
+    let deadline = Instant::now() + BUDGET;
+    loop {
+        let asked = call_join_zone_rpc(
+            &format!("https://{}", second.address),
+            &home,
+            founder.id(),
+            &founder.advertised,
+            false,
+            Some(founder.tls()),
+            5,
+        )
+        .await;
+        let seen = second.members(&home).await;
+        if seen == Some((both.clone(), Vec::new())) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the released daemon grants the vote: asked {asked:?}, members {seen:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    // The owner moves to this build again. It serves, and reports the voter
+    // its home zone has beside it before it is ready.
+    drop(s);
+    let s = second.start().await;
+    assert!(
+        s.logged_between(OWN_UNSETTLED, READY)
+            .is_some_and(|after| after >= 0.0)
+            && s.log_contains(ANOTHER_VOTER),
+        "the owner reports the second voter of {home} before it is ready"
     );
 }
 

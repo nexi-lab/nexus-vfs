@@ -4249,9 +4249,12 @@ async fn reconcile_federation_from_peers(
     peers: Vec<NodeAddress>,
     intent: &[nexus_raft::identity::IdentityZone],
 ) -> Result<usize> {
+    // The zones this node chose narrow what it takes from a publication. The
+    // root and the home zones it holds by rule are no choice: a node that
+    // holds nothing else takes what its seeds publish.
     let selected: Vec<_> = intent
         .iter()
-        .filter(|zone| zone.zone_id != contracts::ROOT_ZONE_ID)
+        .filter(|zone| nexus_raft::identity::selects_membership(&zone.zone_id))
         .map(|zone| zone.zone_id.clone())
         .collect();
     let scope = (!selected.is_empty()).then_some(selected.as_slice());

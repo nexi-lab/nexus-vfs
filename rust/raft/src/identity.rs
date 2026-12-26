@@ -284,6 +284,18 @@ pub fn remember_discovered_zones(
     })
 }
 
+/// Whether a remembered intent for `zone_id`, or a peer's publication of it,
+/// makes this node a member of the zone.
+///
+/// The root is each node's own. A home zone follows from the node id and the
+/// control zone's members. The released daemon knows neither rule and
+/// remembers every zone it opens, so the identity file of a node that went
+/// back to it names home zones: the one of an id the node may no longer have,
+/// which nobody leads, among them.
+pub fn selects_membership(zone_id: &str) -> bool {
+    zone_id != contracts::ROOT_ZONE_ID && contracts::home_zone_owner(zone_id).is_none()
+}
+
 fn edit(
     dir: &Path,
     initial: Option<&Identity>,
@@ -349,6 +361,14 @@ fn atomic_write(path: &Path, ident: &Identity) -> Result<(), String> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn neither_a_record_nor_a_publication_selects_the_root_or_a_home_zone() {
+        assert!(selects_membership("work"));
+        assert!(selects_membership("home-office"));
+        assert!(!selects_membership(contracts::ROOT_ZONE_ID));
+        assert!(!selects_membership(&contracts::home_zone_id(7)));
+    }
 
     #[test]
     fn load_missing_returns_empty_identity() {
