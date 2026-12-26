@@ -81,6 +81,13 @@ impl VoterContact {
             self.asks.insert(voter, ask);
         }
     }
+
+    /// End the asks and wait until each has ended. The loop does this before
+    /// it returns, as it does for its sends.
+    pub(super) async fn shutdown(&mut self) {
+        self.asks.clear();
+        self.requests.shutdown().await;
+    }
 }
 
 /// Ask the member at `address` for its cluster information of `zone`. A node
@@ -116,7 +123,7 @@ mod tests {
     use crate::transport::PeerMap;
     use raft::eraftpb::ConfState;
     use std::sync::{Arc, RwLock};
-    use tokio::{net::TcpListener, time::timeout};
+    use tokio::{net::TcpListener, sync::watch, time::timeout};
 
     #[tokio::test]
     async fn each_voter_is_asked_in_rounds_while_the_learner_hears_no_leader() {
@@ -193,5 +200,42 @@ mod tests {
         }
         contact.poll(&transport.driver, &peers, &pool, "library");
         assert!(contact.asks.is_empty() && contact.requests.is_empty());
+    }
+
+    /// A loop that stopped leaves no ask behind. The voter accepts the
+    /// connection and never answers, so its ask is in flight when the loop
+    /// is told to stop, and has ended once `run` has returned.
+    #[tokio::test]
+    async fn the_asks_end_with_the_loop() {
+        let (_dir, _node, mut transport) = membership_fixture(ConfState {
+            voters: vec![2],
+            learners: vec![1],
+            ..Default::default()
+        });
+        let silent_voter = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", silent_voter.local_addr().unwrap());
+        let mut book = PeerMap::new(1);
+        book.observe(2, NodeAddress::new(2, endpoint));
+        transport.peers = Arc::new(RwLock::new(book));
+
+        transport.voter_contact.poll(
+            &transport.driver,
+            &transport.peers,
+            &transport.client_pool,
+            "library",
+        );
+        let _held = timeout(Duration::from_secs(10), silent_voter.accept())
+            .await
+            .expect("the silent voter is asked")
+            .unwrap();
+        let ask = transport.voter_contact.asks[&2].clone();
+
+        let (stop, stopped) = watch::channel(false);
+        stop.send(true).unwrap();
+        timeout(Duration::from_secs(10), transport.run(stopped))
+            .await
+            .expect("the loop stops");
+
+        assert!(ask.is_finished(), "an ask outlived its loop");
     }
 }

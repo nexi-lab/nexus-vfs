@@ -929,6 +929,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             while self.snapshot_readers.try_join_next().is_some() {}
         }
         self.sends.shutdown().await;
+        self.voter_contact.shutdown().await;
         // The driver — owner of the raft storage and the state machine — drops
         // with `self`; a snapshot reader still running is the last other holder.
         self.snapshot_readers.shutdown().await;
