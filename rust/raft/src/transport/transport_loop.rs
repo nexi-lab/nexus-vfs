@@ -553,7 +553,7 @@ struct PeerReplicationState {
     /// receiving its [`EcCompletion`] back through the run-loop
     /// channel.  Prevents the next tick from spawning a duplicate
     /// concurrent send to the same peer — without this gate, a peer
-    /// stuck on a slow handshake would accumulate one detached task
+    /// stuck on a slow handshake would accumulate one send task
     /// per tick and the acks would race in arbitrary order through
     /// the completion channel.
     in_flight: bool,
@@ -655,6 +655,12 @@ pub struct TransportLoop<S: StateMachine + 'static> {
     /// holds the zone's store: the loop joins them before it returns, and the
     /// zone's storage is released when [`Self::run`] ends.
     snapshot_readers: tokio::task::JoinSet<()>,
+    /// The sends in flight to peers: Raft messages and EC entries. They are
+    /// this loop's tasks and [`Self::run`] ends them before it returns, so a
+    /// zone that stopped or was removed on this node sends nothing more. A
+    /// send still waiting for a peer that is down would otherwise reach that
+    /// peer when it returns, on behalf of a zone this node no longer holds.
+    sends: tokio::task::JoinSet<()>,
 }
 
 impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
@@ -695,6 +701,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             appends: HashMap::new(),
             snapshot_transfers: SnapshotTransfers::new(Pacing::default()),
             snapshot_readers: tokio::task::JoinSet::new(),
+            sends: tokio::task::JoinSet::new(),
         }
     }
 
@@ -906,14 +913,16 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             self.end_unawaited_snapshot_transfers();
 
             // 3. EC Phase C: fire-and-forget replication to peers.  Each
-            //    peer's send runs as a detached task; completion lands
+            //    peer's send runs as a task of its own; completion lands
             //    back via `ec_completion_rx` and is drained at the top
             //    of the next tick.  The transport loop never awaits an
             //    EC send — raft heartbeats and elections are not held
             //    behind a slow EC handshake.
             self.spawn_ec_replications();
+            while self.sends.try_join_next().is_some() {}
             while self.snapshot_readers.try_join_next().is_some() {}
         }
+        self.sends.shutdown().await;
         // The driver — owner of the raft storage and the state machine — drops
         // with `self`; a snapshot reader still running is the last other holder.
         self.snapshot_readers.shutdown().await;
@@ -1081,7 +1090,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
     /// Send one message to its peer in a task of its own, under `deadline`,
     /// and report the outcome through `report_tx`.
     fn spawn_send(
-        &self,
+        &mut self,
         addr: NodeAddress,
         msg: raft::eraftpb::Message,
         payload: Payload,
@@ -1097,7 +1106,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
         let self_address = self.self_address.clone();
         let report_tx = self.report_tx.clone();
 
-        tokio::spawn(async move {
+        self.sends.spawn(async move {
             let outcome = match tokio::time::timeout(
                 deadline,
                 send_raft_message(
@@ -1367,7 +1376,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
     /// to eligible peers.
     ///
     /// Architecture mirror of [`Self::send_messages_fire_and_forget`]:
-    /// each per-peer send runs as a detached `tokio::spawn` task; the
+    /// each per-peer send runs as a task of its own in `sends`; the
     /// run loop never awaits the result.  Success / failure is
     /// reported back through [`Self::ec_completion_rx`] and drained
     /// at the top of the next tick (the only site that mutates
@@ -1479,7 +1488,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             // completion will land via `ec_completion_rx` and update
             // `acked_seq` / `backoff` before the next tick reaches
             // here.  Without this gate, a peer stuck on a slow
-            // handshake would accumulate one detached task per tick.
+            // handshake would accumulate one send task per tick.
             if state.in_flight {
                 continue;
             }
@@ -1580,7 +1589,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             let node_id = self.node_id;
             let completion_tx = self.ec_completion_tx.clone();
 
-            tokio::spawn(async move {
+            self.sends.spawn(async move {
                 let send = send_ec_entries(
                     &client_pool,
                     &task.peer_addr,
@@ -2694,6 +2703,51 @@ pub(super) mod tests {
         transport.send_messages_fire_and_forget(vec![heartbeat.clone(), heartbeat]);
         assert_eq!(in_flight(&transport).len(), 2);
         assert!(queued(&transport).is_empty(), "a healthy peer has no queue");
+    }
+
+    /// A loop that stopped leaves no send behind. The silent peer keeps a
+    /// heartbeat and an EC batch in flight. Each send task holds the channel
+    /// its outcome returns on, so a channel with no sender left shows that
+    /// no task of the loop is alive once `run` has returned.
+    #[tokio::test]
+    async fn the_sends_in_flight_end_with_the_loop() {
+        let (_directory, _handle, mut transport, _silent) = leader_with_a_silent_peer().await;
+        let mut heartbeat = Message::default();
+        heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+        heartbeat.to = 2;
+        transport.send_messages_fire_and_forget(vec![heartbeat]);
+        transport
+            .driver
+            .replication_log()
+            .expect("the fixture replicates EC entries")
+            .append(b"entry")
+            .unwrap();
+        // A round first notes a peer and the next one sends to it.
+        transport.spawn_ec_replications();
+        transport.spawn_ec_replications();
+        assert!(transport.ec_peer_state[&2].in_flight, "an EC batch left");
+        tokio::task::yield_now().await;
+        assert!(
+            transport.report_rx.try_recv().is_err()
+                && transport.ec_completion_rx.try_recv().is_err(),
+            "both calls are in flight"
+        );
+        let (reports, completions) = (
+            transport.report_tx.downgrade(),
+            transport.ec_completion_tx.downgrade(),
+        );
+
+        let (stop, stopped) = watch::channel(false);
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), transport.run(stopped))
+            .await
+            .expect("the loop stops");
+
+        assert!(reports.upgrade().is_none(), "a Raft send outlived its loop");
+        assert!(
+            completions.upgrade().is_none(),
+            "an EC send outlived its loop"
+        );
     }
 
     #[tokio::test]

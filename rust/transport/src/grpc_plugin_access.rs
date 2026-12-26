@@ -54,20 +54,30 @@ impl PluginGrpcPolicy for AuthenticatedPlugin {
     }
 }
 
-/// Apply the runtime's owner and live-credential gate before a service policy.
+/// Apply the runtime's owner and live-credential gate before a service policy,
+/// and keep a plugin the runtime reserves for its own credential from agents.
 pub struct RuntimeScopedPlugin {
     inner: Arc<dyn PluginGrpcPolicy>,
     auth: Arc<dyn AuthProvider>,
     scope: Arc<RuntimeScope>,
+    plugin: String,
 }
 
 impl RuntimeScopedPlugin {
+    /// `plugin` is the name the endpoint's plugin is loaded under, the same
+    /// name the generic `Call` RPC dispatches it by.
     pub fn new(
         inner: Arc<dyn PluginGrpcPolicy>,
         auth: Arc<dyn AuthProvider>,
         scope: Arc<RuntimeScope>,
+        plugin: String,
     ) -> Self {
-        Self { inner, auth, scope }
+        Self {
+            inner,
+            auth,
+            scope,
+            plugin,
+        }
     }
 }
 
@@ -83,6 +93,7 @@ impl PluginGrpcPolicy for RuntimeScopedPlugin {
         let ctx = self.auth.resolve(&AuthCredentials { token, peer })?;
         self.scope
             .resolve(self.auth.as_ref(), ctx, peer, token, metadata)?;
+        self.scope.admit_service(&self.plugin, peer)?;
         self.inner.authorize(method, payload, metadata, peer)
     }
 }

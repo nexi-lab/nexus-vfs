@@ -1027,6 +1027,11 @@ enum Cmd {
         /// current; the alternative to `--crl-endpoint`.
         #[arg(long)]
         crl_file: Option<PathBuf>,
+        /// The owner's Vault grants: the operations the runtime may perform
+        /// with the owner's secrets, and which agent may ask for each until
+        /// when. Read again for every use. Without it, nothing is granted.
+        #[arg(long)]
+        vault_grants: Option<PathBuf>,
     },
     /// Mint an EXTRA join token for THIS cluster (founder), and print it.
     ///
@@ -1357,6 +1362,7 @@ where
                     backend_config,
                     crl_endpoint,
                     crl_file,
+                    vault_grants,
                 }) => {
                     let crl = match (crl_endpoint, crl_file) {
                         (Some(endpoint), None) => user_runtime::CrlSource::Endpoint(endpoint),
@@ -1372,6 +1378,7 @@ where
                         credential,
                         backend_config,
                         crl,
+                        vault_grants,
                     )
                     .await
                 }

@@ -42,6 +42,12 @@ fn unknown_method_message(method: &str) -> String {
     )
 }
 
+/// The service and the method a `service.method` Call names. The service is a
+/// registered Rust service or a service plugin, under the name it is loaded by.
+pub(crate) fn service_call(method: &str) -> Option<(&str, &str)> {
+    method.split_once('.')
+}
+
 /// Dispatch a generic Call RPC. After the typed-RPC migration only the
 /// non-syscall control plane stays here.
 pub fn dispatch(
@@ -71,7 +77,7 @@ pub(crate) fn dispatch_with_limit(
     }
     // Service payloads belong to the service codec. They can be protobuf or
     // JSON, and should never be parsed into a second tree by the transport.
-    let result = if let Some((service, operation)) = method.split_once('.') {
+    let result = if let Some((service, operation)) = service_call(method) {
         match kernel.dispatch_rust_call_ctx(ctx, service, operation, payload) {
             Some(Ok(bytes)) => Ok(bytes),
             Some(Err(RustCallError::PermissionDenied(message))) => Err(permission_err(&message)),
