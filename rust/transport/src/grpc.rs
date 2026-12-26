@@ -346,17 +346,7 @@ pub(crate) fn resolve_request_identity(
     extensions: &tonic::Extensions,
     metadata: &tonic::metadata::MetadataMap,
 ) -> Result<OperationContext, Status> {
-    // Reclassify against CURRENT roots even when the foreign set is empty.
-    // A connection established before its last foreign anchor was removed
-    // still carries that leaf; parsing it as local would revive its identity.
-    let peer = match foreign_ca_verifier.get() {
-        Some(v) => peer_identity::classify_from_extensions(
-            extensions,
-            v.cluster_ca_der(),
-            &v.foreign_anchors(),
-        ),
-        None => peer_identity::from_extensions(extensions),
-    };
+    let peer = request_peer(foreign_ca_verifier, extensions);
     let ctx = auth.resolve(&AuthCredentials {
         token,
         peer: peer.as_ref(),
@@ -373,6 +363,25 @@ pub(crate) fn resolve_request_identity(
         }
     };
     Ok(ctx)
+}
+
+/// The verified peer certificate of a request, classified against the current
+/// trust roots.
+fn request_peer(
+    foreign_ca_verifier: &ForeignCaVerifierSlot,
+    extensions: &tonic::Extensions,
+) -> Option<crate::auth::PeerIdentity> {
+    // Reclassify against CURRENT roots even when the foreign set is empty.
+    // A connection established before its last foreign anchor was removed
+    // still carries that leaf; parsing it as local would revive its identity.
+    match foreign_ca_verifier.get() {
+        Some(v) => peer_identity::classify_from_extensions(
+            extensions,
+            v.cluster_ca_der(),
+            &v.foreign_anchors(),
+        ),
+        None => peer_identity::from_extensions(extensions),
+    }
 }
 
 impl VfsServiceImpl {
@@ -438,6 +447,22 @@ impl VfsServiceImpl {
             .collect();
 
         Ok(Response::new(BatchReadResponse { results: mapped }))
+    }
+
+    /// A `service.method` call names a service plugin. One that the runtime
+    /// reserves for its own credential is refused to every other caller, as it
+    /// is on the plugin's own gRPC service.
+    fn admit_service_call(&self, req: &Request<CallRequest>) -> Result<(), Status> {
+        let Some(scope) = &self.runtime_scope else {
+            return Ok(());
+        };
+        match crate::call_dispatch::service_call(&req.get_ref().method) {
+            Some((service, _)) if scope.reserves(service) => scope.admit_service(
+                service,
+                request_peer(&self.foreign_ca_verifier, req.extensions()).as_ref(),
+            ),
+            _ => Ok(()),
+        }
     }
 
     /// Authenticate a request and unwrap it.
@@ -1819,7 +1844,9 @@ impl NexusVfsService for VfsServiceImpl {
     }
 
     async fn call(&self, req: Request<CallRequest>) -> Result<Response<CallResponse>, Status> {
-        let (ctx, req) = self.authenticate(req).await?;
+        let ctx = self.request_context(&req).await?;
+        self.admit_service_call(&req)?;
+        let req = req.into_inner();
         // Offload: call dispatch may invoke blocking kernel ops
         let kernel = self.kernel.clone();
         let method = req.method;
