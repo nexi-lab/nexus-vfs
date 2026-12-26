@@ -78,6 +78,7 @@ pub struct RuntimeScope {
     user_id: String,
     gateway_nodes: HashSet<u64>,
     server_identity: Option<lib::transport_primitives::SharedTlsConfig>,
+    reserved_services: HashSet<String>,
 }
 
 impl RuntimeScope {
@@ -90,6 +91,7 @@ impl RuntimeScope {
             user_id,
             gateway_nodes: gateway_nodes.into_iter().collect(),
             server_identity: None,
+            reserved_services: HashSet::new(),
         })
     }
 
@@ -101,6 +103,36 @@ impl RuntimeScope {
     ) -> Self {
         self.server_identity = Some(identity);
         self
+    }
+
+    /// Reserve these service plugins for the runtime's own credential. An agent
+    /// of the owner is refused a direct call to them, by a plugin's own gRPC
+    /// service and by the generic `Call` RPC alike.
+    #[must_use]
+    pub fn with_reserved_services(mut self, services: impl IntoIterator<Item = String>) -> Self {
+        self.reserved_services = services.into_iter().collect();
+        self
+    }
+
+    pub(crate) fn reserves(&self, service: &str) -> bool {
+        self.reserved_services.contains(service)
+    }
+
+    /// Admit a direct call to the service plugin `service`. Call it after the
+    /// caller's credential has resolved: the authentication provider has by
+    /// then refused a runtime certificate that names another owner's endpoint,
+    /// so a runtime name on the peer is this runtime's own identity.
+    pub(crate) fn admit_service(
+        &self,
+        service: &str,
+        peer: Option<&PeerIdentity>,
+    ) -> Result<(), Status> {
+        if !self.reserves(service) || peer.is_some_and(|peer| peer.runtime_server_name.is_some()) {
+            return Ok(());
+        }
+        Err(Status::permission_denied(
+            "this service is reserved for the runtime's own credential",
+        ))
     }
 
     pub(crate) fn server_identity(&self) -> Option<&lib::transport_primitives::SharedTlsConfig> {
