@@ -274,6 +274,46 @@ enum Setup {
 }
 
 impl Setup {
+    /// Found a new replica's history: a founder's first voter and entry, a
+    /// managed zone's volume identity and the root zone's namespace root. A
+    /// joining replica receives its history from the zone's leader.
+    fn found(
+        self,
+        history: &RaftStorage,
+        config: &RaftConfig,
+        zone_id: &str,
+    ) -> Result<(), TransportError> {
+        use super::{MembershipPolicy, VolumeIdentity};
+        if config.skip_bootstrap {
+            return Ok(());
+        }
+        let identity = || *uuid::Uuid::now_v7().as_bytes();
+        let volume = match (config.membership_policy, self) {
+            (MembershipPolicy::Managed, Self::Create(NewZone::Identified)) => {
+                Some(VolumeIdentity::Identified(identity()))
+            }
+            (MembershipPolicy::Managed, Self::Create(NewZone::MountTarget)) => {
+                Some(VolumeIdentity::MountTarget(identity()))
+            }
+            _ => None,
+        };
+        let namespace_root = (zone_id == contracts::ROOT_ZONE_ID).then(|| {
+            let path = contracts::VFS_ROOT;
+            (
+                path.to_owned(),
+                crate::zone_manager::encode_file_metadata(
+                    path,
+                    crate::zone_manager::DT_DIR,
+                    zone_id,
+                    "",
+                ),
+            )
+        });
+        history
+            .bootstrap_empty_store(config.id, volume, namespace_root)
+            .map_err(|e| TransportError::Connection(format!("cannot found volume: {e}")))
+    }
+
     fn resident(
         self,
         entry: &ZoneEntry,
@@ -285,6 +325,16 @@ impl Setup {
         }
         Ok(entry.node.clone())
     }
+}
+
+/// A resident zone that has no leader.
+pub struct LeaderlessZone {
+    pub zone: String,
+    /// The voters the zone's configuration names, this node included when it
+    /// is one.
+    pub voters: usize,
+    /// This node is one of them.
+    pub votes_here: bool,
 }
 
 /// Registry of multiple Raft zones running in a single process.
@@ -878,6 +928,14 @@ impl ZoneRaftRegistry {
             .membership(zone_id)?
             .require_managed()
             .map_err(|error| TransportError::Connection(error.to_string()))?;
+        // The owner of a home zone is its only voter and holds it from the
+        // founding. A replica it began by a join would have no leader to
+        // receive the zone from, and would stand where a lost store stood.
+        if contracts::home_zone_owner(zone_id) == Some(self.node_id) {
+            return Err(SetupError::Refused(format!(
+                "zone '{zone_id}' is this node's home zone, which it founds and does not join"
+            )));
+        }
         // Per raft contract: joining nodes start uninitialized (empty ConfState).
         // The leader will send a snapshot with the correct voter set after
         // the ConfChange(AddNode/AddLearnerNode) is committed.
@@ -1058,7 +1116,9 @@ impl ZoneRaftRegistry {
     /// instead of 10k raft-group openings.
     ///
     /// Finishes any interrupted removal it finds (a tombstoned dir from a crash
-    /// mid-`remove_zone`), which is where that cleanup has always happened.
+    /// mid-`remove_zone`), which is where that cleanup has always happened, and
+    /// removes the staged history of any stopped creation. It runs before this
+    /// registry creates a zone.
     ///
     /// Idempotent. Returns the number of hosted zones now indexed.
     #[allow(clippy::result_large_err)]
@@ -1088,6 +1148,13 @@ impl ZoneRaftRegistry {
                 continue;
             }
             let zone_id = entry.file_name().to_string_lossy().into_owned();
+            if let Err(error) = ZonePersistence::discard_staged_history(&entry.path()) {
+                tracing::warn!(
+                    zone = %zone_id,
+                    %error,
+                    "Failed to remove a stopped creation's staged history at startup",
+                );
+            }
             if ZonePersistence::looks_like_zone_dir(&entry.path()) {
                 self.storage_policy.membership(&zone_id)?;
             }
@@ -1292,12 +1359,13 @@ impl ZoneRaftRegistry {
                     .map_err(|e| TransportError::Connection(e.to_string()))?;
             }
         }
+        let found = |history: &RaftStorage| origin.found(history, &config, zone_id);
         let mode = if matches!(origin, Setup::Create(_)) && !self.hosted.contains(zone_id) {
-            ReplicaOpen::CreateIfVacant
+            ReplicaOpen::CreateIfVacant(&found)
         } else {
             ReplicaOpen::Existing
         };
-        let is_fresh_zone = mode == ReplicaOpen::CreateIfVacant
+        let is_fresh_zone = matches!(mode, ReplicaOpen::CreateIfVacant(_))
             && !zone_dir.try_exists().map_err(|error| {
                 TransportError::Connection(format!(
                     "cannot inspect {}: {error}",
@@ -1319,24 +1387,28 @@ impl ZoneRaftRegistry {
                 ))
             })?
         };
-        // The epoch a recorded deletion must exceed to outrank this replica.
-        // A re-found dates the replica now, after every deletion recorded so
-        // far. Any other replica is dated 0: this node can vouch for the
-        // records it has read and for no others, so a deletion it reads later
-        // outranks the replica and the sweep removes it.
-        let created_at = is_fresh_zone.then(|| if refounds { now_ms() } else { 0 });
         let upgrade = self.storage_upgrade.clone();
-        let (raft_storage, store) = match origin {
+        let (raft_storage, store, created) = match origin {
             Setup::Verify(backup, role) => {
                 let (history, store) = backup
                     .open_stores(&persistence, zone_id, node_id, role)
                     .map_err(|e| TransportError::Connection(e.to_string()))?;
-                (history.governed_by(upgrade), store)
+                (history.governed_by(upgrade), store, false)
             }
-            _ => crate::transport::open_zone_stores(persistence.zone_path(), mode, upgrade)?,
+            _ => {
+                let stores =
+                    crate::transport::open_zone_stores(persistence.zone_path(), mode, upgrade)?;
+                (stores.history, stores.machine, stores.created)
+            }
         };
-        // Best-effort: a missing marker reads as epoch 0.
-        if let Some(epoch) = created_at {
+        // A history this call installed is dated: the epoch a recorded
+        // deletion must exceed to outrank the replica. A re-found dates the
+        // replica now, after every deletion recorded so far. Any other replica
+        // is dated 0: this node can vouch for the records it has read and for
+        // no others, so a deletion it reads later outranks the replica and the
+        // sweep removes it. Best-effort: a missing marker reads as epoch 0.
+        if created {
+            let epoch = if refounds { now_ms() } else { 0 };
             if let Err(e) = persistence.write_creation_epoch(epoch) {
                 tracing::warn!(
                     zone = %zone_id,
@@ -1359,36 +1431,6 @@ impl ZoneRaftRegistry {
             None
         };
 
-        if is_fresh_zone && !config.skip_bootstrap {
-            use super::VolumeIdentity;
-            let volume = match (config.membership_policy, origin) {
-                (super::MembershipPolicy::Managed, Setup::Create(NewZone::Identified)) => {
-                    Some(VolumeIdentity::Identified(*uuid::Uuid::now_v7().as_bytes()))
-                }
-                (super::MembershipPolicy::Managed, Setup::Create(NewZone::MountTarget)) => Some(
-                    VolumeIdentity::MountTarget(*uuid::Uuid::now_v7().as_bytes()),
-                ),
-                _ => None,
-            };
-            let namespace_root = (zone_id == contracts::ROOT_ZONE_ID).then(|| {
-                let path = contracts::VFS_ROOT;
-                (
-                    path.to_owned(),
-                    crate::zone_manager::encode_file_metadata(
-                        path,
-                        crate::zone_manager::DT_DIR,
-                        zone_id,
-                        "",
-                    ),
-                )
-            });
-            if volume.is_some() || namespace_root.is_some() {
-                raft_storage
-                    .bootstrap_empty_store(config.id, volume, namespace_root)
-                    .map_err(|e| TransportError::Connection(format!("cannot found volume: {e}")))?;
-            }
-        }
-
         // Create ZoneConsensus handle + driver
         let (mut handle, driver) =
             ZoneConsensus::new(config, raft_storage, state_machine, replication_log).map_err(
@@ -1397,7 +1439,10 @@ impl ZoneRaftRegistry {
 
         // Record the DURABLE role intent — the SSOT for "what role do I
         // want" that boot reads to reissue JoinZone after a data-dir wipe.
-        if let Some(id_dir) = self.identity_dir() {
+        // A home zone has none to record: which ones a node holds, and in
+        // which role, follows from its node id and the control zone's members.
+        let remembered = contracts::home_zone_owner(zone_id).is_none();
+        if let Some(id_dir) = self.identity_dir().filter(|_| remembered) {
             match crate::identity::load(&id_dir) {
                 Ok(existing) => {
                     if let Err(e) = crate::identity::persist_zone_intent(
@@ -1522,23 +1567,43 @@ impl ZoneRaftRegistry {
     /// Founding one (`--cluster-init <zone>`) without mounting it
     /// (`--cluster-init-mount <path>=<zone>`) publishes nothing.
     ///
+    /// A home zone is mounted and not published: every member follows it from
+    /// the control zone's membership, so its mount offers a joiner nothing.
+    ///
     /// A node serving no root publishes an empty list. Opening or reading a
     /// served root can fail, in which case its published mounts are unknown.
     pub async fn published_federation_mounts(
         &self,
     ) -> super::Result<Vec<(String, crate::raft::state_machine::MountDecl)>> {
-        let Some(root) = self
-            .try_get_node(contracts::ROOT_ZONE_ID)
-            .map_err(|error| super::RaftError::zone_open(error, "open federation root"))?
-        else {
+        let Some(root) = self.served_root()? else {
             return Ok(Vec::new());
         };
         let mut mounts = root
             .with_state_machine(|sm: &FullStateMachine| sm.iter_dt_mount_entries())
             .await?;
+        mounts.retain(|(_, mount)| contracts::home_zone_owner(&mount.zone).is_none());
         // A joiner applies each parent mount before its descendants.
         mounts.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(mounts)
+    }
+
+    /// The mount this node's root records at `path`, published or not; `None`
+    /// when the path holds no mount or the node serves no root. It reads the
+    /// root's applied state: nothing is proposed and no target is opened.
+    pub async fn root_mount_at(
+        &self,
+        path: &str,
+    ) -> super::Result<Option<crate::raft::state_machine::MountDecl>> {
+        let Some(root) = self.served_root()? else {
+            return Ok(None);
+        };
+        root.with_state_machine(|sm: &FullStateMachine| sm.mount_at(path))
+            .await
+    }
+
+    fn served_root(&self) -> super::Result<Option<ZoneConsensus<FullStateMachine>>> {
+        self.try_get_node(contracts::ROOT_ZONE_ID)
+            .map_err(|error| super::RaftError::zone_open(error, "open federation root"))
     }
 
     /// Slow path of [`Self::get_node`]: open a hosted-but-not-resident zone.
@@ -1927,11 +1992,22 @@ impl ZoneRaftRegistry {
     /// and therefore no leader, and reporting it as leaderless would describe a node
     /// that is working perfectly as broken. A write to such a zone materializes it
     /// first, so leadership is that path's concern.
-    pub fn resident_zones_without_leader(&self) -> Vec<String> {
+    ///
+    /// Each zone comes with the voters its configuration names, read in the same
+    /// pass: an election that needs this node alone has one voter, this node; any
+    /// other waits for other members.
+    pub fn resident_zones_without_leader(&self) -> Vec<LeaderlessZone> {
         self.zones
             .iter()
             .filter(|e| e.node.leader_id().is_none())
-            .map(|e| e.key().clone())
+            .map(|e| {
+                let voters = e.node.voters();
+                LeaderlessZone {
+                    zone: e.key().clone(),
+                    voters: voters.len(),
+                    votes_here: voters.contains(&e.node.id()),
+                }
+            })
             .collect()
     }
 
@@ -2014,6 +2090,115 @@ mod tests {
         assert_eq!(reg2.resident_zones(), vec!["corp-eng".to_string()]);
 
         reg2.shutdown().released().await;
+    }
+
+    #[test]
+    fn a_history_takes_its_name_only_once_it_is_founded() {
+        use crate::transport::{open_zone_stores, ReplicaOpen};
+        let tmp = TempDir::new().unwrap();
+        let zone = tmp.path().join("books");
+        let raft = zone.join("raft");
+        let open = |found: &dyn Fn(&RaftStorage) -> Result<(), TransportError>| {
+            let upgrade = crate::raft::StorageUpgrade::refused();
+            open_zone_stores(&zone, ReplicaOpen::CreateIfVacant(found), upgrade)
+        };
+
+        // A founding that fails leaves neither a history nor its staging.
+        assert!(open(&|_| Err(TransportError::Connection("refused".into()))).is_err());
+        assert!(std::fs::read_dir(&zone).unwrap().next().is_none());
+
+        let stores = open(&|staged| {
+            assert!(!raft.exists(), "the history is named before it is founded");
+            staged
+                .bootstrap_empty_store(7, None, None)
+                .map_err(|e| TransportError::Connection(e.to_string()))
+        })
+        .unwrap();
+        assert!(stores.created);
+        let membership = stores.history.initial_state_impl().unwrap().conf_state;
+        assert_eq!(membership.voters, [7]);
+        drop(stores);
+
+        // An allocated replica resumes its history; it is founded once.
+        let stores = open(&|_| panic!("an existing history is founded")).unwrap();
+        assert!(!stores.created);
+        assert_eq!(stores.history.last_index_impl().unwrap(), 1);
+        drop(stores);
+        std::fs::remove_file(RaftStorage::database_path(&raft)).unwrap();
+        assert!(open(&|_| panic!("a lost history is founded")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_creation_stopped_before_its_history_is_installed_is_founded_by_the_next() {
+        use crate::raft::zone_persistence::StoppedCreation;
+        use crate::raft::Command;
+        let root = contracts::ROOT_ZONE_ID;
+        // A registry indexes at its start; a creation finds the same without it.
+        for (stop, indexed) in StoppedCreation::ALL
+            .into_iter()
+            .flat_map(|stop| [(stop, false), (stop, true)])
+        {
+            let tmp = TempDir::new().unwrap();
+            let zone = stop.leave(tmp.path(), root);
+            let staging = zone.join(".raft-staged");
+
+            let reg = ZoneRaftRegistry::new(tmp.path().into(), 1);
+            if indexed {
+                assert_eq!(reg.index_persisted_zones().unwrap(), 0, "{stop:?}");
+                assert!(!staging.exists(), "{stop:?}: the index keeps a staging");
+            }
+            let founder = reg.node_id_for_zone(root);
+            assert_ne!(founder, StoppedCreation::STAGED_FOUNDER);
+            reg.create_zone(root, &tokio::runtime::Handle::current())
+                .unwrap();
+            reg.shutdown().released().await;
+            drop(reg);
+
+            assert!(!staging.exists(), "{stop:?}");
+            assert_eq!(
+                ZonePersistence::read_creation_epoch(tmp.path(), root),
+                Some(0),
+                "{stop:?}"
+            );
+            let history = RaftStorage::open(zone.join("raft")).unwrap();
+            let membership = history.initial_state_impl().unwrap().conf_state;
+            assert_eq!(membership.voters, [founder], "{stop:?}");
+            let namespace_root = history.get_entry(2).unwrap().unwrap();
+            assert!(matches!(
+                Command::from_log_data(&namespace_root.data).unwrap().1,
+                Command::SetMetadata { key, .. } if key == contracts::VFS_ROOT
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_join_stopped_before_its_history_is_installed_starts_empty_at_the_next() {
+        use crate::raft::zone_persistence::StoppedCreation;
+        for stop in StoppedCreation::ALL {
+            let tmp = TempDir::new().unwrap();
+            let zone = stop.leave(tmp.path(), "books");
+
+            let reg = ZoneRaftRegistry::new(tmp.path().into(), 1);
+            reg.allow_storage_upgrade();
+            assert_eq!(reg.index_persisted_zones().unwrap(), 0, "{stop:?}");
+            let joiner = reg
+                .join_zone("books", true, &tokio::runtime::Handle::current())
+                .unwrap();
+            // The zone's leader supplies a joiner's membership and entries.
+            assert!(joiner.voters().is_empty(), "{stop:?}: a staged founding");
+            assert_eq!(joiner.last_index(), 0, "{stop:?}");
+            drop(joiner);
+            reg.shutdown().released().await;
+            drop(reg);
+
+            assert!(ZonePersistence::has_history(&zone).unwrap(), "{stop:?}");
+            assert!(!zone.join(".raft-staged").exists(), "{stop:?}");
+            assert_eq!(
+                ZonePersistence::read_creation_epoch(tmp.path(), "books"),
+                Some(0),
+                "{stop:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2255,6 +2440,39 @@ mod tests {
         }
         assert!(!base.join("victim").exists(), "no replica was laid down");
         assert!(reg.resident_zones().is_empty());
+        reg.shutdown().released().await;
+    }
+
+    /// A home zone's owner holds it from the founding. Neither a request on
+    /// the owner nor a member's Raft message begins a replica of it there by
+    /// a join, which is how every other node comes to hold it.
+    #[tokio::test]
+    async fn the_owner_of_a_home_zone_founds_it_and_does_not_join_it() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        let reg = ZoneRaftRegistry::new(base.clone(), 7);
+        let handle = tokio::runtime::Handle::current();
+        let own = contracts::home_zone_id(7);
+        let refusal = "which it founds and does not join";
+
+        let asked = reg.join_zone(&own, true, &handle);
+        let error = asked.err().expect("the owner asked to join").to_string();
+        assert!(error.contains(refusal), "{error}");
+        let messaged = reg.join_zone_from_ingress(&own, false, &handle);
+        assert!(
+            matches!(&messaged, Err(SetupError::Refused(why)) if why.contains(refusal)),
+            "{:?}",
+            messaged.err()
+        );
+        assert!(!base.join(&own).exists(), "no replica was laid down");
+        assert!(!reg.hosts(&own));
+
+        let followed = contracts::home_zone_id(8);
+        reg.join_zone_from_ingress(&followed, true, &handle)
+            .expect("another node's home zone is joined");
+        reg.create_zone(&own, &handle)
+            .expect("the owner founds its home zone");
+        assert!(reg.hosts(&own) && reg.hosts(&followed));
         reg.shutdown().released().await;
     }
 

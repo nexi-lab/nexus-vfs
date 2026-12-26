@@ -1094,10 +1094,10 @@ fn attempt_join_zone_round(
             Ok(())
         }
         crate::transport::JoinRound::Refused {
-            last_error,
+            refusals,
             catching_up,
         } => Err(JoinRoundFailure {
-            message: last_error,
+            message: refusals,
             progress: catching_up.map(|(commit_index, applied_index)| LearnerCatchUp {
                 commit_index,
                 applied_index,
@@ -1999,7 +1999,8 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
         // mount is the prefix passed to `share_subtree_core`.
         let route = kernel
             .vfs_router_arc()
-            .route(local_path, contracts::ROOT_ZONE_ID)
+            .try_route(local_path, contracts::ROOT_ZONE_ID)
+            .map_err(|e| format!("share_zone route '{local_path}': {e}"))?
             .ok_or_else(|| format!("share_zone route '{local_path}': no mount covers path"))?;
         let parent_zone = route.zone_id.clone();
         let prefix = if route.backend_path.is_empty() {

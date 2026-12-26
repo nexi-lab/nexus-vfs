@@ -5,8 +5,6 @@ use super::{CommonArgs, ServiceBootCtx};
 use anyhow::{bail, Result};
 use kernel::kernel::{KernelError, OperationContext, ServiceDecl};
 use kernel::vfs_router::RouteResult;
-#[cfg(feature = "rebac")]
-use kernel::vfs_router::VFSRouter;
 use kernel::{Permission, PermissionProvider};
 use std::sync::Arc;
 use transport::grpc::DataPlaneReady;
@@ -46,8 +44,6 @@ impl CurrentResourceGrants {
 /// Foreign containment bounds trust-domain authority even when relationships grant access.
 struct ClusterPermissionProvider {
     #[cfg(feature = "rebac")]
-    router: Arc<VFSRouter>,
-    #[cfg(feature = "rebac")]
     relationships: Option<Arc<nexus_rebac::RebacPermissionProvider>>,
 }
 
@@ -62,21 +58,15 @@ impl PermissionProvider for ClusterPermissionProvider {
         a2a::foreign_containment::ForeignAgentMailboxOnly.check(path, route, permission, ctx)?;
         #[cfg(feature = "rebac")]
         if let Some(relationships) = &self.relationships {
-            // Early syscall checks have no route yet. The mount owner, rather
-            // than the caller's ambient zone, owns the relationship graph.
-            // Reuse an existing route and preserve the privileged fast path.
-            let resolved;
-            let route = if route.is_none() && !ctx.is_admin && !ctx.is_system {
-                resolved = self.router.route(path, &ctx.zone_id).ok_or_else(|| {
-                    KernelError::PermissionDenied(format!(
-                        "rebac: no mount owns {path} in zone {}",
-                        ctx.zone_id
-                    ))
-                })?;
-                Some(&resolved)
-            } else {
-                route
-            };
+            // The mount owner, rather than the caller's ambient zone, owns the
+            // relationship graph, and the gate hands over the mount it
+            // selected. A path that no mount covers has no graph to ask.
+            if route.is_none() && !ctx.is_admin && !ctx.is_system {
+                return Err(KernelError::PermissionDenied(format!(
+                    "rebac: no mount owns {path} in zone {}",
+                    ctx.zone_id
+                )));
+            }
             relationships.check(path, route, permission, ctx)?;
         }
         Ok(())
@@ -161,8 +151,6 @@ pub(super) fn service_decls(
         name: "authorization".into(),
         install: Box::new(move |kernel| {
             let provider = ClusterPermissionProvider {
-                #[cfg(feature = "rebac")]
-                router: kernel.vfs_router_arc(),
                 #[cfg(feature = "rebac")]
                 relationships,
             };
@@ -281,8 +269,6 @@ mod tests {
         assert!(context.is_system && context.is_admin);
         let kernel = kernel::kernel::Kernel::new();
         let provider = ClusterPermissionProvider {
-            #[cfg(feature = "rebac")]
-            router: kernel.vfs_router_arc(),
             #[cfg(feature = "rebac")]
             relationships: None,
         };

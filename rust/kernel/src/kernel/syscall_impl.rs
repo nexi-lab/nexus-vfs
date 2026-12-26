@@ -407,31 +407,21 @@ impl Kernel {
             }
             (location, _) => location,
         };
-        let route = match &location {
-            Ok(PathLocation::Local(route)) => route.as_ref(),
-            _ => None,
+        // A selection that names no route on this node is the answer: the
+        // gate and the read hooks act on the route a read is served from.
+        let route = match location? {
+            PathLocation::Local(route) => route,
+            PathLocation::Remote(_) => {
+                return Err(KernelError::WouldBlock(
+                    "read requires the published volume".into(),
+                ))
+            }
         };
-        self.check_permission_with_route(path, route, Permission::Read, ctx)?;
+        self.check_permission_with_route(path, route.as_ref(), Permission::Read, ctx)?;
         self.dispatch_read_hook(path, ctx)?;
-        match location {
-            Err(error) => Err(error),
-            Ok(PathLocation::Local(route)) => Ok(ReadLocation::Local(
-                route.ok_or_else(|| KernelError::FileNotFound(path.into())),
-            )),
-            Ok(PathLocation::Remote(_)) => Err(KernelError::WouldBlock(
-                "read requires the published volume".into(),
-            )),
-        }
-    }
-
-    fn file_route(
-        &self,
-        path: &str,
-        ctx: &OperationContext,
-    ) -> Result<Option<RouteResult>, KernelError> {
-        self.vfs_router
-            .try_route(path, &ctx.zone_id)
-            .map_err(|error| KernelError::from_metastore(&error, error.to_string()))
+        Ok(ReadLocation::Local(
+            route.ok_or_else(|| KernelError::FileNotFound(path.into())),
+        ))
     }
 
     /// Phase B fan-out read — routing + metastore + backend, no auth/hooks.
@@ -473,9 +463,10 @@ impl Kernel {
     ///
     /// The §13 gate + delegation to the pure `ipc` mechanism, so the external
     /// stream-read RPC funnels through the kernel gate the same way `sys_read`
-    /// does — `Kernel::stream_read_at` stays authz-free mechanism. Semantics
-    /// match the pre-gate handler exactly: a non-blocking miss is `Ok(None)`
-    /// (eof/empty); a blocking timeout is the `stream_read_at_blocking` error.
+    /// does — `Kernel::stream_read_at` stays authz-free mechanism. A
+    /// non-blocking miss is `Ok(None)` (eof/empty), and `WouldBlock` is a
+    /// blocking wait that ended with no frame. A stream whose address did not
+    /// resolve is neither, and is an error of another kind.
     pub fn sys_stream_read_at(
         &self,
         path: &str,
@@ -483,9 +474,17 @@ impl Kernel {
         timeout_ms: u64,
         ctx: &OperationContext,
     ) -> Result<Option<(Vec<u8>, usize)>, KernelError> {
-        let address = self.resolve_stream_address(path, ctx, |path, route, ctx| {
-            self.check_permission_with_route(path, route, Permission::Read, ctx)
-        })?;
+        let address = self
+            .resolve_stream_address(path, ctx, |path, route, ctx| {
+                self.check_permission_with_route(path, route, Permission::Read, ctx)
+            })
+            // From this syscall `WouldBlock` says the wait below ended with no
+            // frame, and a reader polls again. An address that did not resolve
+            // is a failure of the read, so it does not leave under that name.
+            .map_err(|error| match error {
+                KernelError::WouldBlock(message) => KernelError::IOError(message),
+                error => error,
+            })?;
         let key = address.key();
         if timeout_ms == 0 {
             self.stream_manager
@@ -970,7 +969,7 @@ impl Kernel {
         }
 
         // 2. Route (check write access)
-        let route = match self.file_route(path, ctx)? {
+        let route = match self.select_route(path, &ctx.zone_id)? {
             Some(r) => r,
             None => return miss(),
         };
@@ -1504,8 +1503,7 @@ impl Kernel {
             ));
         }
         let route = self
-            .vfs_router
-            .route(path, &ctx.zone_id)
+            .select_route(path, &ctx.zone_id)?
             .ok_or_else(|| KernelError::FileNotFound(path.to_string()))?;
         self.check_permission_with_route(path, Some(&route), Permission::Write, ctx)?;
         if self
@@ -1624,11 +1622,7 @@ impl Kernel {
         }))?;
 
         // 2. Route (check write access)
-        let route = match self
-            .vfs_router
-            .try_route(path, &ctx.zone_id)
-            .map_err(|error| KernelError::from_metastore(&error, error.to_string()))?
-        {
+        let route = match self.select_route(path, &ctx.zone_id)? {
             Some(r) => self.capture_metastore_route(r),
             None => return miss(0),
         };
@@ -1819,8 +1813,8 @@ impl Kernel {
         // 4. Entry-type dispatch
         match entry.entry_type {
             DT_PIPE => {
-                // Destroy pipe buffer + metastore/dcache cleanup (Rust-native)
-                let _ = self.destroy_pipe(path);
+                // The inode was read through this route, so it is deleted there.
+                self.destroy_pipe_at(Some(&route), path)?;
                 return Ok(SysUnlinkResult {
                     hit: true,
                     entry_type: DT_PIPE,
@@ -1831,8 +1825,8 @@ impl Kernel {
                 });
             }
             DT_STREAM => {
-                // Destroy stream buffer + metastore/dcache cleanup (Rust-native)
-                self.destroy_stream_in_zone(path, &ctx.zone_id)?;
+                // The inode was read through this route, so it is deleted there.
+                self.destroy_stream_at(Some(&route), path, &ctx.zone_id)?;
                 return Ok(SysUnlinkResult {
                     hit: true,
                     entry_type: DT_STREAM,
@@ -2061,19 +2055,11 @@ impl Kernel {
         }))?;
 
         // 2. Route both
-        let old_route = match self
-            .vfs_router
-            .try_route(old_path, &ctx.zone_id)
-            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
-        {
+        let old_route = match self.select_route(old_path, &ctx.zone_id)? {
             Some(route) => self.capture_metastore_route(route),
             None => return miss(),
         };
-        let new_route = match self
-            .vfs_router
-            .try_route(new_path, &ctx.zone_id)
-            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
-        {
+        let new_route = match self.select_route(new_path, &ctx.zone_id)? {
             Some(route) => self.capture_metastore_route(route),
             None => return miss(),
         };
@@ -2238,17 +2224,16 @@ impl Kernel {
         // whose `insert` overwrites. Anything involving a directory is refused
         // with the errno POSIX specifies, because a directory's children live
         // under its key prefix and replacing it would strand every one of them.
-        let new_meta = self
-            .with_metastore(&new_route.mount_point, |ms| ms.get(new_path).ok().flatten())
-            .flatten();
+        let new_meta =
+            Self::with_captured_metastore_route(&new_route, |ms| ms.get(new_path).ok().flatten())
+                .flatten();
         let new_is_dir = match &new_meta {
             Some(m) => m.entry_type == DT_DIR,
-            None => self
-                .with_metastore(&new_route.mount_point, |ms| {
-                    let prefix = format!("{}/", new_path.trim_end_matches('/'));
-                    ms.list(&prefix).map(|v| !v.is_empty()).unwrap_or(false)
-                })
-                .unwrap_or(false),
+            None => Self::with_captured_metastore_route(&new_route, |ms| {
+                let prefix = format!("{}/", new_path.trim_end_matches('/'));
+                ms.list(&prefix).map(|v| !v.is_empty()).unwrap_or(false)
+            })
+            .unwrap_or(false),
         };
         let replacing = new_meta.is_some() || new_is_dir;
 
@@ -2331,16 +2316,15 @@ impl Kernel {
 
             // Commit metadata after PAS bytes are moved (or immediately for CAS).
             // Use full VFS paths — metastore entries written by sys_write use full paths.
-            let rename_result = self
-                .with_metastore(&old_route.mount_point, |ms| {
-                    ms.rename_path(old_path, new_path, !old_route.is_cas)
-                })
-                .ok_or_else(|| {
-                    KernelError::IOError(format!(
-                        "sys_rename: no metastore for {}",
-                        old_route.mount_point
-                    ))
-                })?;
+            let rename_result = Self::with_captured_metastore_route(&old_route, |ms| {
+                ms.rename_path(old_path, new_path, !old_route.is_cas)
+            })
+            .ok_or_else(|| {
+                KernelError::IOError(format!(
+                    "sys_rename: no metastore for {}",
+                    old_route.mount_point
+                ))
+            })?;
             if let Err(meta_err) = rename_result {
                 // PAS: bytes already moved to new path — try to roll back so the
                 // file is accessible again. If rollback also fails, report both
@@ -2494,7 +2478,7 @@ impl Kernel {
         self.check_permission(dst_path, Permission::Write, ctx)?;
 
         // 2. Route both (read access for src, write access for dst)
-        let src_route = match self.vfs_router.route(src_path, &ctx.zone_id) {
+        let src_route = match self.select_route(src_path, &ctx.zone_id)? {
             Some(r) => r,
             None => return miss(),
         };
@@ -2538,7 +2522,7 @@ impl Kernel {
             )));
         }
 
-        let dst_route = match self.vfs_router.route(dst_path, &ctx.zone_id) {
+        let dst_route = match self.select_route(dst_path, &ctx.zone_id)? {
             Some(r) => r,
             None => return miss(),
         };
@@ -2902,8 +2886,7 @@ impl Kernel {
 
         // 2. Route (check write access)
         let route = self
-            .vfs_router
-            .route(path, &ctx.zone_id)
+            .select_route(path, &ctx.zone_id)?
             .ok_or_else(|| KernelError::FileNotFound(path.to_string()))?;
 
         // 2.5. mkdir on a mount point itself: the mount IS the
@@ -3002,9 +2985,7 @@ impl Kernel {
             None,
         );
         // 7. Atomic commit via the per-mount metastore Arc on RouteResult.
-        self.with_metastore_route(&route, |ms| ms.put(path, meta))
-            .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?
-            .map_err(|e| KernelError::from_metastore(&e, format!("metastore_put({path}): {e}")))?;
+        self.on_selected_metastore(Some(&route), "metastore_put", path, |ms| ms.put(path, meta))?;
 
         // 8. OBSERVE-phase dispatch (§11 OBSERVE): queue DirCreate.
         // Only fires on the newly-created path — the early return at
@@ -3033,10 +3014,7 @@ impl Kernel {
             if parent.is_empty() {
                 break;
             }
-            let route = self
-                .vfs_router
-                .try_route(parent, &ctx.zone_id)
-                .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+            let route = self.select_route(parent, &ctx.zone_id)?;
             if let Some(route) = &route {
                 let (_, surface) =
                     crate::vfs_router::extract_zone_from_canonical(&route.mount_point);
@@ -3111,18 +3089,14 @@ impl Kernel {
 
         // 2. Route (check write access)
         let route = self
-            .vfs_router
-            .route(path, &ctx.zone_id)
+            .select_route(path, &ctx.zone_id)?
             .ok_or_else(|| KernelError::FileNotFound(path.to_string()))?;
 
         // 3. Get metadata (per-mount or global) — full path
-        let entry_type = self
-            .with_metastore_route(&route, |ms| {
-                ms.get(path)
-                    .map(|entry| entry.map_or(DT_DIR, |m| m.entry_type))
-            })
-            .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?
-            .map_err(|e| KernelError::from_metastore(&e, format!("metastore_get({path}): {e}")))?;
+        let entry_type = self.on_selected_metastore(Some(&route), "metastore_get", path, |ms| {
+            ms.get(path)
+                .map(|entry| entry.map_or(DT_DIR, |m| m.entry_type))
+        })?;
 
         // DT_MOUNT(2) / DT_EXTERNAL_STORAGE(5) → Python handles unmount
         if entry_type == 2 || entry_type == 5 {
@@ -3207,13 +3181,9 @@ impl Kernel {
 
         // 7. Delete the parent row only after the backend accepted removal.
         // Metastore implementations invalidate their own cached metadata.
-        let delete_result = self
-            .with_metastore_route(&route, |ms| ms.delete(path))
-            .ok_or_else(|| KernelError::IOError("no metastore wired".into()))
-            .and_then(|result| {
-                result.map_err(|e| {
-                    KernelError::from_metastore(&e, format!("metastore_delete({path}): {e}"))
-                })
+        let delete_result =
+            self.on_selected_metastore(Some(&route), "metastore_delete", path, |ms| {
+                ms.delete(path)
             });
         if let Err(err) = delete_result {
             self.lock_manager.do_release(lock_handle);
@@ -3247,13 +3217,20 @@ impl Kernel {
     /// when the row is in the impl's internal cache, authoritative
     /// on a cache miss — no false negatives like the legacy
     /// dcache-only check produced.
+    ///
+    /// `true` is a confirmed entry. A route selection that did not complete
+    /// confirms none, exactly as an unreadable row does.
     pub fn access(&self, path: &str, zone_id: &str) -> bool {
         if validate_path_fast(path).is_err() {
             return false;
         }
-        let route = match self.vfs_router.route(path, zone_id) {
-            Some(r) => r,
-            None => return false,
+        let route = match self.vfs_router.try_route(path, zone_id) {
+            Ok(Some(r)) => r,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(%error, path, "access: route selection failed");
+                return false;
+            }
         };
         self.with_metastore_route(&route, |ms| ms.exists(path).unwrap_or(false))
             .unwrap_or(false)
@@ -3262,12 +3239,24 @@ impl Kernel {
     /// True when some mount covers `path` in `zone_id`.
     ///
     /// Pure routing: it answers whether the namespace is here, NOT whether a
-    /// file exists (that is `access`). `route` returning `None` is the one
-    /// signal that no mount covers the path, and the caller decides what a
-    /// miss means — a reader can turn an unmounted path into a clear
-    /// "outside your mounts" error instead of an ambiguous not-found.
+    /// file exists (that is `access`). A completed selection that finds no
+    /// mount is the one signal that no mount covers the path, and the caller
+    /// decides what a miss means — a reader can turn an unmounted path into a
+    /// clear "outside your mounts" error instead of an ambiguous not-found.
+    ///
+    /// A selection that did not complete is not that signal, so the answer
+    /// stays `true` and the operation on the path reports the failure.
     pub fn is_mounted(&self, path: &str, zone_id: &str) -> bool {
-        validate_path_fast(path).is_ok() && self.vfs_router.route(path, zone_id).is_some()
+        if validate_path_fast(path).is_err() {
+            return false;
+        }
+        match self.vfs_router.try_route(path, zone_id) {
+            Ok(route) => route.is_some(),
+            Err(error) => {
+                tracing::warn!(%error, path, "is_mounted: route selection failed");
+                true
+            }
+        }
     }
 
     // ── Internal batch functions (not Tier 1 syscalls) ────────────────
@@ -3365,7 +3354,7 @@ impl Kernel {
         let global_store = self.boot_metastore();
         let routes: Vec<_> = reqs
             .iter()
-            .map(|req| self.file_route(&req.path, ctx))
+            .map(|req| self.select_route(&req.path, &ctx.zone_id))
             .collect();
 
         // 3. Sorted VFS lock acquisition for all paths
@@ -4558,10 +4547,15 @@ mod read_batch_tests {
         let k = kernel_with_backend();
         let c = ctx();
         let meta = FileMetadata {
+            path: "/fake_pipe".into(),
             entry_type: DT_PIPE,
             ..FileMetadata::default()
         };
-        k.metastore_put("/fake_pipe", meta).expect("put");
+        let route = k
+            .select_route("/fake_pipe", contracts::ROOT_ZONE_ID)
+            .expect("route");
+        k.put_selected(route.as_ref(), "/fake_pipe", meta)
+            .expect("put");
         // Need 2+ reqs to hit batch path (single req goes through sys_read_single)
         let reqs2 = vec![rreq("/fake_pipe", 0, None), rreq("/fake_pipe", 0, None)];
         let out = k.sys_read(&reqs2, &c);

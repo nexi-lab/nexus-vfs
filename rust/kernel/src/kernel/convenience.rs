@@ -32,7 +32,7 @@ pub trait KernelConvenience: KernelSyscall {
     /// True when some mount covers `path` in `zone_id` (pure routing, no
     /// existence check). Lets a caller distinguish "no mount covers this
     /// path" from "the file is missing" and construct its own caller-shaped
-    /// error — `route` deliberately returns only presence, the error
+    /// error — the answer deliberately carries only presence, the error
     /// semantics live at the call site.
     fn is_mounted(&self, path: &str, zone_id: &str) -> bool;
 

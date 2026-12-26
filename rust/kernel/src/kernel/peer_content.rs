@@ -71,7 +71,11 @@ impl Kernel {
         path: &str,
         ctx: &OperationContext,
     ) -> Result<Option<Vec<u8>>, String> {
-        let Some(route) = self.vfs_router.route(path, contracts::ROOT_ZONE_ID) else {
+        let Some(route) = self
+            .vfs_router
+            .try_route(path, contracts::ROOT_ZONE_ID)
+            .map_err(|error| error.to_string())?
+        else {
             return Ok(None);
         };
         let route = self.capture_metastore_route(route);

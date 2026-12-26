@@ -4,7 +4,7 @@
 //! Every method stays a member of [`Kernel`] via this submodule's
 //! `impl Kernel { ... }` block.
 
-use crate::core::vfs_router::RouteResult;
+use crate::core::vfs_router::{PathLocation, RouteResult};
 use crate::dispatch::{
     HookContext, HookIdentity, NativeInterceptHook, Permission, PermissionProvider, ReadHookCtx,
     WriteHookCtx,
@@ -193,9 +193,8 @@ impl Kernel {
     /// authorization logic in the kernel tier.
     ///
     /// Use [`Self::check_permission_with_route`] from syscall bodies
-    /// that have already resolved a `RouteResult` — the provider can
-    /// then read the path's owning zone from the route instead of
-    /// running a second `VFSRouter::route()` internally.
+    /// that have already resolved a `RouteResult` — the gate then
+    /// passes it to the provider instead of selecting a second time.
     #[inline]
     pub fn check_permission(
         &self,
@@ -270,7 +269,11 @@ impl Kernel {
     /// Variant of [`Self::check_permission`] that passes a
     /// pre-computed `RouteResult` through to the provider.  Callers
     /// that route for I/O anyway should prefer this to avoid a
-    /// duplicate `VFSRouter::route` inside the provider.
+    /// second selection here.
+    ///
+    /// Without a route the gate selects one, so the provider is asked about
+    /// the zone that owns the path and about no other. A selection that did
+    /// not complete is the answer, and the provider is not asked.
     #[inline]
     pub fn check_permission_with_route(
         &self,
@@ -300,7 +303,21 @@ impl Kernel {
         let route = match route {
             Some(route) => Some(route),
             None => {
-                resolved = self.vfs_router.route(path, &ctx.zone_id);
+                let location = self.locate_file_path(path, &ctx.zone_id)?;
+                // Another member serves the mount. A read of the mount point
+                // is decided by the policy of the zone its mount row names,
+                // so a listing of the parent can name the mount. Below the
+                // mount point the owner is the mounted zone's to name, and
+                // every other operation needs the route this node does not
+                // hold: the selection's outcome is the answer.
+                if let (PathLocation::Remote(mount), Permission::Read) = (&location, permission) {
+                    if let Some(owner) = mount.owner_at_mount_point() {
+                        return provider.check_published_read(path, owner, ctx);
+                    }
+                }
+                resolved = location
+                    .local()
+                    .map_err(|error| KernelError::from_metastore(&error, error.to_string()))?;
                 resolved.as_ref()
             }
         };

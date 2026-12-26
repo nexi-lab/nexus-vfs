@@ -204,3 +204,35 @@ async fn zone_setup_records_nothing_when_identity_dir_unset() {
         "identity file must not exist when identity_dir is unset",
     );
 }
+
+/// Which home zones a node holds follows from its node id and the control
+/// zone's members, so setting one up records no intent. After a data-directory
+/// wipe the node has another id; an intent kept for the zone of its former id
+/// would have boot ask for membership of a zone that has no voter left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_zone_records_no_intent() {
+    let data = TempDir::new().expect("data");
+    let identity_dir = TempDir::new().expect("identity");
+    let id = mint_random_id();
+    write_node_id(data.path(), id);
+    let (zm, _bind) = make_node(id, data.path(), Some(identity_dir.path())).await;
+
+    let home = contracts::home_zone_id(id);
+    let founded = zm
+        .found_federation_zone(&home)
+        .expect("found the home zone");
+    assert!(founded.wait_for_leader(Duration::from_secs(10)));
+    // A zone set up after it is recorded, so the home zone is absent from a
+    // file that was written.
+    let shared = zm.create_zone("sharedzone").expect("create sharedzone");
+    assert!(shared.wait_for_leader(Duration::from_secs(10)));
+    let remembered: Vec<String> =
+        wait_for_zone_in_identity(identity_dir.path(), "sharedzone", 5_000)
+            .await
+            .zones
+            .into_iter()
+            .map(|zone| zone.zone_id)
+            .collect();
+    assert_eq!(remembered, ["sharedzone"]);
+    zm.shutdown_async().await;
+}

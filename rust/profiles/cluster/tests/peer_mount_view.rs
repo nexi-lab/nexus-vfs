@@ -153,7 +153,7 @@ fn check_mount_replacement(remount_disk: bool) {
         (original.clone(), next_bytes)
     } else {
         let router = kernel.vfs_router_arc();
-        let key = router.route(path, "root").unwrap().mount_point;
+        let key = router.try_route(path, "root").unwrap().unwrap().mount_point;
         let replacement = Arc::new(LocalMetaStore::in_memory().unwrap());
         router.install_metastore(&key, replacement.clone());
         (replacement, b"old contents")
