@@ -300,12 +300,16 @@ impl ZoneRuntimeServiceImpl {
     ) -> Result<(), Status> {
         let canonical =
             kernel::core::vfs_router::canonicalize_mount_path(mount_path, parent_zone_id);
-        if let Err(e) = kernel.check_permission(&canonical, kernel::Permission::Write, ctx) {
-            return Err(Status::permission_denied(format!(
-                "mount path '{canonical}' not writable for this caller: {e:?}"
-            )));
-        }
-        Ok(())
+        kernel
+            .check_permission(&canonical, kernel::Permission::Write, ctx)
+            .map_err(|error| match error {
+                kernel::kernel::KernelError::PermissionDenied(_) => Status::permission_denied(
+                    format!("mount path '{canonical}' not writable for this caller: {error:?}"),
+                ),
+                // The route to authorize against was not selected, which says
+                // nothing about this caller's rights.
+                error => crate::grpc::stat_status(error),
+            })
     }
 
     fn ops(&self) -> Result<Arc<dyn ZoneRuntimeOps>, Status> {

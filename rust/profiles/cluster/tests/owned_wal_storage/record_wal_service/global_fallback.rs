@@ -158,7 +158,8 @@ fn kernel_native_copy_requires_captured_destination_store_before_content_io() {
         .unwrap();
     assert!(kernel
         .vfs_router_arc()
-        .route("/destination/copied", "root")
+        .try_route("/destination/copied", "root")
+        .unwrap()
         .unwrap()
         .metastore
         .is_none());
@@ -273,7 +274,8 @@ fn check_peer_observation(replace_store: bool, replace_mount: bool) {
     drop(replacement);
     assert!(a
         .vfs_router_arc()
-        .route("/raw", "root")
+        .try_route("/raw", "root")
+        .unwrap()
         .unwrap()
         .metastore
         .is_none());

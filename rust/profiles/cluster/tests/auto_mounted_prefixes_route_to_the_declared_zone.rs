@@ -2,7 +2,7 @@
 //! know which prefixes need replicating.
 //!
 //! An unmounted prefix routes to this node's own SOLO `root` zone (the fallback
-//! in `VFSRouter::route`), which is not replicated. A write there succeeds, a
+//! in `VFSRouter::try_route`), which is not replicated. A write there succeeds, a
 //! local read returns it, and the peer never sees it — no error at any layer.
 //! So "the operator forgot a `--cluster-init-mount` line" and "A2A is broken
 //! cross-machine" are the same event, and it is silent.

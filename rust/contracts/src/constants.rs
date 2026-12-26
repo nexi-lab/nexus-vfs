@@ -11,7 +11,7 @@ pub const RPC_FILE_NOT_FOUND: i32 = crate::RpcErrorCode::FileNotFound as i32;
 ///
 /// Every path routed by the kernel carries an implicit zone; an
 /// unmounted path routes here (it is the fallback of
-/// `VFSRouter::route`). Mirrors ``nexus.contracts.constants.ROOT_ZONE_ID``.
+/// `VFSRouter::try_route`). Mirrors ``nexus.contracts.constants.ROOT_ZONE_ID``.
 ///
 /// ## What the root zone IS (SSOT — read before reasoning about it)
 ///
@@ -58,7 +58,7 @@ pub const RPC_FILE_NOT_FOUND: i32 = crate::RpcErrorCode::FileNotFound as i32;
 /// the blast radius is large. If ever revisited: (a) do NOT frame it as "ban
 /// wal-over-root" — that breaks `/proc` node-local mailboxes (see above);
 /// (b) it must be a **zero-cost wrapper** with a hot-path bench, because
-/// `route().zone_id` is on the file read/write path.
+/// `RouteResult::zone_id` is on the file read/write path.
 pub const ROOT_ZONE_ID: &str = "root";
 
 /// The cluster-control raft zone: the single REPLICATED home for the
