@@ -36,7 +36,7 @@ impl EgressClassifier for PersonalIdentifiers {
             append("EMAIL", m);
         }
         for m in HOME.captures_iter(text).filter_map(|c| c.get(1)) {
-            if !matches!(m.as_str(), "." | ".." | "~" | "[REDACTED:HOME]") {
+            if !matches!(m.as_str(), "." | ".." | "~" | "[REDACTED") {
                 append("HOME", m);
             }
         }
