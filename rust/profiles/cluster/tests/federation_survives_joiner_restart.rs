@@ -30,8 +30,13 @@ const ZONE: &str = "sharedzone";
 const MOUNT: &str = "/agents";
 const MINT_SECRET: &str = "joiner-restart-probe-secret";
 const BUDGET: Duration = Duration::from_secs(90);
-/// What a node logs for each zone it waits on before it announces readiness.
-const HOLDING: &str = "holding the data plane closed";
+/// What a node logs, when it announces readiness, for each zone that has no
+/// leader.
+const NO_LEADER: &str = "serving without a leader for this zone";
+/// An operation on a zone whose voters are away is answered within this time.
+const ANSWER_BOUND: Duration = Duration::from_secs(30);
+/// A zone is served again within this time of its leader being heard.
+const SERVES_AGAIN: Duration = Duration::from_secs(10);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn declared_learner_projects_only_its_zones_across_restart() {
@@ -371,10 +376,12 @@ async fn replication_survives_a_joiner_dropped_before_the_mount_is_durable() {
 
 /// A learner restarted while the only voter of its zone is away recovers its
 /// mounts from another learner and finds them where it applied them, as the
-/// released daemon does. It waits for the voter and serves again as soon as
-/// it hears the voter.
+/// released daemon does. It serves: its own zone takes writes, and the zone
+/// without a voter answers each operation within a bound and admits no write.
+/// The same process serves that zone again as soon as it hears the voter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_learner_restarted_without_the_zone_voter_waits_and_serves_when_it_returns() {
+async fn a_learner_restarted_without_the_zone_voter_serves_its_own_zone_and_the_zone_when_it_returns(
+) {
     use nexus_raft::identity::{load, persist_peers, persist_zone_intent, IdentityZoneRole};
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -435,22 +442,38 @@ async fn a_learner_restarted_without_the_zone_voter_waits_and_serves_when_it_ret
         .wait_for_log("reconciled_zones=1", BUDGET)
         .await
         .expect("the learner mounts the zone its peer reports while the voter is away");
+    // Its routing needs no other member, so it serves, and it names the zone
+    // that has no leader.
     restarted
-        .wait_for_log(HOLDING, BUDGET)
+        .wait_ready(BUDGET)
         .await
-        .expect("a learner whose zone has no voter waits for one");
+        .expect("a learner cut off from its zone's voter serves");
     assert!(
-        !restarted.log_contains("VFS data plane ready"),
-        "a zone without a voter admits no write, so the learner is not ready"
+        restarted.log_contains(NO_LEADER),
+        "the learner named no zone without a leader:\n{}",
+        restarted.drain()
     );
-
-    // The learner says what it waits for once every 10 s. The voter returns
-    // right after one report, with that interval ahead.
-    let reports = restarted.drain().matches(HOLDING).count();
-    restarted
-        .wait_for_log_count(HOLDING, reports + 1, BUDGET)
+    let mut a = Vfs::dial_ready(aport, BUDGET).await;
+    // The zone it leads takes a write and reads it back.
+    let own = "/kept-while-cut-off.txt";
+    a.write_file(own, b"own", "")
         .await
-        .expect("the learner keeps reporting the zone it waits for");
+        .expect("a write to the learner's own zone while the voter is away");
+    assert_eq!(a.read_file(own, "").await.unwrap(), b"own");
+    // The zone without a voter answers, and admits no write.
+    let lost = format!("{MOUNT}/while-away.txt");
+    let refused = tokio::time::timeout(ANSWER_BOUND, a.write_file(&lost, b"lost", ""))
+        .await
+        .expect("a write to a zone without a voter is answered");
+    assert!(
+        refused.is_err(),
+        "a zone without a voter admitted a write:\n{}",
+        restarted.drain()
+    );
+    tokio::time::timeout(ANSWER_BOUND, a.read_file(&before, ""))
+        .await
+        .map(drop)
+        .expect("a read of a zone without a voter is answered");
 
     // The voter returns, and the same learner process serves the zone again.
     let mut founder = Daemon::spawn(&["--bind-addr", &fadv], &fenv);
@@ -458,23 +481,30 @@ async fn a_learner_restarted_without_the_zone_voter_waits_and_serves_when_it_ret
         .wait_ready(BUDGET)
         .await
         .expect("founder resumes the zone");
-    restarted
-        .wait_ready(BUDGET)
-        .await
-        .expect("the waiting learner serves once its voter is back");
-    // The learner looks for the leader ten times a second, so its readiness
-    // follows the leader it hears and does not wait for its next report.
     let heard = format!("raft leadership changed zone={ZONE} role=Follower leader=");
-    let waited = restarted
-        .logged_between(&heard, "VFS data plane ready")
-        .expect("the learner logged the leader it heard and its readiness");
-    assert!(
-        waited < 5.0,
-        "the learner announced readiness {waited:.3} s after it heard the zone's leader:\n{}",
-        restarted.drain()
-    );
-    let mut a = Vfs::dial_ready(aport, BUDGET).await;
-    assert_eq!(a.read_file(&before, "").await.unwrap(), b"before");
+    restarted
+        .wait_for_log(&heard, BUDGET)
+        .await
+        .expect("the learner hears the zone's leader");
+    let since = std::time::Instant::now();
+    loop {
+        match a.read_file(&before, "").await {
+            Ok(body) => {
+                assert_eq!(body, b"before");
+                break;
+            }
+            Err(error) => assert!(
+                since.elapsed() < SERVES_AGAIN,
+                "the learner did not serve the zone {SERVES_AGAIN:?} after it heard its leader: \
+                 {error}\n{}",
+                restarted.drain()
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    a.write_file(&format!("{MOUNT}/from-the-learner.txt"), b"forwarded", "")
+        .await
+        .expect("the learner's write reaches the returned voter");
     let after = format!("{MOUNT}/after.txt");
     let mut f = Vfs::dial_ready(fport, BUDGET).await;
     f.write_file(&after, b"after", "")

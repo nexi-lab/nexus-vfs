@@ -102,7 +102,11 @@ fn peer_content_discovery_uses_the_mount_that_served_the_bytes() {
         .unwrap();
     let ledger = "/shelf/ledger";
     let router = kernel.vfs_router_arc();
-    let mount_key = router.route(ledger, "root").unwrap().mount_point;
+    let mount_key = router
+        .try_route(ledger, "root")
+        .unwrap()
+        .unwrap()
+        .mount_point;
     let fetcher = KernelBlobFetcher::new(kernel.clone());
     let read = std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()

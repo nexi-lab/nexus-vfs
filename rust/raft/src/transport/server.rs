@@ -3439,9 +3439,10 @@ impl WitnessZoneRegistry {
         self.setup_witness_zone(zone_id, RaftConfig::witness(self.node_id), runtime_handle)
     }
 
-    /// Whether this witness holds `zone_id`'s raft state on disk.
+    /// Whether this witness holds `zone_id`'s raft state on disk. A dir that
+    /// cannot be inspected reads as not held, and opening it reports why.
     fn holds_zone(&self, zone_id: &str) -> bool {
-        self.base_path.join(zone_id).join("raft").exists()
+        crate::raft::ZonePersistence::has_history(&self.base_path.join(zone_id)).unwrap_or(false)
     }
 
     /// Internal: open storage, create ZoneConsensus + driver, start the zone
@@ -3454,9 +3455,14 @@ impl WitnessZoneRegistry {
         runtime_handle: &tokio::runtime::Handle,
     ) -> Result<ZoneConsensus<WitnessStateMachine>> {
         let zone_path = self.base_path.join(zone_id);
-        let (raft_storage, store) = super::open_zone_stores(
+        // A witness is admitted by the zone's leader and founds nothing itself.
+        let super::ZoneStores {
+            history: raft_storage,
+            machine: store,
+            ..
+        } = super::open_zone_stores(
             &zone_path,
-            super::ReplicaOpen::CreateIfVacant,
+            super::ReplicaOpen::CreateIfVacant(&|_| Ok(())),
             self.storage_upgrade.clone(),
         )?;
         let state_machine = WitnessStateMachine::new(&store).map_err(|e| {
@@ -4050,6 +4056,57 @@ mod tests {
         registry.shutdown().released().await;
     }
 
+    /// A learner that hears no leader asks the zone's voters for their
+    /// cluster information to have their replicas running: the answer comes
+    /// from the zone's own Raft node, which the node opens for it.
+    #[tokio::test]
+    async fn cluster_information_is_answered_by_the_zone_it_opens_for_the_answer() {
+        use crate::raft::ZoneLoadPolicy;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let earlier = ZoneRaftRegistry::new(tmp.path().into(), 1);
+        for zone in ["corp", "idle"] {
+            earlier.create_zone(zone, &runtime).unwrap();
+        }
+        earlier.shutdown().released().await;
+        drop(earlier);
+
+        let registry = Arc::new(ZoneRaftRegistry::new(tmp.path().into(), 1));
+        assert_eq!(registry.index_persisted_zones().unwrap(), 2);
+        registry.arm_materialization(runtime, ZoneLoadPolicy::OnDemand);
+        let api = ZoneApiServiceImpl {
+            registry: registry.clone(),
+            blob_fetcher_slot: None,
+            search_capabilities_slot: None,
+            ca_issuer_slot: None,
+            key_minter_slot: None,
+            foreign_ca_registrar_slot: None,
+            session_mint_admin_slot: None,
+            local_node_renewer_slot: None,
+        };
+        let ask = |zone: &str| {
+            api.get_cluster_info(Request::new(GetClusterInfoRequest {
+                zone_id: zone.to_string(),
+            }))
+        };
+        assert!(registry.resident_zones().is_empty());
+
+        let answer = ask("corp").await.unwrap().into_inner();
+        assert_eq!(answer.node_id, registry.node_id_for_zone("corp"));
+        // The zone that was asked about runs; the node's other zone stays closed.
+        assert_eq!(registry.resident_zones(), vec!["corp".to_string()]);
+
+        // A zone the node does not hold is not found, and nothing opens for it.
+        assert_eq!(
+            ask("missing").await.unwrap_err().code(),
+            tonic::Code::NotFound
+        );
+        assert_eq!(registry.resident_zones(), vec!["corp".to_string()]);
+        registry.shutdown().released().await;
+    }
+
     #[tokio::test]
     async fn a_peers_message_waits_for_the_recorded_deletions_before_it_opens_a_zone() {
         use crate::raft::ZoneLoadPolicy;
@@ -4121,6 +4178,34 @@ mod tests {
         assert_eq!(node.last_index(), 0, "no bootstrap entry");
 
         runtime.block_on(registry.shutdown().released());
+    }
+
+    /// A witness stopped while it opened a zone opens it at the next start,
+    /// and takes nothing from the stopped creation.
+    #[test]
+    fn a_witness_opens_a_zone_over_a_stopped_creation() {
+        use crate::raft::zone_persistence::StoppedCreation;
+        use tempfile::TempDir;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let witness_id = NodeAddress::parse("witness:2126", false).unwrap().id;
+        for stop in StoppedCreation::ALL {
+            let tmp_dir = TempDir::new().unwrap();
+            let zone_dir = stop.leave(tmp_dir.path(), "corp-eng");
+            let registry = WitnessZoneRegistry::new(tmp_dir.path().to_path_buf(), witness_id, None);
+            registry.allow_storage_upgrade();
+            assert!(!registry.holds_zone("corp-eng"), "{stop:?}");
+
+            let node = registry
+                .auto_join_zone("corp-eng", runtime.handle())
+                .expect("witness opens the zone");
+            assert!(node.voters().is_empty(), "{stop:?}: a staged founding");
+            assert_eq!(node.last_index(), 0, "{stop:?}");
+            assert!(registry.holds_zone("corp-eng"), "{stop:?}");
+            assert!(!zone_dir.join(".raft-staged").exists(), "{stop:?}");
+
+            runtime.block_on(registry.shutdown().released());
+        }
     }
 
     // ---------------------------------------------------------------

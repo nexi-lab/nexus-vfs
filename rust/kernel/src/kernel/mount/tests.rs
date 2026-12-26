@@ -105,10 +105,20 @@ fn mount_pair_preserves_bootstrap_and_captured_routes() {
             false,
         )
         .unwrap();
-    let captured = kernel.vfs_router.route("/owned/history", "root").unwrap();
+    let captured = kernel
+        .vfs_router
+        .try_route("/owned/history", "root")
+        .unwrap()
+        .unwrap();
     assert!(first.matches(&captured));
     second.mount(&kernel);
-    assert!(second.matches(&kernel.vfs_router.route("/owned/history", "root").unwrap()));
+    assert!(second.matches(
+        &kernel
+            .vfs_router
+            .try_route("/owned/history", "root")
+            .unwrap()
+            .unwrap()
+    ));
     assert!(first.matches(&captured));
 
     let backend_first = Kernel::new();
@@ -129,7 +139,8 @@ fn mount_pair_preserves_bootstrap_and_captured_routes() {
     assert!(first.matches(
         &backend_first
             .vfs_router
-            .route("/owned/history", "root")
+            .try_route("/owned/history", "root")
+            .unwrap()
             .unwrap()
     ));
 }
@@ -156,7 +167,11 @@ fn concurrent_mount_replacement_exposes_complete_storage_pairs() {
         }
         start.wait();
         for _ in 0..8192 {
-            let route = kernel.vfs_router.route("/owned/history", "root").unwrap();
+            let route = kernel
+                .vfs_router
+                .try_route("/owned/history", "root")
+                .unwrap()
+                .unwrap();
             assert!(
                 first.matches(&route) || second.matches(&route),
                 "mount replacement exposed metadata and content from different stores"

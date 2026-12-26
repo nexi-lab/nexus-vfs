@@ -101,10 +101,8 @@ impl Kernel {
                     None => self.unmounted_stat(path).map(StatTarget::Observed),
                 }
             }
-            Err(error) => {
-                authorize(None)?;
-                Err(error)
-            }
+            // The selection is the answer: it left no route to authorize against.
+            Err(error) => Err(error),
         }
     }
 

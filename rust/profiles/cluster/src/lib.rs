@@ -85,8 +85,6 @@ use nexus_raft::{TlsFiles, ZoneLoadPolicy, ZoneManager};
 
 const DEFAULT_BIND: &str = "0.0.0.0:2126";
 const TOPOLOGY_TICK: Duration = Duration::from_secs(10);
-/// How often boot looks again for the leader a resident zone is electing.
-const LEADER_POLL: Duration = Duration::from_millis(100);
 /// The time a node process gives its shutdown once it is asked to stop.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
@@ -2348,8 +2346,10 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     // CLI `--peers`, `--cluster-init`) and dispatches through
     // `plan_boot_action`.  See `nexus_raft::bootstrap` for the full
     // decision matrix.
-    let data_dir_has_root =
-        parent_zone_storage_path(common.replicas(), contracts::ROOT_ZONE_ID).exists();
+    let data_dir_has_root = nexus_raft::raft::ZonePersistence::has_history(
+        &common.replicas().join(contracts::ROOT_ZONE_ID),
+    )
+    .context("inspect the root zone's replica")?;
     let peers_non_empty = common.peers.split(',').any(|s| !s.trim().is_empty());
     tracing::info!(
         peers_non_empty,
@@ -3906,76 +3906,32 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                     // the later read routes to the mount zone and finds nothing
                     // (the federation-mount half of #276). Gate opens once; the
                     // loop keeps reconciling forever after.
-                    // Routing resolved is NOT write-admitted. A wal DT_STREAM push
-                    // replicates through raft, so a zone with no leader refuses it —
-                    // and #344 is what that looked like: this line at 18:00:24, a
-                    // write rejected with "no reachable leader?" at 18:00:36. The
-                    // client did exactly what the line invited it to do.
                     //
-                    // "serving client requests" is the one observable every harness
-                    // and embedder waits on, so it has to mean a write will be
-                    // admitted. Hold it until the zones this node has MATERIALIZED
-                    // report a leader.
-                    //
-                    // Only materialized ones: an idle zone deliberately has no raft
-                    // node (#269), so demanding a leader for every catalogued zone
-                    // would hold this line shut forever on a node that is working
-                    // perfectly. A write to such a zone materializes it, and
-                    // leadership is that path's business.
-                    //
-                    // But EVERY materialized one, `__control__` included, and that is
-                    // the deliberate part. A node could in principle be ready for the
-                    // zones it leads while blind to one it does not — a joiner
-                    // restarting while its founder is down leads `root` and is a
-                    // learner in `__control__`, where auth records live. One line
-                    // cannot say "writes to A yes, B no": either it means a write will
-                    // be admitted or it means nothing, and per-zone readiness
-                    // observables are a larger contract change (#344's option 2) that
-                    // no client asks for yet.
-                    //
-                    // The cost is that such a joiner stays un-ready until its peer
-                    // returns. That is not a regression: before this it announced
-                    // readiness and then refused the write with "no reachable leader?",
-                    // which is the same outage plus a false promise. And it self-heals
-                    // — the loop keeps ticking, so readiness follows the election.
+                    // Readiness is what this node decides by itself: its
+                    // routing. Whether a zone admits an operation is answered
+                    // by that operation, at readiness and at any time after
+                    // it, because a zone's voters can become unreachable at
+                    // any time. A zone this node only learns, or votes in with
+                    // others, has no leader while those members are away; a
+                    // node cut off from them still serves every zone it leads,
+                    // and serves the others from the moment they elect.
                     if !ready_for_loop.is_ready() {
-                        let leaderless = zm_for_loop.registry().resident_zones_without_leader();
-                        if !leaderless.is_empty() {
-                            // Say what we are waiting for, every time, because the
-                            // alternative to this line is a harness that times out
-                            // with nothing in the log explaining why — and a joiner
-                            // waiting for quorum is a legitimate long wait, not a
-                            // hang. Naming the voters is the part that distinguishes
-                            // "my peer is not up" from "my own zone is broken".
-                            for zone in &leaderless {
-                                let voters = zm_for_loop.zone_peers(zone).len();
-                                tracing::warn!(
-                                    zone = %zone,
-                                    voters = voters,
-                                    "holding the data plane closed: no leader yet. A write \
-                                     to this zone replicates through raft and would be \
-                                     refused, so readiness is not announced until a leader \
-                                     exists. With more than one voter this waits for the \
-                                     others to be reachable, and clears by itself the \
-                                     moment one is",
-                                );
-                            }
-                            // Readiness follows the election: look again
-                            // as soon as every resident zone has a leader,
-                            // and after a tick at the latest to say what is
-                            // still awaited.
-                            let next_report = tokio::time::Instant::now() + TOPOLOGY_TICK;
-                            while tokio::time::Instant::now() < next_report
-                                && !zm_for_loop
-                                    .registry()
-                                    .resident_zones_without_leader()
-                                    .is_empty()
-                            {
-                                tokio::time::sleep(LEADER_POLL).await;
-                            }
-                            continue;
-                        }
                         ready_for_loop.mark_ready();
+                        // Name each zone that cannot take such an operation
+                        // yet, ahead of the readiness line. Its voters tell a
+                        // member that is not up (a zone other members vote in)
+                        // from a zone of this node's own that did not elect
+                        // (this node its only voter).
+                        for leaderless in zm_for_loop.registry().resident_zones_without_leader() {
+                            tracing::warn!(
+                                zone = %leaderless.zone,
+                                voters = leaderless.voters,
+                                votes_here = leaderless.votes_here,
+                                "serving without a leader for this zone: an operation \
+                                 that needs one is answered unavailable until the \
+                                 zone's voters elect, and is served from then on",
+                            );
+                        }
                         tracing::info!(
                             "VFS data plane ready — kernel wired and declared topology applied, \
                              serving client requests"
@@ -4382,8 +4338,9 @@ async fn join_zones_for_boot(
         zone_ids.len(),
         as_learner_per_zone.len(),
     );
-    let parent_zone_dir = parent_zone_storage_path(&data_dir, &parent_zone);
-    let parent_zone_loaded = parent_zone_dir.exists();
+    let parent_zone_loaded =
+        nexus_raft::raft::ZonePersistence::has_history(&data_dir.join(&parent_zone))
+            .with_context(|| format!("inspect the replica of parent zone '{parent_zone}'"))?;
     if !parent_zone_loaded {
         tracing::info!(
             parent_zone = %parent_zone,
@@ -4793,15 +4750,6 @@ fn install_tracing(logs_to_stderr: bool) -> tracing_appender::non_blocking::Work
         .with_writer(non_blocking)
         .init();
     guard
-}
-
-/// Filesystem path the daemon (and `bootstrap_or_join_zone`) uses to
-/// detect whether `<zone_id>` has persisted raft state in `data_dir`.
-/// Mirrors the `data_dir_has_root` check in `run_daemon` so the join
-/// sidecar's "should I bootstrap this parent zone?" decision aligns
-/// with the daemon's later "should I resume from disk?" check.
-fn parent_zone_storage_path(data_dir: &std::path::Path, zone_id: &str) -> PathBuf {
-    data_dir.join(zone_id).join("raft")
 }
 
 fn resolve_hostname(cli: Option<&str>) -> String {
@@ -8627,28 +8575,6 @@ mod tests {
         )
         .expect("a dotted FQDN warns but is allowed (may resolve on the operator's net)");
         assert_eq!(resolved, "public.example.com:443");
-    }
-
-    // ── parent_zone_storage_path tests ────────────────────────────────
-
-    #[test]
-    fn parent_zone_storage_path_matches_run_daemon_check() {
-        // The join sidecar's "should I bootstrap parent_zone?" gate
-        // MUST point at the same path run_daemon uses to detect
-        // `data_dir_has_root` — otherwise the two sides of the
-        // contract drift and one re-creates state the other expects
-        // to load.
-        let data_dir = std::path::Path::new("/data");
-        assert_eq!(
-            parent_zone_storage_path(data_dir, "root"),
-            PathBuf::from("/data/root/raft"),
-            "parent zone storage path must match the run_daemon \
-             data_dir_has_root probe (<data_dir>/<zone>/raft)",
-        );
-        assert_eq!(
-            parent_zone_storage_path(data_dir, "sharedzone"),
-            PathBuf::from("/data/sharedzone/raft"),
-        );
     }
 
     // ── --advertise-addr CLI surface tests ────────────────────────────

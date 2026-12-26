@@ -410,32 +410,41 @@ pub use lib::transport_primitives::{
 #[cfg(feature = "grpc")]
 pub type Result<T> = lib::transport_primitives::Result<T>;
 
+/// How a zone dir's replica is opened.
 #[cfg(all(feature = "grpc", has_protos))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReplicaOpen {
+#[derive(Clone, Copy)]
+pub(crate) enum ReplicaOpen<'a> {
+    /// This node holds the replica and resumes its history.
     Existing,
-    CreateIfVacant,
+    /// A dir without a replica receives a new history, which the function
+    /// founds before the history is installed. A dir with one resumes it.
+    CreateIfVacant(&'a dyn Fn(&crate::raft::RaftStorage) -> Result<()>),
+}
+
+/// A replica's two stores.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) struct ZoneStores {
+    pub(crate) history: crate::raft::RaftStorage,
+    pub(crate) machine: crate::storage::RedbStore,
+    /// This opening installed the history.
+    pub(crate) created: bool,
 }
 
 /// Open the consensus history before the state machine on both full replicas and
 /// witnesses. An allocated replica must resume its original consensus history.
+/// A new history has its name only once it holds everything its replica starts
+/// with: a founder's founding, and nothing where the zone's leader supplies it.
 /// `upgrade` says whether the history may leave the format the previous
 /// release reads.
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) fn open_zone_stores(
     zone_dir: &std::path::Path,
-    mode: ReplicaOpen,
+    mode: ReplicaOpen<'_>,
     upgrade: crate::raft::StorageUpgrade,
-) -> Result<(crate::raft::RaftStorage, crate::storage::RedbStore)> {
-    use crate::{raft::RaftStorage, storage::RedbStore};
-    let open_error = |path: &std::path::Path, error: crate::storage::StorageError| {
-        if error.is_data_dir_locked() {
-            TransportError::DataDirLocked(path.display().to_string())
-        } else {
-            TransportError::Connection(format!("cannot open {}: {error}", path.display()))
-        }
-    };
-    let history = RaftStorage::database_path(&zone_dir.join("raft"));
+) -> Result<ZoneStores> {
+    use crate::raft::{zone_persistence::StagedHistory, RaftStorage, ZonePersistence};
+    use crate::storage::RedbStore;
+    let history = RaftStorage::database_path(&ZonePersistence::history_dir(zone_dir));
     let sm_path = zone_dir.join("sm");
     let inspect_error = |error| {
         TransportError::Connection(format!(
@@ -443,20 +452,53 @@ pub(crate) fn open_zone_stores(
             zone_dir.display()
         ))
     };
-    let existing = mode == ReplicaOpen::Existing
-        || crate::raft::ZonePersistence::has_replica_record(zone_dir).map_err(inspect_error)?
-        || sm_path.try_exists().map_err(inspect_error)?;
-    let db = if existing {
-        RedbStore::open_existing(&history)
-    } else {
-        RedbStore::open(&history)
+    let founder = match mode {
+        ReplicaOpen::CreateIfVacant(found)
+            if !ZonePersistence::has_replica_record(zone_dir).map_err(inspect_error)?
+                && !sm_path.try_exists().map_err(inspect_error)? =>
+        {
+            Some(found)
+        }
+        _ => None,
+    };
+    if let Some(found) = founder {
+        let install_error = |error: std::io::Error| {
+            TransportError::Connection(format!(
+                "cannot install a history in {}: {error}",
+                zone_dir.display()
+            ))
+        };
+        let staged = StagedHistory::begin(zone_dir).map_err(install_error)?;
+        let database = RaftStorage::database_path(staged.directory());
+        // The database is closed when this statement ends, ahead of the rename.
+        found(&open_history(&database, RedbStore::open(&database))?.governed_by(upgrade.clone()))?;
+        staged.install().map_err(install_error)?;
     }
-    .map_err(|error| open_error(&history, error))?;
-    let raft = RaftStorage::new(db).map_err(|error| {
-        TransportError::Connection(format!("cannot open Raft history: {error}"))
-    })?;
+    let raft = open_history(&history, RedbStore::open_existing(&history))?;
     let machine = RedbStore::open(&sm_path).map_err(|error| open_error(&sm_path, error))?;
-    Ok((raft.governed_by(upgrade), machine))
+    Ok(ZoneStores {
+        history: raft.governed_by(upgrade),
+        machine,
+        created: founder.is_some(),
+    })
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+fn open_history(
+    path: &std::path::Path,
+    database: std::result::Result<crate::storage::RedbStore, crate::storage::StorageError>,
+) -> Result<crate::raft::RaftStorage> {
+    crate::raft::RaftStorage::new(database.map_err(|error| open_error(path, error))?)
+        .map_err(|error| TransportError::Connection(format!("cannot open Raft history: {error}")))
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+fn open_error(path: &std::path::Path, error: crate::storage::StorageError) -> TransportError {
+    if error.is_data_dir_locked() {
+        TransportError::DataDirLocked(path.display().to_string())
+    } else {
+        TransportError::Connection(format!("cannot open {}: {error}", path.display()))
+    }
 }
 
 /// A started zone: its route book and the tasks that run it.
