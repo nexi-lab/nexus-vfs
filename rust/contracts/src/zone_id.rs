@@ -39,6 +39,8 @@ pub enum ZoneIdError {
     TrailingHyphen,
     /// Matches an id the kernel owns.
     Reserved,
+    /// Is `prefix` followed by a number: an id a node derives.
+    Derived { prefix: &'static str },
 }
 
 impl std::fmt::Display for ZoneIdError {
@@ -58,6 +60,11 @@ impl std::fmt::Display for ZoneIdError {
                 f,
                 "zone id is reserved by the kernel; reserved ids are {ZONE_ID_RESERVED:?}"
             ),
+            Self::Derived { prefix } => write!(
+                f,
+                "zone id is {prefix:?} followed by a number, a form each node derives for a \
+                 zone of its own; choose an id of another form"
+            ),
         }
     }
 }
@@ -67,8 +74,10 @@ impl std::error::Error for ZoneIdError {}
 /// The boundary at which a zone id is being accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZoneIdUse {
-    /// Creation of a tenant or data zone.
+    /// An id chosen for a new tenant or data zone.
     TenantCreate,
+    /// A zone that holds data, whoever chose or derived its id.
+    DataZone,
     /// Trusted boot or control-plane use of a kernel-owned zone.
     System,
     /// Reference to an existing or historical identity.
@@ -77,13 +86,26 @@ pub enum ZoneIdUse {
     RemoteLearned,
 }
 
+/// The prefix of the reserved numbered family `id` belongs to: `id` is that
+/// prefix followed by decimal digits alone.
+fn numbered_family(id: &str) -> Option<&'static str> {
+    ZONE_ID_RESERVED_NUMBERED.iter().copied().find(|prefix| {
+        id.strip_prefix(prefix)
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 /// Checks a zone id under the rules for `use_`.
 ///
-/// The non-tenant projections admit reserved ids so trusted system paths and
-/// references can name them. This function only checks shape; callers of
-/// [`ZoneIdUse::RemoteLearned`] must still verify remote incarnation and trust.
+/// The projections that name neither a chosen id nor a data zone admit
+/// kernel-owned ids, so trusted system paths and references can name them.
+/// Only [`ZoneIdUse::TenantCreate`] refuses the reserved numbered families:
+/// their zones exist and hold data, and nobody chooses their ids. This
+/// function only checks shape; callers of [`ZoneIdUse::RemoteLearned`] must
+/// still verify remote incarnation and trust.
 pub fn validate_zone_id_for(use_: ZoneIdUse, id: &str) -> Result<(), ZoneIdError> {
-    if use_ != ZoneIdUse::TenantCreate && ZONE_ID_RESERVED.contains(&id) {
+    let holds_data = matches!(use_, ZoneIdUse::TenantCreate | ZoneIdUse::DataZone);
+    if !holds_data && ZONE_ID_RESERVED.contains(&id) {
         return Ok(());
     }
 
@@ -107,17 +129,20 @@ pub fn validate_zone_id_for(use_: ZoneIdUse, id: &str) -> Result<(), ZoneIdError
         }
     }
 
-    if use_ == ZoneIdUse::TenantCreate && ZONE_ID_RESERVED.contains(&id) {
+    if holds_data && ZONE_ID_RESERVED.contains(&id) {
         return Err(ZoneIdError::Reserved);
+    }
+    if use_ == ZoneIdUse::TenantCreate {
+        if let Some(prefix) = numbered_family(id) {
+            return Err(ZoneIdError::Derived { prefix });
+        }
     }
 
     Ok(())
 }
 
-/// Checks a zone id admitted for tenant or data-zone creation.
-///
-/// This remains the tenant-create projection for compatibility with existing
-/// admission call sites.
+/// Checks a zone id chosen for a new tenant or data zone: the tenant-create
+/// projection, under the name its admission call sites use.
 pub fn validate_zone_id(id: &str) -> Result<(), ZoneIdError> {
     validate_zone_id_for(ZoneIdUse::TenantCreate, id)
 }
@@ -268,6 +293,7 @@ mod tests {
         .expect("zone-id purpose fixture must be valid JSON");
         let uses = [
             ("tenant_create", ZoneIdUse::TenantCreate),
+            ("data_zone", ZoneIdUse::DataZone),
             ("system", ZoneIdUse::System),
             ("existing_ref", ZoneIdUse::ExistingRef),
             ("remote_learned", ZoneIdUse::RemoteLearned),
@@ -291,5 +317,46 @@ mod tests {
         let msg = validate_zone_id("Has-Upper").unwrap_err().to_string();
         assert!(msg.contains("'H'"), "{msg}");
         assert!(msg.contains("position 0"), "{msg}");
+        let msg = validate_zone_id("home-7").unwrap_err().to_string();
+        assert!(msg.contains("\"home-\" followed by a number"), "{msg}");
+    }
+
+    #[test]
+    fn a_reserved_family_is_its_prefix_and_decimal_digits_alone() {
+        let prefix = crate::constants::HOME_ZONE_ID_PREFIX;
+        // The spellings no node derives are reserved with the ones it does.
+        for number in ["0", "7", "007", "18446744073709551616"] {
+            let id = format!("{prefix}{number}");
+            assert_eq!(
+                validate_zone_id(&id),
+                Err(ZoneIdError::Derived { prefix }),
+                "{id}"
+            );
+            assert_eq!(
+                validate_zone_id_for(ZoneIdUse::DataZone, &id),
+                Ok(()),
+                "{id}"
+            );
+        }
+        for chosen in [
+            format!("{prefix}office"),
+            format!("{prefix}7-east"),
+            format!("{prefix}7a"),
+            format!("my-{prefix}7"),
+            prefix.trim_end_matches('-').to_owned(),
+        ] {
+            assert_eq!(validate_zone_id(&chosen), Ok(()), "{chosen}");
+        }
+    }
+
+    #[test]
+    fn a_data_zone_is_no_kernel_owned_zone() {
+        for owned in ZONE_ID_RESERVED {
+            assert!(validate_zone_id_for(ZoneIdUse::DataZone, owned).is_err());
+        }
+        assert_eq!(
+            validate_zone_id_for(ZoneIdUse::DataZone, "cloud-user-1001"),
+            Ok(())
+        );
     }
 }

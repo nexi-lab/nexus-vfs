@@ -15,8 +15,14 @@
           "__control__"
         ]
       }
+    },
+    {
+      "not": {
+        "pattern": "^(?:home-)[0-9]+$",
+        "type": "string"
+      }
     }
   ],
-  "description": "Zone id admitted for creation of a tenant or data zone.",
+  "description": "Zone id admitted where an id is chosen for a new tenant or data zone.",
   "title": "TenantZoneIdCreate"
 }

@@ -92,7 +92,7 @@ pub(super) fn authorize_data_zone(
         return Ok(());
     };
     let denied = || Status::permission_denied("replica is not admitted to the requested data zone");
-    contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, zone_id)
+    contracts::validate_zone_id_for(contracts::ZoneIdUse::DataZone, zone_id)
         .map_err(|_| denied())?;
     let node = registry.get_node(zone_id).ok_or_else(denied)?;
     if !node.is_replication_member(peer) {

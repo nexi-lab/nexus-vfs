@@ -148,11 +148,16 @@ fn generate_zone_id(out_dir: &Path) {
         .map(|v| v.as_str().expect("reserved constant name").to_string())
         .collect();
 
-    let reserved_refs = reserved
-        .iter()
-        .map(|name| format!("        crate::constants::{name},"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let numbered = strings(&spec, "/reserved/numbered_prefix_constants", "zone-id spec");
+    let constant_refs = |names: &[String]| {
+        names
+            .iter()
+            .map(|name| format!("        crate::constants::{name},"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let reserved_refs = constant_refs(&reserved);
+    let numbered_refs = constant_refs(&numbered);
 
     let generated = format!(
         "// @generated from contracts/zone-id/spec.json — do not edit.\n\
@@ -172,6 +177,8 @@ fn generate_zone_id(out_dir: &Path) {
          pub const ZONE_ID_NO_TRAILING: char = {no_trailing:?};\n\
          /// Ids the kernel owns; tenants may not create them.\n\
          pub const ZONE_ID_RESERVED: &[&str] = &[\n{reserved_refs}\n    ];\n\
+         /// What the ids of each reserved numbered family begin with.\n\
+         pub const ZONE_ID_RESERVED_NUMBERED: &[&str] = &[\n{numbered_refs}\n    ];\n\
          /// JSON Schema projection of the portable lexical form.\n\
          pub const ZONE_ID_SCHEMA_JSON: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/zone_id_schema.json\"));\n",
         no_leading = no_leading_char,
@@ -290,7 +297,7 @@ fn generate_zone_id(out_dir: &Path) {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": contract_id,
         "title": "ZoneId",
-        "description": "Portable lexical ZoneId form. Tenant creation additionally rejects owner-reserved constants at runtime.",
+        "description": "Portable lexical ZoneId form. Tenant creation additionally rejects owner-reserved constants and numbered families at runtime.",
         "type": "string",
         "minLength": min,
         "maxLength": max,
@@ -309,6 +316,7 @@ fn generate_zone_id(out_dir: &Path) {
             "projection_scope": "lexical",
             "case_folding": "none",
             "reserved_constants": reserved,
+            "reserved_numbered_prefix_constants": numbered,
             "reserved_values_in_lexical_projection": false,
             "tenant_create_validator": "contracts::zone_id::validate_zone_id"
         }

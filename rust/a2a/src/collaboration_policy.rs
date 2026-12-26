@@ -89,7 +89,7 @@ impl SpacePolicy {
     fn validate(&self) -> Result<(), PolicyError> {
         let w = &self.wire;
         validate_space_id(&w.space).map_err(|e| PolicyError::Invalid(e.into()))?;
-        contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, &w.replicated_zone)
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::DataZone, &w.replicated_zone)
             .map_err(|e| PolicyError::Invalid(e.to_string()))?;
         if w.version != 1
             || w.not_before_unix_ms >= w.expires_unix_ms

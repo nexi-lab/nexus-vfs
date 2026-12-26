@@ -2385,7 +2385,7 @@ impl ZoneApiService for ZoneApiServiceImpl {
             &request.get_ref().zone_id,
         )?;
         let req = request.into_inner();
-        contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, &req.zone_id)
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::DataZone, &req.zone_id)
             .map_err(|_| Status::invalid_argument("invalid data zone"))?;
         get_zone_node(&self.registry, &req.zone_id)?;
         Ok(self

@@ -845,8 +845,7 @@ impl RaftClient {
     ) -> Result<()> {
         let selected_learner = self.authenticated_peer.is_some_and(|(id, role)| {
             role == PeerRole::StorageLearner
-                && contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, zone_id)
-                    .is_ok()
+                && contracts::validate_zone_id_for(contracts::ZoneIdUse::DataZone, zone_id).is_ok()
                 && joining
                     .as_ref()
                     .is_none_or(|j| j.learner && j.member_id == id.get())

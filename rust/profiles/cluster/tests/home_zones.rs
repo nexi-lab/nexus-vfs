@@ -19,7 +19,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{
-    await_replicated, cli_with_binary, free_port, free_port_pair, Daemon, Vfs, LOG_FILTER,
+    await_replicated, cli_with_binary, free_port, free_port_pair, Daemon, Vfs, ZoneRuntime,
+    LOG_FILTER,
 };
 use lib::transport_primitives::{SharedTlsConfig, TlsConfig};
 use nexus_raft::transport::{call_discover_zones_rpc, ClientConfig, RaftApiClient};
@@ -414,6 +415,32 @@ async fn each_leads_its_own_and_follows_the_others(storage: &'static str) {
             .all(|(_, zone)| contracts::home_zone_owner(zone).is_none()),
         "the founder offers no home zone: {offered:?}"
     );
+    // The id of a home zone is derived and never chosen. An operator's
+    // request for a zone under one is refused: under a member's id, which the
+    // founder holds a replica of, and under a number no member has.
+    let tls = founder.tls();
+    let mut operator = ZoneRuntime::dial_tls(
+        founder.port,
+        &tls.ca_pem,
+        &tls.cert_pem,
+        &tls.key_pem,
+        BUDGET,
+    )
+    .await;
+    for (id, operation) in [
+        (third.home(), "create-the-home-zone-of-a-member"),
+        ("home-7".to_owned(), "create-a-zone-of-the-home-form"),
+    ] {
+        let refused = operator
+            .zone_create(&id, operation, "")
+            .await
+            .expect_err("an id of the home form is not chosen");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused}");
+        assert!(
+            refused.message().contains("followed by a number"),
+            "{refused}"
+        );
+    }
     for node in nodes {
         let remembered = nexus_raft::identity::load(Path::new(&node.identity))
             .expect("the node's identity file")
