@@ -6,9 +6,9 @@ pub mod combine;
 pub mod credentials;
 pub mod enforce;
 mod json_layout;
+pub mod personal;
 #[cfg(feature = "presidio")]
 pub mod presidio;
-pub mod personal;
 pub mod rules;
 
 pub use classifier::{
@@ -17,5 +17,5 @@ pub use classifier::{
 pub use combine::AllOf;
 pub use credentials::CredentialRules;
 pub use enforce::{redact, Action, GatePolicy, Redacted};
-pub use rules::DeterministicRules;
 pub use personal::PersonalIdentifiers;
+pub use rules::DeterministicRules;
