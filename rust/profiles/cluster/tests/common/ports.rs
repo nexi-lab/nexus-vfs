@@ -12,8 +12,8 @@
 /// same thing, and a daemon that loses the race exits with `Address already in use`
 /// and is reported as whatever the test was actually asserting.
 ///
-/// Out here the OS assigns nothing spontaneously, so the only competitors are our own
-/// handouts — which the counter below makes disjoint.
+/// A counter separates candidates in this binary. Other processes can still
+/// race a probe, so in-process servers should claim the port by binding it.
 const PORT_BAND_START: u16 = 20_000;
 const PORT_BAND_END: u16 = 32_000;
 
@@ -29,16 +29,16 @@ static PORT_CURSOR: std::sync::LazyLock<std::sync::atomic::AtomicU32> =
         std::sync::atomic::AtomicU32::new(std::process::id().wrapping_mul(37) % span)
     });
 
-/// Reserve `count` CONSECUTIVE ports in the band and return the first.
+/// Offer consecutive runs to a caller until it claims one. Return the claim
+/// itself so an in-process listener never needs to release and rebind a port.
 ///
 /// One `fetch_add` claims the whole run, which is what makes a multi-port reservation
 /// safe under parallel tests: claiming ports one at a time lets two callers interleave
 /// and both believe they own `p + 1`, since a probe only proves nobody has BOUND it
 /// yet — not that nobody else has been handed the number.
 ///
-/// Each port in the run is still probed, so an unrelated service inside the band is
-/// skipped rather than inherited.
-fn reserve_ports(count: u32) -> u16 {
+/// Return None only if a port is occupied. All other errors must propagate.
+fn claim_ports<T>(count: u32, mut claim: impl FnMut(u16) -> Option<T>) -> T {
     let span = u32::from(PORT_BAND_END - PORT_BAND_START);
     for _ in 0..span {
         let start = PORT_CURSOR.fetch_add(count, std::sync::atomic::Ordering::Relaxed) % span;
@@ -48,11 +48,25 @@ fn reserve_ports(count: u32) -> u16 {
             continue;
         }
         let base = PORT_BAND_START + start as u16;
-        if (0..count).all(|i| std::net::TcpListener::bind(("127.0.0.1", base + i as u16)).is_ok()) {
-            return base;
+        if let Some(value) = claim(base) {
+            return value;
         }
     }
     panic!("no free {count}-port run in {PORT_BAND_START}..{PORT_BAND_END} — is something holding the band?");
+}
+
+/// Bind a real in-process server, retaining the successful listener.
+pub fn bind_port<T>(claim: impl FnMut(u16) -> Option<T>) -> T {
+    claim_ports(1, claim)
+}
+
+// External daemons take a numeric port and must bind it themselves.
+fn reserve_ports(count: u32) -> u16 {
+    claim_ports(count, |base| {
+        (0..count)
+            .all(|i| std::net::TcpListener::bind(("127.0.0.1", base + i as u16)).is_ok())
+            .then_some(base)
+    })
 }
 
 /// A port to hand to a daemon this test is about to spawn.

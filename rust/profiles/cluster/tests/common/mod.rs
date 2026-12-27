@@ -88,7 +88,7 @@ pub fn declare_voter(identity_dir: &std::path::Path, zone: &str) {
 
 mod ports;
 #[allow(unused_imports)] // Each integration test uses a different subset of the harness.
-pub use ports::{free_port, free_port_pair};
+pub use ports::{bind_port, free_port, free_port_pair};
 
 /// Copy a stopped test node or zone volume to a new directory.
 pub fn copy_stopped_data(from: &std::path::Path, to: &std::path::Path) {
