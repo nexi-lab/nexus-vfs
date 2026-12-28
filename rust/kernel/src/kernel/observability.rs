@@ -221,7 +221,9 @@ impl Kernel {
         );
         let outcome = watch.wait_with_recheck(recheck);
         let current = resolve()?;
-        if current.zone != address.zone || current.path != address.path || resolve_streams()? != paths
+        if current.zone != address.zone
+            || current.path != address.path
+            || resolve_streams()? != paths
         {
             return Err(KernelError::NotCommitted(
                 "watch targets were remounted".into(),

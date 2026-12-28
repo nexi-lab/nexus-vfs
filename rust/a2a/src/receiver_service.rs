@@ -567,6 +567,7 @@ impl<'a> RemoteReceiver<'a> {
         RemoteInbox {
             seat: self,
             pending: HashMap::new(),
+            wait_permit: Some(Arc::new(())),
         }
     }
 
@@ -702,20 +703,32 @@ impl RemoteFrame<'_> {
 pub struct RemoteInbox<'a> {
     seat: RemoteReceiver<'a>,
     pending: HashMap<String, Head<'a>>,
+    // Only the dispatcher holds a strong permit. An ambiguous renewal
+    // retires it even when the transport must remain usable for release.
+    wait_permit: Option<Arc<()>>,
 }
 
 /// A single advisory wait. Carries no data or receipt and cannot keep the
 /// dispatcher alive. Run immediately after dropping the host's owner lock.
 pub struct RemoteWait<'a> {
-    invoke: Weak<Invoke<'a>>,
+    permit: Weak<()>,
+    invoke: Arc<Invoke<'a>>,
     action: Action,
 }
 
 impl RemoteWait<'_> {
     /// True means rescan now. Also reconcile after timeout or a failed wait.
     pub fn wait(self) -> Result<bool, ReceiveError> {
-        let invoke = self.invoke.upgrade().ok_or(ReceiveError::Lost)?;
-        match invoke(self.action)? {
+        // Never upgrade this weak permit. One parked call cannot keep
+        // another prepared wait alive after the dispatcher retires.
+        if self.permit.strong_count() == 0 {
+            return Err(ReceiveError::Lost);
+        }
+        let result = (self.invoke)(self.action);
+        if self.permit.strong_count() == 0 {
+            return Err(ReceiveError::Lost);
+        }
+        match result? {
             Reply::Hint { changed } => Ok(changed),
             _ => Err(ReceiveError::Unknown),
         }
@@ -739,10 +752,12 @@ impl<'a> RemoteInbox<'a> {
         timeout_ms: u64,
     ) -> Result<RemoteWait<'a>, ReceiveError> {
         idle.truncate(MAX_PENDING);
+        let permit = self.wait_permit.as_ref().ok_or(ReceiveError::Lost)?;
         self.seat.authority.with(|grant| {
             check_wait(require_live(&mut grant.window)?, timeout_ms)?;
             Ok(RemoteWait {
-                invoke: Arc::downgrade(&grant.invoke),
+                permit: Arc::downgrade(permit),
+                invoke: Arc::clone(&grant.invoke),
                 action: Action::Wait {
                     previous,
                     idle,
@@ -761,16 +776,22 @@ impl<'a> RemoteInbox<'a> {
     /// Renew even when the host has pending input. A failed renewal retires
     /// the dispatcher locally even if the server's outcome is unknown.
     pub fn renew(&mut self) -> Result<(), ReceiveError> {
-        self.seat.renew()
+        let result = self.seat.renew();
+        if result.is_err() {
+            self.wait_permit = None;
+        }
+        result
     }
 
-    pub fn release(self) -> Result<(), ReceiveError> {
+    pub fn release(mut self) -> Result<(), ReceiveError> {
+        self.wait_permit = None;
         self.seat.release()
     }
 
     fn observed<T>(&mut self, result: Result<T, ReceiveError>) -> Result<T, ReceiveError> {
         if matches!(result, Err(ReceiveError::Lost | ReceiveError::Refused)) {
             // Even previously cached inputs must no longer be presented.
+            self.wait_permit = None;
             self.seat.authority.with(|grant| {
                 grant.window.invalidate();
                 Ok(())
@@ -986,6 +1007,21 @@ mod tests {
             Ok(serde_json::to_vec(&Ok::<_, ReceiveError>(reply)).unwrap())
         })
         .unwrap()
+    }
+
+    #[test]
+    fn uncertain_renewal_retires_prepared_waits_before_dispatch() {
+        let calls = Mutex::new(Vec::new());
+        let mut inbox = recorded(&calls, || Err(std::io::ErrorKind::TimedOut)).into_inbox();
+        let wait = inbox.prepare_wait(vec![], vec![], 500).unwrap();
+        assert_eq!(inbox.renew(), Err(ReceiveError::Unknown));
+        assert_eq!(wait.wait(), Err(ReceiveError::Lost));
+        assert!(matches!(
+            inbox.prepare_wait(vec![], vec![], 500),
+            Err(ReceiveError::Lost)
+        ));
+        inbox.release().unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["claim", "renew", "release"]);
     }
 
     #[test]
