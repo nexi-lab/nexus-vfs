@@ -133,11 +133,9 @@ mod cluster;
 mod common;
 
 #[cfg(all(feature = "grpc", has_protos))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unsent_counter_commits_once_through_a_replacement_leader() {
-    use cluster::{consensus, eventually, found, join_as_learner, stop, Node, ZONE};
-    use nexus_raft::transport::{call_join_zone_rpc, NodeAddress, PeerMap, RaftClientPool};
-    use std::sync::{Arc, RwLock};
+async fn three_voters() -> [(cluster::Node, std::sync::Arc<nexus_raft::ZoneManager>); 3] {
+    use cluster::{consensus, eventually, found, join_as_learner, Node, ZONE};
+    use nexus_raft::transport::call_join_zone_rpc;
 
     let [a, b, c] = [Node::new(), Node::new(), Node::new()];
     let founder = found(&a, vec![]).await;
@@ -170,6 +168,17 @@ async fn unsent_counter_commits_once_through_a_replacement_leader() {
         },
     )
     .await;
+    [(a, founder), (b, second), (c, third)]
+}
+
+#[cfg(all(feature = "grpc", has_protos))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsent_counter_commits_once_through_a_replacement_leader() {
+    use cluster::{consensus, stop, ZONE};
+    use nexus_raft::transport::{NodeAddress, PeerMap, RaftClientPool};
+    use std::sync::{Arc, RwLock};
+
+    let [(a, founder), (b, second), (c, third)] = three_voters().await;
 
     // Only this proposal handle's connection to the current leader is unavailable.
     // The voters still exchange Raft messages until the founder actually stops.
@@ -219,6 +228,129 @@ async fn unsent_counter_commits_once_through_a_replacement_leader() {
             .unwrap();
         assert_eq!(i64::from_be_bytes(bytes.try_into().unwrap()), 1);
     }
+    stop(third).await;
+    stop(second).await;
+}
+
+/// Retry both writes after the original authority has gone away. The new
+/// leader must retain the request key, the consumed prefix and the lease.
+#[cfg(all(feature = "grpc", has_protos))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_append_and_progress_survive_a_replacement_leader() {
+    use cluster::{consensus, eventually, stop};
+    use kernel::kernel::stream_delivery::StreamLease;
+    use nexus_raft::prelude::CommandResult;
+
+    let [(a, founder), (b, second), (c, third)] = three_voters().await;
+    let prefix = kernel::core::stream::wal::wal_stream_prefix("/log");
+    let consumer = [7; 32];
+    let resource = "/receiver";
+    let append = |id: u8, body: &[u8]| Command::AppendStreamOnce {
+        stream_prefix: prefix.clone(),
+        request: [id; 32],
+        data: body.to_vec(),
+    };
+    let claim = |holder: &str| Command::AcquireExclusiveLease {
+        path: resource.into(),
+        lock_id: holder.into(),
+        ttl_secs: 300,
+        holder_info: StreamLease::tag(&consumer),
+        now_secs: 0,
+    };
+    let commit = |holder: &str, expected| Command::CommitStreamFrame {
+        stream_prefix: prefix.clone(),
+        consumer,
+        lock_key: resource.into(),
+        lock_id: holder.into(),
+        expected,
+        now_secs: 0,
+    };
+    let first = consensus(&founder);
+    assert!(matches!(
+        first.propose(claim("one")).await.unwrap(),
+        CommandResult::LockResult(r) if r.acquired
+    ));
+    let original = append(1, b"first");
+    let progress = commit("one", 0);
+    assert!(
+        matches!(first.propose(original.clone()).await.unwrap(), CommandResult::Value(v) if v == 0u64.to_be_bytes())
+    );
+    assert!(matches!(
+        first.propose(progress.clone()).await.unwrap(),
+        CommandResult::Success
+    ));
+    drop(first);
+    stop(founder).await;
+    eventually("surviving voters to agree on a new leader", || async {
+        let elected = consensus(&second).leader_id();
+        elected == consensus(&third).leader_id()
+            && elected.is_some_and(|id| id != a.id && (id == b.id || id == c.id))
+    })
+    .await;
+
+    let leader = if consensus(&second).is_leader() {
+        consensus(&second)
+    } else {
+        consensus(&third)
+    };
+    assert!(leader.is_leader());
+    assert!(matches!(
+        leader.propose(original).await.unwrap(),
+        CommandResult::StreamReplay(0)
+    ));
+    assert!(matches!(
+        leader.propose(append(1, b"changed")).await.unwrap(),
+        CommandResult::Error(_)
+    ));
+    assert!(
+        matches!(leader.propose(append(2, b"next")).await.unwrap(), CommandResult::Value(v) if v == 1u64.to_be_bytes())
+    );
+    // A delayed retry of the first commit cannot consume the new tail.
+    assert!(matches!(
+        leader.propose(progress).await.unwrap(),
+        CommandResult::Success
+    ));
+    assert!(matches!(
+        leader.propose(claim("two")).await.unwrap(),
+        CommandResult::LockResult(r) if !r.acquired
+    ));
+    let release = Command::ReleaseLock {
+        path: resource.into(),
+        lock_id: "one".into(),
+    };
+    assert!(matches!(
+        leader.propose(release).await.unwrap(),
+        CommandResult::Success
+    ));
+    assert!(matches!(
+        leader.propose(claim("two")).await.unwrap(),
+        CommandResult::LockResult(r) if r.acquired
+    ));
+    assert!(matches!(
+        leader.propose(commit("one", 1)).await.unwrap(),
+        CommandResult::Error(_)
+    ));
+    let state = |sm: &FullStateMachine| {
+        let now = kernel::lock_manager::lock_now_secs();
+        (
+            sm.stream_tail(&prefix).unwrap(),
+            sm.stream_cursor(&prefix, &consumer, resource, "two", now)
+                .unwrap(),
+        )
+    };
+    for expected in [1, 2] {
+        if expected == 2 {
+            assert!(matches!(
+                leader.propose(commit("two", 1)).await.unwrap(),
+                CommandResult::Success
+            ));
+        }
+        for member in [&second, &third] {
+            let observed = consensus(member).read_linearizable(state).await.unwrap();
+            assert_eq!(observed, (2, expected));
+        }
+    }
+    drop(leader);
     stop(third).await;
     stop(second).await;
 }
