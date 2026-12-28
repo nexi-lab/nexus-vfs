@@ -1,0 +1,130 @@
+name: Windows A2A source and upgrade review
+on:
+  push:
+    branches: [ci/a2a-windows-review-20261229]
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: candidate
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      PYTHONUTF8: '1'
+      PRIOR: '3e9cacaa1481d6bf03c7993f61244e6b68dccf6c'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Read the original released-daemon verifier before the candidate
+        uses: actions/checkout@v4
+        with:
+          ref: bc95717691588e2a36fcd20556af1e5e485936a8
+          path: verifier
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Prepare the original pinned Windows release for the upgrade test
+        working-directory: verifier
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I .github/scripts/prepare-released-cluster.py
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: ./candidate/.github/actions/setup-protoc
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: '1.99.0'
+          components: rustfmt,clippy
+          cache: false
+      - name: Record immutable source and native compiler
+        id: source
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          git merge-base --is-ancestor "$PRIOR" HEAD
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
+          rustc -Vv
+          cargo tree --locked -p transport -i oid-registry
+      - name: Check the Node package against the full changed proto set
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          node clients/node/scripts/sync-proto.mjs --list > "$RUNNER_TEMP/client-protos"
+          mapfile -t protos < "$RUNNER_TEMP/client-protos"
+          test "${#protos[@]}" -gt 0
+          git diff --name-only "$PRIOR" HEAD -- "${protos[@]}"
+          git show "$PRIOR:clients/node/package.json" > "$RUNNER_TEMP/old-package.json"
+          cd clients/node
+          node --input-type=commonjs - <<'JS'
+          const fs = require('node:fs'), assert = require('node:assert/strict');
+          const before = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + '/old-package.json')).version;
+          const current = require('./package.json');
+          const lock = require('./package-lock.json');
+          assert.notEqual(current.version, before);
+          assert.equal(lock.version, current.version);
+          assert.equal(lock.packages[''].version, current.version);
+          console.log('NODE_PROTO_VERSION_OK', before, current.version);
+          JS
+          npm ci --no-audit --no-fund
+          npm run check-proto
+          dest=$(mktemp -d)
+          archive=$(npm pack --silent --ignore-scripts --pack-destination "$dest")
+          tar -xzf "$dest/$archive" -C "$dest"
+          for proto in "${protos[@]}"; do
+            cmp "../../$proto" "$dest/package/$proto"
+            echo "PACKED_PROTO_MATCH $proto"
+          done
+          npm test
+          git diff --exit-code -- package.json package-lock.json
+      - name: Kernel extension inventory and architecture checks
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python scripts/check_kernel_extensions.py
+          python -m unittest discover -s scripts/tests -p test_kernel_extensions.py
+      - name: Whole workspace formatting
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: cargo fmt --all -- --check
+      - name: Check workspace and feature boundaries independently
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo check --locked --workspace
+          cargo check --locked -p raft@0.1.0 --no-default-features
+          cargo check --locked -p raft@0.1.0 --no-default-features --features consensus
+          cargo check --locked -p kernel --no-default-features
+      - name: Verify generated contract bindings
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: cargo run --locked -p contracts --bin contractgen -- --check
+      - name: Check all workspace Clippy targets and features
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Check real storage selection, lease timing and receiver recovery
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          .github/scripts/named-tests.sh inspection_keeps_the_unmounted_store_selected_before_authorization -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test boot_metastore -- --exact
+          .github/scripts/named-tests.sh a_forwarded_grant_and_renewal_start_at_the_accepting_leader forwarded_renewal_preserves_exclusive_ownership_against_a_leader_side_contender -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_forwarded_lease_time -- --exact
+          cargo --config .github/ci/functional-tests.toml test --locked -p transport --test receiver_migration -- --test-threads=1
+      - name: Exercise the original released founder upgrade and rollback against the candidate
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.baseline.outcome == 'success' }}
+        env:
+          NEXUS_E2E_BASELINE_CLUSTER_BINARY: ${{ steps.baseline.outputs.binary }}
+        run: |
+          set -euo pipefail
+          .github/scripts/named-tests.sh three_voter_zone_survives_founder_loss_via_new_leader -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss -- --exact
+          git diff --exit-code
