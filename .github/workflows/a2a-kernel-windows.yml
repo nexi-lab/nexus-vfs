@@ -1,0 +1,78 @@
+name: Windows A2A kernel and RPC integration
+on:
+  push:
+    branches: [ci/a2a-windows-contracts-20261228]
+
+permissions:
+  contents: read
+
+jobs:
+  receiver:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: 1
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/setup-protoc
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - name: Record source and locked dependencies
+        id: source
+        run: |
+          git rev-parse HEAD HEAD^{tree}
+          rustc -Vv
+          cargo tree --locked -p transport -i oid-registry
+      - name: Exercise locks, directory watch and verified stream identity
+        run: |
+          .github/scripts/named-tests.sh \
+            one_shot_watch_retains_only_the_first_matching_event \
+            expired_related_path_cannot_block_a_local_acquisition \
+            stream_delivery_requires_explicit_offset_even_when_zero \
+            a_lease_tracks_the_original_authority_through_wrapper_and_mount_changes \
+            keyed_writes_never_degrade_to_an_ordinary_write \
+            watch_index_only_wakes_for_a_committed_new_link \
+            index_recheck_closes_both_sides_of_the_registration_gap \
+            directory_watch_is_literal_authorized_and_rechecked_after_a_remount \
+            resolved_stream_watch_matches_only_its_zone_and_literal_path \
+            watch_local_stream_wakes_on_both_write_paths \
+            -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --lib
+      - name: Check metadata and directory aliasing
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: cargo --config .github/ci/functional-tests.toml test --locked --no-fail-fast -p kernel --test boot_metastore --test workspace_directory_links
+      - name: Verify authenticated receiver RPC and keyed appends
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: |
+          .github/scripts/named-tests.sh receiver_service_over_rpc_fences_replaced_proofs_and_redelivers_uncommitted_input \
+            stream_delivery_rpc_replays_zero_and_never_falls_back_to_an_unkeyed_write \
+            -- cargo --config .github/ci/functional-tests.toml test --locked -p transport --lib
+      - name: Check runtime discovery with authenticated RPC clients
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: |
+          .github/scripts/named-tests.sh zone_presence_names_every_owners_online_agents_only \
+            -- cargo --config .github/ci/functional-tests.toml test --locked -p transport --test runtime_observation_rpc
+      - name: Check version admission, replay forwarding and compaction
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: |
+          .github/scripts/named-tests.sh stream_delivery_kernel_to_raft_retries_are_scoped_to_the_writer \
+            stream_delivery_reader_requires_an_explicit_version_and_capability \
+            stream_delivery_reader_survives_compaction_without_reinterpreting_old_formats \
+            stream_delivery_zero_offset_replay_survives_forwarding \
+            -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib
+      - name: Exercise two Windows nodes with mTLS
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: |
+          .github/scripts/named-tests.sh stream_delivery_forwarded_by_an_authenticated_learner_uses_leader_time \
+            -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_mtls_federation
