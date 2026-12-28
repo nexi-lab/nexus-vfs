@@ -39,7 +39,8 @@ jobs:
       - name: Exercise the receiver service and conversation provisioning
         run: cargo --config .github/ci/functional-tests.toml test --locked -p a2a --lib --test conversation_provisioning -- --test-threads=1
       - name: Check append replay, consumer progress, handoff and snapshots
-        run: .github/scripts/named-tests.sh stream_delivery:: -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib
+        run: |
+          .github/scripts/named-tests.sh stream_delivery:: -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib
       - name: Check replicated stream and first-contact wakeups
         run: .github/scripts/named-tests.sh replicated_stream_append_wakes_a_parked_watch_only_with_the_observer -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_stream_wakeup_replication
       - name: Check multi-version storage and consumer permissions
